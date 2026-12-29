@@ -237,3 +237,50 @@ integer conversions, byte strings, dictionaries, sets, `base64`,
 `bisect`, the UTF-8 codec, `urllib.parse` and expected frame transitions.
 The queue reference uses SplitMix64 samples and a `collections.deque`.
 The benchmarks do not need Python at run time.
+
+## Stateful operations
+
+Each `workstream_` program reports eight checksums. Timings include the
+checks and the `mix` updates. The operation counts use these units:
+
+- `workstream_bytes` counts byte keys, pattern positions, padded strings
+  and overlapping copies. It checks both search directions, repeated
+  prefixes, whitespace trimming and moves in both directions.
+- `workstream_checksums` compares incremental CRC32, CRC32C, Adler32 and
+  FNV-1a with one-shot results. Each message includes an empty update
+  between two pieces.
+- `workstream_consensus` counts complete Raft scenarios. A new leader
+  replaces an isolated leader's uncommitted log. Split elections check
+  that a restart preserves the vote before the next term resolves the tie.
+- `workstream_generators` counts signed samples, byte packets, pairs of
+  integer widths and individual actions. It checks range limits, a guard
+  byte and agreement between generators with the same seed.
+- `workstream_h2` counts HTTP/2 frames. Cases split PING at every byte,
+  increase connection and stream windows across the maximum, retry DATA
+  with restored credit and check exact and short output buffers.
+- `workstream_hash` counts messages. It compares contiguous and prefixed
+  SHA-256 and SHA-512 inputs, checks output boundaries for SHA-384 and
+  verifies full and truncated HMAC-SHA256 tags. Keys are test data only.
+- `workstream_reactor` counts local socket echoes, epoll token changes
+  and half-closes. Echoes vary both read and write limits. The receiver
+  distinguishes an idle nonblocking socket from EOF in a partial frame.
+- `workstream_slabs` counts half-slab refills, single-page recycling
+  attempts, transfers between two slabs and allocation bursts.
+- `workstream_timers` counts batches of 64 deadlines or single clock
+  updates. It checks tie order, cancellation with stale handles and
+  saturation at the last representable tick.
+- `workstream_trace` counts attempted records or complete frames. It
+  checks rejection and eviction, sequence exhaustion, the digest of
+  queued bytes and every incomplete prefix of a frame.
+- `workstream_uring` counts batches. It models partial writes and
+  reverse-order read assembly, then replays eight 16-byte io_uring
+  completion records per batch through a 131-byte `ByteRing`. It measures
+  user-space processing, not kernel latency. Importing `IoUring` requires
+  accounting for dynamic mappings, so this zero-heap workload uses local
+  jobs and completion records instead of invoking `uring-run`.
+
+Independent Python calculations reproduce the 88 rows using `hashlib`,
+`hmac`, `zlib`, integer checksum and SplitMix64 calculations, byte slices,
+sets, ordered deadlines and a queue of serialized trace events. Protocol
+references use packed frame headers and expected state transitions. The
+benchmarks do not require Python at run time.
