@@ -1083,3 +1083,35 @@ Independent Python references reproduce all 40 checksums. They sort
 samples by track, split frames at zero bytes, and visit image quadrants
 recursively. Both hashlib and libsodium check the SHA-512 digests. The
 benchmarks do not require Python or libsodium.
+
+## Load profiles, ranges and subtree sums
+
+Each row measures 64 operations. One operation processes a complete set
+of reservations, sample series, grid, terrain profile or tree. The last
+two numbers give the input size and the case parameter.
+
+- `yrelay_patches` accumulates reservations over 128 time slots. The
+  duration limit controls the maximum requested length. Reservations
+  stop at the end of the timeline. The scan records the first peak and
+  checks the sum of slot loads against the total reserved unit time.
+- `yrelay_peaks` finds the earliest maximum in every full window of the
+  given width. A queue drops expired indices from the front and strictly
+  smaller samples from the back. The checksum covers both the positions
+  and the values of the maxima.
+- `yrelay_plots` finds the largest rectangle of cells below a threshold
+  ending at each row of a 16-column grid. The minimum column height
+  across a span gives its usable height. Ties favor the leftmost span,
+  then the narrowest one.
+- `yrelay_pools` fills depressions in a terrain profile drawn from the
+  given number of levels. Two scans advance inward from opposite ends,
+  resolving the side with the lower rim. A pass over the depths counts
+  pools and checks total water volume.
+- `yrelay_trees` builds a complete tree with the given fanout. A traversal
+  records the start and end of each subtree in preorder. The difference
+  of two prefix sums gives the subtree weight. A separate bottom-up pass
+  checks every weight.
+
+Independent Python references reproduce all 40 checksums. They apply
+reservations directly, search each window, enumerate row spans and
+traverse the trees recursively. Running the benchmarks does not require
+Python.
