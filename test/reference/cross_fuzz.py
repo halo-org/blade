@@ -609,6 +609,24 @@ def ribbon(seed):
     return pack('<16Q', *words)
 
 
+def hinge(seed):
+    bits = seed % 64
+    rounds = 1 << (seed // 64 % 6)
+    x, y = (next(splitmix(seed + i)) for i in range(2))
+    out = bytearray(512)
+    for i in range(rounds):
+        sx = int.from_bytes(pack('<Q', x), 'little', signed=True)
+        sy = int.from_bytes(pack('<Q', y), 'little', signed=True)
+        active = not (y & (1 << bits))
+        right = sx >> bits
+        left = y << ((bits + i) % 64)
+        a = (y ^ (right + (x >> bits) if sx < sy or active else left)) & MASK
+        b = (x + (left if x < y and active else right)) & MASK
+        x, y = a, b
+        out[16 * i:16 * (i + 1)] = pack('<QQ', a, b)
+    return out
+
+
 def tandem(seed):
     words = [next(splitmix(seed + i)) for i in range(16)]
     cells = [words[i:i + 2] for i in range(0, len(words), 2)]
@@ -778,7 +796,7 @@ def check_reduction(work, root, name, mask):
     else:
         assert not (work / directory / 'issuer.blade').exists()
     phases = {'features', 'flow', 'spin', 'division', 'orbit', 'tandem', 'ribbon',
-              'checkpoint', 'caravan'}
+              'checkpoint', 'caravan', 'hinge'}
     for other in phases - {name}:
         assert not (work / directory / f'{other}.blade').exists()
 
@@ -796,7 +814,7 @@ def check_cross_fuzz(tmp, root):
     loans = set()
     for seed in seeds:
         case = work / f'seed-{seed:x}'
-        checked('./cross', case.name, '--trial', f'{seed:x}', '7ffffff', cwd=work)
+        checked('./cross', case.name, '--trial', f'{seed:x}', 'fffffff', cwd=work)
         value, error = TYPES[seed % 9], TYPES[(seed // 9) % 9]
         source = (case / 'features.blade').read_text()
         assert f'(instance Maybe Option {value})' in source
@@ -817,7 +835,7 @@ def check_cross_fuzz(tmp, root):
         assert not checked(case / 'spin', 'trap', status=255).stdout
         for name, model, traps in (('division', division, 4), ('orbit', orbit, 3),
                                    ('ribbon', ribbon, 6), ('checkpoint', checkpoint, 2),
-                                   ('caravan', caravan, 4)):
+                                   ('caravan', caravan, 4), ('hinge', hinge, 2)):
             assert checked(case / name).stdout == model(seed), (name, seed)
             for n in range(1, traps + 1):
                 assert not checked(case / name, *(['trap'] * n), status=255).stdout
@@ -842,6 +860,13 @@ def check_cross_fuzz(tmp, root):
         assert (current / file).read_bytes() == (legacy / file).read_bytes()
     for name in ('issuer', 'checkpoint', 'caravan'):
         assert not (legacy / f'{name}.blade').exists()
+    checked('./cross', 'previous', '--trial', '2a', '7ffffff', cwd=work)
+    previous = work / 'previous'
+    assert not (previous / 'hinge.blade').exists()
+    for name in ('case', 'features', 'alias', 'flow', 'spin', 'division', 'orbit',
+                 'move', 'tandem', 'ribbon', 'issuer', 'checkpoint', 'caravan'):
+        file = f'{name}.blade'
+        assert (previous / file).read_bytes() == (current / file).read_bytes()
     assert len(loans) == 8 * 7 * 2  # Every disjoint pair in both argument orders.
     sim = work / 'sim'
     checked(root / 'blade_rel', '--internal-dev', ROOT / 'test/arm64/sim.blade', '-o', sim)
@@ -858,6 +883,7 @@ def check_cross_fuzz(tmp, root):
     check_reduction(work, root, 'ribbon', 1 << 24)
     check_reduction(work, root, 'checkpoint', 1 << 25)
     check_reduction(work, root, 'caravan', 1 << 26)
+    check_reduction(work, root, 'hinge', 1 << 27)
     print(f'cross_feature_seeds={len(seeds)}')
 
 
