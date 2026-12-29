@@ -1815,6 +1815,162 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     assert.deepEqual([written, interrupted, lateFault], [2870, 48, 410]);
     console.log(JSON.stringify({overwrite_returns: written, overwrite_mid: interrupted,
         overwrite_late: lateFault, overwrite_short: stores.length}));
+
+    // Both candidate results may be computed eagerly only if neither can
+    // fault. Cover every unsigned comparison, both short and longer arms,
+    // and two controls that must still skip the untaken operation.
+    const tails = [
+        ['lt', '<', v => v < 31], ['gt', '>', v => v > 31],
+        ['le', '<=', v => v <= 31], ['ge', '>=', v => v >= 31],
+        ['eq', '==', v => v === 31], ['ne', '!=', v => v !== 31],
+        ['load', '<', v => v < 31], ['div', '>=', v => v >= 31],
+    ];
+    let ready = 0, priorFault = 0, afterFault = 0, armFault = 0;
+    function exerciseTail(suffix, limit, body, model) {
+        const name = 'tail-' + suffix;
+        const file = join(dir, name + '.blade');
+        writeFileSync(file, `(module Steps
+  (export run)
+  (import)
+  (linear-memory)
+  (fn run ((src (slice u32)) (n u32) (dst (mut-slice u32))) u32
+    (uses (read src) (write dst))
+    (bounds (stack 1024) (steps 8192))
+    ${body}))`);
+        const exe = join(dir, name + '-x64');
+        emit(compiler, ['build', '--nonfunc', file, driver], exe);
+        execFileSync(compiler, ['verify', exe]);
+        const {host, run, memory, bytes} = portable(file, name, false, true);
+        execFileSync(validator, [join(dir, name + '.wasm')]);
+        assert(bytes <= limit, name + ': tail lowering grew');
+        const heap = Buffer.from(memory.buffer);
+        const p = 7, out = heap.length - 8;
+        for (const word of edges) for (const n of [0, 1, 31, 0xffffffff]) {
+            for (const d of edges) {
+                const input = wire(word, d, n);
+                heap.fill(0xa5);
+                heap.fill(0, out);
+                input.copy(heap, p);
+                const snapshot = Buffer.from(heap);
+                const answer = model(word, n, d, snapshot.subarray(out));
+                const trap = answer === null;
+                const response = trap ? Buffer.alloc(0)
+                    : Buffer.concat([wire(answer), snapshot.subarray(out)]);
+                compare(exe, wire(word, d, n, n), response, trap ? 255 : 0);
+                compare(host, Buffer.concat([wire(p, n, out, input.length, out, 8), input]),
+                    response, trap ? 65 : 0);
+                if (trap) assert.throws(() => run(p, n, out), WebAssembly.RuntimeError);
+                else {
+                    assert.equal(run(p, n, out) >>> 0, answer >>> 0);
+                    ++ready;
+                }
+                assert.deepEqual(heap, snapshot, name + ': exact memory at exit');
+            }
+        }
+        return {run, heap};
+    }
+    for (const [suffix, op, take] of tails) {
+        const load = suffix === 'load', div = suffix === 'div';
+        const longer = suffix === 'eq' || suffix === 'ne';
+        const yes = load ? '(at src 2)' : longer ? '(- n (+ v 7))' : '(- n v)';
+        const no = div ? '(/ v n)' : '(^ v 17)';
+        const {run, heap} = exerciseTail(suffix, longer || load || div ? 81 : 78,
+            `(let v (^ (at src 0) (at src 1)))
+    (when (${op} v 31) (return ${yes}))
+    (return ${no})`, (word, n, d) => {
+            const v = (word ^ d) >>> 0;
+            if (take(v)) return load ? n : n - v - (longer ? 7 : 0);
+            if (!div) return v ^ 17;
+            if (n) return Math.floor(v / n);
+            ++armFault;
+            return null;
+        });
+        if (load) {
+            // The third input word is out of bounds only on the taken arm.
+            const short = heap.length - 8;
+            wire(32, 0).copy(heap, short);
+            assert.equal(run(short, 1, 5), 32 ^ 17);
+            wire(30, 0).copy(heap, short);
+            const snapshot = Buffer.from(heap);
+            assert.throws(() => run(short, 1, 5), WebAssembly.RuntimeError);
+            assert.deepEqual(heap, snapshot);
+        }
+    }
+
+    // Even if a quotient or remainder dies, its divisor still has to be
+    // evaluated and checked in order, including after the last loop store.
+    for (const first of ['/', '%']) for (const last of ['/', '%']) {
+        for (const live of first === last ? [false, true] : [false]) {
+            const suffix = (first === '/' ? 'div' : 'rem') + (last === '/' ? '-div' : '-rem');
+            const {run, heap} = exerciseTail(suffix + (live ? '-live' : ''), live ? 126 : 130,
+                `(let x (^ (at src 0) n))
+    (let early (${first} x n))
+    (set! (at dst 0) x)
+    (for i 0 3 (set! (at dst 1) (+ n (u32 i))))
+    (let y (^ (at dst 1) n))
+    (set! (at dst 1) y)
+    (let late (${last} y (at src 1)))
+    (return ${live ? '(+ early late)' : '(^ (at dst 0) (at dst 1))'})`,
+                (word, n, d, dest) => {
+                    if (!n) { ++priorFault; return null; }
+                    const x = (word ^ n) >>> 0, y = ((n + 2) ^ n) >>> 0;
+                    wire(x, y).copy(dest);
+                    if (!d) { ++afterFault; return null; }
+                    if (!live) return x ^ y;
+                    return first === '/' ? Math.floor(x / n) + Math.floor(y / d) : x % n + y % d;
+                });
+            const short = heap.length - 7;
+            wire(9, 5).copy(heap, 7);
+            const snapshot = Buffer.from(heap);
+            snapshot.writeUInt32LE(9 ^ 7, short);
+            assert.throws(() => run(7, 7, short), WebAssembly.RuntimeError);
+            assert.deepEqual(heap, snapshot, suffix + ': partial output');
+        }
+    }
+    assert.deepEqual([ready, priorFault, afterFault, armFault], [3042, 384, 144, 14]);
+    console.log(JSON.stringify({tail_returns: ready, tail_early: priorFault,
+        tail_after_loop: afterFault, tail_arms: armFault}));
+}
+
+// Use checked slices to force the same out-of-range access on all three
+// backends. An untaken arm must not read past the view, and a late fault
+// keeps the first store while a bad destination must leave it untouched.
+{
+    const prior = windowCases, traps = windowTraps;
+    const name = 'tail-bounds';
+    const file = join(dir, name + '.blade');
+    writeFileSync(file, `(module ReturnedWindows
+  (export run)
+  (import)
+  (checked-slices)
+  (fn run ((src (slice u32)) (dst (mut-slice u32))) u32
+    (uses (read src) (write dst))
+    (bounds (stack 1024) (steps 8192))
+    (let data (window src 4 16))
+    (let v (^ (at data 0) (at src 0)))
+    (set! (at dst (at src 2)) v)
+    (when (< v 31) (return (at data (at src 1))))
+    (return (^ v 17))))`);
+    const exe = join(dir, name + '-x64');
+    emit(compiler, ['build', '--nonfunc', file, fixture('native/returned_windows_main.blade')], exe);
+    execFileSync(compiler, ['verify', exe]);
+    const probe = probeWindows(name, 274, exe, file);
+    execFileSync(validator, [join(dir, name + '.wasm')]);
+    for (const word of edges) for (const index of [0, 1, 15, 16, 0xffffffff]) {
+        for (const slot of [0, 15, 16]) {
+            const input = wire(word, index, slot, 0, ...lanes);
+            const output = Buffer.alloc(64);
+            const v = (word ^ lanes[0]) >>> 0;
+            let answer;
+            if (slot < 16) {
+                output.writeUInt32LE(v, slot * 4);
+                answer = v < 31 ? lanes[index] : (v ^ 17) >>> 0;
+            }
+            probe(input, 20, 16, output, answer);
+        }
+    }
+    assert.deepEqual([windowCases - prior, windowTraps - traps], [72, 48]);
+    console.log(JSON.stringify({tail_bounds_returns: 72, tail_bounds_faults: 48}));
 }
 
 // Nested returned views must preserve their narrowed bounds. A bad input
