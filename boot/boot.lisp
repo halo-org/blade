@@ -440,9 +440,10 @@
 (define bool-end #f)
 (define test (lambda (t) (if (assq t load-ops) (le 0xc085 2) (le 0xc08548 3)) t))
 (define cast (lambda (t)
-  (if (= t 'u64) nil
-    (if (= t 'bool) (if (= pc bool-end) nil (begin (le 0xc08548 3) (flag 0x95)))
-      (narrow (assq t load-ops)))) t))
+  (if (= t 'u64) t
+    (begin
+      (if (= t 'bool) (if (= pc bool-end) nil (begin (le 0xc08548 3) (flag 0x95)))
+        (narrow (assq t load-ops))) t))))
 (define scalar-load (lambda (p) (if p (packed (cdr p)) (le 0x008b48 3))))
 (define load (lambda (t)
   (if (= t 'u64) (le 0x008b48 3)
@@ -916,9 +917,16 @@
       (begin
         (le 0xf98348 3) (byte (* 8 (width t))) (guard 0x83)
         (le 0xd348 2) (byte (if (= op '<<) 0xe0 (if (signed t) 0xf8 0xe8))))))
-  (cast t)))
+  (if (= t 'u64) t (cast t))))
 (define untag (lambda (t)
   (if (if (pair? t) (= (car t) 'enum) #f) (load (car (cdr (cdr t)))) t)))
+; Arithmetic, comparisons and casts consume the tag of an enum. Lower
+; the operand and extract that tag together, keeping the left type.
+(define scalar (lambda (x)
+  (set! x (if (pair? x) (dispatch x (assq (car x) (vector-ref ops (symbol-slot (car x)))))
+    (if (symbol? x) (identifier x #f (assq x env))
+      (if (number? x) (literal x) (string-value x)))))
+  (if (if (pair? x) (= (car x) 'enum) #f) (load (car (cdr (cdr x)))) x)))
 (define word? (lambda (t)
   (if (= t 'u64) #t
     (if (pair? t) (assq (car t) references)
@@ -1059,13 +1067,13 @@
         (compare-local op (car entry) (cdr entry) b
           (if (number? b) (if (if (< b 0) #f (< b 128)) b #f) (index-operand b #f)))
         (cmp op (untag (slot #t (car entry) (cdr entry))) b)))
-    (cmp op (untag (expr a)) b))))
+    (cmp op (scalar a) b))))
 (define condition (lambda (x op)
   (if (null? (cdr (cdr (cdr x))))
     (begin (set! x (cdr x))
       (if (symbol? (car x))
         (local-condition op (car x) (car (cdr x)) (assq (car x) env))
-        (cmp op (untag (expr (car x))) (car (cdr x)))))
+        (cmp op (scalar (car x)) (car (cdr x)))))
     (fail "bad comparison arity" x))))
 ; A bool occupies one byte even when its frame slot is a full word.
 ; Compare that byte with zero, not one. Loads may see any nonzero value.
@@ -1236,25 +1244,26 @@
       (cast (if (= t 'literal) (car binding) t)))
     (arithmetic op (inputs op t b) entry))))
 (define math (lambda (op t b entry)
-  (if entry
+  ; Use the same range as immediate-int? before looking up the opcode.
+  (if (if (number? b)
+        (if (< b 0) #f (if (< b 2147483648) (set! entry (assq op immediate-ops)) #f)) #f)
     (begin
       (if (null? (cdr entry))
         (if (= op '*) (scale 0xc06b48 b) (add-offset (if (= op '+) b (- 0 b))))
         (immediate (second entry) (third entry) b))
-      (cast t))
+      (if (= t 'u64) t (cast t)))
     ; Use SHL/SAR/SHR imm8 only when the literal is within the operand width.
-    (if (if (small b) (if (assq op '((<<) (>>))) (< b (* 8 (width t))) #f) #f)
+    (if (if (assq op '((<<) (>>))) (if (small b) (< b (* 8 (width t))) #f) #f)
       (begin
         (le (+ (if (= op '<<) 0xe0c148 (if (signed t) 0xf8c148 0xe8c148)) (* b 0x1000000)) 4)
-        (cast t))
+        (if (= t 'u64) t (cast t)))
       (begin (set! entry (assq op math-ops))
         (if (if entry (symbol? b) #f) (frame-math op t b entry (assq b env))
           (arithmetic op (inputs op t b) entry)))))))
 (install '(+ - * / % & | ^ << >>) (lambda (x)
   (if (null? (cdr (cdr (cdr x)))) nil
     (if (assq (car x) '((+) (*) (&) (|) (^))) (set! x (fold-form x)) (fail "invalid binary arity" x)))
-  (math (car x) (untag (expr (car (cdr x)))) (car (cdr (cdr x)))
-    (if (immediate-int? (car (cdr (cdr x)))) (assq (car x) immediate-ops) #f))))
+  (math (car x) (scalar (car (cdr x))) (car (cdr (cdr x))) #f)))
 (install '(== != < <= > >=) (lambda (x) (flag (car (condition x (assq (car x) comparisons))))))
 (install '(not) (lambda (x)
   (if (null? (rest2 x)) nil (fail "bad not arity" x))
@@ -1278,8 +1287,8 @@
 (install '(call var put field meta params body) (lambda (x) (fail "retired form" (car x))))
 (install '(argc) (lambda (x) (le 0x078b49 3) 'u64))
 (install '(sizeof) (lambda (x) (literal (width (canonical (second x))))))
-(install '(cast) (lambda (x) (untag (expr (third x))) (cast (canonical (second x)))))
-(install '(u8 u16 u32 u64 i8 i16 i32 i64 bool) (lambda (x) (untag (expr (car (cdr x)))) (cast (car x))))
+(install '(cast) (lambda (x) (scalar (third x)) (cast (canonical (second x)))))
+(install '(u8 u16 u32 u64 i8 i16 i32 i64 bool) (lambda (x) (scalar (car (cdr x))) (cast (car x))))
 (install '(not32) (lambda (x) (expr (second x)) (le 0xd0f7 2) 'u32))
 (install '(ror32 rol32) (lambda (x)
   (expr (second x)) (byte 0x50) (spilled (third x)) (le 0xd358c189 4)
