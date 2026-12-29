@@ -551,7 +551,7 @@
     (let c (select (!= (& mask 4) 0) "(east)|" "0|"))
     (return (formatted entry (join a (join b (join c (digits-of mask)))))))
 
-  (fn pure-row ((mask u64) (normal bool) (observer bool)) (slice u8)
+  (fn pure-row ((mask u64) (normal bool) (owner u64)) (slice u8)
     (uses linux)
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
@@ -559,12 +559,19 @@
     (let y (select (!= (& mask 2) 0) "Middle.center" ""))
     (let z (select (!= (& mask 4) 0) "Right.east" ""))
     (let leaf (select (== mask 0) "" "Source.clean"))
-    (let root (select observer "Observer.observe" "Schedule.main"))
+    (let root
+      (select
+        (== owner 0) "Schedule.main"
+        (select (== owner 1) "Observer.observe" "Mirror.peek")))
     (let members
       (select normal
         (args (args root x) (args y (args z leaf)))
         (args (args leaf z) (args y (args x root)))))
-    (return (args (select observer "pure Observer" "pure Schedule") members)))
+    (let header
+      (select
+        (== owner 0) "pure Schedule"
+        (select (== owner 1) "pure Observer" "pure Mirror")))
+    (return (args header members)))
 
   (fn reachability ((s (ref Launch)) (counts (ref Counts)) (profile u64)) unit
     (uses linux (write s counts))
@@ -573,13 +580,28 @@
     (fixtures s "test/runner/fixtures/closure.sources")
     (let entry (fetch s "@/entry.route"))
     (let observer (fetch s "@/observer.route"))
+    (let mirror (fetch s "@/mirror.route"))
     (let link (fetch s "@/link.route"))
     (let accepted counts.checks)
     (let rejected counts.controls)
     (let dual (!= profile 0))
+    (let triple (>= profile 3))
+    (let host (select triple (select (== profile 3) "write" "argv") "argc"))
+    (when triple
+      (let code (fetch s "@/leaf.route"))
+      (let call (select (== profile 3) "(write 1 \"\")" "(argv 0)"))
+      (store s "@/leaf.route" (changed code "(argc)" call)))
+    (let reason (join "Source.live: " host))
+    (let header
+      (join "error[E056]: pure module boundary violated by '" (join host "'")))
     (for enabled 0 8
       (let rotated (| (& (<< enabled 1) 6) (>> enabled 2)))
-      (let observed (select dual (select (== profile 1) rotated (^ enabled 3)) (u64 0)))
+      (let observed (select dual (select (== profile 2) (^ enabled 3) rotated) (u64 0)))
+      (let reflected
+        (select triple
+          (select (== profile 3) (| (& (<< rotated 1) 6) (>> rotated 2)) (^ enabled 7))
+          (u64 0)))
+      (when triple (store s "@/mirror.route" (wiring mirror reflected)))
       (store s "@/entry.route" (wiring entry enabled))
       (when dual (store s "@/observer.route" (wiring observer observed)))
       (for live 0 8
@@ -597,42 +619,52 @@
             (select normal "@/west @/center @/east @/leaf.route"
               "@/leaf.route @/east @/center @/west"))
           (let second (select dual "@/observer.route" ""))
+          (let third (select triple "@/mirror.route" ""))
           (let files
             (select normal
-              (args (args "@/entry.route" second) legs-only)
-              (args legs-only (args second "@/entry.route"))))
+              (args (args "@/entry.route" (args second third)) legs-only)
+              (args legs-only (args (args third second) "@/entry.route"))))
           (let first-unsafe (!= (& enabled live) 0))
           (let second-unsafe (!= (& observed live) 0))
-          (if (or first-unsafe second-unsafe)
+          (let third-unsafe (!= (& reflected live) 0))
+          (if (or first-unsafe second-unsafe third-unsafe)
             (body
-              (all-phases s counts files "Source.live: argc")
+              (all-phases s counts files reason)
               (let blame
                 (select
-                  (and first-unsafe (or normal (not second-unsafe)))
-                  "::: @/entry.route:2:4" "::: @/observer.route:2:4"))
+                  (and first-unsafe (or normal (not (or second-unsafe third-unsafe))))
+                  "::: @/entry.route:2:4"
+                  (select
+                    (and second-unsafe (or normal (not third-unsafe)))
+                    "::: @/observer.route:2:4" "::: @/mirror.route:2:4")))
               (require s
                 (and
-                  (exact-line s.errors
-                    "error[E056]: pure module boundary violated by 'argc'")
+                  (exact-line s.errors header)
                   (has s.errors (path s "--> @/leaf.route:"))
                   (has s.errors (path s blame))) "reachable host call"))
             (body
-              (let row (pure-row enabled normal false))
+              (let row (pure-row enabled normal 0))
               (let tool (select normal dev release))
               (execute s (args (args tool "audit --strict") files) 0)
               (require s
                 (and
-                  (== (prefix-lines s.output "pure ") (+ 1 (u64 dual)))
+                  (== (prefix-lines s.output "pure ") (+ 1 (u64 dual) (u64 triple)))
                   (exact-line s.output row)) row)
               (when dual
-                (let other (pure-row observed normal true))
+                (let other (pure-row observed normal 1))
                 (require s (exact-line s.output other) other))
+              (when triple
+                (let extra (pure-row reflected normal 2))
+                (require s (exact-line s.output extra) extra))
               (assemble s (args (args tool "build --nonfunc") files))
               (verify-both s "@/app" 0)
               (quiet s "@/app" 0)
               (set! counts.checks (+ counts.checks 4)))))))
 
-    (let healthy (select dual (select (== profile 1) 144 96) 216))
+    (let healthy
+      (select triple
+        (select (== profile 3) 120 64)
+        (select dual (select (== profile 1) 144 96) 216)))
     (need
       (and
         (== (- counts.checks accepted) healthy)
@@ -652,7 +684,7 @@
     (need
       (and (>= counts.checks 45) (>= counts.controls 160)) "incomplete purity coverage")
     (diamond s (ref counts) probe)
-    (for profile 0 3
+    (for profile 0 5
       (reachability s (ref counts) profile))
 
     (cascade s (ref counts))
