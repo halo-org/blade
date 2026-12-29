@@ -158,6 +158,12 @@ void bench_rectcover(void);
 void bench_skyline(void);
 void bench_minkeys(void);
 void bench_borders(void);
+void bench_rises(void);
+void bench_catchment(void);
+void bench_triads(void);
+void bench_islands(void);
+void bench_mirrors(void);
+void bench_alltokens(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,

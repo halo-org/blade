@@ -186,6 +186,12 @@ if ! "$compiler" "$@" -std=c11 -pedantic -Wall -Wextra -Werror -O3 -ffunction-se
     "$src/bench_skyline.c" "$src/skyline.c" \
     "$src/bench_minkeys.c" "$src/minkeys.c" \
     "$src/bench_borders.c" "$src/borders.c" \
+    "$src/bench_rises.c" "$src/rises.c" \
+    "$src/bench_catchment.c" "$src/catchment.c" \
+    "$src/bench_triads.c" "$src/triads.c" \
+    "$src/bench_islands.c" "$src/islands.c" \
+    "$src/bench_mirrors.c" "$src/mirrors.c" \
+    "$src/bench_alltokens.c" "$src/alltokens.c" \
     "$src/tests.c" -lcrypto -o "$d/gcc"; then
     die 'C reference build failed. Check the C compiler and the OpenSSL development headers and libcrypto.'
 fi
@@ -236,6 +242,9 @@ edges="$edges reachsets jobpaths"
 edges="$edges rimwalk bagvalues"
 edges="$edges rectcover skyline"
 edges="$edges minkeys borders"
+edges="$edges rises catchment"
+edges="$edges triads islands"
+edges="$edges mirrors alltokens"
 
 build_suites() {
     target=$1; shift
