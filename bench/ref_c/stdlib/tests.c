@@ -46,6 +46,8 @@
 #include "keyblocks.h"
 #include "logtails.h"
 #include "srvwindows.h"
+#include "pageorder.h"
+#include "nestcuts.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1022,6 +1024,20 @@ static void srvwindows_cases(void) {
           "SRV maximum labels");
 }
 
+static void pageorder_cases(void) {
+    check(pageorder_sample(1, 0, 1, 1) == UINT64_C(0x5b6c609bccca2b17),
+          "renew one page at a shared deadline");
+    check(pageorder_sample(1, 0, 63, 67) == UINT64_C(0x91e32af87db036),
+          "leave one original lease");
+}
+
+static void nestcuts_cases(void) {
+    check(nestcuts_sample(1, 0, 1, 0) == UINT64_C(0xcf48c3673dd3613),
+          "one JSON array with a split literal");
+    check(nestcuts_sample(1, 0, 64, 3) == UINT64_C(0xd605b37d091dcf15),
+          "JSON child beyond depth limit");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1085,4 +1101,6 @@ void test_kernels(void) {
     keyblocks_cases();
     logtails_cases();
     srvwindows_cases();
+    pageorder_cases();
+    nestcuts_cases();
 }
