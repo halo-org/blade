@@ -376,6 +376,125 @@
     (need (== (- t.checks valid) 216) "conditional callers")
     (need (== (- t.controls before) 576) "conditional caller cuts"))
 
+  (fn grid-source ((trips u64) (allocated u64) (workload u64) (inner-first bool))
+    (slice u8)
+    (uses linux)
+    (bounds (stack 65536) (heap 16777216) (steps 1152921504606846976))
+
+    (let small
+      "(module Grid (export main) (import)\n(fn small () u64 (uses linux)\n(bounds (stack 64) (heap 7) (steps 12))\n(let bytes (mmap 7)) (assert (== (len bytes) 7)) (return 7))\n(fn large () u64 (uses linux)\n")
+    (let large
+      "(let bytes (mmap 9)) (assert (== (len bytes) 9)) (return 9))\n(fn main () u64 (uses linux)\n")
+    (let head (join small (join (fan-bounds "64" allocated workload) large)))
+    (let limits
+      (fan-bounds "88" (* trips (+ 21 allocated)) (+ 21 (* trips (+ 81 workload)))))
+    (let entry "(spec (ensures (== result 0)))\n(let (mut n) (type u64 0))\n(for i 1 ")
+    (let inner "(for j 0 3 (set! n (+ n (small))))")
+    (let outer "(set! n (+ n (large)))")
+    (let calls (select inner-first (args inner outer) (args outer inner)))
+    (let loops (join entry (args (number (+ 1 trips)) calls)))
+    (let dead ")\n(for k 1 1 (set! n (+ n (large))))\n(assert (== n ")
+    (let end (join dead (join (number (* 30 trips)) ")) (return 0)))\n")))
+    (return (join head (join limits (join loops end)))))
+
+  (fn grid-loops ((src (slice u8)) (trips u64) (cost bool)) (slice u8)
+    (uses linux (read src))
+    (bounds (stack 32768) (heap 8388608) (steps 1152921504606846976))
+
+    (let (mut loops) (type (slice u8) ""))
+    (for i 0 3
+      (let needle (select (== i 0) "(for i" (select (== i 1) "(for j" "(for k")))
+      (let count (select (== i 0) trips (select (== i 1) (u64 3) (u64 0))))
+      (let repeat (select (== i 1) (* count trips) count))
+      (let at-loop (join " (loop (at " (number (+ 1 (find src needle)))))
+      (let label (join at-loop (join ") (trips " (number count))))
+      (let total (select cost (join ") (repeat " (number repeat)) ""))
+      (set! loops (join loops (join label (join total "))")))))
+
+    (return loops))
+
+  (fn grid-charge
+    ((src (slice u8)) (trips u64) (price u64) (inner-first bool) (work bool)) (slice u8)
+    (uses linux (read src))
+    (bounds (stack 32768) (heap 8388608) (steps 1152921504606846976))
+
+    (let cost (select work (+ 21 (* trips (+ 81 price))) (* trips (+ 21 price))))
+    (let inferred (select work (+ 21 (* trips 93)) (* trips 30)))
+    (let kind (select work "steps" "heap"))
+    (let prefix (join " (" (charge kind (number cost) (number inferred))))
+    (when (== trips 0) (return (join prefix ")")))
+    (let threshold (select work (u64 36) (u64 21)))
+    (let inner (or (< price threshold) (and inner-first (== price threshold))))
+    (let name (select inner "Grid.small (frame 1)" "Grid.large (frame 2)"))
+    (let repeat (select inner (* 3 trips) trips))
+    (let pos (+ 1 (find src (select inner "(small)" "(large)"))))
+    (let at-call (join ") (at " (join (number pos) ")))")))
+    (let via (join " (via " (join name (join " (repeat " (number repeat)))))
+    (return (join prefix (join via at-call))))
+
+  (fn grid-prices ((s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 327680) (heap 536870912) (steps 18446744073709551615))
+
+    (let before t.controls)
+    (let valid t.checks)
+    (for i 0 37
+      (let band (/ i 9))
+      (let trips (select (== band 4) (u64 0) (+ 1 (% band 2) (* 8 (/ band 2)))))
+      (let heap (+ 20 (% i 3)))
+      (let steps (+ 35 (% (/ i 3) 3)))
+      (for side 0 2
+        (let first (== side 0))
+        (let src (grid-source trips heap steps first))
+        (write-file s "@/blocks" src)
+        (let frame (select first "Grid.small (frame 1)" "Grid.large (frame 2)"))
+        (let stack
+          (join "(cost Grid.main (frame 3) (stack (bound 88) (peak 88) (spare 0) (via "
+            (join frame "))")))
+        (let memory (grid-charge src trips heap first false))
+        (let work (grid-charge src trips steps first true))
+        (let loops (join (grid-loops src trips true) ")"))
+        (execute s (args dev "cost @/blocks") 0)
+        (require s (== (len s.errors) 0) "grid cost")
+        (line s (join stack (join memory (join work loops))))
+        (exact-output s (args release "cost @/blocks") (join s.output ""))
+        (let slow "inspect --why-slow Grid.main @/blocks")
+        (execute s (args dev slow) 0)
+        (let depth (join "(loop-depth 2)" (grid-loops src trips false)))
+        (require s (and (== (len s.errors) 0) (has s.output depth)) depth)
+        (exact-output s (args release slow) (join s.output ""))
+        (audit s t 0 "--nonfunc @/blocks")
+        (line s
+          "proved_clauses=1 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=9 unproved_bounds=0")
+        (let build "build --nonfunc @/blocks")
+        (build-image s (args dev build) "@/grid-dev")
+        (build-image s (args release build) "@/grid-rel")
+        (same-file s "@/grid-dev" "@/grid-rel")
+        (verify-both s "@/grid-rel" 0)
+        (execute s "@/grid-rel" 0)
+        (add-checks t 14)
+        (write-file s "@/blocks" (replacement src "stack 88" "stack 87"))
+        (block-refusals s t "@/blocks" 8 "@/blocks:9:16"
+          "  = note: function #2 declared 87 bytes, but native CFG peak requires 88 bytes")
+        (let total (* trips (+ 21 heap)))
+        (for k (u64 (== trips 0)) 2
+          (let cpu (== k 1))
+          (let kind (select cpu "steps" "heap"))
+          (let price (select cpu (+ 21 (* trips (+ 81 steps))) total))
+          (let units (select cpu "steps" "bytes"))
+          (let short (number (- price 1)))
+          (let col (select cpu (+ 35 (len (number total))) (u64 26)))
+          (let site (join "@/blocks:9:" (number col)))
+          (let budget (args "  = note: declared" (args kind "budget is")))
+          (let change (args (join (args short units) ",") "requires at least"))
+          (let note (args budget (args change (args (number price) units))))
+          (write-file s "@/blocks"
+            (replacement src (args kind (number price)) (args kind short)))
+          (block-refusals s t "@/blocks" (+ 52 k) site note))))
+
+    (need (== (- t.checks valid) 1036) "nested loop witnesses")
+    (need (== (- t.controls before) 1760) "nested loop cuts"))
+
   (fn block-limits ((s (ref Launch)) (t (ref Tally))) unit
     (uses linux (write s t))
     (bounds (stack 327680) (heap 536870912) (steps 18446744073709551615))
@@ -732,6 +851,7 @@
     (block-prices s t)
     (fan-prices s t)
     (choice-prices s t)
+    (grid-prices s t)
     (cursors s t)
     (literals s t)
     (return (defaults s t))))
