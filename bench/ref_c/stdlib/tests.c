@@ -32,6 +32,8 @@
 #include "ports.h"
 #include "partitions.h"
 #include "pumps.h"
+#include "replies.h"
+#include "prefaces.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -890,6 +892,30 @@ static void pumps_cases(void) {
     check(!q.ready && q.pending == 3 && !memcmp(q.data, "dxy", 3), "writer retains suffix");
 }
 
+static void replies_cases(void) {
+    const char expected[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    size_t n = sizeof expected-1;
+    uint8_t data[sizeof expected];
+    memset(data, 165, sizeof data);
+    check(!put_reply(data, n-1, 200, "OK", 2, TEXT(""), 1) && data[0] == 165,
+          "short HTTP response");
+    check(put_reply(data, n, 200, "OK", 2, TEXT(""), 1) == n &&
+          !memcmp(data, expected, n) && data[n] == 165, "empty chunked response");
+    check(!put_reply(data, n, 204, "", 0, TEXT(""), 0) &&
+          !put_reply(data, n, 200, "a\nb", 3, TEXT(""), 0), "forbidden HTTP response");
+}
+
+static void prefaces_cases(void) {
+    const uint8_t settings[] = {0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 128, 0, 0, 0};
+    const uint64_t expected[] = {
+        9, 17, 17, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165, 165,
+        6, 3, 3, 0, 4, 128, 0, 0, 0, 165, 165, 165, 165, 165, 165,
+        0, 0, 6, 6
+    };
+    check(settings_trace(1, settings, sizeof settings, 0, 9, 0) == transcript(expected, 34),
+          "initial window overflow after SETTINGS retry");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -939,4 +965,6 @@ void test_kernels(void) {
     ports_cases();
     partitions_cases();
     pumps_cases();
+    replies_cases();
+    prefaces_cases();
 }
