@@ -973,6 +973,145 @@
 
     (return (need (== (- t.checks before) (* 24 56)) "diamond input order coverage")))
 
+  (fn split-order
+    ((s (ref Launch))
+      (t (ref Tally))
+      (cc (slice u8))
+      (order (slice u64))
+      (left bool)
+      (right bool)) unit
+    (uses linux (write s t) (read cc order))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let (mut files) (type (slice u8) ""))
+    (let (mut first-error) (type (slice u8) ""))
+    (for i 0 4
+      (let part (graph-part (at order i) true))
+      (set! files (args files part))
+      (when (and (!= (at order i) 3) (== (len first-error) 0)) (set! first-error part)))
+
+    (let inspect (args cc "inspect"))
+    (for k 0 3
+      (let whole (== k 2))
+      (let name (select whole "Seed" (select (== k 0) "Seed.get" "Seed.fallback")))
+      (let inc (or whole (== left (== k 0))))
+      (let twice (or whole (== right (== k 0))))
+      (let (mut exports) (type (slice u8) ""))
+      (let (mut callers) (type (slice u8) ""))
+      (for i 0 4
+        (let node (at order i))
+        (when (and (== node 1) inc) (set! callers (args callers "Inc.next")))
+        (when (and (== node 2) twice) (set! callers (args callers "Twice.double")))
+        (when
+          (or
+            (and (== node 0) (or inc twice))
+            (and (== node 1) inc)
+            (and (== node 2) twice))
+          (set! exports (args exports (graph-part node false))))
+        (when (== node 3)
+          (let names (select whole "get fallback" (select (== k 0) "get" "fallback")))
+          (set! exports
+            (args exports (join "(module Seed (export " (join names "))"))))))
+
+      (exact-output s
+        (args inspect (args "--affected" (args name files)))
+        (join (args "(affected" (args name exports)) ")\n"))
+      (when (not whole)
+        (exact-output s
+          (args inspect (args "--callers" (args name files)))
+          (join (args "(callers" (args name callers)) ")\n")))
+      (when (== k 0)
+        (exact-output s
+          (args inspect (args "--affected Seed.origin" files))
+          (join (args "(affected Seed.origin" exports) ")\n"))))
+
+    (add-checks t 6)
+    (let (mut edges)
+      (Cursor
+        "Seed.origin Seed.get|Inc.next Root.combine|Twice.double Root.combine|Root.combine Root.main|Root.main"))
+    (for i 0 5
+      (let row (split (ref edges) 124))
+      (let target (window row 0 (find row " ")))
+      (exact-output s
+        (args inspect (args "--callers" (args target files)))
+        (join "(callers " (join row ")\n"))))
+
+    (add-checks t 5)
+    (for i 0 2
+      (let seed (== i 0))
+      (let target (select seed "Seed.origin" "Root.combine"))
+      (let header
+        (select seed "(fn origin () u64 (bounds (stack 16) (steps 8)))"
+          "(fn combine () u64 (bounds (stack 192) (steps 96)))"))
+      (exact-output s
+        (args inspect (args "--describe" (args target files)))
+        (join (args "(describe" (args target (args "private" header))) ")\n"))
+      (exact-output s
+        (args inspect (args "--effects" (args target files)))
+        (join (args "(effects" target) " (uses))\n"))
+      (let parent (select seed "Seed.get" "Root.main"))
+      (execute s (args inspect (args "--why-slow" (args parent files))) 0)
+      (require s
+        (and
+          (== (len s.errors) 0)
+          (starts s.output (args "(why-slow" parent))
+          (has s.output (join "(via " (join target ")")))) target))
+
+    (add-checks t 6)
+    (let inputs (args "--nonfunc" files))
+    (execute s (args cc (args "audit --status" inputs)) 0)
+    (require s
+      (and
+        (== (len s.errors) 0)
+        (has s.output
+          "proved_clauses=2 unproved_clauses=3 unproved_export_clauses=3 proved_bounds=14 unproved_bounds=0\n"))
+      files)
+    (let report (join s.output ""))
+    (execute s (args cc (args "audit --strict" inputs)) 6)
+    (require s
+      (and
+        (same report s.output)
+        (has s.errors "error[E006]: unproved exported 'ensures' clause")
+        (has s.errors (path s (join "--> " (join first-error ":"))))) first-error)
+    (add-checks t 1)
+    (set! t.controls (+ t.controls 1))
+    (build-image s (args cc (args "build --invariants" inputs)) "@/split-bin")
+    (quiet s (args cc "verify @/split-bin") 0)
+    (quiet s "@/split-bin" (+ (select left 6 10) (select right 10 18)))
+    (return (add-checks t 2)))
+
+  (fn split-orders ((s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 327680) (heap 2147483648) (steps 18446744073709551615))
+
+    (fixtures s "test/blade/cli/split.sources")
+    (let inc (read-file s "@/inc"))
+    (let twice (read-file s "@/twice"))
+    (let checks t.checks)
+    (let controls t.controls)
+    (let (mut order) (type (array u64 4)))
+    (for route 0 4
+      (let left (== (& route 1) 0))
+      (let right (== (& route 2) 0))
+      (write-file s "@/inc" (replacement inc "LEFT" (select left "get" "fallback")))
+      (write-file s "@/twice"
+        (replacement twice "RIGHT" (select right "get" "fallback")))
+      (for a 0 4
+        (for b 0 4
+          (for c 0 4
+            (when (and (!= a b) (!= b c) (!= a c))
+              (set! (at order 0) a)
+              (set! (at order 1) b)
+              (set! (at order 2) c)
+              (set! (at order 3) (- 6 (+ a b c)))
+              (split-order s t dev order left right)
+              (split-order s t release order left right))))))
+
+    (return
+      (need
+        (and (== (- t.checks checks) 3840) (== (- t.controls controls) 192))
+        "split diamond routing")))
+
   (fn cli-workflows ((s (ref Launch)) (t (ref Tally))) unit
     (uses linux (write s t))
     (bounds (stack 327680) (heap 2147483648) (steps 18446744073709551615))
@@ -1012,6 +1151,7 @@
     (add-checks t (guide-snippets s doc))
     (need (>= t.controls 165) "CLI control coverage")
     (cli-workflows s t)
+    (split-orders s t)
     (metric "cli checks=" t.checks)
     (metric " controls=" t.controls)
     (let _ (write 1 "\n"))
