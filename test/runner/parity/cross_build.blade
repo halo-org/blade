@@ -263,6 +263,82 @@
     (set! c.mode "release")
     (return (compile c files status)))
 
+  (fn epoch-record
+    ((record (slice u8))
+      (id u64)
+      (term u64)
+      (role u64)
+      (vote u64)
+      (depth u64)
+      (commit u64)) unit
+    (uses linux (read record))
+    (bounds (stack 8192) (steps 1048576))
+
+    (need
+      (and
+        (== (at record 0) id)
+        (== (at record 1) term)
+        (== (at record 2) role)
+        (== (at record 3) vote)
+        (== (at record 4) depth)
+        (== (at record 5) commit)) "replica status"))
+
+  (fn check-epochs ((c (ref Trial)) (trace (slice u8))) unit
+    (uses linux (write c) (read trace))
+    (bounds (stack 32768) (steps 1099511627776))
+
+    (let (mut order) (Cursor "123 132 213 231 312 321"))
+    (let (mut pos) (type u64 0))
+    (for i 0 6
+      (let ids (next-item (ref order)))
+      (for retries 0 256
+        (let (mut term) (type u64 1))
+        (for round 0 8
+          (let depth (+ round 1))
+          (let old (- (u64 (at ids (% round 3))) 48))
+          (let leader (- (u64 (at ids (% depth 3))) 48))
+          (let voter (- (u64 (at ids (% (+ depth 1) 3))) 48))
+          (let elected (+ term 1 (& (>> retries round) 1)))
+          (let frame (window trace pos 36))
+          (epoch-record (window frame 0 6) old term 2 old depth round)
+          (epoch-record (window frame 6 6) leader elected 2 leader depth round)
+          (epoch-record (window frame 12 6) old term 2 old depth round)
+          (epoch-record (window frame 18 6) voter elected 0 leader depth depth)
+          (epoch-record (window frame 24 6) old elected 0 0 depth depth)
+          (epoch-record (window frame 30 6) leader elected 2 leader depth depth)
+          (set! term elected)
+          (set! pos (+ pos 36))
+          (set! c.t.checks (+ c.t.checks 1)))))
+
+    (need (== pos (len trace)) "epoch trace length"))
+
+  (fn replay-epochs ((c (ref Trial))) unit
+    (uses linux (write c))
+    (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615))
+
+    (let s c.s)
+    (let files
+      "src/std/system/consensus.blade src/std/net/mux.blade src/std/encoding/frames.blade src/std/system/reactor.blade src/std/system/host.blade src/std/system/host_data.blade src/std/system/host_mem.blade src/std/entry/host_mem.blade test/blade/simulation/cluster.blade test/blade/simulation/cluster_app.blade test/blade/support.blade test/blade/simulation/cluster_test.blade")
+    (let (mut baseline) (type (slice u8) ""))
+    (for tier 0 2
+      (let cmd (select (== tier 0) "@/../blade1 --internal-dev" "@/../blade_rel build"))
+      (remove (path s "@/replicas"))
+      (silent c (args cmd (args files "-o @/replicas")) 0)
+      (silent c "@/../blade1 verify @/replicas" 0)
+      (silent c "@/../blade_rel verify @/replicas" 0)
+      (execute s "@/replicas --epochs" 0)
+      (require s (and (== (len s.errors) 0) (== (len s.output) 442368)) "epoch replay")
+      (if (== tier 0)
+        (body
+          (check-epochs c s.output)
+          (set! baseline (join s.output "")))
+        (body
+          (require s (same s.output baseline) "Dev vs Release epoch replay")))
+      (set! c.t.checks (+ c.t.checks 1))
+      (failure c "@/replicas --epochs 0" 2 true))
+
+    (return unit))
+
   (fn cross-build ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 393216) (heap 1073741824) (steps 18446744073709551615))
@@ -318,4 +394,6 @@
       (mutants c "direct.blade" (replacement direct old row.data) c.app 8))
 
     (need (and (== c.t.checks 2134) (== c.t.controls 1120)) "bootstrap matrix")
+    (replay-epochs c)
+    (need (and (== c.t.checks 14430) (== c.t.controls 1122)) "cross-tier epoch replay")
     (return (parity-totals (ref c.t)))))
