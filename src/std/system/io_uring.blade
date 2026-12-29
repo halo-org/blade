@@ -126,11 +126,29 @@
   (struct Bytes (layout 16 8)
     (data (mut-slice u8) 0))
 
-  (fn page-at ((address u64)) (mut-slice u32)
-    (bounds (stack 64) (steps 36))
+  (fn distinct-pages ((queues u64) (entries u64)) bool
+    (bounds (stack 24) (steps 26))
+    (spec
+      (ensures
+        (implies result (!= queues 0))
+        (implies result (!= entries 0))
+        (implies result (< queues 0x8000000000000000))
+        (implies result (< entries 0x8000000000000000))
+        (implies result (!= queues entries))))
 
-    (assert (> address 0))
-    (assert (< address 0x8000000000000000))
+    (when
+      (or
+        (== queues 0)
+        (== entries 0)
+        (>= queues 0x8000000000000000)
+        (>= entries 0x8000000000000000)
+        (== queues entries))
+      (return false))
+    (return true))
+
+  (fn page-at ((address u64)) (mut-slice u32)
+    (bounds (stack 64) (steps 28))
+
     (assert (== (& address 4095) 0))
     (let (mut pair) (type (array u64 2)))
     (set! (at pair 0) address)
@@ -170,18 +188,75 @@
     (cq-head u64)
     (cq-tail u64))
 
+  (fn queue-header ((head u32) (tail u32) (mask u32)) bool
+    (bounds (stack 16) (steps 30))
+    (spec
+      (ensures
+        (implies result (< head 4096))
+        (implies result (< tail 4096))
+        (implies result (< mask 4096))
+        (implies result (!= head tail))
+        (implies result (!= head mask))
+        (implies result (!= tail mask))))
+
+    (when
+      (or
+        (>= head 4096)
+        (>= tail 4096)
+        (>= mask 4096)
+        (== head tail)
+        (== head mask)
+        (== tail mask))
+      (return false))
+    (return true))
+
+  (fn separate-headers
+    ((sq-head u32)
+      (sq-tail u32)
+      (sq-mask u32)
+      (cq-head u32)
+      (cq-tail u32)
+      (cq-mask u32)) bool
+    (bounds (stack 32) (steps 42))
+    (spec
+      (ensures
+        (implies result (!= sq-head cq-head))
+        (implies result (!= sq-head cq-tail))
+        (implies result (!= sq-head cq-mask))
+        (implies result (!= sq-tail cq-head))
+        (implies result (!= sq-tail cq-tail))
+        (implies result (!= sq-tail cq-mask))
+        (implies result (!= sq-mask cq-head))
+        (implies result (!= sq-mask cq-tail))
+        (implies result (!= sq-mask cq-mask))))
+
+    (when
+      (or
+        (== sq-head cq-head)
+        (== sq-head cq-tail)
+        (== sq-head cq-mask)
+        (== sq-tail cq-head)
+        (== sq-tail cq-tail)
+        (== sq-tail cq-mask)
+        (== sq-mask cq-head)
+        (== sq-mask cq-tail)
+        (== sq-mask cq-mask))
+      (return false))
+    (return true))
+
   (fn offset ((bytes u32)) u64
-    (bounds (stack 16) (steps 15))
+    (bounds (stack 16) (steps 11))
     (spec
       (ensures (<= result 0x3fffffff)))
 
     (assert (== (& bytes 3) 0))
-    (assert (< bytes 4096))
     (return (>> bytes 2)))
 
-  (fn supported-ring
-    ((submissions u32) (completions u32) (features u32) (indices u32) (events u32)) bool
-    (bounds (stack 16) (steps 32))
+  (const SingleMmap u32 1)
+
+  (fn supported-ring ((submissions u32) (completions u32) (indices u32) (events u32))
+    bool
+    (bounds (stack 16) (steps 26))
     (spec
       (ensures
         (implies result (== submissions 8))
@@ -191,12 +266,13 @@
 
     (when (or (!= submissions 8) (!= completions 16) (> indices 4064) (> events 3840))
       (return false))
-    (return (and (== (& features 1) 1) (== (& events 7) 0))))
+    (return (== (& events 7) 0)))
 
   (fn open-pages ((fd u64) (p (slice u32)) (a u64) (b u64)) Ring
     (uses (read p))
-    (bounds (stack 304) (steps 267))
+    (bounds (stack 304) (steps 249))
 
+    (assert (distinct-pages a b))
     (let words (page-at a))
     (assert (== (at words (offset (at p 12))) 7))
     (assert (== (at words (offset (at p 22))) 15))
@@ -253,16 +329,18 @@
         (set! sq.address (- sq.token 1)))
       (case Nop unit)))
 
+  (const NoMinimum u64 0)
+
   (fn submit ((r (ref Ring)) (n u64) (head u32)) unit
     (uses (syscall ring-enter) (write r))
-    (bounds (stack 96) (steps 3996))
+    (bounds (stack 96) (steps 3932))
 
     (let (mut left) (type u64 n))
     (for attempt 0 64
       (invariant (<= attempt 64))
       (let wait (== left 0))
       (when (and wait (== (- (at r.words r.cq-tail) head) n)) (return unit))
-      (let rc (syscall6 426 r.fd left (select wait n (u64 0)) (u64 wait) 0 0))
+      (let rc (syscall6 426 r.fd left (select wait n NoMinimum) (u64 wait) 0 0))
       (when (!= rc 0xfffffffffffffffc)
         (assert (or wait (> rc 0)))
         (assert (<= rc left))
@@ -275,12 +353,19 @@
   (fn batch
     ((r (ref Ring)) (jobs (mut-slice UringJob)) (base u64) (data (mut-slice u8))) bool
     (uses linux (write r jobs data))
-    (bounds (stack 424) (steps 1976001))
+    (bounds (stack 424) (steps 1975966))
     (spec
-      (ensures (implies result (<= (len (old jobs)) 8))))
+      (ensures
+        (implies result (<= (len (old jobs)) 8))
+        (implies result (!= (len (old jobs)) 0))
+        (implies result (!= (old base) 0))
+        (implies result (<= (old base) 4096))
+        (implies result (>= (len (old data)) 65536))))
 
     (let n (len jobs))
     (when (> n 8) (return false))
+    (when (or (== n 0) (== base 0) (> base 4096) (< (len data) 65536)) (return false))
+    (when (> n (- 4097 base)) (return false))
     (assert (valid-batch jobs))
     (let (mut ledger) (type Ledger))
     (let tail (at r.words r.sq-tail))
@@ -381,6 +466,7 @@
         (<= batches total)
         (>= width 1)
         (<= width 8)
+        (<= batches 4096)
         (<= validate total)
         (<= validate batches)
         (<= validate 4096))
@@ -391,7 +477,12 @@
     (let (mut p) (type (array u32 30)))
     (let fd (syscall2 425 8 (ptr (view-as u8 p))))
     (when (>= fd 0xfffffffffffff001) (return (sub64 0 fd)))
-    (assert (supported-ring (at p 0) (at p 1) (at p 5) (at p 16) (at p 25)))
+    (assert (== (& (at p 5) SingleMmap) SingleMmap))
+    (assert (supported-ring (at p 0) (at p 1) (at p 16) (at p 25)))
+    (assert (queue-header (at p 10) (at p 11) (at p 12)))
+    (assert (queue-header (at p 20) (at p 21) (at p 22)))
+    (assert
+      (separate-headers (at p 10) (at p 11) (at p 12) (at p 20) (at p 21) (at p 22)))
     (let a (syscall6 9 0 4096 3 1 fd 0))
     (let b (syscall6 9 0 4096 3 1 fd 0x10000000))
     (let ring (open-pages fd p a b))
