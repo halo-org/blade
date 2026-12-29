@@ -793,6 +793,159 @@
 
     unit)
 
+  (fn carousel-model ((data (mut-slice u32)) (mode u64) (result (mut-slice u32)))
+    (slice u8)
+    (uses (write data result))
+    (bounds (stack 4096) (steps 1048576))
+
+    (let start (u64 (at data 2)))
+    (let count (u64 (at data 3)))
+    (let strict (at data 4))
+    (let shift (at data 5))
+    (when (>= shift 32) (return "shift"))
+    (when (> (+ start count) 8) (return "bounds"))
+    (let (mut lo) (type u32 (at data 1)))
+    (let (mut hi) (type u32 (^ lo 0xffffffff)))
+    (for j 0 24
+      (when (< j (* count 3))
+        (let pos (% j count))
+        (let offset (select (== (/ j count) 1) (- count (+ 1 pos)) pos))
+        (let k (+ 6 (* 2 (+ start offset))))
+        (let key (at data k))
+        (let x (at data (+ k 1)))
+        (let tag (% key 4))
+        (let (mut a) (type u32 hi))
+        (let (mut b) (type u32 lo))
+        (when (== tag 1)
+          (set! a (<< x shift))
+          (set! b (>> (^ x hi) shift)))
+        (when (== tag 2)
+          (let byte (% x 256))
+          (set! a (+ lo byte))
+          (when (> byte 127) (set! a (- a 256)))
+          (set! b (- hi byte)))
+        (when (== tag 3)
+          (let divisor (/ key 16))
+          (when (== divisor 0) (return "zero"))
+          (set! a (/ lo divisor))
+          (set! b (- hi (* divisor (/ hi divisor)))))
+        (let left (^ lo b))
+        (let right (+ hi a))
+        (let (mut request) (type u32 (^ key left right)))
+        (when (== strict offset)
+          (when (!= tag 1) (return "tag"))
+          (set! request (+ request x)))
+        (let (mut fee) (type u32 (- request 23)))
+        (when (== (& key 4) 0)
+          (let calls (+ (at data 0) 1))
+          (let balance (+ request (^ key (at data 1))))
+          (set! (at data 0) calls)
+          (set! (at data 1) balance)
+          (when (!= (& key 8) 0)
+            (set! (at result 0) (^ calls (- balance calls)))
+            (return "ok"))
+          (set! fee (^ 0x40000001 (+ balance 7))))
+        (let delta (^ right fee))
+        (let word (+ x delta))
+        (set! (at data (+ k 1)) word)
+        (set! lo (+ left right (<< fee (lane-shift mode))))
+        (set! hi (^ left word delta))))
+
+    (set! (at result 0) (^ (- lo hi) (at data 0)))
+    "ok")
+
+  (fn carousel-input ((data (mut-slice u32)) (seed u64) (trial u64)) unit
+    (uses (write data))
+    (bounds (stack 4096) (steps 1048576))
+
+    (let slot (% seed 8))
+    (let index (+ 6 (* 2 slot)))
+    (set! (at data 2) 0)
+    (set! (at data 3) 8)
+    (set! (at data 4) 8)
+    (set! (at data 5) (% seed 32))
+    (for i 0 8
+      (let k (+ 6 (* 2 i)))
+      (set! (at data k) (| (& (at data k) 0xfffffff0) 16 (u32 (% (+ seed i) 4)))))
+
+    (when (== trial 1)
+      (set! (at data 4) slot)
+      (set! (at data index) (| (& (at data index) 0xfffffffc) 1)))
+    (when (and (>= trial 2) (<= trial 4))
+      (set! (at data index) (| (at data index) (u32 (* 4 (- trial 1))))))
+    (when (== trial 5)
+      (set! (at data 2) slot)
+      (set! (at data 3) (- 8 slot))
+      (for i 0 8
+        (set! (at data (+ 6 (* i 2))) 2)
+        (set! (at data (+ 7 (* i 2))) (+ 124 i))))
+    (when (== trial 6)
+      (set! (at data 2) 8)
+      (set! (at data 3) 0)
+      (set! (at data 6) 3))
+    (when (== trial 7)
+      (set! (at data 0) 0xffffffff)
+      (set! (at data 1) 0x80000000)
+      (set! (at data 6) 19)
+      (set! (at data 8) 35)
+      (set! (at data 10) 51)
+      (set! (at data 12) 0xfffffff3))
+    (when (== trial 8)
+      (set! (at data 4) 1)
+      (set! (at data 6) 8)
+      (set! (at data 8) 3))
+    (when (== trial 9) (set! (at data 3) slot))
+    (when (== trial 10)
+      (set! (at data 4) slot)
+      (set! (at data index) 2))
+    (when (== trial 11) (set! (at data index) 3))
+    (when (== trial 12) (set! (at data 2) 1))
+    (when (== trial 13) (set! (at data 2) 0xffffffff))
+    (when (>= trial 14)
+      (set! (at data 5) (select (== trial 14) 32 0xffffffff))
+      (set! (at data 6) 1))
+    unit)
+
+  (fn carousel-requests
+    ((s (ref Launch)) (totals (ref Totals)) (backend u64) (cmd (slice u8)) (mode u64))
+    unit
+    (uses linux (write s totals) (read cmd))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+
+    (let (mut header) (type (array u32 6)))
+    (set! (at header 0) 32768)
+    (set! (at header 1) 32776)
+    (set! (at header 2) 10)
+    (set! (at header 3) 88)
+    (set! (at header 4) 32768)
+    (set! (at header 5) 88)
+    (for i 0 640
+      (let trial (% i 16))
+      (let (mut data) (type (array u32 22)))
+      (fill (view-as u8 data) (+ i (* 65537 mode)))
+      (carousel-input data (/ i 16) trial)
+      (let packet (join (view-as u8 header) (view-as u8 data)))
+      (let (mut result) (type (array u32 1)))
+      (let outcome (carousel-model data mode result))
+      (let expected
+        (cond
+          (on (< trial 10) "ok")
+          (on (== trial 10) "tag")
+          (on (== trial 11) "zero")
+          (on (< trial 14) "bounds")
+          "shift"))
+      (need (same outcome expected) "carousel oracle")
+      (let output (if (< trial 10) (join (view-as u8 result) (view-as u8 data)) ""))
+      (run-request s totals backend cmd packet output (not (same outcome "bounds"))))
+
+    unit)
+
+  (fn forwarding ((name (slice u8))) bool
+    (uses (read name))
+    (bounds (stack 4096) (steps 1099511627776))
+
+    (or (same name "ratchet") (same name "conveyor") (same name "carousel")))
+
   (fn forwarding-modules ((s (ref Launch)) (src (slice u8)) (exports (slice u8))) unit
     (uses linux (write s) (read src exports))
     (bounds (stack 131072) (heap 8388608) (steps 1152921504606846976))
@@ -812,6 +965,9 @@
       (set! consumer
         (replacement consumer "(^ pad (>> (^ n pad) count))"
           "(u32 (>> (i32 n) count))")))
+    (when (same exports "(export run Meter Cell)")
+      (set! consumer (replacement consumer "(assert (< shift 32))" ""))
+      (set! consumer (replacement consumer "(- (^ (u32 x) 128) 128)" "(u32 (i8 x))")))
     (save (path s "@/native") (replacement consumer "(export run)" exports)))
 
   (fn kernel-requests
@@ -824,6 +980,7 @@
     (uses linux (write s totals) (read cmd name))
     (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
 
+    (when (same name "carousel") (return (carousel-requests s totals backend cmd mode)))
     (when (same name "ratchet") (return (ratchet-requests s totals backend cmd mode)))
     (when (same name "conveyor") (return (conveyor-requests s totals backend cmd mode)))
     (when (same name "lattice") (return (lattice-requests s totals backend cmd mode)))
@@ -890,10 +1047,7 @@
     (uses linux (write s totals) (read base k driver))
     (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
 
-    (let root
-      (select
-        (or (same k.name "conveyor") (same k.name "ratchet")) "test/blade/fuzz/"
-        "test/blade/negative/"))
+    (let root (select (forwarding k.name) "test/blade/fuzz/" "test/blade/negative/"))
     (let file (join root (join k.name ".cases")))
     (let (mut cases) (type Cursor (Cursor (load file))))
     (for i 0 k.controls
@@ -925,7 +1079,7 @@
     (bounds (stack 393216) (heap 536870912) (steps 18446744073709551615))
 
     (let suffix (join k.name ".blade"))
-    (let split (or (same k.name "conveyor") (same k.name "ratchet")))
+    (let split (forwarding k.name))
     (let kernel
       (join "test/blade/fuzz/" (select split (join k.name ".fixture") suffix)))
     (let driver (join "test/blade/fuzz/run_" suffix))
@@ -945,6 +1099,12 @@
         (let shift (join (number (lane-shift mode)) ")"))
         (set! src (replacement src "(<< n 1)" (join "(<< n " shift)))
         (set! src (replacement src "(>> n 1)" (join "(>> n " shift))))
+      (when (same k.name "carousel")
+        (let shift (join (number (lane-shift mode)) ")"))
+        (set! src (replacement src "(<< fee 1)" (join "(<< fee " shift)))
+        (when (>= mode 2)
+          (set! src (replacement src "(Share 31 u32)" "(Share 0xffffffff u32)"))
+          (set! src (replacement src "(Tilt 7 u32)" "(Tilt 0x80000001 u32)"))))
       (when (same k.name "ratchet")
         (let limit (number (<< (u64 1) mode)))
         (let mask (number (<< (u64 1) (lane-shift mode))))
@@ -976,6 +1136,13 @@
           (forwarding-modules s src k.exports))
         (body
           (save (path s "@/native") (replacement src "(export run)" k.exports))))
+      (when (same k.name "carousel")
+        (build-image s
+          (args "build/blade0 --internal-dev --nonfunc @/sender @/native" driver)
+          "@/program")
+        (verify-both s "@/program" 0)
+        (set! totals.verified (+ totals.verified 2))
+        (carousel-requests s totals 0 "@/program" mode))
       (for kind 0 4
         (let inputs
           (select split
@@ -1046,6 +1213,16 @@
         (== totals.rejected 1052)
         (== totals.traps (select with-v8 4464 3720)))
       "masked backedges and pair returns")
+    (kernel-checks s
+      (ref totals) node
+      (Kernel "carousel" "(export run Meter Cell)" 4 24))
+    (need
+      (and
+        (== totals.runs (select with-v8 19880 16844))
+        (== totals.verified 378)
+        (== totals.rejected 1196)
+        (== totals.traps (select with-v8 11184 9480)))
+      "bidirectional record loans and handler re-entry")
     (count-field "feature_samples=" totals.samples)
     (count-field "feature_runs=" totals.runs)
     (count-field "feature_verified=" totals.verified)

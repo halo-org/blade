@@ -1,0 +1,114 @@
+(module Carousel
+  (export run)
+  (import)
+
+  (checked-slices)
+
+  (effect Ticket
+    (op stamp ((key u32) (amount u32)) u32))
+
+  (fn charge ((code u32) (amount u32)) u32
+    (uses Ticket)
+    (bounds (stack 512) (steps 1024))
+
+    (^ (Ticket.stamp code amount) 0x40000001))
+
+  (struct Meter (open-record)
+    (calls u32)
+    (balance u32))
+
+  (struct Cell (open-record)
+    (key u32)
+    (word u32))
+
+  (enum Edit u32
+    (Carry 0)
+    (Tilt 7 u32)
+    (Byte 11 u8)
+    (Share 31 u32))
+
+  (fn classify ((key u32) (word u32)) Edit
+    (bounds (stack 256) (steps 512))
+
+    (let tag (& key 3))
+    (when (== tag 1) (return (Tilt word)))
+    (when (== tag 2) (return (Byte (u8 word))))
+    (when (== tag 3) (return (Share (>> key 4))))
+    (Carry))
+
+  (fn extend ((x u8)) u32
+    (bounds (stack 256) (steps 256))
+
+    (- (^ (u32 x) 128) 128))
+
+  (fn split ((op Edit) (prior Cell) (shift u32)) Cell
+    (bounds (stack 512) (steps 2048))
+
+    (let a prior.key)
+    (let b prior.word)
+    (match op
+      (case Carry (Cell b a))
+      (case (Tilt x) (Cell (<< x shift) (>> (^ x b) shift)))
+      (case (Byte n) (Cell (+ a (extend n)) (- b (u32 n))))
+      (case (Share d) (Cell (/ a d) (% b d)))))
+
+  (fn relay ((code u32) (amount u32)) u32
+    (uses Ticket)
+    (bounds (stack 1024) (steps 4096))
+
+    (handle (charge code amount)
+      (with Ticket
+        (op stamp ((key u32) (amount u32)) u32
+          (when (!= (& key 4) 0) (escape (- amount 23)))
+          (return (+ (Ticket.stamp key amount) 7))))))
+
+  (fn commit ((rows (mut-slice Cell)) (pos u32) (saved Cell) (parts Cell) (fee u32))
+    Cell
+    (uses (write rows))
+    (bounds (stack 1024) (steps 1024))
+
+    (let right (^ (+ saved.word parts.key) fee))
+    (let left (+ (^ saved.key parts.word) (<< fee 1)))
+    (set! (at rows pos word) (+ (at rows pos word) right))
+    (Cell left (^ right (at rows pos word))))
+
+  (fn walk ((rows (mut-slice Cell)) (strict u32) (shift u32) (seed u32)) u32
+    (uses Ticket (write rows))
+    (bounds (stack 4096) (steps 524288))
+
+    (let (mut state) (type Cell (Cell seed (^ seed 0xffffffff))))
+    (for lap 0 3
+      (for i 0 8
+        (when (< i (len rows))
+          (let (mut pos) (type u32 (u32 i)))
+          (when (== lap 1) (set! pos (- (len rows) (+ i 1))))
+          (let (key word) (at rows pos))
+          (let op (classify key word))
+          (let parts (split op state shift))
+          (let k (^ state.key parts.word))
+          (let w (+ state.word parts.key))
+          (let (mut amount) (type u32 (^ k w key)))
+          (when (== pos strict) (set! amount (+ amount (payload op Tilt))))
+          (let fee (relay key amount))
+          (let next (commit rows pos state parts fee))
+          (set! state (Cell (+ next.key w) (^ next.word k))))))
+
+    (- state.key state.word))
+
+  (fn run ((meter (mut-ref Meter)) (rows (mut-slice Cell))) u32
+    (uses (write meter rows))
+    (bounds (stack 8192) (steps 1048576))
+
+    (let (start count) (at rows 0))
+    (let (strict shift) (at rows 1))
+    (assert (< shift 32))
+    (let seed meter.balance)
+    (let result
+      (handle (walk (window (window rows 2 8) start count) strict shift seed)
+        (with Ticket (state meter)
+          (op stamp ((key u32) (amount u32)) u32
+            (set! meter.calls (+ meter.calls 1))
+            (set! meter.balance (+ (^ meter.balance key) amount))
+            (when (!= (& key 8) 0) (escape (- meter.balance meter.calls)))
+            (return meter.balance)))))
+    (^ result meter.calls)))
