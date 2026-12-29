@@ -229,6 +229,19 @@ def displacement_carries():
                     yield f'movb {seed},{reg}', f'{rex}mov {gas},{LOW[i]}'
 
 
+def lane_operands(disp, lane):
+    for j, base in enumerate(REGS):
+        seed, gas = f'[{base}{disp:+#x}]', f'[{base}{disp:+}]'
+        for i, reg in enumerate(REGS):
+            op = ALU[(lane + i + j) % len(ALU)]
+            yield f'{op} {reg},{seed}', f'{op} {reg},{gas}'
+            yield f'{op} {seed},{reg}', f'{op} {gas},{reg}'
+            yield f'test {seed},{reg}', f'test {reg},{gas}'
+            yield f'movb {reg},{seed}', f'movzx {reg},byte ptr {gas}'
+            rex = 'rex ' if i < 4 and j < 8 else ''
+            yield f'movb {seed},{reg}', f'{rex}mov {gas},{LOW[i]}'
+
+
 def displacement_lanes():
     # Walk the two interior bytes of disp32. Keep the low byte just
     # inside or outside the signed range, and a different nonzero high
@@ -239,16 +252,17 @@ def displacement_lanes():
             disp = abs(pattern) | (lane << shift)
             if pattern < 0:
                 disp = -disp
-            for j, base in enumerate(REGS):
-                seed, gas = f'[{base}{disp:+#x}]', f'[{base}{disp:+}]'
-                for i, reg in enumerate(REGS):
-                    op = ALU[(lane + i + j) % len(ALU)]
-                    yield f'{op} {reg},{seed}', f'{op} {reg},{gas}'
-                    yield f'{op} {seed},{reg}', f'{op} {gas},{reg}'
-                    yield f'test {seed},{reg}', f'test {reg},{gas}'
-                    yield f'movb {reg},{seed}', f'movzx {reg},byte ptr {gas}'
-                    rex = 'rex ' if i < 4 and j < 8 else ''
-                    yield f'movb {seed},{reg}', f'{rex}mov {gas},{LOW[i]}'
+            yield from lane_operands(disp, lane)
+
+
+def displacement_seams():
+    # Straddle a carry into the high word and a change in the low
+    # word's sign bit. Neither is a change of displacement width.
+    # A nonuniform high word makes accidental sign extension visible.
+    for high in (-0x6996, 0x6996):
+        for boundary in (0, 0x8000):
+            for delta in range(-128, 128):
+                yield from lane_operands((high << 16) + boundary + delta, delta)
 
 
 def displacement_signs():
@@ -571,6 +585,34 @@ def compare_links():
                 yield call, call
 
 
+def width_links():
+    # Bracket an ALU immediate with two labels. LEA and Jcc target
+    # opposite ends of the same immediate in a band of the other width.
+    # Vary the memory displacement independently and cross the register
+    # banks on CALL. Use TEST for RAX to avoid GAS's short accumulator form.
+    edges = (-129, -128, 127, 128)
+    jumps = 'jo jb jae je jne jbe ja js jns jl jge jle jg'.split()
+    for band, imm in enumerate(edges):
+        for i, reg in enumerate(REGS):
+            for j, base in enumerate(REGS):
+                n = 256 * band + 16 * i + j
+                other = n ^ 512
+                op = 'test' if i == 0 else 'sub'
+                yield f':imm_{n} {op} {reg},{imm:#x}', f'imm_{n}: {op} {reg},{imm}'
+                disp = edges[(i + j) % 4]
+                yield f':mem_{n} or [{base}{disp:+#x}],{reg}', f'mem_{n}: or [{base}{disp:+}],{reg}'
+                yield f'lea {reg},imm_{other}', f'lea {reg},[rip+imm_{other}]'
+                count = 16 * band + i
+                yield f'sar {base},{count:#x}', f'sar {base},{count}'
+                yield f'imul {reg},{base}', f'imul {reg},{base}'
+                jump = f'{jumps[n % len(jumps)]} mem_{other}'
+                yield jump, '{disp32} ' + jump
+                yield 'cqo', 'cqo'
+                yield f'idiv {base}', f'idiv {base}'
+                call = f'call imm_{n ^ 255}'
+                yield call, call
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -723,6 +765,10 @@ def outside_seed():
                 multiply = 'imul' if op == 'mul' else 'mul'
                 yield f'{divide} qword ptr {mem}'
                 yield f'{multiply} byte ptr {mem}'
+                yield f'cmovbe {reg},{mem}'
+                yield f'cmovp {narrow},{mem}'
+                yield f'shld {mem},{reg},{(i + j + k) % 64}'
+                yield f'sar qword ptr {mem},cl'
 
 
 def rejected(asm):
@@ -761,7 +807,11 @@ def rejected(asm):
                  f'cmovns {reg},byte ptr [r12+r13*4-129]', f'cmovle [{reg}],r10d',
                  f'shld word ptr [{reg}+r11],r9d,cl', f'shrd {reg},r12b,63',
                  f'imul {reg},byte ptr [rip+127],-129', f'mul qword ptr [{reg}+rsp*4]',
-                 f'div byte ptr [rip+{reg}*8]', f'jmp qword ptr [{reg}+r14*3]']
+                 f'div byte ptr [rip+{reg}*8]', f'jmp qword ptr [{reg}+r14*3]',
+                 f'cmovbe byte ptr [{reg}+r12*4],r15b', f'cmovge {reg},dword ptr [rip+127]',
+                 f'shld qword ptr [{reg}+r12*8],r13d,cl', f'shrd {reg},r10,bl',
+                 f'mul qword ptr [{reg}+r11*5]', f'idiv qword ptr [rip+r13*4+127]',
+                 f'imul {reg},word ptr [rip-128],7', f'call byte ptr [{reg}+r14*3]']
         for value in (-2**31 - 1, 2**31):
             cases.extend([f'mov r9,[{reg}{value:+}]', f'mov [{reg}{value:+}],r9'])
             cases.extend(f'{op} {reg},{value}' for op in (*ALU, 'test'))
@@ -802,6 +852,8 @@ def differential(asm):
     assert carries == 1024000, carries
     interior = cross_independent(asm, displacement_lanes())
     assert interior == 1310720, interior
+    seams = cross_independent(asm, displacement_seams())
+    assert seams == 1310720, seams
     signs = cross_independent(asm, displacement_signs())
     assert signs == 1310720, signs
     ends = cross_independent(asm, displacement_ends())
@@ -834,12 +886,14 @@ def differential(asm):
     assert links == 10240, links
     comparisons = cross_check(asm, compare_links())
     assert comparisons == 8192, comparisons
+    widths = cross_check(asm, width_links())
+    assert widths == 9216, widths
     relative = fixups + chains + nested + strided + shifts + arithmetic
-    relative += variable + products + quotients + links + comparisons
+    relative += variable + products + quotients + links + comparisons + widths
     unsupported, malformed = rejected(asm)
-    assert (unsupported, malformed) == (27984, 525)
+    assert (unsupported, malformed) == (31824, 581)
     total = len(batch) + 6 + extra + edges + disp8 + sib
-    total += alu + extreme + carries + interior + signs + ends + lanes + words + immediates
+    total += alu + extreme + carries + interior + seams + signs + ends + lanes + words + immediates
     print(f'GNU as: exact seed match, {total} instructions, '
           f'{relative} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
