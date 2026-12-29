@@ -645,15 +645,22 @@
     (set! c.fresh (| (<< id 32) off))
     (return unit))
 
+  (const PackedSlice u64 0x80000000)
+
   (fn pack ((c (ref Driver)) (id u64) (t u64)) u64
     (uses (write c))
     (bounds (stack 1064) (steps 4398046511104))
 
-    (let o c.out)
+    (let start c.out.used)
     (let off (reserve c 16))
-    (frame-op o 0x8948 5 off)
-    (frame-op o 0x8948 0x15 (+ off 8))
+    (frame-op c.out 0x8948 5 off)
+    (frame-op c.out 0x8948 0x15 (+ off 8))
     (result-slot c id off)
+    (when
+      (and c.tuned
+        (not c.effects)
+        (!= (kind c (next c (after-second c c.current))) Tok.Meta))
+      (set! c.held-word (| (<< c.out.used 32) PackedSlice (- c.out.used start))))
     (return (+ 0x300000 t)))
 
   (fn unpack ((c (ref Driver)) (id u64) (t u64) (push bool)) u64
@@ -663,6 +670,19 @@
     (let o c.out)
     (if (descriptor t)
       (body
+        (when
+          (and
+            (not push)
+            (not o.error)
+            (== (>> c.fresh 32) id)
+            (== (>> c.held-word 32) o.used)
+            (== (& c.held-word 0xffff0000) PackedSlice)
+            (== (u32 c.fresh) (- 0x100000000 c.frame)))
+          (set! o.used (- o.used (& c.held-word 65535)))
+          (set! c.frame (- c.frame 16))
+          (set! c.fresh 0)
+          (set! c.held-word 0)
+          (return (elem t)))
         (if push
           (body
             (le o 0x30ff0870ff 5))
@@ -3680,6 +3700,8 @@
     (when (and (< value (next c arm)) (== (next c value) (next c arm))) (return value))
     (return 0))
 
+  (const ChoiceCondition u64 2)
+
   (const ChoiceTypeOnly u64 16)
 
   (fn choice-arm ((c (ref Driver)) (arm u64) (r u64)) u64
@@ -3716,6 +3738,19 @@
     (when (or (== t 0) (> t 9) (and c.matches (!= slot.nominal 0))) (return 0))
     (when (== r ChoiceTypeOnly) (return t))
     (let src (>> slot.pos 32))
+    (when
+      (and
+        (== r ChoiceCondition)
+        (== t ValueType.Bool) c.tuned
+        (!= (kind c (next c (after-second c c.current))) Tok.Meta))
+      (if (== src 0)
+        (body
+          (byte o 0x80)
+          (offset o 0x3d slot.pos)
+          (byte o 0))
+        (body
+          (reg-op o 0x85 src src)))
+      (return t))
     (if (== src 0)
       (body
         (load-op o t)
@@ -3723,6 +3758,7 @@
         (le o slot.pos 4))
       (body
         (mov o r src)))
+    (when (== r ChoiceCondition) (le o 0xd285 2))
     (return t))
 
   (fn choice-tree ((c (ref Driver)) (a u64) (b u64)) u64
@@ -3749,10 +3785,11 @@
     (let o c.out)
     (let t (choice-arm c no 0))
     (when (or (== t 0) (!= (choice-arm c yes 1) t)) (return 0))
-    (when (!= (choice-arm c test 2) 1) (return 0))
-    (le o 0xc1450f48d285 6)
-    (when (or (!= (choice-arm c b 1) t) (!= (choice-arm c a 2) 1)) (return 0))
-    (le o 0xc1450f48d285 6)
+    (when (!= (choice-arm c test ChoiceCondition) 1) (return 0))
+    (le o 0xc1450f48 4)
+    (when (or (!= (choice-arm c b 1) t) (!= (choice-arm c a ChoiceCondition) 1))
+      (return 0))
+    (le o 0xc1450f48 4)
     (return t))
 
   (fn raw-item ((c (ref Driver)) (site u64) (ty u64)) u64
@@ -4325,13 +4362,25 @@
         (let result (local-call c id))
         (when (!= result 0) (return result)))
       (let (mut mask) (call-spills c id))
-      (when
-        (and
-          (!= mask 0)
+      (when (!= mask 0)
+        (let intrinsic (word c id))
+        (when
           (or
-            (!= (primitive (word c id)) 0)
-            (and (equal (word c id) "select") (== (find-decl c id) 0))))
-        (set! mask 0))
+            (!= (primitive intrinsic) 0)
+            (and
+              (or
+                (equal intrinsic "select")
+                (and
+                  (not c.effects)
+                  (== (machine-policy c c.current) 0)
+                  (or
+                    (equal intrinsic "argc")
+                    (equal intrinsic "argv")
+                    (equal intrinsic "ref-window")
+                    (equal intrinsic "window")
+                    (equal intrinsic "view-as"))))
+              (== (find-decl c id) 0)))
+          (set! mask 0)))
       (when (!= mask 0) (spill-call c mask))
       (let t (apply c id (next c id)))
       (when (!= mask 0) (preserve c.out mask true))
