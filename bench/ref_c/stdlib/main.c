@@ -217,5 +217,6 @@ int main(void) {
     bench_atoms();
     bench_settings();
     bench_derivations();
+    bench_emission();
     return fflush(stdout) != 0;
 }
