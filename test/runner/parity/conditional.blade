@@ -1,6 +1,6 @@
 (module ManifestCases
   (export conditional)
-  (import Process NativeTest Workspace BootFiles RunnerTree Fixtures)
+  (import Process NativeTest Workspace BootFiles RunnerTree Fixtures Trials)
 
   (const manifest (slice u8) "--manifest @/portable~example/platforms.blade")
 
@@ -690,9 +690,15 @@
 
     (return unit))
 
+  (const Simple u64 0)
+
+  (const Complement u64 1)
+
+  (const Gated u64 2)
+
   (fn product
     ((c (ref Fixture))
-      (nested bool)
+      (pattern u64)
       (round u64)
       (prefix (slice u8))
       (suffix (slice u8))) unit
@@ -709,9 +715,17 @@
       (let cpu (split (ref row) 124))
       (let mode (% (+ i round) 3))
       (let index (+ i (/ round 3)))
-      (let mask (select nested (% index 8) (+ 1 (% index 4))))
-      (let opts (select nested (select (< mask 4) mask (- 7 mask)) (- mask 1)))
       (let host (< i 4))
+      (let low (% index 4))
+      (let high (>= (% index 8) 4))
+      (let active (select host (or (== mode 1) (>= tune 2)) (!= tune 0)))
+      (let routed (select (and high active) (- 3 low) low))
+      (let mask
+        (select
+          (== pattern Simple)
+          (+ 1 low)
+          (select (== pattern Gated) (+ routed (select high 4 0)) (% index 8))))
+      (let opts (select (and (== pattern Complement) high) (- 3 low) low))
       (let tier
         (select host mode
           (select (< i 6) (u64 3) (select (== mode 1) (u64 1) (u64 4)))))
@@ -814,6 +828,29 @@
 
     (end-fields rows.data))
 
+  (fn unreachable ((c (ref Fixture))) unit
+    (uses linux (write c))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (let target (file c "platforms.blade"))
+    (let original (load target))
+    (let (mut faults) (Cursor (load "test/conditional/unreachable.cases")))
+    (while (> (len faults.data) 0)
+      (decreases (len faults.data))
+      (let (mut row) (Cursor (split (ref faults) 10)))
+      (let code (decimal (split (ref row) 124)))
+      (let reason (split (ref row) 124))
+      (let invalid (join "(or true (and false " (join row.data "))")))
+      (save target
+        (replacement original "\"cross.blade\" true" (args "\"cross.blade\"" invalid)))
+      (for i 0 9
+        (let selector (select (== i 8) "--all-rows" (join "--row r" (number i))))
+        (let args-text (args manifest selector))
+        (rejected-plan c (quoted (args "check" args-text)) code reason)
+        (rejected-plan c (quoted (args "audit --status" args-text)) code reason)))
+
+    (save target original))
+
   (fn products ((c (ref Fixture))) unit
     (uses linux (write c))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -830,16 +867,26 @@
       (replacement independent "\"record.blade\" (mode trace))"
         "\"record.blade\" (and (mode trace) (not (target arm64-linux))))"))
     (for round 0 12
-      (product c false round prefix tracing))
+      (product c Simple round prefix tracing))
 
     (selector-controls c)
     (need (and (== c.checks 5777) (== c.controls 1840)) "target selector product")
     (let core (window tracing 0 (find tracing "(source Options")))
     (let selectors (join core (load "test/conditional/deep.options")))
     (for round 0 24
-      (product c true round prefix selectors))
+      (product c Complement round prefix selectors))
 
     (inactive c)
+    (need (and (== c.checks 14441) (== c.controls 4416)) "nested selector product")
+    (let gate
+      "(and (flag avx2) (or (and (target x86_64-linux) (or (mode trace) (cpu bmi2))) (and (not (target x86_64-linux)) (or (cpu neon) (cpu simd128)))))")
+    (let routed
+      (join core (swap-all (load "test/conditional/gated.options") "$gate" gate 8)))
+    (for round 0 24
+      (product c Gated round prefix routed))
+
+    (inactive c)
+    (unreachable c)
     (save file-name original)
     (save matrix rows))
 
@@ -871,6 +918,6 @@
     (need (and (== c.checks 1589) (== c.controls 432)) "target and feature matrix")
     (set! c.dir (join dir "/"))
     (products c)
-    (need (and (== c.checks 14441) (== c.controls 4416)) "nested selector product")
+    (need (and (== c.checks 23105) (== c.controls 7748)) "gated selector product")
     (count-field "manifest_checks=" c.checks)
     (return (count-field "manifest_controls=" c.controls))))
