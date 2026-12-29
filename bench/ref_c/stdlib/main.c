@@ -267,5 +267,7 @@ int main(void) {
     bench_deadlines();
     bench_v6format();
     bench_querybytes();
+    bench_adlercuts();
+    bench_keyblocks();
     return fflush(stdout) != 0;
 }

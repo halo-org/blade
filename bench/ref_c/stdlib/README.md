@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,297 workloads in both Blade Dev and Release,
+The first command checks 1,329 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -133,6 +133,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [deadlines](deadlines.blade) | Clock saturation, backward advances and timer ordering at the last tick |
 | [v6format](v6format.blade) | IPv6 zero runs, compressed CIDR spelling, short output windows and prefix parsing |
 | [querybytes](querybytes.blade) | Percent-encoded query values, empty keys, split escapes and short destination retries |
+| [adlercuts](adlercuts.blade) | Adler-32 checkpoints, empty updates and resumption across word and half-buffer boundaries |
+| [keyblocks](keyblocks.blade) | PBKDF2-HMAC-SHA256 with binary inputs, salt padding transitions and partial output blocks |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -499,6 +501,17 @@ Each query ends its first value with a percent-encoded high byte. Both
 drivers check the field boundaries and include the whole destination
 after each decode. Two cuts inside the last escape and one short output
 must leave that destination unchanged before an exact-size retry.
+
+The Adler-32 inputs have seven high bytes for every varying byte. The
+C reference reduces both sums modulo 65521 after every byte. Blade
+pauses at a split near 2 KiB or at the last byte. The checksum covers
+both the state before and after an empty update and the final sum.
+
+PBKDF2 uses explicit byte lengths, including for inputs with a leading
+zero. The salt plus its four-byte block counter can cross the SHA-256
+padding boundary. Output lengths include one byte of the fourth block.
+The three iterations keep this a short test of public fixtures, not a
+recommendation for password storage.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
