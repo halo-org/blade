@@ -120,6 +120,25 @@ for (const tail of ['c2bf', 'df80', 'e0a080', 'ed9fbf', 'f0908080', 'f48fbfbf'])
     }
 }
 
+// Change one byte at a time without rewriting the full input or clearing
+// the previous result. Exercise transitions between valid and invalid
+// scalars at offsets where block readers may split the four bytes.
+for (const boundary of [16, 256, 4096, 32764]) {
+    const at = end - boundary - 3, out = at - width;
+    const data = Buffer.from(edge.memory.buffer);
+    data.fill(0x61, at);
+    Buffer.from('f0908080', 'hex').copy(data, end - 4);
+    for (const [offset, byte] of [[0, 0xf0], [1, 0x8f], [1, 0x90], [0, 0xf4],
+                                  [1, 0x8f], [2, 0x7f], [2, 0x80], [3, 0xc0],
+                                  [3, 0xbf], [0, 0xf5], [0, 0xf1]]) {
+        data[end - 4 + offset] = byte;
+        const expected = Buffer.from(data.subarray(src));
+        reference(data.subarray(at)).copy(expected, out - src);
+        assert.equal(edge.run(at, end - at, out), width);
+        assert.deepEqual(data.subarray(src), expected);
+    }
+}
+
 const input = Buffer.alloc(dst - src);
 for (;;) {
     const n = readSync(process.stdin.fd, input, 0, input.length);

@@ -139,6 +139,29 @@ for (const text of ['#0aF930', '#FACEdb', '#BAD!00', '#0012g7', '#AAABBB']) {
         simulate(prefix, src, dst, line, code);
     }
 }
+// Repair two bad digits in opposite orders in the same slot. A failed
+// request must not retain the previous first error or its output buffer.
+for (let i = 1; i <= 5; ++i) {
+    for (let j = i + 1; j <= 6; ++j) {
+        const src = bytes.length - 16, dst = src + 8;
+        const clean = Buffer.from('#Fa07bD\n');
+        clean.copy(bytes, src);
+        for (const [pos, value] of [[i, 0], [j, 255], [i, clean[i]], [j, clean[j]],
+                                    [j, 0], [i, 255], [j, clean[j]], [i, clean[i]]]) {
+            bytes[src + pos] = value;
+            const input = bytes.subarray(src, dst);
+            const line = Buffer.from(reference(input));
+            const status = Number(line[0] === 33);
+            const expected = Buffer.from(bytes.subarray(p));
+            line.copy(expected, dst - p);
+            assert.equal(run(src, input.length, dst), status);
+            assert.deepEqual(bytes.subarray(p), expected);
+            simulate(input, src, dst, line, status);
+            ++v8;
+        }
+    }
+}
+
 // Invalid ranges must trap before touching either input or output. The same
 // instance must still accept a line ending exactly at the memory boundary.
 let traps = 0;
