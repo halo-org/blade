@@ -102,6 +102,12 @@
 #include "paircost.h"
 #include "sharedruns.h"
 #include "hopcount.h"
+#include "dialgaps.h"
+#include "sumspans.h"
+#include "gridways.h"
+#include "ringlife.h"
+#include "movefront.h"
+#include "zigrows.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1476,6 +1482,60 @@ static void hopcount_cases(void) {
           "alternative paths");
 }
 
+static void dialgaps_cases(void) {
+    check(dialgaps_sample(1, 0, 64, 1) == UINT64_C(0x92801163b83a4dca),
+          "one marked tick spans the full dial");
+    check(dialgaps_sample(1, 0, 12, 16) == UINT64_C(0x6fc7bfd9f5a3c6dc),
+          "six gaps share the maximum");
+    check(dialgaps_sample(1, 17, 64, 128) == UINT64_C(0x8fde1d220f2d036e),
+          "wrap from the last tick to the first mark");
+}
+
+static void sumspans_cases(void) {
+    check(sumspans_sample(1, 0, 12, 0) == UINT64_C(0x10ab642ac44c0770),
+          "overlapping zero runs");
+    check(sumspans_sample(1, 0, 12, 13) == UINT64_C(0x257dd4ad5848ad36),
+          "target exceeds the total");
+    check(sumspans_sample(1, 41, 64, 7) == UINT64_C(0x7f81eee8b04ba942),
+          "multiple starts with the same prefix sum");
+}
+
+static void gridways_cases(void) {
+    check(gridways_sample(1, 0, 8, 0) == UINT64_C(0x4be774f10d76c946),
+          "3432 paths across an open grid");
+    check(gridways_sample(1, 3, 8, 8) == UINT64_C(0xbcd36f80a0142d91),
+          "no path past the second cell");
+    check(gridways_sample(1, 63, 1, 16) == UINT64_C(0x365000002e176),
+          "start and finish coincide");
+}
+
+static void ringlife_cases(void) {
+    check(ringlife_sample(1, 2, 7, 90) == UINT64_C(0x1eb6e0dc4fabbbbf),
+          "repeating states on a seven-cell ring");
+    check(ringlife_sample(1, 63, 63, 184) == UINT64_C(0xaf500bbfa61209da),
+          "conserved population of 32 cells");
+    check(ringlife_sample(1, 0, 3, 0) == UINT64_C(0xbf87ee6e86f9b33),
+          "all cells die after one step");
+}
+
+static void movefront_cases(void) {
+    check(movefront_sample(1, 0, 16, 3) == UINT64_C(0x28519ec415056e9),
+          "repeated access at the front");
+    check(movefront_sample(1, 1, 16, 64) == UINT64_C(0x617c91b3f25f003f),
+          "untouched suffix stays ordered");
+    check(movefront_sample(1, 31, 127, 1) == UINT64_C(0x4ba87155af2f817b),
+          "single symbol always at rank zero");
+}
+
+static void zigrows_cases(void) {
+    check(zigrows_sample(1, 0, 19, 11) == UINT64_C(0x4a58ccdf449a0b24),
+          "partial upward pass");
+    check(zigrows_sample(1, 63, 32, 2) == UINT64_C(0xf5a1aed1d4a86e86),
+          "alternating rows");
+    check(zigrows_sample(1, 7, 3, 11) == UINT64_C(0x5a6a8aae2295cf74),
+          "empty rows after a short input");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1595,4 +1655,10 @@ void test_kernels(void) {
     paircost_cases();
     sharedruns_cases();
     hopcount_cases();
+    dialgaps_cases();
+    sumspans_cases();
+    gridways_cases();
+    ringlife_cases();
+    movefront_cases();
+    zigrows_cases();
 }

@@ -327,5 +327,11 @@ int main(void) {
     bench_paircost();
     bench_sharedruns();
     bench_hopcount();
+    bench_dialgaps();
+    bench_sumspans();
+    bench_gridways();
+    bench_ringlife();
+    bench_movefront();
+    bench_zigrows();
     return fflush(stdout) != 0;
 }

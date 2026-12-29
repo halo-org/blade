@@ -170,6 +170,12 @@ void bench_squaremap(void);
 void bench_paircost(void);
 void bench_sharedruns(void);
 void bench_hopcount(void);
+void bench_dialgaps(void);
+void bench_sumspans(void);
+void bench_gridways(void);
+void bench_ringlife(void);
+void bench_movefront(void);
+void bench_zigrows(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,
