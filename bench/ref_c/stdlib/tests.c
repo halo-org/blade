@@ -8,6 +8,7 @@
 #include "draws.h"
 #include "sequences.h"
 #include "octets.h"
+#include "buffers.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -446,6 +447,22 @@ static void octets_cases(void) {
     check(!copy_bytes(dst, 2, TEXT("abc")) && dst[0] == 1, "short copy leaves output alone");
 }
 
+static void buffers_cases(void) {
+    uint8_t dst[8] = {0};
+    struct input in = {0};
+    check(refill(&in, TEXT("ab:c"), 4), "commit four");
+    struct chunk part = take_until(&in, dst, 3, ':');
+    check(part.stop == 0 && part.count == 3 && !memcmp(dst, "ab:", 3), "delimiter at limit");
+    check(!refill(&in, TEXT("x"), 1) && take_byte(&in) == 'c', "preserve unread bytes");
+    check(take_byte(&in) == 256 && take_until(&in, dst, 0, 0).stop == 1, "empty read");
+    size_t used = 0;
+    struct progress a = append_digits(dst, 3, &used, 12345, 0);
+    check(!a.complete && a.next == 3 && !memcmp(dst, "123", 3), "partial decimal");
+    check(!drain(dst, &used, 4) && used == 3 && drain(dst, &used, 2), "partial drain");
+    struct progress b = append_digits(dst, 3, &used, 12345, a.next);
+    check(b.complete && b.next == 5 && !memcmp(dst, "345", 3), "decimal resume");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -468,4 +485,5 @@ void test_kernels(void) {
     draws_cases();
     sequences_cases();
     octets_cases();
+    buffers_cases();
 }
