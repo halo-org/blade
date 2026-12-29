@@ -498,8 +498,13 @@
     (if (if (pair? t) (assq (car t) aggregates) #f)
       (begin (set! pc (store-le! (if (> pc limit) (grow 1) image) pc 0x5f 1))
         (copy-bytes (width t)))
-      (packed (lookup (width t) '((1 0x07885f 3) (2 0x0789665f 4)
-                                  (4 0x07895f 3) (8 0x0789485f 4))))))))
+      ; The byte and dword stores are common enough to emit directly.
+      ; Use width for the other sizes, including references.
+      (if (assq t '((u8) (bool) (i8)))
+        (set! pc (store-le! (if (> pc limit) (grow 3) image) pc 0x07885f 3))
+        (if (assq t '((u32) (i32) (f32)))
+          (set! pc (store-le! (if (> pc limit) (grow 3) image) pc 0x07895f 3))
+          (packed (lookup (width t) '((2 0x0789665f 4) (8 0x0789485f 4))))))))))
 ; Keep the signed displacement of the newest slot. Negate it only
 ; once, when patching the positive stack adjustment in the prologue.
 (define env nil) (define frame-offset 0) (define result-type 'unit)
@@ -703,10 +708,10 @@
 (define install (lambda (keys f) (each (lambda (key) (insert ops key f)) keys)))
 ; A sequence is unpacked into RAX=base and RDX=element count.
 (define unpack (lambda (t)
-  (if (= (head t) 'array) ; mov edx,count
+  (if (if (pair? t) (= (car t) 'array) (= t 'array)) ; mov edx,count
     (set! pc (store-le! (if (> pc limit) (grow 5) image) pc
       (+ 0xba (* (car (cdr (cdr t))) 256)) 5))
-    (if (slice? t)
+    (if (if (pair? t) (assq (car t) slices) #f)
       (set! pc (store-le! (if (> pc limit) (grow 7) image) pc 0x008b4808508b48 7))
       (fail "not an array or slice" t)))
   (car (cdr t))))
@@ -727,9 +732,13 @@
 (define push-sequence (lambda (t)
   (if (if (pair? t) (assq (car t) slices) #f) ; push [rax+8]; push [rax]
     (set! pc (store-le! (if (> pc limit) (grow 5) image) pc 0x30ff0870ff 5))
-    (if (if (= (head t) 'array) (small (third t)) #f)
-      (le (+ 0x50006a (* (third t) 256)) 3) ; push imm8; push rax
-      (begin (unpack t) (le 0x5052 2)))) (car (cdr t))))
+    (if (if (if (pair? t) (= (car t) 'array) (= t 'array))
+          (small (car (cdr (cdr t)))) #f)
+      (set! pc (store-le! (if (> pc limit) (grow 3) image) pc
+        (+ 0x50006a (* (car (cdr (cdr t))) 256)) 3)) ; push imm8; push rax
+      (begin (unpack t)
+        (set! pc (store-le! (if (> pc limit) (grow 2) image) pc 0x5052 2)))))
+  (car (cdr t))))
 ; RAX=index, RCX=base. Fold legal scales into LEA.
 (define emit-index (lambda (n op)
   (if op (set! pc (store-le! (if (> pc limit) (grow 4) image) pc (car (cdr op)) 4))
@@ -752,7 +761,21 @@
       (if (assq i builtins) #f (named-value i #f index-int (vector-ref splits (symbol-slot i)))))
     (if (number? i) (if (< i 0) #f (if (< i 128) i #f)) #f))))
 (define bounds-test "\x48\x39\xd0\x0f\x83\x00\x00\x00\x00")
-(define index-from (lambda (t i operand)
+; A scalar read can use [rcx+rax*width] after the bounds check. Keep
+; address-taking, field selection and aggregate reads on the general path.
+(define indexed-loads '((u8 0x0104b60f 4) (bool 0x0104b60f 4) (u16 0x4104b70f 4)
+  (u32 0x81048b 3) (u64 0xc1048b48 4) (i64 0xc1048b48 4)))
+(define read-indexed (lambda (t op)
+  (if op
+    (begin (set! op (cdr op))
+      (set! pc (store-le! (if (> pc limit) (grow (car (cdr op))) image) pc
+        (car op) (car (cdr op)))))
+    (begin (indexed (width t)) (load t))) t))
+; Keep the full form for field diagnostics. Start with the base expression
+; in t and replace it with the sequence type, then the element type.
+(define indexed-place (lambda (x value t i operand)
+  (set! t (if (if operand (symbol? t) #f) (identifier t 'index (assq t env)) (expr t)))
+  (if (if (pair? t) (assq (car t) references) #f) (set! t (car (cdr t))) nil)
   (if operand
     (begin
       ; Capture the slice directly in RCX and RDX. Simple indices only use RAX.
@@ -761,35 +784,31 @@
           (set! pc (store-le! (if (> pc limit) (grow 7) image) pc 0x08508b48088b48 7))
           (begin (unpack t) ; mov rcx,rax
             (set! pc (store-le! (if (> pc limit) (grow 3) image) pc 0xc18948 3)))))
-      (if (pair? operand) (untag (identifier i 'u64 operand)) (literal operand)))
+      ; A word index can use its slot directly. As in identifier, honor
+      ; builtin spellings and reuse a live value in RAX.
+      (if (pair? operand)
+        (if (if (= (car (cdr operand)) 'u64)
+              (if builtin-local (not (assq i builtins)) #t) #f)
+          (if (if (= pc held) (= held-offset (cdr (cdr operand))) #f) nil
+            (offset 0x458b48 (cdr (cdr operand))))
+          (untag (identifier i 'u64 operand)))
+        (literal operand)))
     (begin (push-sequence t) (spilled-as bounds-site 'u64 i) ; pop rcx; pop rdx
       (set! pc (store-le! (if (> pc limit) (grow 2) image) pc 0x5a59 2))))
   ; cmp rax,rdx and jae. The old JAE starts six bytes before its
   ; recorded end. The short form ends five bytes past the current PC.
-  (if (nearby bounds-site 117)
+  (if (if (if bounds-site (<= (- pc (car bounds-site)) 117) #f)
+        (if (null? pending) #t (< (car pending) (car bounds-site))) #f)
     (set! pc (store-le! (if (> pc limit) (grow 5) image) pc
       (+ 0x73d03948 (* (- (car bounds-site) (+ pc 11)) 0x100000000)) 5))
     (begin
       (set! pc (bytes-copy! (if (> pc code-limit) (grow (length bounds-test)) image)
         pc bounds-test))
       (set! calls (cons pc (cons trap-target calls))) (set! bounds-site calls)))
-  (car (cdr t))))
-; A scalar read can use [rcx+rax*width] after the bounds check. Keep
-; address-taking, field selection and aggregate reads on the general path.
-(define indexed-loads '((u8 0x0104b60f 4) (bool 0x0104b60f 4) (u16 0x4104b70f 4)
-  (u32 0x81048b 3) (u64 0xc1048b48 4) (i64 0xc1048b48 4)))
-(define read-indexed (lambda (t op)
-  (if op (packed (cdr op)) (begin (indexed (width t)) (load t))) t))
-(define select-indexed (lambda (x value t)
+  (set! t (car (cdr t)))
   (if (null? (cdr (cdr (cdr x))))
     (if value (read-indexed t (assq t indexed-loads)) (begin (indexed (width t)) t))
     (begin (indexed (width t)) (field-at x value t (car (cdr (cdr (cdr x)))))))))
-(define index-from-place (lambda (x i operand)
-  (set! x (if (if operand (symbol? x) #f) (identifier x 'index (assq x env)) (expr x)))
-  (index-from (if (if (pair? x) (assq (car x) references) #f) (car (cdr x)) x) i operand)))
-(define indexed-place (lambda (x value)
-  (select-indexed x value (index-from-place (car (cdr x)) (car (cdr (cdr x)))
-    (index-operand (car (cdr (cdr x))) #f)))))
 ; Each split slot holds zero or (symbol module tag base member . field).
 ; Tag is initially unknown (#f), then field, enum or a small immediate.
 ; Field holds at most one (record-type field-type . offset).
@@ -822,13 +841,17 @@
       (member-address b (assq (car (cdr b)) env))))))
 (define address (lambda (x)
   (if (symbol? x) (field-address x (vector-ref splits (symbol-slot x)))
-    (if (= (car x) 'at) (indexed-place x #f) (fail "not assignable" x)))))
+    (if (= (car x) 'at)
+      (indexed-place x #f (car (cdr x)) (car (cdr (cdr x)))
+        (index-operand (car (cdr (cdr x))) #f))
+      (fail "not assignable" x)))))
 ; Pass window operands as arguments instead of capturing the caller's
 ; locals in nested let frames. Preserve the order of emitted operations.
 ; Descriptor constructs a fresh type. A read-only view can reuse it.
 (define view-type (lambda (base elem)
   (set! elem (descriptor elem))
-  (if (= (head base) 'slice) (set-car! elem 'slice) nil) elem))
+  (if (if (pair? base) (= (car base) 'slice) (= base 'slice))
+    (set-car! elem 'slice) nil) elem))
 (define window-code (lambda (xs base elem)
   (spilled-as bounds-site 'u64 (car xs))
   (set! pc (store-le! (if (> pc limit) (grow 1) image) pc 0x50 1))
@@ -994,7 +1017,10 @@
     (le 0xf1f748d231 5))
   (if (= op '%) (le 0xd08948 3) nil)))
 (define arithmetic (lambda (op t a)
-  (if a (packed (cdr a))
+  (if a
+    (begin (set! a (cdr a))
+      (set! pc (store-le! (if (> pc limit) (grow (car (cdr a))) image) pc
+        (car a) (car (cdr a)))))
     (if (assq op '((/) (%))) (divide op t)
       (begin
         ; Compare RCX with the bit width before shifting by CL.
@@ -1099,7 +1125,8 @@
       (if t nil
         (begin
           (set! pc (store-le! (if (> pc limit) (grow 1) image) pc 0x50 1))
-          (set! t (untag (spilled b)))
+          ; Evaluate the scalar with its own guard site while RAX is saved.
+          (set! t (unspill bounds-site (begin (set! bounds-site #f) (scalar b))))
           (if op
             (if (assq op '((+) (*) (&) (|) (^)))
               (set! pc (store-le! (if (> pc limit) (grow 1) image) pc 0x59 1))
@@ -1404,10 +1431,14 @@
   (if (null? (rest2 x)) nil (fail "bad not arity" x))
   (test (expr (second x))) (flag 0x94)))
 (install '(ref mut-ref) (lambda (x) (pair 'ref (address (second x)))))
-(install '(at) (lambda (x) (indexed-place x #t)))
+(install '(at) (lambda (x)
+  (indexed-place x #t (car (cdr x)) (car (cdr (cdr x)))
+    (index-operand (car (cdr (cdr x))) #f))))
 (define emit-length (lambda (t)
-  (if (slice? t) (set! pc (store-le! (if (> pc limit) (grow 4) image) pc 0x08408b48 4))
-    (if (= (head t) 'array) (literal (third t)) (fail "not an array or slice" t))) 'u64))
+  (if (if (pair? t) (assq (car t) slices) #f)
+    (set! pc (store-le! (if (> pc limit) (grow 4) image) pc 0x08408b48 4))
+    (if (if (pair? t) (= (car t) 'array) (= t 'array))
+      (literal (car (cdr (cdr t)))) (fail "not an array or slice" t))) 'u64))
 (define length-value (lambda (x)
   (set! x (if (symbol? x) (identifier x 'len (assq x env)) (expr x)))
   (if (= x 'len) 'u64 (emit-length x))))
@@ -1594,7 +1625,9 @@
 (stmt 'while (lambda (x)
   (set! held #f) (while-body x pc (branch-on (car (cdr x)) #f))))
 (define save-bound (lambda (x)
-  (typed 'u64 x) (offset 0x458948 (reserve 8)) frame-offset))
+  (typed 'u64 x) (set! frame-offset (- frame-offset 8))
+  (if (< frame-offset -2147483647) (error "frame too large") nil)
+  (offset 0x458948 frame-offset) frame-offset))
 ; Keep the original slot reservation even when the limit fits in the
 ; compare. Negative displacements denote bounds evaluated once at entry.
 (define loop-bound (lambda (x)
