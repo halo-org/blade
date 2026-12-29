@@ -66,6 +66,8 @@
 #include "sxoffsets.h"
 #include "intties.h"
 #include "drawlimits.h"
+#include "leasehits.h"
+#include "activetags.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1182,6 +1184,20 @@ static void drawlimits_cases(void) {
           "narrow interval across zero");
 }
 
+static void leasehits_cases(void) {
+    check(leasehits_sample(1, 0, 3, 0) == UINT64_C(0x31f16dff9a954d66),
+          "all keys fit in three pages");
+    check(leasehits_sample(1, 63, 64, 17) == UINT64_C(0xf91592f4cc7c7fa7),
+          "reuse after filling every page");
+}
+
+static void activetags_cases(void) {
+    check(activetags_sample(1, 0, 1, 1) == UINT64_C(0xc255f0046856d401),
+          "ready again at the next tick");
+    check(activetags_sample(1, 51, 64, 64) == UINT64_C(0xc13ffc425323ff63),
+          "holds across all four delay classes");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1265,4 +1281,6 @@ void test_kernels(void) {
     sxoffsets_cases();
     intties_cases();
     drawlimits_cases();
+    leasehits_cases();
+    activetags_cases();
 }
