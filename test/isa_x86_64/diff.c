@@ -11,9 +11,11 @@
 #include <unistd.h>
 
 _Static_assert(offsetof(Cpu, rip) == 128 && offsetof(Cpu, rflags) == 136 &&
-               offsetof(Cpu, ymm) == 144 && offsetof(Cpu, mxcsr) == 656,
+               offsetof(Cpu, ymm) == 144 && offsetof(Cpu, mxcsr) == 656 &&
+               offsetof(Cpu, k) == 660 && offsetof(Cpu, upper) == 680,
                "native.S layout");
 Cpu initial, actual;
+uint8_t extended_state;
 extern uint8_t arena[2 * PAGE], snapshot[];
 extern void run_native(void);
 static X86 x;
@@ -63,8 +65,8 @@ static void inputs(uint8_t data[PAGE])
 }
 
 typedef struct {
-    uint8_t code[128];
-    uint8_t expected[128]; /* op+1 at instruction starts, zero elsewhere */
+    uint8_t code[320]; /* Includes room for all eight prefix-search groups. */
+    uint8_t expected[320]; /* op+1 at instruction starts, zero elsewhere */
     unsigned n;
 } Sequence;
 
@@ -268,6 +270,9 @@ static void compare(unsigned index, Sequence *s)
             }
         }
     }
+    if (extended_state && (memcmp(actual.k, c->k, sizeof c->k) ||
+                           memcmp(actual.upper, c->upper, sizeof c->upper)))
+        fail(index, s, "mask or upper ZMM");
     if (actual.rip != c->rip) fail(index, s, "rip");
     if ((actual.rflags ^ c->rflags) & ~(uint64_t)(STATUS & ~x.defined)) {
         fprintf(stderr, "flags model=%lx cpu=%lx defined=%x\n", c->rflags,
@@ -322,7 +327,7 @@ static void operands(unsigned index, Sequence *s, const uint8_t *data)
     }
 }
 
-static int check(unsigned index, Sequence *s, const uint8_t *data)
+static int replay(unsigned index, Sequence *s, const uint8_t *data, int native)
 {
     size_t start = sizeof memory - s->n;
     initial.rip = (uintptr_t)arena + start;
@@ -341,10 +346,17 @@ static int check(unsigned index, Sequence *s, const uint8_t *data)
         if (s->expected[off] != op + 1) fail(index, s, "decoded mnemonic");
         ++coverage[op];
     }
-    run_native();
-    compare(index, s);
-    operands(index, s, data);
+    if (native) {
+        run_native();
+        compare(index, s);
+        operands(index, s, data);
+    }
     return x.defined == STATUS;
+}
+
+static int check(unsigned index, Sequence *s, const uint8_t *data)
+{
+    return replay(index, s, data, 1);
 }
 
 /* R13 needs a displacement even for +0; R12 is a real SIB index only
@@ -547,6 +559,314 @@ static void fixed_cases(uint64_t base)
     }
 }
 
+/* Exercise the BMI2 target independently of the compiler's usual CL
+   shifts. No flags change, and 32-bit results clear the high half. */
+static void shift_edges(int native)
+{
+    const uint8_t data[PAGE] = {0x80,0xab,0xcd,0xef};
+    initial.gpr[RAX] = (uintptr_t)arena;
+    initial.gpr[R13] = UINT64_C(0x8123456789abcdef);
+    for (unsigned w = 32; w <= 64; w *= 2) {
+        uint64_t mask = UINT64_MAX >> (64 - w), v = initial.gpr[R13] & mask;
+        for (unsigned count = 0; count < 256; ++count) {
+            Sequence seq = {0}, *s = &seq;
+            XCode out = x_init(s->code, sizeof s->code, NULL, 0), *c = &out;
+            initial.gpr[R10] = count;
+            PUT(SHLX, x_bmi_shift(c, X_SHL, w, X_R15, xr(X_R13), X_R10));
+            PUT(SHRX, x_bmi_shift(c, X_SHR, w, X_R8, xr(X_R13), X_R10));
+            PUT(SARX, x_bmi_shift(c, X_SAR, w, X_DI, xr(X_R13), X_R10));
+            s->n = c->n;
+            unsigned n = count % w;
+            if (!replay(0, s, data, native) ||
+                x.cpu.gpr[R15] != ((v << n) & mask) || x.cpu.gpr[R8] != v >> n ||
+                x.cpu.gpr[RDI] != (mask ^ ((mask ^ v) >> n)) || x.cpu.rflags != initial.rflags)
+                fail(count, s, "BMI2 shift");
+        }
+    }
+    /* be32, then the packed subtract forms emitted by x64.simd. The
+       three-byte VEX is intentional even with a low final operand. */
+    Sequence seq = {
+        .code = {0x8b,0, 0x0f,0xc8, 0x66,0x45,0x0f,0xfa,0xc1, 0xc4,0x61,0x0d,0xfa,0xff},
+        .expected = {[0] = MOV + 1, [2] = BSWAP + 1, [4] = PSUBD + 1, [9] = VPSUBD + 1},
+        .n = 14
+    };
+    for (unsigned i = 0; i < 16; ++i)
+        for (unsigned j = 0; j < 8; ++j) initial.ymm[i].d[j] = (i + 1) * (j + 17);
+    if (!check(0, &seq, data) || actual.gpr[RAX] != 0x80abcdef) fail(0, &seq, "be32");
+    for (unsigned i = 0; i < 8; ++i)
+        if (actual.ymm[15].d[i] != 7 * (i + 17) ||
+            actual.ymm[8].d[i] != (i < 4 ? 0u - (i + 17) : 9 * (i + 17)))
+            fail(i, &seq, "packed subtraction");
+}
+
+/* Signed dividend setup and the cyclic-copy fast path in direct.blade. */
+static unsigned scalar_paths(uint64_t base)
+{
+    static const int64_t edge[] = {
+        INT64_MIN, INT32_MIN - INT64_C(1), INT32_MIN, -129, -128, -1, 0, 1, 127,
+        128, INT32_MAX, INT32_MAX + INT64_C(1), UINT32_MAX, INT64_MAX
+    };
+    uint8_t data[PAGE], want[PAGE];
+    for (unsigned i = 0; i < PAGE; ++i) data[i] = i;
+    unsigned tested = 0;
+    for (unsigned i = 0; i < LENGTH(edge); ++i) {
+        int64_t a = edge[i];
+        for (int divisor = -3; divisor <= 3; ++divisor) {
+            if (!divisor || (divisor == -1 && a == INT64_MIN)) continue;
+            Sequence seq = {0}, *s = &seq;
+            XCode out = x_init(s->code, sizeof s->code, NULL, 0), *c = &out;
+            initial.gpr[RAX] = divisor;
+            PUT(MOV, x_imm(c, X_MOV, 64, xr(X_CX), a));
+            if (c->n != (a < INT32_MIN || a > INT32_MAX ? 10u : 7u))
+                fail(i, s, "sign-extended MOV size");
+            PUT(XCHG, x_put(c, 0x9148, 2));
+            PUT(CDQ, x_simple(c, X_CQO));
+            PUT(IDIV, x_unary(c, X_IDIV, 64, xr(X_CX)));
+            s->n = c->n;
+            if (check(0, s, data) || actual.gpr[RAX] != (uint64_t)(a / divisor) ||
+                actual.gpr[RDX] != (uint64_t)(a % divisor)) fail(i, s, "signed division");
+            define_flags(s);
+            if (!check(0, s, data)) fail(i, s, "division flags");
+            ++tested;
+        }
+    }
+    for (unsigned n = 0; n <= 65; ++n) {
+        for (unsigned mode = 0; mode < 3; ++mode) {
+            Sequence seq = {0}, *s = &seq;
+            XCode out = x_init(s->code, sizeof s->code, NULL, 0), *c = &out;
+            unsigned src = 128, dst = mode ? 131 : 125;
+            initial.gpr[RSI] = base + src;
+            initial.gpr[RDI] = base + dst;
+            initial.gpr[RCX] = n;
+            initial.gpr[RAX] = 0x123456ab;
+            memcpy(want, data, PAGE);
+            for (unsigned j = 0; j < n; ++j) want[dst + j] = mode == 2 ? 0xab : want[src + j];
+            PUT(mode == 2 ? STOSB : MOVSB, x_simple(c, mode == 2 ? X_STOSB : X_MOVSB));
+            s->n = c->n;
+            if (!check(0, s, data) || actual.gpr[RCX] || actual.gpr[RDI] != base + dst + n ||
+                actual.gpr[RSI] != base + src + (mode == 2 ? 0 : n) || memcmp(arena, want, PAGE))
+                fail(n, s, "byte copy or fill");
+            ++tested;
+        }
+    }
+    return tested;
+}
+
+/* first-ge-code reverses unsigned order with XOR 0x7fffffff. Overlap the
+   last four keys for nonmultiples of four, then clamp by the live count. */
+static unsigned prefix_search(uint64_t base)
+{
+    static const uint32_t keys[] = {0, 1, INT32_MAX, 0x80000000, UINT32_MAX};
+    uint8_t data[PAGE] = {0};
+    initial.gpr[RSI] = base;
+    unsigned tested = 0;
+    for (unsigned cap = 4; cap <= 30; ++cap) {
+        Sequence seq = {0}, *s = &seq;
+        XCode out = x_init(s->code, sizeof s->code, NULL, 0), *c = &out;
+        PUT(MOV, x_alu(c, X_MOV, 32, X_DI, xm(X_SI, 96), 0));
+        PUT(XOR, x_imm(c, X_XOR, 32, xr(X_CX), INT32_MAX));
+        PUT(MOVD, x_movd(c, 0, 32, 0, xr(X_CX), 0));
+        PUT(PSHUFD, x_vec(c, XV_PSHUFD, 0, 0, 0, xr(0), 0));
+        PUT(PCMPEQD, x_vec(c, XV_PCMPEQD, 0, 1, 1, xr(1), 0));
+        PUT(PSRLD, x_vshift(c, XV_PSRLD, 0, 1, 1, 1));
+        PUT(MOV, x_imm(c, X_MOV, 32, xr(X_AX), 1u << cap));
+        for (unsigned i = 0; i < cap; i += 4) {
+            unsigned from = i + 4 > cap ? cap - 4 : i;
+            PUT(MOVDQU, x_vec(c, XV_MOVDQU, 0, 2, 0, xm(X_SI, 112 + 4 * from), 0));
+            PUT(PXOR, x_vec(c, XV_PXOR, 0, 2, 2, xr(1), 0));
+            PUT(PCMPGTD, x_vec(c, XV_PCMPGTD, 0, 2, 2, xr(0), 0));
+            PUT(MOVMSKPS, x_vec(c, XV_MOVMSKPS, 0, X_DX, 0, xr(2), 0));
+            if (from) PUT(SHL, x_shift(c, X_SHL, 32, xr(X_DX), from));
+            PUT(OR, x_alu(c, X_OR, 32, X_DX, xr(X_AX), 1));
+        }
+        PUT(NOT, x_unary(c, X_NOT, 32, xr(X_AX)));
+        PUT(BSF, x_form(c, 0x1bc, 32, X_AX, 32, xr(X_AX), -1, 0, 0));
+        PUT(CMP, x_alu(c, X_CMP, 32, X_DI, xr(X_AX), 1));
+        PUT(CMOVCC, x_cmov(c, X_A, 32, X_AX, xr(X_DI)));
+        PUT(CMP, x_imm(c, X_CMP, 32, xr(X_AX), cap));
+        s->n = c->n;
+        for (unsigned k = 0; k < LENGTH(keys); ++k) {
+            initial.gpr[RCX] = keys[k];
+            for (unsigned at = 0; at <= cap; ++at) {
+                uint32_t count = at % 2 ? cap : cap - cap / 3;
+                memcpy(data + 96, &count, 4);
+                unsigned answer = count;
+                for (unsigned i = 0; i < cap; ++i) {
+                    uint32_t v = i < at ? 0 : i == at ? keys[k] : UINT32_MAX;
+                    if (i < answer && v >= keys[k]) answer = i;
+                    memcpy(data + 112 + i * 4, &v, 4);
+                }
+                if (!check(0, s, data) || actual.gpr[RAX] != answer)
+                    fail(tested, s, "prefix search");
+                ++tested;
+            }
+        }
+    }
+    return tested;
+}
+
+/* Two pairs of lane-local nibble tables, as in shuffle-loop. Branch over
+   the five literals so the broadcasts have negative RIP displacements. */
+static unsigned nibble_map(uint64_t base)
+{
+    uint8_t data[PAGE] = {0}, table[5][16];
+    for (unsigned i = 0; i < 16; ++i) {
+        table[0][i] = 15;
+        for (unsigned j = 1; j <= 4; ++j) table[j][i] = (i + 17 * j) * (j + 19);
+    }
+    for (unsigned i = 0; i < 256; ++i) data[i] = i;
+    initial.gpr[RSI] = base;
+    initial.gpr[RDI] = base + 513;
+    Sequence seq = {0}, *s = &seq;
+    XFix fix;
+    XLabel top = {0}, pool = {0};
+    XCode out = x_init(s->code, sizeof s->code, &fix, 1), *c = &out;
+    PUT(JMP, x_branch(c, X_JMP, &top, 0));
+    x_bind(c, &pool);
+    x_bytes(c, table, sizeof table);
+    x_bind(c, &top);
+    for (unsigned i = 0; i < 5; ++i)
+        PUT(VBROADCASTI128, x_vec(c, XV_VBROADCASTI128, 256, i, 0, xip(&pool, 16 * i), 0));
+    PUT(VMOVDQU, x_vec(c, XV_MOVDQU, 256, 5, 0, xs(X_SI, X_CX, 1, 0), 0));
+    PUT(VPSRLW, x_vshift(c, XV_PSRLW, 256, 6, 5, 4));
+    for (unsigned i = 5; i <= 6; ++i) PUT(VPAND, x_vec(c, XV_PAND, 256, i, i, xr(0), 0));
+    for (unsigned i = 0; i < 4; ++i)
+        PUT(VPSHUFB, x_vec(c, XV_VPSHUFB, 256, 7 + i, 1 + i, xr(5 + i % 2), 0));
+    PUT(VPAND, x_vec(c, XV_PAND, 256, 7, 7, xr(8), 0));
+    PUT(VPAND, x_vec(c, XV_PAND, 256, 9, 9, xr(10), 0));
+    PUT(VPOR, x_vec(c, XV_POR, 256, 7, 7, xr(9), 0));
+    PUT(VMOVDQU, x_vec(c, XV_MOVDQU_ST, 256, 7, 0, xs(X_DI, X_CX, 1, 0), 0));
+    PUT(ADD, x_imm(c, X_ADD, 32, xr(X_CX), 32));
+    if (!x_link(c)) abort();
+    s->n = c->n;
+    for (unsigned at = 0; at < 256; at += 32) {
+        initial.gpr[RCX] = at;
+        if (!check(0, s, data) || actual.gpr[RCX] != at + 32) fail(at, s, "lookup stride");
+        for (unsigned i = at; i < at + 32; ++i) {
+            unsigned lo = i % 16, hi = i / 16;
+            unsigned value = (table[1][lo] & table[2][hi]) | (table[3][lo] & table[4][hi]);
+            if (arena[513 + i] != value) fail(i, s, "nibble lookup");
+        }
+    }
+    return 8;
+}
+
+/* Unlike the broadcast tables, make the two lanes different. Include
+   zeroing controls, ignored control bits and saturating shift counts. */
+static void shuffle_controls(void)
+{
+    uint8_t data[PAGE] = {0};
+    for (unsigned i = 0; i < 32; ++i) initial.ymm[13].b[i] = i + 1;
+    for (unsigned vl = 128; vl <= 256; vl *= 2) {
+        for (unsigned count = 0; count < 256; ++count) {
+            Sequence seq = {0}, *s = &seq;
+            XCode out = x_init(s->code, sizeof s->code, NULL, 0), *c = &out;
+            memset(&initial.ymm[14], count, sizeof(Vector));
+            PUT(VPSHUFB, x_vec(c, XV_VPSHUFB, vl, 8, 13, xr(14), 0));
+            PUT(VPSRLW, x_vshift(c, XV_PSRLW, vl, 15, 13, count));
+            s->n = c->n;
+            Vector perm = {0}, shifted = {0};
+            for (unsigned i = 0; i < vl / 8; ++i)
+                if (count < 128) perm.b[i] = (i / 16) * 16 + count % 16 + 1;
+            for (unsigned i = 0; i < vl / 16; ++i)
+                if (count < 16) shifted.w[i] = ((2 * i + 2) * 256 + 2 * i + 1) >> count;
+            if (!check(0, s, data) || memcmp(&actual.ymm[8], &perm, sizeof perm) ||
+                memcmp(&actual.ymm[15], &shifted, sizeof shifted))
+                fail(count, s, "byte shuffle or packed shift");
+        }
+    }
+}
+
+/* Packed f32 product-loop. Exercise both high-register legacy operands
+   and the VEX memory multiplier, with unaligned sum slots on each path. */
+static void products(uint64_t base)
+{
+    uint8_t data[PAGE] = {0};
+    float answer[8];
+    for (unsigned i = 0; i < 8; ++i) {
+        float a = i + 1, b = 8 - i, sum = 0.5f;
+        memcpy(data + 1 + 4 * i, &a, 4);
+        memcpy(data + 67 + 4 * i, &b, 4);
+        memcpy(data + 129 + 4 * i, &sum, 4);
+        answer[i] = a * b + sum;
+    }
+    initial.gpr[RSI] = base + 1;
+    initial.gpr[RDI] = base + 67;
+    initial.gpr[RAX] = base + 129;
+    for (unsigned vl = 0; vl <= 256; vl += 128) {
+        Sequence seq = {0}, *s = &seq;
+        XCode out = x_init(s->code, sizeof s->code, NULL, 0), *c = &out;
+        for (unsigned off = 0; off < 32; off += vl == 256 ? 32 : 16) {
+            PUT(vl ? VMOVUPS : MOVUPS, x_vec(c, XV_MOVUPS, vl, 0, 0, xm(X_AX, off), 0));
+            PUT(vl ? VMOVUPS : MOVUPS, x_vec(c, XV_MOVUPS, vl, 8, 0, xm(X_SI, off), 0));
+            if (!vl) PUT(MOVUPS, x_vec(c, XV_MOVUPS, 0, 9, 0, xm(X_DI, off), 0));
+            PUT(vl ? VMULPS : MULPS, x_vec(c, XV_MULPS, vl, 8, 8, vl ? xm(X_DI, off) : xr(9), 0));
+            PUT(vl ? VADDPS : ADDPS, x_vec(c, XV_ADDPS, vl, 0, 0, xr(8), 0));
+            PUT(vl ? VMOVUPS : MOVUPS, x_vec(c, XV_MOVUPS_ST, vl, 0, 0, xm(X_AX, off), 0));
+        }
+        s->n = c->n;
+        if (!check(0, s, data) || memcmp(arena + 129, answer, 32)) fail(vl, s, "product");
+    }
+}
+
+/* All 256 comparison masks crossed with every tail length. Model and
+   oracle run even on AVX2-only hosts. A full vector uses KNOTW instead
+   of the tail's masked comparison and XOR with its live-lane mask. */
+static unsigned partition(uint64_t base, int native)
+{
+    uint8_t data[PAGE], want[PAGE];
+    uint64_t pivot = UINT64_C(1) << 63;
+    memset(data, 0xa5, PAGE);
+    memcpy(data + 16, &pivot, 8);
+    initial.gpr[RBP] = base;
+    initial.gpr[RSI] = base + 255;
+    initial.gpr[RDI] = base + 513;
+    initial.gpr[R9] = base + 191;
+    initial.gpr[R10] = base + 633;
+    initial.gpr[R12] = 3;
+    initial.gpr[R13] = base + 51;
+    unsigned tested = 0;
+    for (unsigned n = 0; n <= 8; ++n) {
+        Sequence seq = {0}, *s = &seq;
+        XCode out = x_init(s->code, sizeof s->code, NULL, 0), *c = &out;
+        int tail = n < 8;
+        unsigned z = n % 2 ? 15 : tail ? 3 : 2;
+        XRM input = z == 15 ? xs(X_R13, X_R12, 4, 128) : tail ? xm(X_R9, 0) : xm(X_SI, -64);
+        initial.gpr[RAX] = (1u << n) - 1;
+        PUT(VPBROADCASTQ, x_zmem(c, X_BROADCASTQ, 0, 0, xm(X_BP, 16)));
+        PUT(VMOVDQU64, x_zmem(c, X_LOADQ, z, 0, input));
+        if (tail) PUT(KMOVW, x_kword(c, X_TO_K, 3, 0, X_AX));
+        PUT(VPCMPUQ, x_cmplt_uq(c, 1, tail ? 3 : 0, z, 0));
+        if (tail) PUT(KXORW, x_kword(c, X_KXORW, 2, 3, 1));
+        else PUT(KNOTW, x_kword(c, X_KNOTW, 2, 0, 1));
+        PUT(KMOVW, x_kword(c, X_FROM_K, X_AX, 0, 1));
+        PUT(POPCNT, x_form(c, 0x9b8, 32, X_AX, 32, xr(X_AX), -1, 0, 0));
+        PUT(VPCOMPRESSQ, x_zmem(c, X_COMPRESSQ, z, 1, xm(X_DI, 0)));
+        PUT(VPCOMPRESSQ, x_zmem(c, X_COMPRESSQ, z, 2, xm(X_R10, 8)));
+        PUT(LEA, x_lea(c, 64, X_DI, xs(X_DI, X_AX, 8, 0)));
+        s->n = c->n;
+        for (unsigned bits = 0; bits < 256; ++bits) {
+            uint64_t lanes[8];
+            for (unsigned i = 0; i < 8; ++i) lanes[i] = (bits >> i) & 1 ? i : pivot + i;
+            memcpy(data + 191, lanes, sizeof lanes);
+            memcpy(want, data, PAGE);
+            unsigned left = 0, right = 0;
+            for (unsigned i = 0; i < n; ++i) {
+                unsigned dst = lanes[i] < pivot ? 513 + 8 * left++ : 641 + 8 * right++;
+                memcpy(want + dst, lanes + i, 8);
+            }
+            unsigned active = initial.gpr[RAX];
+            if (!replay(0, s, data, native) || x.cpu.gpr[RAX] != left ||
+                x.cpu.gpr[RDI] != base + 513 + 8 * left || x.cpu.k[1] != (bits & active) ||
+                x.cpu.k[2] != (tail ? active ^ (bits & active) : (uint16_t)~bits) ||
+                (x.cpu.rflags & STATUS) != (left ? 0u : ZF) || memcmp(memory, want, PAGE))
+                fail(tested, s, "partition");
+            ++tested;
+        }
+    }
+    return tested;
+}
+
 static void differential(unsigned count)
 {
     uint64_t base = (uintptr_t)arena;
@@ -556,10 +876,20 @@ static void differential(unsigned count)
     if (!x86_init(&x, base, sizeof memory, memory, pages, base)) abort();
     pages[0] = READ | WRITE;
     pages[1] = READ | EXEC;
+    extended_state = !!__builtin_cpu_supports("avx512f");
+    memset(initial.upper, 0x59, sizeof initial.upper);
+    memset(initial.k, 0xda, sizeof initial.k);
     fixed_cases(base);
     indexed_edges(base);
     unsigned carries = carry_edges();
     unsigned shuffles = shuffle_edges();
+    unsigned scalars = scalar_paths(base), searches = prefix_search(base);
+    int bmi2 = !!__builtin_cpu_supports("bmi2");
+    int avx512 = extended_state && __builtin_cpu_supports("popcnt");
+    unsigned maps = nibble_map(base), splits = partition(base, avx512);
+    products(base);
+    shuffle_controls();
+    shift_edges(bmi2);
     for (unsigned i = 0; i < count; ++i) {
         Sequence seq = {0};
         uint8_t data[PAGE];
@@ -581,6 +911,8 @@ static void differential(unsigned count)
         }
     }
     printf("fixed_carries=%u fixed_shuffles=%u\n", carries, shuffles);
+    printf("fixed_scalar=%u prefix_searches=%u nibble_maps=%u partitions=%u "
+           "native_avx512=%d native_bmi2=%d\n", scalars, searches, maps, splits, avx512, bmi2);
     printf("instructions_modeled=%u diff_sequences=%u diff_mismatches=%u\n",
            (unsigned)OP_COUNT, passed, mismatches);
 }

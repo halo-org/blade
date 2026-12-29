@@ -74,3 +74,36 @@ static uint32_t dot_impl(XCode *c, int avx) {
 }
 uint32_t dot_sse2(XCode *c) { return dot_impl(c, 0); }
 uint32_t dot_avx2(XCode *c) { return dot_impl(c, 1); }
+
+/* Relocate the same embedded slice under two branch layouts. R13 needs
+   an explicit +0 displacement and R12 needs the extended SIB index. */
+static uint32_t slice_impl(XCode *c, int compact) {
+    XLabel table = {0}, start = {0}, top = {0}, done = {0};
+    x_branch(c, X_JMP, &start, compact);
+    x_bind(c, &table);
+    x_put(c, 4, 4);
+    x_put(c, 1, 4);
+    x_put(c, INT32_MAX - 1, 4);
+    x_put(c, INT32_MAX, 4);
+    x_put(c, 0x80000000, 4);
+    x_bind(c, &start);
+    x_lea(c, 64, X_R13, xip(&table, 4));
+    x_alu(c, X_XOR, 32, X_R12, xr(X_R12), 0);
+    x_imm(c, X_MOV, 32, xr(X_R8), 0x80000000);
+    x_bind(c, &top);
+    x_alu(c, X_MOV, 32, X_AX, xs(X_R13, X_R12, 4, 0), 0);
+    x_alu(c, X_CMP, 32, X_AX, xr(X_R8), 0);
+    x_branch(c, X_AE, &done, compact);
+    x_unary(c, X_INC, 32, xr(X_R12));
+    x_alu(c, X_CMP, 32, X_R12, xip(&table, 0), 0);
+    x_branch(c, X_B, &top, compact);
+    x_bind(c, &done);
+    x_alu(c, X_MOV, 32, X_DI, xr(X_R12), 0);
+    /* The displacement base must include the trailing imm8. */
+    x_imm(c, X_CMP, 32, xip(&table, 0), 4);
+    x_cmov(c, X_NE, 32, X_DI, xr(X_R8));
+    exit_edi(c);
+    return x_elf_finish(c) ? c->n : 0;
+}
+uint32_t slice_near(XCode *c) { return slice_impl(c, 0); }
+uint32_t slice_short(XCode *c) { return slice_impl(c, 1); }

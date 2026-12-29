@@ -2,7 +2,7 @@
    Only the model sees malformed code. In particular, an ISA-valid change
    of register, width or branch target can still violate a Blade contract. */
 #include "model/x86.h"
-#include "enc/x64.h"
+#include "enc/simd.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -27,6 +27,8 @@ static void reset(void)
     x.defined = STATUS;
     for (unsigned i = 0; i < 16; ++i) r[i] = UINT64_C(0xa18bc930fedcba40) + i;
     r[RSP] = DATA + 96;
+    memset(x.cpu.upper, 0xb7, sizeof x.cpu.upper);
+    memset(x.cpu.k, 0xa3, sizeof x.cpu.k);
     memset(x.cpu.ymm, 0x5a, sizeof x.cpu.ymm);
     memset(data, 0xad, PAGE);
     memset(expected, 0xad, PAGE);
@@ -44,21 +46,30 @@ static int step(enum X86Op want, unsigned size, uint64_t target)
    an immediate or displacement. The second page has no execute permission. */
 static void boundary(const uint8_t *bytes, unsigned n)
 {
-    Cpu before = x.cpu;
-    for (unsigned k = 1; k < n; ++k) {
+    uint64_t pc = x.cpu.rip;
+    unsigned defined = x.defined;
+    uint8_t snapshot[PAGE];
+    memcpy(snapshot, data, PAGE);
+    for (unsigned k = 0; k < n; ++k) {
         memcpy(mem + PAGE - k, bytes, k);
         x.cpu.rip = DATA - k;
-        assert(x86_step(&x, NULL) == PAGE_FAULT && x.cpu.rip == DATA - k);
-        assert(!memcmp(r, before.gpr, sizeof before.gpr) && x.cpu.rflags == before.rflags);
+        Cpu before;
+        memcpy(&before, &x.cpu, sizeof before);
+        enum X86Op op = OP_COUNT;
+        assert(x86_step(&x, &op) == PAGE_FAULT && op == OP_COUNT);
+        assert(!memcmp(&x.cpu, &before, sizeof before) && x.defined == defined);
+        assert(!memcmp(snapshot, data, PAGE));
         ++controls;
     }
-    x.cpu = before;
+    x.cpu.rip = pc;
 }
 
 static int same_state(const Cpu *want)
 {
     return !memcmp(want->gpr, r, sizeof want->gpr) &&
            !memcmp(want->ymm, x.cpu.ymm, sizeof want->ymm) &&
+           !memcmp(want->upper, x.cpu.upper, sizeof want->upper) &&
+           !memcmp(want->k, x.cpu.k, sizeof want->k) &&
            want->mxcsr == x.cpu.mxcsr && !memcmp(data, expected, PAGE);
 }
 
@@ -618,6 +629,241 @@ static void strings(void)
     assert(x.cpu.rflags & ZF);
 }
 
+/* Pin actual instruction boundaries from codegen/compact_indices.blade.
+   Dev computes the address separately. Both release profiles fold it
+   into MOVZX. Neither may shorten or sign-extend the 128-element guard. */
+static void compact_guards(void)
+{
+    static const struct { unsigned pc, limit, separate; uint8_t code[17]; } forms[] = {
+        {0x179,127,1,{0x48,0x83,0xf9,0x7f, 0x0f,0x83,0x0a,0xff,0xff,0xff,
+                      0x48,0x8d,4,0x48, 0x0f,0xb7,0}},
+        {0x1af,127,0,{0x48,0x83,0xf9,0x7f, 0x0f,0x83,0xd4,0xfe,0xff,0xff,
+                      0x0f,0xb7,4,0x48}},
+        {0x1f7,128,0,{0x48,0x81,0xf9,0x80,0,0,0, 0x0f,0x83,0x89,0xfe,0xff,0xff,
+                      0x0f,0xb7,4,0x48}}
+    };
+    static const uint64_t edge[] = {0,1,126,127,128,UINT32_MAX,UINT64_C(1) << 32,UINT64_MAX};
+    for (unsigned i = 0; i < sizeof forms / sizeof *forms; ++i) {
+        unsigned pc = forms[i].pc, n = forms[i].limit;
+        uint8_t *p = mem + pc;
+        memcpy(p, forms[i].code, sizeof forms[i].code);
+        for (unsigned j = 0; j < sizeof edge / sizeof *edge; ++j) {
+            reset();
+            x.cpu.rip = BASE + pc;
+            r[RAX] = END - 2 * n;
+            r[RCX] = edge[j];
+            for (unsigned k = 0; k < n; ++k) {
+                data[PAGE - 2 * (n - k)] = expected[PAGE - 2 * (n - k)] = k;
+            }
+            Cpu want = x.cpu;
+            assert(step(CMP, n == 127 ? 4 : 7, 0));
+            assert(step(JCC, 6, edge[j] >= n ? TRAP : 0));
+            if (edge[j] < n) {
+                if (forms[i].separate) assert(step(LEA, 4, 0));
+                assert(step(MOVZX, forms[i].separate ? 3 : 4, 0));
+                want.gpr[RAX] = 0xad00 + edge[j];
+            }
+            assert(same_state(&want));
+            ++checks;
+        }
+        /* Equality is the first invalid element. JA would fall through. */
+        unsigned branch = n == 127 ? 4 : 7;
+        p[branch + 1] = 0x87;
+        x.cpu.rip = BASE + pc;
+        r[RCX] = n;
+        assert(step(CMP, branch, 0) && step(JCC, 6, 0) && x.cpu.rip != TRAP);
+        ++controls;
+    }
+}
+
+/* Test the entire REX.R/X/B cross product at the register-bank boundary.
+   LEA never dereferences its operand, so include the full disp32 extremes. */
+static void addressing(void)
+{
+    static const int bases[] = {X_NONE,X_SP,X_BP,X_DI,X_R8,X_R12,X_R13};
+    static const int indices[] = {X_NONE,X_DI,X_R8,X_R12};
+    static const int32_t offsets[] = {INT32_MIN,-129,-128,0,127,128,INT32_MAX};
+    uint8_t code[16];
+    for (unsigned dst = 0; dst < 16; ++dst)
+    for (unsigned b = 0; b < sizeof bases / sizeof *bases; ++b)
+    for (unsigned i = 0; i < sizeof indices / sizeof *indices; ++i)
+    for (unsigned d = 0; d < sizeof offsets / sizeof *offsets; ++d) {
+        int base = bases[b], index = indices[i], disp = offsets[d];
+        int scale = i ? 1 << (d % 4) : 1;
+        reset();
+        Cpu want = x.cpu;
+        want.gpr[dst] = (uint64_t)disp + (b ? r[base] : 0) + (i ? r[index] * scale : 0);
+        XCode out = x_init(code, sizeof code, NULL, 0);
+        x_lea(&out, 64, dst, xs(base, index, scale, disp));
+        unsigned sib = !b || i || base == X_SP || base == X_R12;
+        unsigned bytes = !b || disp < -128 || disp > 127 ? 4 :
+                         disp || base == X_BP || base == X_R13;
+        assert(!out.error && out.n == 3 + sib + bytes);
+        assert(code[0] == 0x48 + (dst >= 8) * 4 + (index >= 8) * 2 + (base >= 8));
+        one(code, out.n, LEA, want);
+    }
+}
+
+/* The compact frame operand replaces load then push. Conditional fresh
+   slice forwarding tests a byte slot directly and selects a full pointer. */
+static void frame_edges(void)
+{
+    static const int32_t edge[] = {INT32_MIN,-129,-128,-1,0,127,128,INT32_MAX};
+    uint8_t code[16];
+    for (unsigned i = 0; i < sizeof edge / sizeof *edge; ++i) {
+        reset();
+        int disp = edge[i], small = disp >= -128 && disp < 128;
+        XCode out = x_init(code, sizeof code, NULL, 0);
+        x_pushi(&out, disp);
+        assert(!out.error && out.n == (small ? 2u : 5u));
+        Cpu want = x.cpu;
+        want.gpr[RSP] -= 8;
+        uint64_t value = disp;
+        memcpy(expected + 88, &value, 8);
+        one(code, out.n, PUSH, want);
+
+        r[RBP] = (uint64_t)DATA + 512 - disp;
+        value = UINT64_C(0x80000000cafebeef);
+        memcpy(data + 512, &value, 8);
+        memcpy(expected + 512, &value, 8);
+        want = x.cpu;
+        want.gpr[RSP] -= 8;
+        memcpy(expected + 80, &value, 8);
+        out = x_init(code, sizeof code, NULL, 0);
+        x_stack(&out, 0, 64, xm(X_BP, disp));
+        assert(!out.error && out.n == (small ? 3u : 6u) && code[1] == (small ? 0x75 : 0xb5));
+        one(code, out.n, PUSH, want);
+        for (unsigned nonzero = 0; nonzero < 2; ++nonzero) {
+            r[RAX] = DATA + 1024;
+            r[RCX] = DATA + 2048;
+            data[512] = expected[512] = nonzero;
+            out = x_init(code, sizeof code, NULL, 0);
+            x_imm(&out, X_CMP, 8, xm(X_BP, disp), 0);
+            assert(!out.error && out.n == (small ? 4u : 7u));
+            one(code, out.n, CMP, x.cpu);
+            assert(!!(x.cpu.rflags & ZF) == !nonzero);
+            want = x.cpu;
+            if (nonzero) want.gpr[RAX] = r[RCX];
+            one((const uint8_t[]){0x48,0x0f,0x45,0xc1}, 4, CMOVCC, want);
+        }
+    }
+}
+
+/* Compare both layouts at all four site alignments. A forward target
+   slides with the shortened branch, a backward one does not. The shared
+   trap at offset 141 must keep its long form even within rel8 range. */
+static void relaxed_targets(void)
+{
+    static const int delta[] = {-129,-128,-127,-8,0,1,126,127,128};
+    uint8_t *p = mem + PC - BASE;
+    for (unsigned align = 0; align < 4; ++align)
+    for (unsigned cond = 0; cond < 2; ++cond)
+    for (unsigned i = 0; i <= sizeof delta / sizeof *delta; ++i) {
+        unsigned site = PC + align, width = cond ? 6 : 5;
+        int trap = i == sizeof delta / sizeof *delta;
+        int d = trap ? (int)TRAP - (int)(site + width) : delta[i];
+        unsigned original = site + width + d;
+        int fits = !trap && d >= -128 && d <= 127;
+        for (int shorten = 0; shorten <= fits; ++shorten) {
+            unsigned bytes = shorten ? 2 : width;
+            unsigned target = original - (d >= 0 ? width - bytes : 0);
+            XLabel end = {target - BASE, 1};
+            XCode out = x_init(mem, PAGE, NULL, 0);
+            out.n = site - BASE;
+            x_branch(&out, cond ? X_E : X_JMP, &end, shorten);
+            assert(x_link(&out) && out.n == site - BASE + bytes);
+            assert(p[align] == (shorten ? (cond ? 0x74 : 0xeb) : (cond ? 0x0f : 0xe9)));
+            reset();
+            boundary(p + align, bytes);
+            enum X86Op op = cond ? JCC : JMP;
+            if (cond) {
+                x.cpu.rip = site;
+                assert(step(JCC, bytes, 0));
+                x.cpu.rflags |= ZF;
+                ++checks;
+            }
+            x.cpu.rip = site;
+            assert(step(op, bytes, target));
+            ++checks;
+            /* A branch one byte off the intended instruction is legal
+               hardware behavior but not a valid compiler relocation. */
+            unsigned field = align + bytes - (shorten ? 1 : 4);
+            int drift = p[field] & 1 ? -1 : 1;
+            p[field] ^= 1;
+            x.cpu.rip = site;
+            assert(step(op, bytes, target + drift) && x.cpu.rip != target);
+            ++controls;
+        }
+    }
+}
+
+/* Mod=01 displacement units are 64 for VMOVDQU64, 8 for broadcasts
+   and compress stores. A nonmultiple, even +1, needs disp32. */
+static void tuples(void)
+{
+    static const int units[] = {-129,-128,-1,0,1,127,128};
+    static const enum XPartition enc[] = {X_LOADQ, X_BROADCASTQ, X_COMPRESSQ};
+    static const enum X86Op ops[] = {VMOVDQU64, VPBROADCASTQ, VPCOMPRESSQ};
+    for (unsigned op = 0; op < 3; ++op)
+    for (unsigned i = 0; i < sizeof units / sizeof *units; ++i)
+    for (int extra = 0; extra <= 1; ++extra) {
+        int disp = units[i] * (op ? 8 : 64) + extra;
+        reset();
+        r[R12] = 3;
+        r[R13] = (uint64_t)DATA + 17 - disp - 12;
+        x.cpu.k[1] = 0x81;
+        for (unsigned j = 0; j < 64; ++j) data[17 + j] = expected[17 + j] = j;
+        Cpu want = x.cpu;
+        if (op == 2) {
+            memcpy(expected + 17, want.ymm[15].b, 8);
+            memcpy(expected + 25, want.upper[15].b + 24, 8);
+        } else {
+            for (unsigned j = 0; j < 32; ++j) {
+                want.ymm[15].b[j] = op ? j % 8 : j;
+                want.upper[15].b[j] = op ? j % 8 : j + 32;
+            }
+        }
+        uint8_t code[16];
+        XCode out = x_init(code, sizeof code, NULL, 0);
+        x_zmem(&out, enc[op], 15, op == 2, xs(X_R13, X_R12, 4, disp));
+        int small = !extra && units[i] >= -128 && units[i] < 128;
+        assert(!out.error && out.n == (small ? 8u : 11u));
+        assert(code[1] == (op ? 0x12 : 0x11) && code[5] == (small ? 0x7c : 0xbc));
+        assert(code[6] == 0xa5 && (!small || code[7] == (uint8_t)units[i]));
+        one(code, out.n, ops[op], want);
+    }
+}
+
+/* Exact backend forms, including immediate bytes after the ModR/M.
+   Fetching the final byte must not require the next page to be executable. */
+static void fetch_edges(void)
+{
+    static const struct { enum X86Op op; unsigned n; uint8_t bytes[10]; } forms[] = {
+        {MOVD,4,{0x66,0x0f,0x6e,0xc1}}, {PSRLD,5,{0x66,0x0f,0x72,0xd1,1}},
+        {MOVMSKPS,3,{0x0f,0x50,0xd2}}, {BSF,3,{0x0f,0xbc,0xc0}},
+        {POPCNT,4,{0xf3,0x0f,0xb8,0xc0}}, {VPSRLW,5,{0xc5,0xcd,0x71,0xd5,4}},
+        {VPSHUFB,5,{0xc4,0x62,0x6d,0,0xc6}}, {KMOVW,4,{0xc5,0xf8,0x92,0xd8}},
+        {VBROADCASTI128,9,{0xc4,0xe2,0x7d,0x5a,5,0,0,0,0}},
+        {VPBROADCASTQ,7,{0x62,0xf2,0xfd,0x48,0x59,0x45,2}},
+        {VMOVDQU64,7,{0x62,0xf1,0xfe,0x48,0x6f,0x56,0xff}},
+        {VPCMPUQ,7,{0x62,0xf3,0xe5,0x4b,0x1e,0xc8,1}},
+        {VPCOMPRESSQ,6,{0x62,0xf2,0xfd,0x49,0x8b,0x0f}},
+        {SHLX,5,{0xc4,0x42,0xa9,0xf7,0xfd}}, {MOVSB,2,{0xf3,0xa4}}
+    };
+    for (unsigned i = 0; i < sizeof forms / sizeof *forms; ++i) {
+        reset();
+        r[RDI] = r[RBP] = DATA;
+        r[RSI] = DATA + 64;
+        r[RCX] = 1;
+        unsigned n = forms[i].n;
+        boundary(forms[i].bytes, n);
+        memcpy(mem + PAGE - n, forms[i].bytes, n);
+        x.cpu.rip = DATA - n;
+        assert(step(forms[i].op, n, DATA));
+        ++checks;
+    }
+}
+
 static void unsupported(void)
 {
     /* Either invalid or outside the modeled ISA subset. Never execute
@@ -625,6 +871,16 @@ static void unsupported(void)
     static const uint8_t bad[][8] = {
         {0x48,0xc7,8,1}, {0x4c,0x8d,0xc0}, {0x48,0x0f,0xa3,1},
         {0xf2,0x48,0xa7}, {0xf3,0xa7}, {0x48,0xf3,0xa7}, {0xf3,0x48,0xa6},
+        {0x66,0xc5,0xf8,0x77}, {0x48,0xc4,0xe2,0x75,0,0xfd},
+        {0xc5,0xfc,0x77}, {0xc5,0xf0,0x77}, {0xc4,0xe0,0x7d,0x5a,7},
+        {0xc4,0xe2,0x79,0x5a,7}, {0xc4,0xe2,0x7d,0x5a,0xc0},
+        {0xc4,0xe2,0x75,0x5a,7}, {0xc4,0xe2,0xfd,0x5a,7},
+        {0xc4,0x42,0xad,0xf7,0xfd}, {0x0f,0x50,7}, {0xc5,0xf9,0x71,0x11,4},
+        {0xc5,0xfc,0x44,0xd1}, {0xc5,0xf8,0x47,0xd1}, {0xc5,0x78,0x92,0xd8},
+        {0x66,0x62,0xf1,0xfe,0x48,0x6f,0x0f}, {0x62,0xf9,0xfe,0x48,0x6f,0x0f},
+        {0x62,0xf1,0xfa,0x48,0x6f,0x0f}, {0x62,0xf1,0xfe,0x40,0x6f,0x0f},
+        {0x62,0xf1,0xfe,0x68,0x6f,0x0f}, {0x62,0xf2,0xfd,0xc9,0x8b,0x0f},
+        {0x62,0xf3,0xe5,0x4b,0x1e,0xc8,2}, {0x62,0xf2,0xfd,0x49,0x8b,0xcf},
         {0xf2,0x0f,0x6f,0}, {0x66,0x0f,0x7f,7}, {0xf3,0x0f,0xef,0xc0}
     };
     for (unsigned i = 0; i < sizeof bad / sizeof *bad; ++i) {
@@ -651,6 +907,12 @@ int main(void)
     prefixes();
     small_blocks();
     strings();
+    compact_guards();
+    addressing();
+    frame_edges();
+    relaxed_targets();
+    tuples();
+    fetch_edges();
     unsupported();
     printf("verified_encodings=%u encoding_controls=%u\n", checks, controls);
     return 0;

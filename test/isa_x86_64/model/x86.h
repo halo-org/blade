@@ -20,11 +20,14 @@ enum X86Op {
     MOV, MOVZX, MOVSX, LEA, ADD, OR, ADC, SBB, AND, SUB, XOR, CMP, TEST,
     NOT, NEG, MUL, IMUL, DIV, IDIV, ROL, ROR, SHL, SHR, SAR, SETCC, CMOVCC,
     JMP, JCC, CALL, RET, PUSH, POP, SYSCALL, NOP, INC, DEC, BT, CMPS, LEAVE,
+    MOVSB, STOSB, XCHG, CDQ, BSF, POPCNT, BSWAP, SHLX, SHRX, SARX,
     MOVDQU, PADDD, PADDQ, PXOR, PAND, POR, PCMPEQB, PMOVMSKB,
     VMOVDQU, VPADDD, VPADDQ, VPXOR, VPAND, VPOR, VPCMPEQB, VPMOVMSKB,
     ADDPS, MULPS, VADDPS, VMULPS,
     MOVD, VMOVD, PMADDWD, VPMADDWD, PSHUFD, VPSHUFD, VPMULLD, VEXTRACTI128,
-    VZEROUPPER, OP_COUNT
+    VZEROUPPER, MOVUPS, VMOVUPS, PCMPEQD, PCMPGTD, MOVMSKPS, PSRLD,
+    PSUBD, VPSUBD, VPSRLW, VPSHUFB, VBROADCASTI128,
+    KMOVW, KNOTW, KXORW, VMOVDQU64, VPBROADCASTQ, VPCMPUQ, VPCOMPRESSQ, OP_COUNT
 };
 
 typedef union {
@@ -38,6 +41,8 @@ typedef struct {
     uint64_t gpr[16], rip, rflags;
     Vector ymm[16];                     /* XMM aliases the low 16 bytes. */
     uint32_t mxcsr;
+    uint16_t k[8];                      /* Only word mask operations. */
+    Vector upper[16];                   /* Bits 511..256 of ZMM0..15. */
 } Cpu;
 
 /* A closed, deterministic Linux environment, not a host syscall proxy. */

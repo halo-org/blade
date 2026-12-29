@@ -19,7 +19,7 @@ typedef struct {
     enum X86Result fault;
     enum X86Op op;
     Arg dst, src;
-    unsigned bits, src_bits, cc, factors;
+    unsigned bits, src_bits, cc, factors, tuple, mask, reverse;
     U extra;
 } Decode;
 
@@ -77,7 +77,8 @@ static Arg rm(Decode *d, unsigned m, unsigned bits)
     base |= ext;
     a += r[base];
     if (base == RSP && d->op == POP) a += bits / 8;
-    if (mod) a += take_signed(d, mod == 1 ? 1 : 4);
+    if (mod == 1) a += take_signed(d, 1) * d->tuple;
+    if (mod == 2) a += take_signed(d, 4);
     return (Arg){MEM, a};
 }
 
@@ -91,10 +92,66 @@ static int pair(Decode *d, enum X86Op op, int reverse)
     return op != LEA || (m >> 6) != 3;
 }
 
+/* VEX mask operations in the partition loop use the L bit for operand
+   count. KMOVW to/from a GPR always transfers a zero-extended word. */
+static int mask_word(Decode *d, unsigned code)
+{
+    if (d->prefix || (d->rex & 8) || d->vvvv > 7) return 0;
+    if (code == 0x47) {
+        if (d->vector_bytes != 32) return 0;
+    } else if (d->vector_bytes != 16 || d->vvvv) return 0;
+    pair(d, code == 0x47 ? KXORW : code == 0x44 ? KNOTW : KMOVW, 0);
+    d->reverse = code == 0x93;
+    return d->src.kind == REG && (d->reverse || d->dst.value < 8) &&
+           (code == 0x92 || d->src.value < 8);
+}
+
+/* Only the compiler's EVEX.512.W1 forms. Reject extended registers above
+   15, embedded rounding, zeroing and reserved fields rather than aliasing
+   them to a different instruction. Only mod=01 uses tuple-scaled disp8. */
+static int partition(Decode *d)
+{
+    unsigned a = byte(d);
+    unsigned b = byte(d);
+    unsigned c = byte(d);
+    unsigned code = byte(d);
+    if ((a & 0x1c) != 0x10 || (b & 0x84) != 0x84 || (c & 0xf8) != 0x48) return 0;
+    d->rex = 0x48 | ((~a >> 5) & 7);
+    d->vvvv = (~b >> 3) & 15;
+    d->mask = c & 7;
+    if ((a & 3) == 3 && (b & 3) == 1 && code == 0x1e) {
+        pair(d, VPCMPUQ, 0);
+        return !(d->rex & 2) && d->src.kind == REG && d->dst.value < 8 && byte(d) == 1;
+    }
+    if (d->vvvv) return 0;
+    if ((a & 3) == 2 && (b & 3) == 1 && code == 0x8b) {
+        d->tuple = 8;
+        pair(d, VPCOMPRESSQ, 1);
+        return d->dst.kind != REG;
+    }
+    if (d->mask) return 0;
+    if ((a & 3) == 1 && (b & 3) == 2 && code == 0x6f) {
+        d->tuple = 64;
+        pair(d, VMOVDQU64, 0);
+    } else if ((a & 3) == 2 && (b & 3) == 1 && code == 0x59) {
+        d->tuple = 8;
+        pair(d, VPBROADCASTQ, 0);
+    } else return 0;
+    return d->src.kind != REG;
+}
+
 static int vector(Decode *d, unsigned code)
 {
     int vex = d->vex;
     enum X86Op op;
+    if (vex && (code == 0x44 || code == 0x47 || code == 0x92 || code == 0x93))
+        return mask_word(d, code);
+    if (code == 0x10 || code == 0x11)
+        return !d->prefix && !d->vvvv && pair(d, vex ? VMOVUPS : MOVUPS, code == 0x11);
+    if (code == 0x50 && !vex && !d->prefix) {
+        pair(d, MOVMSKPS, 0);
+        return d->src.kind == REG;
+    }
     if (code == 0x77 && vex) {
         d->op = VZEROUPPER;
         return !d->prefix && !d->vvvv && d->vector_bytes == 16;
@@ -108,16 +165,29 @@ static int vector(Decode *d, unsigned code)
     } else {
         if (d->prefix != 1) return 0;
         switch (code) {
-        case 0x7e: /* Only the low dword store to r/m32. */
+        case 0x6e: case 0x7e: /* MOVD to/from r/m32, not MOVQ. */
             if (d->vvvv || d->vector_bytes != 16 || (d->rex & 8)) return 0;
             d->bits = 32;
-            return pair(d, vex ? VMOVD : MOVD, 1);
+            d->reverse = code == 0x7e;
+            return pair(d, vex ? VMOVD : MOVD, d->reverse);
+        case 0x66: case 0x76:
+            return !vex && pair(d, code == 0x66 ? PCMPGTD : PCMPEQD, 0);
+        case 0x71: case 0x72: {
+            unsigned m = byte(d);
+            if ((m & 0xf8) != 0xd0 || (vex ? code != 0x71 : code != 0x72)) return 0;
+            d->op = vex ? VPSRLW : PSRLD;
+            d->src = rm(d, m, 128);
+            d->dst = vex ? reg(d->vvvv) : d->src;
+            d->extra = byte(d);
+            return 1;
+        }
         case 0x70:
             if (d->vvvv) return 0;
             pair(d, vex ? VPSHUFD : PSHUFD, 0);
             d->extra = byte(d);
             return 1;
         case 0xf5: op = vex ? VPMADDWD : PMADDWD; break;
+        case 0xfa: op = vex ? VPSUBD : PSUBD; break;
         case 0xfe: op = vex ? VPADDD : PADDD; break;
         case 0xd4: op = vex ? VPADDQ : PADDQ; break;
         case 0xef: op = vex ? VPXOR : PXOR; break;
@@ -135,6 +205,11 @@ static int vector(Decode *d, unsigned code)
 static int extended(Decode *d, unsigned code)
 {
     d->cc = code & 15;
+    if ((code & 0xf8) == 0xc8 && d->bits != 16) {
+        d->op = BSWAP;
+        d->dst = reg((code & 7) | ((d->rex & 1) << 3));
+        return 1;
+    }
     if ((code >> 4) == 4) return pair(d, CMOVCC, 0);
     if ((code >> 4) == 8) {
         d->op = JCC;
@@ -154,6 +229,8 @@ static int extended(Decode *d, unsigned code)
            change the effective address and is outside this subset. */
         pair(d, BT, 1);
         return d->dst.kind == REG;
+    case 0xb8: return d->prefix == 2 && pair(d, POPCNT, 0);
+    case 0xbc: return d->prefix != 2 && pair(d, BSF, 0);
     case 0xaf: d->factors = 2; return pair(d, IMUL, 0);
     case 0xb6: case 0xb7: case 0xbe: case 0xbf:
         d->src_bits = code & 1 ? 16 : 8;
@@ -165,6 +242,7 @@ static int extended(Decode *d, unsigned code)
 static int decode(Decode *d)
 {
     unsigned code;
+    d->tuple = 1;
     d->vector_bytes = 16;
     for (;;) {
         code = byte(d);
@@ -178,6 +256,7 @@ static int decode(Decode *d)
     unsigned w = d->bits = d->rex & 8 ? 64 : d->prefix == 1 ? 16 : 32;
     unsigned r = (code & 7) | ((d->rex & 1) << 3);
     if (code == 0x0f) return extended(d, byte(d));
+    if (code == 0x62) return !d->prefix && !d->rex && partition(d);
     if (code == 0xc5 || code == 0xc4) {
         if (d->prefix || d->rex) return 0;
         unsigned v = byte(d), map = 1;
@@ -193,7 +272,16 @@ static int decode(Decode *d)
         d->prefix = v & 3;
         unsigned op = byte(d);
         if (map == 1) return vector(d, op);
+        if (map == 2 && op == 0xf7 && d->prefix && d->vector_bytes == 16) {
+            d->bits = d->rex & 8 ? 64 : 32;
+            return pair(d, d->prefix == 1 ? SHLX : d->prefix == 2 ? SARX : SHRX, 0);
+        }
         if (d->prefix != 1) return 0;
+        if (map == 2 && op == 0x00) return pair(d, VPSHUFB, 0);
+        if (map == 2 && op == 0x5a && d->vector_bytes == 32 && !d->vvvv && !(v & 128)) {
+            pair(d, VBROADCASTI128, 0);
+            return d->src.kind != REG;
+        }
         if (map == 2 && op == 0x40) return pair(d, VPMULLD, 0);
         if (map == 3 && op == 0x39 && d->vector_bytes == 32 && !d->vvvv && !(v & 128)) {
             pair(d, VEXTRACTI128, 1);
@@ -233,6 +321,9 @@ static int decode(Decode *d)
     }
     unsigned m, group;
     switch (code) {
+    case 0xa4: case 0xaa:
+        d->op = code == 0xa4 ? MOVSB : STOSB;
+        return d->prefix == 2 && d->length == 2;
     case 0xa6: case 0xa7:
         /* Only the two exact REPE forms used by the bootstrap. */
         d->op = CMPS;
@@ -289,6 +380,16 @@ static int decode(Decode *d)
         }
         return 1;
     case 0x90: d->op = NOP; return !(d->rex & 1);
+    case 0x91: /* Accumulator exchange emitted by the cyclic-copy path. */
+        d->op = XCHG;
+        d->dst = reg(RAX);
+        d->src = reg(r);
+        return 1;
+    case 0x99:
+        d->op = CDQ;
+        d->src = reg(RAX);
+        d->dst = reg(RDX);
+        return 1;
     case 0xa8: case 0xa9:
         d->op = TEST;
         if (!(code & 1)) d->bits = 8;
@@ -478,26 +579,89 @@ static enum X86Result divide(Decode *d, U b)
     return STEP;
 }
 
+static U lane(const Cpu *cpu, unsigned z, unsigned i)
+{
+    return i < 4 ? cpu->ymm[z].q[i] : cpu->upper[z].q[i - 4];
+}
+
+static enum X86Result split(Decode *d)
+{
+    Cpu *cpu = &d->x->cpu;
+    U a = d->dst.value, b = d->src.value;
+    unsigned active = d->mask ? cpu->k[d->mask] : 255;
+    switch (d->op) {
+    case KMOVW:
+        if (d->reverse) cpu->gpr[a] = cpu->k[b];
+        else cpu->k[a] = cpu->gpr[b];
+        break;
+    case KNOTW: cpu->k[a] = ~cpu->k[b]; break;
+    case KXORW: cpu->k[a] = cpu->k[d->vvvv] ^ cpu->k[b]; break;
+    case VMOVDQU64: case VPBROADCASTQ: {
+        const uint8_t *p = x86_ptr(d->x, b, d->tuple, READ);
+        if (!p) return PAGE_FAULT;
+        if (d->op == VMOVDQU64) {
+            memcpy(cpu->ymm[a].b, p, 32);
+            memcpy(cpu->upper[a].b, p + 32, 32);
+        } else {
+            U q;
+            memcpy(&q, p, 8);
+            for (unsigned i = 0; i < 4; ++i) cpu->ymm[a].q[i] = cpu->upper[a].q[i] = q;
+        }
+        break;
+    }
+    case VPCMPUQ:
+        cpu->k[a] = 0;
+        for (unsigned i = 0; i < 8; ++i)
+            if ((active & (1u << i)) && lane(cpu, d->vvvv, i) < lane(cpu, b, i))
+                cpu->k[a] |= 1u << i;
+        break;
+    case VPCOMPRESSQ: {
+        /* Only selected lanes touch memory, packed in increasing order.
+           In particular a zero mask needs no accessible destination. */
+        U packed[8];
+        unsigned n = 0;
+        for (unsigned i = 0; i < 8; ++i)
+            if (active & (1u << i)) packed[n++] = lane(cpu, b, i);
+        if (n) {
+            void *p = x86_ptr(d->x, a, n * 8, WRITE);
+            if (!p) return PAGE_FAULT;
+            memcpy(p, packed, n * 8);
+        }
+        break;
+    }
+    default: return INVALID;
+    }
+    return STEP;
+}
+
 static enum X86Result simd(Decode *d)
 {
     X86 *x = d->x;
     Cpu *cpu = &x->cpu;
     unsigned n = d->vector_bytes;
+    if (d->op >= KMOVW) return split(d);
     if (d->op == VZEROUPPER) {
+        memset(cpu->upper, 0, sizeof cpu->upper);
         for (unsigned i = 0; i < 16; ++i) memset(cpu->ymm[i].b + 16, 0, 16);
         return STEP;
     }
-    if (d->op == MOVD || d->op == VMOVD) {
+    int movd = d->op == MOVD || d->op == VMOVD;
+    if (movd && d->reverse) {
         if (d->dst.kind == MEM && !x86_ptr(x, d->dst.value, 4, WRITE)) return PAGE_FAULT;
         store(x, d->dst, 32, cpu->ymm[d->src.value].d[0]);
         return STEP;
     }
     Vector right = {0};
-    if (d->src.kind == MEM) {
-        if (!d->vex && d->op != MOVDQU && d->src.value % 16) return GENERAL_PROTECTION;
-        void *p = x86_ptr(x, d->src.value, n, READ);
+    if (movd) {
+        if (d->src.kind == MEM && !x86_ptr(x, d->src.value, 4, READ)) return PAGE_FAULT;
+        right.d[0] = load(x, d->src, 32);
+    } else if (d->src.kind == MEM) {
+        if (!d->vex && d->op != MOVDQU && d->op != MOVUPS && d->src.value % 16)
+            return GENERAL_PROTECTION;
+        unsigned bytes = d->op == VBROADCASTI128 ? 16 : n;
+        void *p = x86_ptr(x, d->src.value, bytes, READ);
         if (!p) return PAGE_FAULT;
-        memcpy(right.b, p, n);
+        memcpy(right.b, p, bytes);
     } else if (d->op == VEXTRACTI128) {
         n = 16;
         memcpy(right.b, cpu->ymm[d->src.value].b + n * d->extra, n);
@@ -515,7 +679,34 @@ static enum X86Result simd(Decode *d)
         cpu->gpr[dest] = 0;
         for (unsigned i = 0; i < n; ++i) cpu->gpr[dest] |= (U)(right.b[i] >> 7) << i;
         return STEP;
+    case MOVMSKPS:
+        cpu->gpr[dest] = 0;
+        for (unsigned i = 0; i < 4; ++i) cpu->gpr[dest] |= (right.d[i] >> 31) << i;
+        return STEP;
+    case MOVD: case VMOVD: case MOVUPS: case VMOVUPS:
     case MOVDQU: case VMOVDQU: case VEXTRACTI128: out = right; break;
+    case PCMPEQD: case PCMPGTD:
+        for (unsigned i = 0; i < 4; ++i) {
+            uint32_t a = left.d[i] ^ 0x80000000, b = right.d[i] ^ 0x80000000;
+            if (d->op == PCMPEQD ? a == b : a > b) out.d[i] = UINT32_MAX;
+        }
+        break;
+    case PSRLD:
+        if (d->extra < 32)
+            for (unsigned i = 0; i < 4; ++i) out.d[i] = right.d[i] >> d->extra;
+        break;
+    case VPSRLW:
+        if (d->extra < 16)
+            for (unsigned i = 0; i < n / 2; ++i)
+                out.w[i] = (uint16_t)right.w[i] >> d->extra;
+        break;
+    case VBROADCASTI128:
+        for (unsigned i = 0; i < 32; ++i) out.b[i] = right.b[i % 16];
+        break;
+    case VPSHUFB:
+        for (unsigned i = 0; i < n; ++i)
+            if (!(right.b[i] & 128)) out.b[i] = left.b[(i & 16) | (right.b[i] & 15)];
+        break;
     case PSHUFD: case VPSHUFD:
         for (unsigned i = 0; i < n / 4; ++i)
             out.d[i] = right.d[(i & ~3u) + ((d->extra >> (2 * (i % 4))) & 3)];
@@ -533,6 +724,9 @@ static enum X86Result simd(Decode *d)
         for (unsigned i = 0; i < n / 4; ++i)
             out.d[i] = binary32(left.d[i], right.d[i], d->op == MULPS || d->op == VMULPS,
                                 &cpu->mxcsr);
+        break;
+    case PSUBD: case VPSUBD:
+        for (unsigned i = 0; i < n / 4; ++i) out.d[i] = left.d[i] - right.d[i];
         break;
     case PADDD: case VPADDD:
         for (unsigned i = 0; i < n / 4; ++i) out.d[i] = left.d[i] + right.d[i];
@@ -555,7 +749,31 @@ static enum X86Result simd(Decode *d)
     default: return INVALID;
     }
     memcpy(cpu->ymm[dest].b, out.b, n);
-    if (d->vex && n == 16) memset(cpu->ymm[dest].b + 16, 0, 16);
+    if (d->vex) {
+        memset(&cpu->upper[dest], 0, sizeof(Vector));
+        if (n == 16) memset(cpu->ymm[dest].b + 16, 0, 16);
+    }
+    return STEP;
+}
+
+/* A fault restarts at the first uncompleted byte, not the original pair
+   of addresses. Copy one byte at a time so overlapping copies propagate. */
+static enum X86Result repeat_byte(X86 *x, int copy)
+{
+    U *r = x->cpu.gpr;
+    U delta = x->cpu.rflags & (1u << 10) ? UINT64_MAX : 1;
+    while (r[RCX]) {
+        uint8_t *dst = x86_ptr(x, r[RDI], 1, WRITE);
+        if (!dst) return PAGE_FAULT;
+        if (copy) {
+            const uint8_t *src = x86_ptr(x, r[RSI], 1, READ);
+            if (!src) return PAGE_FAULT;
+            *dst = *src;
+            r[RSI] += delta;
+        } else *dst = r[RAX];
+        r[RDI] += delta;
+        --r[RCX];
+    }
     return STEP;
 }
 
@@ -588,6 +806,7 @@ static enum X86Result scalar(Decode *d, U *next)
     X86 *x = d->x;
     unsigned w = d->bits, sw = d->src_bits ? d->src_bits : w;
     enum X86Op op = d->op;
+    if (op == MOVSB || op == STOSB) return repeat_byte(x, op == MOVSB);
     if (op == CMPS) return compare_string(x, w);
     int reads = op != MOV && op != SETCC && op != POP && d->factors != 3;
     int writes = op != CMP && op != TEST && op != PUSH && d->factors != 1;
@@ -602,6 +821,26 @@ static enum X86Result scalar(Decode *d, U *next)
     switch (op) {
     case MOV: case MOVZX: case LEA: z = b; break;
     case MOVSX: z = sx(b, sw); break;
+    case XCHG: store(x, d->src, w, a); z = b; break;
+    case CDQ: z = b & top(w) ? mask(w) : 0; break;
+    case BSWAP:
+        for (unsigned i = 0; i < w; i += 8) z = (z << 8) | ((a >> i) & 255);
+        break;
+    case SHLX: case SHRX: case SARX: {
+        unsigned count = x->cpu.gpr[d->vvvv] & (w - 1);
+        z = op == SHLX ? b << count : b >> count;
+        if (op == SARX && (b & top(w))) z |= mask(w) ^ (mask(w) >> count);
+        break;
+    }
+    case BSF:
+        update_flags(x, STATUS, !b ? ZF : 0, STATUS & ~ZF);
+        if (!b) return STEP; /* Destination undefined. Keep the old value. */
+        while (!(b & 1)) { ++z; b >>= 1; }
+        break;
+    case POPCNT:
+        update_flags(x, STATUS, !b ? ZF : 0, 0);
+        for (; b; b &= b - 1) ++z;
+        break;
     case ADD: case ADC: case SUB: case SBB: case CMP:
         z = arithmetic(x, op, a, b, w);
         if (op == CMP) return STEP;
