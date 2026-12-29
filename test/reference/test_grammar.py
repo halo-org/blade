@@ -805,6 +805,50 @@ def optional_forms():
     yield from continuations(sites, layers, leaves)
 
 
+def arm_forms():
+    # Close an entire ON, not its last operand. Its parent may need the
+    # fallback now or another arm first. Put the next COND in either
+    # operand so the stacked continuations need not agree on which one.
+    contexts = (function('(return VALUE)'), function('(let x VALUE) (use x)'),
+                function('(while ready (decreases VALUE) (step)) n'),
+                function('(match key (case Zero VALUE) (case _ n))'),
+                function('(fn select (x y) (body VALUE)) n'),
+                function('(handle n (with E (op get () T (escape VALUE))))'),
+                function(slots='(spec (requires VALUE) (ensures true))'),
+                module('(const flag bool (comptime VALUE))'))
+    shapes = ('(cond FOCUS n)', '(cond (on false n) FOCUS (on last 1) 0)')
+    sites = tuple(site.replace('VALUE', shape) for site in contexts for shape in shapes)
+    layers = ('(on true (cond FOCUS 0))', '(on (cond FOCUS false) (body n))')
+    leaves = ('(on (ready n) (get n)~)', '(on (not done) (body (let x n) x)~)',
+              '(on (next n) (if active 1 2)~)', '(on (empty n) ") (on "~)')
+    yield from continuations(sites, layers, leaves)
+
+
+def member_forms():
+    # The opener for a missing member close is the contextual label,
+    # even after many complete nested type forms. Exercise both inferred
+    # fields and typed parameters before a sibling or the list close.
+    sites = (module('(struct Packet (header T) FOCUS (tail U))'),
+             module('(struct Frame (open-record) (size u32) FOCUS)'),
+             module('(fn run ((n u64) FOCUS (rest U)) T n)'),
+             module('(fn f (generic T (needs op ((x T) FOCUS) U)) () T x)'),
+             module('(effect Reader (op read ((s S) FOCUS (n u64)) T))'),
+             module('(effect Log (op add ((s S) FOCUS) unit (uses (write s))))'),
+             function('(handle n (with E (op get ((x T) FOCUS) T (return x))))'),
+             function('(handle n (with E (state s) (op add ((x T) FOCUS (y T)) T x)))'),
+             function('(apply (fn ((x T) FOCUS) (use x)) n n)'),
+             function('(let f (fn ((v T) FOCUS (n u8)) v)) (f n n n)'),
+             function('(fn aux ((v T) FOCUS) (spec (ensures true)) v) n'),
+             function('(map (fn aux ((v T) FOCUS (y T)) (proof (by done)) y) xs)'))
+    for depth in (0, 1, 2, 5, 12, 29, 61, 119):
+        ty = '(ref io.Cell)'
+        for i in range(depth):
+            ty = f'(slice {ty})' if i % 2 else f'(array {ty} 0x20)'
+        leaves = tuple(f'({label} {ty}~)' for label in ('op', 'state', 'ct', 'escape'))
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -812,7 +856,8 @@ def recovery_boundaries(cli, grammars):
     accepted = refused = 0
     for left, child, suffix in chain(resumed_forms(), contextual_forms(),
                                      place_forms(), step_forms(), branch_forms(),
-                                     operand_forms(), reference_forms(), optional_forms()):
+                                     operand_forms(), reference_forms(), optional_forms(),
+                                     arm_forms(), member_forms()):
         prefix = left + child
         opener = len(tokens(left))
         resume = len(tokens(prefix))
@@ -859,7 +904,7 @@ def recovery_boundaries(cli, grammars):
             else:
                 accepted += 1
     assert accepted == (384 + 256 + 32 + 256 + 256 + 64 + 256 + 128 + 320 + 256
-                        + 384 + 320 + 352 + 448 + 432 + 432 + 384 + 384)
+                        + 384 + 320 + 352 + 448 + 432 + 432 + 384 + 384 + 512 + 384)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
