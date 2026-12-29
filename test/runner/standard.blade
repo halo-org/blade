@@ -1,6 +1,7 @@
 (module StandardCases
   (export standard declaration)
-  (import FdIo Process NativeTest LibraryCases OpaqueCases BootFiles Fixtures)
+  (import CryptoCases FdIo Process NativeTest LibraryCases OpaqueCases BootFiles
+    Fixtures)
 
   (const ring (slice u8) "src/std/collections/ring.blade")
 
@@ -273,6 +274,12 @@
     (set! clients
       (join clients
         "Config Io encoding/config encoding/io encoding/utf8:(let (mut e) (type (array ConfigEntry 1))) (let (mut p) (type (array u8 8))) (let table (config-init e p)) (let u (config-usage (ref table))) (assert (== u.entries 0))|"))
+    (set! clients
+      (join clients
+        "Ed25519 Ct crypto/ed25519 core/ct crypto/sha512:(let (mut key) (type (array u8 32))) (assert (ed25519-public-key \"0123456789abcdef0123456789abcdef\" key))|"))
+    (set! clients
+      (join clients
+        "Capability Ct encoding/token core/ct crypto/ed25519 encoding/encoding crypto/sha512:(let (mut text) (type (array u8 484))) (let (mut target) (type (array u64 3))) (assert (token-issue \"0123456789abcdef0123456789abcdef\" target 1 2 \"a\" text))|"))
     (let (mut cases) (Cursor clients))
     (let file "@/import.blade")
     (let (mut checks) (type u64 0))
@@ -321,7 +328,7 @@
           (+ checks 5
             (discovery-controls s file explicit discovered client (< tier 2))))))
 
-    (need (== checks (* 5 4 7)) "transitive import coverage")
+    (need (== checks (* 7 4 7)) "transitive import coverage")
     (return checks))
 
   (fn discovery ((s (ref Launch))) u64
@@ -443,12 +450,124 @@
     (need (== controls (* 23 3 5)) "stdlib import coverage")
     (return (+ controls (transitive s))))
 
+  (const TextRejections u64 4096)
+
+  (fn invalid-scalars () Boundary
+    (uses linux)
+    (bounds (stack 8192) (heap 262144) (steps 1152921504606846976))
+
+    (let (mut probe)
+      "(let (mut json) (type (array u8 18))) (let (mut cbor) (type (array u8 17)))")
+    (set! probe
+      (args probe
+        "(set! (at json 0) 34) (set! (at json 17) 34) (set! (at cbor 0) 0x70)"))
+    (set! probe
+      (args probe
+        "(for j 1 17 (set! (at json j) (+ j 64)) (set! (at cbor j) (at json j)))"))
+    (set! probe
+      (args probe
+        "(let (mut rejected) (type u64 0)) (let (mut event) (type JsonEvent))"))
+    (set! probe (args probe "(for pos 1 17 (let saved (at json pos)) (for b 127 256"))
+    (set! probe
+      (args probe "(let v (u8 b)) (set! (at json pos) v) (set! (at cbor pos) v)"))
+    (set! probe
+      (args probe
+        "(let (mut r) (type JsonReader (json-reader))) (let (mut c) (type CborState (cbor-init)))"))
+    (set! probe
+      (args probe
+        "(let first (cbor-next (mut-ref c) (window cbor 0 pos) false)) (assert (== first.status CborStatus.More))"))
+    (set! probe
+      (args probe
+        "(assert (== (json-next (mut-ref r) (window json 0 pos) false (mut-ref event)) JsonKind.More))"))
+    (set! probe
+      (args probe
+        "(let last (cbor-next (mut-ref c) cbor true)) (let kind (json-next (mut-ref r) (window json pos (- 18 pos)) true (mut-ref event)))"))
+    (set! probe
+      (args probe
+        "(if (== b 127) (body (assert (== last.status CborStatus.Item)) (assert (== kind JsonKind.String)) (assert (and (== event.end 18) (== last.arg 16))))"))
+    (set! probe
+      (args probe
+        "(body (assert (== last.status CborStatus.Bad)) (assert (== kind JsonKind.Invalid)) (set! rejected (+ rejected 2)))))"))
+    (set! probe (args probe "(set! (at json pos) saved) (set! (at cbor pos) saved))"))
+    (set! probe
+      (args probe (join "(assert (== rejected " (join (number TextRejections) "))"))))
+    (Boundary "main" probe "last.status CborStatus.Bad" "last.status CborStatus.Item"
+      "kind JsonKind.Invalid" "kind JsonKind.String"))
+
+  (fn framed-bulk () Boundary
+    (uses linux)
+    (bounds (stack 8192) (heap 262144) (steps 1152921504606846976))
+
+    (let (mut probe)
+      "(let (mut page) (type (array u8 11))) (let (mut w) (type HtmlWriter (html-writer false 0)))")
+    (set! probe
+      (args probe
+        "(let text (html-text (mut-ref w) page \"a&b<\")) (assert (and (== text.status HtmlStatus.Ok) (== text.used 11)))"))
+    (set! probe
+      (args probe
+        "(let (mut values) (type (array RespValue 1))) (set! (at values 0) (RespValue RespKind.Bulk 0 page))"))
+    (set! probe
+      (args probe
+        "(let (mut bulk) (type (array u8 18))) (assert (== (resp-write bulk values) 18))"))
+    (set! probe
+      (args probe
+        "(let (mut tx) (type Ws (ws-open false))) (let (mut frame) (type (array u8 24)))"))
+    (set! probe
+      (args probe
+        "(assert (ws-start (mut-ref tx) 2 true bulk 0x12345678)) (assert (== (ws-write (mut-ref tx) bulk frame) 24))"))
+    (set! probe
+      (args probe
+        "(let (mut writer) (type H2State (h2-new false))) (let (mut setup) (type (array u8 9))) (let (mut wire) (type (array u8 33)))"))
+    (set! probe
+      (args probe
+        "(assert (== (h2-write (mut-ref writer) setup 4 0 0 \"\" 0 0) 9)) (assert (== (h2-write (mut-ref writer) wire 0 1 1 frame 24 24) 33))"))
+    (set! probe
+      (args probe
+        "(for split 0 33 (let (mut r) (type H2State (h2-new false))) (let (mut data) (type (array u8 24)))"))
+    (set! probe
+      (args probe
+        "(assert (== (h2-read (mut-ref r) setup data) 9)) (assert (== (h2-read (mut-ref r) (window wire 0 split) data) split))"))
+    (set! probe
+      (args probe
+        "(assert (== (h2-status (mut-ref r)) H2Status.More)) (assert (== (h2-read (mut-ref r) (window wire split (- 33 split)) data) (- 33 split)))"))
+    (set! probe
+      (args probe
+        "(assert (== (h2-credit (mut-ref r) 24 24) H2Status.Ok)) (let payload (h2-event (mut-ref r))) (assert (and (== payload.count 24) (== payload.credit 0)))"))
+    (set! probe
+      (args probe
+        "(let (mut rx) (type Ws (ws-open true))) (let (mut recv) (type (array u8 18))) (let cut (% split 24))"))
+    (set! probe
+      (args probe
+        "(let a (ws-read (mut-ref rx) (window data 0 cut) recv)) (assert (and (== a.kind WsKind.More) (== a.consumed cut)))"))
+    (set! probe
+      (args probe
+        "(let b (ws-read (mut-ref rx) (window data cut (- 24 cut)) recv)) (assert (and (== b.kind WsKind.Binary) (== b.size 18)))"))
+    (set! probe
+      (args probe
+        "(let (mut reader) (type RespReader (resp-init))) (assert (== (resp-read (mut-ref reader) recv true) 18))"))
+    (set! probe
+      (args probe
+        "(let result (resp-event (ref reader))) (assert (and (== result.kind RespKind.Bulk) (== result.size 11)))"))
+    (set! probe
+      (args probe
+        "(for i 0 11 (assert (== (at recv (+ result.start i)) (at \"a&amp;b&lt;\" i)))))"))
+    (Boundary "main" probe "payload.credit 0" "payload.credit 1" "a&amp;b&lt;"
+      "a&amp;b&gt;"))
+
+  (fn format-controls ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 327680) (heap 134217728) (steps 18446744073709551615))
+
+    (let scalars (exercise-import s "Json Cbor" (invalid-scalars)))
+    (let frames (exercise-import s "Html Resp WebSocket H2Frame" (framed-bulk)))
+    (return (+ scalars frames TextRejections)))
+
   (fn standard ((s (ref Launch)) (strict bool)) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
 
     (storage s)
-    (let rejected (discovery s))
+    (let rejected (+ (discovery s) (format-controls s) (protocol-controls s)))
     (let libs (args ct (args sha mac)))
     (let core
       "src/std/system/linux.blade src/std/core/ct.blade src/std/crypto/sha256.blade src/std/collections/slab.blade src/std/collections/ring.blade src/std/collections/sort.blade test/blade/stdlib/std_test.blade")
