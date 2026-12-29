@@ -273,24 +273,61 @@
     (let _ (next-item (ref lines-in)))
     (return (join prefix (args start lines-in.data))))
 
-  (fn metric-checks ((s (ref Launch)) (bin (slice u8)) (cc (slice u8))) unit
-    (uses linux (write s) (read bin cc))
+  (fn metric-error
+    ((s (ref Launch)) (cmd (slice u8)) (input (slice u8)) (reason (slice u8))) unit
+    (uses linux (write s) (read cmd input reason))
+    (bounds (stack 10960) (heap 16384) (steps 288230376151711744))
+
+    (feed s cmd input 1)
+    (require s
+      (and (== (len s.output) 0) (same s.errors (join "metrics: " (join reason "\n"))))
+      cmd))
+
+  (fn metric-checks ((s (ref Launch)) (tool (slice u8))) unit
+    (uses linux (write s) (read tool))
     (bounds (stack 524288) (heap 16777216) (steps 18446744073709551615))
 
-    (images s bin (args cc "build --nonfunc --std bench/metrics.blade") "@/metrics")
-    (need (same (run s "@/metrics ratio3 1 16") "0.063") "half-up rounding")
+    (need (same (run s (args tool "ratio3 1 16")) "0.063") "half-up rounding")
     (need
       (same
-        (run s "@/metrics ratio3 18446744073709551615 1") "18446744073709551615.000")
+        (run s (args tool "ratio3 18446744073709551615 1")) "18446744073709551615.000")
       "ratio overflow")
     (need
-      (same (run s "@/metrics batch 2 1 0 18446744073709551615") "9223372036854.775808")
+      (same
+        (run s (args tool "batch 2 1 0 18446744073709551615")) "9223372036854.775808")
       "batch overflow")
-    (execute s "@/metrics ratio3 1 0" 1)
+    (metric-error s (args tool "ratio3 1 0") "" "zero interval")
+    (metric-error s
+      (args tool "native native x 1234567890abcdef 1 0 no") "" "invalid trial count")
+    (metric-error s
+      (args tool "native native x 1234567890abcdef 1 4097 no") "" "invalid trial count")
+    (metric-error s
+      (args tool "render json unpinned no bad") "stage blade1 1 - - -\n" "invalid mode")
+    (let render (args tool "render json unpinned yes no"))
+    (metric-error s render "stage blade1 1 - - -" "missing or truncated field")
+    (metric-error s render "native x 1 0.00001 1234567890abcdef 5\n" "invalid time")
+    (return
+      (metric-error s render "native x 1 0.000001 1234567890abcdef 5 - 0.000001 1.00\n"
+        "invalid ratio")))
+
+  (fn option-checks ((s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 10944) (heap 131072) (steps 1152921504606846976))
+
+    (let (mut cmds)
+      (Cursor
+        "check_report.sh --check --check|metrics.sh --help extra|profile_size.sh --all --all|scoreboard.sh --help extra|run_native.sh --help extra"))
+    (while (> (len cmds.data) 0)
+      (decreases (len cmds.data))
+      (let cmd (join "./bench/" (split (ref cmds) 124)))
+      (execute s cmd 1)
+      (require s (and (== (len s.output) 0) (starts s.errors "Usage: bench/")) cmd))
+
+    (execute s "./bench/check_report.sh @/profile" 1)
     (return
       (require s
-        (and (== (len s.output) 0) (has s.errors "metrics: zero interval"))
-        "zero denominator")))
+        (and (== (len s.output) 0) (has s.errors "Not a directory:"))
+        "accepted file as build directory")))
 
   (fn blocked-write ((s (ref Launch)) (stages (slice u8)) (input (slice u8))) unit
     (uses linux (syscall redirect-input) (write s) (read stages input))
@@ -481,7 +518,13 @@
       (same actual (expected stages files core all first second))
       "independent recount differs")
     (need (== (total-lines actual) 15) "report row count")
-    (metric-checks s bin cc)
+    (images s bin (args cc "build --nonfunc --std bench/metrics.blade") "@/metrics")
+    (images s bin
+      (args dev-cc "--internal-dev --nonfunc --std bench/metrics.blade")
+      "@/dev-metrics")
+    (metric-checks s "@/metrics")
+    (metric-checks s "@/dev-metrics")
+    (option-checks s)
     (let cut (window full 0 (- (len full) (len second))))
     (need
       (== (reject s stages (join cut (overlap second)) 3) 1) "overlapping functions")
