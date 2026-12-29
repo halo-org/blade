@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,073 workloads in both Blade Dev and Release,
+The first command checks 1,105 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -119,6 +119,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [ballots](ballots.blade) | Raft vote persistence, log freshness and election term exhaustion after restart |
 | [closings](closings.blade) | Split WebSocket close frames, endpoint-specific codes and malformed reasons |
 | [jsoncuts](jsoncuts.blade) | JSON string reads across split escapes, surrogate pairs and invalid hex digits |
+| [credits](credits.blade) | Split HTTP/2 window updates, reserved bits, flow control and credit exhaustion |
+| [wraptrace](wraptrace.blade) | Trace replay after wraparound, malformed lengths and sequence mismatches |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -416,6 +418,15 @@ error or a closed stream without consuming another byte.
 Each JSON string is split before its closing quote. The C model predicts
 the first invalid byte or the end of the token. The checksum includes
 both reader offsets, event bounds and the status on a final empty read.
+
+Window updates follow an empty SETTINGS frame. The C model uses a wider
+sum to decide whether the selected connection or stream can accept the
+increment. A second credit call must leave the first decision intact.
+
+The second trace record always wraps around the end of a 65-byte ring.
+The C model builds it in wire order. Both drivers check the popped event
+and replay the frame with and without changes. A bad length or reserved
+sequence must leave the destination intact even with a valid checksum.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
