@@ -815,6 +815,152 @@ for (const args of [[131068, 5, 65528], [131073, 0, 65528], [-1, 1, 65528],
 }
 assert.equal(runs - plotStart, 334105);
 
+// A debit can also issue a credit, and a credit can instead issue a
+// debit. Each layer catches only its own escapes. The outermost handler
+// restores the seed on failure, discarding even earlier successful posts.
+const ledgerModule = instantiate(load('ledger'));
+const book = new Uint8Array(ledgerModule.memory.buffer);
+const record = new DataView(book.buffer);
+const ledgerExits = new Set();
+function closeout(seed = 0, a = 0, b = 0, c = 0, d = 0, e = 0) {
+    let balance = seed, trail = 0, updates = 0;
+    const base = {
+        debit(cost) {
+            balance = (balance - cost) & 255;
+            trail = (5 * trail + cost) & 255;
+            ++updates;
+            if (cost === 15) throw 461;
+            return balance;
+        },
+        credit(amount) {
+            balance = (balance + amount) & 255;
+            trail ^= 64 ^ amount;
+            ++updates;
+            if (amount === 15) throw 462;
+            return balance;
+        }
+    };
+    const audit = {
+        debit: base.debit,
+        credit(amount) {
+            if (amount === 8) {
+                base.debit(2);
+                throw 56;
+            }
+            return base.credit(amount);
+        }
+    };
+    const hold = {
+        debit(cost) {
+            const paid = audit.debit(cost ^ 2);
+            if (cost === 5) throw 55;
+            return paid;
+        },
+        credit: audit.credit
+    };
+    const tax = {
+        debit: hold.debit,
+        credit(amount) {
+            const available = hold.credit(amount ^ 1);
+            if (amount === 2) throw 54;
+            return available;
+        }
+    };
+    const rebate = {
+        debit(cost) {
+            if (cost === 12) {
+                tax.credit(3);
+                throw 52;
+            }
+            return tax.debit(cost);
+        },
+        credit(amount) {
+            const value = tax.credit(amount);
+            if (amount === 6) throw 53;
+            return value;
+        }
+    };
+    const reserve = {
+        debit(cost) {
+            if (!cost) throw 51;
+            return rebate.debit(cost) ^ rebate.credit(4);
+        },
+        credit: rebate.credit
+    };
+    function post(book, byte) {
+        return book.debit(byte & 15) + 7 * book.credit(byte >>> 4);
+    }
+    function local(work, ...exits) {
+        try {
+            return work();
+        } catch (code) {
+            if (!exits.includes(code)) throw code;
+            ledgerExits.add(code);
+            return code;
+        }
+    }
+    const ticket = () => 3 * local(() => post(reserve, a), 51) + post(rebate, b);
+    const invoice = () => 5 * local(ticket, 52, 53) + post(tax, c);
+    const basket = () => 7 * local(invoice, 54) + post(hold, d);
+    const batch = () => 11 * local(basket, 55) + post(audit, e);
+    try {
+        const result = 13 * local(batch, 56) + post(base, a ^ e);
+        return [result & 255, balance, trail, updates];
+    } catch (code) {
+        if (code !== 461 && code !== 462) throw code;
+        ledgerExits.add(code);
+        return [code & 255, seed, 0, 0];
+    }
+}
+function checkLedger(src, bytes, dst) {
+    book.set(bytes, src);
+    book.fill(0xb6, dst, dst + 12);
+    const left = book[dst - 1], right = book[dst + 12];
+    const result = ledgerModule.run(src, bytes.length, dst);
+    const fields = [0, 4, 8].map(k => record.getUint32(dst + k, true));
+    assert.deepEqual([result, ...fields], closeout(...bytes));
+    assert.equal(book[dst - 1], left);
+    assert.equal(book[dst + 12], right);
+    assert.deepEqual([...book.subarray(src, src + bytes.length)], bytes);
+    ++runs;
+}
+book.fill(0x3c);
+const ledgerStart = runs;
+const limits = [0, 1, 5, 12, 13, 15, 33, 97, 129, 145, 225, 241, 255,
+                0, 5, 12, 13, 15, 32, 96, 128, 144, 224, 240, 255];
+for (let x = 0; x < 256; ++x) {
+    const peer = (37 * x + 11) & 255;
+    for (const [j, stop] of limits.entries()) {
+        const pair = j < 13 ? [stop, x] : [x, stop];
+        checkLedger(65548, [9 * j, ...pair, peer, x ^ 165, peer ^ 71], 65528);
+    }
+    for (let n = 1; n < 6; ++n) {
+        const bytes = [x, peer, peer ^ 61, x ^ 7, peer ^ 83].slice(0, n);
+        checkLedger(book.length - n, bytes, 65528);
+    }
+    for (let y = 0; y < 256; ++y) {
+        // Vary each adjacent pair, then both operands of the final post.
+        checkLedger(65548, [x, y, 1, 2, 3, 4], 65535 - (x % 11));
+        checkLedger(65530, [255, x, y, 2, 3, 4], book.length - 12);
+        checkLedger(65533, [0, 1, x, y, 3, 4], 65539);
+        checkLedger(book.length - 6, [37, 1, 2, x, y, 4], 65534);
+        checkLedger(32768, [73, 1, 2, 3, x, y], 65527);
+        checkLedger(65532, [18, x, 3, 4, 7, y], 65538);
+    }
+}
+checkLedger(book.length, [], 65528);
+assert.equal(runs - ledgerStart, 6 * 65536 + 7681);
+assert.deepEqual(ledgerExits, new Set([51, 52, 53, 54, 55, 56, 461, 462]));
+for (const args of [[131067, 6, 65528], [131073, 0, 65528], [-1, 1, 65528],
+                    [32768, -1, 65528], [32768, 6, -12], [32768, 0, 131061],
+                    [131072, 0, -1], [65535, 65538, 65520]]) {
+    unchangedOnTrap(ledgerModule, ...args);
+    checkLedger(65548, [255, 1, 2, 3, 4, 14], 65528);
+    checkLedger(65548, [255, 1, 2, 3, 4, 128], 65528);
+    checkLedger(65548, [255, 1, 2, 3, 4, 7], 65528);
+}
+assert.equal(runs - ledgerStart, 400921);
+
 const raw = new Uint8Array(linear.memory.buffer);
 for (const address of [0, 65534, raw.length - 5]) {
     raw.fill(0x5a);
