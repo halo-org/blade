@@ -2245,6 +2245,50 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     assert.deepEqual([ready - beforeTerms, termEarly, termLate], [3144, 312, 128]);
     console.log(JSON.stringify({term_returns: ready - beforeTerms, term_early: termEarly,
         term_after: termLate}));
+
+    // A false comparison returns the signed bias alone. Only the other
+    // path may touch the divisor. Check every comparison and both signs,
+    // including the one-byte boundary and two-byte near misses.
+    const beforeBias = ready;
+    let biasEarly = 0, biasLate = 0;
+    for (const [tag, op, take] of tails.slice(0, 6)) {
+        for (const [sign, bias] of [['+', 1], ['-', 63]]) {
+            const plus = sign === '+';
+            const name = 'bias-' + tag + (plus ? '-div' : '-rem');
+            const {run, heap} = exerciseTail(name, 72,
+                `(let (mut v) (type u32))
+    (when (${op} n 31) (set! v (${plus ? '/' : '%'} (at src 0) (at src 1))))
+    (return (${sign} v ${bias}))`, (word, n, d) => {
+                    if (!take(n)) return plus ? bias : -bias;
+                    if (!d) { ++biasEarly; return null; }
+                    return plus ? Math.floor(word / d) + bias : word % d - bias;
+                });
+            const short = heap.length - 4;
+            const snapshot = Buffer.from(heap);
+            assert.equal(run(short, edges.find(n => !take(n)), 7), plus ? bias : -bias);
+            assert.throws(() => run(short, edges.find(take), 7), /memory access out of bounds/);
+            assert.deepEqual(heap, snapshot);
+        }
+    }
+    for (const sign of ['+', '-']) for (const late of [false, true]) {
+        const name = 'bias-' + (sign === '+' ? 'sum' : 'diff') + (late ? '-loop' : '-wide');
+        const bias = late ? 63 : 65;
+        exerciseTail(name, late ? 104 : 77,
+            `${late ? '(for i 0 2 (set! (at dst i) (+ n (u32 i))))' : ''}
+    (let (mut v) (type u32))
+    (when (< n 31) (set! v (/ (at src 0) (at src 1))))
+    (return (${sign} v ${bias}))`, (word, n, d, dest) => {
+                if (late) wire(n, n + 1).copy(dest);
+                if (n < 31 && !d) {
+                    if (late) ++biasLate; else ++biasEarly;
+                    return null;
+                }
+                return (n < 31 ? Math.floor(word / d) : 0) + (sign === '+' ? bias : -bias);
+            });
+    }
+    assert.deepEqual([ready - beforeBias, biasEarly, biasLate], [3840, 224, 32]);
+    console.log(JSON.stringify({bias_returns: ready - beforeBias, bias_early: biasEarly,
+        bias_after: biasLate}));
 }
 
 // Use checked slices to force the same out-of-range access on all three
@@ -2469,4 +2513,101 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     }
     assert.deepEqual([windowCases - prior, windowTraps - traps], [160, 128]);
     console.log(JSON.stringify({term_bounds_returns: 160, term_bounds_faults: 128}));
+}
+
+// In a checked view an invalid index is harmless on the untaken arm.
+// A taken out-of-range read must leave exactly the preceding store.
+{
+    const prior = windowCases, traps = windowTraps;
+    const name = 'bias-bounds';
+    const file = join(dir, name + '.blade');
+    writeFileSync(file, `(module ReturnedWindows
+  (export run)
+  (import)
+  (checked-slices)
+  (fn run ((src (slice u32)) (dst (mut-slice u32))) u32
+    (uses (read src) (write dst))
+    (bounds (stack 1024) (steps 8192))
+    (let n (at src 0))
+    (set! (at dst (at src 2)) n)
+    (let (mut v) (type u32))
+    (when (<= n 31) (set! v (at (window src 4 8) (at src 1))))
+    (return (- v 63))))`);
+    const exe = join(dir, name + '-x64');
+    emit(compiler, ['build', '--nonfunc', file, fixture('native/returned_windows_main.blade')], exe);
+    execFileSync(compiler, ['verify', exe]);
+    const probe = probeWindows(name, 260, exe, file);
+    execFileSync(validator, [join(dir, name + '.wasm')]);
+    for (const word of edges) for (const index of [0, 2, 7, 8, 0xffffffff]) {
+        for (const slot of [0, 7, 15, 16, 0xffffffff]) {
+            const input = wire(word, index, slot, 0, ...lanes);
+            const output = Buffer.alloc(64);
+            let answer;
+            if (slot < 16) {
+                output.writeUInt32LE(word, slot * 4);
+                if (word > 31 || index < 8) answer = ((word > 31 ? 0 : lanes[index]) - 63) >>> 0;
+            }
+            probe(input, 20, 16, output, answer);
+        }
+    }
+    assert.deepEqual([windowCases - prior, windowTraps - traps], [102, 98]);
+    console.log(JSON.stringify({bias_bounds_returns: 102, bias_bounds_faults: 98}));
+}
+
+// Raw addresses belong to the linear-memory targets. A wide load may
+// supply the low byte only when the dropped word load is inevitable.
+// A store or remainder in between must still happen before a late fault.
+{
+    let completed = 0, trapped = 0;
+    for (const [tag, middle, limit] of [
+        ['plain', '', 75], ['store', '(store32 out 4 v)', 84], ['rem', '(let d (% n v))', 83],
+    ]) {
+        const name = 'width-' + tag, file = join(dir, name + '.blade');
+        writeFileSync(file, `(module Width
+  (export run)
+  (import)
+  (linear-memory)
+  (fn run ((p u32) (n u32) (out u32)) u32
+    (uses)
+    (bounds (stack 1024) (steps 8192))
+    (let v (+ (load8 p 4) n))
+    ${middle}
+    (let ignored (load32 p 4))
+    (store32 out 0 v)
+    (return (^ v 13))))`);
+        const {host, bytes, run, memory} = portable(file, name, false, true);
+        execFileSync(validator, [join(dir, name + '.wasm')]);
+        assert(bytes <= limit, name + ': redundant word load');
+        const heap = Buffer.from(memory.buffer);
+        for (const x of edges) for (const n of edges) {
+            const v = ((x & 255) + n) >>> 0;
+            const input = wire(7, n, 17, 8, 17, 8, 0, x);
+            heap.fill(0);
+            heap.writeUInt32LE(x, 11);
+            const after = Buffer.from(heap);
+            if (tag === 'rem' && !v) {
+                compare(host, input, Buffer.alloc(0), 65);
+                assert.throws(() => run(7, n, 17), /remainder by zero/);
+                ++trapped;
+            } else {
+                const output = wire(v, tag === 'store' ? v : 0);
+                output.copy(after, 17);
+                compare(host, input, Buffer.concat([wire(v ^ 13), output]));
+                assert.equal(run(7, n, 17), v ^ 13);
+                ++completed;
+            }
+            assert.deepEqual(heap, after);
+        }
+        for (const available of [0, 1, 2, 3]) for (const n of [0, 7]) {
+            heap.fill(0);
+            const after = Buffer.from(heap);
+            if (available && tag === 'store') after.writeUInt32LE(n, 21);
+            const divide = available && tag === 'rem' && !n;
+            assert.throws(() => run(heap.length - 4 - available, n, 17),
+                divide ? /remainder by zero/ : /memory access out of bounds/);
+            assert.deepEqual(heap, after);
+        }
+    }
+    assert.deepEqual([completed, trapped], [189, 3]);
+    console.log(JSON.stringify({width_returns: completed, width_early: trapped, width_short: 24}));
 }
