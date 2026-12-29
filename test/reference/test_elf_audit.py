@@ -1033,6 +1033,60 @@ def layout_boundaries(tmp, sources, compiler, mode):
     return rejected
 
 
+def load_windows(tmp, sources, compiler, mode):
+    # An ELF load may omit header bytes while retaining the original
+    # entry and every instruction address. The native format may not.
+    path, original, table, _, line = native_fixture(tmp, sources, compiler, mode)
+    image = bytearray(original)
+    n = len(image)
+    rejected = 0
+
+    def refuse(reason):
+        nonlocal rejected
+        result = checked(AUDIT, '/dev/stdin', '--native', data=image, status=1)
+        assert result.stdout == reason, (sources, mode, result.stdout)
+        rejected += 1
+
+    native = b'offset=0 rejected native-structure\n'
+    elf = b'rejected elf\n'
+    entry, = struct.unpack_from('<Q', image, 24)
+    for start in range(1, 121):
+        address = entry - 120 + start
+        struct.pack_into('<5Q', image, 72, start, address, address, n-start, n-start)
+        refuse(native)
+        struct.pack_into('<Q', image, 72, start-1)
+        refuse(elf)
+        struct.pack_into('<Q', image, 72, start)
+        struct.pack_into('<Q', image, 104, n)
+        refuse(elf)
+        struct.pack_into('<Q', image, 96, n)
+        refuse(elf)
+    image[:120] = original[:120]
+
+    # Check the individual initializers, not just their total. Enumerate
+    # unordered pairs and both signs. The top bit is its own inverse.
+    stub = table-28
+    offsets = [stub+1, stub+7, stub+13, stub+19]
+    words = [struct.unpack_from('<I', image, at)[0] for at in offsets]
+    assert words == [257, 2, 257, 257]
+    seen = set()
+    for i, j in combinations(range(4), 2):
+        for bit, direction in product(range(31), (-1, 1)):
+            delta = direction << bit
+            changed = words.copy()
+            changed[i] = (words[i] + delta) % 2**32
+            changed[j] = (words[j] - delta) % 2**32
+            assert sum(changed) % 2**32 == sum(words)
+            seen.add(tuple(changed))
+            for at, value in zip(offsets, changed):
+                struct.pack_into('<I', image, at, value)
+            refuse(native)
+    assert len(seen) == 12*31
+    image[stub:table] = original[stub:table]
+    assert image == original and audit(path, '--native') == [line]
+    return rejected
+
+
 def native_pairs(tmp, sources, compiler, mode):
     # The canonical single segment, bootstrap entry and frame directory
     # are checked independently of the code. Toggle neighbouring bits in
@@ -1098,6 +1152,13 @@ def independent_controls(tmp):
             directory.mkdir()
             result = pool.submit(layout_boundaries, directory, sources, BUILD/'compiler'/compiler, mode)
             checks.append((result, per_layout))
+        windows = list(product(subjects, profiles + [('blade_rel', '--internal-release')]))
+        per_window = 120*4 + 12*31
+        for i, (sources, (compiler, mode)) in enumerate(windows):
+            directory = tmp/f'windows-{i}'
+            directory.mkdir()
+            result = pool.submit(load_windows, directory, sources, BUILD/'compiler'/compiler, mode)
+            checks.append((result, per_window))
         aliases = []
         for i, (sources, (compiler, mode)) in enumerate(product(directories, profiles)):
             directory = tmp/f'frame-aliases-{i}'
@@ -1115,6 +1176,7 @@ def independent_controls(tmp):
             attempts += expected
             rejected += count
             changes += count
+    print(f'window_images={len(windows)} window_rejected={len(windows)*per_window}')
     print(f'layout_images={len(layouts)} layout_rejected={len(layouts)*per_layout}')
     print(f'frame_alias_images={len(aliases)} frame_start_aliases={changes}')
     print(f'native_pair_images={len(products)} pair_rejections={len(products)*196*8}')
@@ -1234,7 +1296,7 @@ def integrity(tmp, seed_rejections):
     total, changed = independent_controls(tmp)
     attempts += total
     rejected += changed
-    assert attempts == rejected and rejected >= 60000
+    assert attempts == rejected and rejected >= 80000
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 
 
