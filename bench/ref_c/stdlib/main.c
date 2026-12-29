@@ -293,5 +293,7 @@ int main(void) {
     bench_drawlimits();
     bench_leasehits();
     bench_activetags();
+    bench_timejoins();
+    bench_ticketmoves();
     return fflush(stdout) != 0;
 }

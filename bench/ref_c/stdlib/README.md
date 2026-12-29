@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,713 workloads in both Blade Dev and Release,
+The first command checks 1,745 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -159,6 +159,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [drawlimits](drawlimits.blade) | Signed samples and unsigned offsets from shrinking intervals at both signed limits and across zero |
 | [leasehits](leasehits.blade) | LRU cache hits, full-page eviction and reuse with up to 64 resident keys |
 | [activetags](activetags.blade) | Timer expiry and bitmap admission across four hold intervals |
+| [timejoins](timejoins.blade) | Nearest timestamps across uneven gaps, midpoint ties and out-of-range queries |
+| [ticketmoves](ticketmoves.blade) | Ticket order, inversions and maximum advance under tied deadlines |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -636,6 +638,15 @@ its identifier. Only four different delays are possible, so at most
 four timers can expire on one tick. The checksum includes the admission
 decision, number of active clients and full bitmap after every request.
 C rebuilds the bitmap from an array of deadlines.
+
+The timestamp lookup uses two B-trees with opposite key orders. Each
+query takes the nearer of the two lower bounds. A tie goes to the
+earlier timestamp. C checks all timestamps for each of the 32 queries.
+
+The ticket queue uses priority as the timer deadline and preserves
+arrival order on ties. A bitmap of delivered tickets gives the number
+of earlier tickets still waiting. C counts the same inversions with
+insertion sort. The checksum also includes the largest gain in rank.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
