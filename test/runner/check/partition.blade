@@ -8,11 +8,11 @@
 
   (const driver (slice u8) "test/blade/simulation/cluster_test.blade")
 
-  (fn compile-pair ((s (ref Launch)) (inputs (slice u8))) unit
-    (uses linux (write s) (read inputs))
+  (fn compile-pair ((s (ref Launch)) (inputs (slice u8)) (program (slice u8))) unit
+    (uses linux (write s) (read inputs program))
     (bounds (stack 131072) (heap 8388608) (steps 1152921504606846976))
 
-    (let files (args inputs (args "test/blade/support.blade" driver)))
+    (let files (args inputs (args "test/blade/support.blade" program)))
     (build-image s (args "build/blade1 --internal-dev" files) "@/cluster-dev")
     (build-image s (args "build/blade_rel build" files) "@/cluster-build")
     (verify-both s "@/cluster-dev" 0)
@@ -194,16 +194,60 @@
         "(or (and (or (< i cut) (and (>= i 17) (< i 22))) (== m.sender two.id) (== m.target one.id)) (and (>= i 9) (< i 15) (== m.sender one.id) (== m.target two.id)))")
       (let isolate
         "(or (and (< i cut) (== m.sender two.id) (== m.target one.id)) (and (>= i 10) (< i 15) (== m.sender three.id) (== m.target two.id)) (and (>= i 16) (< i 21) (== m.sender two.id) (== m.target three.id)))")
-      (set! data (changed data first (select (== index 3) isolate reverse))))
+      (let rotating
+        "(or (and (or (< i cut) (>= i 21)) (== m.sender two.id) (== m.target one.id)) (and (>= i cut) (< i (+ cut 5)) (== m.sender one.id) (== m.target two.id)) (and (>= i (+ down 3)) (< i (+ down 8)) (== m.sender two.id) (== m.target three.id)) (and (>= i 18) (< i 22) (== m.sender three.id) (== m.target two.id)))")
+      (let links (select (== index 3) isolate reverse))
+      (set! data (changed data first (select (== index 5) rotating links))))
     (when (>= index 2)
       (let grant
         "(let one (raft-status a)) (let held (deliver t a (raft-send c one.id)))")
       (let retry
         "(exchange t b a) (let _ (deliver t a delayed)) (let _ (deliver t a late)) (let _ (deliver t c held)) (let _ (deliver t c held))")
-      (let delay (select (== index 4) (args "(restart t a)" retry) retry))
+      (let delay (select (>= index 4) (args "(restart t a)" retry) retry))
       (set! data (changed data "(exchange t c a)" (args grant delay))))
     (store s "@/scenario.blade" data)
-    (compile-pair s (changed sources-cluster file "@/scenario.blade")))
+    (let inputs (changed sources-cluster file "@/scenario.blade"))
+    (when (< index 5) (return (compile-pair s inputs driver)))
+    (let single
+      "(when (> seed 65535) (return 2))\n      (let n (trial seed trace))\n      (assert (== (write 1 (window trace 0 n)) n))\n      (return (u64 (!= (at trace 0) 0)))")
+    (let batch
+      "(when (> seed 65504) (return 2)) (let (mut size) (type (array u16 1))) (for offset 0 32 (let n (trial (+ seed offset) trace)) (assert (== (at trace 0) 0)) (set! (at size 0) (u16 n)) (assert (== (write 1 (view-as u8 size)) 2)) (assert (== (write 1 (window trace 0 n)) n))) (return 0)")
+    (store s "@/batch.blade" (changed (load driver) single batch))
+    (compile-pair s inputs "@/batch.blade"))
+
+  (fn rotating-partitions ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 393216) (heap 536870912) (steps 18446744073709551615))
+
+    (scenario s 5)
+    (let (mut events) (type u64 0))
+    (let (mut digest) (type u64 0))
+    (let (mut cuts) (type (array u64 3)))
+    (let (mut count) (type u64 0))
+    (for group 0 384
+      (let base (+ 34816 (* group 32)))
+      (let batch (witness s (digits-of base) 0))
+      (let (mut pos) (type u64 0))
+      (for offset 0 32
+        (let seed (+ base offset))
+        (let n (+ (u64 (at batch pos)) (* 256 (u64 (at batch (+ pos 1))))))
+        (let trace (window batch (+ pos 2) n))
+        (check-ledger trace seed)
+        (history trace seed true true cuts)
+        (set! events (+ events (/ (- n 1) 2)))
+        (set! digest (+ (* digest 65599) (trace-digest trace)))
+        (set! pos (+ pos 2 n))
+        (set! count (+ count 1)))
+
+      (need (== pos (len batch)) "partition batch framing"))
+
+    (need
+      (and (== (at cuts 0) 87272) (== (at cuts 1) 39171) (== (at cuts 2) 51012))
+      "rotating link faults")
+    (need
+      (and (== events 12716749) (== digest 16133776170561415202))
+      "rotating handoff history")
+    count)
 
   (fn campaigns ((s (ref Launch)) (cases (ref Cursor))) u64
     (uses linux (write s cases))
@@ -256,7 +300,8 @@
           (== (% bytes 2) 1)
           (same (digits-of (trace-digest trace)) row.data)) seed))
 
-    (count-field "partition_seeds=" (+ prior (campaigns s (ref cases))))
+    (count-field "partition_seeds="
+      (+ prior (campaigns s (ref cases)) (rotating-partitions s)))
     (let (mut count) (type u64 0))
     (while (> (len cases.data) 0)
       (decreases (len cases.data))
@@ -272,7 +317,7 @@
       (need (and (> reason 0) (>= bytes 3) (< (decimal seed) 32)) name)
       (let mutant "@/broken.blade")
       (store s mutant (edit-source (source file) scope old row.data))
-      (compile-pair s (changed sources-cluster file mutant))
+      (compile-pair s (changed sources-cluster file mutant) driver)
       (let trace (witness s seed 1))
       (require s
         (and
@@ -302,7 +347,7 @@
       (and (exact-line audit "trust Cluster") (exact-line audit "trust Replay"))
       "cluster trust")
     (canonical s driver)
-    (compile-pair s sources-cluster)
+    (compile-pair s sources-cluster driver)
     (for tier 0 2
       (execute s (select (== tier 0) "@/cluster-dev" "@/cluster-build") 0)
       (require s (same s.output "543008 15444384279663946159") "cluster event census"))
