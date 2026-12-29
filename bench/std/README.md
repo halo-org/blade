@@ -1208,3 +1208,33 @@ Independent Python references build the threshold matrix recursively,
 count edges in both orientations, search all marks, apply both Sobel
 kernels directly and average the contributing pixels. Both hashlib and
 libsodium check the digests. Neither is needed to run the benchmarks.
+
+## Tile projections, paths and rotations
+
+One operation processes a grayscale tile and folds the SHA-512 digest
+of the result into the checksum. Each row times 64 operations. The label
+ends with the input height and width.
+
+- `ytile_lines` counts pixels of value 192 or more on lines of the form
+  `x + k*y = b`. For each integer `k` from -2 through 2 the histogram
+  covers intercepts -30 through 45. Every bright pixel must contribute
+  exactly one vote to each histogram.
+- `ytile_maxima` keeps the highest four-bit level in each clipped 3 by 3
+  neighborhood. Ties favor the first pixel in row order. Each surviving
+  center stores its level plus one so zero can mark a rejected center.
+- `ytile_pyramid` reduces each 2 by 2 block to its maximum, including
+  partial blocks at the right and bottom. The output starts with the
+  original tile and ends with the global maximum in a single pixel.
+- `ytile_seams` finds a minimum-cost path from top to bottom. Each pixel
+  costs its high six bits. Each step can move one column left or right
+  or stay in the same column. Ties favor the leftmost final column,
+  then the leftmost predecessor at each step back. The result stores
+  the total cost and the path in top-to-bottom order.
+- `ytile_turns` rotates the tile a quarter turn clockwise in place.
+  A bitmap tracks the permutation cycles. The reader checks the number
+  of moved pixels and maps every output coordinate back to the input.
+
+Independent Python references enumerate each line and neighborhood,
+scan the original blocks at each scale, compare complete paths on ties
+and transpose the reversed rows. Both hashlib and libsodium check the
+digests. Running the benchmarks does not require these tools.
