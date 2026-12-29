@@ -1019,6 +1019,7 @@
     (let start (u64 (at data 2)))
     (let count (u64 (at data 3)))
     (when (> (+ start count) 8) (return "bounds"))
+    (let rolling (>= (at data 4) 16))
     (let base (+ 5 (* 3 start)))
     (let (mut state) (type u32 (at data 1)))
     (for i 0 8
@@ -1032,15 +1033,17 @@
         (let (mut value) (type u32 x))
         (when (or (== tag 1) (== tag 2))
           (when (== d 0) (return "zero"))
-          (when (and (== x 0x80000000) (== d 0xffffffff)) (return "overflow"))
-          (let sd (i64 (i32 d)))
-          (let q (/ sx sd))
-          (set! value (u32 (select (== tag 1) q (- sx (* sd q))))))
+          (when (and (not rolling) (== x 0x80000000) (== d 0xffffffff))
+            (return "overflow"))
+          (let sd (select rolling (i64 d) (i64 (i32 d))))
+          (let dividend (select rolling (i64 x) sx))
+          (let q (/ dividend sd))
+          (set! value (u32 (select (== tag 1) q (- dividend (* sd q))))))
         (when (== tag 3)
           (when (>= d 32) (return "shift"))
-          (set! value (u32 (>> sx d))))
+          (set! value (if rolling (* x (<< (u32 1) d)) (u32 (>> sx d)))))
         (let (mut amount) (type u32 (+ value state)))
-        (when (== (at data 4) i)
+        (when (== (& (at data 4) 15) i)
           (when (!= tag 1) (return "tag"))
           (set! amount (^ amount d)))
         (let (mut fee) (type u32 (^ amount 23)))
@@ -1058,7 +1061,18 @@
         (set! state (^ saved (+ amount fee)))
         (set!
           (at data mirror)
-          (+ (^ saved amount) (* fee (<< (u32 1) (lane-shift mode)))))))
+          (+ (^ saved amount) (* fee (<< (u32 1) (lane-shift mode)))))
+        (when rolling
+          (let (mut snapshot) (type (array u32 8)))
+          (for j 0 8
+            (when (< j count) (set! (at snapshot j) (at data (+ base 1 (* 3 j))))))
+
+          (let shift (select (== (& key 16) 0) (- count 1) (u64 1)))
+          (for j 0 8
+            (when (< j count)
+              (set!
+                (at data (+ base 1 (* 3 j)))
+                (at snapshot (% (+ j shift) count))))))))
 
     (set! (at result 0) (- state (at data 0)))
     "ok")
@@ -1076,24 +1090,27 @@
     (set! (at header 3) 116)
     (set! (at header 4) 32768)
     (set! (at header 5) 116)
-    (for i 0 768
+    (for i 0 1536
       (let trial (% i 16))
       (let (mut data) (type (array u32 29)))
       (fill (view-as u8 data) (+ i (* 65537 mode)))
       (pivot-input data (/ i 16) trial)
+      (let rolling (>= i 768))
+      (when rolling (set! (at data 4) (+ (at data 4) 16)))
       (let packet (join (view-as u8 header) (view-as u8 data)))
       (let (mut result) (type (array u32 1)))
       (let outcome (pivot-model data mode result))
       (let expected
         (cond
-          (on (< trial 10) "ok")
+          (on (or (< trial 10) (and rolling (== trial 11))) "ok")
           (on (== trial 10) "zero")
           (on (== trial 11) "overflow")
           (on (== trial 12) "shift")
           (on (< trial 15) "bounds")
           "tag"))
       (need (same outcome expected) "pivot oracle")
-      (let output (if (< trial 10) (join (view-as u8 result) (view-as u8 data)) ""))
+      (let output
+        (if (same expected "ok") (join (view-as u8 result) (view-as u8 data)) ""))
       (run-request s totals backend cmd packet output (not (same outcome "bounds"))))
 
     unit)
@@ -1401,11 +1418,11 @@
     (kernel-checks s (ref totals) node (Kernel "pivot" "(export run Meter Item)" 4 24))
     (need
       (and
-        (== totals.runs (select with-v8 33320 28364))
+        (== totals.runs (select with-v8 48104 41036))
         (== totals.verified 426)
         (== totals.rejected 1340)
-        (== totals.traps (select with-v8 19248 16392)))
-      "mirrored record writes and signed arithmetic")
+        (== totals.traps (select with-v8 25968 22152)))
+      "mirrored writes and overlapping field rotations")
     (count-field "feature_samples=" totals.samples)
     (count-field "feature_runs=" totals.runs)
     (count-field "feature_verified=" totals.verified)
