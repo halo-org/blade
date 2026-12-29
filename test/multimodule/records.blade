@@ -318,6 +318,88 @@
 
     (return stats))
 
+  (fn retry
+    ((code (slice Inst))
+      (goals (slice VC))
+      (cert (mut-slice u64))
+      (scratch (mut-slice u64))) Probes
+    (uses (read code goals) (write cert scratch))
+    (bounds (stack 32768) (steps 18446744073709551615))
+
+    (let (mut table) (type (array CacheEntry 64)))
+    (let (mut data) (type (array u8 192)))
+    (let (mut proof) (type (array u64 4)))
+    (assert (== (solve code goals 1 cert scratch) 4))
+    (for j 0 4
+      (assert (< (at cert j) 256))
+      (set! (at proof j) (at cert j)))
+
+    (for i 0 64
+      (set! (at table i root) (+ 5 (* i 7)))
+      (set! (at table i hit) true))
+
+    (let (mut stats) (type Probes))
+    (let sentinel 0xf0057eef)
+    (for width 1 65
+      (let rows (window table 0 width))
+      (for slot 0 width
+        (let start (+ 72 (% (+ width (* 3 slot)) 8)))
+        (let bytes (window data 0 (+ start 80 32)))
+        (let root (at rows slot root))
+        (set! (at rows slot records) bytes)
+        (for pair 0 2
+          (let pos (+ start (* pair 40)))
+          (set! (at bytes pos) 4)
+          (set! (at bytes (+ pos 1)) 128)
+          (set! (at bytes (+ pos 34)) 4)
+          (set! (at bytes (+ pos 35)) 0)
+          (let wide (view-as u64 (window bytes (+ pos 2) 32)))
+          (for j 0 4
+            (set! (at wide j) (at proof j))
+            (set! (at bytes (+ pos 36 j)) (at proof j))))
+
+        (for trial 0 289
+          (let clean (== trial 288))
+          (let narrow (< trial 32))
+          (let offset (+ start (select narrow 36 38) (/ trial 8)))
+          (let saved (at bytes offset))
+          (when (not clean) (set! (at bytes offset) (^ saved (u8 (<< 1 (% trial 8))))))
+          (set! (at rows slot index) start)
+          (set! (at rows 0 last-row) 255)
+          (for frame 0 4
+            (let bad (and (not clean) (== frame (select narrow 1 2))))
+            (let before (at rows slot index))
+            (when (and bad (== (% trial 8) 0))
+              (set! (at rows slot records) (window bytes 0 (+ offset 32)))
+              (set! (at cert 0) sentinel)
+              (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+              (assert (and (== (at cert 0) sentinel) (== (at rows slot index) before)))
+              (set! (at rows slot records) bytes)
+              (set! stats.rejects (+ stats.rejects 1)))
+            (set! (at cert 4) sentinel)
+            (let n (cache-search rows root code goals 1 cert scratch))
+            (assert (and (== n 4) (== (at cert 4) sentinel)))
+            (assert (== (at rows 0 last-row) slot))
+            (let size (select (== (% frame 2) 0) 34 6))
+            (assert (== (at rows slot index) (+ before size)))
+            (assert (== (verify code goals 1 cert n scratch) (not bad)))
+            (if bad
+              (body
+                (set! stats.flips (+ stats.flips 1)))
+              (body
+                (for j 0 4
+                  (assert (== (at cert j) (at proof j))))
+
+                (when clean (set! stats.hits (+ stats.hits 1))))))
+
+          (set! (at bytes offset) saved))
+
+        (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+        (assert (== (at rows slot index) (+ start 80)))
+        (set! stats.rejects (+ stats.rejects 1))))
+
+    (return stats))
+
   (fn reseal () u64
     (uses linux)
     (bounds (stack 4096) (steps 8589934592))
@@ -347,7 +429,10 @@
     (set! (at code 6) (Inst 34 5 15 2 4))
     (assert (== (vcgen code 7 goals) 2))
     (when (== (argc) 2)
-      (let stream (interleaved code goals cert scratch))
+      (let stream
+        (cond
+          (on (same (argv 1) "retry") (retry code goals cert scratch))
+          (interleaved code goals cert scratch)))
       (report stream.rejects)
       (assert (== (write 1 " ") 1))
       (report stream.flips)
