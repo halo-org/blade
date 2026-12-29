@@ -263,5 +263,20 @@ int main(int argc, char **argv) {
         }
         compare_range(35);
     }
+    /* At width 39 force both samplers to choose UINT64_MAX. Blade
+       cannot split again at pivot + 1. Keep exactly 17 smaller keys
+       and vary which side of the pivot holds each one. */
+    for (unsigned word = 0; word < 131072; ++word) {
+        unsigned bits = word;
+        data[1] = data[11] = data[20] = data[29] = data[39] = UINT64_MAX;
+        for (unsigned i = 1; i < 19; ++i) {
+            if (i == 10) continue;
+            uint64_t key = pivot - 10 + i;
+            data[1 + i] = bits & 1 ? key : UINT64_MAX;
+            data[39 - i] = bits & 1 ? UINT64_MAX : key;
+            bits >>= 1;
+        }
+        compare_range(39);
+    }
     finish_cases();
 }

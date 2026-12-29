@@ -216,5 +216,13 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 576; n < 640; ++n) message(input + offset, n);
+    /* Hash a stream of little-endian sample numbers. Cover all byte
+       alignments, including starts and ends inside a sample. */
+    for (unsigned i = 0; i < 192; ++i) {
+        uint32_t sample = UINT32_C(0x1234ff80) + i;
+        for (unsigned j = 0; j < 4; ++j) input[4 * i + j] = (uint8_t)(sample >> (8 * j));
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 640; n < 704; ++n) message(input + offset, n);
     finish_cases();
 }

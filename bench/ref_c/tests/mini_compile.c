@@ -439,6 +439,24 @@ static void masked_products(uint32_t x, uint32_t mask, uint32_t z) {
     returns(((uint64_t)(x ^ mask) * z) ^ ((uint64_t)mask * z), lines / 8);
 }
 
+/* Restore x from x - y before computing (x + y) * (x - y).
+   Overwrite y with z and compare with the difference of squares. */
+static void restore(uint32_t x, uint32_t y, uint32_t z) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 10; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 1 + i / 7 % 6) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nsub r0 r%u\nmov r%u %u\nadd r%u r0\n"
+                         "add r%u r%u\nmul r0 r%u\nmov r%u %u\nadd r0 r%u\nret\n",
+                         x, a, y, a, b, y, b, b, a, b, a, z, a);
+        check(n > 0 && (size_t)n < sizeof source - pos, "restore IR overflow");
+        pos += (size_t)n;
+        want += 5 + 2 * (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + 4 * 3 + 4 + 1;
+    }
+    exercise(want);
+    returns((uint64_t)x * x - (uint64_t)y * y + z, lines / 10);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -563,5 +581,9 @@ int main(int argc, char **argv) {
     masked_products(UINT32_MAX, UINT32_MAX, UINT32_MAX);
     masked_products(65537, 1, UINT32_MAX);
     masked_products(UINT32_MAX, INT32_MAX, UINT32_C(1) << 31);
+    restore(0, UINT32_MAX, 1);
+    restore(UINT32_MAX, 0, UINT32_MAX);
+    restore(INT32_MAX, UINT32_C(1) << 31, 65537);
+    restore(UINT32_MAX, UINT32_MAX, 0);
     finish_cases();
 }

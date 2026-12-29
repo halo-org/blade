@@ -475,6 +475,34 @@ static void scatter(unsigned n, unsigned phase) {
     finish_trace();
 }
 
+/* Insert alternating keys across the unsigned midpoint. Fill each
+   gap from the opposite direction, then remove its old neighbor and
+   check that a duplicate insertion leaves the replacement intact. */
+static void interleave(unsigned n, int descending) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t base = (UINT32_C(1) << 31) - n;
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned j = descending ? n - 1 - i : i;
+        command(add, base + 2 * j, 0);
+    }
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned j = descending ? i : n - 1 - i;
+        uint32_t key = base + 2 * j;
+        command(add, key + 1, 0);
+        command(drop, key, key);
+        command(add, key + 1, key + 1);
+        command(probe, key, 0);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT64_C(1) << 32, 1, &height) == n, "interleaved keys");
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t key = base + 2 * i + 1;
+        command(drop, key, key);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -551,6 +579,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         scatter(domains[i], 0);
         scatter(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        interleave(domains[i], 0);
+        interleave(domains[i], 1);
     }
     finish_cases();
 }
