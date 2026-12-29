@@ -1,7 +1,7 @@
 (module LanguageCases
   (export language)
   (import Process NativeTest Language TestData LibraryCases DecisionCases EnumCases
-    GenericCases EffectCases TypeCases ErgonomicCases)
+    GenericCases EffectCases TypeCases ErgonomicCases Fixtures BootFiles)
 
   (fn emit-metric ((row (ref Cursor)) (value u64)) unit
     (uses linux (write row))
@@ -151,6 +151,136 @@
         (edge-images s c "@/width" expected)))
     (return (edge-controls s c name src deps)))
 
+  (fn transfer
+    ((s (ref Launch))
+      (c (ref Totals))
+      (limits (slice u8))
+      (input (slice u8))
+      (expected (slice u8))
+      (code u64)) unit
+    (uses linux (write s c) (read limits input expected))
+    (bounds (stack 131072) (heap 67108864) (steps 1152921504606846976))
+
+    (feed s (args "@/fragment" limits) input code)
+    (require s (and (same expected s.output) (== (len s.errors) 0)) limits)
+    (if (== code 0)
+      (body
+        (set! c.checks (+ c.checks 1)))
+      (body
+        (set! c.controls (+ c.controls 1)))))
+
+  (fn hash-inputs ((s (ref Launch)) (c (ref Totals)) (blake bool)) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let data (mmap 65537))
+    (for i 0 65537
+      (set! (at data i) (u8 i)))
+
+    (let (mut rows) (Cursor (load "test/integration/cli/fragment.digests")))
+    (let (mut count) 0)
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (let (mut row) (Cursor (split (ref rows) 10)))
+      (let size (next-item (ref row)))
+      (let n (decimal size))
+      (let first (next-item (ref row)))
+      (let expected (join (select blake first row.data) "\n"))
+      (need (== (len expected) 65) size)
+      (let input (window data 0 n))
+      (let (mut widths) (Cursor (select (> n 4096) "63 64 65 4096" "1 7 55 63 64 65")))
+      (while (> (len widths.data) 0)
+        (decreases (len widths.data))
+        (transfer s c (args (next-item (ref widths)) "65 0 0") input expected 0))
+
+      (transfer s c (args "17 65 1" size) input "" 1)
+      (transfer s c "59 65 2 0" input "" 1)
+      (transfer s c "60 65 3 0" input "" 1)
+      (transfer s c "61 1 0 0" input (window expected 0 1) 1)
+      (transfer s c "62 64 0 0" input (window expected 0 64) 1)
+      (set! count (+ count 1)))
+
+    (need (== count 33) "digest vectors")
+    (when blake
+      (transfer s c "65536 65 0 0" data "" 1)
+      (transfer s c "17 65 0 0" data "" 1))
+    (return unit))
+
+  (fn text-inputs ((s (ref Launch)) (c (ref Totals)) (numbered bool)) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let raw (hex-bytes "0a0a00410d0a80ff09"))
+    (let answer
+      (select numbered
+        (hex-bytes "31090a32090a330900410d0a340980ff09")
+        "0a 0a 00 41 0d 0a 80 ff 09\n"))
+    (transfer s c "1 1 0 0" "" "" 0)
+    (transfer s c "1 1 0 0" raw answer 0)
+    (transfer s c "5 2 0 0" raw answer 0)
+    (transfer s c "64 8 1 0" raw "" 1)
+    (transfer s c "64 1 1 5" raw
+      (select numbered (hex-bytes "31090a32090a330900410d") "0a 0a 00 41 0d") 1)
+    (let text (mmap 4097))
+    (let out (mmap 16384))
+    (let (mut used) 0)
+    (let tab (hex-bytes "09"))
+    (for i 0 2048
+      (let _ (append text (* 2 i) "X\n"))
+      (when numbered
+        (set! used (append out used (number (+ 1 i))))
+        (set! used (append out used tab))
+        (set! used (append out used "X\n"))))
+
+    (set! (at text 4096) 88)
+    (if numbered
+      (body
+        (set! used (append out used "2049"))
+        (set! used (append out used tab))
+        (set! used (append out used "X")))
+      (body
+        (for i 0 256
+          (set! used
+            (append out used "58 0a 58 0a 58 0a 58 0a 58 0a 58 0a 58 0a 58 0a\n")))
+
+        (set! used (append out used "58\n"))))
+    (let (mut widths) (Cursor "1 2 15 16 17 1023 1024 1025 4095 4096 4097"))
+    (while (> (len widths.data) 0)
+      (decreases (len widths.data))
+      (let width (next-item (ref widths)))
+      (transfer s c (args width "7 0 0") text (window out 0 used) 0))
+
+    (let (mut stops) (Cursor "0 1 2 9 15 16 17 47 48 49 255 1023 1024 1025 4095 4096"))
+    (while (> (len stops.data) 0)
+      (decreases (len stops.data))
+      (let stop (next-item (ref stops)))
+      (let prefix (window out 0 (decimal stop)))
+      (transfer s c (args "17 5 2" stop) text prefix 1)
+      (transfer s c (args "4096 31 3" stop) text prefix 1))
+
+    (return unit))
+
+  (fn fragment-cases ((s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let (mut apps) (Cursor "b2sum sha256sum hexdump nl"))
+    (for i 0 4
+      (let app (next-item (ref apps)))
+      (let file (join "test/integration/cli/" (join app ".blade")))
+      (let inputs (args "--std test/blade/effects/fragment.fixture" file))
+      (for tier 0 2
+        (let cc (compile-selector (select (== tier 0) "dev" "build")))
+        (compile-case s (args cc inputs) "@/fragment")
+        (verify-both s "@/fragment" 0)
+        (if (< i 2)
+          (body
+            (hash-inputs s c (same app "b2sum")))
+          (body
+            (text-inputs s c (same app "nl"))))))
+
+    (return unit))
+
   (fn language ((s (ref Launch)) (suite (slice u8))) bool
     (uses linux (write s) (read suite))
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
@@ -166,7 +296,9 @@
       (edge-runs s c "or_routes" "" "13 17 13 17 13 23 23 31"))
     (when (same suite "ergonomics") (ergonomics s c))
     (when (same suite "generic_types") (generic-types s c))
-    (when (same suite "effects") (effects s c))
+    (when (same suite "effects")
+      (effects s c)
+      (fragment-cases s c))
     (when (same suite "generics_fn")
       (generic-functions s c)
       (edge-runs s c "generic_iterators" "" "0 1 2 7 0 9 2 15 0"))
