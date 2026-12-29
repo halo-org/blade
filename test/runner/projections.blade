@@ -318,23 +318,142 @@
 
     (return unit))
 
+  (fn projection-audit ((s (ref Launch)) (files (slice u8)) (fail bool)) (slice u8)
+    (uses linux (write s) (read files))
+    (bounds (stack 65536) (heap 8388608) (steps 18446744073709551615))
+
+    (let public (args "audit --status" files))
+    (execute s (args release public) 0)
+    (let status (join s.output ""))
+    (require s (== (len s.errors) 0) files)
+    (execute s (args dev public) 0)
+    (require s (and (same s.output status) (== (len s.errors) 0)) files)
+    (let strict (args "audit --strict" files))
+    (let code (select fail 6 0))
+    (execute s (args release strict) code)
+    (require s (and (same s.output status) (== fail (> (len s.errors) 0))) files)
+    (let error (join s.errors ""))
+    (execute s (args dev strict) code)
+    (require s (and (same s.output status) (same s.errors error)) files)
+    status)
+
   (fn projection-status ((s (ref Launch)) (text (slice u8)) (stem (slice u8)))
     (slice u8)
     (uses linux (write s) (read text stem))
     (bounds (stack 131072) (heap 16777216) (steps 18446744073709551615))
 
     (save (path s "@/subject") text)
-    (execute s (args release "audit --status @/subject") 0)
-    (let status (join s.output ""))
-    (require s (== (len s.errors) 0) stem)
-    (execute s (args dev "audit --status @/subject") 0)
-    (require s (and (same s.output status) (== (len s.errors) 0)) stem)
-    (execute s (args release "audit --strict @/subject") 6)
-    (require s (and (same s.output status) (> (len s.errors) 0)) stem)
-    (let error (join s.errors ""))
-    (execute s (args dev "audit --strict @/subject") 6)
-    (require s (and (same s.output status) (same s.errors error)) stem)
+    (let status (projection-audit s "@/subject" true))
+    (require s (> (len status) 0) stem)
     status)
+
+  (fn first-failure ((s (ref Launch)) (text (slice u8)) (clause (slice u8))) (slice u8)
+    (uses linux (write s) (read text clause))
+    (bounds (stack 8192) (heap 131072) (steps 1125899906842624))
+
+    (when (== (len clause) 0) (return ""))
+    (let offset (find text clause))
+    (need (< offset (len text)) clause)
+    (let (mut line) (type u64 1))
+    (let (mut start) (type u64 0))
+    (for i 0 offset
+      (when (== (at text i) 10)
+        (set! line (+ line 1))
+        (set! start (+ i 1))))
+
+    (let column (+ 2 (- offset start)))
+    (let location (join (number line) (join ":" (number column))))
+    (join "  --> " (join (path s "@/subject") (join ":" location))))
+
+  (fn ledger-projections ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 196608) (heap 268435456) (steps 18446744073709551615))
+
+    (let (mut files) (type (array Cursor 3)))
+    (set! (at files 0 data) "test/blade/strict_corpus/samples.blade")
+    (set! (at files 1 data) "@/subject")
+    (set! (at files 2 data) "test/blade/nonfunc/ledger.blade")
+    (let (mut orders) (type (array Cursor 6)))
+    (for order 0 6
+      (for j 0 3
+        (let index (% (+ order (* j (+ 1 (/ order 3)))) 3))
+        (set!
+          (at orders order data)
+          (args (at orders order data) (at files index data)))))
+
+    (let vault (load "test/blade/strict_corpus/vault.blade"))
+    (let record (replacement vault "(right u64)" "(right u64) (paid u64) (due u64)"))
+    (let (mut clauses) (type (array Cursor 4)))
+    (set! (at clauses 0 data) "(== result.left (old a))")
+    (set! (at clauses 1 data) "(== result.right (old b))")
+    (set! (at clauses 2 data) "(== result.paid 0)")
+    (set! (at clauses 3 data) "(== result.due 1)")
+    (let original (args (at clauses 0 data) (at clauses 1 data)))
+    (let owner "export fn Vault.deposit")
+    (let (mut controls) (type u64 0))
+    (let (mut checks) (type u64 0))
+    (for mask 0 16
+      (let (mut values) (Cursor "a b 0 1"))
+      (let (mut constructor) (type (slice u8) "(Deposit"))
+      (let (mut lost) (type u64 0))
+      (for i 0 4
+        (let fault (!= (& mask (<< 1 i)) 0))
+        (let value (next-item (ref values)))
+        (set! constructor (args constructor (select fault "9" value)))
+        (set! lost (+ lost (u64 fault))))
+
+      (let src (replacement record "(Deposit a b)" (join constructor ")")))
+      (let missing (number lost))
+      (let totals (join "proved_clauses=" (number (- 22 lost))))
+      (let summary
+        (args totals
+          (args
+            (join "unproved_clauses=" missing)
+            (args (join "unproved_export_clauses=" missing) "unproved_bounds=27"))))
+      (for first 0 4
+        (for order 0 6
+          (let (mut ordered) (type (slice u8) ""))
+          (let (mut failed) (type (slice u8) ""))
+          (let (mut lines) (type (array Cursor 4)))
+          (for i 0 4
+            (let step (+ 1 (/ order 3)))
+            (let next (% (+ order (* step i)) 3))
+            (let slot (select (== i 0) first (% (+ first 1 next) 4)))
+            (let clause (at clauses slot data))
+            (let fault (!= (& mask (<< 1 slot)) 0))
+            (when (and fault (== (len failed) 0)) (set! failed clause))
+            (let prefix (select fault "  ensures [unproved] " "  ensures [proved] "))
+            (set! (at lines i data) (join prefix clause))
+            (set! ordered (args ordered clause)))
+
+          (let text (replacement src original ordered))
+          (save (path s "@/subject") text)
+          (let location (first-failure s text failed))
+          (for j 0 6
+            (let inputs (at orders j data))
+            (let status (projection-audit s inputs (!= mask 0)))
+            (require s (exact-line status summary) inputs)
+            (let (mut prior) (find status owner))
+            (for i 0 4
+              (let line (at lines i data))
+              (replayed status owner line)
+              (let pos (find status line))
+              (require s (> pos prior) line)
+              (set! prior pos))
+
+            (replayed status "private fn Ledger.slot"
+              "  ensures [proved] (== result index)")
+            (replayed status "export fn Vault.credit"
+              "  ensures [proved] (== result d.right)")
+            (if (== mask 0)
+              (body
+                (set! checks (+ checks 1)))
+              (body
+                (require s (exact-line s.errors location) location)
+                (set! controls (+ controls 1))))))))
+
+    (need (and (== checks 144) (== controls 2160)) "ledger projection permutations")
+    controls)
 
   (struct Projection
     (clause (slice u8))
@@ -527,7 +646,8 @@
     (need (and (== checks 15) (>= controls 97)) "missing proof cases")
     (set! controls (+ controls (paired-clauses s (split (ref sections) 126))))
     (set! controls (+ controls (triple-clauses s sections.data)))
-    (set! checks (+ checks 16 12))
+    (set! controls (+ controls (ledger-projections s)))
+    (set! checks (+ checks 16 12 144))
     (let extra (predicates s))
     (let (mut guards) (Cursor (load "test/runner/guards.cases")))
     (let (mut count) (type u64 0))
