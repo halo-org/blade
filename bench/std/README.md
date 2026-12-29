@@ -877,3 +877,28 @@ output or schedule.
 Independent Python references reproduce all 40 checksums. They compare
 SHA-512 output with libsodium. The benchmarks do not require Python or
 libsodium.
+
+## Grid regions, postings and weighted counts
+
+Each module times eight cases. One operation processes one grid, posting
+list or batch, including the checks on the result.
+
+- `ymesh_cells` uses a queue and two bitmaps to find connected regions
+  in a square grid. Only cells that share an edge count as neighbors.
+  The checksum includes the area and perimeter of each region.
+- `ymesh_deltas` sorts document IDs and writes the gaps as unsigned
+  variable-length integers to a byte ring. The decoder checks each ID
+  against the sorted list. Cases include duplicate IDs and gaps that
+  take five bytes.
+- `ymesh_fifo` fills orders from the oldest stock first. A sale can
+  split a lot or consume several lots. The cost of the units sold and
+  the cost of the remaining stock must add up to the purchase cost.
+- `ymesh_groups` merges linked IDs under the smallest ID in each group.
+  A bitmap tracks the remaining roots. A second pass counts members
+  and checks each group size against the count recorded during merges.
+- `ymesh_histogram` accumulates sample weights in a B-tree. A scan of
+  the bins finds the minimum, quartiles and maximum. Each value must
+  match the same rank in a sorted list that repeats samples by weight.
+
+Independent Python references reproduce all 40 checksums. Running the
+benchmarks does not require Python.
