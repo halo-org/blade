@@ -442,6 +442,7 @@
           (or
             (starts file "examples/cert_authority/")
             (starts file "examples/time_authority/")
+            (starts file "examples/secret_keeper/")
             (starts file "examples/config_vault/")
             (starts file "examples/signed_pkg/")
             (starts file "examples/escrow_ledger/")
@@ -1321,6 +1322,127 @@
       (set! count (+ count 12)))
 
     (+ count 5))
+
+  (fn keeper-audit ((s (ref Launch)) (files (slice u8))) unit
+    (uses linux (read files) (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let view (audit-pair s (args "audit" files)))
+    (need (not (has view "linux")) "ambient keeper replay I/O")
+    (let (mut rows) (Cursor (rest view (find view "pure Keeper "))))
+    (let closure (split (ref rows) 10))
+    (let (mut names)
+      (Cursor
+        "Keeper.plan Keeper.advance Keeper.issue-policy Keeper.receipt Keeper.permitted Keeper.immediate Keeper.outstanding Keeper.current Keeper.newer Keeper.transition Keeper.nonce-for Keeper.derive Hkdf.hkdf-sha256 Hmac.hmac-verify Hmac.hmac-sha256 Sha256.digest Ct.ct_eq_bytes"))
+    (while (> (len names.data) 0)
+      (decreases (len names.data))
+      (let name (next-item (ref names)))
+      (need (has closure name) name))
+
+    (need
+      (== (prefix-lines (load "test/runner/guards.cases") "examples/secret_keeper/") 64)
+      "keeper guard coverage"))
+
+  (fn secret-keeper ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/secret_keeper/linux.blade")
+    (let core "examples/secret_keeper/logic.blade")
+    (let cipher "examples/secret_keeper/cipher.blade")
+    (let service "examples/secret_keeper/service.blade")
+    (let replay "examples/secret_keeper/replay.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups replay))
+    (app-audit s native "Keeper" "" 42)
+    (app-audit s memory "Keeper" "" 42)
+    (keeper-audit s memory)
+    (let (mut count) (app-budgets s "examples/secret_keeper" entry native memory))
+    (set! count (+ count (tuned-steps s "examples/secret_keeper" entry native memory)))
+    (need (== count 385) "keeper budget controls")
+    (let build "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+    (reject s (args build (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (store s "@/bad.blade"
+      (changed (load core) "(let (mut zero)" "(let _ (argc)) (let (mut zero)"))
+    (reject s
+      (args build (changed memory core "@/bad.blade")) 56
+      "pure: Keeper.admissible: argc")
+    (let data (load replay))
+    (let policy (app-vector data "policy-vector"))
+    (let request (app-vector data "request-vector"))
+    (let sealed (app-vector data "seal-vector"))
+    (let opened (app-vector data "open-vector"))
+    (let rotated (app-vector data "rotate-vector"))
+    (let envelope (rest sealed 160))
+    (need
+      (and
+        (== (len policy) 128)
+        (== (len request) 120)
+        (== (len envelope) 104)
+        (== (len opened) 264)
+        (== (len rotated) 264)) "keeper vectors")
+    (store s "@/keeper-run" "exec \"$1\" 3<\"$2\" 4>\"$3\" 5<\"$4\"\n")
+    (let cmd "/bin/sh @/keeper-run @/keeper @/anchor @/journal @/confirmation")
+    (let blocked "/bin/sh @/keeper-run @/blocked @/anchor @/journal @/confirmation")
+    (let (mut modes) (Cursor "dev build tuned"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/keeper")
+      (store s "@/confirmation" (hex-bytes "01"))
+      (set! count (+ count (anchored-inputs s cmd policy request envelope)))
+      (require s (same (fetch s "@/journal") (window sealed 0 160)) "sealed receipt")
+      (blocked-adapter s cc native entry "(read 3 buf)" blocked request "" "")
+      (blocked-adapter s cc native entry "(read 0 buf)" blocked request "" "")
+      (blocked-adapter s cc native entry "(write 4 data)" blocked request "" "")
+      (blocked-adapter s cc native entry "(read 5 buf)" blocked request "" "")
+      (blocked-adapter s cc native entry "(write 1 msg)" blocked request "" "")
+      (store s "@/anchor" (app-vector data "open-policy"))
+      (denied-frame s cmd request)
+      (store s "@/confirmation" "")
+      (denied-frame s cmd envelope)
+      (store s "@/confirmation" (hex-bytes "00"))
+      (denied-frame s cmd envelope)
+      (require s
+        (same (fetch s "@/journal") (window opened 0 160)) "prepared but not released")
+      (store s "@/confirmation" (hex-bytes "01"))
+      (compare-fed s cmd 0 envelope (rest opened 160))
+      (store s "@/anchor" (app-vector data "rotate-policy"))
+      (denied-frame s cmd envelope)
+      (compare-fed s cmd 0 (app-vector data "rotate-wire") (rest rotated 160))
+      (require s (same (fetch s "@/journal") (window rotated 0 160)) "rotation receipt")
+      (store s "@/anchor" (app-vector data "after-policy"))
+      (denied-frame s cmd envelope)
+      (denied-frame s cmd (app-vector data "rotate-wire"))
+      (compare-fed s cmd 0
+        (app-vector data "after-request")
+        (rest (app-vector data "after-vector") 160))
+      (validated s cc memory "@/keeper-replay")
+      (quiet s "@/keeper-replay" 0)
+      (replay-fault s cc memory core "derive" "blade/secret-keeper/v1"
+        "blade/secret-keeper/v2")
+      (replay-fault s cc memory core "nonce-for" "(window wire 32 8)"
+        "(window wire 24 8)")
+      (replay-fault s cc memory core "plan" "SKQ1" "SKR1")
+      (replay-fault s cc memory core "plan" "(select (== action Seal) 16 24)"
+        "(select (== action Seal) 24 16)")
+      (replay-fault s cc memory core "transition" "(!= (word next 32)"
+        "(== (word next 32)")
+      (replay-fault s cc memory cipher "seal" "SKE1" "SKE2")
+      (replay-fault s cc memory cipher "unseal" "(window envelope 88 16)"
+        "(window envelope 87 16)")
+      (replay-fault s cc memory service "deliver" "(!= (at ack 0) 1)"
+        "(!= (at ack 0) 2)")
+      (replay-fault s cc memory service "serve" "(receive setup true)"
+        "(receive setup false)")
+      (replay-fault s cc memory service "self-check" "(chacha20-xor key 1"
+        "(chacha20-xor key 2")
+      (set! count (+ count 30)))
+
+    (+ count 6))
 
   (fn lease-inputs
     ((s (ref Launch))
@@ -2735,6 +2857,8 @@
       "64-byte receipt|512 schedules|Replay exits silently with status 0|Ed25519|SHA-256")
     (prepare-guide s "time_authority" 3
       "128-byte receipt|512 schedules|Replay exits silently with status 0|Ed25519|SHA-256")
+    (prepare-guide s "secret_keeper" 3
+      "160-byte receipt|768 schedules|Replay exits silently with status 0|HKDF-SHA256|ChaCha20-Poly1305")
     (prepare-guide s "lease_lock" 3
       "171-byte reply|640 schedules|Replay exits silently with status 0|Ed25519|SHA-256")
     (prepare-guide s "merkle_log" 3
@@ -2787,6 +2911,7 @@
     (run-guide s "escrow_ledger" " 32 00 00 00 50 00 00 00 02 00 00 00\n")
     (run-guide s "cert_authority" " 43 41 50 31 28 00 00 00 68 00 00 00 01 00 00 00\n")
     (run-guide s "time_authority" " 54 53 52 31 44 33 22 11 02 00 00 00 01 00 00 00\n")
+    (run-guide s "secret_keeper" " 53 4b 45 31 44 33 22 11 88 77 66 55 20 00 00 00\n")
     (run-guide s "lease_lock" " 01 00 00 00 65 00 00 00 01 00 00 00 01 00 00 00\n")
     (run-guide s "merkle_log" " 4d 4c 47 31 07 00 01 00 00 00 00 00 00\n")
     (run-guide s "job_scheduler"
@@ -2808,7 +2933,7 @@
     (run-guide s "webhook_relay" "ffffffff:2:deploy01\n00010000:1:status42\n")
     (run-guide s "cap_gateway"
       " 00 00 00 04 00 00 00 00 00 00 00 00 04 01 00 00\n 00 00 00 00 01 01 04 00 00 00 01 88 00 00 03 00\n 01 00 00 00 01 6f 6b 0a\n")
-    67)
+    70)
 
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
@@ -2843,6 +2968,7 @@
     (set! checks (+ checks (escrow-ledger s)))
     (set! checks (+ checks (certificate-authority s)))
     (set! checks (+ checks (time-authority s)))
+    (set! checks (+ checks (secret-keeper s)))
     (set! checks (+ checks (lease-lock s)))
     (set! checks (+ checks (merkle-log s)))
     (set! checks (+ checks (job-scheduler s)))
