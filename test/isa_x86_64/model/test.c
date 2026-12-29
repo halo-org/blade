@@ -353,6 +353,83 @@ static void test_mapping(void)
     assert(x.os.status == 42 && x.os.exited);
 }
 
+static void test_probes(void)
+{
+    reset();
+    RUN(0xf9);
+    assert(x.cpu.rflags == 0x203 && x.defined == STATUS);
+    reset();
+    /* Only subleaf zero of the structured extended features is modeled. */
+    r[RAX] = 7;
+    r[RCX] = 1;
+    FAULT(UNSUPPORTED, 0x0f,0xa2);
+    r[RCX] = 0;
+    FAULT(INVALID, 0x0f,0x01,0xd0);
+    x.cpuid[1][2] = 1u << 27;
+    x.xcr0 = UINT64_C(0x1234567887654321);
+    r[RAX] = 1;
+    RUN(0x0f,0xa2);
+    assert(r[RCX] == (1u << 27));
+    FAULT(UNSUPPORTED, 0x0f,0x01,0xd0);
+    r[RCX] = 0;
+    RUN(0x0f,0x01,0xd0);
+    assert(r[RAX] == 0x87654321 && r[RDX] == 0x12345678);
+    assert(x.cpu.rflags == 0x202 && x.defined == STATUS);
+}
+
+static void test_string_faults(void)
+{
+    reset();
+    r[RSI] = DATA;
+    r[RDI] = DATA + PAGE - 12;
+    r[RCX] = 2;
+    for (unsigned i = 0; i < 16; ++i) data[i] = i + 1;
+    CODE(0xf3,0x48,0xa5);
+    assert(x86_step(&x, NULL) == PAGE_FAULT && x.cpu.rip == BASE);
+    assert(r[RSI] == DATA + 8 && r[RDI] == DATA + PAGE - 4 && r[RCX] == 1);
+    assert(!memcmp(data, data + PAGE - 12, 8));
+    for (unsigned i = PAGE - 4; i < PAGE; ++i) assert(!data[i]);
+    perm[2] = WRITE;
+    assert(x86_step(&x, NULL) == STEP && r[RCX] == 0 && r[RDI] == DATA + PAGE + 4);
+    assert(!memcmp(data, data + PAGE - 12, 16));
+    r[RDI] = DATA + PAGE - 2;
+    r[RCX] = 4;
+    r[RAX] = 0x42;
+    x.cpu.rflags |= CF | ZF;
+    CODE(0xf2,0xae);
+    assert(x86_step(&x, NULL) == PAGE_FAULT && x.cpu.rip == BASE);
+    assert(r[RDI] == DATA + PAGE && r[RCX] == 2 && x.cpu.rflags == (0x202 | CF | ZF));
+    data[PAGE] = 0x42;
+    perm[2] = READ;
+    assert(x86_step(&x, NULL) == STEP && r[RCX] == 1 && (x.cpu.rflags & ZF));
+    r[RCX] = 0;
+    r[RDI] = UINT64_MAX;
+    RUN(0xf3,0x48,0xab);
+    assert(r[RDI] == UINT64_MAX);
+    FAULT(PAGE_FAULT, 0x48,0xab);
+    r[RSI] = UINT64_MAX;
+    FAULT(PAGE_FAULT, 0xac);
+}
+
+static void test_scalar_float(void)
+{
+    reset();
+    r[RAX] = UINT64_C(0x8000000000000000);
+    RUN(0xf3,0x48,0x0f,0x2a,0xc0);
+    assert(x.cpu.ymm[0].d[0] == 0xdf000000 && x.cpu.mxcsr == 0x1f80);
+    r[RAX] = 16777217;
+    RUN(0xf3,0x0f,0x2a,0xc0);
+    assert(x.cpu.ymm[0].d[0] == 0x4b800000 && x.cpu.mxcsr == 0x1fa0);
+    r[RDI] = DATA + PAGE - 4;
+    RUN(0xf3,0x0f,0x5e,0x07);
+    assert(x.cpu.ymm[0].d[0] == 0x7f800000 && x.cpu.mxcsr == 0x1fa4);
+    FAULT(PAGE_FAULT, 0xf3,0x48,0x0f,0x2a,0x07);
+    ++r[RDI];
+    FAULT(PAGE_FAULT, 0xf3,0x0f,0x58,0x07);
+    x.cpu.mxcsr = 0x9f80;
+    FAULT(UNSUPPORTED, 0xf3,0x0f,0x5e,0xc1);
+}
+
 int main(void)
 {
     test_faults();
@@ -360,6 +437,9 @@ int main(void)
     test_extensions();
     test_copy_restart();
     test_vector_edges();
+    test_probes();
+    test_string_faults();
+    test_scalar_float();
     exhaustive_byte_flags();
     test_files();
     test_mapping();

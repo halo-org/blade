@@ -30,7 +30,29 @@ static int image(const uint8_t *buf, uint32_t n) {
            !memcmp(buf + sizeof file, &segment, sizeof segment);
 }
 
-static unsigned rejected;
+static unsigned rejected, decoded;
+
+/* Decode only bytes inside the file segment. The executable page also
+   contains zero fill. A fetch beyond the file must not complete an opcode. */
+static enum X86Result checked_step(X86 *x, const uint8_t *buf, uint32_t n) {
+    uint64_t pc = x->cpu.rip - BASE;
+    Instruction d, prefix;
+    if (pc < HEAD || pc >= n || x86_decode(buf + pc, n - pc, &d) != STEP) abort();
+    for (unsigned k = 0; k < d.length; ++k) {
+        if (x86_decode(buf + pc, k, &prefix) != PAGE_FAULT) abort();
+        ++rejected;
+    }
+    uint64_t next = x->cpu.rip + d.length;
+    enum X86Op op = OP_COUNT;
+    enum X86Result result = x86_step(x, &op);
+    if (op != d.op) abort();
+    if (d.relative) {
+        if (x->cpu.rip != next + d.displacement && (op != JCC || x->cpu.rip != next)) abort();
+    } else if (op != CALL && op != JMP && op != RET && x->cpu.rip != next) abort();
+    ++decoded;
+    return result;
+}
+
 static void controls(const uint8_t *buf, uint32_t n) {
     uint8_t bad[PAGE];
     if (!image(buf, n)) abort();
@@ -74,8 +96,7 @@ static void simulate(const char *name, const uint8_t *buf, uint32_t n,
             x86_step(&x, &op) != STEP || op != LEA || x.cpu.gpr[R13] != target - 16) abort();
     }
     for (unsigned i = 0; i < 10000; ++i) {
-        if (x.cpu.rip < BASE + HEAD || x.cpu.rip >= BASE + n) abort();
-        enum X86Result result = x86_step(&x, NULL);
+        enum X86Result result = checked_step(&x, buf, n);
         if (result == STEP) continue;
         const File *out = &x.os.files[1];
         if (result == HALT && x.os.exited && x.os.status == status &&
@@ -137,5 +158,5 @@ int main(void) {
     check("dot-avx2.elf", dot_avx2, "", expected);
     check("slice-near.elf", slice_near, "", 3);
     check("slice-short.elf", slice_short, "", 3);
-    printf("elf_controls=%u\n", rejected);
+    printf("elf_controls=%u elf_steps=%u\n", rejected, decoded);
 }

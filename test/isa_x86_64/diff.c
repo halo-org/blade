@@ -1,6 +1,7 @@
 #include "model/x86.h"
 #include "enc/simd.h"
 
+#include <cpuid.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -18,6 +19,7 @@ Cpu initial, actual;
 uint8_t extended_state;
 extern uint8_t arena[2 * PAGE], snapshot[];
 extern void run_native(void);
+extern uint64_t read_xcr0(void);
 static X86 x;
 static uint8_t memory[2 * PAGE], pages[2];
 static unsigned coverage[OP_COUNT], passed, mismatches;
@@ -867,6 +869,95 @@ static unsigned partition(uint64_t base, int native)
     return tested;
 }
 
+/* The compiler's entry stub probes leaf 7.0 and XCR0. Supply those values
+   explicitly to the model. Only these two user-mode queries run natively. */
+static int probes(void)
+{
+    uint8_t data[PAGE];
+    unsigned *leaf = x.cpuid[7];
+    __cpuid_count(7, 0, leaf[0], leaf[1], leaf[2], leaf[3]);
+    inputs(data);
+    initial.gpr[RAX] = 7;
+    initial.gpr[RCX] = 0;
+    Sequence id = {.code = {0x0f,0xa2}, .expected = {CPUID + 1}, .n = 2};
+    check(0, &id, data);
+    /* AVX2 is already a prerequisite of the native harness. */
+    x.cpuid[1][2] = 1u << 27;
+    x.xcr0 = read_xcr0();
+    Sequence state = {.code = {0x0f,0x01,0xd0}, .expected = {XGETBV + 1}, .n = 3};
+    check(0, &state, data);
+    return !!(leaf[1] & (1u << 29));
+}
+
+/* Supplement, rather than perturb, the original deterministic stream.
+   All generated data addresses remain in the middle of the RW page. */
+static void emitted_paths(uint64_t base, unsigned count, int sha)
+{
+    for (unsigned i = 0; i < count; ++i) {
+        uint8_t data[PAGE];
+        inputs(data);
+        Sequence buffer = {0}, *s = &buffer;
+        XCode code = x_init(s->code, sizeof s->code, NULL, 0), *c = &code;
+        int a = random64() % 16, b = random64() % 16, native = 1;
+        initial.gpr[RDI] = base + 1024;
+        XRM src = i & 8 ? xr(b) : xm(X_DI, 16 * (int)(i & 31));
+        switch (i % 8) {
+        case 0: case 1:
+            PUT(MOVDQA, x_vec(c, XV_MOVDQA, 0, a, 0, src, 0));
+            PUT(PSHUFB, x_vec(c, XV_PSHUFB, 0, a, a, xr(b), 0));
+            PUT(PALIGNR, x_vec(c, XV_PALIGNR, 0, b, b, xr(a), (i >> 3) & 255));
+            PUT(PBLENDW, x_vec(c, XV_PBLENDW, 0, a, a, xr(b), random64() & 255));
+            break;
+        case 2:
+            PUT(SHA256MSG1, x_vec(c, XV_SHA256MSG1, 0, a, a, src, 0));
+            PUT(SHA256MSG2, x_vec(c, XV_SHA256MSG2, 0, b, b, xr(a), 0));
+            PUT(SHA256RNDS2, x_vec(c, XV_SHA256RNDS2, 0, a, a, xr(b), 0));
+            native = sha;
+            break;
+        case 3: case 4:
+            PUT(CVTSI2SS, x_cvtsi2ss(c, i & 16 ? 64 : 32, a, src));
+            PUT(ADDSS, x_vec(c, XV_ADDSS, 0, b, b, xr(a), 0));
+            PUT(DIVSS, x_vec(c, XV_DIVSS, 0, a, a, xr(b), 0));
+            break;
+        case 5:
+            PUT(DIVSS, x_vec(c, XV_DIVSS, 0, a, a, src, 0));
+            break;
+        case 6:
+            initial.gpr[RCX] = (i >> 3) % 33;
+            initial.gpr[RSI] = base + 1024 + (int)(i % 17) - 8;
+            if (i & 8) initial.rflags |= 1u << 10;
+            PUT(LODSB, x_put(c, 0xac, 1));
+            PUT(STOSB, x_put(c, 0xaa, 1));
+            PUT(STOSQ, x_put(c, 0xab48, 2));
+            if (i & 16) PUT(MOVSQ, x_put(c, 0xa548f3, 3));
+            else PUT(STOSQ, x_put(c, 0xab48f3, 3));
+            PUT(MOVSQ, x_put(c, 0xa548, 2));
+            break;
+        case 7:
+            if (i & 8) {
+                initial.gpr[RCX] = (i >> 4) % 65;
+                if (i & 16) initial.rflags |= 1u << 10;
+                data[1024 + (i & 16 ? -1 : 1) * (int)(i % 37)] = (uint8_t)initial.gpr[RAX];
+                PUT(SCASB, x_put(c, 0xaef2, 2));
+            } else {
+                static const uint8_t exchanges[] = {0x91, 0x92, 0x93, 0x97};
+                PUT(STC, x_put(c, 0xf9, 1));
+                PUT(BTS, x_bts(c, 64, xm(X_DI, -1), (i >> 4) & 255));
+                PUT(XCHG, x_put(c, PICK(exchanges), 1));
+            }
+            break;
+        }
+        s->n = c->n;
+        /* No original-stream operand oracle applies to these groups. */
+        unsigned index = 16 * (i + 1);
+        if (!replay(index, s, data, native)) {
+            define_flags(s);
+            if (!replay(index, s, data, native)) fail(index, s, "undefined flags");
+        }
+        passed += native;
+    }
+}
+
 static void differential(unsigned count)
 {
     uint64_t base = (uintptr_t)arena;
@@ -904,6 +995,9 @@ static void differential(unsigned count)
         }
         ++passed;
     }
+    int sha = probes();
+    emitted_paths(base, count / 2, sha);
+    printf("emitted_sequences=%u native_sha=%d\n", count / 2, sha);
     for (unsigned op = 0; op < OP_COUNT; ++op) {
         if (!coverage[op]) {
             fprintf(stderr, "untested opcode %u\n", op);

@@ -2,10 +2,13 @@
 #define BLADE_SIMD_H
 #include "x64.h"
 
-/* vl=0: legacy SSE2, vl=128 or 256: VEX. For binary ops, left is dst on
+/* vl=0: legacy XMM, vl=128 or 256: VEX. For binary ops, left is dst on
    legacy and the first source on VEX. Pass left=0 for two-operand ops.
    Stores and extracts put the r/m operand first, with r the source. */
 enum XVec {
+    XV_LEGACY = 0x20000,
+    XV_PSHUFB = 0x20600, XV_PALIGNR = 0x2270f, XV_PBLENDW = 0x2270e,
+    XV_SHA256RNDS2 = 0x202cb, XV_SHA256MSG1 = 0x202cc, XV_SHA256MSG2 = 0x202cd,
     XV_TWO = 0x1000, XV_IMM = 0x2000, XV_VEX = 0x4000, XV_128 = 0x8000, XV_256 = 0x10000,
     XV_MOVUPS = 0x1110, XV_MOVUPS_ST = 0x1111, XV_MOVAPS = 0x1128, XV_MOVAPS_ST = 0x1129,
     XV_MOVUPD = 0x1510, XV_MOVUPD_ST = 0x1511, XV_MOVAPD = 0x1528, XV_MOVAPD_ST = 0x1529,
@@ -41,7 +44,7 @@ enum XVec {
 static inline int x_vl(int vl) { return vl == 0 || vl == 128 || vl == 256; }
 X_ENCODE void x_vec(XCode *c, enum XVec op, int vl, int r, int left, XRM m, unsigned imm) {
     int two = op & XV_TWO;
-    if (!x_vl(vl) || ((op & XV_VEX) && !vl) || ((op & XV_128) && vl == 256) ||
+    if (!x_vl(vl) || ((op & XV_LEGACY) && vl) || ((op & XV_VEX) && !vl) || ((op & XV_128) && vl == 256) ||
         ((op & XV_256) && vl != 256) || !x_reg(left, 128) || (two && left) ||
         (!two && !vl && left != r) || imm > ((op & XV_IMM) ? 255u : 0u) ||
         (op == XV_VBROADCASTI128 && !m.scale) ||
@@ -49,6 +52,10 @@ X_ENCODE void x_vec(XCode *c, enum XVec op, int vl, int r, int left, XRM m, unsi
         c->error = X_BAD; return;
     }
     x_form(c, op, vl ? vl : 128, r, 128, m, vl ? left : -1, imm, !!(op & XV_IMM));
+}
+X_ENCODE void x_cvtsi2ss(XCode *c, int w, int dst, XRM src) {
+    if (w != 32 && w != 64) { c->error = X_BAD; return; }
+    x_form(c, 0x92a, w, dst, w, src, -1, 0, 0);
 }
 /* Immediate packed shifts encode the VEX destination in vvvv. */
 X_ENCODE void x_vshift(XCode *c, enum XVec op, int vl, int dst, int src, unsigned count) {

@@ -70,3 +70,36 @@ uint32_t binary32(uint32_t a, uint32_t b, int multiply, uint32_t *csr)
     my = sticky(my << 3, ex - ey);
     return round_pack(sign, ex, same ? mx + my : mx - my, csr);
 }
+
+uint32_t signed_to_float(uint64_t a, uint32_t *csr)
+{
+    if (!a) return 0;
+    return round_pack(a >> 63 ? SIGN : 0, 127 + 26, a >> 63 ? -a : a, csr);
+}
+
+uint32_t div32(uint32_t a, uint32_t b, uint32_t *csr)
+{
+    uint32_t x = a & ~SIGN, y = b & ~SIGN, sign = (a ^ b) & SIGN;
+    if (x > INF || y > INF) return binary32(a, b, 0, csr);
+    if ((!x && !y) || (x == INF && y == INF)) {
+        *csr |= INVALID_FP;
+        return SIGN | INF | QUIET;
+    }
+    if (!y && x != INF) {
+        *csr |= 4; /* Divide by zero takes precedence over denormal. */
+        return sign | INF;
+    }
+    if ((x && x < HIDDEN) || (y && y < HIDDEN)) *csr |= DENORMAL;
+    if (x == INF) return sign | INF;
+    if (y == INF || !x) return sign;
+    int ex = x >> 23, ey = y >> 23;
+    uint64_t mx = (x % HIDDEN) + (ex ? HIDDEN : 0);
+    uint64_t my = (y % HIDDEN) + (ey ? HIDDEN : 0);
+    if (!ex) ex = 1;
+    if (!ey) ey = 1;
+    while (mx < HIDDEN) { mx <<= 1; --ex; }
+    while (my < HIDDEN) { my <<= 1; --ey; }
+    /* The quotient is in [1/2, 2). Retain a sticky remainder. */
+    mx <<= 27;
+    return round_pack(sign, ex - ey + 126, mx / my | (mx % my != 0), csr);
+}

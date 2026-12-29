@@ -79,11 +79,11 @@ static inline int x_link(XCode *c) {
 
 enum { X_RIP = -2, X_NONE, X_AX, X_CX, X_DX, X_BX, X_SP, X_BP, X_SI, X_DI,
        X_R8, X_R9, X_R10, X_R11, X_R12, X_R13, X_R14, X_R15, X_AH, X_CH, X_DH, X_BH };
-typedef struct { int base, index, scale; int32_t disp; const XLabel *target; } XRM;
+typedef struct { int base, index, scale; int64_t disp; const XLabel *target; } XRM;
 static inline XRM xr(int r) { return (XRM){r, X_NONE, 0, 0, 0}; }
-static inline XRM xm(int b, int32_t d) { return (XRM){b, X_NONE, 1, d, 0}; }
-static inline XRM xs(int b, int i, int scale, int32_t d) { return (XRM){b, i, scale ? scale : -1, d, 0}; }
-static inline XRM xip(const XLabel *l, int32_t d) { return (XRM){X_RIP, X_NONE, 1, d, l}; }
+static inline XRM xm(int b, int64_t d) { return (XRM){b, X_NONE, 1, d, 0}; }
+static inline XRM xs(int b, int i, int scale, int64_t d) { return (XRM){b, i, scale ? scale : -1, d, 0}; }
+static inline XRM xip(const XLabel *l, int64_t d) { return (XRM){X_RIP, X_NONE, 1, d, l}; }
 static inline int x_bits(int w) { return w == 8 || w == 16 || w == 32 || w == 64; }
 static inline int x_reg(int r, int w) { return (unsigned)r < (w == 8 ? 20u : 16u); }
 
@@ -93,6 +93,7 @@ X_ENCODE void x_encode(XCode *c, unsigned op, int rw, int r, int mw, XRM m,
                        int v, uint64_t imm, int bytes, int tuple, int mask) {
     int b = m.base, i = m.index, mem = m.scale != 0, w = rw ? rw : mw;
     if (c->error) return;
+    if (!x_i32(m.disp)) { c->error = X_RANGE; return; }
     if (!x_reg(r, rw) || (!mem && !x_reg(b, mw)) ||
         (mem && (b < X_RIP || b > 15 || i < X_NONE || i > 15 || i == X_SP ||
                  (b == X_RIP && i != X_NONE) || (m.scale != 1 && m.scale != 2 &&
@@ -265,4 +266,8 @@ static inline void x_simple(XCode *c, enum XSimple op) {
     x_put(c, op, op > 65535 ? 3 : op > 255 ? 2 : 1);
 }
 
+X_ENCODE void x_bts(XCode *c, int w, XRM dst, unsigned bit) {
+    if (!x_bits(w) || w == 8 || bit > 255) { c->error = X_BAD; return; }
+    x_form(c, 0x1ba, 0, 5, w, dst, -1, bit, 1);
+}
 #endif
