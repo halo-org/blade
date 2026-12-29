@@ -735,3 +735,24 @@ fixtures.
 Independent Python references reproduce all 80 checksums. They use
 libsodium for Ed25519 and ChaCha20-Poly1305. The benchmarks do not
 require Python or libsodium.
+
+## Record conversion and classification
+
+Each module times eight cases. One operation includes the checks on the
+converted record or batch.
+
+- `xwork_arguments` counts batches of decimal arguments. The reader visits
+  the arguments in reverse order, retries a short copy, parses the full
+  value and sorts the results. Cases cross decimal digit boundaries.
+- `xwork_bands` counts batches of measurements. A sorted copy supplies
+  the quartile cutoffs. A bitmap marks positions in the original batch
+  that fall strictly outside the two cutoffs.
+- `xwork_copies` counts groups of four log records. The reader drains a
+  byte ring from different starting offsets, reads each hexadecimal
+  value and checks the log level, tag and line ending.
+- `xwork_digests` counts file prefixes read from memory. The receiver
+  parses the hex SHA-512 digest as eight big-endian words and compares
+  them to the original digest bytes.
+- `xwork_escapes` counts configuration labels. The parser first runs out
+  of string storage, then retries with the exact capacity. The label
+  must survive a round trip through URI percent encoding.
