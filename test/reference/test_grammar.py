@@ -429,6 +429,33 @@ def type_spans():
                 yield template, good, bad
 
 
+def item_spans():
+    # Each site resumes a different continuation after a complete item.
+    # Vary both the enclosing depth and the production with the bad child.
+    sites = ('(when true LEAF (use n))', '(for k 0 n (use k) LEAF)',
+             '(while true LEAF (set! n 0))', '(let y (body LEAF n))',
+             '(match n (case A LEAF) (case B n))',
+             '(cond (on true (body LEAF n)) n)',
+             '(handle x (with E (state s) (op f () u64 LEAF) (op g () u64 n)))')
+    pairs = (('(let ((mut x) y) n)', '(let ((mut x)~) n)'),
+             ('(set! (at a n cell) n)', '(set! (at a n ~3) n)'),
+             ('(for i 0 n (invariant true) i)', '(for i 0 n (invariant~) i)'),
+             ('(while true (decreases n) n)', '(while true (decreases n ~1) n)'),
+             ('(match n (case (or A B) n))', '(match n (case (or A~) n))'),
+             ('(fn f ((x u64)) x)', '(fn f ((x~)) x)'),
+             ('(handle n (with E (op f () u64 n)))', '(handle n (with E (op f () u64~)))'),
+             ('(assert (not false))', '(assert (not false) ~n)'))
+    for depth in (0, 1, 2, 7, 16, 31, 63):
+        nested = 'LEAF'
+        for i in range(depth):
+            nested = (f'(when true {nested} n)' if i % 2 else
+                      f'(match n (case A n) (case B {nested}))')
+        for site in sites:
+            template = function(site.replace('LEAF', '\r\n  ' + nested) + ' (return n)')
+            for good, bad in pairs:
+                yield template, good, bad
+
+
 def check_spans(exe, grammars, cases):
     compilers = (exe.exe.parent / 'blade1', exe.exe)
     valid = refused = 0
@@ -470,6 +497,14 @@ def continuation_spans(exe, grammars):
     valid, refused = check_spans(exe, grammars, type_spans())
     assert valid == refused == 480
     print(f'type_native_accepts={valid} type_exact_errors={refused}')
+    items = list(item_spans())
+    sources = {template.replace('LEAF', leaf.replace('~', ''))
+               for template, good, bad in items for leaf in (good, bad)}
+    assert len(sources) == 2 * len(items) == 784
+    valid, refused = check_spans(exe, grammars, items)
+    assert valid == refused == 4 * len(items)
+    print(f'item_native_accepts={valid} item_exact_errors={refused}')
+    return len(sources)
 
 
 def checked_spans(cli, grammars, source):
@@ -565,7 +600,7 @@ def verify(exe, bench):
     check_machine(exe, full, core)
     lexical_boundaries(exe, (full, core))
     nesting_edges(exe, (full, core))
-    continuation_spans(exe, (full, core))
+    item_tests = continuation_spans(exe, (full, core))
     corpus_tests = checked_corpus(exe, (full, core))
     assert len(FILES) == 5
     print(f'grammar_productions={full.count} core_productions={core.count} LL1_conflicts=0')
@@ -654,7 +689,7 @@ def verify(exe, bench):
     assert audit.count('(fn ')==audit.count('(spec')==6 and '(axiom put8 ' in audit
     assert not any(t in audit for t in ['(proof','(body','(invariant'])
     assert exe.text('audit', data=function(slots=SPEC)) == exe.text('audit', data=function(slots=SPEC+PROOF))
-    print(f'negative_rejections={len(bad)} tests_passed={len(bad)+len(good)+len(FILES)+corpus_tests} '
+    print(f'negative_rejections={len(bad)} tests_passed={len(bad)+len(good)+len(FILES)+corpus_tests+item_tests} '
           f'spec_audit_lines={len(audit.splitlines())}')
     grammar_examples.run()
     grammar_examples.check_examples(exe)
