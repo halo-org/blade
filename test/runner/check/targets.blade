@@ -324,6 +324,63 @@
     (need (and (== totals.checks 112) (== totals.controls 48)) "portable slice widths")
     (return totals.checks))
 
+  (fn borrowed-vectors ((s (ref Launch)) (node (slice u8)) (src (slice u8))) u64
+    (uses linux (write s) (read node src))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (let main
+      "(fn main () u64 (uses linux) (bounds (stack 4096) (steps 131072)) (let (mut words) (type (array u32 8))) (let (mut s) (type State)) (assert (== (read 0 words) 32)) (set! s.flag (u8 (at words 6))) (set! s.value (at words 7)) (set! (at words 5) (run (mut-ref s) (at words 1) (at words 2))) (set! (at words 6) (| (& (at words 6) 0xffffff00) (u32 s.flag))) (set! (at words 7) s.value) (assert (== (write 1 (window words 5 3)) 12)) 0) (fn run ")
+    (let native (replacement src "(export run)" "(export main)"))
+    (save (path s "@/state") (replacement native "(fn run " main))
+    (for tier 0 2
+      (let image (select (== tier 0) "@/state-dev" "@/state-rel"))
+      (let compiler (compile-mode (select (== tier 0) "dev" "build")))
+      (build-image s (args compiler "--nonfunc @/state") image)
+      (verify-both s image 0))
+
+    (let (mut inputs)
+      (Cursor "0 1 127 255 2147483647 2147483648 4294967294 4294967295"))
+    (let (mut count) (type u64 0))
+    (for i 0 8
+      (let x (decimal (next-item (ref inputs))))
+      (let (mut positions) (Cursor "32768 65532 65536 131064"))
+      (for j 0 4
+        (let offset (decimal (next-item (ref positions))))
+        (let old (+ 0x80000000 (* j 12345) i))
+        (let tag (+ 1 (* i 32) j))
+        (let scale (- 0xffffffff (* 85 j)))
+        (let delta (+ (* 2 (+ old x)) scale))
+        (let value (+ old delta))
+        (let (mut frame) (type (array u32 8)))
+        (set! (at frame 0) offset)
+        (set! (at frame 1) x)
+        (set! (at frame 2) scale)
+        (set! (at frame 3) 8)
+        (set! (at frame 4) offset)
+        (set! (at frame 5) 8)
+        (set! (at frame 6) (+ 0xa55a4300 tag))
+        (set! (at frame 7) old)
+        (let (mut words) (type (array u32 3)))
+        (set! (at words 0) (u32 (+ value tag)))
+        (set! (at words 1) (+ 0xa55a4300 (& delta 255)))
+        (set! (at words 2) (u32 value))
+        (let request (view-as u8 frame))
+        (let expected (view-as u8 words))
+        (let (mut images) (Cursor "@/state-dev @/state-rel @/arm"))
+        (for k 0 3
+          (let image (next-item (ref images)))
+          (feed s image request 0)
+          (require s (same s.output expected) image)
+          (require s (same s.errors (select (== k 2) "58" "")) image))
+
+        (when (> (len node) 0)
+          (feed s
+            (args node "test/runner/fixtures/targets/target.mjs @/wasm32") request 0)
+          (require s (same s.output expected) "V8 aggregate with padding"))
+        (set! count (+ count 1))))
+
+    (return count))
+
   (fn padded-frames ((s (ref Launch)) (node (slice u8))) u64
     (uses linux (write s) (read node))
     (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
@@ -332,6 +389,7 @@
     (let test
       "(fn main () u64 (bounds (stack 4096) (steps 1048576)) (let (mut s) (type State)) (set! s.flag (u8 4)) (set! s.value 7) (assert (== (run (mut-ref s) 5 3) 38)) (assert (== s.flag 27)) (assert (== s.value 34)) 0) (fn run ")
     (let (mut sizes) (Cursor "1 4 5 15 16 17"))
+    (let (mut vectors) (type u64 0))
     (let (mut runs) (type ParityTotals))
     (for i 0 6
       (let n (decimal (next-item (ref sizes))))
@@ -349,6 +407,7 @@
       (remove (path s "@/arm"))
       (execute s "@/sim @/arm64 @/arm --count" 0)
       (require s (same s.output "364 244") "ARM64 scratch slot")
+      (set! vectors (+ vectors (borrowed-vectors s node src)))
       (feature-run s node
         (ref runs) 131064 5 3
         (hex-bytes "0400000007000000")
@@ -365,7 +424,8 @@
       (feature-run s node (ref runs) 131072 5 3 "" "" ""))
 
     (need (and (== runs.checks 30) (== runs.controls 12)) "scratch slot sizes")
-    (return runs.checks))
+    (need (== vectors 192) "borrowed state transitions")
+    (return (+ runs.checks vectors)))
 
   (fn features ((s (ref Launch)) (node (slice u8))) u64
     (uses linux (write s) (read node))
@@ -659,12 +719,16 @@
     (let (mut count) (type u64 0))
     (let (mut traps) (type u64 0))
     (for op 0 7
-      (let (mut left) (Cursor "0 1 31 2147483647 2147483648 4294967295"))
-      (for i 0 6
+      (let (mut left)
+        (Cursor
+          "0 1 2 31 2147483646 2147483647 2147483648 2147483649 4294967294 4294967295"))
+      (for i 0 10
         (let x (u32 (decimal (next-item (ref left)))))
-        (let (mut right) (Cursor "0 1 3 31 32 33 2147483648 4294967295"))
-        (let (mut starts) (Cursor "32768 32769 65534 65535 65536 65537 131055 131056"))
-        (for j 0 8
+        (let (mut right) (Cursor "0 1 2 3 7 15 30 31 32 33 2147483648 4294967295"))
+        (let (mut starts)
+          (Cursor
+            "32768 32769 32771 65532 65533 65534 65535 65536 65537 65539 131055 131056"))
+        (for j 0 12
           (let y (u32 (decimal (next-item (ref right)))))
           (let pos (u32 (decimal (next-item (ref starts)))))
           (let n (u32 (+ 3 (% (+ i j) 2))))
@@ -677,7 +741,7 @@
         (set! traps (+ traps 1))
         (set! count (+ count 1))))
 
-    (need (and (== count 357) (== traps 118)) "arithmetic window coverage")
+    (need (and (== count 861) (== traps 182)) "arithmetic window coverage")
     (return count))
 
   (fn portable ((s (ref Launch)) (node (slice u8))) unit
@@ -724,7 +788,7 @@
     (let feature-checks (+ (* 12 22) 6 19 (* 9 3) feature-runs))
     (count-field "portable_checks=" (+ 16 14 feature-checks 8 (* 4 vectors) math))
     (count-field "portable_runs="
-      (+ runs 16 8 12 24 feature-runs (* 3 vectors) (* 3 math)))
+      (+ runs 16 8 12 24 feature-runs (* 2 192) (* 3 vectors) (* 3 math)))
     (count-field "portable_v8_runs="
       (+ v8 (select (> (len node) 0) (+ feature-runs (* 2 vectors) math) (u64 0))))
     (when (== (len node) 0)
@@ -901,6 +965,57 @@
     (execute s "@/sim @/arm64 @/arm" 0)
     (return controls))
 
+  (fn color-case
+    ((s (ref Launch))
+      (node (slice u8))
+      (input (slice u8))
+      (want (slice u8))
+      (code u64)
+      (offset u32)) unit
+    (uses linux (write s) (read node input want))
+    (bounds (stack 262144) (heap 16777216) (steps 18446744073709551615))
+
+    (for j 0 2
+      (feed s (select (== j 0) "@/cli.--internal-dev" "@/cli.build") input code)
+      (require s (and (same s.output want) (== (len s.errors) 0)) "color output"))
+
+    (let (mut header) (type (array u32 6)))
+    (set! (at header 0) 32768)
+    (set! (at header 1) (len input))
+    (set! (at header 2) offset)
+    (set! (at header 3) (len input))
+    (set! (at header 4) offset)
+    (set! (at header 5) 8)
+    (let request (join (view-as u8 header) input))
+    (set! (at header 0) code)
+    (let response (join (window (view-as u8 header) 0 4) want))
+    (feed s "@/arm" request 0)
+    (require s (same s.output response) "ARM64 color response")
+    (when (> (len node) 0)
+      (feed s (args node "test/runner/fixtures/targets/target.mjs @/wasm32") request 0)
+      (require s (same s.output response) "V8 color response"))
+    unit)
+
+  (fn handler-vectors ((s (ref Launch)) (node (slice u8))) u64
+    (uses linux (write s) (read node))
+    (bounds (stack 393216) (heap 134217728) (steps 18446744073709551615))
+
+    (let digits (hex-bytes "61626364656641424344454630394060674700ff"))
+    (let upper "ABCDEFABCDEF09")
+    (let (mut count) (type u64 0))
+    (for slot 1 7
+      (let bad (join "!BYTE:" (join (number slot) "\n")))
+      (for i 0 (len digits)
+        (let input (replace-bytes "#aBcDeF\n" slot 1 (window digits i 1)))
+        (let valid (< i (len upper)))
+        (let want (if valid (replace-bytes "#ABCDEF\n" slot 1 (window upper i 1)) bad))
+        (let output (select (== (% i 2) 0) 65532 131064))
+        (color-case s node input want (u64 (not valid)) (u32 output))
+        (set! count (+ count 1))))
+
+    (need (== count 120) "handler resume and escape matrix")
+    count)
+
   (fn demo ((s (ref Launch)) (node (slice u8))) unit
     (uses linux (write s) (read node))
     (bounds (stack 917504) (heap 1073741824) (steps 18446744073709551615))
@@ -913,25 +1028,15 @@
       (let input (hex-bytes (split (ref vectors) 124)))
       (let want (join (split (ref vectors) 124) "\n"))
       (let code (decimal (split (ref vectors) 10)))
-      (for j 0 2
-        (feed s (select (== j 0) "@/cli.--internal-dev" "@/cli.build") input code)
-        (require s (same s.output want) "color output"))
+      (color-case s node input want code 65536))
 
-      (let request (mmap 24))
-      (let words (view-as u32 request))
-      (set! (at words 0) 32768)
-      (set! (at words 1) (len input))
-      (set! (at words 2) 65536)
-      (set! (at words 3) (len input))
-      (set! (at words 4) 65536)
-      (set! (at words 5) 8)
-      (feed s "@/arm" (join request input) 0)
-      (set! (at words 0) code)
-      (require s (same s.output (join (window request 0 4) want)) "ARM64 response"))
-
+    (let handlers (handler-vectors s node))
     (end-fields vectors.data)
     (feed-output s "@/cli.build" "#fff" 1 true)
     (when (> (len node) 0)
       (execute s (args node "test/integration/effects_demo/parity.mjs @") 0))
-    (count-field "effects_demo_checks=" (+ 18 8 6 4 55 1))
+    (count-field "effects_demo_checks="
+      (+ 18 8 6 4 55 1
+        (* 3 handlers)
+        (select (> (len node) 0) (+ 11 handlers) (u64 0))))
     (return (count-field "effects_demo_controls=" controls))))
