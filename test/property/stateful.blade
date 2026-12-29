@@ -2,7 +2,7 @@
   (export main)
   (import Consensus Mux Frames H2Frame ByteRings Slab Ring Timers BTrees Generators
     PropertyCli Io NetAddr Trace Json Cbor Html Sexpr Resp Config Dns Http1 WebSocket
-    Uri Csv Utf8 Bytes Compress)
+    Uri Csv Utf8 Bytes Compress Buffered)
 
   (struct Comparison
     (expected u64)
@@ -2013,6 +2013,380 @@
 
     (Comparison 0 0))
 
+  (fn leadership ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut log) (type (array Entry 3)))
+    (let (mut matches) (type (array u64 3)))
+    (let (mut node) (type Replica (raft-init 3 log matches)))
+    (let (mut stamps) (type (array u64 4)))
+    (let (mut values) (type (array u64 4)))
+    (let (mut ack) (type (array u64 2)))
+    (let (mut term) (type u64 0))
+    (let (mut used) (type u64 0))
+    (let (mut published) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (at actions i))
+      (let op (& b 7))
+      (let peer (+ 1 (u64 (>> b 7))))
+      (when (or (== i 0) (== op 7))
+        (raft-restart (mut-ref node))
+        (when (not (raft-timeout (mut-ref node))) (return (Comparison 1 0)))
+        (set! term (+ term 1))
+        (let request (raft-send (ref node) peer))
+        (when (!= request.kind RequestVote)
+          (return (Comparison RequestVote request.kind)))
+        (when (!= request.index used) (return (Comparison used request.index)))
+        (when (!= request.prev (at stamps used))
+          (return (Comparison (at stamps used) request.prev)))
+        (let grant (Message VoteReply peer 3 term 0 0 0 0 0 1))
+        (let _ (raft-receive (mut-ref node) grant))
+        (set! (at ack 0) 0)
+        (set! (at ack 1) 0))
+      (if (< op 4)
+        (body
+          (let accept (< used 3))
+          (let inserted (raft-propose (mut-ref node) b))
+          (when (!= accept inserted) (return (Comparison (u64 accept) (u64 inserted))))
+          (when accept
+            (set! (at values used) b)
+            (set! used (+ used 1))
+            (set! (at stamps used) term)))
+        (body
+          (let slot (- peer 1))
+          (let index (select (== op 4) used (u64 (& (>> b 3) 3))))
+          (let epoch (- term (u64 (== op 6))))
+          (let ok (== (& b 64) 0))
+          (let response (Message AppendReply peer 3 epoch index 0 0 0 0 (u64 ok)))
+          (let _ (raft-receive (mut-ref node) response))
+          (when (and ok (== epoch term) (<= index used) (> index (at ack slot)))
+            (set! (at ack slot) index)
+            (when (and (> index published) (== (at stamps index) term))
+              (set! published index)))))
+      (let status (raft-status (ref node)))
+      (when (!= status.role Leader) (return (Comparison Leader status.role)))
+      (when (!= status.commit published) (return (Comparison published status.commit)))
+      (when (!= status.used used) (return (Comparison used status.used)))
+      (when (raft-timeout (mut-ref node)) (return (Comparison 0 1)))
+      (for j 0 5
+        (let send (raft-send (ref node) j))
+        (let valid (and (> j 0) (< j 3)))
+        (let kind (select valid AppendEntries (u64 0)))
+        (when (!= send.kind kind) (return (Comparison kind send.kind)))
+        (when valid
+          (let prefix (at ack (- j 1)))
+          (let prev (at stamps prefix))
+          (let stamp (select (== prefix used) (u64 0) (at stamps (+ prefix 1))))
+          (let value (at values prefix))
+          (when (!= send.sender 3) (return (Comparison 3 send.sender)))
+          (when (!= send.target j) (return (Comparison j send.target)))
+          (when (!= send.term term) (return (Comparison term send.term)))
+          (when (!= send.index prefix) (return (Comparison prefix send.index)))
+          (when (!= send.prev prev) (return (Comparison prev send.prev)))
+          (when (!= send.stamp stamp) (return (Comparison stamp send.stamp)))
+          (when (!= send.value value) (return (Comparison value send.value)))
+          (when (!= send.commit published)
+            (return (Comparison published send.commit))))))
+
+    (Comparison 0 0))
+
+  (fn saturation ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let limit (u64 0xffffffffffffffff))
+    (let start (- limit (u64 (& (at actions 0) 3))))
+    (let (mut storage) (type (array u8 64)))
+    (let (mut ring) (type TraceRing (trace-start storage true start)))
+    (let (mut next) (type u64 start))
+    (let (mut live) (type bool false))
+    (let (mut tag) (type u64 0))
+    (let (mut bytes) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (let steps (u64 (+ n 1)))
+    (assert (<= steps 9))
+    (for i 0 steps
+      (let b (select (< i n) (at actions i) (u8 255)))
+      (if (>= b 192)
+        (body
+          (let (mut event) (type TraceEvent))
+          (set! event.seq 37)
+          (let popped (trace-pop (mut-ref ring) (mut-ref event)))
+          (when (!= popped live) (return (Comparison (u64 live) (u64 popped))))
+          (let seq (select live (- next 1) (u64 37)))
+          (when (!= event.seq seq) (return (Comparison seq event.seq)))
+          (when live
+            (let who (+ 0x80000000 tag))
+            (when (!= event.kind 0xffff) (return (Comparison 0xffff event.kind)))
+            (when (!= event.actor-id who) (return (Comparison who event.actor-id)))
+            (when (!= event.virtual-time (- limit tag))
+              (return (Comparison (- limit tag) event.virtual-time)))
+            (when (!= event.size bytes) (return (Comparison bytes event.size)))
+            (for j 0 32
+              (let want (select (< j bytes) tag (u64 0)))
+              (when (!= (at event.payload j) want)
+                (return (Comparison want (at event.payload j)))))
+
+            (set! live false)))
+        (body
+          (let size (+ 1 (u64 (& b 31))))
+          (let (mut data) (type (array u8 32)))
+          (for j 0 32
+            (set! (at data j) b))
+
+          (let ok
+            (trace-record
+              (mut-ref ring) 0xffff
+              (u32 (+ 0x80000000 (u64 b)))
+              (- limit b)
+              (window data 0 size)))
+          (when (!= ok (< next limit))
+            (return (Comparison (u64 (< next limit)) (u64 ok))))
+          (when ok
+            (set! tag b)
+            (set! bytes size)
+            (set! live true)
+            (set! next (+ next 1)))))
+      (let state (trace-status (ref ring)))
+      (let first (- next (u64 live)))
+      (let used (select live (+ 32 bytes) (u64 0)))
+      (when (!= state.used used) (return (Comparison used state.used)))
+      (when (!= state.first first) (return (Comparison first state.first)))
+      (when (!= state.next next) (return (Comparison next state.next))))
+
+    (Comparison 0 0))
+
+  (fn pipeline ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut sink) (type BufferedWriter (writer 5)))
+    (let (mut source) (type BufferedReader (reader 5)))
+    (let (mut tx) (type (array u8 5)))
+    (let (mut rx) (type (array u8 5)))
+    (let (mut fifo) (type (array u8 40)))
+    (let (mut head) (type u64 0))
+    (let (mut sent) (type u64 0))
+    (let (mut tail) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (at actions i))
+      (let op (& b 7))
+      (let count (u64 (& (>> b 3) 7)))
+      (let pending (- tail sent))
+      (let room (- 5 pending))
+      (cond
+        (on (== op 0)
+          (body
+            (let ok (write-byte (mut-ref sink) tx b))
+            (when (!= ok (> room 0)) (return (Comparison (u64 (> room 0)) (u64 ok))))
+            (when ok
+              (set! (at fifo tail) b)
+              (set! tail (+ tail 1)))))
+        (on (<= op 2)
+          (body
+            (let decimal (== op 2))
+            (let text (select decimal "18446744073709551615" "ab\nXYZ\n"))
+            (let offset (select decimal (u64 (>> b 3)) (u64 0)))
+            (let start (select (> offset 20) (u64 20) offset))
+            (let end (select decimal (u64 20) count))
+            (let take (select (< room (- end start)) room (- end start)))
+            (if decimal
+              (body
+                (let result (write-u64-dec (mut-ref sink) tx 0xffffffffffffffff offset))
+                (let next (+ start take))
+                (when (!= result.next next) (return (Comparison next result.next)))
+                (when (!= result.complete (== next 20))
+                  (return (Comparison (u64 (== next 20)) (u64 result.complete)))))
+              (body
+                (let got (write-slice (mut-ref sink) tx (window "ab\nXYZ\n" 0 count)))
+                (when (!= got take) (return (Comparison take got)))))
+            (for j 0 5
+              (when (< j take) (set! (at fifo (+ tail j)) (at text (+ start j)))))
+
+            (set! tail (+ tail take))))
+        (on (<= op 5)
+          (body
+            (let size (select (== op 3) pending count))
+            (let short (and (== op 5) (>= b 128)))
+            (let width (- 5 (u64 short)))
+            (if (> size pending)
+              (body
+                (when (consume-output (mut-ref sink) tx size)
+                  (return (Comparison 0 1))))
+              (body
+                (let accept (and (== head sent) (not short)))
+                (when accept
+                  (for j 0 5
+                    (when (< j size) (set! (at rx j) (at tx j)))))
+                (let ok (commit-input (mut-ref source) (window rx 0 width) size))
+                (when (!= ok accept) (return (Comparison (u64 accept) (u64 ok))))
+                (when ok
+                  (when (not (consume-output (mut-ref sink) tx size))
+                    (return (Comparison 1 0)))
+                  (set! sent (+ sent size)))))))
+        (on (== op 6)
+          (body
+            (let value (read-byte (mut-ref source) rx))
+            (let expected (select (== head sent) (u64 256) (u64 (at fifo head))))
+            (when (!= value expected) (return (Comparison expected value)))
+            (when (< head sent) (set! head (+ head 1)))))
+        (body
+          (let (mut dst) (type (array u8 7)))
+          (let result (read-line (mut-ref source) rx (window dst 0 count)))
+          (let (mut copied) (type u64 0))
+          (let (mut found) (type bool false))
+          (for j 0 5
+            (when (and (< head sent) (< j count) (not found))
+              (let value (at fifo head))
+              (when (!= value (at dst j)) (return (Comparison value (at dst j))))
+              (set! found (== value 10))
+              (set! head (+ head 1))
+              (set! copied (+ copied 1))))
+
+          (let stop
+            (select found ReadStop.Delimiter
+              (select (== copied count) ReadStop.Full ReadStop.Empty)))
+          (when (!= result.stop stop)
+            (return (Comparison (u64 stop) (u64 result.stop))))
+          (when (!= result.count copied) (return (Comparison copied result.count)))))
+      (let waiting (pending-count (ref sink)))
+      (let ready (buffered-count (ref source)))
+      (when (!= waiting (- tail sent)) (return (Comparison (- tail sent) waiting)))
+      (when (!= ready (- sent head)) (return (Comparison (- sent head) ready)))
+      (for j 0 5
+        (when (and (< j waiting) (!= (at tx j) (at fifo (+ sent j))))
+          (return (Comparison (at fifo (+ sent j)) (at tx j))))
+        (let value (peek-buffered (ref source) rx j))
+        (let expected (select (< j ready) (u64 (at fifo (+ head j))) (u64 256)))
+        (when (!= value expected) (return (Comparison expected value)))))
+
+    (Comparison 0 0))
+
+  (struct Segment
+    (header u16)
+    (suffix u64)
+    (used u64)
+    (kind WsKind)
+    (code u16))
+
+  (fn segment ((op u8)) Segment
+    (cond
+      (on (== op 0) (Segment 0x8200 0 2 WsKind.Binary 0))
+      (on (== op 1) (Segment 0x8202 0x00ff 4 WsKind.Binary 0))
+      (on (== op 2) (Segment 0x8104 0xf09f9880 6 WsKind.Text 0))
+      (on (== op 3) (Segment 0x8903 0x0042ff 5 WsKind.Ping 0))
+      (on (== op 4) (Segment 0x8a01 0x80 3 WsKind.Pong 0))
+      (on (== op 5) (Segment 0x8800 0 2 WsKind.Close 0))
+      (on (== op 6) (Segment 0x8803 0x03e861 5 WsKind.Close 1000))
+      (on (== op 7) (Segment 0x8802 0x1387 4 WsKind.Close 4999))
+      (on (== op 8) (Segment 0xc100 0 1 WsKind.Error 1002))
+      (on (== op 9) (Segment 0x8000 0 1 WsKind.Error 1002))
+      (on (== op 10) (Segment 0x8b00 0 1 WsKind.Error 1002))
+      (on (== op 11) (Segment 0x0900 0 1 WsKind.Error 1002))
+      (on (== op 12) (Segment 0x8280 0 2 WsKind.Error 1002))
+      (on (== op 13) (Segment 0x897e 0 2 WsKind.Error 1002))
+      (on (== op 14) (Segment 0x8205 0 2 WsKind.Error 1009))
+      (on (== op 15) (Segment 0x827e 125 4 WsKind.Error 1002))
+      (on (== op 16) (Segment 0x827e 126 4 WsKind.Error 1009))
+      (on (== op 17) (Segment 0x827f 65535 10 WsKind.Error 1002))
+      (on (== op 18) (Segment 0x827f 65536 10 WsKind.Error 1009))
+      (on (== op 19) (Segment 0x827f 0x8000000000000000 10 WsKind.Error 1002))
+      (on (== op 20) (Segment 0x8101 0xc2 3 WsKind.Error 1007))
+      (on (== op 21) (Segment 0x8103 0xeda080 5 WsKind.Error 1007))
+      (on (== op 22) (Segment 0x8801 0x03 3 WsKind.Error 1002))
+      (on (== op 23) (Segment 0x8802 999 4 WsKind.Error 1002))
+      (on (== op 24) (Segment 0x8802 1004 4 WsKind.Error 1002))
+      (on (== op 25) (Segment 0x8802 1010 4 WsKind.Error 1002))
+      (on (== op 26) (Segment 0x8802 1014 4 WsKind.Close 1014))
+      (on (== op 27) (Segment 0x8802 1015 4 WsKind.Error 1002))
+      (on (== op 28) (Segment 0x8802 2999 4 WsKind.Error 1002))
+      (on (== op 29) (Segment 0x8802 3000 4 WsKind.Close 3000))
+      (on (== op 30) (Segment 0x8802 5000 4 WsKind.Error 1002))
+      (Segment 0x8803 0x03e8ff 5 WsKind.Error 1007)))
+
+  (fn check-content
+    ((frame Segment) (wire (slice u8)) (out (slice u8)) (size u64) (control (slice u8)))
+    Comparison
+    (uses (read frame wire out control))
+
+    (let data (or (== frame.kind WsKind.Text) (== frame.kind WsKind.Binary)))
+    (let count (select data (u64 0) size))
+    (when (!= (len control) count) (return (Comparison count (len control))))
+    (for j 0 4
+      (when (< j size)
+        (let want (at wire (+ j 2)))
+        (let got (select data (at out j) (at control j)))
+        (when (!= want got) (return (Comparison want got)))))
+
+    (Comparison 0 0))
+
+  (fn check-segment
+    ((socket (ref Ws)) (frame Segment) (wire (slice u8)) (out (slice u8)) (size u64))
+    Comparison
+    (uses (read socket frame wire out))
+
+    (check-content frame wire out size (ws-control socket)))
+
+  (fn segments ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut socket) (type Ws (ws-open false)))
+    (let (mut out) (type (array u8 4)))
+    (let (mut wire) (type (array u8 11)))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (at actions i))
+      (let frame (segment (& b 31)))
+      (let total frame.used)
+      (set! (at wire 0) (>> frame.header 8))
+      (set! (at wire 1) frame.header)
+      (for j 2 10
+        (when (< j total) (set! (at wire j) (>> frame.suffix (* 8 (- total (+ j 1)))))))
+
+      (set! (at wire total) 255)
+      (let cut (% (u64 (>> b 5)) total))
+      (let part (ws-read (mut-ref socket) (window wire 0 cut) out))
+      (when (!= part.kind WsKind.More) (return (Comparison 0 (u64 part.kind))))
+      (when (!= part.consumed cut) (return (Comparison cut part.consumed)))
+      (let left (- total cut))
+      (let event (ws-read (mut-ref socket) (window wire cut (+ 1 left)) out))
+      (when (!= event.kind frame.kind)
+        (return (Comparison (u64 frame.kind) (u64 event.kind))))
+      (when (!= event.consumed left) (return (Comparison left event.consumed)))
+      (when (!= event.code frame.code) (return (Comparison frame.code event.code)))
+      (let failed (== frame.kind WsKind.Error))
+      (let size (select failed (u64 0) (- total 2)))
+      (when (!= event.size size) (return (Comparison size event.size)))
+      (let closed (ws-closed (ref socket)))
+      (when (!= failed closed) (return (Comparison (u64 failed) (u64 closed))))
+      (let check (check-segment (ref socket) frame wire out size))
+      (when (!= check.actual check.expected) (return check))
+      (when (or failed (== frame.kind WsKind.Close))
+        (let retry (ws-read (mut-ref socket) wire out))
+        (let expected (select failed WsKind.Error WsKind.Closed))
+        (when (!= retry.kind expected)
+          (return (Comparison (u64 expected) (u64 retry.kind))))
+        (let code (select failed frame.code (u16 0)))
+        (when (!= retry.code code) (return (Comparison code retry.code)))
+        (when (!= retry.consumed 0) (return (Comparison 0 retry.consumed)))
+        (set! socket (ws-open false))))
+
+    (Comparison 0 0))
+
+  (fn compare-edge ((model u64) (actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (assert (and (> (len actions) 0) (<= (len actions) 8)))
+    (cond
+      (on (== model 0) (leadership actions))
+      (on (== model 1) (saturation actions))
+      (on (== model 2) (pipeline actions))
+      (segments actions)))
+
   (fn compare-boundary ((model u64) (actions (slice u8))) Comparison
     (uses (read actions))
 
@@ -2064,6 +2438,7 @@
     (when (and (>= tag 8) (< tag 16)) (return (compare-format (- tag 8) actions)))
     (when (and (>= tag 16) (< tag 24)) (return (compare-stream (- tag 16) actions)))
     (when (and (>= tag 24) (< tag 32)) (return (compare-boundary (- tag 24) actions)))
+    (when (and (>= tag 32) (< tag 36)) (return (compare-edge (- tag 32) actions)))
     (let model (& tag 7))
     (cond
       (on (== model 0) (follower actions))
@@ -2137,27 +2512,20 @@
     (when (== check.expected check.actual) (return 0))
     (report input check))
 
-  (fn main () u64
+  (fn sweep ((initial u64) (edges bool)) u64
     (uses linux)
 
-    (when (and (== (argc) 3) (== (len (argv 1)) 5))
-      (let flag (argv 1))
-      (for i 0 5
-        (when (!= (at flag i) (at "--hex" i)) (return 2)))
-
-      (return (replay (argv 2))))
-    (let args (replay-args))
-    (when (not args.valid) (return 2))
-    (let (mut g) (type Generator (Generator (select args.single args.seed (u64 195)))))
+    (let (mut g) (type Generator (Generator initial)))
     (let (mut trace) (type (array u8 9)))
     (let (mut witness) (type (array u8 9)))
     (let (mut checked) (type u64 0))
     (let (mut failed) (type bool false))
-    (for batch 0 4
+    (for batch 0 5
+      (let mask (select (== batch 4) (u64 3) (u64 7)))
       (for seed 0 4096
-        (when (not failed)
+        (when (and (not failed) (or (not edges) (== batch 4)))
           (gen-bytes (ref g) trace)
-          (set! (at trace 0) (u8 (+ (* batch 8) (& seed 7))))
+          (set! (at trace 0) (u8 (+ (* batch 8) (& seed mask))))
           (let check (compare trace))
           (set! failed (!= check.expected check.actual))
           (set! checked (+ checked 1)))))
@@ -2167,4 +2535,23 @@
       (let reduced (window witness 0 n))
       (return (report reduced (compare reduced))))
     (report-number "" checked)
-    0))
+    0)
+
+  (fn main () u64
+    (uses linux)
+
+    (when (and (== (argc) 3) (== (len (argv 1)) 5))
+      (let flag (argv 1))
+      (for i 0 5
+        (when (!= (at flag i) (at "--hex" i)) (return 2)))
+
+      (return (replay (argv 2))))
+    (when (and (== (argc) 2) (== (len (argv 1)) 7))
+      (let mode (argv 1))
+      (for i 0 7
+        (when (!= (at mode i) (at "--edges" i)) (return 2)))
+
+      (return (sweep 0x654321 true)))
+    (let args (replay-args))
+    (when (not args.valid) (return 2))
+    (sweep (select args.single args.seed (u64 195)) false)))
