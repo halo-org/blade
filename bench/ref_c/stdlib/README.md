@@ -5,9 +5,10 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 256 workloads once without pinning or printing
-times. The second also measures performance on CPU 5 using `taskset`. Set
-`CPU` to another allowed CPU number if needed. Pinning must succeed.
+The first command checks 308 workloads in both Blade Dev and Release,
+without pinning or printing times. The second measures checked Release
+against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
+number if needed. Pinning must succeed.
 
 Both commands need Linux, GCC and the OpenSSL development headers and
 library. The OpenSSL provider must support SHA-256, SHA-384, SHA-512,
@@ -27,10 +28,11 @@ sanitized program with its default runtime, the runner tries GCC's
 ## What runs
 
 The runner builds the [Blade benchmarks](../../std) and the boundary
-suites in this directory with checked Release builds. Dev and Release
-both verify each executable. The C driver and kernels compile as C11
-at `-O3` without LTO. Separate translation units keep repeated calls
-on fixed inputs from collapsing into one operation.
+suites in this directory. Both compilers verify every Blade executable.
+For `--check`, each tier runs against the same C binary. The runner
+publishes results only if both checksum reports match.
+The C driver and kernels compile as C11 at `-O3` without LTO. Separate translation
+units keep repeated calls on fixed inputs from collapsing into one operation.
 
 | Blade benchmark | Selected workloads |
 | --- | --- |
@@ -62,6 +64,10 @@ on fixed inputs from collapsing into one operation.
 | [fields](fields.blade) | CSV field sizing, quoting, short writes, split reads and malformed fields |
 | [paths](paths.blade) | Query spans, percent encoding and decoding, dot segments and path normalization |
 | [indices](indices.blade) | Bitmap edits, sorting, first equal keys and inclusive B+ tree ranges with short outputs |
+| [dispatch](dispatch.blade) | Partial frame reads and writes, backpressure, retries, half-close, reset and timeout |
+| [subnets](subnets.blade) | IPv4 and IPv6 containment, CIDR text round trips, short outputs, prefix replacement and longest matches |
+| [queues](queues.blade) | Byte ring skips and lookahead, clock saturation, timer cancellation, reuse and expiry |
+| [records](records.blade) | DNS record expansion and re-encoding for A, AAAA, TXT, CNAME and SRV |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -113,7 +119,20 @@ requests with a Host header and rejects nonempty trailers. The HTTP/2
 reader handles the client preface, SETTINGS and split DATA and HEADERS
 frames. The control writer checks stream continuity and credit overflow.
 CIDR parsing uses the system `inet_pton` for the address and C code for
-prefix masking and route lookup.
+prefix masking and route lookup. The subnet rows use `inet_ntop` for
+address text. Their C table keeps longer prefixes first. A route value
+of zero is distinct from a missing route.
+
+The DNS record rows start with a compressed owner name. They check the
+wire length consumed and the entire output buffer, including bytes beyond
+the written record. The C reference expands names directly in wire format.
+It rejects compressed SRV targets but accepts compressed CNAME targets.
+
+One dispatch operation covers a sequence of events through closure or a
+terminal error. The checksum includes the pending bytes on each write.
+The queue rows compare a byte ring with a compacted FIFO and a timer heap
+with a stable sorted list. Timer handles are opaque. The rows check
+cancellation results, deadlines and expired tags rather than handle values.
 
 The integer reader accepts mixed-case hex. The byte decoder accepts only
 lowercase hex. `hex-short` and `base64-short` each count a complete encode

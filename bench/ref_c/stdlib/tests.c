@@ -12,6 +12,10 @@
 #include "fields.h"
 #include "paths.h"
 #include "indices.h"
+#include "dispatch.h"
+#include "subnets.h"
+#include "queues.h"
+#include "records.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -505,6 +509,82 @@ static void indices_cases(void) {
     check(first_equal32(a, 0, 0) == 0 && first_equal32(a, 4, UINT32_MAX) == 3, "search limits");
 }
 
+static void dispatch_cases(void) {
+    struct echo_session c = {0};
+    struct plan p = dispatch(&c, input_bytes, TEXT("\002a"));
+    check(p.action == reading && p.used == 2 && p.from == 2 && p.to == 3, "partial input");
+    p = dispatch(&c, input_bytes, TEXT("b\001c"));
+    check(p.action == writing && p.used == 1 && !memcmp(c.bytes, "\002ab", 3), "frame boundary");
+    check(!dispatch(&c, input_bytes, TEXT("\001c")).used, "writer blocks input");
+    p = dispatch(&c, sent_bytes, NULL, 1);
+    check(p.action == writing && p.from == 1 && p.to == 3, "partial acknowledgement");
+    check(dispatch(&c, end_input, NULL, 0).action == writing, "drain pending bytes");
+    check(dispatch(&c, sent_bytes, NULL, 2).action == finished, "drain ends on last byte");
+    check(dispatch(&c, reset_peer, NULL, 0).action == finished, "terminal state");
+    c = (struct echo_session){0};
+    check(dispatch(&c, input_bytes, TEXT("\100")).action == malformed, "long frame");
+    c = (struct echo_session){0};
+    check(dispatch(&c, sent_bytes, NULL, 0).action == malformed, "unsolicited acknowledgement");
+}
+
+static void subnet_cases(void) {
+    struct address v4 = {0, 0xc00002ff, 4, 24}, host = {0, 0xc0000201, 4, 32};
+    struct address v6 = {0x20010db800000000, UINT64_MAX, 6, 65};
+    struct address peer = {v6.hi, UINT64_C(1)<<63, 6, 128};
+    uint8_t out[44] = {0};
+    check(covers(v4, host) && !covers(host, v4) && !covers(v4, v6), "IPv4 subnet");
+    check(covers(v6, peer), "IPv6 bit 65");
+    peer.lo--;
+    check(!covers(v6, peer), "other half of /64");
+    check(!print_network(v4, out, 11) && !out[0], "short prefix write");
+    check(print_network(v4, out, 12) == 12 && !memcmp(out, "192.0.2.0/24", 12), "clear host bits");
+    struct policy p = {.capacity = 2};
+    check(install(&p, v4, 11) && install(&p, host, 0), "install zero-valued route");
+    struct route r = resolve(&p, host);
+    check(!r.value && r.network.bits == 32, "zero beats nonzero fallback");
+    host.bits = 24;
+    check(install(&p, host, 13) && p.count == 2 && !install(&p, v6, 22), "upsert when full");
+    r = resolve(&p, host);
+    check(r.value == 13 && r.network.lo == 0xc0000200, "canonical lookup");
+}
+
+static void queue_cases(void) {
+    struct fifo q = {.capacity = 3};
+    uint8_t out[4] = {0};
+    check(enqueue(&q, TEXT("abcd")) == 3 && inspect(&q, 3) == 256, "short enqueue");
+    check(discard(&q, NULL, 1) == 1 && enqueue(&q, TEXT("ef")) == 1, "reuse front");
+    check(discard(&q, out, UINT64_MAX) == 3 && !memcmp(out, "bce", 4), "saturating skip");
+    check(sat_add(UINT64_MAX-1, 1) == UINT64_MAX && sat_add(UINT64_MAX, 1) == UINT64_MAX,
+          "saturating clock");
+    struct agenda a = {0};
+    uint64_t t = book(&a, 5, 2);
+    check(t && book(&a, 5, 3) && book(&a, 4, 4), "schedule ties");
+    check(!poll_due(&a, 3).ticket && agenda_first(&a).deadline == 4, "before deadline");
+    check(agenda_cancel(&a, t) && !agenda_cancel(&a, t), "stale ticket");
+    check(book(&a, 5, 1) && poll_due(&a, 4).tag == 4 && poll_due(&a, 5).tag == 3 &&
+          poll_due(&a, 5).tag == 1 && !agenda_first(&a).ticket, "stable expiry after reuse");
+}
+
+static void record_cases(void) {
+    uint8_t src[] = { [12] = 1,'x',0, 192,12, 0,5, 0,1, 1,2,3,4, 0,2, 192,12 };
+    uint8_t out[40] = {0};
+    size_t n;
+    check(expand_record(src, sizeof src, 15, out, 15, &n) == 14 && !n && !out[0],
+          "alias needs expanded output");
+    check(expand_record(src, sizeof src, 15, out, 16, &n) == 14 && n == 16 &&
+          !memcmp(out, "\001x\000\000\005\000\001\001\002\003\004\000\003\001x\000", 16),
+          "canonical alias with corrected length");
+    check(!expand_record(src, sizeof src-1, 15, out, sizeof out, &n) && !n, "short RDATA");
+    src[28] = 27;
+    check(!expand_record(src, sizeof src, 15, out, sizeof out, &n), "self reference");
+    src[18] = 16;
+    src[27] = src[28] = 0;
+    check(expand_record(src, sizeof src, 15, out, sizeof out, &n) == 14 && n == 15,
+          "empty text segments");
+    src[28] = 1;
+    check(!expand_record(src, sizeof src, 15, out, sizeof out, &n), "truncated text segment");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -531,4 +611,8 @@ void test_kernels(void) {
     fields_cases();
     paths_cases();
     indices_cases();
+    dispatch_cases();
+    subnet_cases();
+    queue_cases();
+    record_cases();
 }
