@@ -28,6 +28,7 @@
 #include "markup.h"
 #include "atoms.h"
 #include "settings.h"
+#include "emission.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -841,6 +842,17 @@ static void derivations_cases(void) {
     check(out[33] == 165 && !memcmp(out, expected, 33), "partial second HKDF block");
 }
 
+static void emission_cases(void) {
+    uint8_t out[12];
+    memset(out, 165, sizeof out);
+    check(!array_item(out, 12, 0, 1, "-01") && !array_item(out, 12, 0, 1, "1e-"),
+          "invalid JSON numbers");
+    check(!array_item(out, 8, 1, 0, "\n"), "one byte short JSON escape");
+    for (size_t i = 0; i < sizeof out; ++i) check(out[i] == 165, "atomic array item");
+    check(array_item(out, 9, 1, 0, "\n") == 9 &&
+          !memcmp(out, ",\"\\u000a\"", 9) && out[9] == 165, "JSON escape retry");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -886,4 +898,5 @@ void test_kernels(void) {
     atoms_cases();
     settings_cases();
     derivations_cases();
+    emission_cases();
 }
