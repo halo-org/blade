@@ -90,16 +90,16 @@
 
   (fn selector ((name (slice u8))) u64
     (uses (read name))
-    (bounds (stack 40) (steps 56623122))
+    (bounds (stack 40) (steps 46137352))
     (spec
       (ensures (<= result (len name))))
 
-    (assert (<= (len name) 2097152))
-    (for j 0 2097152
-      (invariant (<= j (len name)))
-      (when (== j (len name)) (return 0))
-      (when (== (at name j) 46) (return j)))
-
+    (let size (len name))
+    (assert (<= size 2097152))
+    (when (>= (len name) 3)
+      (for j 1 size
+        (invariant (>= j 1) (<= j (len name)))
+        (when (== (at name j) 46) (return j))))
     (return 0))
 
   (fn scalar-name ((c (ref Driver)) (id u64) (name (slice u8))) u64
@@ -125,13 +125,19 @@
 
     (return (or (== k Tok.Slice) (== k Tok.MutSlice) (== k Tok.Array))))
 
+  (fn element-offset ((indexed bool) (k u64)) u64
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (<= result 1) (== result (u64 (or indexed (== k Tok.Ref))))))
+
+    (return (u64 (or indexed (== k Tok.Ref)))))
+
   (fn element-type ((c (ref Driver)) (ty u64)) u64
     (uses (read c))
     (bounds (stack 64) (steps 256))
 
     (let k (kind c ty))
-    (when (or (indexable k) (== k Tok.Ref)) (return (+ ty 1)))
-    (return ty))
+    (return (+ (element-offset (indexable k) k) ty)))
 
   (fn projected-type ((c (ref Driver)) (last u64) (base u64)) u64
     (uses linux (write c))
@@ -262,18 +268,19 @@
 
     (return (or (== k Tok.Struct) (== k Tok.Enum) (== k Tok.Type))))
 
+  (fn shared-wrapper ((k u64) (exclusive bool)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (or (== k Tok.Slice) (and (== k Tok.Ref) (not exclusive))))))
+
+    (return (or (== k Tok.Slice) (and (== k Tok.Ref) (not exclusive)))))
+
   (fn permitted-type ((c (ref Driver)) (ty u64)) bool
     (uses (read c))
     (bounds (stack 928) (steps 70368744177664))
 
     (let base (element-type c ty))
-    (when
-      (and
-        (!= ty base)
-        (not
-          (or
-            (== (kind c ty) Tok.Slice)
-            (and (== (kind c ty) Tok.Ref) (not (exclusive-ref c ty))))))
+    (when (and (!= ty base) (not (shared-wrapper (kind c ty) (exclusive-ref c ty))))
       (return false))
     (when (!= (primitive-scalar c base ValueType.I64) 0) (return true))
     (when (!= (kind c base) Tok.Name) (return false))
@@ -384,6 +391,20 @@
         (scalar-form k)
         (and (== k Tok.Head) (!= (primitive-scalar c i ValueType.I64) 0)))))
 
+  (fn return-block ((k u64) (block u64) (end u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and (== k Tok.Body) (< (+ block 2) end)))))
+
+    (return (and (== k Tok.Body) (< (+ block 2) end))))
+
+  (fn sole-return ((k u64) (end u64) (limit u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and (== k Tok.Return) (== end limit)))))
+
+    (return (and (== k Tok.Return) (== end limit))))
+
   (fn simple-function ((c (ref Driver)) (fn-id u64)) u64
     (uses (read c))
     (bounds (stack 288) (steps 17592186044416))
@@ -393,10 +414,8 @@
     (when (== (kind c block) Tok.Bounds) (set! block (next c block)))
     (when
       (or
-        (!= (kind c block) Tok.Body)
-        (>= (+ block 2) (next c block))
-        (!= (kind c (+ block 1)) Tok.Return)
-        (!= (next c (+ block 1)) (next c block)))
+        (not (return-block (kind c block) block (next c block)))
+        (not (sole-return (kind c (+ block 1)) (next c (+ block 1)) (next c block))))
       (return 0))
     (let first (+ block 2))
     (let end (u64 (next c block)))
@@ -543,13 +562,20 @@
 
     (return (and (== k Tok.Assert) (== flat 0xffffffff))))
 
+  (fn lambda-body ((k u64) (end u64) (limit u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and (== k Tok.Group) (== end limit)))))
+
+    (return (and (== k Tok.Group) (== end limit))))
+
   (fn validate-local ((c (ref Driver)) (d u64) (fn-id u64)) unit
     (uses linux (write c))
     (bounds (stack 1936) (steps 18014398509481984))
 
     (let group (group-of c fn-id))
     (let expr (u64 (next c group)))
-    (when (or (!= (kind c group) Tok.Group) (!= (next c expr) (next c fn-id)))
+    (when (not (lambda-body (kind c group) (next c expr) (next c fn-id)))
       (reject c fn-id
         "expected a function with one expression and no assumed contracts"))
     (validate-parameters c group expr)
@@ -712,6 +738,13 @@
     (when (!= (kind c fn-id) Tok.Fn) (reject c arg "expected a concrete operation"))
     (return fn-id))
 
+  (fn unsupported-wrapper ((actual u64) (required u64) (exclusive bool)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (or (!= actual required) exclusive))))
+
+    (return (or (!= actual required) exclusive)))
+
   (fn request-operation
     ((c (ref Driver)) (d u64) (t u64) (r u64) (f u64) (arg u64) (actual u64)) unit
     (uses linux (write c))
@@ -749,8 +782,9 @@
             (let actual-type (+ a 1))
             (let base (element-type c actual-type))
             (when
-              (or
-                (!= (kind c actual-type) (kind c shape))
+              (unsupported-wrapper
+                (kind c actual-type)
+                (kind c shape)
                 (exclusive-ref c actual-type))
               (reject c a "operation parameter shape does not match the required type"))
             (checked-parameter c (static-type c t r required base) base))
@@ -923,6 +957,13 @@
 
     (return unit))
 
+  (fn nested-argument ((target u64) (op u64) (k u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (or (!= target 0) (!= op 0) (== k Tok.Fn)))))
+
+    (return (or (!= target 0) (!= op 0) (== k Tok.Fn))))
+
   (fn clone-value ((c (ref Driver)) (id u64)) unit
     (uses linux (write c))
     (bounds (stack 944) (steps 17592186044416))
@@ -932,8 +973,7 @@
     (assert (<= end 262144))
     (for i id end
       (invariant (>= i id))
-      (when
-        (or (!= (at plan i target) 0) (!= (static-actual c i) 0) (== (kind c i) Tok.Fn))
+      (when (nested-argument (at plan i target) (static-actual c i) (kind c i))
         (reject c i "nested static argument must first be bound with let"))
       (let _ (append c i (kind c i) (+ c.count (- (next c i) i)))))
 
@@ -958,7 +998,7 @@
         (and
           (not indexed)
           (== (primitive (word c ty)) ValueType.U64)
-          (> id (last-child c binder)))))
+          (< (last-child c binder) (next c id)))))
     (when (not (typed-binding (kind c b) (kind c binder))) (return false))
     (let t (+ b 1))
     (when indexed
@@ -1465,6 +1505,13 @@
     (when changed (return (transform c d 0)))
     (return d))
 
+  (fn used-helper ((k u64) (role u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and (== k Tok.Fn) (== role 2)))))
+
+    (return (and (== k Tok.Fn) (== role 2))))
+
   (fn stage-operations ((c (ref Driver))) unit
     (uses linux (write c))
     (bounds (stack 2800) (steps 576460752303423488))
@@ -1492,7 +1539,7 @@
     (for index 0 n
       (invariant (<= index n))
       (let d (at c.decl index))
-      (when (and (== (kind c d) Tok.Fn) (== (at plan (at plan d first) result) 2))
+      (when (used-helper (kind c d) (at plan (at plan d first) result))
         (set! (at c.pc d) 2)))
 
     (return unit))
