@@ -1,7 +1,7 @@
 (module Cluster
   (pure)
-  (export run-cluster Restarted TimedOut QueueFull Dequeued Dropped Duplicated Drained
-    Partitioned Offline)
+  (export run-cluster handoff Restarted TimedOut QueueFull Dequeued Dropped Duplicated
+    Drained Partitioned Offline)
   (import MemHost Consensus Mux Frames)
 
   (const Restarted u64 80)
@@ -560,6 +560,118 @@
         (and (== e.value expected) (== e.term (select (== i 0) 2 3))) LostPrefix))
 
     (observe t r)
+    (return unit))
+
+  (fn reboot ((node (ref Replica))) unit
+    (uses (write node))
+    (bounds (stack 1536) (steps 65536))
+
+    (let before (raft-status node))
+    (let (mut entries) (type (array Entry 8)))
+    (for i 0 before.used
+      (set! (at entries i) (raft-entry node i)))
+
+    (raft-restart node)
+    (let after (raft-status node))
+    (assert
+      (and
+        (== after.role Follower)
+        (== after.term before.term)
+        (== after.vote before.vote)
+        (== after.commit before.commit)
+        (== after.used before.used)))
+    (for i 0 before.used
+      (assert (matches-entry (at entries i) (raft-entry node i))))
+
+    (return unit))
+
+  (fn duplicate ((sender (ref Replica)) (peer (ref Replica))) Message
+    (uses (write sender peer))
+    (bounds (stack 2048) (steps 65536))
+
+    (let recipient (raft-status peer))
+    (let msg (raft-send sender recipient.id))
+    (let first (raft-receive peer msg))
+    (let second (raft-receive peer msg))
+    (assert (and (== first.ok 1) (== second.ok 1) (== first.index second.index)))
+    (let _ (raft-receive sender second))
+    (return first))
+
+  (fn healed-prefix ((node (ref Replica)) (depth u64)) unit
+    (uses (write node))
+    (bounds (stack 3072) (steps 131072))
+
+    (reboot node)
+    (let state (raft-status node))
+    (assert
+      (and (== state.term 2) (== state.used (+ depth 2)) (== state.commit state.used)))
+    (for i 0 state.used
+      (let e (raft-entry node i))
+      (if (< i depth)
+        (body
+          (assert (and (== e.term 1) (== e.value (+ 1 i)))))
+        (body
+          (assert (and (== e.term 2) (== e.value (- 255 i)))))))
+
+    (return unit))
+
+  (fn handoff
+    ((a (ref Replica)) (b (ref Replica)) (c (ref Replica)) (depth u64) (mask u64)) unit
+    (uses (write a b c))
+    (bounds (stack 16384) (steps 16777216))
+    (spec
+      (requires (<= depth 6) (< mask 16))
+      (ensures (same-committed-prefix a b c (+ depth 2))))
+
+    (let three (raft-status c))
+    (assert (raft-timeout a))
+    (let early-vote (duplicate a b))
+    (for i 0 depth
+      (assert (raft-propose a (+ i 1)))
+      (let _ (duplicate a b)))
+
+    (let old-ack (duplicate a b))
+    (for i depth 8
+      (assert (raft-propose a (+ 100 i))))
+
+    (assert (not (raft-propose a 200)))
+    (let orphan (raft-send a three.id))
+    (when (!= (& mask 1) 0) (reboot a))
+    (when (!= (& mask 2) 0) (reboot b))
+    (assert (raft-timeout b))
+    (let vote (duplicate b c))
+    (assert (== vote.term 2))
+    (when (!= (& mask 4) 0) (reboot c))
+    (let stale (raft-receive c orphan))
+    (assert (and (== stale.ok 0) (== stale.term 2)))
+    (let _ (raft-receive a stale))
+    (let _ (raft-receive a early-vote))
+    (let _ (raft-receive a old-ack))
+    (let isolated (raft-status a))
+    (assert
+      (and (== isolated.role Follower) (== isolated.used 8) (== isolated.commit depth)))
+    (assert (not (raft-propose a 201)))
+    (for i depth (+ depth 2)
+      (assert (raft-propose b (- 255 i))))
+
+    (let (mut replies) (type (array Message 8)))
+    (for i 0 (+ depth 2)
+      (let ack (duplicate b c))
+      (set! (at replies i) ack)
+      (let current (raft-status b))
+      (assert (== current.commit (select (< i depth) depth (+ i 1))))
+      (when (!= (& mask 8) 0) (reboot c)))
+
+    (for i 0 (+ depth 2)
+      (let _ (raft-receive b (at replies (- (+ depth 1) i))))
+      (let next (raft-send b three.id))
+      (assert (and (== next.index (+ depth 2)) (== next.stamp 0)))
+      (let _ (duplicate b a)))
+
+    (let _ (duplicate b c))
+    (healed-prefix a depth)
+    (healed-prefix b depth)
+    (healed-prefix c depth)
     (return unit))
 
   (fn run-cluster
