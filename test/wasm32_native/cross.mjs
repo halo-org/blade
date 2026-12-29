@@ -1826,13 +1826,14 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
         ['load', '<', v => v < 31], ['div', '>=', v => v >= 31],
     ];
     let ready = 0, priorFault = 0, afterFault = 0, armFault = 0;
-    function exerciseTail(suffix, limit, body, model) {
+    function exerciseTail(suffix, limit, body, model, helper = '') {
         const name = 'tail-' + suffix;
         const file = join(dir, name + '.blade');
         writeFileSync(file, `(module Steps
   (export run)
   (import)
   (linear-memory)
+  ${helper}
   (fn run ((src (slice u32)) (n u32) (dst (mut-slice u32))) u32
     (uses (read src) (write dst))
     (bounds (stack 1024) (steps 8192))
@@ -1930,6 +1931,105 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     assert.deepEqual([ready, priorFault, afterFault, armFault], [3042, 384, 144, 14]);
     console.log(JSON.stringify({tail_returns: ready, tail_early: priorFault,
         tail_after_loop: afterFault, tail_arms: armFault}));
+
+    // A successful store supplies a terminal reload only at the same
+    // address. Force signed offset cancellation and two-byte constants,
+    // then change the read address to keep the subtraction after the store.
+    const priorReady = ready;
+    let beforeWrites = 0, midWrites = 0, afterWrites = 0;
+    for (const [tag, lhs, outer, rhs, delta] of [
+        ['cancel', '+', '+', '-', 0], ['wide', '+', '-', '-', 126],
+        ['negative', '-', '+', '-', -126], ['difference', '-', '-', '+', -126],
+    ]) {
+        exerciseTail('offset-' + tag, delta === 0 ? 68 : 72,
+            `(set! (at dst 1) (${outer} (${lhs} (at src 0) 63) (${rhs} n 63)))
+    (return (at dst 1))`, (word, n, d, dest) => {
+                const answer = ((outer === '+' ? word + n : word - n) + delta) >>> 0;
+                dest.writeUInt32LE(answer, 4);
+                return answer;
+            });
+    }
+    for (const op of ['+', '-']) {
+        const tag = op === '+' ? 'plus' : 'minus';
+        const {run, heap} = exerciseTail('reverse-' + tag, 75,
+            `(let v (${op} (at src 0) n))
+    (set! (at dst 0) 19)
+    (return (- (at src 1) v))`, (word, n, d, dest) => {
+                dest.writeUInt32LE(19);
+                return d - (op === '+' ? word + n : word - n);
+            });
+        // The second read can alias the store or fail after it.
+        wire(9, 4).copy(heap, 11);
+        assert.equal(run(11, 3, 15), 19 - (op === '+' ? 12 : 6));
+        const short = heap.length - 4;
+        const snapshot = Buffer.from(heap);
+        snapshot.writeUInt32LE(19, 11);
+        assert.throws(() => run(short, 3, 11), WebAssembly.RuntimeError);
+        assert.deepEqual(heap, snapshot);
+
+        // Only the second actual is a direct local. Its read-only binding
+        // may be shared with the caller without leaving a spare tee.
+        exerciseTail('argument-' + tag, 66,
+            `(set! (at dst 0) n)
+    (return (mix (at src 0) n))`, (word, n, d, dest) => {
+                dest.writeUInt32LE(n);
+                return op === '+' ? word + n : word - n;
+            }, `(fn mix ((x u32) (k u32)) u32
+    (uses)
+    (bounds (stack 64) (steps 64))
+    (return (${op} x k)))`);
+    }
+    // A comparison produces zero or one. The upper limit of one must
+    // still keep the false arm, whereas two makes that arm unreachable.
+    for (const limit of [1, 2]) {
+        exerciseTail('boolean-' + limit, limit === 1 ? 75 : 66,
+            `(let v (u32 (< (at src 0) n)))
+    (when (< v ${limit}) (return (- n v)))
+    (return (^ v 29))`, (word, n) => {
+                const v = Number(word < n);
+                return v < limit ? n - v : v ^ 29;
+            });
+    }
+    // An invariant divisor can trap on the first iteration. An index-
+    // dependent one can instead trap halfway through the stores; when
+    // a load supplies the dividend, an alias changes the next iteration.
+    for (const op of ['/', '%']) for (const mode of ['fixed', 'index', 'load']) {
+        const name = (op === '/' ? 'div-' : 'rem-') + mode;
+        const dividend = mode === 'load' ? '(at src 0)' : '(^ n 13)';
+        const divisor = mode === 'index' ? '(- n (u32 i))' : 'n';
+        const divide = (x, y) => op === '/' ? Math.floor(x / y) : x % y;
+        const step = (i, v) => (i + (v ^ (v + 5))) >>> 0;
+        const {run, heap} = exerciseTail('carry-' + name, {fixed: 79, index: 109, load: 96}[mode],
+            `(for i 0 4
+      (let v (${op} ${dividend} ${divisor}))
+      (set! (at dst 0) (+ (u32 i) (^ v (+ v 5)))))
+    ${mode === 'index' ? '(let late (' + op + ' n (at src 1)))' : ''}
+    (return (at dst 0))`, (word, n, d, dest) => {
+                for (let i = 0; i < 4; ++i) {
+                    const divisor = (mode === 'index' ? n - i : n) >>> 0;
+                    if (!divisor) {
+                        if (i) ++midWrites; else ++beforeWrites;
+                        return null;
+                    }
+                    const v = divide(mode === 'load' ? word : (n ^ 13) >>> 0, divisor);
+                    dest.writeUInt32LE(step(i, v));
+                }
+                if (mode === 'index' && !d) { ++afterWrites; return null; }
+                return dest.readUInt32LE();
+            });
+        if (mode === 'load') {
+            heap.fill(0x5a);
+            const snapshot = Buffer.from(heap);
+            for (let i = 0; i < 4; ++i) {
+                snapshot.writeUInt32LE(step(i, divide(snapshot.readUInt32LE(7), 3)), 9);
+            }
+            assert.equal(run(7, 3, 9) >>> 0, snapshot.readUInt32LE(9));
+            assert.deepEqual(heap, snapshot);
+        }
+    }
+    assert.deepEqual([ready - priorReady, beforeWrites, midWrites, afterWrites], [3552, 384, 128, 32]);
+    console.log(JSON.stringify({carry_returns: ready - priorReady, carry_early: beforeWrites,
+        carry_during: midWrites, carry_after: afterWrites}));
 }
 
 // Use checked slices to force the same out-of-range access on all three
@@ -2029,4 +2129,43 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     }
     assert.deepEqual([windowCases - prior, windowTraps - traps], [384, 640]);
     console.log(JSON.stringify({span_returns: windowCases - prior, span_faults: windowTraps - traps}));
+}
+
+// Exercise the same late bounds faults on x86, ARM and Wasm. A trap on
+// either the source read or the final store preserves all loop writes.
+{
+    const prior = windowCases, traps = windowTraps;
+    const name = 'carry-bounds';
+    const file = join(dir, name + '.blade');
+    writeFileSync(file, `(module ReturnedWindows
+  (export run)
+  (import)
+  (checked-slices)
+  (fn run ((src (slice u32)) (dst (mut-slice u32))) u32
+    (uses (read src) (write dst))
+    (bounds (stack 1024) (steps 8192))
+    (for i 0 3 (set! (at dst i) (+ (at src 2) (u32 i))))
+    (let slot (at src 1))
+    (set! (at dst slot) (at src (at src 0)))
+    (return (at dst slot))))`);
+    const exe = join(dir, name + '-x64');
+    emit(compiler, ['build', '--nonfunc', file, fixture('native/returned_windows_main.blade')], exe);
+    execFileSync(compiler, ['verify', exe]);
+    const probe = probeWindows(name, 258, exe, file);
+    execFileSync(validator, [join(dir, name + '.wasm')]);
+    for (const word of edges) for (const index of [0, 2, 19, 20, 0xffffffff]) {
+        for (const slot of [0, 1, 15, 16, 0xffffffff]) {
+            const input = wire(index, slot, word, 0, ...lanes);
+            const output = Buffer.alloc(64);
+            wire(word, word + 1, word + 2).copy(output);
+            let answer;
+            if (slot < 16 && index < 20) {
+                answer = input.readUInt32LE(index * 4);
+                output.writeUInt32LE(answer, slot * 4);
+            }
+            probe(input, 20, 16, output, answer);
+        }
+    }
+    assert.deepEqual([windowCases - prior, windowTraps - traps], [72, 128]);
+    console.log(JSON.stringify({carry_bounds_returns: 72, carry_bounds_faults: 128}));
 }
