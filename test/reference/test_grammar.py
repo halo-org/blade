@@ -515,11 +515,16 @@ def marked_forms(template, leaves):
         yield left + '\r\n   ', child + '\n     ', close + right
 
 
-def continuations(sites, layers, leaves):
+def nested_forms(seed, layers):
     for depth in (0, 1, 2, 5, 12, 29, 61, 119):
-        inner = 'FOCUS'
+        inner = seed
         for i in range(depth):
             inner = layers[i % len(layers)].replace('FOCUS', inner)
+        yield inner
+
+
+def continuations(sites, layers, leaves):
+    for inner in nested_forms('FOCUS', layers):
         for site in sites:
             yield from marked_forms(site.replace('FOCUS', inner), leaves)
 
@@ -840,11 +845,66 @@ def member_forms():
              function('(let f (fn ((v T) FOCUS (n u8)) v)) (f n n n)'),
              function('(fn aux ((v T) FOCUS) (spec (ensures true)) v) n'),
              function('(map (fn aux ((v T) FOCUS (y T)) (proof (by done)) y) xs)'))
-    for depth in (0, 1, 2, 5, 12, 29, 61, 119):
-        ty = '(ref io.Cell)'
-        for i in range(depth):
-            ty = f'(slice {ty})' if i % 2 else f'(array {ty} 0x20)'
+    for ty in nested_forms('(ref io.Cell)', ('(array FOCUS 0x20)', '(slice FOCUS)')):
         leaves = tuple(f'({label} {ty}~)' for label in ('op', 'state', 'ct', 'escape'))
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
+def layout_forms():
+    # The same label starts an explicit field and a variant with a
+    # payload. The offset follows the type, but the tag precedes it.
+    # Neither integer may be consumed as part of a nested array type.
+    records = ('(struct S (layout 64 8) FOCUS)',
+               '(struct S (layout 64 8) (inv true) FOCUS (last T 48))',
+               '(struct S (open-record) (layout 64 8) (first U 0) FOCUS)',
+               '(struct S (layout 64 8) (first T 0) FOCUS (last T 48))')
+    enums = ('(enum E u32 FOCUS)', '(enum E (generic T) u8 FOCUS (None 1))',
+             '(enum E (generic T) u32 (Some 0 T) FOCUS)',
+             '(enum E (generic T U) u32 (Some 0 T) FOCUS (More 2 U))')
+    labels = ('rows', 'stack-fuel', 'intrinsic', 'linear-memory', 'handle', 'pure')
+    for ty in nested_forms('(mut-ref io.Word)', ('(array FOCUS 16)', '(mut-slice FOCUS)')):
+        for sites, args in ((records, f'{ty} 0x10'), (enums, f'0x10 {ty}')):
+            leaves = tuple(f'({label} {args}~)' for label in labels)
+            for site in sites:
+                yield from marked_forms(module(site), leaves)
+
+
+def parameter_forms():
+    # Destructured parameters start with a bare left parenthesis, not
+    # a fused head. The diagnostic must mark only that delimiter, not
+    # the binding or the enclosing parameter list.
+    sites = tuple(module(site) for site in (
+        '(fn run (FOCUS) T n)', '(fn run ((prev T) FOCUS (next T)) T n)',
+        '(fn run (generic T (needs f (FOCUS) T)) () T n)',
+        '(fn run (generic T (needs f ((x T) FOCUS) T) (needs g () T)) () T n)',
+        '(effect E (op take (FOCUS) T))',
+        '(effect E (op take ((arg T) FOCUS (next T)) T (uses (read next))))'))
+    sites += (function('(handle n (with E (op get (FOCUS) T n)))'),
+              function('(handle n (with E (state s) (op get ((x T) FOCUS) T n)))'))
+    for ty in nested_forms('T', ('(array FOCUS 7)', '(slice FOCUS)')):
+        leaves = tuple(f'( {binding} {ty}~)' for binding in
+                       ('(mut n)', '(Pair n _)', '((mut n) tail)', '(op (mut n) (state v))'))
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
+def contract_forms():
+    # Resume after ENSURES has already closed. A declared or local
+    # function may continue with a proof, but an operation must end.
+    sites = (function(slots='FOCUS'), function(bounds='', slots='FOCUS (proof (by done))'),
+             function('(fn aux (x) FOCUS (body x)) n'),
+             function('(fn ((x T)) FOCUS (proof (show true)) x) n'),
+             function('(apply (fn () FOCUS n))'),
+             function('(let f (fn inner ((v T)) FOCUS (proof (by done)) v)) (f n)'),
+             module('(effect E (op get () T FOCUS))'),
+             module('(effect E (op get () T (uses) FOCUS) (op drop () unit))'),
+             module('(effect E (op get ((p T)) T (uses (read p)) FOCUS))'),
+             module('(effect E (op first () T) (op last () unit (uses) FOCUS))'))
+    for term in nested_forms('(valid (old n))', ('(or false FOCUS)', '(not FOCUS)')):
+        leaves = (f'(spec (ensures {term})~)', f'(spec (ensures {term} true)~)',
+                  f'(spec (requires {term}) (ensures true)~)',
+                  f'(spec (requires true) (ensures true {term})~)')
         for site in sites:
             yield from marked_forms(site, leaves)
 
@@ -857,10 +917,13 @@ def recovery_boundaries(cli, grammars):
     for left, child, suffix in chain(resumed_forms(), contextual_forms(),
                                      place_forms(), step_forms(), branch_forms(),
                                      operand_forms(), reference_forms(), optional_forms(),
-                                     arm_forms(), member_forms()):
+                                     arm_forms(), member_forms(), layout_forms(),
+                                     parameter_forms(), contract_forms()):
         prefix = left + child
-        opener = len(tokens(left))
+        # A parameter list can end the left context with a lone '('.
+        # The lexer needs the child for lookahead at that delimiter.
         resume = len(tokens(prefix))
+        opener = resume - len(tokens(child))
         line = prefix.count('\n') + 1
         note = "  = note: expected ')'"
         if child.startswith('(match '):
@@ -904,7 +967,8 @@ def recovery_boundaries(cli, grammars):
             else:
                 accepted += 1
     assert accepted == (384 + 256 + 32 + 256 + 256 + 64 + 256 + 128 + 320 + 256
-                        + 384 + 320 + 352 + 448 + 432 + 432 + 384 + 384 + 512 + 384)
+                        + 384 + 320 + 352 + 448 + 432 + 432 + 384 + 384 + 512 + 384
+                        + 384 + 256 + 320)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
