@@ -394,6 +394,87 @@ for (const args of [[131072, 1, 65536], [131073, 0, 65536], [-1, 1, 65536],
     post(32768, [8, 9, 3], 65536);
 }
 
+// The first and last sends have the caller's full rights. The middle
+// three project its permissions to their intersection, then restore them.
+const grants = instantiate(load('grants'));
+const mailbox = new Uint8Array(grants.memory.buffer);
+function dispatch(g = 0, x = 0, y = 0) {
+    const opening = g ^ 61, initial = g & 7;
+    let sum = opening, count = 0, last = 0;
+    const rollback = Symbol();
+    function send(mask, n) {
+        const required = n % 8;
+        if ((required | mask) !== mask) return 13;
+        if (n === 248 && mask !== 7) throw rollback;
+        last = mask * 256 + n;
+        ++count;
+        sum = (3 * sum + n + mask) % 256;
+        return sum;
+    }
+    function scopedPair() {
+        if (x === 255) return 41;
+        const sent = x && send(initial & 1, x);
+        if (x === 253) return 43;
+        const left = x === 0 ? 37 : x === 249 ? 39 : sent ^ 16 ^ 32 ^ 73;
+        if (y === 255) return 41;
+        const right = send(initial & 5, y) ^ 32 ^ 73;
+        if (y === 253) return 43;
+        return (left + 7 * right) % 256;
+    }
+    try {
+        const a = send(initial, y) ^ 73;
+        const b = scopedPair() ^ 11;
+        const receipt = y && send(initial & 3, y);
+        const c = y === 0 ? 37 : y === 249 ? 39 : receipt ^ 16 ^ 73;
+        const d = send(initial, x) ^ 73;
+        return [(a ^ (3 * b) ^ (5 * c) ^ (9 * d)) & 255, sum, count, last];
+    } catch (e) {
+        if (e !== rollback) throw e;
+        return [65, opening, 0, 0];
+    }
+}
+function checkGrant(src, packet, dst) {
+    mailbox.set(packet, src);
+    const output = new Uint32Array(mailbox.buffer, dst, 3);
+    output.fill(0xcafed00d);
+    const left = mailbox[dst - 1], right = mailbox[dst + 12];
+    const result = grants.run(src, packet.length, dst);
+    assert.deepEqual([result, ...output], dispatch(...packet));
+    assert.equal(mailbox[dst - 1], left);
+    assert.equal(mailbox[dst + 12], right);
+    assert.deepEqual([...mailbox.subarray(src, src + packet.length)], packet);
+    ++runs;
+}
+mailbox.fill(0x7e);
+const dispatched = runs;
+for (let i = 0; i < 65536; ++i) {
+    const x = i >>> 8, y = i & 255;
+    checkGrant(65533, [7, x, y], 65536);
+    checkGrant(65548, [x, y, 248], 65536);
+    checkGrant(32768 + (x & 15), [x, y, x ^ y], 65536 + (y & 60));
+}
+for (let j = 0; j < 16; ++j) {
+    for (let b = 0; b < 256; ++b) {
+        const peer = (b + 31 * j + 1) & 255;
+        const pair = j < 8 ? [b, peer] : [peer, b];
+        checkGrant(mailbox.length - 3, [j * 17, ...pair], 65536);
+    }
+}
+for (let b = 0; b < 256; ++b) {
+    checkGrant(65534, [b, (b + 241) & 255], 65536);
+    checkGrant(65548, [b], 65536);
+}
+assert.equal(runs - dispatched, 3 * 65536 + 4096 + 512);
+for (const args of [[131072, 1, 65536], [131073, 0, 65536], [-1, 0, 65536],
+                    [32768, -1, 65536], [32768, 3, -12], [32768, 0, 131061]]) {
+    unchangedOnTrap(grants, ...args);
+    checkGrant(mailbox.length, [], 65536);
+    checkGrant(65533, [7, 253, 248], 65536);
+    checkGrant(65533, [7, 248, 1], 65536);
+    checkGrant(65533, [7, 249, 253], mailbox.length - 12);
+    checkGrant(65533, [2, 255, 0], 65536);
+}
+
 const raw = new Uint8Array(linear.memory.buffer);
 for (const address of [0, 65534, raw.length - 5]) {
     raw.fill(0x5a);
