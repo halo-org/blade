@@ -68,11 +68,26 @@ for (const args of [[end, 1, dst], [end - 1, 2, dst], [end - 32767, 32768, src],
     replay(Buffer.alloc(0));
     replay(Buffer.alloc(32768, 0x61));
 }
-for (const hex of ['c280', 'e0a080', 'eda080', 'f48fbfbf', 'f4908080']) {
+// Exercise both sides of every restricted UTF-8 lead range. Truncate
+// each suffix at every continuation with the preceding ASCII still live.
+for (const hex of ['c1bf', 'c280', 'dfbf', 'e09fbf', 'e0a080', 'ed9fbf', 'eda080',
+                   'efbfbf', 'f08fbfbf', 'f0908080', 'f48fbfbf', 'f4908080', 'f5808080']) {
     const suffix = Buffer.from(hex, 'hex');
     const block = Buffer.concat([Buffer.alloc(32768 - suffix.length, 0x23), suffix]);
     for (let i = 0; i <= suffix.length; i++) {
         replay(block.subarray(0, block.length - i));
+    }
+}
+
+// On a reused instance place the output immediately before or after
+// the input slot, including odd addresses. Repeated FF crosses the first
+// Adler accumulator modulus between lengths 256 and 257.
+for (const n of [0, 1, 255, 256, 257, 4095, 4096, 4097, 32767, 32768]) {
+    for (const fill of [0xff, 0x7f]) {
+        const block = Buffer.alloc(n, fill);
+        const want = reference(block);
+        check(edge, src + 1, dst + 1, fill ^ 0xff, block, want);
+        check(edge, end - 32768, end - 32768 - width, fill ^ 0xaa, block, want);
     }
 }
 
