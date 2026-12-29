@@ -1,0 +1,117 @@
+(module Conveyor
+  (export run)
+  (import)
+
+  (checked-slices)
+
+  (effect Ticket
+    (op take ((key u32) (amount u32)) u32))
+
+  (fn charge ((code u32) (value u32)) u32
+    (uses Ticket)
+    (bounds (stack 512) (steps 1024))
+
+    (+ 7 (Ticket.take code value)))
+
+  (struct Meter (open-record)
+    (calls u32)
+    (state u32)
+    (resumed u32))
+
+  (struct Parcel (open-record)
+    (code u32)
+    (word u32)
+    (salt u32))
+
+  (enum Move u32
+    (Clear 0)
+    (Gain 1 u32)
+    (Low 2 u8)
+    (Set 3 u32))
+
+  (fn revise (generic T) ((rows (mut-slice T)) (index u32) (value u32)) u32
+    (uses (write rows))
+    (bounds (stack 512) (steps 512))
+
+    (let (key word salt) (at rows index))
+    (let next (+ word (<< value 1)))
+    (set! (at rows index word) next)
+    (set! (at rows index salt) (^ salt value))
+    (^ next key))
+
+  (instance update revise Parcel)
+
+  (fn classify ((code u32) (word u32)) Move
+    (bounds (stack 256) (steps 256))
+
+    (let tag (& code 3))
+    (when (== tag 1) (return (Gain word)))
+    (when (== tag 2) (return (Low (u8 word))))
+    (when (== tag 3) (return (Set word)))
+    (Clear))
+
+  (fn adjust ((step Move) (prior Move) (salt u32)) u32
+    (bounds (stack 512) (steps 1024))
+
+    (match step
+      (case Clear salt)
+      (case (Set x) (^ x salt))
+      (case (Low b) (+ (u32 b) 257))
+      (case (Gain n)
+        (cond
+          (on (== (& n 1) 0)
+            (match prior
+              (case (Low b) (+ n (u32 b)))
+              (case (Set x) (- n x))
+              (case _ (^ n salt))))
+          (+ n salt)))))
+
+  (fn relay ((code u32) (value u32)) u32
+    (uses Ticket)
+    (bounds (stack 2048) (steps 4096))
+
+    (handle (charge code value)
+      (with Ticket
+        (op take ((key u32) (amount u32)) u32
+          (when (!= (& key 4) 0) (escape (+ amount 19)))
+          (return (+ 2 (Ticket.take key amount)))))))
+
+  (fn process ((rows (mut-slice Parcel)) (strict u32) (rounds u32) (initial u32)) u32
+    (uses Ticket (write rows))
+    (bounds (stack 4096) (steps 524288))
+
+    (let (mut prior) (type Move (Clear)))
+    (let (mut acc) (type u32 initial))
+    (for pass 0 3
+      (when (< pass rounds)
+        (for i 0 8
+          (when (< i (len rows))
+            (let (code word salt) (at rows i))
+            (let step (classify code word))
+            (let (mut value) (type u32 (adjust step prior salt)))
+            (when (== strict i) (set! value (+ value (payload step Gain))))
+            (let bill (relay code (^ value acc)))
+            (set! acc (update rows (u32 i) bill))
+            (set! prior step)))))
+
+    acc)
+
+  (fn run ((meter (mut-ref Meter)) (rows (mut-slice Parcel))) u32
+    (uses (write meter rows))
+    (bounds (stack 8192) (steps 1048576))
+
+    (let (base size strict) (at rows 0))
+    (let (start count rounds) (at rows 1))
+    (let seed meter.state)
+    (let result
+      (handle
+        (process
+          (window (window (window rows 2 8) base size) start count) strict rounds seed)
+        (with Ticket (state meter)
+          (op take ((key u32) (amount u32)) u32
+            (set! meter.calls (+ meter.calls 1))
+            (set! meter.state (+ (^ meter.state amount) key))
+            (when (!= (& key 8) 0) (escape (^ meter.state 0x80000001)))
+            (set! meter.resumed (+ meter.resumed 1))
+            (return meter.state)))))
+    (+ result meter.calls)))

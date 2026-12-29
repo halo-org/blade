@@ -195,13 +195,14 @@ def cascade_result(words):
     return pack('<17I', state, *out)
 
 
-def kernel_commands(work, root, sim, name, native=None):
+def kernel_commands(work, root, sim, name, *native):
     base = ROOT / 'test/blade/fuzz'
-    src = base / f'{name}.blade'
+    src = base / ('conveyor.fixture' if name == 'conveyor' else f'{name}.blade')
     commands = []
+    files = native or (src,)
     for compiler, tier in NATIVE:
         exe = work / f'{name}-{tier}'
-        checked(root / compiler, tier, '--nonfunc', native or src,
+        checked(root / compiler, tier, '--nonfunc', *files,
                 base / f'run_{name}.blade', '-o', exe)
         commands.append(('native', (exe,)))
     for target in ('arm64', 'wasm32'):
@@ -317,6 +318,114 @@ def check_lattice(work, root, sim):
                 traps += status != 0
     assert (runs, traps) == (96 * len(commands), 128 * len(commands))
     print(f'lattice_runs={runs} lattice_traps={traps}')
+
+
+def conveyor_rows(seed):
+    data = [n & 0xffffffff for n in islice(splitmix(seed), 33)]
+    data[3:9] = 0, 8, 8, 0, 8, seed % 3 + 1
+    kinds = [0, 1, 2, 1, 3, 1, 0, 2]
+    pivot = seed % 8
+    kinds = kinds[pivot:] + kinds[:pivot]
+    for i, tag in enumerate(kinds):
+        k = 9 + 3 * i
+        data[k] = (data[k] & ~15) | tag
+    yield 'ok', data
+    data[5] = kinds.index(1)
+    yield 'ok', data
+    bad = kinds.index(0)
+    yield 'tag', [*data[:5], bad, *data[6:]]
+    for flag in (4, 8):
+        override = data.copy()
+        override[9 + 3 * (seed % 8)] |= flag
+        yield 'ok', override
+    # An escape in the first row bypasses the failing payload in the second.
+    halted = data.copy()
+    halted[5] = 1
+    halted[9] |= 8
+    halted[12] &= ~3
+    yield 'ok', halted
+    start = seed % 5
+    size = 8 - start
+    offset = (seed // 5) % (size + 1)
+    cropped = data.copy()
+    cropped[3:8] = start, size, 8, offset, size - offset
+    yield 'ok', cropped
+    yield 'ok', [*cropped[:6], size, 0, *data[8:]]
+    yield 'bounds', [*cropped[:4], size + 1, *cropped[5:]]
+    yield 'bounds', [*cropped[:6], 0xffffffff, 1, *data[8:]]
+
+
+def conveyor_result(words):
+    mask = 0xffffffff
+    calls, state, resumed = words[:3]
+    start, size, strict, offset, width, rounds = words[3:9]
+    active = list(range(8))[start:start + size][offset:offset + width]
+    assert len(active) == width
+    data = words.copy()
+
+    def finish(value):
+        data[:3] = calls, state, resumed
+        return pack('<34I', (value + calls) & mask, *data)
+
+    acc = state
+    prior, last = 0, 0
+    for _ in range(rounds):
+        for i, slot in enumerate(active):
+            j = 9 + 3 * slot
+            key, x, salt = data[j:j + 3]
+            kind = key & 3
+            even = (x ^ salt, x ^ salt, x + (last & 255), x - last)[prior]
+            value = (salt, x + salt if x & 1 else even, 257 + (x & 255), x ^ salt)[kind]
+            if i == strict:
+                assert kind == 1
+                value += x
+            amount = (value & mask) ^ acc
+            if key & 4:
+                bill = (amount + 19) & mask
+            else:
+                calls = (calls + 1) & mask
+                state = ((state ^ amount) + key) & mask
+                if key & 8:
+                    return finish(state ^ 0x80000001)
+                resumed = (resumed + 1) & mask
+                bill = (state + 9) & mask
+            data[j + 1] = (x + 2 * bill) & mask
+            data[j + 2] = salt ^ bill
+            acc = data[j + 1] ^ key
+            prior, last = kind, x
+    return finish(acc)
+
+
+def check_conveyor(work, root, sim):
+    # The portable ABI takes one module. Split the same code at the effect
+    # declaration for native builds so forwarding crosses an import boundary.
+    src = (ROOT / 'test/blade/fuzz/conveyor.fixture').read_text()
+    first = src.index('  (effect Ticket')
+    end = src.index('  (struct Meter')
+    sender, consumer = work / 'sender.blade', work / 'consumer.blade'
+    sender.write_text('(module Sender (export Ticket charge) (import) (checked-slices)\n'
+                      + src[first:end] + ')\n')
+    consumer.write_text((src[:first] + src[end:]).replace('(import)', '(import Sender)')
+                        .replace('(export run)', '(export run Meter Parcel)'))
+    commands = kernel_commands(work, root, sim, 'conveyor', sender, consumer)
+    runs = traps = 0
+    for seed in range(32):
+        for outcome, words in conveyor_rows(seed):
+            data = pack('<33I', *words)
+            header = pack('<6I', 32768, 32780, 10, 132, 32768, 132)
+            expected = conveyor_result(words) if outcome == 'ok' else b''
+            for target, command in commands:
+                packet = data if target == 'native' else header + data
+                status = 0
+                if not expected:
+                    status = {'native': 255, 'arm64': 65 if outcome == 'tag' else 67,
+                              'wasm32': 67}[target]
+                actual = checked(*command, data=packet, status=status).stdout
+                assert actual == expected, (target, outcome, seed, words, actual.hex())
+                runs += status == 0
+                traps += status != 0
+    assert (runs, traps) == (224 * len(commands), 96 * len(commands))
+    print(f'conveyor_runs={runs} conveyor_traps={traps}')
 
 
 def ribbon(seed):
@@ -558,6 +667,7 @@ def check_cross_fuzz(tmp, root):
     check_lanes(work, root, sim)
     check_cascade(work, root, sim)
     check_lattice(work, root, sim)
+    check_conveyor(work, root, sim)
     check_reduction(work, root, 'flow', 1 << 19)
     check_reduction(work, root, 'spin', 1 << 20)
     check_reduction(work, root, 'division', 1 << 21)
