@@ -1,0 +1,143 @@
+(module RowBench
+  (export main)
+  (import NativeHost Host FdIo Bytes Csv Json Utf8 Resp Cbor)
+
+  (const Label (array u8 7) (items 0xe2 0x82 0xac 0xf0 0x90 0x8d 0x88))
+
+  (fn absorb ((hash u64) (bytes (slice u8))) u64
+    (uses (read bytes))
+    (bounds (stack 56) (heap 0) (steps 7188))
+
+    (let (mut h) (type u64 hash))
+    (let n (len bytes))
+    (assert (<= n 512))
+    (for i 0 n
+      (set! h (* (^ h (at bytes i)) 1099511628211)))
+
+    h)
+
+  (fn validate ((doc (slice u8))) unit
+    (uses (read doc))
+    (bounds (stack 488) (heap 0) (steps 615187765))
+
+    (let (mut reader) (type JsonReader (json-reader)))
+    (let (mut e) (type JsonEvent))
+    (for j 0 6
+      (let p (json-position (ref reader)))
+      (let v
+        (json-next
+          (mut-ref reader)
+          (window doc p.offset (- (len doc) p.offset)) true
+          (mut-ref e)))
+      (assert (and (> v JsonKind.More) (< v JsonKind.Done)))
+      (when (== j 2) (assert (== v JsonKind.Number)))
+      (when (== j 4) (assert (== v JsonKind.String))))
+
+    (assert (== (json-next (mut-ref reader) "" true (mut-ref e)) JsonKind.Done))
+    unit)
+
+  (fn decode ((wire (slice u8)) (values (slice RespValue))) unit
+    (uses (read wire values))
+    (bounds (stack 576) (heap 0) (steps 335802378))
+
+    (let n (len wire))
+    (let (mut r) (type RespReader (resp-init)))
+    (let (mut pos) (type u64 0))
+    (for i 0 4
+      (let part (window wire pos (- n pos)))
+      (let used (resp-read (mut-ref r) part true))
+      (let e (resp-event (ref r)))
+      (assert (== e.kind (at values i kind)))
+      (when (== i 0) (assert (== e.value 3)))
+      (when (> i 0)
+        (assert (equal-bytes (window part e.start e.size) (at values i data))))
+      (set! pos (+ pos used)))
+
+    (assert (== pos n))
+    unit)
+
+  (fn store ((blob (slice u8)) (hash u64)) u64
+    (uses (read blob))
+    (bounds (stack 1112) (heap 0) (steps 46247446233))
+
+    (let (mut values) (type (array RespValue 4)))
+    (set! (at values 0) (RespValue RespKind.Array 3 ""))
+    (set! (at values 1) (RespValue RespKind.Bulk 0 "SET"))
+    (set! (at values 2) (RespValue RespKind.Bulk 0 "orders:latest"))
+    (set! (at values 3) (RespValue RespKind.Bulk 0 blob))
+    (let (mut wire) (type (array u8 160)))
+    (let n (resp-write wire values))
+    (assert (> n (len blob)))
+    (decode (window wire 0 n) values)
+    (absorb hash (window wire 0 n)))
+
+  (fn run () u64
+    (bounds (stack 2848) (heap 0) (steps 2750688099060744955))
+
+    (let template "{\"id\":1000,\"title\":\"West, district 2\"}")
+    (let (mut text) (type (array u8 64)))
+    (let (mut data) (type (array u8 80)))
+    (let (mut wire) (type (array u8 128)))
+    (let n (len template))
+    (assert (<= n 64))
+    (for i 0 n
+      (set! (at text i) (at template i)))
+
+    (set! (at data 0) 0x82)
+    (set! (at data 1) 0x67)
+    (set! (at data 9) 0x78)
+    (set! (at data 10) n)
+    (let (mut hash) (type u64 1))
+    (for i 0 2048
+      (set! (at text 6) (+ 49 (/ i 1000)))
+      (set! (at text 7) (+ 48 (% (/ i 100) 10)))
+      (set! (at text 8) (+ 48 (% (/ i 10) 10)))
+      (set! (at text 9) (+ 48 (% i 10)))
+      (for j 0 7
+        (set! (at data (+ 2 j)) (at Label j)))
+
+      (set! (at data 8) (+ 128 (& i 63)))
+      (assert (== (count-scalars (window data 2 7)) 2))
+      (let out (window data 11 n))
+      (let src (window text 0 n))
+      (let size (csv-write wire src true))
+      (assert (> size (len src)))
+      (let cut (% i size))
+      (let (mut reader) (type CsvReader (csv-init)))
+      (let a (csv-read (mut-ref reader) (window wire 0 cut) out false))
+      (assert (and (== a.kind CsvKind.More) (== a.consumed cut)))
+      (let b
+        (csv-read
+          (mut-ref reader)
+          (window wire cut (- size cut))
+          (window out a.written (- (len out) a.written)) true))
+      (assert (and (== b.kind CsvKind.Row) (== (+ cut b.consumed) size)))
+      (assert (== (+ a.written b.written) (len src)))
+      (assert (equal-bytes out src))
+      (validate (window data 11 n))
+      (let blob (window data 0 (+ 11 n)))
+      (assert (cbor-valid blob))
+      (set! hash (store blob hash)))
+
+    hash)
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 2912) (heap 0) (steps 2750689104085977517))
+    (spec
+      (ensures (<= result 1)))
+
+    (let check (and (== (argc) 2) (equal-bytes (argv 1) "--check")))
+    (when (and (not check) (!= (argc) 1)) (return 1))
+    (let start (linux-ns))
+    (let hash (run))
+    (let stop (linux-ns))
+    (assert (== hash 0x5b3d5395459d3959))
+    (assert (write-str 1 "import-rows checksum=0x"))
+    (assert (write-hex 1 hash))
+    (when (not check)
+      (assert (and (!= stop ClockFailed) (> stop start)))
+      (assert (write-str 1 " ns="))
+      (assert (write-u64 1 (- stop start))))
+    (assert (write-line 1 ""))
+    0))
