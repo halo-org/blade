@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 521 workloads in both Blade Dev and Release,
+The first command checks 535 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -84,6 +84,7 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [settings](settings.blade) | Typed configuration prefixes, scoped lookup, duplicate keys, numeric limits and storage exhaustion |
 | [derivations](derivations.blade) | HKDF-SHA256 extract and expand across padding, block, context and output limits |
 | [emission](emission.blade) | JSON array writes, fractional and exponent forms, invalid numbers, escaping and short buffer retries |
+| [ports](ports.blade) | Local Mux sends, short frames, exhausted credit, ping, pong, half-close and reset |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -248,6 +249,11 @@ Each JSON operation writes an array with or without a leading `false`.
 The next item gets 0–63 bytes of space. A failed write retries the raw
 text as a quoted string with a larger buffer. The checksum includes the
 first write count and the full destination, including unused bytes.
+
+Each port operation drives a local Mux sender without incoming credit.
+It retries short data and close frames and attempts to send after a
+half-close or reset. Both drivers check the status, byte count and full
+output buffer for every frame.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
