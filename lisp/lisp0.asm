@@ -11,7 +11,8 @@
 # closure=10 box=12. Payload starts at +7. Heap addresses may move at allocation.
 #
 # asm0 produces a single RX segment. Allocate zeroed RW storage separately:
-# 0x800000 globals, 0x800060 dispatch, 0x801000 buckets, 0x821000 digits,
+# 0x800000 globals, 0x800060 dispatch, 0x800300 arities,
+# 0x801000 buckets, 0x821000 digits,
 # 0x900000 symbols, 0xd00000 static ASTs, 0x1900000 code, 0x2100000 values,
 # 0x2300000 input, 0x2800000 and 0x3800000 heap semispaces.
 # Refuse a relocated mapping. R10 is the context base. As in asm0,
@@ -30,7 +31,7 @@
     mov rax, 16777216  # bytes per semispace
     mov [r10-16], rax
 
-# Each opcode indexes a handler address and the parallel arity table.
+# Each primitive opcode indexes both a handler address and an arity.
 # Use asm0's five-byte near jumps as a relocatable table, not code.
 # Decode the targets once, in opcode order, for direct VM dispatch.
     lea rsi, handler_table
@@ -63,37 +64,41 @@
     je syntax
 :Linit_table
 # Intern builtins with immutable primitive or special form tags.
-    mov r11, 0x900000
-    mov [r10-48], r11  # symbols
-    mov r11, 0x1900000
-    mov [r10-40], r11  # arena_end
+    mov rax, 0x900000
+    mov [r10-48], rax  # symbols
+    mov r15, 0x1900000  # code starts at the static arena limit
+    mov [r10-40], r15  # arena_end
     mov rbx, 0xd00000  # arena
     lea rsi, builtins
     db 0x6a db 13  # push 13
     pop rbp
 :Linit
     db 0x80 db 0x3e db 0  # cmp byte [rsi], 0
-    db 0x74 db 37  # rel8 je Lalias
+    db 0x74 db 44  # rel8 je Lalias
 :Lbuiltin
     db 0x89 db 0xf7  # mov edi, esi
-    call strlen
-    db 0x8d db 0x74 db 0x0f db 0x01  # lea esi,[rdi+rcx+1]
+:Lbuiltin_name
+    db 0xac  # lodsb
+    db 0x3c db 32  # cmp al, 32
+    db 0x73 db 251  # rel8 jae Lbuiltin_name
+    db 0x88 db 0x85 dd 0x800300  # mov byte [arities+rbp],al
+    db 0x8d db 0x4e db 255  # lea ecx,[rsi-1]
+    db 0x29 db 0xf9  # sub ecx, edi
     call intern
     db 0x8d db 0x54 db 0x2d db 0x01  # lea edx,[rbp+rbp+1]
     db 0xff db 0xc5  # inc ebp
     mov [rax+7], rdx
     db 0x80 db 0xfa db 0x79  # cmp dl, 121 (F_quote)
-    db 0x75 db 220  # rel8 jne Linit
+    db 0x75 db 213  # rel8 jne Linit
     mov [r10-32], rax  # quote_sym
-    db 0xeb db 214  # rel8 jmp Linit
+    db 0xeb db 207  # rel8 jmp Linit
 :Lalias
     db 0x0f db 0xb6 db 0x6e db 1  # movzx ebp,byte [rsi+1]
     db 0x83 db 0xc6 db 0x02  # add esi, 2
     db 0x85 db 0xed  # test ebp,ebp
-    db 0x75 db 208  # rel8 jne Lbuiltin
+    db 0x75 db 201  # rel8 jne Lbuiltin
 :Lcompile
     mov rsi, 0x2300000  # input
-    mov r15, 0x1900000  # code
 :Lform
     call skip
     db 0x84 db 0xc0  # test al,al
@@ -108,16 +113,16 @@
 :Lrun
     db 0x41 db 0xc6 db 7 db 0  # mov byte [r15], OP_end
     mov [r10-24], rbx  # arena_top
-    mov r12, 0x2800000  # heap follows the input scratch
-    mov [r10-72], r12  # active
-    mov rax, r12
+    mov rax, 0x2800000  # heap follows the input scratch
+    mov [r10-72], rax  # active
+    mov r12, rax
     add rax, [r10-16]  # semispace size
     mov [r10-64], rax  # spare
     mov [r10-56], rax  # limit
     mov r14, 0x2100000  # values
     db 0x41 db 0xc6 db 6 db 1  # NIL in the zeroed first slot
     db 0x4d db 0x8d db 0x6e db 8  # lea r13,[r14+8]
-    mov r15, 0x1900000  # code
+    mov r15, [r10-40]  # rewind to code start
     jmp resume_dispatch
 
 :do_end
@@ -153,6 +158,17 @@
     db 0x6a db 60  # push 60
     pop rax
     syscall
+
+:strlen
+    db 0x6a db 255  # push -1
+    pop rcx
+    push rdi
+    db 0x31 db 0xc0  # xor eax, eax
+    db 0xf2 db 0xae  # repne scasb
+    not rcx
+    dec rcx
+    pop rdi
+    ret
 
 # Intern [rdi, rdi+rcx). Symbol payload: global cell, chain, name.
 # Only the global cell can contain a pointer into the moving heap.
@@ -794,11 +810,10 @@
     pop rdx
     pop rsi
     db 0x3d dd 255  # cmp eax,255
-    db 0x77 db 102  # rel8 ja bad_arity
+    db 0x77 db 96  # rel8 ja bad_arity
     db 0x85 db 0xc9  # test ecx, ecx
-    db 0x74 db 87  # rel8 je Lindirect
-    lea r11, arity
-    db 0x41 db 0x3a db 0x44 db 0x0b db 0xf3  # cmp al,[r11+rcx-13] (arity)
+    db 0x74 db 81  # rel8 je Lindirect
+    db 0x3a db 0x81 dd 0x800300  # cmp al,[arities+rcx]
     db 0x75 db 84  # rel8 jne bad_arity
 # Fuse exact shapes only. A local is two bytes; an immediate is nine.
 # Never reorder effects or fuse shadowed primitives (Ldynamic).
@@ -1526,9 +1541,8 @@
     db 0x83 db 0xfa db 0x79  # cmp edx,121 (FORM_MIN)
     db 0x73 db 223  # rel8 jae not_callable
     db 0xd1 db 0xea  # shr edx,1
-    lea r11, arity
-    db 0x41 db 0x3a db 0x4c db 0x13 db 0xf3  # cmp cl,[r11+rdx-13] (arity)
-    db 0x75 db 212  # rel8 jne arity_error
+    db 0x3a db 0x8a dd 0x800300  # cmp cl,[arities+rdx]
+    db 0x75 db 218  # rel8 jne arity_error
     db 0x89 db 0xf7  # mov edi, esi
     db 0x83 db 0xc6 db 0x08  # add esi, 8
     db 0xf3 db 0x48 db 0xa5  # rep movsq
@@ -1565,7 +1579,7 @@
     db 0x89 db 0xc2  # mov edx,eax
     db 9 db 0xca  # or edx,ecx
     db 0xf6 db 0xc2 db 1  # test dl, 1
-    db 0x75 db 132  # rel8 jne not_callable
+    db 0x75 db 138  # rel8 jne not_callable
     cmp rax, rcx  # pass flags back to ordered comparisons
     ret
 :do_add
@@ -1981,24 +1995,13 @@
 # guaranteed trailing NUL. Reject embedded terminators before openat.
 :filename
     call byte_length
-    db 0x74 db 30  # rel8 je io_error
+    db 0x74 db 14  # rel8 je io_error
     db 0x8d db 0x70 db 0x07  # lea esi,[rax+7]
     db 0x89 db 0xf7  # mov edi, esi
     db 0x31 db 0xc0  # xor eax, eax
     db 0xf2 db 0xae  # repne scasb
-    db 0x74 db 19  # rel8 je io_error
+    db 0x74 db 3  # rel8 je io_error
     db 0x89 db 0xf7  # mov edi, esi
-    ret
-
-:strlen
-    db 0x6a db 255  # push -1
-    pop rcx
-    push rdi
-    db 0x31 db 0xc0  # xor eax, eax
-    db 0xf2 db 0xae  # repne scasb
-    not rcx
-    dec rcx
-    pop rdi
     ret
 
 :io_error
@@ -2320,68 +2323,62 @@
 :func_text "#<procedure>"
 :cycle_text "#<cycle>"
 
-# Parallel tables: arity by opcode, then tagged builtin and form names.
-:arity
-    db 2 db 2 db 2  # 13 (first primitive)
-    db 2 db 2 db 2 db 2 db 2 db 1 db 1 db 1  # 16
-    db 1 db 1 db 1 db 1 db 1 db 1 db 2 db 3  # 24
-    db 1 db 2 db 3 db 1 db 1 db 2 db 1 db 1  # 32
-    db 1 db 1 db 0 db 2 db 2 db 2 db 1 db 2  # 40
-    db 2 db 1 db 3 db 2 db 1 db 1 db 1 db 3  # 48
-    db 1 db 4 db 2 db 1  # 56
+# Names contain only printable ASCII. Each ends with its arity (0..4)
+# instead of a separate NUL. Special forms use zero, not a checked arity.
+# Aliases install the same arity as the original primitive.
 :builtins
 # Sequential opcodes from 13. A zero prefix resets the opcode for
 # aliases. Two zero bytes terminate the list.
-    "+" db 0  # 13
-    "-" db 0  # 14
-    "*" db 0  # 15
-    "/" db 0  # 16
-    "%" db 0  # 17
-    "<" db 0  # 18
-    "=" db 0  # 19
-    "cons" db 0  # 20
-    "car" db 0  # 21
-    "cdr" db 0  # 22
-    "null?" db 0  # 23
-    "pair?" db 0  # 24
-    "number?" db 0  # 25
-    "symbol?" db 0  # 26
-    "bytes?" db 0  # 27
-    "vector?" db 0  # 28
-    "vector" db 0  # 29
-    "vector-ref" db 0  # 30
-    "vector-set!" db 0  # 31
-    "make-bytes" db 0  # 32
-    "bytes-ref" db 0  # 33
-    "bytes-set!" db 0  # 34
-    "length" db 0  # 35
-    "read-file" db 0  # 36
-    "write-file" db 0  # 37
-    "argv" db 0  # 38
-    "print" db 0  # 39
-    "read" db 0  # 40
-    "emit-byte" db 0  # 41
+    "+" db 2  # 13
+    "-" db 2  # 14
+    "*" db 2  # 15
+    "/" db 2  # 16
+    "%" db 2  # 17
+    "<" db 2  # 18
+    "=" db 2  # 19
+    "cons" db 2  # 20
+    "car" db 1  # 21
+    "cdr" db 1  # 22
+    "null?" db 1  # 23
+    "pair?" db 1  # 24
+    "number?" db 1  # 25
+    "symbol?" db 1  # 26
+    "bytes?" db 1  # 27
+    "vector?" db 1  # 28
+    "vector" db 1  # 29
+    "vector-ref" db 2  # 30
+    "vector-set!" db 3  # 31
+    "make-bytes" db 1  # 32
+    "bytes-ref" db 2  # 33
+    "bytes-set!" db 3  # 34
+    "length" db 1  # 35
+    "read-file" db 1  # 36
+    "write-file" db 2  # 37
+    "argv" db 1  # 38
+    "print" db 1  # 39
+    "read" db 1  # 40
+    "emit-byte" db 1  # 41
     "gc" db 0  # 42
-    ">" db 0  # 43
-    "<=" db 0  # 44
-    ">=" db 0  # 45
-    "not" db 0  # 46
-    "set-car!" db 0  # 47
-    "set-cdr!" db 0  # 48
-    "bytes-len" db 0  # 49
-    "bytes-slice" db 0  # 50
-    "bytes-eq?" db 0  # 51
-    "read-all-from-bytes" db 0  # 52
-    "error" db 0  # 53
-    "symbol->bytes" db 0  # 54
-    db 0 db 19 "eq?" db 0  # 19
-    db 0 db 19 "==" db 0  # 19
-    db 0 db 35 "vector-len" db 0  # 35
-    db 0 db 55 "bytes-copy!" db 0  # 55
-    "symbol-slot" db 0  # 56
-    "store-le!" db 0  # 57
-    "assq" db 0  # 58
-    "read-s1" db 0  # 59
+    ">" db 2  # 43
+    "<=" db 2  # 44
+    ">=" db 2  # 45
+    "not" db 1  # 46
+    "set-car!" db 2  # 47
+    "set-cdr!" db 2  # 48
+    "bytes-len" db 1  # 49
+    "bytes-slice" db 3  # 50
+    "bytes-eq?" db 2  # 51
+    "read-all-from-bytes" db 1  # 52
+    "error" db 1  # 53
+    "symbol->bytes" db 1  # 54
+    db 0 db 19 "eq?" db 2  # 19
+    db 0 db 19 "==" db 2  # 19
+    db 0 db 35 "vector-len" db 1  # 35
+    db 0 db 55 "bytes-copy!" db 3  # 55
+    "symbol-slot" db 1  # 56
+    "store-le!" db 4  # 57
+    "assq" db 2  # 58
+    "read-s1" db 1  # 59
     "quote" db 0  # 60
     "define" db 0  # 61
     "if" db 0  # 62

@@ -568,7 +568,7 @@ def test(temp):
     ns = median_ns(11, vm, build, temp)
     print(f'bootstrap_hex0_asm0_lisp0_ms={ns / 1e6:.6f}')
     print(f'lisp0_binary_bytes={vm.stat().st_size}')
-    assert vm.stat().st_size < 6750
+    assert vm.stat().st_size < 6680
     asm = SOURCE.read_bytes()
     print(f'lisp0_asm_lines={len(asm.splitlines())}')
     size = b'16777216  # bytes per semispace'
