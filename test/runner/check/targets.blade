@@ -822,6 +822,69 @@
       "alignment and divisor signs")
     count)
 
+  (fn restoring-result ((x u64) (y u64) (op u64)) u32
+    (bounds (stack 512) (steps 32768))
+
+    (let signed (or (== op 1) (== op 3)))
+    (let neg-x (and signed (>= x 2147483648)))
+    (let neg-y (and signed (>= y 2147483648)))
+    (let dividend (select neg-x (- 4294967296 x) x))
+    (let divisor (select neg-y (- 4294967296 y) y))
+    (let (mut quotient) (type u64 0))
+    (let (mut remainder) (type u64 0))
+    (for i 0 32
+      (let bit (& (>> dividend (- 31 i)) 1))
+      (set! remainder (+ (* remainder 2) bit))
+      (set! quotient (* quotient 2))
+      (when (>= remainder divisor)
+        (set! remainder (- remainder divisor))
+        (set! quotient (+ quotient 1))))
+
+    (let ratio (< op 2))
+    (let value (select ratio quotient remainder))
+    (let negate (select ratio (!= neg-x neg-y) neg-x))
+    (return (u32 (select negate (- 4294967296 value) value))))
+
+  (fn restoring-windows ((s (ref Launch)) (node (slice u8))) u64
+    (uses linux (write s) (read node))
+    (bounds (stack 393216) (heap 134217728) (steps 18446744073709551615))
+
+    (let (mut dividends)
+      (Cursor
+        "4 5 6 128 65536 65537 65538 16777215 1073741823 1073741824 2147483646 2147483647"))
+    (let (mut count) (type u64 0))
+    (let (mut unaligned) (type u64 0))
+    (let (mut at-limit) (type u64 0))
+    (for i 0 12
+      (let a (decimal (next-item (ref dividends))))
+      (let (mut divisors)
+        (Cursor "5 11 37 129 513 4095 65537 1048575 1073741823 2147483647"))
+      (for j 0 10
+        (let d (decimal (next-item (ref divisors))))
+        (for signs 0 4
+          (let x (select (== (& signs 1) 0) a (- 4294967295 a)))
+          (let y (select (< signs 2) d (- 4294967296 d)))
+          (for op 0 4
+            (need
+              (==
+                (arithmetic-result (u32 x) (u32 y) (u32 op))
+                (restoring-result x y op)) "restoring division oracle")
+            (let pos (u32 (- 131056 (% (+ i j (* 4 signs) op) 16))))
+            (let n (u32 (+ 3 (% (+ i j signs op) 2))))
+            (need
+              (not (arithmetic-case s node (u32 x) (u32 y) (u32 op) pos n))
+              "quotient and remainder at memory end")
+            (set! unaligned (+ unaligned (u64 (!= (% pos 4) 0))))
+            (set! at-limit (+ at-limit (u64 (== pos 131056))))
+            (set! count (+ count 1)))))
+
+      (need (== (len divisors.data) 0) "restoring divisors"))
+
+    (need
+      (and (== count 1920) (== (len dividends.data) 0)) "restoring division coverage")
+    (need (and (== unaligned 1440) (== at-limit 120)) "quotient window positions")
+    count)
+
   (fn arithmetic-windows ((s (ref Launch)) (node (slice u8))) u64
     (uses linux (write s) (read node))
     (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
@@ -884,7 +947,8 @@
         (arithmetic-edges s node)
         (quotient-edges s node)
         (shift-boundaries s node)
-        (power-boundaries s node))))
+        (power-boundaries s node)
+        (restoring-windows s node))))
 
   (fn portable ((s (ref Launch)) (node (slice u8))) unit
     (uses linux (write s) (read node))
