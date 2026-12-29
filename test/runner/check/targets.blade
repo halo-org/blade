@@ -35,7 +35,7 @@
 
   (fn compile-filter ((s (ref Launch)) (name (slice u8)) (proved (slice u8))) unit
     (uses linux (write s) (read name proved))
-    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
+    (bounds (stack 458752) (heap 201326592) (steps 18446744073709551615))
 
     (let kernel (join "test/integration/portable/" name))
     (let files (args kernel (args "test/integration/portable/host.blade" host)))
@@ -71,11 +71,97 @@
     (reject s "build/blade_rel build --target=arm64 @/invalid" status reason)
     (return (reject s "build/blade_rel build --target=wasm32 @/invalid" status reason)))
 
+  (fn limit-text ((kind (slice u8)) (value u64)) (slice u8)
+    (uses linux (read kind))
+    (bounds (stack 16384) (heap 8388608) (steps 288230376151711744))
+
+    (return (join "(" (join (args kind (number value)) ")"))))
+
+  (fn target-stack
+    ((s (ref Launch))
+      (src (slice u8))
+      (bound (slice u8))
+      (target-name (slice u8))
+      (peak u64)) unit
+    (uses linux (write s) (read src bound target-name))
+    (bounds (stack 131072) (heap 33554432) (steps 18446744073709551615))
+
+    (let cmd
+      (args (join "build/blade_rel build --target=" target-name) "@/exact.blade"))
+    (save (path s "@/exact.blade") (replacement src bound (limit-text "stack" peak)))
+    (build-image s cmd (join "@/tight-" target-name))
+    (when (> peak 0)
+      (save
+        (path s "@/exact.blade")
+        (replacement src bound (limit-text "stack" (- peak 1))))
+      (reject s cmd 8 "portable stack budget exceeded in 'run'")
+      (require s
+        (exact-line s.errors
+          (args "  = note: target stack peak requires" (args (number peak) "bytes")))
+        target-name))
+    unit)
+
+  (fn one-past ((s (ref Launch)) (original (slice u8)) (invalid (slice u8))) unit
+    (uses linux (write s) (read original invalid))
+    (bounds (stack 131072) (heap 16777216) (steps 18446744073709551615))
+
+    (let native (load (path s "@/native.blade")))
+    (save (path s "@/past.blade") (replacement native original invalid))
+    (let (mut modes) (Cursor "dev release build"))
+    (for i 0 3
+      (let compiler (compile-mode (next-item (ref modes))))
+      (reject s
+        (args compiler "--nonfunc @/past.blade") 6 "Unproved VC: requires main: <"))
+
+    unit)
+
+  (fn feature-budget
+    ((s (ref Launch))
+      (src (slice u8))
+      (test (slice u8))
+      (indexed bool)
+      (budget u64)
+      (arm-peak u64)
+      (wasm-peak u64)) unit
+    (uses linux (write s) (read src test))
+    (bounds (stack 393216) (heap 134217728) (steps 18446744073709551615))
+
+    (let bound (select indexed "(steps 4096)" "(steps 65536)"))
+    (let exact (limit-text "steps" budget))
+    (let short (limit-text "steps" (- budget 1)))
+    (let native
+      (replacement (replacement src "(export run)" "(export main)") "(fn run " test))
+    (save (path s "@/native.blade") native)
+    (build-image s "build/blade_rel build --nonfunc @/native.blade" "@/native")
+    (verify-both s "@/native" 0)
+    (execute s "@/native" 0)
+    (save (path s "@/native.blade") (replacement native bound exact))
+    (save (path s "@/short.blade") (replacement native bound short))
+    (let (mut modes) (Cursor "dev release build"))
+    (for i 0 3
+      (let compiler (args (compile-mode (next-item (ref modes))) "--nonfunc"))
+      (build-image s (args compiler "@/native.blade") "@/native")
+      (verify-both s "@/native" 0)
+      (execute s "@/native" 0)
+      (reject s (args compiler "@/short.blade") 53 "steps budget: run"))
+
+    (let (mut checked) (type (slice u8) src))
+    (when indexed (set! checked (replacement src "(export run)" "(pure) (export run)")))
+    (let declared (select indexed "(stack 256)" "(stack 1024)"))
+    (let tight (replacement checked bound exact))
+    (target-stack s tight declared "arm64" arm-peak)
+    (target-stack s tight declared "wasm32" wasm-peak)
+    (execute s "@/validate @/tight-wasm32" 0)
+    (return (target-fault s checked bound short 53 "steps budget: run")))
+
   (fn feature-image
     ((s (ref Launch))
       (name (slice u8))
       (arm (slice u8))
       (wasm u64)
+      (budget u64)
+      (arm-peak u64)
+      (wasm-peak u64)
       (body-text (slice u8))) (slice u8)
     (uses linux (write s) (read name arm body-text))
     (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
@@ -86,14 +172,12 @@
     (let test
       (join "(fn main () u64 (bounds (stack 4096) (steps 1048576)) "
         (join body-text " 0) (fn run ")))
-    (save
-      (path s "@/native.blade")
-      (replacement (replacement src "(export run)" "(export main)") "(fn run " test))
-    (build-image s "build/blade_rel build --nonfunc @/native.blade" "@/native")
-    (execute s "build/blade_rel verify @/native" 0)
-    (execute s "@/native" 0)
+    (feature-budget s src test (same name "indexed.blade") budget arm-peak wasm-peak)
     (target s "arm64" file)
     (target s "wasm32" file)
+    (when (not (same name "indexed.blade"))
+      (same-file s "@/arm64" "@/tight-arm64")
+      (same-file s "@/wasm32" "@/tight-wasm32"))
     (remove (path s "@/arm"))
     (execute s "@/sim @/arm64 @/arm --count" 0)
     (require s (same s.output arm) "ARM64 image bytes and decoded code length")
@@ -104,13 +188,14 @@
   (fn feature-run
     ((s (ref Launch))
       (node (slice u8))
+      (totals (ref ParityTotals))
       (a u32)
       (b u32)
       (c u32)
       (data (slice u8))
       (result (slice u8))
       (count (slice u8))) unit
-    (uses linux (write s) (read node data result count))
+    (uses linux (write s totals) (read node data result count))
     (bounds (stack 262144) (heap 16777216) (steps 18446744073709551615))
 
     (let (mut header) (type (array u32 6)))
@@ -122,6 +207,8 @@
     (set! (at header 5) (u32 (len data)))
     (let request (join (view-as u8 header) data))
     (let status (select (== (len result) 0) 67 0))
+    (when (== status 67) (set! totals.controls (+ totals.controls 1)))
+    (set! totals.checks (+ totals.checks 1))
     (feed s "@/arm" request status)
     (require s (same s.output result) "ARM64 return value and memory")
     (require s (same s.errors count) "executed ARM64 instruction count")
@@ -131,26 +218,61 @@
       (require s (same s.output result) "Wasm return value and memory"))
     (return unit))
 
-  (fn features ((s (ref Launch)) (node (slice u8))) unit
+  (fn features ((s (ref Launch)) (node (slice u8))) u64
     (uses linux (write s) (read node))
     (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
 
+    (let (mut runs) (type ParityTotals))
+    (let totals (ref runs))
     (let indexed
-      (feature-image s "indexed.blade" "256 136" 156
-        "(let (mut a) (type (array u32 2))) (set! (at a 1) 258) (assert (== (run a 1) 271)) (assert (== (at a 1) 271))"))
-    (feature-run s node 32768 2 1
+      (feature-image s "indexed.blade" "256 136" 156 20 0 32
+        "(let (mut a) (type (array u32 2))) (set! (at a 1) 258) (assert (== (run a 1) 271)) (assert (== (at a 1) 271)) (set! (at a 0) 1) (assert (== (run a 0) 14)) (set! (at a 0) 4294967282) (assert (== (run a 0) 4294967295)) (set! (at a 0) 4294967283) (assert (== (run a 0) 0)) (assert (== (at a 1) 271))"))
+    (one-past s "(run a 1)" "(run a 2)")
+    (feature-run s node totals 32768 2 1
       (hex-bytes "0500000002010000")
       (hex-bytes "0f010000050000000f010000") "29")
-    (feature-run s node 32768 2 2 "" "" "")
+    (feature-run s node totals 32768 2 2 "" "" "")
+    (feature-run s node totals 65536 2 0
+      (hex-bytes "01000000deadc0de")
+      (hex-bytes "0e0000000e000000deadc0de") "29")
+    (feature-run s node totals 131068 1 0
+      (hex-bytes "f2ffffff")
+      (hex-bytes "ffffffffffffffff") "29")
+    (feature-run s node totals 131068 1 0
+      (hex-bytes "f3ffffff")
+      (hex-bytes "0000000000000000") "29")
+    (feature-run s node totals 131068 2 0 "" "" "")
+    (feature-run s node totals 65536 0 0 "" "" "")
+    (feature-run s node totals 65536 1 4294967295 "" "" "")
+    (feature-run s node totals 65536 4294967295 0 "" "" "")
+    (feature-run s node totals 65537 2 1
+      (hex-bytes "0908070605040302")
+      (hex-bytes "120403020908070612040302") "29")
     (target-fault s indexed "(mut-slice u32)" "(slice u32)" 4
       "rejected by wasm32 backend")
     (let refs
-      (feature-image s "borrowed.blade" "360 240" 181
-        "(let (mut s) (type State)) (set! s.flag (u8 4)) (set! s.value 7) (assert (== (run (mut-ref s) 5 3) 38)) (assert (== s.flag 27)) (assert (== s.value 34))"))
-    (feature-run s node 32768 5 3
+      (feature-image s "borrowed.blade" "360 240" 181 2097 80 52
+        "(let (mut s) (type State)) (set! s.flag (u8 4)) (set! s.value 7) (assert (== (run (mut-ref s) 5 3) 38)) (assert (== s.flag 27)) (assert (== s.value 34)) (set! s.flag (u8 128)) (set! s.value 0) (assert (== (run (mut-ref s) 128 0) 384)) (assert (== s.flag 0)) (assert (== s.value 256)) (set! s.flag (u8 255)) (set! s.value 0) (assert (== (run (mut-ref s) 125 5) 510)) (assert (== s.flag 255)) (assert (== s.value 255))"))
+    (feature-run s node totals 32768 5 3
       (hex-bytes "0400000007000000")
       (hex-bytes "260000001b00000022000000") "57")
-    (feature-run s node 131068 5 3 "" "" "")
+    (feature-run s node totals 131068 5 3 "" "" "")
+    (feature-run s node totals 131064 0 0
+      (hex-bytes "ff11223300000000")
+      (hex-bytes "ff0000000011223300000000") "57")
+    (feature-run s node totals 131064 125 5
+      (hex-bytes "ffaabbcc00000000")
+      (hex-bytes "fe010000ffaabbccff000000") "57")
+    (feature-run s node totals 65536 128 0
+      (hex-bytes "8011223300000000")
+      (hex-bytes "800100000011223300010000") "57")
+    (feature-run s node totals 65536 0 4294967295
+      (hex-bytes "01bbccdd00000000")
+      (hex-bytes "00000000ffbbccddffffffff") "57")
+    (feature-run s node totals 65536 4294967295 1
+      (hex-bytes "0011223301000000")
+      (hex-bytes "020000000111223302000000") "57")
+    (feature-run s node totals 131065 0 0 "" "" "")
     (target-fault s refs "(bump r n)" "(set! s.value n) (bump r n)" 24
       "conflicting live loans")
     (target-fault s refs "(tag count)" "(tag count extra)" 25
@@ -158,21 +280,51 @@
     (target-fault s refs "(+ v scale)" "(+ v n)" 4 "invalid static operation")
     (target-fault s refs "(steps 65536)" "(steps 1)" 53 "steps budget: run")
     (let folded
-      (feature-image s "folded.blade" "204 84" 100 "(assert (== (run 42 2 0) 55))"))
-    (feature-run s node 42 2 0 "" (hex-bytes "37000000") "19")
-    (feature-run s node 42 4 0 "" "" "")
+      (feature-image s "folded.blade" "204 84" 100 14 0 32
+        "(assert (== (run 42 2 0) 55)) (assert (== (run 0 0 0) 9)) (assert (== (run 0 1 10) 20)) (assert (== (run 43 3 55) 116)) (assert (== (run 100 3 4294967177) 4294967295)) (assert (== (run 100 3 4294967178) 0))"))
+    (one-past s "(run 42 2 0)" "(run 42 4 0)")
+    (feature-run s node totals 42 2 0 "" (hex-bytes "37000000") "19")
+    (feature-run s node totals 42 4 0 "" "" "")
+    (feature-run s node totals 0 0 0 "" (hex-bytes "09000000") "19")
+    (feature-run s node totals 0 1 10 "" (hex-bytes "14000000") "19")
+    (feature-run s node totals 43 3 55 "" (hex-bytes "74000000") "19")
+    (feature-run s node totals 100 3 4294967177 "" (hex-bytes "ffffffff") "19")
+    (feature-run s node totals 100 3 4294967178 "" (hex-bytes "00000000") "19")
+    (feature-run s node totals 1 4294967295 1 "" "" "")
+    (feature-run s node totals 131072 2 3 "" (hex-bytes "10000200") "19")
     (target-fault s folded "(+ 4 5)" "(/ 4 0)" 4 "comptime evaluation trapped")
     (let rows
-      (feature-image s "projection.blade" "380 260" 223
-        "(let (mut rows) (type (array Entry 2))) (set! (at rows 1 flag) (u8 5)) (set! (at rows 1 value) 19) (assert (== (run rows 1) 309)) (assert (== (at rows 1 value) 103))"))
-    (feature-run s node 32768 2 1
+      (feature-image s "projection.blade" "380 260" 223 49 0 44
+        "(let (mut rows) (type (array Entry 2))) (set! (at rows 1 flag) (u8 5)) (set! (at rows 1 value) 19) (assert (== (run rows 1) 309)) (assert (== (at rows 1 value) 103)) (assert (== (at rows 1 flag) 201)) (set! (at rows 0 flag) (u8 255)) (assert (== (run rows 0) 540)) (assert (== (at rows 0 value) 84)) (assert (== (at rows 1 value) 103)) (set! (at rows 0 flag) (u8 0)) (set! (at rows 0 value) 4294967295) (assert (== (run rows 0) 284))"))
+    (one-past s "(run rows 1)" "(run rows 2)")
+    (feature-run s node totals 32768 2 1
       (hex-bytes "040000000700000005aabbcc13000000")
       (hex-bytes "350100000400000007000000c9aabbcc67000000") "58")
-    (feature-run s node 32768 2 2 "" "" "")
-    (feature-run s node 32768 12289 1 "" "" "")
-    (return
-      (target-fault s rows "index flag) (u8 201)" "index missing) (u8 201)" 23
-        "unknown field 'missing'")))
+    (feature-run s node totals 32768 2 2 "" "" "")
+    (feature-run s node totals 32768 12289 1 "" "" "")
+    (feature-run s node totals 131064 1 0
+      (hex-bytes "ff12345600000000")
+      (hex-bytes "1c020000c912345654000000") "58")
+    (feature-run s node totals 65536 2 0
+      (hex-bytes "0011223301000000ffeeddccbbaa9988")
+      (hex-bytes "1e010000c911223355000000ffeeddccbbaa9988") "58")
+    (feature-run s node totals 65537 1 0
+      (hex-bytes "ff11223304000000")
+      (hex-bytes "20020000c911223358000000") "58")
+    (feature-run s node totals 131064 2 0 "" "" "")
+    (feature-run s node totals 131065 1 0 "" "" "")
+    (feature-run s node totals 65536 1 4294967295 "" "" "")
+    (feature-run s node totals 65536 0 0 "" "" "")
+    (feature-run s node totals 65536 1 0
+      (hex-bytes "00000000ffffffff")
+      (hex-bytes "1c010000c900000053000000") "58")
+    (feature-run s node totals 65536 1 0
+      (hex-bytes "00000000e2feffff")
+      (hex-bytes "ffffffffc900000036ffffff") "58")
+    (target-fault s rows "index flag) (u8 201)" "index missing) (u8 201)" 23
+      "unknown field 'missing'")
+    (need (and (== runs.checks 39) (== runs.controls 15)) "feature bounds coverage")
+    runs.checks)
 
   (fn algorithm-case ((s (ref Launch)) (row (slice u8))) u64
     (uses linux (write s) (read row))
@@ -270,7 +422,7 @@
     (build-image s
       "build/blade_rel --internal-release test/wasm32_native/validate_wasm.blade"
       "@/validate")
-    (features s node)
+    (let feature-runs (features s node))
     (let vectors (algorithms s node))
     (let (mut cases) (type Cursor (Cursor (load "test/runner/check/portable.cases"))))
     (let zeros (repeat-text "0" 32768))
@@ -302,10 +454,11 @@
         (set! v8 (+ v8 1))))
 
     (end-fields cases.data)
-    (count-field "portable_checks=" (+ 16 14 (* 4 9) 9 8 (* 4 vectors)))
-    (count-field "portable_runs=" (+ runs 4 9 (* 3 vectors)))
+    (let feature-checks (+ (* 4 22) 6 5 (* 3 3) feature-runs))
+    (count-field "portable_checks=" (+ 16 14 feature-checks 8 (* 4 vectors)))
+    (count-field "portable_runs=" (+ runs 16 feature-runs (* 3 vectors)))
     (count-field "portable_v8_runs="
-      (+ v8 (select (> (len node) 0) (+ 9 (* 2 vectors)) (u64 0))))
+      (+ v8 (select (> (len node) 0) (+ feature-runs (* 2 vectors)) (u64 0))))
     (when (== (len node) 0)
       (let _ (write 1 "V8 skipped: node not found\n")))
     (return unit))
