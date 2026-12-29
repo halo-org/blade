@@ -42,6 +42,8 @@
 #include "pointers.h"
 #include "backrefs.h"
 #include "continuations.h"
+#include "adlercuts.h"
+#include "keyblocks.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -990,6 +992,20 @@ static void continuations_cases(void) {
     check(continuations_sample(1, 0, 1, 0, 0) == h, "client resets mask on continuation");
 }
 
+static void adlercuts_cases(void) {
+    check(adlercuts_sample(1, 0, 0, 2047) == UINT64_C(0xa414f6f4442ea249),
+          "Adler checkpoint before half block");
+    check(adlercuts_sample(1, 0, UINT32_MAX, 4095) == UINT64_C(0xb019d93465f54fc9),
+          "Adler final byte after high starting sums");
+}
+
+static void keyblocks_cases(void) {
+    check(keyblocks_sample(1, 0, 1, 0, 31) == UINT64_C(0x6fd8089f514b8b6c),
+          "PBKDF2 zero byte with empty salt");
+    check(keyblocks_sample(1, 0, 129, 64, 97) == UINT64_C(0x17079f39d35ee1a5),
+          "PBKDF2 partial fourth output block");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1049,4 +1065,6 @@ void test_kernels(void) {
     pointers_cases();
     backrefs_cases();
     continuations_cases();
+    adlercuts_cases();
+    keyblocks_cases();
 }
