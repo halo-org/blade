@@ -1725,6 +1725,96 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     assert.deepEqual([complete, firstStore, secondStore], [1344, 1536, 192]);
     console.log(JSON.stringify({guarded_returns: complete, guarded_first_store: firstStore,
         guarded_second_store: secondStore, guarded_short: initializers.length}));
+
+    // For a write-only loop with no carried state, only the final value
+    // reaches memory. A load from the destination or a possible arithmetic
+    // trap inside the loop makes earlier iterations observable.
+    const byteDriver = join(dir, 'overwrite-byte-main.blade');
+    writeFileSync(byteDriver, readFileSync(driver, 'utf8').replace(
+        '(window output 1 2)', '(view-as u8 (window output 1 2))'));
+    const stores = [
+        ['sum', 74, 3, 0, '(+ n (u32 i))', (n, i) => n + i],
+        ['difference', 74, 9, 1, '(- (u32 i) n)', (n, i) => i - n],
+        ['product', 74, 63, 1, '(* n (u32 i))', Math.imul],
+        ['repeat', 77, 4, 0, '(^ (+ n (u32 i)) (u32 i))', (n, i) => (n + i) ^ i],
+        ['constant', 75, 5, 0, '(+ n 8192)', n => n + 8192],
+        ['shift', 74, 32, 1, '(>> n (u32 i))', (n, i) => n >>> i],
+        ['temporary', 82, 6, 0, '(^ t (+ t 7))', (n, i) => (n ^ i) ^ ((n ^ i) + 7)],
+        ['byte-xor', 78, 7, 3, '(^ n (u32 i))', (n, i) => n ^ i],
+        ['byte-mask', 82, 18, 7, '(& n (+ (u32 i) 255))', (n, i) => n & (i + 255)],
+        ['byte-or', 81, 25, 5, '(| n (* (u32 i) 7))', (n, i) => n | (i * 7)],
+        ['carried', 95, 5, 0, '(* (+ (at dst 0) n) 3)', (n, i, x) => (n + x) * 3],
+        ['quotient', 92, 6, 0, '(/ n (^ (u32 i) n))',
+            (n, i) => i === n ? null : Math.floor(n / ((i ^ n) >>> 0))],
+        ['remainder', 92, 4, 1, '(% n (- (u32 i) n))',
+            (n, i) => i === n ? null : n % ((i - n) >>> 0)],
+    ];
+    let written = 0, interrupted = 0, lateFault = 0;
+    for (const [suffix, limit, end, slot, rhs, step] of stores) {
+        const name = 'overwrite-' + suffix;
+        const file = join(dir, name + '.blade');
+        const byte = suffix.startsWith('byte-');
+        const width = byte ? 1 : 4;
+        const setup = suffix === 'temporary' ? '(let t (^ n (u32 i))) ' : '';
+        writeFileSync(file, `(module Steps
+  (export run)
+  (import)
+  (linear-memory)
+  (fn run ((src (slice u32)) (n u32) (dst (mut-slice ${byte ? 'u8' : 'u32'}))) u32
+    (uses (read src) (write dst))
+    (bounds (stack 1024) (steps 8192))
+    (for i 0 ${end}
+      ${setup}(set! (at dst ${slot}) ${byte ? `(u8 ${rhs})` : rhs}))
+    (return (% (u32 (at dst ${slot})) (at src 0)))))`);
+        const exe = join(dir, name + '-x64');
+        emit(compiler, ['build', '--nonfunc', file, byte ? byteDriver : driver], exe);
+        execFileSync(compiler, ['verify', exe]);
+        const {host, run, memory, bytes} = portable(file, name, false, true);
+        execFileSync(validator, [join(dir, name + '.wasm')]);
+        assert(bytes <= limit, name + ': overwrite loop grew');
+        const heap = Buffer.from(memory.buffer);
+        const p = 7, out = heap.length - 8;
+        for (const word of edges) for (const mask of [0, 255, 0x55555555, 0xfffffffc]) {
+            const n = (word ^ mask) >>> 0;
+            for (const d of edges) {
+                const input = wire(d, word, mask);
+                heap.fill(0xa5);
+                heap.fill(0, out);
+                input.copy(heap, p);
+                const snapshot = Buffer.from(heap);
+                let value = 0, failed = false;
+                for (let i = 0; i < end; ++i) {
+                    const next = step(n, i, value);
+                    if (next === null) { failed = true; break; }
+                    value = byte ? next & 255 : next >>> 0;
+                    snapshot.writeUIntLE(value, out + width * slot, width);
+                }
+                const trap = failed || !d;
+                const response = trap ? Buffer.alloc(0)
+                    : Buffer.concat([wire(value % d), snapshot.subarray(out)]);
+                compare(exe, wire(d, word, mask, n), response, trap ? 255 : 0);
+                compare(host, Buffer.concat([wire(p, n, out, input.length, out, 8), input]),
+                    response, trap ? 65 : 0);
+                if (trap) {
+                    assert.throws(() => run(p, n, out), WebAssembly.RuntimeError);
+                    if (failed) ++interrupted; else ++lateFault;
+                } else {
+                    assert.equal(run(p, n, out) >>> 0, value % d);
+                    ++written;
+                }
+                assert.deepEqual(heap, snapshot, name + ': effects at loop exit');
+            }
+        }
+        // A one-byte overrun must trap at the first access. No byte
+        // of a partially in-bounds word may be modified.
+        const before = Buffer.from(heap);
+        const short = heap.length + 1 - width * (slot + 1);
+        assert.throws(() => run(p, 42, short), WebAssembly.RuntimeError);
+        assert.deepEqual(heap, before, name + ': short destination');
+    }
+    assert.deepEqual([written, interrupted, lateFault], [2870, 48, 410]);
+    console.log(JSON.stringify({overwrite_returns: written, overwrite_mid: interrupted,
+        overwrite_late: lateFault, overwrite_short: stores.length}));
 }
 
 // Nested returned views must preserve their narrowed bounds. A bad input
