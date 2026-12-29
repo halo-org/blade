@@ -17,14 +17,15 @@
       (assert (<= stop 262144))
       (for j first stop
         (invariant (>= j first))
+        (let module (word c j))
         (let (mut edge) 0)
         (for k 0 files
           (invariant (< source files) (< j stop) (<= k files))
-          (when (equal (word c j) (word c (next-index (at c.files k root))))
+          (when (equal module (word c (next-index (at c.files k root))))
             (set! edge (<< (u64 1) k))))
 
         (when (zero-word edge)
-          (diag-header-item 4 "missing provider for imported module " (word c j) "")
+          (diag-header-item 4 "missing provider for imported module " module "")
           (diag-node c j
             "no provider selected for this module in the current manifest row")
           (diag-help "add a matching '(source ...)' entry in the manifest")
@@ -107,6 +108,20 @@
 
     (return 0))
 
+  (fn cache-name ((row (ref CacheEntry)) (root u64) (offset u32) (size u32)) unit
+    (uses (write row))
+    (bounds (stack 24) (steps 12))
+    (spec
+      (ensures
+        (== row.root (old root))
+        (== row.name-start (old offset))
+        (== row.name-size (old size))))
+
+    (set! row.root root)
+    (set! row.name-start offset)
+    (set! row.name-size size)
+    (return unit))
+
   (fn load-inputs
     ((c (ref Driver))
       (tokens (mut-slice Token))
@@ -125,13 +140,13 @@
             (<= c.file-count 64)
             (implies (!= p.count 0) (closed-imports c.nodes c.files c.file-count))))))
 
-    (let (mut cursor) (type u64))
+    (let (mut cursor) 0)
     (let command (argv 1))
     (let emits
       (not (or (equal command "check") (equal command "audit") (equal command "cost"))))
     (for i 0 65
       (invariant (<= i 65))
-      (let (mut path) "")
+      (let (mut path) (type (slice u8) ""))
       (let (mut expected) "LinuxHost")
       (if (< i count)
         (body
@@ -190,16 +205,16 @@
           (let nodes (u64 c.count))
           (assert (<= nodes 262144))
           (for j root nodes
-            (when (and (== (kind c j) Tok.Name) (equal (word c j) "linux"))
+            (when (and (kind-is c j Tok.Name) (equal (word c j) "linux"))
               (diag-write "Linux capability unavailable on wasm32\n")
               (return false)))))
       (when c.caching
-        (let row (ref (at c.memo i)))
-        (set! row.root root)
-        (set! row.path path)
-        (set! row.name-start (- (at c.nodes name start) (u32 start)))
-        (set! row.name-size (at c.nodes name size))
-        (set! row.src (window c.source start (- c.size start)))))
+        (set! (at c.memo i path) path)
+        (let name-node (ref (at c.nodes name)))
+        (cache-name
+          (ref (at c.memo i)) root
+          (- name-node.start (u32 start)) name-node.size)
+        (set! (at c.memo i src) (window c.source start (- c.size start)))))
 
     (return false))
 
@@ -332,7 +347,7 @@
 
   (fn compatible-exports ((c (ref Driver)) (p (ref Plan)) (m u64)) bool
     (uses linux (write c p))
-    (bounds (stack 5984) (steps 4503599627370496))
+    (bounds (stack 5968) (steps 4503599627370496))
     (spec
       (ensures
         (== c.out.used 0)
@@ -360,15 +375,17 @@
     (set! c.out.used 0)
     (let bytes (len header))
     (assert (<= bytes 4194304))
-    (let j (provider-index p.files (word c (next-index m))))
+    (let name (word c (next-index m)))
+    (let j (provider-index p.files name))
     (let (mut prior) (type ProviderHeader))
     (when (and (not c.out.error) (< j (len p.files)))
       (let base (* j 33))
       (let stride
         (* 8 (/ (- (len p.headers) (* 33 (len p.files))) (* 8 (len p.files)))))
       (let slot (window p.headers (- (len p.headers) (* (next-index j) stride)) stride))
+      (let digest (window p.headers (next-index base) 32))
       (when (zero-word (at p.headers base))
-        (sha256 header (window p.headers (next-index base) 32))
+        (sha256 header digest)
         (set! (at p.headers base) 1)
         (when (<= (+ 32 (len header)) stride)
           (for i 0 bytes
@@ -382,13 +399,13 @@
         (return true))
       (let (mut current) (type (array u8 32)))
       (sha256 header current)
-      (when (equal (window p.headers (next-index base) 32) current) (return true))
+      (when (equal digest current) (return true))
       (when (== (at p.headers base) 2)
         (set! prior (at (view-as ProviderHeader slot) 0))))
     (diag-write "Incompatible provider exports: ")
-    (write-line (word c (next-index m)))
-    (diag-header-item 4 "provider "
-      (word c (next-index m)) " has inconsistent exports across manifest rows")
+    (write-line name)
+    (diag-header-item 4 "provider " name
+      " has inconsistent exports across manifest rows")
     (diag-node c (next-index m) "incompatible public signature in this manifest row")
     (when (and (nonzero-word (len prior.path)) (nonzero-word (len path)))
       (let pos (shared-prefix header prior.text))
