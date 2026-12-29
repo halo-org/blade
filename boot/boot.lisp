@@ -456,19 +456,21 @@
 (define copy-bytes (lambda (n)
   (if (= n 16) (le 0x077f0ff3006f0ff3 8) ; movdqu xmm0,[rax]; movdqu [rdi],xmm0
     (if (short-block n)
-      (begin (le 0x486f0ff3 4) (byte (- n 16)) ; movdqu xmm1,[rax+tail]
+      (begin (le (+ 0x486f0ff3 (* (- n 16) 0x100000000)) 5) ; movdqu xmm1,[rax+tail]
         (le 0x077f0ff3006f0ff3 8)
-        (le 0x4f7f0ff3 4) (byte (- n 16))) ; movdqu [rdi+tail],xmm1
+        (le (+ 0x4f7f0ff3 (* (- n 16) 0x100000000)) 5)) ; movdqu [rdi+tail],xmm1
       (if (= n 12) ; qword and dword, both loaded before either store
         (begin (le 0x08508b088b48 6) (le 0x0857890f8948 6))
         (if (= n 4) (le 0x0f89088b 4) ; mov ecx,[rax]; mov [rdi],ecx
           (if (= n 8) (le 0x0f8948088b48 6)
             (begin (le 0xb9c68948 4) (dword n) (le 0xa4f3 2)))))))))
+; Scalar stores include POP RDI before the sized MOV.
 (define store (lambda (t)
-  (if (= t 'u64) (le 0x0789485f 4) ; pop rdi; mov [rdi],rax
-    (begin (byte 0x5f) ; pop destination
-      (if (if (pair? t) (assq (car t) aggregates) #f) (copy-bytes (width t))
-        (packed (lookup (width t) '((1 0x788 2) (2 0x78966 3) (4 0x789 2) (8 0x78948 3)))))))))
+  (if (= t 'u64) (le 0x0789485f 4)
+    (if (if (pair? t) (assq (car t) aggregates) #f)
+      (begin (byte 0x5f) (copy-bytes (width t)))
+      (packed (lookup (width t) '((1 0x07885f 3) (2 0x0789665f 4)
+                                  (4 0x07895f 3) (8 0x0789485f 4))))))))
 (define env nil) (define frame-size 0) (define result-type 'unit)
 (define reserve (lambda (n)
   (set! frame-size (+ frame-size (if (= n 8) 8 (* 8 (/ (+ n 7) 8)))))
@@ -504,7 +506,7 @@
   (if scalar (packed (cdr scalar))
     (if (short-block n)
       (begin (le 0x007f0ff3c0ef0f66 8) ; pxor xmm0,xmm0; movdqu [rax],xmm0
-        (if (= n 16) nil (begin (le 0x407f0ff3 4) (byte (- n 16)))))
+        (if (= n 16) nil (le (+ 0x407f0ff3 (* (- n 16) 0x100000000)) 5)))
       (begin (le 0xb9c031c78948 6) (dword n) (le 0xaaf3 2))))))
 (define clear-slot (lambda (size off)
   (frame off) (clear-block size (assq size clear-ops)) off))
@@ -677,7 +679,11 @@
       (begin (unpack t) (le 0x5052 2)))) (car (cdr t))))
 ; RAX=index, RCX=base. Fold legal scales into LEA.
 (define emit-index (lambda (n op)
-  (if op (le (car (cdr op)) 4) (begin (scale 0xc06b48 n) (le 0xc80148 3)))))
+  (if op (le (car (cdr op)) 4)
+    (if (= n 1) (le 0xc80148 3)
+      (if (if (< n 0) #f (< n 128))
+        (le (+ 0xc8014800c06b48 (* n 0x1000000)) 7) ; imul rax,rax,n; add rax,rcx
+        (begin (scale 0xc06b48 n) (le 0xc80148 3)))))))
 (define indexed (lambda (n)
   (emit-index n (assq n '((2 0x41048d48) (4 0x81048d48) (8 0xc1048d48))))))
 ; Locals and small literals (including scalar tags) need only RAX.
@@ -762,11 +768,11 @@
   (if (= (head base) 'slice) (set-car! elem 'slice) nil) elem))
 (define window-code (lambda (xs base elem)
   (spilled-as 'u64 (car xs)) (byte 0x50) (spilled-as 'u64 (car (cdr xs)))
-  ; mov rdx,rax; pop rcx; pop rax; pop rsi; sub rsi,rcx
-  (le 0x485e5859c28948 7) (le 0xce29 2) (guard 0x82)
-  ; CMP changes flags but not the stack. If count exceeds the
-  ; remainder, JB keeps CF set and takes the preceding JB rel32.
-  (le 0xf572d63948 5) ; cmp rsi,rdx; jb -11
+  ; mov rdx,rax; pop rcx; pop rax; pop rsi; sub rsi,rcx; jb trap
+  ; cmp rsi,rdx; jb -11. CMP preserves the stack, and a taken JB
+  ; keeps CF set for the first branch. Its end is five bytes back.
+  (copy-code "\x48\x89\xc2\x59\x58\x5e\x48\x29\xce\x0f\x82\x00\x00\x00\x00\x48\x39\xd6\x72\xf5")
+  (set! calls (cons (- pc 5) (cons trap-target calls)))
   (scale 0xc96b48 (width elem)) (le 0xc80148 3) (view-type base elem)))
 (define window-base (lambda (xs base) (window-code xs base (push-sequence base))))
 (install '(window) (lambda (x)
@@ -1003,23 +1009,22 @@
 ; Complex RHS evaluation can clobber every scratch register. Recover the
 ; saved left in RCX for symmetric arithmetic, or compare RCX against RAX.
 (define literal-rhs (lambda (n t) (le (+ 0xb9 (* n 256)) 5) t)) ; mov ecx,imm32
-(define rhs (lambda (a b t restore)
-  (if t nil
-    (begin (byte 0x50) (set! t (untag (spilled b)))
-      (if restore (le 0x58c18948 4) (byte 0x59)))) ; mov rcx,rax; pop rax or just pop rcx
-  (if (= a 'literal) t a)))
-(define inputs (lambda (op a b)
-  (rhs a b (simple-operand b literal-rhs) (not (assq op '((+) (*) (&) (|) (^)))))))
-(define reverse-compare (lambda (t) (le 0xc13948 3) t)) ; cmp rcx,rax
+; A missing arithmetic operator denotes a comparison. Only complex
+; operands need a restore. Combine POP RCX with the reversed CMP.
+(define rhs (lambda (a b t op)
+  (if (= t 'zero) (test a)
+    (begin
+      (if t nil
+        (begin (byte 0x50) (set! t (untag (spilled b)))
+          (if op
+            (if (assq op '((+) (*) (&) (|) (^))) (byte 0x59) (le 0x58c18948 4))
+            (le 0xc1394859 4)))) ; pop rcx; cmp rcx,rax
+      (if (= a 'literal) t a)))))
 (define compare-int (lambda (n t)
   (if (if (= n 0) (not (signed t)) #f) 'zero
     (begin (immediate 0xf88348 0x3d48 n) t)))) ; cmp rax,imm8 or imm32
-(define compare-type (lambda (t b operand)
-  (if (= operand 'zero) (test t)
-    (if operand
-      (if (= t 'literal) operand t) (reverse-compare (rhs t b operand #f))))))
 (define cmp (lambda (op t b)
-  (if (assq (if (= b 0) (test t) (compare-type t b (simple-operand b compare-int))) signed-types)
+  (if (assq (if (= b 0) (test t) (rhs t b (simple-operand b compare-int) #f)) signed-types)
     (car (cdr (cdr op))) (car (cdr op)))))
 (define fold-list (lambda (k acc args fuel)
   (if (null? args) acc
@@ -1091,7 +1096,9 @@
   (if (if binding
         (if (= (car (cdr binding)) 'bool) (if builtin-local (not (assq x builtins)) #t) #f) #f)
     (if (if (= pc held) (= held-offset (cdr (cdr binding))) #f) (branch-test yes 'bool)
-      (begin (offset2 0x7d80 (cdr (cdr binding))) (byte 0) (jump (if yes 0x850f 0x840f) 6)))
+      (begin (offset2 0x7d80 (cdr (cdr binding)))
+        ; Include the comparison's zero immediate before Jcc.
+        (jump (if yes 0x850f00 0x840f00) 7)))
     (branch-test yes (identifier x #f binding)))))
 (define branch-on (lambda (x yes)
   (if (pair? x)
@@ -1252,7 +1259,7 @@
       (if (= op '*) (load-at 5 (cdr binding) '(* 0xaf0f48 4 0x1000000))
         (offset (fourth entry) (cdr binding)))
       (cast (if (= t 'literal) (car binding) t)))
-    (arithmetic op (inputs op t b) entry))))
+    (arithmetic op (rhs t b (simple-operand b literal-rhs) op) entry))))
 (define math (lambda (op t b entry)
   ; Use the same range as immediate-int? before looking up the opcode.
   (if (if (number? b)
@@ -1269,7 +1276,7 @@
         (if (= t 'u64) t (cast t)))
       (begin (set! entry (assq op math-ops))
         (if (if entry (symbol? b) #f) (frame-math op t b entry (assq b env))
-          (arithmetic op (inputs op t b) entry)))))))
+          (arithmetic op (rhs t b (simple-operand b literal-rhs) op) entry)))))))
 (install '(+ - * / % & | ^ << >>) (lambda (x)
   (if (null? (cdr (cdr (cdr x)))) nil
     (if (assq (car x) '((+) (*) (&) (|) (^))) (set! x (fold-form x)) (fail "invalid binary arity" x)))
