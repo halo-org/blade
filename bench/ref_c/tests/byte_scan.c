@@ -236,6 +236,19 @@ int main(int argc, char **argv) {
             p[j + 9] = p[j + 1] | 128;
         }
     }
+    /* Exhaust the hit masks of the last 16 lanes of a 17-byte scan.
+       The first and last bytes have opposite hit status so a partial
+       final vector cannot reuse the corresponding first lane. */
+    enum { tails = tags + patterns * 32 };
+    _Static_assert(tails + 4095 + patterns * 32 <= size - block, "tail masks");
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + tails + w * 32 + 13;
+        p[0] = '(';
+        p[1] = w & 0x8000 ? 0 : ' ';
+        for (unsigned j = 0; j < 16; ++j)
+            p[j + 2] = (w >> j) & 1 ? hits[j] : misses[j];
+        p[18] = ')';
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -312,6 +325,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {11, 16};
         feed(range, sizeof range);
         verify(align + tags + w * 32 + 11, 18);
+    }
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {13, 17};
+        feed(range, sizeof range);
+        verify(align + tails + w * 32 + 13, 19);
     }
     finish_cases();
 }

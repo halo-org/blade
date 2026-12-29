@@ -419,6 +419,36 @@ static void reopen(unsigned n, int descending) {
     finish_trace();
 }
 
+/* Pair keys that differ only in the most significant bit. Remove
+   alternating copies, check the survivor and restore the missing key
+   in reverse order before draining the two halves together. */
+static void twins(unsigned n, unsigned phase) {
+    const uint32_t bit = UINT32_C(1) << 31;
+    words = used = 0;
+    root = alloc_node();
+    for (unsigned i = 1; i <= n; ++i) {
+        command(add, i, 0);
+        command(add, bit | i, 0);
+    }
+    for (unsigned i = 1; i <= n; ++i) {
+        uint32_t key = (i + phase) % 2 ? bit | i : i;
+        command(drop, key, key);
+        command(probe, key ^ bit, key ^ bit);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT64_C(1) << 32, 1, &height) == n, "surviving twins");
+    for (unsigned i = n; i; --i) {
+        uint32_t key = (i + phase) % 2 ? bit | i : i;
+        command(probe, key, 0);
+        command(add, key, 0);
+    }
+    for (unsigned i = 1; i <= n; ++i) {
+        command(drop, bit | i, bit | i);
+        command(drop, i, i);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -487,6 +517,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         reopen(domains[i], 0);
         reopen(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        twins(domains[i], 0);
+        twins(domains[i], 1);
     }
     finish_cases();
 }

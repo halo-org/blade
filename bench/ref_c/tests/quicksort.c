@@ -239,5 +239,16 @@ int main(int argc, char **argv) {
         }
         compare_range(23);
     }
+    /* Pair positions half a window apart. One key in each pair equals
+       the unsigned midpoint. The other alternates above and below it.
+       Exhaust the choices of which half receives each equal key. */
+    for (unsigned word = 0; word < 131072; ++word) {
+        for (unsigned i = 0; i < 17; ++i) {
+            unsigned shift = 17 * ((word >> i) & 1);
+            data[1 + i + shift] = pivot;
+            data[18 + i - shift] = i % 2 ? pivot + i + 1 : pivot - i - 1;
+        }
+        compare_range(34);
+    }
     finish_cases();
 }

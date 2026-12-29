@@ -401,6 +401,26 @@ static void horner(uint32_t x, uint32_t y, uint32_t z) {
     returns(((uint64_t)x * y + z) * y + z, lines / 8);
 }
 
+/* After computing d = x - y, reuse the register for y to form d + z.
+   Multiply by d - z and check against the difference of the squares,
+   including unsigned wraparound. */
+static void factors(uint32_t x, uint32_t y, uint32_t z) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 10; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 1 + i / 7 % 6) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nsub r0 r%u\nmov r%u %u\nmov r%u %u\n"
+                         "add r%u r0\nsub r0 r%u\nmul r0 r%u\nxor r0 r%u\nret\n",
+                         x, a, y, a, b, z, a, z, a, b, a, b);
+        check(n > 0 && (size_t)n < sizeof source - pos, "factor IR overflow");
+        pos += (size_t)n;
+        want += 5 + 2 * (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + 4 * 3 + 4 + 1;
+    }
+    exercise(want);
+    uint64_t d = (uint64_t)x - y;
+    returns((d * d - (uint64_t)z * z) ^ z, lines / 10);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -517,5 +537,9 @@ int main(int argc, char **argv) {
     horner(UINT32_MAX, 0, UINT32_MAX);
     horner(UINT32_MAX, 65537, INT32_MAX);
     horner(65537, UINT32_MAX, UINT32_MAX);
+    factors(0, 1, 2);
+    factors(1, UINT32_MAX, 65537);
+    factors(UINT32_MAX, 0, INT32_MAX);
+    factors(UINT32_C(1) << 31, 65535, UINT32_MAX);
     finish_cases();
 }

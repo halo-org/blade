@@ -439,6 +439,31 @@ static void shifted(clause *f) {
     }
 }
 
+/* Three forced rows slide over (0,1,2), (1,2,3) and (2,3,last).
+   Both overlaps must agree, even when only the final pair conflicts. */
+static void sliding(clause *f) {
+    for (int word = 0; word < 512; ++word) {
+        int rows[] = {word & 7, (word >> 3) & 7, word >> 6};
+        int n = 0;
+        for (int mask = 0; mask < 8; ++mask) {
+            for (int i = 0; i < 3; ++i) {
+                if (mask == rows[i]) continue;
+                clause c = forbid(mask, i == 2 ? variables - 1 : i + 2);
+                c.lit[0] += 2 * i;
+                c.lit[1] += 2 * i;
+                f[n++] = c;
+            }
+        }
+        int possible = rows[0] / 2 == rows[1] % 4 && rows[1] / 2 == rows[2] % 4;
+        exercise(f, n, possible);
+        if (possible) {
+            const int *v = states[0].value;
+            check(v[0] + 2 * v[1] + 4 * v[2] == rows[0] && v[3] == rows[1] / 4 &&
+                  v[variables - 1] == rows[2] / 4, "sliding rows");
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -492,5 +517,6 @@ int main(int argc, char **argv) {
     feedback(f);
     parity(f);
     shifted(f);
+    sliding(f);
     finish_cases();
 }
