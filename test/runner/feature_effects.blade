@@ -103,7 +103,7 @@
     (let (mut inputs)
       (type Cursor
         (Cursor
-          "services app io probe forward ct wire alias loanentry charge abort cascade relay nested contract lengths stateless console portable transport multiplex handoff circuit linear")))
+          "services app io probe forward ct wire alias loanentry charge abort cascade relay nested contract lengths stateless console portable transport multiplex prism handoff circuit linear")))
     (while (> (len inputs.data) 0)
       (decreases (len inputs.data))
       (let name (join (next-item (ref inputs)) ".blade"))
@@ -621,7 +621,8 @@
 
     (build-image s "build/blade_rel --internal-dev test/arm64/sim.blade" "@/sim")
     (let (mut names)
-      (type Cursor (Cursor "stateless console portable transport multiplex handoff")))
+      (type Cursor
+        (Cursor "stateless console portable transport multiplex prism handoff")))
     (while (> (len names.data) 0)
       (decreases (len names.data))
       (let stem (join "@/" (join (next-item (ref names)) ".")))
@@ -1260,6 +1261,119 @@
     (set! (at header 2) 131061)
     (trap-request s c host (view-as u8 header) 67))
 
+  (fn prism ((s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let native "@/prism-probe")
+    (let src (file-data s "@/prism.blade"))
+    (write-case s native (attach-main src (load "test/effects/prism.probe")))
+    (let status (audit-pair s "audit --strict @/prism.blade"))
+    (line s c "private op Prism.Ink.mark handlers=2 calls=3 normal_exits=2")
+    (line s c
+      "proved_clauses=4 unproved_clauses=0 unproved_export_clauses=0 unproved_bounds=27")
+    (claim s c
+      (== (prefix-lines status "private fn Prism.leaf") 2) "ink specializations")
+    (claim s c
+      (== (exact-count status "  bounds [unproved] (heap 0)") 9) "zero heap handlers")
+    (let _ (audit-pair s "inspect --effects Prism.run @/prism.blade"))
+    (line s c
+      "(effects Prism.run (uses (read src) (write s)) (reachable Prism.expose (uses Ink)) (reachable Prism.span (uses Gate Ink)) (reachable Prism.leaf (uses Ink)) (reachable Prism.tint (uses Ink Gate)))")
+    (for tier 0 2
+      (let mode (compile-mode (select (== tier 0) "dev" "build")))
+      (let image (select (== tier 0) "@/ink-dev" "@/ink-release"))
+      (build-image s (args mode "--invariants --nonfunc @/prism-probe") image)
+      (verify-both s image 0)
+      (let (mut names) (Cursor "leaf tint span expose run probe main"))
+      (while (> (len names.data) 0)
+        (decreases (len names.data))
+        (let name (next-item (ref names)))
+        (cut s native name "steps")
+        (reject s (args mode "--nonfunc @/short.blade") 53 (args "steps budget:" name))
+        (set! c.controls (+ c.controls 1))))
+
+    (handler-errors s c native "@/prism.blade" "Prism.run"
+      "test/blade/negative/prism.cases" 37 true))
+
+  (fn prism-oracle ((x u32) (y u32) (answer (mut-slice u32))) unit
+    (uses (write answer))
+    (bounds (stack 256) (steps 4096))
+
+    (let first (% (+ x 19) 256))
+    (let (mut sum) (type u32 first))
+    (let (mut visits) (type u32 1))
+    (let (mut last) (type u32 x))
+    (let (mut escaped) (type bool (== x 127)))
+    (let (mut result-code) (type u32 173))
+    (let (mut mixed) (type u32 (^ first 7)))
+    (for i 0 2
+      (when (not escaped)
+        (let v (select (== i 0) y (^ x y)))
+        (let (mut color) (type u32 (select (== v 255) 47 31)))
+        (when (== v 170)
+          (set! escaped true)
+          (set! result-code 92))
+        (when (and (not escaped) (>= v 128) (< v 255))
+          (set! last (^ v 85))
+          (set! sum (% (+ sum last) 256))
+          (set! visits (+ visits 1))
+          (set! color sum))
+        (set! mixed (^ mixed (* (^ color 3) (select (== i 0) (u32 3) (u32 5)))))))
+
+    (when (not escaped)
+      (set! last y)
+      (set! visits (+ visits 1))
+      (set! sum (% (+ sum y) 256))
+      (when (!= y 127) (set! result-code (% (^ sum mixed) 256))))
+    (set! (at answer 0) result-code)
+    (set! (at answer 1) sum)
+    (set! (at answer 2) visits)
+    (set! (at answer 3) last)
+    unit)
+
+  (fn prism-simulator ((s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let host "@/prism.host")
+    (let (mut header) (type (array u32 6)))
+    (set! (at header 0) 32768)
+    (set! (at header 2) 65536)
+    (set! (at header 4) 65536)
+    (set! (at header 5) 12)
+    (let (mut bytes) (type (array u8 3)))
+    (let (mut answer) (type (array u32 4)))
+    (let before c.checks)
+    (for i 0 1028
+      (let n (select (< i 1024) (u64 2) (% i 4)))
+      (let x (u8 i))
+      (let mask (select (< i 512) (select (< i 256) 85 170) (select (< i 768) 255 128)))
+      (let y (u8 (^ i mask)))
+      (set! (at bytes 0) x)
+      (set! (at bytes 1) y)
+      (set! (at bytes 2) 170)
+      (set! (at header 1) (u32 n))
+      (set! (at header 3) (u32 n))
+      (let input (window bytes 0 n))
+      (prism-oracle
+        (select (== n 0) (u32 0) (u32 x))
+        (select (< n 2) (u32 0) (u32 y)) answer)
+      (let expected (view-as u8 answer))
+      (feed s "@/ink-dev" input 0)
+      (claim s c (same s.output expected) "Dev palette")
+      (feed s "@/ink-release" input 0)
+      (claim s c (same s.output expected) "Release palette")
+      (feed s host (join (view-as u8 header) input) 0)
+      (claim s c (same s.output expected) "ARM64 palette"))
+
+    (need (== (- c.checks before) 3084) "prism byte-pair coverage")
+    (set! (at header 3) 0)
+    (set! (at header 1) 98305)
+    (trap-request s c host (view-as u8 header) 67)
+    (set! (at header 1) 0)
+    (set! (at header 2) 131061)
+    (trap-request s c host (view-as u8 header) 67))
+
   (fn boundary-matrix ((s (ref Launch)) (c (ref Totals))) unit
     (uses linux (write s c))
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
@@ -1396,6 +1510,7 @@
     (replays s c)
     (prepare s c)
     (multiplex s c)
+    (prism s c)
     (handoff s c)
     (split-circuit s c)
     (circuit-images s c)
@@ -1417,6 +1532,7 @@
     (manifest s c)
     (target-images s c)
     (multiplex-simulator s c)
+    (prism-simulator s c)
     (handoff-simulator s c)
     (target-limits s c)
     (target-errors s c "wasm32")
