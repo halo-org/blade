@@ -168,6 +168,18 @@ def stream_boundaries(exe):
             for second in alphabet:
                 compare(pad + bytes([first, second]) + b'7#x\rA6;0\n4c')
     assert cases == 3528
+    # EOF immediately after each possible byte. Unlike the paired cases
+    # above, there is no suffix to finish a nibble or terminate a comment.
+    # An entire intervening read must preserve both kinds of state even
+    # when it produces zero output.
+    for state in (b'', b'C', b';', b'C#'):
+        first = (b'e3' * (BLOCK // 2 - 1)) + state.rjust(2)
+        ignored = b'09;#\xff\x00\v\f' if state.endswith((b'#', b';')) else b' \t\v\f'
+        prefix = first + ignored * (BLOCK // len(ignored))
+        assert len(prefix) == 2 * BLOCK
+        for last in range(256):
+            compare(prefix + bytes([last]))
+    assert cases == 4552
     print(f'hex_stream_pairs={cases}')
 
 

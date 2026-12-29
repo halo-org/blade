@@ -322,6 +322,25 @@ def fixups(asm):
     print(f'asm0_forward_fixups={len(holes)}')
 
 
+def symbol_limit(asm):
+    # Fill the symbol table with outstanding references. Resolve them in
+    # reverse order, with two labels at each RET and exactly 1 MiB of input.
+    count = 65536
+    uses = ''.join(f'jo {i:04x} ' for i in range(count))
+    definitions = ''.join(f':{i:04x} :{i-1:04x} ret ' for i in range(count - 1, 0, -2))
+    source = (uses + definitions).encode()
+    assert len(source) == 2**20
+    branches = bytearray()
+    for after in range(count - 1, -1, -1):
+        branches.extend(b'\x0f\x80' + pack('<i', 6 * after + after // 2))
+    assert run(asm, source) == elf(branches + b'\xc3' * (count // 2))
+    # Separate byte and symbol limits, unresolved references and late
+    # duplicates. None may publish a partially patched executable.
+    for bad in (source + b' ', source[:-4] + b':x', source[:-10], source[:-10] + b':0001'):
+        assert run(asm, bad, 1) == b''
+    print(f'asm0_live_forward_symbols={count}')
+
+
 def malformed_operands(asm):
     cases = []
     for reg in REGS:
@@ -342,6 +361,13 @@ def malformed_operands(asm):
                       ('dq', (2**64, -2**63 - 1))]:
         for value in bad:
             cases.extend([f'{decl} {value}', f'{decl} {value:#x}'])
+    # The low word would fit if the scanner silently wrapped or stopped
+    # early. Include leading zeroes and both radices for each width.
+    for value in (2**64, 2**64 + 127, 2**128, -2**63 - 1, -(2**64) - 1):
+        sign = '-' if value < 0 else ''
+        for digits in (f'{abs(value):040}', f'0x{abs(value):040x}'):
+            for op in ('dq', 'mov r15,', 'cmp rax,', 'test r8,', 'sar r13,'):
+                cases.append(f'{op} {sign}{digits}')
     for incomplete in ('mov rax,', 'mov rax,[r12+', 'mov [rbp],', 'call', 'lea r9,', 'db'):
         cases.append(incomplete + ' # 1 ] ret')
     for text in cases:
@@ -438,6 +464,7 @@ if __name__ == '__main__':
         wide_moves(assembler)
         data_fields(assembler)
         fixups(assembler)
+        symbol_limit(assembler)
         malformed_operands(assembler)
         boundaries(assembler)
         signed_arithmetic(assembler)
