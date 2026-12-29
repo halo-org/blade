@@ -278,6 +278,12 @@ static void indexed_instruction(IndexedCase *b, unsigned start, unsigned end,
     } else if (op == SETCC) {
         assert(d.cc == b->cc && d.bits == 8 && d.sib);
         assert(d.displacement == (uint64_t)(b->disp + FLAG_SLOT));
+    } else if (op == CMOVCC && start == b->move) {
+        int offset = 512 + 19 * (int)b->scale + b->disp;
+        assert(d.cc == b->cc && d.bits == b->width && ((d.modrm - 1) & 0xc7) == 5);
+        assert(d.displacement == (uint64_t)(offset - 2 * PAGE) + b->size - end);
+    } else if (op == CMP && start) {
+        assert(d.bits == 64 && d.modrm - 1 >= 192);
     } else if (op != MOV) {
         if (op == CMOVCC) assert(d.cc == b->cc);
         assert(d.bits == b->width && d.sib && d.displacement == (uint64_t)b->disp);
@@ -320,6 +326,15 @@ static void indexed_stream(FILE *out)
         indexed_instruction(&b, b.move, b.size, SETCC);
         assert(fwrite(b.code, 1, b.size, out) == b.size);
     }
+    for (unsigned i = 0; i < SHIFT_BIT_CASES; ++i) {
+        encode_shift_bit(&b, i);
+        indexed_instruction(&b, 0, b.next,
+                            b.shift == X_SHL ? SHL : b.shift == X_SHR ? SHR : SAR);
+        indexed_instruction(&b, b.next, b.move, BTS);
+        indexed_instruction(&b, b.move, b.compare, CMOVCC);
+        indexed_instruction(&b, b.compare, b.size, CMP);
+        assert(fwrite(b.code, 1, b.size, out) == b.size);
+    }
 }
 
 /* Check sign extension as printed by objdump, not just immediate width.
@@ -346,7 +361,7 @@ static void compare(const char *path, const char *listing)
 {
     FILE *in = fopen(path, "rb"), *text = fopen(listing, "r");
     assert(in && text);
-    enum { templates = BRANCH_CASES + CARRY_CASES + PARTIAL_CASES + SELECT_CASES };
+    enum { templates = BRANCH_CASES + CARRY_CASES + PARTIAL_CASES + SELECT_CASES + SHIFT_BIT_CASES };
     static uint8_t flat[LIMIT + templates * sizeof(((IndexedCase *)0)->code)];
     unsigned n = fread(flat, 1, sizeof flat, in), pc = 0, checked = 0;
     assert(n && feof(in) && !ferror(in) && !fclose(in));
@@ -412,12 +427,13 @@ int main(int argc, char **argv)
     unsigned original = instructions;
     indexed_stream(out);
     assert(instructions == original + 3 * BRANCH_CASES + 2 * CARRY_CASES +
-                           3 * PARTIAL_CASES + 3 * SELECT_CASES);
+                           3 * PARTIAL_CASES + 3 * SELECT_CASES + 4 * SHIFT_BIT_CASES);
     assert(!fclose(out));
     unsigned families = 0, rex = 0, longest = 0;
     for (unsigned i = 0; i < OP_COUNT; ++i) families += !!hits[i];
     for (unsigned i = 0x40; i <= 0x4f; ++i) rex += prefixes[i];
     for (unsigned i = 1; i < 16; ++i) if (width[i]) longest = i;
+    printf("shifted_bit_templates=%u\n", SHIFT_BIT_CASES);
     printf("updated_select_templates=%u\n", SELECT_CASES);
     printf("partial_flag_templates=%u\n", PARTIAL_CASES);
     printf("carry_templates=%u\n", CARRY_CASES);
