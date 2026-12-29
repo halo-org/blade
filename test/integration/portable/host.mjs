@@ -157,6 +157,25 @@ for (const [i, n] of [32768, width + 3, width, 0, width + 4, 32767,
     assert.deepEqual(ring.subarray(src), expected);
 }
 
+// Straddle the page boundary at each alignment. Feed the result and
+// untouched suffix back in both directions without clearing either slot.
+for (const hex of ['00e0a080ff', '61ed9fbf62', '7ff0908080', '80f4908080']) {
+    const block = Buffer.from(hex, 'hex');
+    const data = Buffer.from(edge.memory.buffer);
+    for (let left = 1; left < block.length; ++left) {
+        const at = dst - left, tail = end - block.length;
+        block.copy(data, at);
+        block.copy(data, tail);
+        const want = Buffer.from(data.subarray(src));
+        for (const [from, to, n] of [[at, tail, block.length], [tail, at, width],
+                                    [at, tail, width + 1], [tail, at, block.length]]) {
+            reference(want.subarray(from - src, from - src + n)).copy(want, to - src);
+            assert.equal(edge.run(from, n, to), width);
+            assert.deepEqual(data.subarray(src), want);
+        }
+    }
+}
+
 const input = Buffer.alloc(dst - src);
 for (;;) {
     const n = readSync(process.stdin.fd, input, 0, input.length);

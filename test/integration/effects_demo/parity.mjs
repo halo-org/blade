@@ -184,6 +184,28 @@ for (let i = 0; i < stream.length; ++i) {
     }
 }
 
+// Feed a diagnostic or an expanded color back to the same handler.
+// Alternate between a line straddling the page and one ending exactly
+// at the end of memory. Only the selected prefix is the next request.
+for (const text of ['#1Da', '#1gA', '!LENGTH', '#f9b8ea', '#1a2b3?']) {
+    for (let left = 1; left < 8; ++left) {
+        let src = out - left, dst = bytes.length - 8;
+        Buffer.from(text).copy(bytes, src);
+        for (const n of [text.length, 8, 4, 7, 5, 8]) {
+            const input = Buffer.from(bytes.subarray(src, src + n));
+            const line = Buffer.from(reference(input));
+            const code = Number(line[0] === 33);
+            const expected = Buffer.from(bytes.subarray(p));
+            line.copy(expected, dst - p);
+            assert.equal(run(src, n, dst), code);
+            assert.deepEqual(bytes.subarray(p), expected);
+            simulate(input, src, dst, line, code);
+            ++v8;
+            [src, dst] = [dst, src];
+        }
+    }
+}
+
 // Invalid ranges must trap before touching either input or output. The same
 // instance must still accept a line ending exactly at the memory boundary.
 let traps = 0;
