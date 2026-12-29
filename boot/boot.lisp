@@ -679,12 +679,13 @@
 (define indexed (lambda (n)
   (emit-index n (assq n '((2 0x41048d48) (4 0x81048d48) (8 0xc1048d48))))))
 ; Locals and small literals (including scalar tags) need only RAX.
+; Keep the binding so loading the index need not search the frame again.
 ; Comparisons can also use a numeric result directly as imm8.
 ; Spill the captured base and count before any general index expression.
 (define index-int (lambda (n t) n))
-(define index-operand (lambda (i)
+(define index-operand (lambda (i b)
   (if (symbol? i)
-    (if (assq i env) i
+    (if (set! b (assq i env)) b
       (if (assq i builtins) #f (named-value i #f index-int (vector-ref splits (symbol-slot i)))))
     (if (small i) i #f))))
 (define index-from (lambda (t i operand)
@@ -694,7 +695,7 @@
       (if (if (pair? t) (= (car t) 'captured) #f) nil
         (if (slice? t) (le 0x08508b48088b48 7) ; mov rcx,[rax]; mov rdx,[rax+8]
           (begin (unpack t) (le 0xc18948 3)))) ; mov rcx,rax
-      (typed 'u64 operand))
+      (if (pair? operand) (untag (identifier i 'u64 operand)) (literal operand)))
     (begin (push-sequence t) (spilled-as 'u64 i) (le 0x5a59 2))) ; pop rcx; pop rdx
   ; cmp rax,rdx and jae. The old JAE starts six bytes before its
   ; recorded end. The short form ends five bytes past the current PC.
@@ -718,7 +719,7 @@
     (effective (if (if operand (symbol? x) #f) (identifier x 'index (assq x env)) (expr x))) i operand)))
 (define indexed-place (lambda (x value)
   (select-indexed x value (index-from-place (car (cdr x)) (car (cdr (cdr x)))
-    (index-operand (car (cdr (cdr x))))))))
+    (index-operand (car (cdr (cdr x))) #f)))))
 ; Each split slot holds zero or (symbol module tag base member . field).
 ; Tag is initially unknown (#f), then field, enum or a small immediate.
 ; Field holds at most one (record-type field-type . offset).
@@ -1056,7 +1057,7 @@
       (if (if (pair? (car entry)) (assq (car (car entry)) references)
             (assq (car entry) '((u64) (u8) (bool) (u32) (i8) (i32) (i64) (literal) (linux))))
         (compare-local op (car entry) (cdr entry) b
-          (if (number? b) (if (if (< b 0) #f (< b 128)) b #f) (index-operand b)))
+          (if (number? b) (if (if (< b 0) #f (< b 128)) b #f) (index-operand b #f)))
         (cmp op (untag (slot #t (car entry) (cdr entry))) b)))
     (cmp op (untag (expr a)) b))))
 (define condition (lambda (x op)
@@ -1112,11 +1113,12 @@
 ; reads and extends just the declared bytes. Bool still needs conversion
 ; to 0 or 1. Only parameters hold aggregate pointers; locals are inline.
 (define arg-slot (lambda (t from off)
-  (if (if (pair? t)
-        (if (assq (car t) references)
-          (if (pair? from) (assq (car from) references) (word? from))
-          (if (> off 0) (if (= t from) #t (if (assq (car t) slices) (slice? from) #f)) #f))
-        (if (= t from) (if (= t 'bool) #f #t) (if (word? t) (word? from) #f)))
+  (if (if (= t 'u64) (if (= from 'u64) #t (word? from))
+        (if (pair? t)
+          (if (assq (car t) references)
+            (if (pair? from) (assq (car from) references) (word? from))
+            (if (> off 0) (if (= t from) #t (if (assq (car t) slices) (slice? from) #f)) #f))
+          (if (= t from) (if (= t 'bool) #f #t) (if (word? t) (word? from) #f))))
     (if (= held pc)
       (begin (if (= off held-offset) (byte 0x50) (offset2 0x75ff off)) (set! held pc))
       ; Most arguments push a frame word directly. Encode FF /6 with
@@ -1177,9 +1179,10 @@
         (typed (canonical (car item)) (car (cdr item)))))
     (fail "expected constant" (third item)))))
 (define identifier (lambda (x t b)
-  (if (if (if b builtin-local #t) (assq x builtins) #f)
-    (begin (literal (if (= x 'true) 1 0)) (set! bool-end pc) (if (= x 'unit) 'unit 'bool))
-    (if b (slot (if t t #t) (car (cdr b)) (cdr (cdr b)))
+  (if (if b (if builtin-local (not (assq x builtins)) #t) #f)
+    (slot (if t t #t) (car (cdr b)) (cdr (cdr b)))
+    (if (assq x builtins)
+      (begin (literal (if (= x 'true) 1 0)) (set! bool-end pc) (if (= x 'unit) 'unit 'bool))
       (named-value x t #f (vector-ref splits (symbol-slot x)))))))
 
 ; Raw syscall convention: pop operands into rdi,rsi,rdx,r10,r8,r9.
