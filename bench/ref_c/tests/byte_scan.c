@@ -327,6 +327,21 @@ int main(int argc, char **argv) {
         }
         p[33] = ';';
     }
+    /* Flip bit 5 in any subset of the delimiter alphabet. A tab
+       becomes a close paren and a form feed becomes a comma, changing
+       class rather than turning into a miss. Mirror the lanes with
+       bit 7 set to distinguish such changes from high-bit aliases. */
+    enum { toggles = paired + patterns * 64 };
+    _Static_assert(toggles + 4095 + patterns * 64 <= size - block, "class toggles");
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + toggles + w * 64 + w % 16;
+        p[0] = ':';
+        for (unsigned j = 0; j < 16; ++j) {
+            p[1 + j] = hits[j] ^ (((w >> j) & 1) << 5);
+            p[32 - j] = p[1 + j] | 128;
+        }
+        p[33] = ' ';
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -433,6 +448,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {w % 16, 32};
         feed(range, sizeof range);
         verify(align + paired + w * 64 + range[0], 34);
+    }
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 16, 32};
+        feed(range, sizeof range);
+        verify(align + toggles + w * 64 + range[0], 34);
     }
     finish_cases();
 }

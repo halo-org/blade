@@ -327,5 +327,21 @@ int main(int argc, char **argv) {
         }
         compare_range(25);
     }
+    /* Force both medians to the first key above UINT32_MAX. Each
+       mirrored pair independently joins the low, equal or high run.
+       Either strict partition can have any even size from 0 to 22,
+       crossing both insertion limits without changing the pivot. */
+    const uint64_t carry = UINT64_C(1) << 32;
+    for (unsigned word = 0; word < 177147; ++word) {
+        unsigned digits = word;
+        data[1] = data[8] = data[14] = data[20] = data[27] = carry;
+        for (unsigned i = 2; i < 14; ++i) {
+            if (i == 8) continue;
+            unsigned side = digits % 3;
+            data[i] = data[28 - i] = side == 0 ? carry - i : side == 1 ? carry : carry + i;
+            digits /= 3;
+        }
+        compare_range(27);
+    }
     finish_cases();
 }

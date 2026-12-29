@@ -511,6 +511,25 @@ static void xor_product(uint32_t x, uint32_t y) {
     returns((x ^ y) * ((uint64_t)x + y) - (uint64_t)x * y, lines / 10);
 }
 
+/* Double one register and square another, using each as both source
+   and destination. Both aliases must survive a cross-register product. */
+static void double_square(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 10; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 1 + i / 7 % 6) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmov r%u %u\nsub r0 r%u\nadd r%u r%u\n"
+                         "mul r%u r%u\nmul r0 r%u\nxor r0 r%u\nadd r0 r%u\nret\n",
+                         x, a, y, b, x, a, a, a, b, b, a, b, a);
+        check(n > 0 && (size_t)n < sizeof source - pos, "double square IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + 4 * 3 + 2 * 4 + 1;
+    }
+    exercise(want);
+    uint64_t twice = 2 * (uint64_t)y, square = (uint64_t)x * x;
+    returns((((uint64_t)x - y) * twice ^ square) + twice, lines / 10);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -651,5 +670,9 @@ int main(int argc, char **argv) {
     xor_product(UINT32_MAX, UINT32_MAX);
     xor_product(UINT32_C(1) << 31, 65537);
     xor_product(INT32_MAX, UINT32_C(2147483649));
+    double_square(0, UINT32_MAX);
+    double_square(UINT32_MAX, UINT32_MAX);
+    double_square(UINT32_C(1) << 31, 65537);
+    double_square(INT32_MAX, UINT32_C(2147483649));
     finish_cases();
 }
