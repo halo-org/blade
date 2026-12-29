@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 597 workloads in both Blade Dev and Release,
+The first command checks 625 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -89,6 +89,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [cborout](cborout.blade) | Preferred integer widths, byte strings, ASCII text and output retries after short writes |
 | [snapshots](snapshots.blade) | Running CRC-32, CRC-32C, Adler-32 and FNV-1a after each of eight updates |
 | [probes](probes.blade) | Generated dictionary operations across capacities, key strides and deletion patterns |
+| [spans](spans.blade) | Overlapping substring candidates, repeated prefixes and all six ASCII whitespace bytes |
+| [readings](readings.blade) | Buffered numeric fields split at every prefix, including empty fields and overflows |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -148,6 +150,12 @@ The snapshot cases compare the checksum after each update, not just the
 final value. The C reference uses bitwise CRC calculations. The probe
 cases compare the Blade map against a compact list of live C entries.
 The reference has no probe sequence or deleted slots.
+
+The readings cases include the stop reason and byte count of every short
+read. The C reference finds the next delimiter before computing the number
+of full reads. Both implementations parse each assembled field as unsigned
+decimal, signed decimal and hexadecimal, including the last field if the
+input ends before a delimiter.
 
 The LZ77 block rows check the status, size and full destination buffer,
 including any prefix written before failure. The C RESP writer consumes
