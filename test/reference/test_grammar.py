@@ -1064,6 +1064,44 @@ def mutable_forms():
     yield from continuations(sites, layers, leaves)
 
 
+def fallback_forms():
+    # A COND always needs a fallback. Once it has been consumed,
+    # an ON can only belong to an outer COND, never the current one.
+    sites = tuple(function(site) for site in (
+        '(return FOCUS)', '(let x FOCUS) (use x)', '(if FOCUS n 1)',
+        '(cond (on FOCUS n) 0)', '(cond (on ready FOCUS) (on wait 1) 2)',
+        '(cond (on ok n) FOCUS)', '(when FOCUS (use n)) n',
+        '(match n (case A FOCUS) (case _ 0))', '(fn choose (x) FOCUS) n',
+        '(handle FOCUS (with E (op next () T x)))'))
+    for value in nested_forms('(pick n)', ('(if ready n FOCUS)', '(cond (on skip 0) FOCUS)')):
+        leaves = (f'(cond (on ready n) {value}~)', f'(cond (on idle 0) (on live 1) {value}~)',
+                  f'(cond (on (valid n) (body n)) (body (step) {value})~)',
+                  f'(cond (on true n) (cond (on false n) {value})~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
+def update_forms():
+    # LET and SET! end with a single value even if a loop, case or
+    # method can accept more items. Resume at both a sibling and the
+    # enclosing close for pattern bindings and indexed destinations.
+    sites = tuple(function(site) for site in (
+        'FOCUS (use n)', '(let old n) FOCUS', '(when ready FOCUS (commit)) n',
+        '(while live (invariant ok) (decreases n) FOCUS) n',
+        '(for i 0 n FOCUS (step i)) n', '(match tag (case A FOCUS) (case _ n))',
+        '(match tag (case A n) (case (B v) FOCUS v))', '(return (body FOCUS n))',
+        '(fn apply (v) (body (start) FOCUS)) n',
+        '(handle n (with E (op put ((v T)) T FOCUS) (op get () T n)))'))
+    for value in nested_forms('(load n)', ('(copy FOCUS)', '(if ok FOCUS n)')):
+        leaves = (f'(let (mut x) {value}~)', f'(let (Pair x _) (type Pair {value})~)',
+                  f'(let ((mut x) y) (split {value})~)', f'(let item (ref {value})~)',
+                  f'(set! cell {value}~)', f'(set! (at rows n) (type T {value})~)',
+                  f'(set! (at rows (next n) key) {value}~)',
+                  f'(set! (at (at grid i) n value) (body (step) {value})~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1076,7 +1114,8 @@ def recovery_boundaries(cli, grammars):
                                      parameter_forms(), contract_forms(), need_forms(),
                                      operation_forms(), proof_forms(),
                                      declaration_forms(), decreases_forms(), state_forms(),
-                                     lambda_result_forms(), mutable_forms()):
+                                     lambda_result_forms(), mutable_forms(), fallback_forms(),
+                                     update_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1130,7 +1169,7 @@ def recovery_boundaries(cli, grammars):
     assert accepted == (384 + 256 + 32 + 256 + 256 + 64 + 256 + 128 + 320 + 256
                         + 384 + 320 + 352 + 448 + 432 + 432 + 384 + 384 + 512 + 384
                         + 384 + 256 + 320 + 256 + 256 + 384 + 256 + 256 + 384
-                        + 256 + 384 + 256)
+                        + 256 + 384 + 256 + 320 + 640)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
