@@ -800,3 +800,29 @@ whole batch.
 
 Independent Python references reproduce all 40 checksums. The benchmarks
 do not require Python.
+
+## Record boundaries and round trips
+
+Each module times eight cases. One operation includes both writing and
+reading the record.
+
+- `ybatch_ranges` counts IPv4 prefixes. After a round trip through CIDR
+  text, the reader tests the first and last address and their immediate
+  neighbors. Cases include the entire address space and a single host.
+- `ybatch_runs` counts byte strings. The encoder writes run lengths and
+  values to a byte ring. The decoder checks the expanded bytes and
+  CRC-32. Cases include an empty string and a full ring.
+- `ybatch_scalars` counts UTF-8 strings. The reader sorts scalar values
+  with their original positions, then copies the corresponding byte
+  ranges in that order. The checksum covers the positions and the new
+  string.
+- `ybatch_stamps` counts records with a decimal identifier and a binary
+  payload. The reader checks the identifier and decodes the Base64
+  SHA-256 stamp. Record lengths cross block and padding boundaries.
+- `ybatch_totals` counts invoices. Each line pairs a quantity with a
+  unit price. The reader parses the tab-separated fields and checks
+  the sum of the line totals against the final line.
+
+Independent Python references reproduce all 40 checksums. They compare
+SHA-256 output with libsodium. The benchmarks do not require Python or
+libsodium.
