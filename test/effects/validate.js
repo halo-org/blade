@@ -203,6 +203,73 @@ for (const args of [[131071, 2, 65536], [131073, 0, 65536], [-1, 1, 65536],
     }
 }
 
+// A mark commits before the outer escape. A gate escape skips the
+// remaining marks, whereas a tint escape only substitutes its own value.
+const prism = instantiate(load('prism'));
+const ink = new Uint8Array(prism.memory.buffer);
+function checkPrism(start, n, dst) {
+    const input = ink.slice(start, start + n);
+    const [x = 0, y = 0] = input;
+    const state = new Uint32Array(ink.buffer, dst, 3);
+    state.fill(0xdeadbeef);
+    const left = ink[dst - 1], right = ink[dst + 12];
+    let sum = (19 + x) & 255, visits = 1, last = x;
+    let value = 173;
+    if (x !== 127) {
+        let total = sum ^ 7;
+        let stopped = false;
+        for (const [v, weight] of [[y, 3], [x ^ y, 5]]) {
+            if (v === 170) {
+                stopped = true;
+                value = 91 ^ 7;
+                break;
+            }
+            let tint = v === 255 ? 47 : 31;
+            if (v >= 128 && v !== 255) {
+                last = v ^ 85;
+                sum = (sum + last) & 255;
+                ++visits;
+                tint = sum;
+            }
+            total ^= weight * (tint ^ 3);
+        }
+        if (!stopped) {
+            last = y;
+            sum = (sum + y) & 255;
+            ++visits;
+            if (y !== 127) value = (total ^ sum) & 255;
+        }
+    }
+    assert.equal(prism.run(start, n, dst), value);
+    assert.deepEqual([...state], [sum, visits, last]);
+    assert.equal(ink[dst - 1], left);
+    assert.equal(ink[dst + 12], right);
+    assert.deepEqual(ink.subarray(start, start + n), input);
+    ++runs;
+}
+ink.fill(0x6d);
+for (let pair = 0; pair < 65536; ++pair) {
+    const start = 32768 + (pair & 7);
+    ink[start] = pair >> 8;
+    ink[start + 1] = pair;
+    checkPrism(start, 2, 65536 + (pair & 28));
+}
+for (let n = 0; n <= 3; ++n) {
+    ink.set([127, 170, 255].slice(0, n), ink.length - n);
+    checkPrism(ink.length - n, n, 65536);
+    checkPrism(32768, n, ink.length - 12);
+}
+for (const args of [[131071, 2, 65536], [131073, 0, 65536], [-1, 0, 65536],
+                    [32768, -1, 65536], [32768, 2, 131061], [32768, 2, -1]]) {
+    unchangedOnTrap(prism, ...args);
+    // On the same instance, require recovery on both a forwarding path
+    // and a gate escape with an unused third input byte.
+    ink.set([0, 128], 32768);
+    checkPrism(32768, 2, ink.length - 12);
+    ink.set([1, 170, 253], ink.length - 3);
+    checkPrism(ink.length - 3, 3, 65536);
+}
+
 const raw = new Uint8Array(linear.memory.buffer);
 for (const address of [0, 65534, raw.length - 5]) {
     raw.fill(0x5a);
