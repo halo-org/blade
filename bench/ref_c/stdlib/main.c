@@ -253,5 +253,7 @@ int main(void) {
     bench_ballots();
     bench_closings();
     bench_jsoncuts();
+    bench_credits();
+    bench_wraptrace();
     return fflush(stdout) != 0;
 }
