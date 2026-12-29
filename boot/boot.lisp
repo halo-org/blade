@@ -415,9 +415,10 @@
           (if (= n 8) (le 0x0f8948088b48 6)
             (begin (le 0xb9c68948 4) (dword n) (le 0xa4f3 2)))))))))
 (define store (lambda (t)
-  (byte 0x5f) ; pop destination
-  (if (aggregate t) (copy-bytes (width t))
-    (packed (lookup (width t) '((1 0x788 2) (2 0x78966 3) (4 0x789 2) (8 0x78948 3)))))))
+  (if (= t 'u64) (le 0x0789485f 4) ; pop rdi; mov [rdi],rax
+    (begin (byte 0x5f) ; pop destination
+      (if (aggregate t) (copy-bytes (width t))
+        (packed (lookup (width t) '((1 0x788 2) (2 0x78966 3) (4 0x789 2) (8 0x78948 3)))))))))
 (define env nil) (define frame-size 0) (define result-type 'unit)
 (define reserve (lambda (n)
   (set! frame-size (+ frame-size (* 8 (/ (+ n 7) 8))))
@@ -591,8 +592,8 @@
     (if (slice? t) (le 0x008b4808508b48 7) (fail "not an array or slice" t)))
   (car (cdr t))))
 ; The final two stores and LEA have no internal branches. If a binding
-; immediately consumes this fresh descriptor, save-at can redirect both
-; stores without copying the descriptor or changing the frame layout.
+; consumes this fresh descriptor immediately, save-block redirects
+; both stores without copying it or changing the frame layout.
 (define descriptor-end #f) (define descriptor-start 0)
 (define store-descriptor (lambda (off)
   (offset 0x458948 off) (offset 0x558948 (+ off 8))))
@@ -705,8 +706,11 @@
 (define pointer (lambda (t) (if (slice? t) (le 0x008b48 3) nil) 'u64))
 (define convert-block (lambda (t from)
   (if (assq t unions) (fail "enum mismatch" t) nil)
-  (if (if (slice? t) (= (head from) 'array) #f) (descriptor (unpack from))
-    (if (if (aggregate from) (= (width t) (width from)) #f) nil (fail "aggregate mismatch" t))) t))
+  ; Both slice kinds already have the same two-word representation.
+  (if (if (slice? t) (slice? from) #f) nil
+    (if (if (slice? t) (= (head from) 'array) #f) (descriptor (unpack from))
+      (if (if (aggregate from) (= (width t) (width from)) #f) nil
+        (fail "aggregate mismatch" t)))) t))
 ; Identity needs no conversion except for bool: a loaded byte may still
 ; need normalization even when its declared type is bool.
 (define convert (lambda (t from)
@@ -750,12 +754,14 @@
       (if (if (pair? x) (= (car x) 'enum) #f) (load (third x)) nil) t)
     (if (if (if (pair? t) (= (car t) 'array) #f)
           (assq (head x) '((array) (values) (zeros) (zeros32))) #f)
-      (let ((off (cleared (width t))))
-        (if (assq (car x) '((array) (values))) (fill-array (cdr x) (second t) off (third t)) nil)
-        (frame off) t)
+      (array-init t x (cleared (width t)))
       (if (pair? x) (convert t (dispatch x (vector-ref ops (symbol-slot (car x)))))
         (if (symbol? x) (convert t (identifier x t (assq x env)))
           (if (if (number? x) (small-int t x) #f) (begin (literal x) t) (convert t (expr x)))))))))
+; Keep the array temporary out of the common typed expression path.
+(define array-init (lambda (t x off)
+  (if (assq (car x) '((array) (values))) (fill-array (cdr x) (second t) off (third t)) nil)
+  (frame off) t))
 (define fits-literal (lambda (t x)
   (if (= t 'u64) #t
     (if (number? x)
@@ -1191,18 +1197,18 @@
 ; Ghosts cannot affect frames, labels, lookup or the constant pool.
 ; All initializers leave their result in RAX. Each local owns at least a
 ; word, so scalar bindings can store it directly without a stack spill.
-(define save-at (lambda (t off)
-  (if (if (pair? t) (assq (car t) aggregates) #f)
-    (if (if (= pc descriptor-end) (slice? t) #f)
-      (begin (set! pc descriptor-start) (set! descriptor-end #f) (store-descriptor off))
-      (begin (offset 0x7d8d48 off) (copy-bytes (width t))))
-    (offset 0x458948 off)) off))
-(define save (lambda (t) (save-at t (reserve (width t)))))
+(define save-block (lambda (t off)
+  (if (if (= pc descriptor-end) (slice? t) #f)
+    (begin (set! pc descriptor-start) (set! descriptor-end #f) (store-descriptor off))
+    (begin (offset 0x7d8d48 off) (copy-bytes (width t))))))
+(define save-word (lambda (off) (offset 0x458948 off) off))
 (define bind-value (lambda (key t)
-  (set! held-offset (save-at t (reserve (if (= t 'u64) 8 (width t)))))
-  (local (cons key (cons t held-offset)))
+  (set! held-offset (reserve (if (= t 'u64) 8 (width t))))
   ; An aggregate leaves its address, not its first field, in RAX.
-  (set! held (if (if (pair? t) (assq (car t) aggregates) #f) #f pc))))
+  (if (if (pair? t) (assq (car t) aggregates) #f)
+    (begin (save-block t held-offset) (set! held #f))
+    (begin (save-word held-offset) (set! held pc)))
+  (local (cons key (cons t held-offset)))))
 (define statements nil)
 (define stmt (lambda (k f) (set! statements (bind k f statements))))
 (define typed-local (lambda (key t init)
@@ -1298,7 +1304,7 @@
   (sequence (cdr (cdr x))) (loop-end top end)))
 (stmt 'while (lambda (x)
   (set! held #f) (while-body x pc (branch-on (car (cdr x)) #f))))
-(define save-bound (lambda (x) (typed 'u64 x) (save 'u64)))
+(define save-bound (lambda (x) (typed 'u64 x) (save-word (reserve 8))))
 ; Keep the original slot reservation even when the limit fits in the
 ; compare. Negative displacements denote bounds evaluated once at entry.
 (define loop-bound (lambda (x)
