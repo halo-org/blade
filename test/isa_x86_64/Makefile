@@ -5,6 +5,9 @@ BUILD := ../../build/isa_x86_64
 OUT := $(BUILD)/$(CONFIG)
 INPUT := $(BUILD)/inputs
 BENCH := ../../bench/blade
+PKG := ../../examples/signed_pkg
+CODEGEN := register_homes compact_indices index_guards
+PROFILES := $(foreach p,$(CODEGEN) pkg-linux pkg-replay,$(addprefix $(INPUT)/$(p)-,dev build tuned))
 PROGRAMS := btree_ops byte_scan mini_compile quicksort sat_tiny sexpr_parse sha256 simd_dot
 ELFS := $(foreach p,$(PROGRAMS),$(INPUT)/checked-$(p) $(INPUT)/tuned-$(p))
 CFLAGS := -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Wpedantic -Werror $(OPT)
@@ -30,12 +33,24 @@ images:
 	    $(INPUT)/blade1 verify $(INPUT)/checked-$$p; \
 	    $(INPUT)/blade1 verify $(INPUT)/tuned-$$p; \
 	done
+	@set -e; profile() { dest=$(INPUT)/$$1; shift; \
+	    $(INPUT)/blade1 --internal-dev "$$@" -o $$dest-dev; \
+	    $(INPUT)/blade_rel build "$$@" -o $$dest-build; \
+	    $(INPUT)/blade_rel --internal-release "$$@" -o $$dest-tuned; }; \
+	for p in $(CODEGEN); do profile $$p ../blade/codegen/$$p.blade; done; \
+	for app in linux replay; do \
+	    profile pkg-$$app --nonfunc --std --std-dir ../../src/std \
+	        $(PKG)/$$app.blade $(PKG)/logic.blade $(PKG)/service.blade; \
+	done; \
+	for image in $(PROFILES); do \
+	    $(INPUT)/blade1 verify $$image; $(INPUT)/blade_rel verify $$image; \
+	done
 
 census: images
 	$(MAKE) inspect
 
 inspect: $(OUT)/census
-	$(OUT)/census $(OUT)/code.bin $(INPUT)/lisp0 $(INPUT)/blade1 $(INPUT)/blade_rel $(ELFS)
+	$(OUT)/census $(OUT)/code.bin $(INPUT)/lisp0 $(INPUT)/blade1 $(INPUT)/blade_rel $(ELFS) $(PROFILES)
 	LC_ALL=C $(OBJDUMP) -D -z -w --no-show-raw-insn -b binary -m i386:x86-64 -Mintel \
 	    $(OUT)/code.bin > $(OUT)/listing
 	$(OUT)/census --compare $(OUT)/code.bin $(OUT)/listing

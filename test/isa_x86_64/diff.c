@@ -1018,6 +1018,73 @@ static unsigned indexed_select(uint64_t base)
     return tested;
 }
 
+/* Exercise 80/81/83 immediate choice and SIB displacement choice together.
+   Read back the full slot, including untouched bytes above a narrow update.
+   SETcc must see the update's flags across that intervening load. */
+static unsigned indexed_updates(uint64_t base)
+{
+    static const struct { unsigned reg, index; int disp; } slot[] = {
+        {RBP,R12,0}, {R13,RCX,0}, {R12,R8,-129}, {R8,R12,-128},
+        {R13,R12,-1}, {RBX,RDI,1}, {RBP,RCX,127}, {R12,R9,128}
+    };
+    unsigned tested = 0;
+    uint8_t data[PAGE], want[PAGE];
+    memset(data, 0xa5, PAGE);
+    initial.gpr[R14] = UINT64_C(0xabcd1234897654ff);
+    for (unsigned w = 8; w <= 64; w *= 2) {
+        uint64_t sign = UINT64_C(1) << (w - 1), mask = sign + (sign - 1);
+        const uint64_t values[] = {0,1,15,16,sign-1,sign,sign+1,mask};
+        int64_t limit = w == 16 ? INT64_C(1) << 15 : INT64_C(1) << 31;
+        const int64_t bytes[] = {-128,-127,-1,0,1,15,16,126,127,254};
+        const int64_t wide[] = {-limit,-129,-128,-127,-1,0,1,127,128,limit-1};
+        _Static_assert(LENGTH(bytes) == LENGTH(wide), "immediate cases");
+        for (unsigned sub = 0; sub < 2; ++sub)
+        for (unsigned i = 0; i < LENGTH(values); ++i)
+        for (unsigned j = 0; j < LENGTH(wide); ++j) {
+            int64_t imm = w == 8 ? bytes[j] : wide[j];
+            unsigned opcode = w == 8 ? 0x80 : (imm >= -128 && imm <= 127 ? 0x83 : 0x81);
+            uint64_t a = values[i], b = (uint64_t)imm & mask;
+            uint64_t z = (sub ? a - b : a + b) & mask;
+            unsigned cf = sub ? a < b : a > mask - b;
+            unsigned of = !!((a ^ z) & (sub ? a ^ b : ~(a ^ b)) & sign);
+            unsigned sf = !!(z & sign), zf = !z, parity = 1;
+            for (unsigned bit = 0; bit < 8; ++bit) parity ^= (z >> bit) & 1;
+            unsigned cond[] = {of,cf,zf,cf | zf,sf,parity,sf ^ of,(sf ^ of) | zf};
+            initial.rflags = 0x202 | (sub ? 0 : STATUS);
+            for (unsigned k = 0; k < LENGTH(slot); ++k)
+            for (unsigned scale = 1; scale <= 8; scale *= 2) {
+                unsigned r = slot[k].reg, index = slot[k].index;
+                initial.gpr[r] = base + 768;
+                initial.gpr[index] = 23;
+                unsigned off = 768 + 23 * scale + slot[k].disp;
+                uint64_t high = UINT64_C(0xdecafbadbadc0fee) & ~mask;
+                uint64_t before = high | a, after = high | z;
+                memcpy(data + off, &before, 8);
+                memcpy(want, data, PAGE);
+                memcpy(want + off, &after, 8);
+                for (unsigned cc = 0; cc < 16; ++cc) {
+                    Sequence seq = {0}, *s = &seq;
+                    XCode out = x_init(s->code, sizeof s->code, NULL, 0), *c = &out;
+                    XRM cell = xs(r, index, scale, slot[k].disp);
+                    PUT(sub ? SUB : ADD, x_imm(c, sub ? X_SUB : X_ADD, w, cell, imm));
+                    PUT(MOV, x_alu(c, X_MOV, 64, X_R15, cell, 0));
+                    PUT(SETCC, x_set(c, cc, xr(X_R14)));
+                    s->n = c->n;
+                    unsigned take = cond[cc / 2] ^ (cc & 1);
+                    uint64_t decision = (initial.gpr[R14] & ~UINT64_C(255)) | take;
+                    unsigned prefixes = (w == 16) + (w == 64 || r >= 8 || index >= 8);
+                    if (s->code[prefixes] != opcode || !check(0, s, data) ||
+                        actual.gpr[R14] != decision ||
+                        actual.gpr[R15] != after || memcmp(arena, want, PAGE))
+                        fail(tested, s, "indexed immediate update");
+                    ++tested;
+                }
+            }
+        }
+    }
+    return tested;
+}
+
 static void differential(unsigned count)
 {
     uint64_t base = (uintptr_t)arena;
@@ -1059,6 +1126,10 @@ static void differential(unsigned count)
     emitted_paths(base, count / 2, sha);
     unsigned selects = indexed_select(base);
     passed += selects;
+    /* Keep the original differential corpus separately accountable. */
+    unsigned extended = indexed_updates(base);
+    if (extended != 327680) abort();
+    printf("extended_sequences=%u total_sequences=%u\n", extended, passed + extended);
     printf("indexed_selects=%u\n", selects);
     printf("emitted_sequences=%u native_sha=%d\n", count / 2, sha);
     for (unsigned op = 0; op < OP_COUNT; ++op) {

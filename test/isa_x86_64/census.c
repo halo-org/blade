@@ -18,6 +18,7 @@ enum { BASE = 0x400000, HEAD = sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr),
        LIMIT = 4 * 1024 * 1024, ROW = 16 };
 static uint8_t file[LIMIT], starts[LIMIT], targets[LIMIT];
 static unsigned hits[OP_COUNT], prefixes[256], modes[4], scales[4], width[16];
+static unsigned span127, span128;
 static unsigned instructions, slices, cuts, branches, indirect, calls, returns;
 
 static uint64_t le(size_t at, unsigned bytes)
@@ -79,6 +80,12 @@ static void count(const uint8_t *p, Instruction ins)
                              (p[i] & 0xf0) == 0x40)) ++prefixes[p[i++]];
     assert(i < ins.length);
     if (p[i] == 0xc4 || p[i] == 0xc5 || p[i] == 0x62) ++prefixes[p[i]];
+    /* The window fast path switches from disp8 to disp32 at 128. Count
+       only decoded RAX <- RAX + offset forms, not embedded literals. */
+    if (ins.op == LEA && p[0] == 0x48) {
+        if (ins.modrm == 0x40 + 1 && ins.displacement == 127) ++span127;
+        if (ins.modrm == 0x80 + 1 && ins.displacement == 128) ++span128;
+    }
     if (ins.op == CALL) ++calls;
     if (ins.op == RET) ++returns;
     if (ins.relative) ++branches;
@@ -307,7 +314,8 @@ int main(int argc, char **argv)
         compare(argv[2], argv[3]);
         return 0;
     }
-    if (argc != 21) return 2;
+    /* Bootstrap triple, eight paired benchmarks and five tier triples. */
+    if (argc != 2 + 3 + 8*2 + 5*3) return 2;
     FILE *out = fopen(argv[1], "wb");
     assert(out);
     for (int i = 2; i < argc; ++i) collect(argv[i], i == 2, out);
@@ -321,6 +329,8 @@ int main(int argc, char **argv)
     assert(hits[SYSCALL] && hits[JCC] && calls && returns && indirect);
     assert(hits[SHA256RNDS2] && hits[VPCOMPRESSQ] && hits[SCASB]);
     for (unsigned i = 0; i < 4; ++i) assert(modes[i] && scales[i]);
+    assert(span127 && span128);
+    printf("lea_disp127=%u lea_disp128=%u\n", span127, span128);
     printf("modrm=%u/%u/%u/%u sib_scales=%u/%u/%u/%u\n",
            modes[0], modes[1], modes[2], modes[3], scales[0], scales[1], scales[2], scales[3]);
     printf("images=%u instructions=%u families=%u longest=%u truncated=%u "
