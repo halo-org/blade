@@ -20,6 +20,7 @@
 #include "h2out.h"
 #include "socketout.h"
 #include "journals.h"
+#include "branches.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -674,6 +675,21 @@ static void journal_cases(void) {
     check(!journal_push(&q, 0, 0, 0, NULL, 0), "trace has no next sequence number");
 }
 
+static void branches_cases(void) {
+    struct ordered a = {0};
+    uint64_t keys[128], values[128];
+    check(!ordered_edge(&a, 1) && !ordered_bound(&a, 0), "empty ordered index");
+    for (unsigned i = 0; i < 128; ++i)
+        check(ordered_put(&a, 254-2*i, i), "fill ordered index");
+    check(!ordered_put(&a, 1, 77) && ordered_put(&a, 2, 0), "only updates at capacity");
+    check(ordered_drop(&a, 0) && !ordered_drop(&a, 0) && ordered_put(&a, UINT64_MAX, 81),
+          "recycle ordered slot");
+    const struct ordered_item *e = ordered_bound(&a, 253);
+    check(e && e->key == 254 && e->value == 0, "lower bound inside gap");
+    check(ordered_scan(&a, 254, UINT64_MAX, keys, values) == 2 &&
+          keys[1] == UINT64_MAX && values[1] == 81, "inclusive ordered scan");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -709,4 +725,5 @@ void test_kernels(void) {
     h2out_cases();
     socketout_cases();
     journal_cases();
+    branches_cases();
 }
