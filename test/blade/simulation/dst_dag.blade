@@ -334,6 +334,52 @@
 
     (return unit))
 
+  (fn rotate-trust ((s (ref Counts))) unit
+    (uses linux (write s))
+    (bounds (stack 2048) (steps 3298534883328))
+
+    (let (mut graph) (type (array Need 8)))
+    (let (mut rules) (type (array Rule 8)))
+    (let (mut out) (type Grant))
+    (let labels "abcdefgh")
+    (for epoch 0 8
+      (let cycle (% (+ 3 epoch) 7))
+      (for i 0 8
+        (let slot (% (+ i epoch) 8))
+        (let prev (>> (<< 1 i) 1))
+        (let back (select (== i cycle) (<< 2 i) (u64 0)))
+        (set! (at graph i) (Need (| prev back) (<< 1 slot)))
+        (let kind (select (== (% i 2) 0) Mmio Dma))
+        (set! (at rules slot) (Rule kind (window labels i 1) (* i 256) 256)))
+
+      (for root 0 8
+        (let last (+ root (u64 (== root cycle))))
+        (let prefix (- (<< 2 last) 1))
+        (let needed (& 255 (| (<< prefix epoch) (>> prefix (- 8 epoch)))))
+        (for granted 0 256
+          (set! out.used 0xffff)
+          (let ok (manifest graph rules root granted (ref out)))
+          (if (== (& needed granted) needed)
+            (body
+              (check-that s (and ok (== out.used needed)) 137))
+            (body
+              (control s (and (not ok) (== out.used 0)) 138))))
+
+        (for node 0 8
+          (let slot (% (+ node epoch) 8))
+          (let revoked (^ 255 (<< 1 slot)))
+          (let admitted (manifest graph rules root revoked (ref out)))
+          (check-that s (== admitted (> node last)) 139)
+          (when (and (> node 0) (<= node last))
+            (let original (at rules slot))
+            (set! (at rules slot) (Rule Dma "alias" (- (* node 256) 1) 256))
+            (deny s graph rules root 255)
+            (set! (at rules slot) original))
+          (check-that s (manifest graph rules root 255 (ref out)) 140)
+          (check-that s (== out.used needed) 141))))
+
+    (return unit))
+
   (struct Slot
     (key u64)
     (cert u64)
@@ -569,6 +615,81 @@
 
       (check-that s (== (at costs 7) expected) 123))
 
+    (return unit))
+
+  (const BaseCosts (array u64 8) (items 3 7 11 13 15 24 28 76))
+
+  (fn extra ((edits u64) (n u64)) u64
+    (bounds (stack 128) (steps 1024))
+
+    (let (mut total) (type u64 0))
+    (for i 0 8
+      (when (and (!= (& edits (<< 1 i)) 0) (!= (& (u64 (at DirtyMasks i)) (<< 1 n)) 0))
+        (set! total (+ total 1))
+        (when (and (== n 7) (or (== i 1) (== i 2))) (set! total (+ total 1)))))
+
+    (return total))
+
+  (fn recover-slot ((s (ref Counts)) (slot (ref Slot)) (wanted u64) (phase u64)) unit
+    (uses linux (write s slot))
+    (bounds (stack 512) (steps 32768))
+
+    (let old-key slot.key)
+    (let old-cost slot.cert)
+    (when (!= (& phase 1) 0)
+      (check-that s (== (turn slot 2 wanted 4 false) NoMemory) 125))
+    (check-that s (== (turn slot 3 wanted 0 false) Verified) 126)
+    (when (!= (& phase 2) 0)
+      (check-that s (== (turn slot 4 wanted 1 false) Failed) 127)
+      (check-that s (== (turn slot 5 wanted 0 false) Backoff) 128))
+    (when (!= (& phase 4) 0)
+      (check-that s (== (turn slot 6 wanted 2 false) Dropped) 129))
+    (check-that s (and (== slot.key old-key) (== slot.cert old-cost)) 130)
+    (let (mut restart) (type Slot (Slot slot.key slot.cert 0 0 Lookup)))
+    (control s (== (turn (ref restart) 7 wanted 0 false) Miss) 131)
+    (check-that s (== (turn slot 8 wanted 0 false) Published) 132)
+    (return unit))
+
+  (fn transitions ((s (ref Counts))) unit
+    (uses linux (write s))
+    (bounds (stack 2048) (steps 34359738368))
+
+    (let (mut prior) (type (array u64 8)))
+    (let (mut costs) (type (array u64 8)))
+    (let (mut changes) (type u64 0))
+    (let (mut reused) (type u64 0))
+    (for before 0 256
+      (for i 0 8
+        (set! (at prior i) (+ (at BaseCosts i) (extra before i))))
+
+      (for after 0 256
+        (let (mut changed) (type u64 0))
+        (let (mut misses) (type u64 0))
+        (for i 0 8
+          (let bit (<< 1 i))
+          (let old-key (key i (+ (work i) (& (>> before i) 1)) prior))
+          (let wanted (key i (+ (work i) (& (>> after i) 1)) costs))
+          (let (mut slot) (type Slot (Slot old-key (at prior i) 0 0 Lookup)))
+          (let stale
+            (or (!= (& (^ before after) bit) 0) (!= (& changed (parents i)) 0)))
+          (let status (turn (ref slot) 1 wanted 0 false))
+          (check-that s (== status (select stale Miss Hit)) 124)
+          (when stale
+            (set! misses (| misses bit))
+            (set! changes (+ changes 1))
+            (recover-slot s (ref slot) wanted (+ before after i)))
+          (let expected (+ (at BaseCosts i) (extra after i)))
+          (check-that s (and (== slot.key wanted) (== slot.cert expected)) 133)
+          (let (mut warm) (type Slot (Slot slot.key slot.cert 0 0 Lookup)))
+          (check-that s (== (turn (ref warm) 9 wanted 0 false) Hit) 134)
+          (set! (at costs i) slot.cert)
+          (when (!= (at prior i) expected) (set! changed (| changed bit))))
+
+        (when (and (!= before after) (== (& misses 128) 0))
+          (set! reused (+ reused 1)))))
+
+    (check-that s (== changes 367552) 135)
+    (check-that s (== reused 832) 136)
     (return unit))
 
   (fn schedules ((s (ref Counts))) unit
@@ -1016,6 +1137,8 @@
     (schedules (ref s))
     (grant-closure (ref s))
     (torn-slots (ref s))
+    (rotate-trust (ref s))
+    (transitions (ref s))
     (wrap-seeds (ref s) true (ref m))
     (wrap-seeds (ref s) false (ref m))
     (let (mut bad) (type (array Choice 65)))
