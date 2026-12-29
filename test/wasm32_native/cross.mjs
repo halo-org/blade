@@ -1641,7 +1641,8 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
 
     // Dropping the unused arithmetic must keep its remainder trap between
     // the two stores. Only the taken arm may evaluate the later divisor.
-    // Include a nonzero default and two updates that cannot use a zero arm.
+    // Keep the local when the guard or the update itself reads it. Also
+    // check a nonzero default and a body with two assignments.
     const initializers = [
         ['quotient', 110, '(/ word n)', (x, n) => Math.floor(x / n)],
         ['remainder', 110, '(% word n)', (x, n) => x % n],
@@ -1652,13 +1653,16 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
         ['shift', 113, '(>> (/ word n) 1)', (x, n) => Math.floor(x / n) >>> 1],
         ['product', 113, '(* (% word n) 7)', (x, n) => (x % n) * 7],
         ['nonzero', 118, '(+ value (/ word n))', (x, n) => 17 + Math.floor(x / n)],
+        ['increment', 114, '(+ value (/ word n))', (x, n) => Math.floor(x / n)],
+        ['check', 114, '(% word n)', (x, n) => x % n],
         ['twice', 114, '(/ word n)', (x, n) => Math.floor(x / n) ^ 63],
     ];
     let complete = 0, firstStore = 0, secondStore = 0;
     for (const [suffix, limit, rhs, compute] of initializers) {
         const name = 'guarded-' + suffix;
         const file = join(dir, name + '.blade');
-        const initial = suffix === 'nonzero' ? ' 17' : '';
+        const initial = suffix === 'nonzero' ? 17 : 0;
+        const test = suffix === 'check' ? '(^ choice value)' : 'choice';
         const extra = suffix === 'twice' ? ' (set! value (^ value 63))' : '';
         writeFileSync(file, `(module Steps
   (export run)
@@ -1672,8 +1676,8 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     (set! (at dst 0) word)
     (let ignored (+ (+ (% word (at src 2)) 17) (^ choice 5)))
     (set! (at dst 1) choice)
-    (let (mut value) (type u32${initial}))
-    (when (!= (& choice 1) 0) (set! value ${rhs})${extra})
+    (let (mut value) (type u32${initial ? ' ' + initial : ''}))
+    (when (!= (& ${test} 1) 0) (set! value ${rhs})${extra})
     (return (^ value (at dst 0)))))`);
         const exe = join(dir, name + '-x64');
         emit(compiler, ['build', '--nonfunc', file, driver], exe);
@@ -1693,7 +1697,7 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
                 if (d) snapshot.writeUInt32LE(choice, out + 4);
                 const taken = (choice & 1) !== 0;
                 const trap = !d || (taken && !n);
-                const value = !trap && taken ? compute(word, n, choice) : Number(initial);
+                const value = !trap && taken ? compute(word, n, choice) : initial;
                 const answer = (value ^ word) >>> 0;
                 const expected = trap ? Buffer.alloc(0) : wire(answer, word, choice);
                 compare(exe, wire(word, choice, d, n), expected, trap ? 255 : 0);
@@ -1718,7 +1722,7 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
         assert.throws(() => run(out, 1, p), WebAssembly.RuntimeError);
         assert.deepEqual(heap, snapshot, name + ': short source');
     }
-    assert.deepEqual([complete, firstStore, secondStore], [1120, 1280, 160]);
+    assert.deepEqual([complete, firstStore, secondStore], [1344, 1536, 192]);
     console.log(JSON.stringify({guarded_returns: complete, guarded_first_store: firstStore,
         guarded_second_store: secondStore, guarded_short: initializers.length}));
 }
