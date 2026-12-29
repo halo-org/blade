@@ -1638,6 +1638,89 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     }
     assert.deepEqual([checks, before, after], [1152, 768, 1152]);
     console.log(JSON.stringify({seeded_returns: checks, seeded_early: before, seeded_late: after}));
+
+    // Dropping the unused arithmetic must keep its remainder trap between
+    // the two stores. Only the taken arm may evaluate the later divisor.
+    // Include a nonzero default and two updates that cannot use a zero arm.
+    const initializers = [
+        ['quotient', 110, '(/ word n)', (x, n) => Math.floor(x / n)],
+        ['remainder', 110, '(% word n)', (x, n) => x % n],
+        ['sum', 113, '(+ (/ word n) choice)', (x, n, y) => Math.floor(x / n) + y],
+        ['diff', 113, '(- choice (% word n))', (x, n, y) => y - x % n],
+        ['bias', 114, '(/ (+ word 128) n)', (x, n) => Math.floor(((x + 128) >>> 0) / n)],
+        ['distance', 113, '(% (- word choice) n)', (x, n, y) => ((x - y) >>> 0) % n],
+        ['shift', 113, '(>> (/ word n) 1)', (x, n) => Math.floor(x / n) >>> 1],
+        ['product', 113, '(* (% word n) 7)', (x, n) => (x % n) * 7],
+        ['nonzero', 118, '(+ value (/ word n))', (x, n) => 17 + Math.floor(x / n)],
+        ['twice', 114, '(/ word n)', (x, n) => Math.floor(x / n) ^ 63],
+    ];
+    let complete = 0, firstStore = 0, secondStore = 0;
+    for (const [suffix, limit, rhs, compute] of initializers) {
+        const name = 'guarded-' + suffix;
+        const file = join(dir, name + '.blade');
+        const initial = suffix === 'nonzero' ? ' 17' : '';
+        const extra = suffix === 'twice' ? ' (set! value (^ value 63))' : '';
+        writeFileSync(file, `(module Steps
+  (export run)
+  (import)
+  (linear-memory)
+  (fn run ((src (slice u32)) (n u32) (dst (mut-slice u32))) u32
+    (uses (read src) (write dst))
+    (bounds (stack 1024) (steps 8192))
+    (let word (at src 0))
+    (let choice (at src 1))
+    (set! (at dst 0) word)
+    (let ignored (+ (+ (% word (at src 2)) 17) (^ choice 5)))
+    (set! (at dst 1) choice)
+    (let (mut value) (type u32${initial}))
+    (when (!= (& choice 1) 0) (set! value ${rhs})${extra})
+    (return (^ value (at dst 0)))))`);
+        const exe = join(dir, name + '-x64');
+        emit(compiler, ['build', '--nonfunc', file, driver], exe);
+        execFileSync(compiler, ['verify', exe]);
+        const {host, run, memory, bytes} = portable(file, name, false, true);
+        execFileSync(validator, [join(dir, name + '.wasm')]);
+        assert(bytes <= limit, name + ': guarded initializer grew');
+        const heap = Buffer.from(memory.buffer);
+        const p = 65531, out = heap.length - 8;
+        for (const word of edges) for (const choice of [0, 1, 0x80000000, 0xffffffff]) {
+            for (const n of [0, 1, 31, 0xffffffff]) for (const d of [0, 7]) {
+                const input = wire(word, choice, d);
+                heap.fill(0xa5);
+                input.copy(heap, p);
+                const snapshot = Buffer.from(heap);
+                snapshot.writeUInt32LE(word, out);
+                if (d) snapshot.writeUInt32LE(choice, out + 4);
+                const taken = (choice & 1) !== 0;
+                const trap = !d || (taken && !n);
+                const value = !trap && taken ? compute(word, n, choice) : Number(initial);
+                const answer = (value ^ word) >>> 0;
+                const expected = trap ? Buffer.alloc(0) : wire(answer, word, choice);
+                compare(exe, wire(word, choice, d, n), expected, trap ? 255 : 0);
+                compare(host, Buffer.concat([wire(p, n, out, input.length, out, 8), input]),
+                    expected, trap ? 65 : 0);
+                if (trap) {
+                    assert.throws(() => run(p, n, out), WebAssembly.RuntimeError);
+                    if (d) ++secondStore; else ++firstStore;
+                } else {
+                    assert.equal(run(p, n, out) >>> 0, answer);
+                    ++complete;
+                }
+                assert.deepEqual(heap, snapshot, name + ': effects before the trap');
+            }
+        }
+        // A missing third word must still fault even when its only reader
+        // is the divisor of the discarded expression.
+        heap.fill(0xa5);
+        wire(42, 0).copy(heap, out);
+        const snapshot = Buffer.from(heap);
+        snapshot.writeUInt32LE(42, p);
+        assert.throws(() => run(out, 1, p), WebAssembly.RuntimeError);
+        assert.deepEqual(heap, snapshot, name + ': short source');
+    }
+    assert.deepEqual([complete, firstStore, secondStore], [1120, 1280, 160]);
+    console.log(JSON.stringify({guarded_returns: complete, guarded_first_store: firstStore,
+        guarded_second_store: secondStore, guarded_short: initializers.length}));
 }
 
 // Nested returned views must preserve their narrowed bounds. A bad input
