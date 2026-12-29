@@ -1,5 +1,5 @@
 (module CryptoTrace
-  (export trace-pairs label-traces projection-vector)
+  (export trace-pairs label-traces projection-vector replay-traces)
   (import Process NativeTest LibraryCases)
 
   (const Stripe (array u32 4) (u32s 165 90 195 60))
@@ -30,7 +30,12 @@
         (on (same item "KEY") (body (set! item "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))
         (on (same item "OTHER") (body (set! item "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")))
         (on (same item "EMPTY") (body (set! item "")))
-        (on (or (same item "LEFT") (same item "RIGHT") (same item "STRIPE"))
+        (on
+          (or
+            (same item "LEFT")
+            (same item "RIGHT")
+            (same item "STRIPE")
+            (same item "RAMP"))
           (body
             (let payload (mmap n))
             (fill-pattern item payload)
@@ -405,6 +410,34 @@
     (let b (* 17 (% x 256)))
     (return (+ bias (* 5 x) (^ a b) (select (>= n 32) b a))))
 
+  (fn carrier-value ((name (slice u8)) (data (slice u8))) u64
+    (uses linux (read name data))
+    (bounds (stack 1024) (steps 1099511627776))
+
+    (let first (u64 (at data 0)))
+    (let last (u64 (at data (- (len data) 1))))
+    (let mid (u64 (at data (/ (len data) 2))))
+    (when (same name "carrier-record") (return (+ mid first (* last 3))))
+    (when (same name "carrier-enum") (return (^ 81 (+ first mid))))
+    (when (same name "carrier-window") (return (+ last (* mid 7))))
+    (when (same name "carrier-generic") (return (+ (* last 5) 19)))
+    (when (same name "carrier-effect") (return (^ first (+ 9 mid))))
+    (need (same name "carrier-alias") name)
+    (return (+ mid last (* first 7))))
+
+  (fn transported-value ((name (slice u8)) (data (slice u8))) u64
+    (uses linux (read name data))
+    (bounds (stack 2048) (steps 2199023255552))
+
+    (let (mut parts) (Cursor name))
+    (let raw (carrier-value (split (ref parts) 46) data))
+    (let n (len data))
+    (when (same parts.data "direct") (return raw))
+    (when (same parts.data "callback") (return (+ 37 (* raw 3))))
+    (when (same parts.data "fold") (return (+ (* raw 27) (* n 13) 5)))
+    (need (same parts.data "handler") name)
+    (return (+ (* raw 7) (/ n 2) 23)))
+
   (fn projection-vector
     ((projection (slice u8))
       (channel (slice u8))
@@ -451,6 +484,14 @@
             (let v (u64 (at picks i)))
             (let adjusted (select (== (% byte 2) 0) (^ byte v) (+ byte v)))
             (set! (at output i) (u8 (consumed channel data adjusted width)))))
+        (on (has projection "carrier-")
+          (body
+            (let v (transported-value projection data))
+            (if (has channel "-route")
+              (body
+                (set! (at output i) (u8 (route-value channel data v n))))
+              (body
+                (set! (at output i) (u8 (consumed channel data v n)))))))
         (on (has projection "cascade-")
           (body
             (let v (cascade-value projection data))
@@ -566,6 +607,62 @@
       (need (not (same-events prior first)) "missing public length variation")
       (set! prior first))
 
+    (return pairs))
+
+  (fn replay-one
+    ((s (ref Launch)) (command (slice u8)) (image (slice u8)) (memory (mut-slice u8)))
+    (slice u8)
+    (uses linux (write s memory) (read command image))
+    (bounds (stack 98304) (heap 8388608) (steps 288230376151711744))
+
+    (let old s.memory)
+    (set! s.memory memory)
+    (execute s command 0)
+    (let events s.errors)
+    (need (and (> (len events) 0) (== (% (len events) 16) 0)) command)
+    (let answer (join s.output ""))
+    (set! s.memory old)
+    (execute s (join image (rest command (len "@/trace"))) 0)
+    (require s
+      (and (== (len answer) 32) (same s.output answer) (== (len s.errors) 0)) command)
+    (return events))
+
+  (fn replay-traces
+    ((s (ref Launch)) (image (slice u8)) (identity bool) (answers (mut-slice u8))) u64
+    (uses linux (write s answers) (read image))
+    (bounds (stack 131072) (heap 536870912) (steps 18446744073709551615))
+
+    (let capacity (select identity 134217728 2097152))
+    (let reference (mmap capacity))
+    (let comparison (mmap capacity))
+    (let sizes "0 1 11 12 13 15 16 17 31 32 33 55 56 63 64 65 111 112 127 128 129")
+    (let (mut lengths) (Cursor (select identity "0" sizes)))
+    (let (mut prior) (type (slice u8) ""))
+    (let (mut pairs) (type u64 0))
+    (let (mut cursor) (type u64 0))
+    (while (> (len lengths.data) 0)
+      (decreases (len lengths.data))
+      (let n (decimal (next-item (ref lengths))))
+      (let base (sample (select (== n 0) "KEY" "KEY LEFT") n))
+      (let events (replay-one s base image reference))
+      (let output (join s.output ""))
+      (set! cursor (append answers cursor output))
+      (when (not identity)
+        (need (not (same-events events prior)) "CT record boundary variation")
+        (set! prior (join events "")))
+      (let variants "OTHER LEFT|KEY RIGHT|OTHER STRIPE|KEY RAMP")
+      (let (mut inputs) (Cursor (select (== n 0) "OTHER" variants)))
+      (while (> (len inputs.data) 0)
+        (decreases (len inputs.data))
+        (let command (sample (split (ref inputs) 124) n))
+        (need (not (same base command)) command)
+        (let other (replay-one s command image comparison))
+        (need (same-events events other) "CT crypto replay mismatch")
+        (need (not (same output s.output)) "unchanged crypto replay output")
+        (set! cursor (append answers cursor s.output))
+        (set! pairs (+ pairs 1))))
+
+    (need (== cursor (len answers)) "crypto replay transcript length")
     (return pairs))
 
   (fn cross-check ((s (ref Launch)) (command (slice u8))) (slice u8)

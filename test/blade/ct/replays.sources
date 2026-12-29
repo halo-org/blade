@@ -1,0 +1,96 @@
+::ct_verify_record_trace.blade
+(module RecordTrace
+  (export main)
+  (import AeadStream Blake2s ChaCha20 Ct Hkdf Hmac Kdf Sha256 Sha512)
+
+  (fn replay ((key (slice u8)) (msg (slice u8)) (tag (array u8 32))) u64
+    (ct)
+    (uses (read key msg) (write tag))
+    (bounds (stack 8192) (steps 500000000000000))
+
+    (let n (len msg))
+    (when (or (!= (len key) 32) (!= (len tag) 32) (> n 129)) (return 1))
+    (let (mut hash) (type (array u8 32)))
+    (let (mut derived) (type (array u8 32)))
+    (let (mut blake) (type (array u8 32)))
+    (let (mut wide) (type (array u8 64)))
+    (let (mut salt) (type (array u8 64)))
+    (digest msg hash)
+    (hmac-sha256 key msg tag)
+    (assert (hkdf-sha256 hash tag "context" derived))
+    (assert (blake2s key msg blake))
+    (assert (sha512 msg wide))
+    (let (mut password) (type (array u8 32)))
+    (assert (pbkdf2-hmac-sha256 derived blake 2 password))
+    (assert (hmac-sha512 password wide salt))
+    (let (mut box) (type (array u8 129)))
+    (let (mut out) (type (array u8 129)))
+    (let (mut mac) (type (array u8 16)))
+    (let cipher (window box 0 n))
+    (let clear (window out 0 n))
+    (let nonce (window blake 0 12))
+    (let (mut ok) (type u64 (u64 (chacha20-xor key 1 nonce msg clear))))
+    (set! ok (& ok (u64 (aead-seal key nonce wide msg cipher mac))))
+    (set! ok (& ok (ct_eq_bytes cipher clear)))
+    (set! ok (& ok (u64 (aead-open key nonce wide cipher mac clear))))
+    (set! ok (& ok (ct_eq_bytes clear msg)))
+    (let (mut writer) (type (array u8 45)))
+    (let (mut reader) (type (array u8 45)))
+    (let (mut wire) (type (array u8 153)))
+    (let frame (window wire 0 (+ n 24)))
+    (set! ok (& ok (u64 (stream-init writer tag (window salt 0 32) true))))
+    (set! ok (& ok (u64 (stream-init reader tag (window salt 0 32) false))))
+    (set! ok (& ok (u64 (stream-seal writer msg true frame))))
+    (set! ok (& ok (u64 (stream-open reader frame cipher))))
+    (set! ok (& ok (u64 (stream-finish writer))))
+    (set! ok (& ok (u64 (stream-finish reader))))
+    (return (^ 1 (& ok (ct_eq_bytes cipher msg)))))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 16384) (steps 500000000010000))
+
+    (when (== (argc) 1) (return 0))
+    (let (mut msg) (type (slice u8) ""))
+    (when (== (argc) 3) (set! msg (argv 2)))
+    (let (mut tag) (type (array u8 32)))
+    (let status (replay (argv 1) msg tag))
+    (let _ (write 1 tag))
+    (return status)))
+::ct_verify_identity_trace.blade
+(module IdentityTrace
+  (export main)
+  (import ChaCha20 Ed25519 Noise X25519)
+
+  (const Remote (slice u8) "cccccccccccccccccccccccccccccccc")
+
+  (fn replay ((seed (slice u8)) (public (mut-slice u8))) u64
+    (ct)
+    (uses (read seed) (write public))
+    (bounds (stack 8192) (steps 40000000000000))
+
+    (when (or (!= (len seed) 32) (!= (len public) 32)) (return 1))
+    (let (mut peer) (type (array u8 32)))
+    (let (mut ephemeral) (type (array u8 32)))
+    (let (mut state) (type (array u8 193)))
+    (let (mut nonce) (type (array u8 12)))
+    (x25519-base Remote peer)
+    (let (mut identity) (type (array u8 32)))
+    (assert (ed25519-public-key seed identity))
+    (for i 0 32
+      (set! (at public i) (at identity i)))
+
+    (assert (chacha20-xor seed 1 nonce identity ephemeral))
+    (let ok (noise-init state true seed peer ephemeral identity))
+    (noise-close state)
+    (return (u64 (not ok))))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 16384) (steps 40000000010000))
+
+    (when (== (argc) 1) (return 0))
+    (let (mut public) (type (array u8 32)))
+    (let status (replay (argv 1) public))
+    (let _ (write 1 public))
+    (return status)))
