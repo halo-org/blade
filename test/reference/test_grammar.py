@@ -1015,6 +1015,55 @@ def decreases_forms():
             yield from marked_forms(site, leaves)
 
 
+def state_forms():
+    # STATE takes just one name. After its close a handler still needs
+    # a method, even when a sibling handler is waiting to resume.
+    contexts = (function('(return VALUE)'), function('(use VALUE n)'),
+                function('(let x VALUE) x'), function('(if ready VALUE n)'))
+    shapes = ('(handle n (with Clock FOCUS (op now () T n)))',
+              '(handle n (with E (op get () T x)) (with F FOCUS (op read () T x)))')
+    leaves = ('(state clock~)', '(state stream.id~)', '(state op~)', '(state state~)')
+    for value in nested_forms('FOCUS', ('(use FOCUS tick)', '(if live FOCUS x)')):
+        for context in contexts:
+            for shape in shapes:
+                expr = value.replace('FOCUS', shape)
+                yield from marked_forms(context.replace('VALUE', expr), leaves)
+
+
+def lambda_result_forms():
+    # A local function takes a single result expression even when it
+    # looks like a declaration or contains a body with multiple steps.
+    # Resume in first, middle and final argument positions.
+    sites = tuple(function(site) for site in (
+        '(apply FOCUS n)', '(fold zero FOCUS items)', '(select f FOCUS)',
+        '(let next FOCUS) (next n)', '(return FOCUS)', '(ref FOCUS)',
+        '(fn wrapper (x) FOCUS) n', '(match c (case A FOCUS) (case B n))',
+        '(if ready FOCUS wait)', '(if ready wait FOCUS)',
+        '(handle FOCUS (with E (op get () T x)))',
+        '(handle n (with E (op get () T FOCUS)))'))
+    for value in nested_forms('(read x)', ('(body (step x) (return FOCUS))', '(apply f FOCUS)')):
+        leaves = (f'(fn (x) {value}~)', f'(fn take ((x T)) {value}~)',
+                  f'(fn ((x T)) (spec (ensures true)) {value}~)',
+                  f'(fn take (x) (proof (by start)) (body (let y x) (return {value}))~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
+def mutable_forms():
+    # MUT takes one name. Its enclosing pattern may still accept a
+    # sibling, but that sibling cannot precede the MUT close.
+    sites = (function('(let FOCUS pair) n'), function('(let (Cell FOCUS tail) row) n'),
+             function('(let (head FOCUS) row) n'),
+             function('(match row (case (Cell FOCUS rest) n) (case _ 0))'),
+             module('(fn run ((FOCUS T)) U n)'),
+             module('(effect E (op read ((FOCUS T) (v T)) U))'),
+             function('(apply (fn ((x T)) (body (let FOCUS x) n)) row)'),
+             function('(handle n (with E (op get ((FOCUS T)) U n)))'))
+    layers = ('(Pair FOCUS rest)', '(Head item FOCUS)')
+    leaves = ('(mut first~)', '(mut io.last~)', '(mut op~)', '(mut state~)')
+    yield from continuations(sites, layers, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1026,7 +1075,8 @@ def recovery_boundaries(cli, grammars):
                                      arm_forms(), member_forms(), layout_forms(),
                                      parameter_forms(), contract_forms(), need_forms(),
                                      operation_forms(), proof_forms(),
-                                     declaration_forms(), decreases_forms()):
+                                     declaration_forms(), decreases_forms(), state_forms(),
+                                     lambda_result_forms(), mutable_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1079,7 +1129,8 @@ def recovery_boundaries(cli, grammars):
                 accepted += 1
     assert accepted == (384 + 256 + 32 + 256 + 256 + 64 + 256 + 128 + 320 + 256
                         + 384 + 320 + 352 + 448 + 432 + 432 + 384 + 384 + 512 + 384
-                        + 384 + 256 + 320 + 256 + 256 + 384 + 256 + 256 + 384)
+                        + 384 + 256 + 320 + 256 + 256 + 384 + 256 + 256 + 384
+                        + 256 + 384 + 256)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
