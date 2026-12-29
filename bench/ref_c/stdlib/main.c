@@ -211,5 +211,6 @@ int main(void) {
     bench_alarms();
     bench_names();
     bench_addresses();
+    bench_prefixes();
     return fflush(stdout) != 0;
 }

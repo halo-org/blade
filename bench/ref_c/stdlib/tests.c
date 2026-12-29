@@ -24,6 +24,7 @@
 #include "alarms.h"
 #include "names.h"
 #include "addresses.h"
+#include "prefixes.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -737,6 +738,22 @@ static void addresses_cases(void) {
           "invalid URI components");
 }
 
+static void prefixes_cases(void) {
+    struct prefix_index t = {0};
+    struct address a, ip;
+    check(parse_network("192.0.2.81/25", &a) && a.lo == 0xc0000200 &&
+          !parse_network("192.0.2.81/025", &ip), "strict dotted CIDR");
+    check(prefix_put(&t, a, 9) && parse_network("0.0.0.0/0", &a) && prefix_put(&t, a, 1) &&
+          parse_network("192.0.2.127/32", &ip) && prefix_best(&t, ip).value == 9,
+          "longest match beats later default");
+    ++ip.lo;
+    check(prefix_best(&t, ip).value == 1 && parse_network("::ffff:192.0.2.128/128", &ip) &&
+          !prefix_best(&t, ip).network.family, "trie separates mapped addresses");
+    check(parse_network("::/0", &a) && prefix_put(&t, a, 3) && prefix_put(&t, a, 0) &&
+          t.count == 3 && prefix_best(&t, ip).network.family == 6 && !prefix_best(&t, ip).value,
+          "zero-valued IPv6 default remains present");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -776,4 +793,5 @@ void test_kernels(void) {
     alarms_cases();
     names_cases();
     addresses_cases();
+    prefixes_cases();
 }
