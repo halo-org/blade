@@ -76,17 +76,27 @@ static void exercise(uint32_t n, uint64_t *seed) {
 }
 
 /* Keep the generator separate from the slice the sort overwrites. */
-static void permutations(uint64_t keys[7], unsigned pos) {
-    if (pos == 7) {
-        memcpy(data + 1, keys, 7 * sizeof *keys);
-        compare_range(7);
+static void permutations(uint64_t *keys, unsigned pos, unsigned n) {
+    if (pos == n) {
+        if (n == 7) {
+            memcpy(data + 1, keys, n * sizeof *keys);
+            compare_range(n);
+        } else {
+            /* Both sorts partition at width 21. Place the eight keys at
+               the pivot samples and their neighbors among equal keys. */
+            const unsigned slots[] = {0, 1, 5, 9, 10, 11, 15, 20};
+            check(n == 8, "pivot sample count");
+            for (unsigned j = 1; j <= 21; ++j) data[j] = INT64_MAX;
+            for (unsigned j = 0; j < n; ++j) data[slots[j] + 1] = keys[j];
+            compare_range(21);
+        }
         return;
     }
-    for (unsigned i = pos; i < 7; ++i) {
+    for (unsigned i = pos; i < n; ++i) {
         uint64_t saved = keys[pos];
         keys[pos] = keys[i];
         keys[i] = saved;
-        permutations(keys, pos + 1);
+        permutations(keys, pos + 1, n);
         keys[i] = keys[pos];
         keys[pos] = saved;
     }
@@ -119,7 +129,7 @@ int main(int argc, char **argv) {
     for (uint32_t n = 4094; n <= 4095; ++n) exercise(n, &seed);
     uint64_t edges[] = {0, 1, UINT32_MAX, UINT64_C(1) << 32,
                         INT64_MAX, UINT64_C(1) << 63, UINT64_MAX};
-    permutations(edges, 0);
+    permutations(edges, 0, 7);
     /* Every ternary word of length seven. Equal low halves expose any
        accidental truncation, including comparisons across the sign bit. */
     for (unsigned word = 0; word < 2187; ++word) {
@@ -130,5 +140,8 @@ int main(int argc, char **argv) {
     }
     cutoffs();
     landmarks();
+    uint64_t samples[] = {0, 1, UINT32_MAX, UINT64_C(1) << 32, INT64_MAX,
+                          UINT64_C(1) << 63, UINT64_MAX - 1, UINT64_MAX};
+    permutations(samples, 0, 8);
     finish_cases();
 }

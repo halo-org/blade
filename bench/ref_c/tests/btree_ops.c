@@ -228,6 +228,27 @@ static void exchange(unsigned n, unsigned rotation) {
     finish_trace();
 }
 
+/* At the first two split thresholds, make and fill a one-key hole at
+   every slot. Check both neighbors before reinserting the missing key. */
+static void holes(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t base = INT32_MAX - n / 2;
+    for (unsigned i = 0; i < n; ++i) command(add, base + i, 0);
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned slot = reverse ? n - 1 - i : i;
+        uint32_t key = base + slot;
+        command(drop, key, key);
+        command(probe, key - 1, slot ? key - 1 : 0);
+        command(probe, key + 1, slot + 1 < n ? key + 1 : 0);
+        int height = 0;
+        check(validate(root, base - 1, base + n, 1, &height) == n - 1, "hole count");
+        command(add, key, 0);
+    }
+    for (unsigned i = n; i; --i) command(drop, base + i - 1, base + i - 1);
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -267,5 +288,9 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i)
         for (unsigned rotation = 0; rotation < 8; ++rotation)
             exchange(domains[i], rotation);
+    for (unsigned n = max; n <= 2 * max + 1; ++n) {
+        holes(n, 0);
+        holes(n, 1);
+    }
     finish_cases();
 }
