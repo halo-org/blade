@@ -3,8 +3,10 @@
 from pathlib import Path
 import re
 import resource
+from select import select
 import signal
 from statistics import median
+from subprocess import PIPE, Popen
 import sys
 from time import perf_counter_ns
 
@@ -183,6 +185,35 @@ def stream_boundaries(exe):
     print(f'hex_stream_pairs={cases}')
 
 
+def interactive_stream(exe):
+    # Unlike subprocess.run with one input buffer, a round trip forces
+    # the seed to flush on a short read before it can see the next byte.
+    # Each chunk ends inside a comment with a pending high nibble.
+    endings = [(b'\rD', b'\x0d', 0), (b'', b'', 1),
+               (b'\nD2#tail', b'\x0d', 1), (b'\nDFf!00', b'\x0d\xff', 1)]
+    ignored = b'\xff\0#;!' * 512
+    for tail, output, status in endings:
+        with Popen([exe], stdin=PIPE, stdout=PIPE, stderr=PIPE, bufsize=0) as proc:
+            def exchange(data, expected):
+                assert proc.stdin.write(data) == len(data)
+                assert select([proc.stdout], [], [], 5)[0], 'no output before next read'
+                assert proc.stdout.read(1) == expected
+
+            try:
+                exchange(b'a50#', b'\xa5')
+                for byte in range(256):
+                    junk = ignored[:(1 << (byte % 12)) - 1]
+                    end = (b'\n', b'\r', b'\r\n')[byte % 3]
+                    digits = f'{byte & 15:x}{((byte + 1) & 255) >> 4:X}'.encode()
+                    marker = b';' if byte % 2 else b'#'
+                    exchange(junk + end + digits + marker, bytes([byte]))
+                assert proc.communicate(tail, timeout=5) == (output, b'')
+                assert proc.returncode == status
+            finally:
+                proc.kill()
+    print(f'hex_stream_roundtrips={len(endings) * 257}')
+
+
 def verify(exe):
     check(exe, SOURCE.read_bytes(), exe.read_bytes())
     print("self_host_exact_match=1")
@@ -215,6 +246,7 @@ def verify(exe):
     check(exe, b"A0" * BLOCK + b"Z", b"\xa0" * BLOCK, 1)
     check(exe, b"ff" * BLOCK + b"#" * BLOCK, b"\xff" * BLOCK)
     stream_boundaries(exe)
+    interactive_stream(exe)
     io_errors(exe, b'ff')
 
     # At a partial write the kernel clips the output and the retry fails.
