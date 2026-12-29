@@ -86,6 +86,8 @@
 #include "jobpaths.h"
 #include "rimwalk.h"
 #include "bagvalues.h"
+#include "rectcover.h"
+#include "skyline.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1342,6 +1344,20 @@ static void bagvalues_cases(void) {
           "no item fits");
 }
 
+static void rectcover_cases(void) {
+    check(rectcover_sample(1, 1, 1, 1) == UINT64_C(0x8c3113c693f4a2fe),
+          "single cell");
+    check(rectcover_sample(1, 15, 1, 13) == UINT64_C(0xa9137621c9a5f62a),
+          "clipped at right edge");
+}
+
+static void skyline_cases(void) {
+    check(skyline_sample(1, 0, 1, 1) == UINT64_C(0x000365000002e176),
+          "single bar");
+    check(skyline_sample(1, 21, 61, 1) == UINT64_C(0xf175256b488d614e),
+          "level roof");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1445,4 +1461,6 @@ void test_kernels(void) {
     jobpaths_cases();
     rimwalk_cases();
     bagvalues_cases();
+    rectcover_cases();
+    skyline_cases();
 }

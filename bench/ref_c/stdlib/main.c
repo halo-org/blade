@@ -311,5 +311,7 @@ int main(void) {
     bench_jobpaths();
     bench_rimwalk();
     bench_bagvalues();
+    bench_rectcover();
+    bench_skyline();
     return fflush(stdout) != 0;
 }
