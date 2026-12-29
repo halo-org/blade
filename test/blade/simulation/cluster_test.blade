@@ -153,6 +153,178 @@
 
     (return unit))
 
+  (fn barrier ((r (ref Replica))) unit
+    (uses (write r))
+    (bounds (stack 512) (steps 8192))
+
+    (let before (raft-status r))
+    (raft-restart r)
+    (let after (raft-status r))
+    (assert (== after.role Follower))
+    (assert (and (== before.vote after.vote) (== before.term after.term)))
+    (assert (and (== before.used after.used) (== before.commit after.commit)))
+    (return unit))
+
+  (fn capture
+    ((r (ref Replica))
+      (role u64)
+      (term u64)
+      (used u64)
+      (commit u64)
+      (frame (mut-slice u8))) unit
+    (uses (read r) (write frame))
+    (bounds (stack 512) (steps 8192))
+
+    (let now (raft-status r))
+    (assert (and (== now.role role) (== now.term term)))
+    (assert (and (== now.used used) (== now.commit commit)))
+    (set! (at frame 0) now.id)
+    (set! (at frame 1) now.term)
+    (set! (at frame 2) now.role)
+    (set! (at frame 3) now.vote)
+    (set! (at frame 4) now.used)
+    (set! (at frame 5) now.commit)
+    (return unit))
+
+  (fn replicate
+    ((leader (ref Replica)) (peer (ref Replica)) (round u64) (restart u64) (prior u64))
+    unit
+    (uses (write leader peer))
+    (bounds (stack 2048) (steps 1048576))
+
+    (let remote (raft-status peer))
+    (for i 0 (+ round 1)
+      (let record (raft-send leader remote.id))
+      (assert (and (== record.kind AppendEntries) (== record.index i)))
+      (when (== i restart) (barrier peer))
+      (let held (raft-receive peer record))
+      (let repeat (raft-receive peer record))
+      (assert (and (== held.ok 1) (== held.index (+ i 1))))
+      (assert (and (== repeat.ok 1) (== repeat.index held.index)))
+      (let before (raft-status leader))
+      (assert (== before.commit prior))
+      (let _ (raft-receive leader repeat))
+      (let _ (raft-receive leader held))
+      (let after (raft-status leader))
+      (assert (== after.commit (select (== i round) (+ round 1) prior))))
+
+    (let heartbeat (raft-send leader remote.id))
+    (assert (and (== heartbeat.index (+ round 1)) (== heartbeat.stamp 0)))
+    (let ack (raft-receive peer heartbeat))
+    (assert (== ack.ok 1))
+    (let _ (raft-receive leader ack))
+    (return unit))
+
+  (fn epoch
+    ((isolated (ref Replica))
+      (next (ref Replica))
+      (peer (ref Replica))
+      (round u64)
+      (mask u64)
+      (frame (mut-slice u8))) unit
+    (uses (write isolated next peer frame))
+    (bounds (stack 8192) (steps 8388608))
+
+    (let initial (raft-status isolated))
+    (let voter (raft-status peer))
+    (let depth (+ round 1))
+    (assert (raft-propose isolated (+ 200 round)))
+    (let orphan (raft-send isolated voter.id))
+    (assert (and (== orphan.stamp initial.term) (== orphan.value (+ 200 round))))
+    (assert (raft-timeout next))
+    (let request (raft-send next voter.id))
+    (let delayed (raft-receive peer request))
+    (assert (== delayed.ok 1))
+    (let retry (& 1 (>> mask round)))
+    (let term (+ initial.term 1 retry))
+    (when (== retry 1)
+      (barrier next)
+      (assert (raft-timeout next))
+      (let _ (raft-receive next delayed))
+      (let pending (raft-status next))
+      (assert (and (== pending.role Candidate) (== pending.term term))))
+    (let signed (raft-receive peer (raft-send next voter.id)))
+    (assert (and (== signed.ok 1) (== signed.term term)))
+    (when (!= (& mask 4) 0) (barrier peer))
+    (let reject (raft-receive peer orphan))
+    (assert (and (== reject.ok 0) (== reject.term term)))
+    (let _ (raft-receive next signed))
+    (let _ (raft-receive next delayed))
+    (assert (raft-propose next (+ 100 round)))
+    (capture isolated Leader initial.term depth round (window frame 0 6))
+    (capture next Leader term depth round (window frame 6 6))
+    (replicate next peer round (% mask (+ depth 1)) round)
+    (capture isolated Leader initial.term depth round (window frame 12 6))
+    (capture peer Follower term depth depth (window frame 18 6))
+    (when (!= (& mask 8) 0) (barrier isolated))
+    (let _ (raft-receive isolated reject))
+    (assert (not (raft-propose isolated 255)))
+    (replicate next isolated round (% (>> mask 3) (+ depth 1)) depth)
+    (let late (raft-receive peer orphan))
+    (assert (and (== late.ok 0) (== late.term term)))
+    (let _ (raft-receive isolated late))
+    (capture isolated Follower term depth depth (window frame 24 6))
+    (capture next Leader term depth depth (window frame 30 6))
+    (let (mut expected) (type u64 1))
+    (for i 0 depth
+      (set! expected (+ expected 1 (& 1 (>> mask i))))
+      (let a (raft-entry isolated i))
+      (let b (raft-entry next i))
+      (let c (raft-entry peer i))
+      (assert (and (== a.term expected) (== b.term expected) (== c.term expected)))
+      (assert (and (== a.value (+ 100 i)) (== b.value a.value) (== c.value a.value))))
+
+    (return unit))
+
+  (fn epochs ((first u64) (second u64) (mask u64) (trace (mut-slice u8))) unit
+    (uses (write trace))
+    (bounds (stack 16384) (steps 268435456))
+
+    (let (mut la) (type (array Entry 8)))
+    (let (mut lb) (type (array Entry 8)))
+    (let (mut lc) (type (array Entry 8)))
+    (let (mut ma) (type (array u64 3)))
+    (let (mut mb) (type (array u64 3)))
+    (let (mut mc) (type (array u64 3)))
+    (let third (- 6 (+ first second)))
+    (let (mut a) (type Replica (raft-init first la ma)))
+    (let (mut b) (type Replica (raft-init second lb mb)))
+    (let (mut c) (type Replica (raft-init third lc mc)))
+    (assert (raft-timeout (ref a)))
+    (let vote (raft-receive (ref b) (raft-send (ref a) second)))
+    (let _ (raft-receive (ref a) vote))
+    (let ack (raft-receive (ref c) (raft-send (ref a) third)))
+    (let _ (raft-receive (ref a) ack))
+    (for round 0 8
+      (let frame (window trace (* round 36) 36))
+      (cond
+        (on (== (% round 3) 0) (body (epoch (ref a) (ref b) (ref c) round mask frame)))
+        (on (== (% round 3) 1) (body (epoch (ref b) (ref c) (ref a) round mask frame)))
+        (body
+          (epoch (ref c) (ref a) (ref b) round mask frame))))
+
+    (return unit))
+
+  (fn epoch-census () unit
+    (uses linux)
+    (bounds (stack 32768) (steps 2199023255552))
+
+    (let (mut first) (type (array u8 288)))
+    (let (mut again) (type (array u8 288)))
+    (let (mut hash) (type u64 0))
+    (for a 1 4
+      (for b 1 4
+        (when (!= a b)
+          (for mask 0 256
+            (epochs a b mask first)
+            (epochs a b mask again)
+            (assert (same first again))
+            (for i 0 288
+              (set! hash (+ (* hash 65599) (at first i))))))))
+
+    (assert (== hash 2819336777813178368))
+    (return unit))
+
   (fn spread-seeds ((trace (mut-slice u8))) unit
     (uses linux (write trace))
     (bounds (stack 212992) (steps 9223372036854775808))
@@ -187,6 +359,7 @@
       (return (u64 (!= (at trace 0) 0))))
     (asymmetric-partition)
     (partitions)
+    (epoch-census)
     (spread-seeds trace)
     (let (mut covered) (type (array bool 256)))
     (let (mut total) (type u64 0))
