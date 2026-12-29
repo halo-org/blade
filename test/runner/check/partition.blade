@@ -198,10 +198,12 @@
         "(or (and (or (< i cut) (>= i 21)) (== m.sender two.id) (== m.target one.id)) (and (>= i cut) (< i (+ cut 5)) (== m.sender one.id) (== m.target two.id)) (and (>= i (+ down 3)) (< i (+ down 8)) (== m.sender two.id) (== m.target three.id)) (and (>= i 18) (< i 22) (== m.sender three.id) (== m.target two.id)))")
       (let overlapping
         "(or (and (or (< i cut) (and (>= i down) (< i (+ down 4)))) (== m.target one.id)) (and (>= i (+ down 2)) (< i (+ down 8)) (== m.sender one.id)) (and (>= i 14) (< i 19) (== m.sender three.id)) (and (>= i 19) (== m.target three.id)))")
+      (let staggered
+        "(or (and (< i (+ cut 2)) (== m.sender two.id) (== m.target one.id)) (and (>= i cut) (< i (+ down 6)) (== m.target three.id)) (and (>= i (+ down 4)) (< i 20) (== m.target two.id)) (and (>= i 18) (== m.sender three.id)) (and (>= i 21) (== m.target one.id)))")
       (let links (select (== index 3) isolate reverse))
-      (set! data
-        (changed data first
-          (select (== index 6) overlapping (select (== index 5) rotating links)))))
+      (let rotation
+        (select (== index 6) overlapping (select (== index 5) rotating links)))
+      (set! data (changed data first (select (== index 7) staggered rotation))))
     (when (>= index 2)
       (let grant
         "(let one (raft-status a)) (let held (deliver t a (raft-send c one.id)))")
@@ -209,7 +211,12 @@
         "(exchange t b a) (let _ (deliver t a delayed)) (let _ (deliver t a late)) (let _ (deliver t c held)) (let _ (deliver t c held))")
       (let delay (select (>= index 4) (args "(restart t a)" retry) retry))
       (let replay (select (== index 6) (args delay "(let _ (deliver t a late))") delay))
-      (set! data (changed data "(exchange t c a)" (args grant replay))))
+      (let stale
+        (args "(restart t a) (let _ (deliver t a late))"
+          (args retry "(let _ (deliver t c orphan))")))
+      (set! data
+        (changed data "(exchange t c a)"
+          (args grant (select (== index 7) stale replay)))))
     (store s "@/scenario.blade" data)
     (let inputs (changed sources-cluster file "@/scenario.blade"))
     (when (< index 5) (return (compile-pair s inputs driver)))
@@ -220,17 +227,20 @@
     (store s "@/batch.blade" (changed (load driver) single batch))
     (compile-pair s inputs "@/batch.blade"))
 
-  (fn rotating-partitions ((s (ref Launch)) (overlap bool)) u64
+  (fn rotating-partitions ((s (ref Launch)) (index u64)) u64
     (uses linux (write s))
     (bounds (stack 393216) (heap 536870912) (steps 18446744073709551615))
 
-    (scenario s (select overlap 6 5))
+    (scenario s index)
+    (let staggered (== index 7))
+    (let overlap (== index 6))
+    (let first (select staggered 8192 (select overlap 49152 34816)))
     (let (mut events) (type u64 0))
     (let (mut digest) (type u64 0))
     (let (mut cuts) (type (array u64 3)))
     (let (mut count) (type u64 0))
-    (for group 0 (select overlap 512 384)
-      (let base (+ (select overlap 49152 34816) (* group 32)))
+    (for group 0 (select (== index 5) 384 512)
+      (let base (+ first (* group 32)))
       (let batch (witness s (digits-of base) 0))
       (let (mut pos) (type u64 0))
       (for offset 0 32
@@ -246,6 +256,14 @@
 
       (need (== pos (len batch)) "partition batch framing"))
 
+    (when staggered
+      (need
+        (and (== (at cuts 0) 146019) (== (at cuts 1) 153941) (== (at cuts 2) 106514))
+        "staggered link faults")
+      (need
+        (and (== events 16367548) (== digest 15335150523656822769))
+        "staggered handoff history")
+      (return count))
     (when overlap
       (need
         (and (== (at cuts 0) 136027) (== (at cuts 1) 62609) (== (at cuts 2) 56627))
@@ -316,8 +334,9 @@
     (count-field "partition_seeds="
       (+ prior
         (campaigns s (ref cases))
-        (rotating-partitions s false)
-        (rotating-partitions s true)))
+        (rotating-partitions s 5)
+        (rotating-partitions s 6)
+        (rotating-partitions s 7)))
     (let (mut count) (type u64 0))
     (while (> (len cases.data) 0)
       (decreases (len cases.data))
