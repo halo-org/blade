@@ -285,5 +285,7 @@ int main(void) {
     bench_hexfields();
     bench_utfstrides();
     bench_configout();
+    bench_byteorder();
+    bench_signedcuts();
     return fflush(stdout) != 0;
 }
