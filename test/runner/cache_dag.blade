@@ -587,6 +587,18 @@
     (report-counts "session_matches" state.matches false)
     (return (report-counts "session_errors" state.failures false)))
 
+  (fn inspect-fan ((s (ref Launch)) (profile u64) (deps (slice u8))) unit
+    (uses linux (write s) (read deps))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (inspect-record s "SeedA" profile "")
+    (inspect-record s "SeedB" profile "")
+    (inspect-record s "West" profile "SeedA")
+    (inspect-record s "East" profile "SeedB")
+    (inspect-record s "Common" profile deps)
+    (inspect-record s "Near" profile "West Common")
+    (inspect-record s "Far" profile "East Common"))
+
   (fn overlap-image
     ((s (ref Launch)) (run (ref Run)) (value u64) (misses (slice u8)) (deps (slice u8)))
     unit
@@ -594,13 +606,7 @@
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
     (image s run value misses)
-    (inspect-record s "SeedA" run.profile "")
-    (inspect-record s "SeedB" run.profile "")
-    (inspect-record s "West" run.profile "SeedA")
-    (inspect-record s "East" run.profile "SeedB")
-    (inspect-record s "Common" run.profile deps)
-    (inspect-record s "Near" run.profile "West Common")
-    (inspect-record s "Far" run.profile "East Common")
+    (inspect-fan s run.profile deps)
     (inspect-record s "Tower" run.profile "Near Far")
     (set! run.matches (+ run.matches 1)))
 
@@ -722,6 +728,104 @@
       (and (== (- run.matches start) 200) (== (- run.rejected errors) 100))
       "rerouted fan coverage"))
 
+  (fn ladder-image ((s (ref Launch)) (run (ref Run)) (status u64) (misses (slice u8)))
+    unit
+    (uses linux (write s run) (read misses))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (image s run status misses)
+    (inspect-fan s run.profile "SeedA SeedB")
+    (inspect-record s "Panel" run.profile "Near Far")
+    (inspect-record s "Shelf" run.profile "Far Near")
+    (inspect-record s "Spine" run.profile "Panel Shelf")
+    (inspect-record s "Badge" run.profile "Shelf Panel")
+    (inspect-record s "Crown" run.profile "Spine Badge")
+    (set! run.matches (+ run.matches 1)))
+
+  (fn ladder-records ((s (ref Launch)) (names (slice u8))) (slice u8)
+    (uses linux (read s names))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let (mut rows) (Cursor names))
+    (let (mut result-bytes) "")
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (let name (next-item (ref rows)))
+      (let iface (fetch s (cached-file name ".biface")))
+      (let proof (fetch s (cached-file name ".bproof")))
+      (set! result-bytes (join result-bytes (join iface proof))))
+
+    (return result-bytes))
+
+  (fn ladder ((s (ref Launch)) (run (ref Run))) unit
+    (uses linux (write s run))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (fixtures s "test/blade/cache/fan.sources")
+    (fixtures s "test/blade/cache/ladder.sources")
+    (let panel (fetch s "@/Panel"))
+    (let crown (fetch s "@/Crown"))
+    (let left (fetch s "@/SeedA.in"))
+    (let right (fetch s "@/SeedB.in"))
+    (let chain "Crown Spine Badge Panel Shelf Near Far Common")
+    (let forward (args chain "West East SeedA SeedB"))
+    (let reverse "SeedB SeedA East West Common Far Near Shelf Panel Badge Spine Crown")
+    (let start run.matches)
+    (let errors run.rejected)
+    (for profile 0 4
+      (set! run.profile profile)
+      (let (mut revisions) (Cursor "0 1 3 2 1 2 0 3"))
+      (let (mut previous) (type u64 3))
+      (for i 0 8
+        (let mask (decimal (next-item (ref revisions))))
+        (let delta (^ previous mask))
+        (let a (+ 1 (& mask 1)))
+        (let b (+ 3 (& mask 2)))
+        (let status (* 4 (+ (* 4 a) (* 6 b))))
+        (let misses
+          (select
+            (== delta 3) forward
+            (args chain (select (== delta 1) "West SeedA" "East SeedB"))))
+        (let first (== (& i 1) 0))
+        (set! run.dev-driver first)
+        (ordered run (select first forward reverse))
+        (let seed-a (formatted left (digits-of a)))
+        (let seed-b (formatted right (digits-of b)))
+        (store s "@/SeedA" seed-a)
+        (store s "@/SeedB" seed-b)
+        (ladder-image s run status misses)
+        (let records (ladder-records s forward))
+        (for edit 0 4
+          (cond
+            (on (== edit 0) (body (store s "@/SeedA" (formatted left "4"))))
+            (on (== edit 1) (body (store s "@/Panel" (changed panel "255" "0"))))
+            (on (== edit 2)
+              (body
+                (store s "@/Crown" (changed crown "255" (digits-of (- status 1))))))
+            (body
+              (store s "@/SeedB" (formatted right (digits-of (- 8 b))))
+              (store s "@/Crown" (changed crown "255" "0"))))
+          (invalid s run
+            (select
+              (== edit 0) "requires west"
+              (select (== edit 1) "requires panel" "requires main")))
+          (need (same records (ladder-records s forward)) "partial ladder publication")
+          (store s "@/SeedA" seed-a)
+          (store s "@/SeedB" seed-b)
+          (store s "@/Panel" panel)
+          (store s "@/Crown" crown)
+          (set! run.dev-driver (not run.dev-driver))
+          (ordered run (select run.dev-driver forward reverse))
+          (ladder-image s run status "")
+          (need
+            (same records (ladder-records s forward)) "changed ladder after recovery"))
+
+        (set! previous mask)))
+
+    (need
+      (and (== (- run.matches start) 160) (== (- run.rejected errors) 128))
+      "ladder coverage"))
+
   (fn run-cache_dag ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -740,6 +844,7 @@
       "incomplete cache DAG")
     (overlapping s (ref state))
     (reroute s (ref state))
+    (ladder s (ref state))
     (stress-session s)
     (report-counts "dag_matches" state.matches false)
     (report-counts "dag_vc_controls" state.rejected false)
