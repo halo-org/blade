@@ -19,9 +19,12 @@ enum X86Result { STEP, HALT, PAGE_FAULT, GENERAL_PROTECTION, INVALID, DIVIDE_ERR
 enum X86Op {
     MOV, MOVZX, MOVSX, LEA, ADD, OR, ADC, SBB, AND, SUB, XOR, CMP, TEST,
     NOT, NEG, MUL, IMUL, DIV, IDIV, ROL, ROR, SHL, SHR, SAR, SETCC, CMOVCC,
-    JMP, JCC, CALL, RET, PUSH, POP, SYSCALL, NOP, INC, DEC, BT, CMPS, LEAVE,
-    MOVSB, STOSB, XCHG, CDQ, BSF, POPCNT, BSWAP, SHLX, SHRX, SARX,
-    MOVDQU, PADDD, PADDQ, PXOR, PAND, POR, PCMPEQB, PMOVMSKB,
+    JMP, JCC, CALL, RET, PUSH, POP, SYSCALL, NOP, INC, DEC, BT, LEAVE,
+    XCHG, CDQ, BSF, POPCNT, BSWAP, SHLX, SHRX, SARX,
+    BTS, STC, CPUID, XGETBV,
+    CMPS, SCASB, MOVSB, STOSB, MOVSQ, STOSQ, LODSB,
+    MOVDQU, MOVDQA, PSHUFB, PALIGNR, PBLENDW, ADDSS, DIVSS, CVTSI2SS,
+    SHA256MSG1, SHA256MSG2, SHA256RNDS2, PADDD, PADDQ, PXOR, PAND, POR, PCMPEQB, PMOVMSKB,
     VMOVDQU, VPADDD, VPADDQ, VPXOR, VPAND, VPOR, VPCMPEQB, VPMOVMSKB,
     ADDPS, MULPS, VADDPS, VMULPS,
     MOVD, VMOVD, PMADDWD, VPMADDWD, PSHUFD, VPSHUFD, VPMULLD, VEXTRACTI128,
@@ -71,14 +74,30 @@ typedef struct {
     size_t size;
     uint8_t *memory, *permissions;      /* Caller-owned, one tag per 4 KiB. */
     Linux os;
+    /* Inject the boot feature probes. No host CPU access in the model.
+       Leaves 0, 1 and 7.0 use EAX, EBX, ECX, EDX order. */
+    uint32_t cpuid[8][4];
+    uint64_t xcr0;
 } X86;
 
 /* base, size and heap must be page-aligned. All pages start unmapped. */
 int x86_init(X86 *x, uint64_t base, size_t size, uint8_t *memory,
              uint8_t *permissions, uint64_t heap);
 void *x86_ptr(X86 *x, uint64_t address, size_t bytes, unsigned access);
+typedef struct {
+    enum X86Op op;
+    unsigned length, bits, cc;
+    unsigned modrm, sib; /* Zero if absent, otherwise byte plus one. */
+    unsigned rex;       /* Includes the extension bits from VEX or EVEX. */
+    int relative;       /* A direct relative branch or call. */
+    uint64_t displacement; /* Sign-extended and scaled, without base or index. */
+} Instruction;
+
+/* Read one instruction, never executing it or fetching beyond the span. */
+enum X86Result x86_decode(const uint8_t *p, unsigned n, Instruction *result);
 enum X86Result x86_step(X86 *x, enum X86Op *executed);
 enum X86Result x86_syscall(X86 *x);
 uint32_t binary32(uint32_t a, uint32_t b, int multiply, uint32_t *mxcsr);
-
+uint32_t div32(uint32_t a, uint32_t b, uint32_t *mxcsr);
+uint32_t signed_to_float(uint64_t a, uint32_t *mxcsr);
 #endif

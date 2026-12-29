@@ -848,13 +848,27 @@ static void fetch_edges(void)
         {VMOVDQU64,7,{0x62,0xf1,0xfe,0x48,0x6f,0x56,0xff}},
         {VPCMPUQ,7,{0x62,0xf3,0xe5,0x4b,0x1e,0xc8,1}},
         {VPCOMPRESSQ,6,{0x62,0xf2,0xfd,0x49,0x8b,0x0f}},
-        {SHLX,5,{0xc4,0x42,0xa9,0xf7,0xfd}}, {MOVSB,2,{0xf3,0xa4}}
+        {SHLX,5,{0xc4,0x42,0xa9,0xf7,0xfd}}, {MOVSB,2,{0xf3,0xa4}},
+        {MOVSQ,3,{0xf3,0x48,0xa5}}, {STOSQ,3,{0xf3,0x48,0xab}}, {LODSB,1,{0xac}},
+        {SCASB,2,{0xf2,0xae}}, {BTS,5,{0x48,0x0f,0xba,0x2f,63}}, {STC,1,{0xf9}},
+        {CPUID,2,{0x0f,0xa2}}, {XGETBV,3,{0x0f,0x01,0xd0}}, {XCHG,2,{0x49,0x90}},
+        {MOVDQA,4,{0x66,0x0f,0x6f,7}}, {PSHUFB,5,{0x66,0x0f,0x38,0,7}},
+        {PBLENDW,6,{0x66,0x0f,0x3a,14,7,0xaa}}, {PALIGNR,6,{0x66,0x0f,0x3a,15,7,4}},
+        {SHA256MSG1,4,{0x0f,0x38,0xcc,7}}, {SHA256MSG2,4,{0x0f,0x38,0xcd,7}},
+        {SHA256RNDS2,4,{0x0f,0x38,0xcb,7}}, {CVTSI2SS,5,{0xf3,0x48,0x0f,0x2a,7}},
+        {ADDSS,4,{0xf3,0x0f,0x58,7}}, {DIVSS,4,{0xf3,0x0f,0x5e,7}}
     };
     for (unsigned i = 0; i < sizeof forms / sizeof *forms; ++i) {
         reset();
         r[RDI] = r[RBP] = DATA;
         r[RSI] = DATA + 64;
         r[RCX] = 1;
+        if (forms[i].op == CPUID) r[RAX] = 1;
+        if (forms[i].op == XGETBV) {
+            r[RCX] = 0;
+            x.cpuid[1][2] = 1u << 27;
+        }
+        x.cpu.mxcsr = 0x1f80;
         unsigned n = forms[i].n;
         boundary(forms[i].bytes, n);
         memcpy(mem + PAGE - n, forms[i].bytes, n);
@@ -893,6 +907,111 @@ static void unsupported(void)
     }
 }
 
+/* Cross all SIB bytes with each ModRM displacement width and independent
+   REX.B/X extensions. Index 4 disappears only when X is clear. Base 5
+   disappears only for mod=00, even when B is set. */
+static void sib_matrix(void)
+{
+    for (unsigned ext = 0; ext < 4; ++ext)
+    for (unsigned mod = 0; mod < 3; ++mod)
+    for (unsigned sib = 0; sib < 256; ++sib) {
+        uint8_t raw[8] = {0x48 | ext,0x8d,4 | (mod << 6),sib,0x81,0xff,0xff,0x80};
+        unsigned base = (sib & 7) + 8 * (ext & 1);
+        unsigned index = ((sib / 8) & 7) + 4 * (ext & 2);
+        int absolute = !mod && (sib & 7) == 5;
+        unsigned displacement = absolute || mod == 2 ? 4 : mod;
+        reset();
+        Cpu want = x.cpu;
+        uint64_t address = absolute ? 0 : r[base];
+        if (index != RSP) address += r[index] * (1u << (sib / 64));
+        if (displacement == 1) address -= 127;
+        if (displacement == 4) address -= 0x7f00007f;
+        want.gpr[RAX] = address;
+        one(raw, 4 + displacement, LEA, want);
+        Instruction ins;
+        assert(x86_decode(raw, 4 + displacement, &ins) == STEP);
+        assert(ins.modrm == (unsigned)raw[2] + 1 && ins.sib == sib + 1 && ins.bits == 64);
+        assert(ins.rex == raw[0] && ins.length == 4 + displacement && !ins.relative);
+        int64_t disp = displacement == 4 ? -0x7f00007f : displacement ? -127 : 0;
+        assert(ins.displacement == (uint64_t)disp);
+    }
+}
+
+/* Keep fixed SHA-NI results on hosts that cannot execute these forms.
+   Each record is a single instruction with XMM1=0..3, XMM2=4..7 and
+   the implicit XMM0=8..11. All upper lanes must be preserved. */
+static void legacy_vectors(void)
+{
+    static const struct {
+        uint8_t opcode;
+        enum X86Op op;
+        uint32_t lanes[4];
+    } cases[] = {
+        {0xcc,SHA256MSG1,{0x02004000,0x04008001,0x0600c002,0x08010003}},
+        {0xcd,SHA256MSG2,{0x0003c000,0x00036001,0x980000f3,0xdc00a0dc}},
+        {0xcb,SHA256RNDS2,{0x14a0028e,0x39915311,0xd4d81e94,0xdb7c454a}}
+    };
+    for (unsigned k = 0; k < sizeof cases / sizeof *cases; ++k) {
+        reset();
+        for (unsigned i = 0; i < 4; ++i) {
+            x.cpu.ymm[1].d[i] = i;
+            x.cpu.ymm[2].d[i] = i + 4;
+            x.cpu.ymm[0].d[i] = i + 8;
+        }
+        uint8_t raw[] = {0x0f, 0x38, cases[k].opcode, 0xca};
+        Cpu want = x.cpu;
+        memcpy(want.ymm[1].d, cases[k].lanes, sizeof cases[k].lanes);
+        one(raw, sizeof raw, cases[k].op, want);
+    }
+}
+
+static void invalid_form(const uint8_t *bytes, unsigned n)
+{
+    reset();
+    Cpu want = x.cpu;
+    Instruction ins;
+    assert(x86_decode(bytes, n, &ins) == INVALID);
+    memcpy(mem + PC - BASE, bytes, n);
+    enum X86Op op = OP_COUNT;
+    assert(x86_step(&x, &op) == INVALID && op == OP_COUNT && same_state(&want));
+    assert(x.cpu.rip == PC && x.cpu.rflags == want.rflags && x.defined == STATUS);
+    ++controls;
+}
+
+/* Test reserved and out-of-subset forms only in the closed model. A
+   rejection here does not imply an architectural invalid-opcode fault. */
+static void reserved_forms(void)
+{
+    static const uint8_t system[][4] = {
+        {0xf4}, {0xfa}, {0xfb}, {0xec}, {0xef}, {0xcf}, {0x0f,0x07},
+        {0x0f,0x20,0xc0}, {0x0f,0x22,0xd8}, {0x0f,0x30}, {0x0f,0x32},
+        {0x0f,0x34}, {0x0f,0x35}, {0x0f,0x01,0xd1}, {0x0f,0x01,0xf8},
+        {0x0f,0x01,0xc1}, {0x0f,0x09}, {0x0f,0x08}, {0x0f,0x0b}
+    };
+    for (unsigned i = 0; i < sizeof system / sizeof *system; ++i)
+        invalid_form(system[i], sizeof system[i]);
+    for (unsigned i = 0; i < 256; ++i) {
+        uint8_t lock[] = {0xf0,i};
+        uint8_t group[12] = {0x48,0xc7,i};
+        uint8_t lea[] = {0x4f,0x8d,i};
+        uint8_t vex[] = {0xc4,i,0x7d,0xfe,0xc0};
+        uint8_t evex[] = {0x62,0xf1,0xfe,i,0x6f,0x0f};
+        invalid_form(lock, sizeof lock);
+        if (i & 56) invalid_form(group, sizeof group);
+        if (i >= 192) invalid_form(lea, sizeof lea);
+        if ((i & 31) != 1) invalid_form(vex, sizeof vex);
+        if (i != 0x48) invalid_form(evex, sizeof evex);
+    }
+    for (unsigned rex = 0x40; rex <= 0x4f; ++rex) {
+        uint8_t short_vex[] = {rex,0xc5,0xf8,0x77};
+        uint8_t long_vex[] = {rex,0xc4,0xe2,0x7d,0x00,0xc1};
+        uint8_t evex[] = {rex,0x62,0xf1,0xfe,0x48,0x6f,0x07};
+        invalid_form(short_vex, sizeof short_vex);
+        invalid_form(long_vex, sizeof long_vex);
+        invalid_form(evex, sizeof evex);
+    }
+}
+
 int main(void)
 {
     assert(x86_init(&x, BASE, sizeof mem, mem, pages, END));
@@ -914,6 +1033,9 @@ int main(void)
     tuples();
     fetch_edges();
     unsupported();
+    sib_matrix();
+    legacy_vectors();
+    reserved_forms();
     printf("verified_encodings=%u encoding_controls=%u\n", checks, controls);
     return 0;
 }

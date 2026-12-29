@@ -14,13 +14,14 @@ typedef struct {
 typedef struct {
     X86 *x;
     const uint8_t *fetch;
-    unsigned available;
-    unsigned length, rex, prefix, vex, vvvv, vector_bytes;
+    unsigned available, length;
+    Arg dst, src;
+    U extra;
     enum X86Result fault;
     enum X86Op op;
-    Arg dst, src;
-    unsigned bits, src_bits, cc, factors, tuple, mask, reverse;
-    U extra;
+    uint16_t modrm, sib;
+    uint8_t rex, prefix, vex, vvvv, vector_bytes;
+    uint8_t bits, src_bits, cc, factors, tuple, mask, reverse;
 } Decode;
 
 static U mask(unsigned w) { return UINT64_MAX >> (64 - w); }
@@ -35,7 +36,7 @@ static U take(Decode *d, unsigned count)
     if (d->length + count > 15) { d->fault = INVALID; return 0; }
     const uint8_t *p = d->length + count <= d->available
                      ? d->fetch + d->length
-                     : x86_ptr(d->x, d->x->cpu.rip + d->length, count, EXEC);
+                     : !d->x ? NULL : x86_ptr(d->x, d->x->cpu.rip + d->length, count, EXEC);
     if (!p) { d->fault = PAGE_FAULT; return 0; }
     d->length += count;
     U value = 0;
@@ -63,20 +64,24 @@ static Arg rfield(Decode *d, unsigned m)
 
 static Arg rm(Decode *d, unsigned m, unsigned bits)
 {
+    d->modrm = m + 1;
     unsigned mod = m >> 6, base = m & 7;
     unsigned ext = (d->rex & 1) << 3;
     if (mod == 3) return field(d, base | ext, bits);
     if (!mod && base == 5) return (Arg){REL, take_signed(d, 4)};
-    U *r = d->x->cpu.gpr, a = 0;
+    static const U zero[16];
+    const U *r = d->x ? d->x->cpu.gpr : zero;
+    U a = 0;
     if (base == 4) {
         unsigned sib = byte(d), index = ((sib >> 3) & 7) | ((d->rex & 2) << 2);
+        d->sib = sib + 1;
         if (index != RSP) a = r[index] << (sib >> 6);
         base = sib & 7;
         if (!mod && base == 5) return (Arg){MEM, a + take_signed(d, 4)};
     }
     base |= ext;
     a += r[base];
-    if (base == RSP && d->op == POP) a += bits / 8;
+    if (base == RSP && d->op == POP && d->x) a += bits / 8;
     if (mod == 1) a += take_signed(d, 1) * d->tuple;
     if (mod == 2) a += take_signed(d, 4);
     return (Arg){MEM, a};
@@ -224,6 +229,41 @@ static int extended(Decode *d, unsigned code)
     }
     switch (code) {
     case 0x05: d->op = SYSCALL; return 1;
+    case 0xa2: d->op = CPUID; return d->length == 2;
+    case 0x01:
+        if (d->length != 2 || byte(d) != 0xd0) return 0;
+        d->modrm = 0xd0 + 1;
+        d->op = XGETBV;
+        return 1;
+    case 0xba: {
+        unsigned m = byte(d);
+        if (((m >> 3) & 7) != 5) return 0;
+        d->op = BTS;
+        d->dst = rm(d, m, d->bits);
+        d->src = imm(byte(d));
+        return 1;
+    }
+    case 0x2a:
+        return d->prefix == 2 && pair(d, CVTSI2SS, 0);
+    case 0x58: case 0x5e:
+        if (d->prefix == 2) return pair(d, code == 0x58 ? ADDSS : DIVSS, 0);
+        return vector(d, code);
+    case 0x6f:
+        if (d->prefix == 1) return pair(d, MOVDQA, 0);
+        return vector(d, code);
+    case 0x38: {
+        unsigned op = byte(d);
+        if (op == 0x00) return d->prefix == 1 && pair(d, PSHUFB, 0);
+        if (d->prefix || op < 0xcb || op > 0xcd) return 0;
+        return pair(d, op == 0xcb ? SHA256RNDS2 : op == 0xcc ? SHA256MSG1 : SHA256MSG2, 0);
+    }
+    case 0x3a: {
+        unsigned op = byte(d);
+        if (d->prefix != 1 || (op != 14 && op != 15)) return 0;
+        pair(d, op == 14 ? PBLENDW : PALIGNR, 0);
+        d->extra = byte(d);
+        return 1;
+    }
     case 0xa3:
         /* Register bit strings wrap the offset. Memory BT would also
            change the effective address and is outside this subset. */
@@ -321,9 +361,22 @@ static int decode(Decode *d)
     }
     unsigned m, group;
     switch (code) {
+    case 0xf9: d->op = STC; return d->length == 1;
+    case 0xf2:
+        d->op = SCASB;
+        d->bits = 8;
+        return d->length == 1 && byte(d) == 0xae;
+    case 0xac:
+        d->op = LODSB;
+        d->bits = 8;
+        return d->length == 1;
     case 0xa4: case 0xaa:
         d->op = code == 0xa4 ? MOVSB : STOSB;
-        return d->prefix == 2 && d->length == 2;
+        d->bits = 8;
+        return (d->prefix == 2 && d->length == 2) || d->length == 1;
+    case 0xa5: case 0xab:
+        d->op = code == 0xa5 ? MOVSQ : STOSQ;
+        return d->rex == 0x48 && (d->length == 2 || (d->prefix == 2 && d->length == 3));
     case 0xa6: case 0xa7:
         /* Only the two exact REPE forms used by the bootstrap. */
         d->op = CMPS;
@@ -379,8 +432,10 @@ static int decode(Decode *d)
             d->dst = rm(d, m, stack);
         }
         return 1;
-    case 0x90: d->op = NOP; return !(d->rex & 1);
-    case 0x91: /* Accumulator exchange emitted by the cyclic-copy path. */
+    case 0x90:
+        if (!(d->rex & 1)) { d->op = NOP; return 1; }
+        /* fall through */
+    case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97:
         d->op = XCHG;
         d->dst = reg(RAX);
         d->src = reg(r);
@@ -413,7 +468,7 @@ static int decode(Decode *d)
     case 0xc9:
         d->op = LEAVE;
         d->bits = stack;
-        d->src = (Arg){MEM, d->x->cpu.gpr[RBP]};
+        d->src = (Arg){MEM, d->x ? d->x->cpu.gpr[RBP] : 0};
         d->dst = reg(RBP);
         return 1;
     case 0xc2: case 0xc3:
@@ -446,6 +501,20 @@ static int decode(Decode *d)
         return 1;
     default: return 0;
     }
+}
+
+enum X86Result x86_decode(const uint8_t *p, unsigned n, Instruction *result)
+{
+    Decode d = { .fetch = p, .available = n };
+    int valid = decode(&d);
+    if (d.fault) return d.fault;
+    if (!valid) return INVALID;
+    int rel = d.src.kind == REL && (d.op == JMP || d.op == JCC || d.op == CALL);
+    U disp = 0;
+    if (d.src.kind == MEM || d.src.kind == REL) disp = d.src.value;
+    if (d.dst.kind == MEM || d.dst.kind == REL) disp = d.dst.value;
+    *result = (Instruction){ d.op, d.length, d.bits, d.cc, d.modrm, d.sib, d.rex, rel, disp };
+    return STEP;
 }
 
 static U load(X86 *x, Arg a, unsigned w)
@@ -634,6 +703,40 @@ static enum X86Result split(Decode *d)
     return STEP;
 }
 
+static uint32_t rotate(uint32_t v, unsigned n)
+{
+    return (v >> n) | (v << (32 - n));
+}
+
+/* SHA-NI instruction semantics. Register lanes are numbered low to high.
+   RNDS2 reads both old operands and implicit XMM0 before writing back. */
+static Vector sha_op(enum X86Op op, Vector dst, Vector src, Vector implicit)
+{
+    if (op == SHA256MSG1 || op == SHA256MSG2) {
+        for (unsigned i = 0; i < 4; ++i) {
+            if (op == SHA256MSG1) {
+                uint32_t w = i == 3 ? src.d[0] : dst.d[i + 1];
+                dst.d[i] += rotate(w, 7) ^ rotate(w, 18) ^ (w >> 3);
+            } else {
+                uint32_t w = i < 2 ? src.d[i + 2] : dst.d[i - 2];
+                dst.d[i] += rotate(w, 17) ^ rotate(w, 19) ^ (w >> 10);
+            }
+        }
+        return dst;
+    }
+    uint32_t a = src.d[3], b = src.d[2], c = dst.d[3], d = dst.d[2];
+    uint32_t e = src.d[1], f = src.d[0], g = dst.d[1], h = dst.d[0];
+    for (unsigned i = 0; i < 2; ++i) {
+        uint32_t t = (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) +
+                     (g ^ (e & (f ^ g))) + h + implicit.d[i];
+        uint32_t u = (rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) +
+                     ((a & b) | ((a | b) & c));
+        h = g; g = f; f = e; e = d + t;
+        d = c; c = b; b = a; a = t + u;
+    }
+    return (Vector){ .d = {f, e, b, a} };
+}
+
 static enum X86Result simd(Decode *d)
 {
     X86 *x = d->x;
@@ -643,6 +746,21 @@ static enum X86Result simd(Decode *d)
     if (d->op == VZEROUPPER) {
         memset(cpu->upper, 0, sizeof cpu->upper);
         for (unsigned i = 0; i < 16; ++i) memset(cpu->ymm[i].b + 16, 0, 16);
+        return STEP;
+    }
+    if (d->op == ADDSS || d->op == DIVSS || d->op == CVTSI2SS) {
+        if ((cpu->mxcsr & ~63u) != 0x1f80) return UNSUPPORTED;
+        int convert = d->op == CVTSI2SS;
+        unsigned bits = convert ? d->bits : 32;
+        if (d->src.kind == MEM && !x86_ptr(x, d->src.value, bits / 8, READ)) return PAGE_FAULT;
+        uint32_t *lane0 = &cpu->ymm[d->dst.value].d[0];
+        if (convert) {
+            *lane0 = signed_to_float(sx(load(x, d->src, bits), bits), &cpu->mxcsr);
+        } else {
+            uint32_t b = d->src.kind == MEM ? load(x, d->src, 32) : cpu->ymm[d->src.value].d[0];
+            *lane0 = d->op == ADDSS ? binary32(*lane0, b, 0, &cpu->mxcsr)
+                                   : div32(*lane0, b, &cpu->mxcsr);
+        }
         return STEP;
     }
     int movd = d->op == MOVD || d->op == VMOVD;
@@ -684,7 +802,7 @@ static enum X86Result simd(Decode *d)
         for (unsigned i = 0; i < 4; ++i) cpu->gpr[dest] |= (right.d[i] >> 31) << i;
         return STEP;
     case MOVD: case VMOVD: case MOVUPS: case VMOVUPS:
-    case MOVDQU: case VMOVDQU: case VEXTRACTI128: out = right; break;
+    case MOVDQA: case MOVDQU: case VMOVDQU: case VEXTRACTI128: out = right; break;
     case PCMPEQD: case PCMPGTD:
         for (unsigned i = 0; i < 4; ++i) {
             uint32_t a = left.d[i] ^ 0x80000000, b = right.d[i] ^ 0x80000000;
@@ -703,7 +821,20 @@ static enum X86Result simd(Decode *d)
     case VBROADCASTI128:
         for (unsigned i = 0; i < 32; ++i) out.b[i] = right.b[i % 16];
         break;
-    case VPSHUFB:
+    case SHA256MSG1: case SHA256MSG2: case SHA256RNDS2:
+        out = sha_op(d->op, left, right, cpu->ymm[0]);
+        break;
+    case PALIGNR:
+        for (unsigned i = 0; i < 16; ++i) {
+            unsigned j = i + d->extra;
+            if (j < 32) out.b[i] = j < 16 ? right.b[j] : left.b[j - 16];
+        }
+        break;
+    case PBLENDW:
+        for (unsigned i = 0; i < 8; ++i)
+            out.w[i] = d->extra & (1u << i) ? right.w[i] : left.w[i];
+        break;
+    case PSHUFB: case VPSHUFB:
         for (unsigned i = 0; i < n; ++i)
             if (!(right.b[i] & 128)) out.b[i] = left.b[(i & 16) | (right.b[i] & 15)];
         break;
@@ -756,47 +887,56 @@ static enum X86Result simd(Decode *d)
     return STEP;
 }
 
-/* A fault restarts at the first uncompleted byte, not the original pair
-   of addresses. Copy one byte at a time so overlapping copies propagate. */
-static enum X86Result repeat_byte(X86 *x, int copy)
+/* Commit one element at a time. A page fault restarts at the current
+   element, even for overlapping moves and descending addresses. */
+static enum X86Result transfer(Decode *d)
 {
-    U *r = x->cpu.gpr;
-    U delta = x->cpu.rflags & (1u << 10) ? UINT64_MAX : 1;
-    while (r[RCX]) {
-        uint8_t *dst = x86_ptr(x, r[RDI], 1, WRITE);
-        if (!dst) return PAGE_FAULT;
-        if (copy) {
-            const uint8_t *src = x86_ptr(x, r[RSI], 1, READ);
+    X86 *x = d->x;
+    U *r = x->cpu.gpr, bytes = d->bits / 8;
+    U delta = x->cpu.rflags & (1u << 10) ? -bytes : bytes;
+    int copy = d->op == MOVSB || d->op == MOVSQ;
+    int repeat = d->prefix == 2;
+    while (!repeat || r[RCX]) {
+        U value = r[RAX];
+        if (copy || d->op == LODSB) {
+            const void *src = x86_ptr(x, r[RSI], bytes, READ);
             if (!src) return PAGE_FAULT;
-            *dst = *src;
-            r[RSI] += delta;
-        } else *dst = r[RAX];
-        r[RDI] += delta;
+            memcpy(&value, src, bytes);
+        }
+        if (d->op == LODSB) r[RAX] = value;
+        else {
+            void *dst = x86_ptr(x, r[RDI], bytes, WRITE);
+            if (!dst) return PAGE_FAULT;
+            memcpy(dst, &value, bytes);
+            r[RDI] += delta;
+        }
+        if (d->op == LODSB || copy) r[RSI] += delta;
+        if (!repeat) break;
         --r[RCX];
     }
     return STEP;
 }
 
-static enum X86Result compare_string(X86 *x, unsigned bits)
+static enum X86Result compare_string(X86 *x, unsigned bits, int scan)
 {
     U *r = x->cpu.gpr, flags = x->cpu.rflags;
     unsigned defined = x->defined, bytes = bits / 8;
     U delta = flags & (1u << 10) ? -(U)bytes : bytes;
     while (r[RCX]) {
-        if (!x86_ptr(x, r[RSI], bytes, READ) || !x86_ptr(x, r[RDI], bytes, READ)) {
+        if ((!scan && !x86_ptr(x, r[RSI], bytes, READ)) || !x86_ptr(x, r[RDI], bytes, READ)) {
             /* A fault restarts at the current element with the original
                flags, not with the result of the last successful compare. */
             x->cpu.rflags = flags;
             x->defined = defined;
             return PAGE_FAULT;
         }
-        U src = load(x, (Arg){MEM, r[RSI]}, bits);
+        U src = scan ? (uint8_t)r[RAX] : load(x, (Arg){MEM, r[RSI]}, bits);
         U dst = load(x, (Arg){MEM, r[RDI]}, bits);
         arithmetic(x, CMP, src, dst, bits);
-        r[RSI] += delta;
+        if (!scan) r[RSI] += delta;
         r[RDI] += delta;
         --r[RCX];
-        if (src != dst) break;
+        if (scan ? src == dst : src != dst) break;
     }
     return STEP;
 }
@@ -806,8 +946,6 @@ static enum X86Result scalar(Decode *d, U *next)
     X86 *x = d->x;
     unsigned w = d->bits, sw = d->src_bits ? d->src_bits : w;
     enum X86Op op = d->op;
-    if (op == MOVSB || op == STOSB) return repeat_byte(x, op == MOVSB);
-    if (op == CMPS) return compare_string(x, w);
     int reads = op != MOV && op != SETCC && op != POP && d->factors != 3;
     int writes = op != CMP && op != TEST && op != PUSH && d->factors != 1;
     if (d->dst.kind == MEM && !x86_ptr(x, d->dst.value, w / 8,
@@ -850,8 +988,25 @@ static enum X86Result scalar(Decode *d, U *next)
         update_flags(x, STATUS, szp(z, w), AF);
         if (op == TEST) return STEP;
         break;
-    case BT:
+    case BT: case BTS:
         update_flags(x, CF, (a >> (b % w)) & 1, OF | SF | AF | PF);
+        if (op == BT) return STEP;
+        z = a | ((U)1 << (b % w));
+        break;
+    case STC: update_flags(x, CF, CF, 0); return STEP;
+    case CPUID: {
+        U *r = x->cpu.gpr;
+        unsigned leaf = (uint32_t)r[RAX];
+        if (leaf != 0 && leaf != 1 && !(leaf == 7 && !(uint32_t)r[RCX])) return UNSUPPORTED;
+        const uint32_t *v = x->cpuid[leaf];
+        r[RAX] = v[0]; r[RBX] = v[1]; r[RCX] = v[2]; r[RDX] = v[3];
+        return STEP;
+    }
+    case XGETBV:
+        if (!(x->cpuid[1][2] & (1u << 27))) return INVALID;
+        if ((uint32_t)x->cpu.gpr[RCX]) return UNSUPPORTED;
+        x->cpu.gpr[RAX] = (uint32_t)x->xcr0;
+        x->cpu.gpr[RDX] = x->xcr0 >> 32;
         return STEP;
     case NOT: z = ~a; break;
     case INC: case DEC: {
@@ -913,7 +1068,11 @@ enum X86Result x86_step(X86 *x, enum X86Op *executed)
         d.src = (Arg){branch ? IMM : MEM, next + d.src.value};
         if (branch) d.src_bits = 64;
     }
-    enum X86Result result = d.op >= MOVDQU ? simd(&d) : scalar(&d, &next);
+    enum X86Result result;
+    if (d.op < CMPS) result = scalar(&d, &next);
+    else if (d.op >= MOVDQU) result = simd(&d);
+    else if (d.op >= MOVSB) result = transfer(&d);
+    else result = compare_string(x, d.bits, d.op == SCASB);
     if (result != STEP) return result;
     if (executed) *executed = d.op;
     x->cpu.rip = next;

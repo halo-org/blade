@@ -123,6 +123,25 @@ static void invalid(void) {
     REJECT(X_BAD, x_cmplt_uq(&c, 1, 8, 0, 1));
     REJECT(X_BAD, x_cmplt_uq(&c, 1, 2, 16, 1));
     REJECT(X_BAD, x_cmplt_uq(&c, 8, 1, 0, 1));
+    REJECT(X_BAD, x_bts(&c, 8, xr(0), 7));
+    REJECT(X_BAD, x_bts(&c, 64, xm(X_SP, 16), 256));
+    REJECT(X_BAD, x_cvtsi2ss(&c, 16, 0, xr(0)));
+    REJECT(X_BAD, x_vec(&c, XV_SHA256MSG2, 128, 1, 1, xr(1), 0));
+    REJECT(X_BAD, x_vec(&c, XV_PBLENDW, 0, 1, 1, xr(2), 256));
+    REJECT(X_BAD, x_vec(&c, XV_PALIGNR, 0, 1, 1, xr(2), UINT32_MAX));
+    REJECT(X_RANGE, x_lea(&c, 64, 0, xip(NULL, (int64_t)INT32_MAX + 1)));
+    REJECT(X_RANGE, x_lea(&c, 64, 0, xip(NULL, (int64_t)INT32_MIN - 1)));
+    for (int b = X_NONE; b <= X_R15; ++b) {
+        REJECT(X_RANGE, x_lea(&c, 64, 0, xm(b, (int64_t)INT32_MIN - 1)));
+        REJECT(X_RANGE, x_lea(&c, 64, 0, xs(b, 1, 4, (int64_t)INT32_MAX + 1)));
+        REJECT(X_RANGE, x_zmem(&c, X_LOADQ, 0, 0, xm(b, INT64_MAX)));
+        REJECT(X_BAD, x_lea(&c, 64, 0, xs(b, X_SP, 8, 0)));
+        REJECT(X_BAD, x_lea(&c, 64, 0, xs(b, X_R12, 16, 0)));
+    }
+    for (int w = 8; w <= 32; w *= 2) {
+        REJECT(X_RANGE, x_imm(&c, X_ADD, w, xr(0), -(INT64_C(1) << (w-1)) - 1));
+        REJECT(X_RANGE, x_imm(&c, X_MOV, w, xr(0), INT64_C(1) << w));
+    }
 #undef REJECT
 }
 int main(void) {

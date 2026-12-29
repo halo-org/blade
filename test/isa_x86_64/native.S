@@ -60,6 +60,7 @@ snapshot:
     mov host_rsp(%rip), %rsp
     pushfq
     popq actual+136(%rip)
+    cld  /* Descending string tests must restore the host ABI. */
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         vmovdqu %ymm\n, actual+144+32*\n(%rip)
     .endr
@@ -82,4 +83,13 @@ snapshot:
     pop %rbp
     pop %rbx
     ret
+.global read_xcr0
+.type read_xcr0,@function
+read_xcr0:
+    xor %ecx, %ecx
+    xgetbv
+    shl $32, %rdx
+    or %rdx, %rax
+    ret
+.size read_xcr0,.-read_xcr0
 .section .note.GNU-stack,"",@progbits
