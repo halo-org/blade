@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,169 workloads in both Blade Dev and Release,
+The first command checks 1,201 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -125,6 +125,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [streamio](streamio.blade) | Memory host read, write and diagnostic faults followed by retries |
 | [labelcase](labelcase.blade) | DNS letter case, punctuation, high bytes and truncated question classes |
 | [linkports](linkports.blade) | HTML anchors at host and port limits with short writes and escaped queries |
+| [debits](debits.blade) | HTTP/2 padded DATA, connection and stream debits and recovery after a stream error |
+| [muxfaults](muxfaults.blade) | Mux receive credit, split DATA headers, persistent failures and reinitialization |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -450,6 +452,15 @@ The anchor cases vary host label lengths through 64 bytes and try ports
 0, 1, 65535 and 65536. When the writer rejects a URL or runs out of space,
 the next attempt uses a valid URL and a full buffer. The C model formats
 the escaped tag directly and checks the output after each attempt.
+
+Padded DATA frames consume credit for every payload byte, including
+padding. Modes 0 and 1 lack one byte of connection or stream credit,
+respectively. Modes 2 and 3 have exact or excess credit. A reset on
+another stream tests whether the reader can continue after the debit.
+
+Each Mux peer sends two DATA frames against one 64-byte grant. If the
+second frame exceeds the remaining grant, the receiver must stop after
+its header and ignore a ping. The same ping must work after reset.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
