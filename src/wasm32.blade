@@ -2875,6 +2875,14 @@
 
     0)
 
+  (fn inverse-mask ((op u64)) u64
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (<= result 6)))
+
+    (when (<= op WOp.NotEqual) (return 1))
+    6)
+
   (fn guarded-loop ((o (ref Buffer)) (b (slice u8))) u64
     (uses (read b) (write o))
     (bounds (stack 280) (steps 268435456))
@@ -2902,7 +2910,7 @@
             (not inner)
             (!= (u32 (packed-word b (+ p 1))) 0x0b0b0b02)
             (not (equal-bytes (window b 2 4) (window b q 4)))
-            (!= (at b (+ q 4)) (^ cmp (choose-word (<= cmp WOp.NotEqual) 1 6)))
+            (!= (at b (+ q 4)) (^ cmp (inverse-mask cmp)))
             (!= (>> (packed-word b (+ q 1)) 32) 0x0b004004))
           (return 0))
         (emit-immediate o WOp.Loop EmptyBlock)
@@ -3031,8 +3039,7 @@
           (return 0))
         (let cmp (u64 (at b split)))
         (emit-bytes o (window b 0 split))
-        (when (!= cmp WOp.EqZero)
-          (byte o (^ cmp (choose-word (<= cmp WOp.NotEqual) 1 6))))
+        (when (!= cmp WOp.EqZero) (byte o (^ cmp (inverse-mask cmp))))
         (emit-immediate o WOp.BranchIf 0)
         (emit-bytes o (window b (+ split 3) (- p (+ split 3))))
         (when jump (emit-immediate o WOp.Branch (- (operand-byte b p) 1)))
@@ -3607,8 +3614,7 @@
             (if cut
               (body
                 (set! o.used (- o.used 1))
-                (when (!= prev WOp.EqZero)
-                  (byte o (^ prev (choose-word (<= prev WOp.NotEqual) 1 6))))
+                (when (!= prev WOp.EqZero) (byte o (^ prev (inverse-mask prev))))
                 (emit-immediate o WOp.BranchIf (- kept outer))
                 (set! (at labels depth) outer)
                 (set! copy false))
@@ -3811,11 +3817,39 @@
     (bounds (stack 272) (steps 2147483648))
 
     (let b (window o.data 0 o.used))
-    (let (mut boolean) false)
+    (let begin start)
+    (let (mut test) (type u64))
     (while (and (< start o.used) (!= (at b start) WOp.LocalTee))
       (decreases (- o.used start))
-      (when (< (at b start) WOp.Call) (return 0))
-      (set! boolean (< (- (at b start) WOp.EqZero) 11))
+      (when (< (at b start) WOp.Call)
+        (when
+          (or
+            (>= (- test WOp.Equal) 10)
+            (> (+ start 10) o.used)
+            (!= (u16 (packed-word b start)) 0x7f04)
+            (!= (& (packed-word b (- o.used 8)) 0xfffec0ffffffffff) 0x0b6a00410b004105))
+          (return 0))
+        (let (mut q) (+ start 2))
+        (while (< (+ q 8) o.used)
+          (decreases (- o.used q))
+          (when (< (at b q) WOp.Call) (return 0))
+          (set! q (next-op b q)))
+
+        (when (!= (+ q 8) o.used) (return 0))
+        (remove-get b begin q)
+        (set! o.used begin)
+        (byte o WOp.Const32)
+        (byte o
+          (choose-word
+            (== (at b (+ q 6)) WOp.Add)
+            (at b (+ q 5))
+            (& (- 0 (at b (+ q 5))) 127)))
+        (set! o.used (+ start 1))
+        (le o (| 0x0d00 (^ test (inverse-mask test))) 3)
+        (set! o.used (+ q 2))
+        (le o 0x0b6a 2)
+        (return 0))
+      (set! test (at b start))
       (set! start (next-op b start)))
 
     (let remain (- o.used start))
@@ -3824,17 +3858,16 @@
     (when (>= slot 128) (return 0))
     (let tail (packed-word b (- o.used 8)))
     (when
-      (and boolean
+      (and
+        (< (- test WOp.EqZero) 11)
         (== (at b (- o.used 9)) WOp.LocalGet)
         (== (& tail 0x80ffffffff) (| 0x41002000 (* slot 65537))))
       (let n (& (>> tail 32) 127))
-      (let pair (>> tail 40))
-      (let head (packed-word b start))
       (when
         (and
           (== remain 14)
-          (== (& head 0x8080ff0000) 0x360000)
-          (or (== pair 0x0b7376) (== pair 0x0b7276) (== (| pair 256) 0x0b6b76))
+          (== (& (packed-word b start) 0x8080ff0000) 0x360000)
+          (or (== (| (>> tail 40) 256) 0x0b7376) (== (| (>> tail 40) 256) 0x0b6b76))
           (!= (& n 31) 0))
         (set! o.used (- o.used 7))
         (byte o WOp.End)
@@ -3842,10 +3875,10 @@
       (when
         (and
           (== remain 23)
-          (== (>> head 16) (| 0x200000000000 TrapIfZero))
+          (== (>> (packed-word b start) 16) (| 0x200000000000 TrapIfZero))
           (== (& (packed-word b (+ start 7)) 0x8080ff80ff8000) 0x3600410000)
           (!= slot (at b (+ start 8)))
-          (== pair 0x0b6a73)
+          (== (>> tail 40) 0x0b6a73)
           (< n 63))
         (set! o.used start)
         (emit-bytes o (window b (+ start 2) 12))
@@ -3915,7 +3948,7 @@
     (emit-bytes o (window b (- (len b) 4) 3))
     (emit-bytes o yes)
     (le o (^ head (^ WOp.LocalTee WOp.LocalGet)) 4)
-    (byte o (^ (choose-word (<= (u8 (>> head 32)) WOp.NotEqual) 1 6) (u8 (>> head 32))))
+    (byte o (^ (u64 (u8 (>> head 32))) (inverse-mask (u8 (>> head 32)))))
     (le o 0x0b1b 2))
 
   (const ReverseDifferenceEnd u64 0x0b6c7f416b)
@@ -3972,6 +4005,42 @@
       (byte o WOp.Add))
     (+ q 10))
 
+  (fn widen-load ((o (ref Buffer)) (b (mut-slice u8)) (p u64)) u64
+    (uses (write o b))
+    (bounds (stack 256) (steps 134217728))
+    (spec
+      (ensures
+        (implies (!= result 0) (>= (len (old b)) 11))
+        (implies (!= result 0) (< (old p) (len (old b))))))
+
+    (when (or (< (len b) 11) (>= p (len b)) (> (+ p 11) (len b))) (return 0))
+    (let load (^ (& (packed-word b p) 0xffffffffff) 0x1a0000050000))
+    (when (!= (& load 0x80ffff80ff) 0x280020) (return 0))
+    (let i (+ p 5))
+    (let (mut q) i)
+    (for k 0 32
+      (invariant (<= k 32))
+      (when (> (+ q 8) (len b)) (return 0))
+      (let op (at b q))
+      (when (== (& (packed-word b q) 0xffffffffffff) load)
+        (remove-get b i q)
+        (remove-get b i (+ q 2))
+        (le o load 5)
+        (low-byte o)
+        (emit-bytes o (window b (+ i 4) (- q i)))
+        (return (+ q 6)))
+      (when
+        (not
+          (or
+            (== op WOp.LocalGet)
+            (== op WOp.Const32)
+            (word-binary op)
+            (and (== op WOp.LocalTee) (!= (operand-byte b q) (operand-byte b p)))))
+        (return 0))
+      (set! q (next-op b q)))
+
+    0)
+
   (fn finish-words ((c (ref Wasm)) (o (ref Buffer)) (start u64) (index u64)) bool
     (uses (read c) (write o))
     (bounds (stack 536) (steps 4398046511104))
@@ -3982,7 +4051,8 @@
     (let (mut p) (type u64))
     (while (< p (len code))
       (decreases (- (len code) p))
-      (set! state.p (scaled-term o code p))
+      (set! state.p (widen-load o code p))
+      (when (== state.p 0) (set! state.p (scaled-term o code p)))
       (cond
         (on (!= state.p 0) (body (set! p state.p)))
         (on (and (== (at code p) WOp.Const32) (join-offsets o code p))
