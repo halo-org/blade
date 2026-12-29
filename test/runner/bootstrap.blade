@@ -141,6 +141,42 @@
     (need (== count 643) "payload among empty blocks")
     (return (+ count 2)))
 
+  (fn split-stream ((s (ref Launch)) (image (slice u8)) (sizes (slice u8))) u64
+    (uses linux (write s) (read image sizes))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let (mut wire) (type (array u8 512)))
+    (let (mut plain) (type (array u8 500)))
+    (let (mut sent) 0)
+    (let (mut written) 0)
+    (let (mut count) 0)
+    (for index 0 (len sizes)
+      (let n (u64 (at sizes index)))
+      (let key (u8 (+ (* 31 index) sent)))
+      (set! (at wire sent) n)
+      (set! (at wire (+ sent 1)) key)
+      (let body-start (+ sent 2))
+      (for i 0 n
+        (let value (u8 (+ (* 17 written) (* 13 i) index)))
+        (set! (at wire (+ body-start i)) (^ key value))
+        (set! (at plain (+ written i)) value))
+
+      (let committed (window plain 0 written))
+      (compare-fed s image 2 (window wire 0 (+ sent 1)) committed)
+      (for cut 0 n
+        (compare-fed s image 3 (window wire 0 (+ body-start cut)) committed)
+        (set! count (+ count 1)))
+
+      (set! sent (+ body-start n))
+      (set! written (+ written n))
+      (compare-fed s image 0 (window wire 0 sent) (window plain 0 written))
+      (set! count (+ count 2)))
+
+    (need
+      (and (== sent 512) (== written 500) (== count sent))
+      "every nonempty stream prefix")
+    (return count))
+
   (fn block-inputs ((s (ref Launch)) (image (slice u8))) u64
     (uses linux (write s) (read image))
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
@@ -156,7 +192,9 @@
         (interleaved s image)
         (packed s image)
         (complementary s image)
-        (padded s image)))
+        (padded s image)
+        (split-stream s image (binary "03007f02ff71"))
+        (split-stream s image (binary "fc0177008000"))))
     (for n 0 256
       (set! (at input 3) n)
       (let prefix (window output 0 (+ n 1)))
@@ -223,6 +261,9 @@
     (let (mut tails) 0)
     (let (mut endings) 0)
     (let (mut prefixed) 0)
+    (let (mut terminal) 0)
+    (let lead (* 196 1580))
+    (let frames (mmap (+ lead 1580 32768)))
     (let empty (mmap 1580))
     (let invalid (binary "ffffffffffffffff"))
     (for i 0 197
@@ -265,7 +306,18 @@
         (for cut 1576 1580
           (compare-fed s "@/frame" 1 (join empty (window records 0 cut)) ""))
 
-        (set! prefixed (+ prefixed 8)))
+        (set! prefixed (+ prefixed 8))
+        (for tail 0 4
+          (let packet
+            (cond
+              (on (== tail 0) (window records 0 1579))
+              (on (== tail 1) long)
+              (on (== tail 2) broken)
+              bad))
+          (let stop (append frames lead packet))
+          (let status (select (< tail 2) (+ tail 1) (u64 3)))
+          (compare-fed s "@/frame" status (window frames 0 stop) "")
+          (set! terminal (+ terminal 1))))
       (set! records (rest records size)))
 
     (end-fields records)
@@ -276,7 +328,8 @@
     (need (== tails 608) "partial proof rows")
     (need (== endings 684) "proof suffix and next header")
     (need (== prefixed 608) "proof frames after empty records")
-    (return (+ count 3 tails endings prefixed)))
+    (need (== terminal 304) "malformed final proof frame")
+    (return (+ count 3 tails endings prefixed terminal)))
 
   (fn proof-frames ((s (ref Launch))) unit
     (uses linux (write s))
