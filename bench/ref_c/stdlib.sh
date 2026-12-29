@@ -94,13 +94,15 @@ if ! "$compiler" "$@" -std=c11 -pedantic -Wall -Wextra -Werror -O3 -ffunction-se
     "$src/bench_cborout.c" "$src/cborout.c" \
     "$src/bench_snapshots.c" "$src/snapshots.c" \
     "$src/bench_probes.c" "$src/probes.c" \
+    "$src/bench_spans.c" "$src/spans.c" \
+    "$src/bench_readings.c" "$src/readings.c" \
     "$src/tests.c" -lcrypto -o "$d/gcc"; then
     die 'C reference build failed. Check the C compiler and the OpenSSL development headers and libcrypto.'
 fi
 build_control "$bin/blade_rel" "$d/report" "$src/report.blade"
 suites='parsers crypto_encode crypto http_ws net_routing codecs collections_extra suite uri_timer pk_crypto protocols mux'
 edges='boundaries blocks messages profiles exchange pressure elections numbers draws sequences octets buffers fields paths indices dispatch subnets queues records lzblocks respout h2out socketout journals branches alarms names addresses prefixes markup pages atoms settings derivations emission ports'
-edges="$edges hostdata cborout snapshots probes"
+edges="$edges hostdata cborout snapshots probes spans readings"
 
 build_suites() {
     target=$1; shift

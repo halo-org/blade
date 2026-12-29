@@ -223,5 +223,7 @@ int main(void) {
     bench_cborout();
     bench_snapshots();
     bench_probes();
+    bench_spans();
+    bench_readings();
     return fflush(stdout) != 0;
 }
