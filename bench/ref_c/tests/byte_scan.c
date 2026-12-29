@@ -312,6 +312,21 @@ int main(int argc, char **argv) {
         }
         p[21] = '}';
     }
+    /* Every adjacent pair holds one delimiter and its high-bit twin.
+       Reverse pairs independently and slide the 32-byte payload so
+       vector boundaries can fall either within or between pairs. */
+    enum { paired = chunks + patterns * 32 };
+    _Static_assert(paired + 4095 + patterns * 64 <= size - block, "paired masks");
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + paired + w * 64 + w % 16;
+        p[0] = ',';
+        for (unsigned j = 0; j < 16; ++j) {
+            unsigned swap = (w >> j) & 1;
+            p[1 + 2 * j + swap] = hits[j];
+            p[2 + 2 * j - swap] = hits[j] | 128;
+        }
+        p[33] = ';';
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -413,6 +428,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {w % 8, 20};
         feed(range, sizeof range);
         verify(align + chunks + w * 32 + range[0], 22);
+    }
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 16, 32};
+        feed(range, sizeof range);
+        verify(align + paired + w * 64 + range[0], 34);
     }
     finish_cases();
 }

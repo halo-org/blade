@@ -555,6 +555,30 @@ static void cross_midpoint(unsigned n, int reverse) {
     finish_trace();
 }
 
+/* Insert pairs straddling a low-word carry, then replace each pair
+   by its missing midpoint. Check the survivor after each deletion. */
+static void fill_centers(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    for (unsigned i = 1; i <= n; ++i) {
+        uint32_t key = i << 16;
+        command(add, key - 1, 0);
+        command(add, key + 1, 0);
+    }
+    for (unsigned i = 1; i <= n; ++i) {
+        uint32_t key = (reverse ? n + 1 - i : i) << 16;
+        command(add, key, 0);
+        command(drop, key - 1, key - 1);
+        command(probe, key, key);
+        command(drop, key + 1, key + 1);
+        command(probe, key, key);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "missing midpoint");
+    for (unsigned i = 1; i <= n; ++i) command(drop, i << 16, i << 16);
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -643,6 +667,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         cross_midpoint(domains[i], 0);
         cross_midpoint(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        fill_centers(domains[i], 0);
+        fill_centers(domains[i], 1);
     }
     finish_cases();
 }

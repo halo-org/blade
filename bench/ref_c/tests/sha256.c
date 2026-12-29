@@ -247,5 +247,17 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 768; n < 832; ++n) message(input + offset, n);
+    /* Pack three-byte record numbers with their big-endian copies.
+       Unaligned starts split both the records and their byte order;
+       the final partial record can land at any padding boundary. */
+    for (unsigned i = 0; i < 160; ++i) {
+        uint32_t value = 0xffff - 80 + i;
+        for (unsigned j = 0; j < 3; ++j) {
+            input[6 * i + j] = (uint8_t)(value >> (8 * j));
+            input[6 * i + 5 - j] = input[6 * i + j];
+        }
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 832; n < 896; ++n) message(input + offset, n);
     finish_cases();
 }

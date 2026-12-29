@@ -493,6 +493,24 @@ static void isolate_product(uint32_t x, uint32_t y) {
     returns(((uint64_t)x + y) * y, lines / 10);
 }
 
+/* Keep the sum and XOR live in different registers. Undo the sum
+   after the first product so the second uses the original operands. */
+static void xor_product(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 10; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 1 + i / 7 % 6) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmov r%u %u\nxor r0 r%u\nadd r%u r%u\n"
+                         "mul r0 r%u\nsub r%u r%u\nmul r%u r%u\nsub r0 r%u\nret\n",
+                         x, a, x, b, y, b, a, b, a, a, b, a, b, a);
+        check(n > 0 && (size_t)n < sizeof source - pos, "xor product IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + 4 * 3 + 2 * 4 + 1;
+    }
+    exercise(want);
+    returns((x ^ y) * ((uint64_t)x + y) - (uint64_t)x * y, lines / 10);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -629,5 +647,9 @@ int main(int argc, char **argv) {
     isolate_product(UINT32_MAX, UINT32_MAX);
     isolate_product(UINT32_C(1) << 31, 65537);
     isolate_product(INT32_MAX, UINT32_C(2147483649));
+    xor_product(0, UINT32_MAX);
+    xor_product(UINT32_MAX, UINT32_MAX);
+    xor_product(UINT32_C(1) << 31, 65537);
+    xor_product(INT32_MAX, UINT32_C(2147483649));
     finish_cases();
 }

@@ -496,5 +496,27 @@ int main(int argc, char **argv) {
                   string.next == (i + 1 == n ? 0 : id + 3), "multiline quote");
         }
     }
+    /* Each enclosing list resumes after its child at a string that
+       looks like a comment. Use an empty string at the center so the
+       innermost list can occupy the last of the 16 reader slots. */
+    const char resume[] = "\";\"b)";
+    for (unsigned depth = 1; depth <= 16; ++depth) {
+        size_t start = size - 2 - depth * (2 + sizeof resume - 1);
+        memset(source + size - 1024, '\n', 1024);
+        for (unsigned i = 0; i < depth; ++i) {
+            memcpy(source + start + 2 * i, "(a", 2);
+            memcpy(source + size - (i + 1) * (sizeof resume - 1), resume, sizeof resume - 1);
+        }
+        memcpy(source + start + 2 * depth, "\"\"", 2);
+        exercise(1024);
+        check(used == 4 * depth + 1 && !ast[2 * depth + 1].first, "empty center");
+        for (unsigned i = 0; i < depth; ++i) {
+            unsigned list = 2 * i + 1, atom = used - 2 * i;
+            check(ast[list].first == list + 1 && ast[list + 1].next == list + 2,
+                  "child after atom");
+            check(ast[list + 2].next == atom - 1 && ast[atom - 1].next == atom &&
+                  !ast[atom].next && ast[atom].end + 1 == ast[list].end, "resumed siblings");
+        }
+    }
     finish_cases();
 }
