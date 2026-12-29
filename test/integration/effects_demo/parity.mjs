@@ -47,9 +47,12 @@ function check(input, all) {
         assert.equal(r.stderr.length, 0);
         assert.deepEqual(r.stdout, line);
     }
+    simulate(input, p, out, line, code);
+}
+function simulate(input, src, dst, line, code) {
     const n = input.length;
     const header = Buffer.alloc(24);
-    [p, n, out, n, out, 8].forEach((v, i) => header.writeUInt32LE(v, 4 * i));
+    [src, n, dst, n, dst, 8].forEach((v, i) => header.writeUInt32LE(v, 4 * i));
     const r = spawnSync(dir + '/arm', [], {input: Buffer.concat([header, input])});
     assert.equal(r.status, 0);
     assert.equal(r.stderr.length, 0);
@@ -78,6 +81,25 @@ for (const sample of ['#a0F', '#F0a394', '#a0F\n', '#F0a394\n']) {
             pair[j] = 0;
             check(pair, true);
         }
+    }
+}
+// Put the result directly next to the input in both directions. Check
+// the entire data area, including the part of a previous line that is
+// outside this request. Replay the exact address pairs on the simulator.
+for (const sample of ['#1ab', '#BAD!', '#7Bf\n', '#a0B090', '#ffFfFf\n', '#12\r\n',
+                      '#0ff\0aa', '#12g45!\n', 'x#ffFF00', '#b09bef\r\n']) {
+    const input = Buffer.from(sample);
+    const line = Buffer.from(reference(input));
+    const code = Number(line[0] === 33);
+    for (const [src, dst] of [[p + 1, p + 1 + input.length], [out + 9, out + 1],
+                              [bytes.length - input.length - 8, bytes.length - 8]]) {
+        input.copy(bytes, src);
+        const expected = Buffer.from(bytes.subarray(p));
+        line.copy(expected, dst - p);
+        assert.equal(run(src, input.length, dst), code);
+        assert.deepEqual(bytes.subarray(p), expected);
+        v8++;
+        simulate(input, src, dst, line, code);
     }
 }
 // Invalid ranges must trap before touching either input or output. The same
