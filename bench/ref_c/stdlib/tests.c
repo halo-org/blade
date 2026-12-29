@@ -11,6 +11,7 @@
 #include "buffers.h"
 #include "fields.h"
 #include "paths.h"
+#include "indices.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -493,6 +494,17 @@ static void paths_cases(void) {
           "remove decoded segment");
 }
 
+static void indices_cases(void) {
+    uint64_t words[2] = {0, 0};
+    check(replace_bit(words, 2, 63, 1) && replace_bit(words, 2, 64, 1), "word boundary");
+    check(!replace_bit(words, 1, 64, 0) && read_bit(words, 2, 64), "short bitmap");
+    check(!replace_bit(words, 2, 63, 1) && words[0] == UINT64_C(1)<<63, "idempotent set");
+    uint32_t a[] = {UINT32_MAX, 7, 7, 0};
+    qsort(a, 4, sizeof *a, order32);
+    check(first_equal32(a, 4, 7) == 1 && first_equal32(a, 4, 8) == 4, "first duplicate");
+    check(first_equal32(a, 0, 0) == 0 && first_equal32(a, 4, UINT32_MAX) == 3, "search limits");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -518,4 +530,5 @@ void test_kernels(void) {
     buffers_cases();
     fields_cases();
     paths_cases();
+    indices_cases();
 }
