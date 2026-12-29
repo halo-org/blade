@@ -37,6 +37,82 @@
     (assert (== sticky.action FrameAction.Closed))
     (return unit))
 
+  (fn oversized ((length u64)) unit
+    (bounds (stack 512) (steps 12000))
+
+    (let (mut s) (type FrameState))
+    (let (mut buf) (type (array u8 1)))
+    (set! (at buf 0) length)
+    (let header (frame-step (mut-ref s) FrameEvent.Input buf 0))
+    (assert (== header.consumed 1))
+    (assert (== header.action FrameAction.Malformed))
+    (assert (== header.start 0))
+    (assert (== header.end 0))
+    (assert (== s.have 0))
+    (let retry (frame-step (mut-ref s) FrameEvent.Input "x" 0))
+    (assert (== retry.action FrameAction.Malformed))
+    (assert (== retry.consumed 0))
+    (let eof (frame-step (mut-ref s) FrameEvent.Eof "" 0))
+    (assert (== eof.action FrameAction.Malformed))
+    (assert (not s.eof))
+    (return unit))
+
+  (fn pending-write ((stop FrameEvent) (expected FrameAction)) unit
+    (bounds (stack 1024) (steps 36000))
+
+    (let (mut state) (type FrameState))
+    (let s (mut-ref state))
+    (let (mut packet) (type (array u8 6)))
+    (set! (at packet 0) 3)
+    (set! (at packet 1) 255)
+    (set! (at packet 3) 128)
+    (set! (at packet 4) 1)
+    (set! (at packet 5) 42)
+    (let first (frame-step s FrameEvent.Input packet 0))
+    (assert (== first.action FrameAction.Write))
+    (assert (== first.consumed 4))
+    (assert (== first.start 0))
+    (assert (== first.end 4))
+    (let part (frame-step s FrameEvent.Sent "" 2))
+    (assert (== part.action FrameAction.Write))
+    (assert (== part.start 2))
+    (assert (== part.end 4))
+    (let empty (frame-step s FrameEvent.Sent "" 0))
+    (assert (== empty.action FrameAction.Write))
+    (assert (== empty.start 2))
+    (assert (== empty.end 4))
+    (let tail (window packet first.consumed 2))
+    (let blocked (frame-step s FrameEvent.Input tail 0))
+    (assert (== blocked.consumed 0))
+    (assert (== blocked.start 2))
+    (assert (== blocked.end 4))
+    (assert (== (at s.data 0) 3))
+    (assert (== (at s.data 1) 255))
+    (assert (== (at s.data 2) 0))
+    (assert (== (at s.data 3) 128))
+    (let ready (frame-step s FrameEvent.Sent "" 2))
+    (assert (== ready.action FrameAction.Read))
+    (assert (== ready.start 0))
+    (assert (== ready.end 1))
+    (let second (frame-step s FrameEvent.Input tail 0))
+    (assert (== second.consumed 2))
+    (assert (== second.action FrameAction.Write))
+    (assert (== second.end 2))
+    (assert (== (at s.data 0) 1))
+    (assert (== (at s.data 1) 42))
+    (let _ (frame-step s FrameEvent.Sent "" 1))
+    (let done (frame-step s stop "" 0x100000001))
+    (assert (== done.action expected))
+    (assert (== done.start 0))
+    (assert (== done.end 0))
+    (assert (== s.have 2))
+    (assert (== s.sent 1))
+    (let late (frame-step s FrameEvent.Sent "" 1))
+    (assert (== late.action expected))
+    (assert (== late.consumed 0))
+    (assert (== s.sent 1))
+    (return unit))
+
   (fn empty-input () unit
     (bounds (stack 392) (steps 11000))
 
@@ -228,6 +304,20 @@
     (assert (== (len seed) 1))
     (return (at seed 0)))
 
+  (fn frame-boundaries () unit
+    (bounds (stack 1280) (steps 20000000))
+
+    (pending-write FrameEvent.Timeout FrameAction.Expired)
+    (pending-write FrameEvent.Reset FrameAction.Reset)
+    (pending-write FrameEvent.Sent FrameAction.Malformed)
+    (for length 64 256
+      (oversized length))
+
+    (for length 0 64
+      (boundary length))
+
+    (return unit))
+
   (fn main () u64
     (uses linux)
     (bounds (stack 43856) (steps 83374038))
@@ -236,9 +326,7 @@
 
     (empty-input)
     (errors)
-    (for length 0 256
-      (boundary length))
-
+    (frame-boundaries)
     (let (mut trace) (type (array u8 40960)))
     (let n (simulate (seed-arg) trace))
     (assert (> n 0))
