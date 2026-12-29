@@ -227,5 +227,7 @@ int main(void) {
     bench_readings();
     bench_partitions();
     bench_pumps();
+    bench_replies();
+    bench_prefaces();
     return fflush(stdout) != 0;
 }

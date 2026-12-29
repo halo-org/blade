@@ -70,6 +70,8 @@ void bench_spans(void);
 void bench_readings(void);
 void bench_partitions(void);
 void bench_pumps(void);
+void bench_replies(void);
+void bench_prefaces(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,
