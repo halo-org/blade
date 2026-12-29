@@ -44,6 +44,8 @@
 #include "continuations.h"
 #include "adlercuts.h"
 #include "keyblocks.h"
+#include "logtails.h"
+#include "srvwindows.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1006,6 +1008,20 @@ static void keyblocks_cases(void) {
           "PBKDF2 partial fourth output block");
 }
 
+static void logtails_cases(void) {
+    check(logtails_sample(1, 0, 1, 0) == UINT64_C(0xacbf12ebc4fd5d66),
+          "log with one-byte tag");
+    check(logtails_sample(1, 0, 12, 31) == UINT64_C(0x741d06b90991d794),
+          "full line at final log offset");
+}
+
+static void srvwindows_cases(void) {
+    check(srvwindows_sample(1, 0, 1, 1) == UINT64_C(0x84f8e896b33e1ecd),
+          "SRV single-byte labels");
+    check(srvwindows_sample(1, 0, 63, 63) == UINT64_C(0x8e19edf5f48e71ad),
+          "SRV maximum labels");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1067,4 +1083,6 @@ void test_kernels(void) {
     continuations_cases();
     adlercuts_cases();
     keyblocks_cases();
+    logtails_cases();
+    srvwindows_cases();
 }
