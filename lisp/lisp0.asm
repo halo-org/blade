@@ -32,15 +32,16 @@
     mov [r10-16], rax
 
 # Each primitive opcode indexes both a handler address and an arity.
-# Use asm0's five-byte near jumps as a relocatable table, not code.
-# Decode the targets once, in opcode order, for direct VM dispatch.
+# Each table entry is the unsigned distance back to its handler.
+# Both addresses fit in 32 bits. Decode once for direct VM dispatch.
     lea rsi, handler_table
     mov rdi, r10
     mov rcx, 73
 :install_dispatch
-    db 0x48 db 0x63 db 0x46 db 1  # movsxd rax, dword [rsi+1]
-    add rsi, 5
-    add rax, rsi
+    db 0x0f db 0xb7 db 0x16  # movzx edx, word [rsi]
+    db 0x89 db 0xf0  # mov eax, esi
+    db 0x29 db 0xd0  # sub eax, edx
+    add rsi, 2
     db 0x48 db 0xab  # stosq
     dec rcx
     db 0x75 db 238  # rel8 jne install_dispatch
@@ -2388,79 +2389,83 @@
     "set!" db 0  # 66
     db 0 db 0
 
+# Each little-endian word counts back from its own first byte.
+# verify_seed reassembles the symbolic targets in the back16 annotations
+# using ordinary near jumps and checks all 73 distances independently.
+# Run python3 test/reference/test_lisp0.py to report replacement rows.
 :handler_table
-    jmp do_end  # 0 end
-    jmp do_const  # 1 const
-    jmp do_get  # 2 get
-    jmp do_put  # 3 put
-    jmp do_local  # 4 local
-    jmp do_outer  # 5 outer
-    jmp do_lambda  # 6 lambda
-    jmp do_pop  # 7 pop
-    jmp do_jmp  # 8 jmp
-    jmp do_jf  # 9 jf
-    jmp do_call  # 10 call
-    jmp do_tail  # 11 tail
-    jmp do_ret  # 12 ret
-    jmp do_add  # 13 +
-    jmp do_sub  # 14 -
-    jmp do_mul  # 15 *
-    jmp do_div  # 16 /
-    jmp do_mod  # 17 %
-    jmp do_lt  # 18 <
-    jmp do_equal  # 19 =
-    jmp do_cons  # 20 cons
-    jmp do_car  # 21 car
-    jmp do_cdr  # 22 cdr
-    jmp do_null  # 23 null?
-    jmp do_pair  # 24 pair?
-    jmp do_number  # 25 number?
-    jmp do_symbol  # 26 symbol?
-    jmp do_is_bytes  # 27 bytes?
-    jmp do_is_vector  # 28 vector?
-    jmp do_vector  # 29 vector
-    jmp do_vref  # 30 vector-ref
-    jmp do_vset  # 31 vector-set!
-    jmp do_bytes  # 32 make-bytes
-    jmp do_bref  # 33 bytes-ref
-    jmp do_bset  # 34 bytes-set!
-    jmp do_length  # 35 length
-    jmp do_read  # 36 read-file
-    jmp do_write  # 37 write-file
-    jmp do_argv  # 38 argv
-    jmp do_print  # 39 print
-    jmp do_parse  # 40 read
-    jmp do_emit  # 41 emit-byte
-    jmp do_gc  # 42 gc
-    jmp do_gt  # 43 >
-    jmp do_le  # 44 <=
-    jmp do_ge  # 45 >=
-    jmp do_not  # 46 not
-    jmp do_setcar  # 47 set-car!
-    jmp do_setcdr  # 48 set-cdr!
-    jmp do_blen  # 49 bytes-len
-    jmp do_slice  # 50 bytes-slice
-    jmp do_beq  # 51 bytes-eq?
-    jmp do_all  # 52 read-all-from-bytes
-    jmp do_error  # 53 error
-    jmp do_symbytes  # 54 symbol->bytes
-    jmp do_copy  # 55 bytes-copy!
-    jmp do_slot  # 56 symbol-slot
-    jmp do_store_le  # 57 store-le!
-    jmp do_assq  # 58 assq
-    jmp do_all  # 59 read-s1
+    db 0xee db 0x16  # back16 do_end  0 end
+    db 0x9c db 0x0c  # back16 do_const  1 const
+    db 0x06 db 0x0d  # back16 do_get  2 get
+    db 0xdf db 0x0a  # back16 do_put  3 put
+    db 0x99 db 0x0c  # back16 do_local  4 local
+    db 0xf1 db 0x0a  # back16 do_outer  5 outer
+    db 0x64 db 0x0a  # back16 do_lambda  6 lambda
+    db 0x3c db 0x0d  # back16 do_pop  7 pop
+    db 0x2f db 0x0d  # back16 do_jmp  8 jmp
+    db 0x25 db 0x0d  # back16 do_jf  9 jf
+    db 0x02 db 0x0a  # back16 do_call  10 call
+    db 0x04 db 0x0a  # back16 do_tail  11 tail
+    db 0x51 db 0x09  # back16 do_ret  12 ret
+    db 0x16 db 0x09  # back16 do_add  13 +
+    db 0x03 db 0x09  # back16 do_sub  14 -
+    db 0xf9 db 0x08  # back16 do_mul  15 *
+    db 0xd4 db 0x08  # back16 do_div  16 /
+    db 0xd6 db 0x08  # back16 do_mod  17 %
+    db 0x91 db 0x08  # back16 do_lt  18 <
+    db 0x8a db 0x08  # back16 do_equal  19 =
+    db 0x2d db 0x08  # back16 do_cons  20 cons
+    db 0x0f db 0x08  # back16 do_car  21 car
+    db 0x11 db 0x08  # back16 do_cdr  22 cdr
+    db 0x84 db 0x08  # back16 do_null  23 null?
+    db 0x78 db 0x08  # back16 do_pair  24 pair?
+    db 0x81 db 0x08  # back16 do_number  25 number?
+    db 0x7a db 0x08  # back16 do_symbol  26 symbol?
+    db 0x7c db 0x08  # back16 do_is_bytes  27 bytes?
+    db 0x7e db 0x08  # back16 do_is_vector  28 vector?
+    db 0x00 db 0x08  # back16 do_vector  29 vector
+    db 0xaa db 0x05  # back16 do_vref  30 vector-ref
+    db 0xb0 db 0x05  # back16 do_vset  31 vector-set!
+    db 0x01 db 0x08  # back16 do_bytes  32 make-bytes
+    db 0xb9 db 0x05  # back16 do_bref  33 bytes-ref
+    db 0xbf db 0x05  # back16 do_bset  34 bytes-set!
+    db 0xdc db 0x05  # back16 do_length  35 length
+    db 0x8a db 0x04  # back16 do_read  36 read-file
+    db 0x26 db 0x04  # back16 do_write  37 write-file
+    db 0x60 db 0x04  # back16 do_argv  38 argv
+    db 0x85 db 0x03  # back16 do_print  39 print
+    db 0x51 db 0x13  # back16 do_parse  40 read
+    db 0xd0 db 0x03  # back16 do_emit  41 emit-byte
+    db 0x42 db 0x05  # back16 do_gc  42 gc
+    db 0xe5 db 0x08  # back16 do_gt  43 >
+    db 0xde db 0x08  # back16 do_le  44 <=
+    db 0xd7 db 0x08  # back16 do_ge  45 >=
+    db 0xd0 db 0x08  # back16 do_not  46 not
+    db 0x36 db 0x08  # back16 do_setcar  47 set-car!
+    db 0x38 db 0x08  # back16 do_setcdr  48 set-cdr!
+    db 0xff db 0x05  # back16 do_blen  49 bytes-len
+    db 0x58 db 0x06  # back16 do_slice  50 bytes-slice
+    db 0x93 db 0x06  # back16 do_beq  51 bytes-eq?
+    db 0x69 db 0x13  # back16 do_all  52 read-all-from-bytes
+    db 0xc0 db 0x03  # back16 do_error  53 error
+    db 0x26 db 0x06  # back16 do_symbytes  54 symbol->bytes
+    db 0xd4 db 0x06  # back16 do_copy  55 bytes-copy!
+    db 0xe8 db 0x07  # back16 do_slot  56 symbol-slot
+    db 0x8e db 0x07  # back16 do_store_le  57 store-le!
+    db 0x35 db 0x07  # back16 do_assq  58 assq
+    db 0x77 db 0x13  # back16 do_all  59 read-s1
 # Fused local operations use the primitive opcode plus 47. Slots for
 # unfused operations also hold assignment, capture and the LT guard.
-    jmp local_math  # 60 +
-    jmp local_math  # 61 -
-    jmp do_assign   # 62 lexical assignment
-    jmp captured_local  # 63 possibly boxed local
-    jmp syntax      # 64 unused
-    jmp local_lt    # 65 <
-    jmp local_equal # 66 =
-    jmp local_lt    # 67 guarded <
-    jmp local_car   # 68 car
-    jmp local_cdr   # 69 cdr
-    jmp local_predicate  # 70 null?
-    jmp local_predicate  # 71 pair?
-    jmp local_predicate  # 72 number?
+    db 0xf0 db 0x0b  # back16 local_math  60 +
+    db 0xf2 db 0x0b  # back16 local_math  61 -
+    db 0x4c db 0x0b  # back16 do_assign  62 lexical assignment
+    db 0xb9 db 0x0c  # back16 captured_local  63 possibly boxed local
+    db 0x55 db 0x15  # back16 syntax  64 unused
+    db 0xfa db 0x0b  # back16 local_lt  65 <
+    db 0xa9 db 0x0c  # back16 local_equal  66 =
+    db 0xfe db 0x0b  # back16 local_lt  67 guarded <
+    db 0xfc db 0x0c  # back16 local_car  68 car
+    db 0xfe db 0x0c  # back16 local_cdr  69 cdr
+    db 0xb1 db 0x0c  # back16 local_predicate  70 null?
+    db 0xb3 db 0x0c  # back16 local_predicate  71 pair?
+    db 0xb5 db 0x0c  # back16 local_predicate  72 number?
