@@ -665,3 +665,27 @@ receiving end. All keys and messages are public test fixtures.
 - `xtrail_flags` counts batches of changes to a 128-slot bitmap. Base64
   carries two little-endian words. The receiver checks each bit, the
   population count and the first available slot.
+- `xtrail_invoices` counts JSON invoices. The reader checks the unit
+  price, quantity and total before issuing an HMAC-SHA512 receipt. The
+  PBKDF2 key lengths cross the HMAC block boundary. The two iterations
+  are for these fixtures only.
+- `xtrail_joins` counts pairs of order and inventory indexes. A full
+  outer join removes the lowest item number from one or both B-trees.
+  The checksum includes both quantities, with zero for a missing entry,
+  and the total number of units filled.
+- `xtrail_lockers` counts in-memory files. The file name is associated
+  data for ChaCha20-Poly1305. The reader checks a missing name and a
+  short read before opening the complete record and comparing its bytes
+  with the original message.
+- `xtrail_meters` counts batches of 64 timers. The virtual clock advances
+  to the first polling tick at or after each deadline. The checksum
+  covers delivery order and lateness, including the minimum, lower
+  median, 95th percentile and maximum of each sorted batch.
+- `xtrail_uploads` counts streams read from memory in short chunks. The
+  sender computes an incremental CRC-32, writes lowercase hex and retries
+  short writes. The receiver decodes the stream and compares both the
+  bytes and the checksum.
+
+Independent Python references reproduce all 80 checksums. They use
+libsodium for Ed25519, ChaCha20 and ChaCha20-Poly1305. Running the
+benchmarks does not require Python or libsodium.
