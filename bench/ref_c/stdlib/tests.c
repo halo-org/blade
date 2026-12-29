@@ -62,6 +62,8 @@
 #include "configout.h"
 #include "byteorder.h"
 #include "signedcuts.h"
+#include "ringrelay.h"
+#include "sxoffsets.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1150,6 +1152,20 @@ static void signedcuts_cases(void) {
           "leading plus sign");
 }
 
+static void ringrelay_cases(void) {
+    check(ringrelay_sample(1, 0, 11, 1) == UINT64_C(0x918d0f80f270c839),
+          "single byte relay backpressure");
+    check(ringrelay_sample(1, 63, 63, 33) == UINT64_C(0x97fde02684251a3d),
+          "wrapped transfer and queue tails");
+}
+
+static void sxoffsets_cases(void) {
+    check(sxoffsets_sample(1, 0, 3, 1) == UINT64_C(0xe11fba111a6a254b),
+          "delimiter exceeds the absolute offset");
+    check(sxoffsets_sample(1, 7, 63, 3) == UINT64_C(0xd34a1fc0bd5ed412),
+          "quoted atom and end at the last byte");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1229,4 +1245,6 @@ void test_kernels(void) {
     configout_cases();
     byteorder_cases();
     signedcuts_cases();
+    ringrelay_cases();
+    sxoffsets_cases();
 }
