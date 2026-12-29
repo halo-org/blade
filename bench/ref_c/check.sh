@@ -144,14 +144,14 @@ matrix_row() {
         esac
         # An aggregate count alone can hide a missing family of cases.
         case $name in
-            quicksort)   expected=149756 ;;
-            sha256)      expected=12487 ;;
-            byte_scan)   expected=169410 ;;
-            sexpr_parse) expected=119 ;;
-            btree_ops)   expected=387 ;;
-            simd_dot)    expected=59 ;;
-            sat_tiny)    expected=2718 ;;
-            mini_compile) expected=41 ;;
+            quicksort)   expected=215292 ;;
+            sha256)      expected=12511 ;;
+            byte_scan)   expected=234946 ;;
+            sexpr_parse) expected=135 ;;
+            btree_ops)   expected=421 ;;
+            simd_dot)    expected=63 ;;
+            sat_tiny)    expected=2934 ;;
+            mini_compile) expected=45 ;;
         esac
         printf '%s\n' "$expected" >"$d/expected-count"
         cmp "$d/expected-count" "$d/count"
@@ -249,7 +249,7 @@ matrix_row() {
         fi
     done
     printf 'differential_cases=%s malformed=%s\n' "$total" "$malformed"
-    test "$total" -eq 334977
+    test "$total" -eq 466347
     test "$malformed" -eq 44
 }
 

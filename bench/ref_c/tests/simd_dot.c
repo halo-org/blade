@@ -170,5 +170,15 @@ int main(int argc, char **argv) {
             a[center] = a[last] = 0;
         }
     }
+    /* Products exactly halfway between adjacent floats. The first tie
+       rounds up to the even bit and the second rounds down to it. */
+    a[15] = 0;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        b[middle + 31] = sign * 1.5f;
+        a[middle + 31] = 1 + 0x1p-23f;
+        exercise(sign * (1.5f + 0x1p-22f));
+        a[middle + 31] = 1 + 3 * 0x1p-23f;
+        exercise(sign * (1.5f + 0x1p-21f));
+    }
     finish_cases();
 }

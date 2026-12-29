@@ -137,5 +137,12 @@ int main(int argc, char **argv) {
         memcpy(input + offset, two_blocks, sizeof two_blocks - 1);
         message(input + offset, sizeof two_blocks - 1);
     }
+    /* Check a 16-bit byte counter rollover independently of the starting
+       address, including both sides of the last partial-block cutoff. */
+    const unsigned long_lengths[] = {65527, 65528, 65529, 65535, 65536, 65537};
+    for (unsigned i = 0; i < 65537 + 63; ++i) input[i] = (uint8_t)random64(&seed);
+    for (unsigned i = 0; i < sizeof starts / sizeof *starts; ++i)
+        for (unsigned j = 0; j < sizeof long_lengths / sizeof *long_lengths; ++j)
+            message(input + starts[i], long_lengths[j]);
     finish_cases();
 }

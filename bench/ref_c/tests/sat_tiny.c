@@ -226,6 +226,37 @@ static void shared_bit(clause *f) {
     }
 }
 
+/* Each edge of a triangle allows one assignment, equality or inequality.
+   A forbidden pair gets two opposite guards on the last variable. Compare
+   the solver with direct enumeration of the three vertices. */
+static void triangle(clause *f) {
+    const unsigned relations[] = {1, 2, 4, 8, 9, 6};
+    for (unsigned word = 0; word < 216; ++word) {
+        unsigned allowed[3], digits = word;
+        int n = 0;
+        for (int i = 0; i < 3; ++i, digits /= 6) {
+            allowed[i] = relations[digits % 6];
+            for (int pair = 0; pair < 4; ++pair) {
+                if (allowed[i] & (1u << pair)) continue;
+                for (int guard = 0; guard < 2; ++guard)
+                    f[n++] = (clause){{2 * i + 1 - pair % 2, 2 * ((i + 1) % 3) + 1 - pair / 2,
+                                      2 * (variables - 1) + guard}};
+            }
+        }
+        unsigned models = 0;
+        for (unsigned m = 0; m < 8; ++m) {
+            unsigned a = m & 1, b = (m >> 1) & 1, c = m >> 2;
+            if ((allowed[0] & (1u << (a + 2 * b))) && (allowed[1] & (1u << (b + 2 * c))) &&
+                (allowed[2] & (1u << (c + 2 * a)))) models |= 1u << m;
+        }
+        exercise(f, n, models != 0);
+        if (models) {
+            const int *v = states[0].value;
+            check(models & (1u << (v[0] + 2 * v[1] + 4 * v[2])), "triangle witness");
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -272,5 +303,6 @@ int main(int argc, char **argv) {
     triple(f);
     intersections(f);
     shared_bit(f);
+    triangle(f);
     finish_cases();
 }

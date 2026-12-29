@@ -153,5 +153,12 @@ int main(int argc, char **argv) {
         }
         compare_range(8);
     }
+    /* At Blade's first partition width, enumerate every binary input.
+       Adjacent keys on either side of 2^32 have reversed low halves. */
+    for (unsigned word = 0; word < 65536; ++word) {
+        for (unsigned i = 0; i < 16; ++i)
+            data[i + 1] = (uint64_t)UINT32_MAX + ((word >> i) & 1);
+        compare_range(16);
+    }
     finish_cases();
 }
