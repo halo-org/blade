@@ -76,11 +76,34 @@ reject() {
     mv "$d/bad" "$d/$name.$1.in"
     for image in dev release; do
         status=0
-        "$d/$name.$image" --reject <"$d/$name.$1.in" >"$d/stdout" || status=$?
-        test "$status" = "$expected" && test ! -s "$d/stdout" || {
+        "$d/$name.$image" --reject <"$d/$name.$1.in" >"$d/stdout" 2>"$d/stderr" || status=$?
+        test "$status" = "$expected" && test ! -s "$d/stdout" && test ! -s "$d/stderr" || {
             echo "unexpected $name $1 result from $image: $status" >&2
             exit 1
         }
+    done
+}
+
+# Every driver must distinguish a partial first read from clean EOF. A
+# trailing byte is rejected only after the complete result has been sent.
+# Use regular files throughout so a pipe cannot introduce a short read.
+framing() {
+    dd if="$d/$name.in" of="$d/short" bs=1 count=3 2>/dev/null
+    cp "$d/$name.in" "$d/long"
+    printf x >>"$d/long"
+    for image in dev release; do
+        for kind in short long; do
+            status=0
+            "$d/$name.$image" <"$d/$kind" >"$d/stdout" 2>"$d/stderr" || status=$?
+            test "$status" = 255 && test ! -s "$d/stderr" || {
+                echo "unexpected $name $kind read from $image: $status" >&2
+                exit 1
+            }
+            case $kind in
+                short) test ! -s "$d/stdout" ;;
+                long) cmp "$d/$name.out" "$d/stdout" ;;
+            esac
+        done
     done
 }
 
@@ -119,6 +142,19 @@ matrix_row() {
         case $records in
             ''|0*|*[!0-9]*) cat "$d/count" >&2; exit 1 ;;
         esac
+        # An aggregate count alone can hide a missing family of cases.
+        case $name in
+            quicksort)   expected=14584 ;;
+            sha256)      expected=6599 ;;
+            byte_scan)   expected=86466 ;;
+            sexpr_parse) expected=55 ;;
+            btree_ops)   expected=159 ;;
+            simd_dot)    expected=39 ;;
+            sat_tiny)    expected=1853 ;;
+            mini_compile) expected=21 ;;
+        esac
+        printf '%s\n' "$expected" >"$d/expected-count"
+        cmp "$d/expected-count" "$d/count"
         test -s "$d/input"
         test -s "$d/result"
         # Run each native driver once. Require byte-identical fixtures from
@@ -129,9 +165,12 @@ matrix_row() {
         else
             mv "$d/input" "$d/$name.in"
             mv "$d/count" "$d/$name.count"
-            "$d/$name.dev" <"$d/$name.in" >"$d/dev.out"
-            "$d/$name.release" <"$d/$name.in" >"$d/$name.out"
+            "$d/$name.dev" <"$d/$name.in" >"$d/dev.out" 2>"$d/stderr"
+            test ! -s "$d/stderr"
+            "$d/$name.release" <"$d/$name.in" >"$d/$name.out" 2>"$d/stderr"
+            test ! -s "$d/stderr"
             cmp "$d/dev.out" "$d/$name.out"
+            framing
         fi
         cmp "$d/$name.out" "$d/result"
         total=$((total + records))
@@ -146,7 +185,13 @@ matrix_row() {
                 reject extra 'unexpected close'
                 reject hidden 'unclosed list'
                 reject nested 'unclosed string'
-                reject slash 'unclosed string' ;;
+                reject slash 'unclosed string'
+                reject late 'unexpected close'
+                reject no-lf 'unclosed list'
+                reject siblings 'unclosed string'
+                reject parens 'unclosed list'
+                reject deep-quote 'unclosed string'
+                reject odd 'unclosed string' ;;
             mini_compile)
                 reject branch 'invalid opcode'
                 reject spill 'invalid register'
@@ -161,7 +206,21 @@ matrix_row() {
                 reject comma 'missing second operand'
                 reject tab 'invalid instruction'
                 reject truncated 'invalid instruction'
-                reject prefix 'invalid register' ;;
+                reject prefix 'invalid register'
+                reject ret-name 'invalid instruction'
+                reject mov-name 'invalid instruction'
+                reject dst 'invalid register'
+                reject dst-prefix 'invalid register'
+                reject separator 'missing second operand'
+                reject value 'missing immediate'
+                reject last-digit 'expected newline'
+                reject src-prefix 'invalid register'
+                reject src-digit 'expected newline'
+                reject wide-reg 'invalid register'
+                reject wide-digit 'missing immediate'
+                reject large 'immediate overflow'
+                reject hex 'expected newline'
+                reject plus 'missing immediate' ;;
         esac
         build "$@" "$src/main.c" "$src/$name.c"
         "$d/check" >"$d/sum"
@@ -190,8 +249,8 @@ matrix_row() {
         fi
     done
     printf 'differential_cases=%s malformed=%s\n' "$total" "$malformed"
-    test "$total" -ge 39099
-    test "$malformed" -ge 24
+    test "$total" -eq 109776
+    test "$malformed" -eq 44
 }
 
 # Default to the complete matrix. For a targeted run, for example:

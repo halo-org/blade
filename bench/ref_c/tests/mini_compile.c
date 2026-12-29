@@ -117,6 +117,48 @@ static void products(uint32_t x, uint32_t y) {
     returns((uint64_t)x * y * y * y, lines / 10);
 }
 
+/* Fill the entire source, placing the final newline immediately before
+   the terminating NUL. The high register bank fills the entire output. */
+static void at_capacity(unsigned r) {
+    static const unsigned reg_code[] = {0, 1, 2, 6, 7, 8, 9, 10};
+    static const uint32_t values[] = {0, 1, INT32_MAX, UINT32_C(1) << 31, UINT32_MAX};
+    unsigned width = r < 5 ? 5 : 6;
+    size_t pos = 0;
+    for (unsigned i = 0; i < lines; ++i) {
+        char line[25];
+        int digits = i + 1 == lines ? 15 : 16;
+        int n = snprintf(line, sizeof line, "mov r%u %0*u\n", r, digits, values[i % 5]);
+        check(n == 8 + digits && pos + (size_t)n < sizeof source, "capacity layout");
+        memcpy(source + pos, line, (size_t)n);
+        pos += (size_t)n;
+    }
+    check(pos + 1 == sizeof source, "capacity terminator");
+    source[pos] = 0;
+    exercise(width * lines);
+    for (unsigned i = 0; i < lines; ++i) {
+        const uint8_t *p = code + width * i;
+        if (width == 6) check(*p++ == 0x41, "high register bank");
+        check(*p++ == 0xb8 + reg_code[r] % 8, "register mapping");
+        for (unsigned j = 0; j < 4; ++j)
+            check(*p++ == (uint8_t)(values[i % 5] >> (8 * j)), "padded immediate");
+    }
+}
+
+static void self_operand(const char *op, uint64_t expected) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 5; ++i) {
+        unsigned r = 1 + i % (regs - 1);
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 0\nmov r%u 4294967295\n%s r%u r%u\nadd r0 r%u\nret\n",
+                         r, op, r, r, r);
+        check(n > 0 && (size_t)n < sizeof source - pos, "self-operand IR overflow");
+        pos += (size_t)n;
+        want += 5 + (r < 5 ? 5 : 6) + (!strcmp(op, "mul") ? 4 : 3) + 3 + 1;
+    }
+    exercise(want);
+    returns(expected, lines / 5);
+}
+
 static void malformed(const char *name) {
     const char *bad = NULL;
     if (!strcmp(name, "branch")) bad = "jmp r0 r1\n";
@@ -133,6 +175,20 @@ static void malformed(const char *name) {
     if (!strcmp(name, "tab")) bad = "mul\tr1 r0\n";
     if (!strcmp(name, "truncated")) bad = "";
     if (!strcmp(name, "prefix")) bad = "xor x7 r1\n";
+    if (!strcmp(name, "ret-name")) bad = "ret";
+    if (!strcmp(name, "mov-name")) bad = "mov";
+    if (!strcmp(name, "dst")) bad = "mov ";
+    if (!strcmp(name, "dst-prefix")) bad = "mov r";
+    if (!strcmp(name, "separator")) bad = "mov r0";
+    if (!strcmp(name, "value")) bad = "mov r0 ";
+    if (!strcmp(name, "last-digit")) bad = "mov r0 4294967295";
+    if (!strcmp(name, "src-prefix")) bad = "add r6 r";
+    if (!strcmp(name, "src-digit")) bad = "sub r7 r0";
+    if (!strcmp(name, "wide-reg")) bad = "mov r\xff 1\n";
+    if (!strcmp(name, "wide-digit")) bad = "mov r1 \xff\n";
+    if (!strcmp(name, "large")) bad = "mov r1 18446744073709551615\n";
+    if (!strcmp(name, "hex")) bad = "mov r1 0xffffffff\n";
+    if (!strcmp(name, "plus")) bad = "mov r0 +1\n";
     check(bad != NULL, "unknown error case");
     int position = lines - 1;
     if (!strcmp(name, "prefix")) position = 0;
@@ -215,5 +271,10 @@ int main(int argc, char **argv) {
     for (int i = 0; i < lines; ++i) memcpy(source + i * (sizeof wide - 1), wide, sizeof wide - 1);
     source[lines * (sizeof wide - 1)] = 0;
     exercise(sizeof code);
+    for (unsigned i = 0; i < regs; ++i) at_capacity(i);
+    self_operand("add", 2 * (uint64_t)UINT32_MAX);
+    self_operand("sub", 0);
+    self_operand("mul", (uint64_t)UINT32_MAX * UINT32_MAX);
+    self_operand("xor", 0);
     finish_cases();
 }
