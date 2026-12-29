@@ -54,6 +54,8 @@
 #include "fileviews.h"
 #include "zipweights.h"
 #include "objectkeys.h"
+#include "argviews.h"
+#include "clocksteps.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1086,6 +1088,20 @@ static void objectkeys_cases(void) {
           "quote a final backslash before the key delimiter");
 }
 
+static void argviews_cases(void) {
+    check(argviews_sample(1, 0, 2, 2) == UINT64_C(0xe75d4a49726629c1),
+          "empty argument and missing index");
+    check(argviews_sample(1, 63, 129, 5) == UINT64_C(0x2cb08d8d0e66df22),
+          "shifted arguments and reuse");
+}
+
+static void clocksteps_cases(void) {
+    check(clocksteps_sample(1, 0, 3, 0) == UINT64_C(0xfcb8b084c99e0bf),
+          "stationary clocks");
+    check(clocksteps_sample(1, 127, 4096, 255) == UINT64_C(0x9c4651b083159a86),
+          "clock saturation");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1157,4 +1173,6 @@ void test_kernels(void) {
     fileviews_cases();
     zipweights_cases();
     objectkeys_cases();
+    argviews_cases();
+    clocksteps_cases();
 }
