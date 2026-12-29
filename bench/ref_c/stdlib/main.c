@@ -281,5 +281,7 @@ int main(void) {
     bench_objectkeys();
     bench_argviews();
     bench_clocksteps();
+    bench_fusedmaps();
+    bench_hexfields();
     return fflush(stdout) != 0;
 }
