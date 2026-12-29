@@ -525,14 +525,17 @@
     (let transit-nodes "itinerary rail road transfer ferry tram hub arrival")
     (let combined (args extra core))
     (let voyage-files (args voyage-nodes combined))
+    (let transit-files (args transit-nodes voyage-files))
+    (let delivery-nodes "post origin depot tariff courier express consignment terminal")
     (let (mut stems)
       (Cursor
         (cond
           (on (== count 16) core)
           (on (== count 32) combined)
           (on (== count 40) voyage-files)
-          (args transit-nodes voyage-files))))
-    (let (mut paths) (type (array Block 48)))
+          (on (== count 48) transit-files)
+          (args delivery-nodes transit-files))))
+    (let (mut paths) (type (array Block 56)))
     (for i 0 count
       (let name (next-item (ref stems)))
       (set! (at paths i text) (join "@/woven/" (join name ".blade"))))
@@ -540,7 +543,12 @@
     (end-fields stems.data)
     (let (mut order) (type (slice u8) ""))
     (let (mut seen) (type u64 0))
-    (let stride (select (== count 40) 10 (select (== count 48) 6 2)))
+    (let stride
+      (cond
+        (on (== count 40) 10)
+        (on (== count 48) 6)
+        (on (== count 56) 14)
+        2))
     (let step (+ 1 (* k stride)))
     (for j 0 count
       (let i (% (+ k (* j step)) count))
@@ -1126,6 +1134,31 @@
       (and (== m.checks 56005) (== m.controls 635162) (== m.flips 3504224))
       "retried proof records"))
 
+  (fn replay-orders ((m (ref Matrix)) (name (slice u8)) (count u64) (expected u64)) unit
+    (uses linux (write m) (read name))
+    (bounds (stack 393216) (heap 536870912) (steps 18446744073709551615))
+
+    (let s m.s)
+    (for tier 0 2
+      (let dev-mode (== tier 0))
+      (let cache-dir (join (select dev-mode "@/dev-" "@/release-") name))
+      (directory (path s cache-dir))
+      (let mode (select dev-mode "--internal-dev" "--internal-release"))
+      (let compile (args mode "--nonfunc --invariants"))
+      (let cached (args compile (join "--cache=" cache-dir)))
+      (for k 0 count
+        (let order (woven-order k count))
+        (let left (== (% k 2) tier))
+        (build-image s (args (select left dev release) (args compile order)) "@/cold")
+        (build-image s (args (select left release dev) (args cached order)) "@/warm")
+        (cache-log s (path s order) (select (== k 0) "cache miss:" "cache hit:"))
+        (same-file s "@/cold" "@/warm")
+        (verify-both s "@/warm" 0)
+        (execute s "@/warm" expected)
+        (set! m.checks (+ m.checks 6))))
+
+    (return unit))
+
   (fn transit ((m (ref Matrix))) unit
     (uses linux (write m))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -1180,27 +1213,69 @@
       (execute s "@/transit" 235)
       (set! m.checks (+ m.checks 14)))
 
-    (for tier 0 2
-      (let dev-mode (== tier 0))
-      (let cache-dir (select dev-mode "@/dev-transit" "@/release-transit"))
-      (directory (path s cache-dir))
-      (let mode (select dev-mode "--internal-dev" "--internal-release"))
-      (let compile (args mode "--nonfunc --invariants"))
-      (let cached (args compile (join "--cache=" cache-dir)))
-      (for k 0 48
-        (let order (woven-order k 48))
-        (let left (== (% k 2) tier))
-        (build-image s (args (select left dev release) (args compile order)) "@/cold")
-        (build-image s (args (select left release dev) (args cached order)) "@/warm")
-        (cache-log s (path s order) (select (== k 0) "cache miss:" "cache hit:"))
-        (same-file s "@/cold" "@/warm")
-        (verify-both s "@/warm" 0)
-        (execute s "@/warm" 235)
-        (set! m.checks (+ m.checks 6))))
-
+    (replay-orders m "transit" 48 235)
     (need
       (and (== m.checks 56610) (== m.controls 635738) (== m.flips 3504224))
       "transit replay matrix"))
+
+  (fn delivery ((m (ref Matrix))) unit
+    (uses linux (write m))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let s m.s)
+    (fixtures s "test/multimodule/delivery.sources")
+    (directory (path s "@/delivery-host"))
+    (let nodes (fetch s "@/delivery-nodes"))
+    (let earlier (fetch s "@/transit-plan"))
+    (let first "  (source Itinerary")
+    (let last "  (source Root")
+    (save (path s "@/delivery-plan") (replacement earlier first (join nodes first)))
+    (save (path s "@/delivery-last") (replacement earlier last (join nodes last)))
+    (let plan "--manifest @/delivery-plan --row host")
+    (let base-order (woven-order 0 56))
+    (let build "build --nonfunc --invariants")
+    (let (mut audit) (type (slice u8) ""))
+    (for tier 0 2
+      (set! m.cc (select (== tier 0) dev release))
+      (execute s (args m.cc (args "audit --status" plan)) 0)
+      (if (== tier 0)
+        (body
+          (set! audit (snapshot s.output)))
+        (body
+          (require s (same audit s.output) "delivery audit parity")
+          (set! m.checks (+ m.checks 1))))
+      (require s (== (prefix-lines audit "source ") 56) "complete delivery graph")
+      (require s (exact-line audit "private fn Origin.adjust") "origin specialization")
+      (require s (exact-line audit "private fn Depot.adjust") "depot specialization")
+      (require s (exact-line audit "export fn Consignment.delivery") "delivery export")
+      (require s
+        (exact-line audit
+          "(struct Parcel (open-record) (outward Stamp) (returning Stamp))")
+        "open parcel")
+      (require s (exact-line audit "(type Stamp)") "opaque transfer ticket")
+      (require s (not (has audit "(struct Signal")) "hidden ticket representation")
+      (require s
+        (exact-line audit "  ensures [proved] (<= result 11220)") "terminal bound")
+      (require s
+        (exact-line audit
+          "proved_clauses=58 unproved_clauses=28 unproved_export_clauses=6 unproved_bounds=192")
+        "delivery proofs")
+      (reject-composition m "test/multimodule/delivery.cases" plan)
+      (reject-composition m "test/multimodule/delivery.cases"
+        "--manifest @/delivery-last --row host")
+      (build-image s (args m.cc (args build base-order)) "@/direct")
+      (build-image s
+        (args m.cc (args build (args "--cache=@/delivery-host" plan))) "@/delivery")
+      (cache-log s (path s base-order) (select (== tier 0) "cache miss:" "cache hit:"))
+      (same-file s "@/direct" "@/delivery")
+      (verify-both s "@/delivery" 0)
+      (execute s "@/delivery" 21)
+      (set! m.checks (+ m.checks 14)))
+
+    (replay-orders m "delivery" 56 21)
+    (need
+      (and (== m.checks 69791) (== m.controls 1709498) (== m.flips 5634144))
+      "delivery replay matrix"))
 
   (fn mirrored-records ((m (ref Matrix))) unit
     (uses linux (write m))
@@ -1273,6 +1348,7 @@
     (retry-records m)
     (transit m)
     (mirrored-records m)
+    (delivery m)
     (count-field "checks=" m.checks)
     (count-field "controls=" m.controls)
     (return (count-field "cert_flips=" m.flips))))
