@@ -464,6 +464,11 @@
 ; A fresh scalar binding leaves its value in RAX. Code motion and loop
 ; entry invalidate the marker. Direct argument pushes preserve RAX.
 (define held #f) (define held-offset 0)
+; Builtins take precedence even when a local has the same spelling.
+; A local hit only needs that check after check-entry has seen such a
+; binding. Keep this conservative flag across scopes and modules.
+(define builtins '((true) (false) (unit)))
+(define builtin-local #f)
 ; Cache checked names, not slots.
 (define simple-names (vector 1024))
 (define simple-name (lambda (s i)
@@ -472,6 +477,7 @@
 (define check-entry (lambda (key)
   (if (= key (vector-ref simple-names (symbol-slot key))) nil
     (begin (simple-name (symbol->bytes key) 0)
+      (if (assq key builtins) (set! builtin-local #t) nil)
       (vector-set! simple-names (symbol-slot key) key)))))
 (define local (lambda (entry) (check-entry (car entry)) (set! env (cons entry env))))
 ; Displaced scalar loads use RBP for a frame slot or RAX for a field.
@@ -580,7 +586,7 @@
       (local-field value off (checked-field t (lookup (car (cdr (cdr x))) (fields t)) x))
       (field-at x value (slot #t t off) (third x))))))
 (define field (lambda (x value entry)
-  (if (if entry (not (assq (car (cdr x)) builtins)) #f)
+  (if (if entry (if builtin-local (not (assq (car (cdr x)) builtins)) #t) #f)
     (field-base x value (car (cdr entry)) (cdr (cdr entry)))
     (field-at x value (effective (expr (car (cdr x)))) (third x)))))
 
@@ -839,7 +845,6 @@
   (cast t)))
 (define untag (lambda (t)
   (if (if (pair? t) (= (car t) 'enum) #f) (load (car (cdr (cdr t)))) t)))
-(define builtins '((true) (false) (unit)))
 (define word? (lambda (t)
   (if (= t 'u64) #t
     (if (pair? t) (assq (car t) references)
@@ -952,7 +957,7 @@
     (if (if (= pc held) (= held-offset off) #f) (cmp op t n) (frame-condition op t off n))
     (cmp op (slot #t t off) b))))
 (define local-condition (lambda (op a b entry)
-  (if (if entry (not (assq a builtins)) #f)
+  (if (if entry (if builtin-local (not (assq a builtins)) #t) #f)
     (begin (set! entry (cdr entry))
       (if (if (pair? (car entry)) (assq (car (car entry)) references)
             (assq (car entry) '((u64) (u8) (bool) (u32) (i8) (i32) (i64) (literal) (linux))))
@@ -972,7 +977,8 @@
 ; A bool occupies one byte even when its frame slot is a full word.
 ; Compare that byte with zero, not one. Loads may see any nonzero value.
 (define test-name (lambda (x binding)
-  (if (if binding (if (= (car (cdr binding)) 'bool) (not (assq x builtins)) #f) #f)
+  (if (if binding
+        (if (= (car (cdr binding)) 'bool) (if builtin-local (not (assq x builtins)) #t) #f) #f)
     (if (if (= pc held) (= held-offset (cdr (cdr binding))) #f) (le 0xc085 2)
       (begin (offset2 0x7d80 (cdr (cdr binding))) (byte 0)))
     (test (expr x)))))
@@ -1041,7 +1047,8 @@
     (if (pair? xs)
       (begin
         (if (if (symbol? (car xs))
-              (if (set! b (assq (car xs) env)) (not (assq (car xs) builtins)) #f) #f)
+              (if (set! b (assq (car xs) env))
+                (if builtin-local (not (assq (car xs) builtins)) #t) #f) #f)
           (arg-slot (car (cdr (car params))) (car (cdr b)) (cdr (cdr b)))
           (other-arg (car (cdr (car params))) (car xs)))
         (push-args (cdr params) (cdr xs) #f))
@@ -1083,7 +1090,7 @@
         (typed (canonical (car item)) (car (cdr item)))))
     (fail "expected constant" (third item)))))
 (define identifier (lambda (x t b)
-  (if (assq x builtins)
+  (if (if (if b builtin-local #t) (assq x builtins) #f)
     (begin (literal (if (= x 'true) 1 0)) (set! bool-end pc) (if (= x 'unit) 'unit 'bool))
     (if b (slot (if t t #t) (car (cdr b)) (cdr (cdr b)))
       (named-value x t #f (vector-ref splits (symbol-slot x)))))))
