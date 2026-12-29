@@ -1045,9 +1045,9 @@ for (const [before, after] of [
     ['450d002000', '450d012000'], // past the function return
     ['41014d0d01', '41014d0d02'], // beyond loop and enclosing function
     ['21010c000b', '21010c020b'], // stale depth on the back edge
-    ['2005220620', '2005227e20'], // no such copy destination
-    ['2003220473', '2003210473'], // set consumes the operand needed by xor
-    ['220473716a', '2204737192'], // not an integer operation
+    ['2004220520', '2004227e20'], // no such copy destination
+    ['2001220373', '2001210373'], // set consumes the operand needed by xor
+    ['220373716a', '2203737192'], // not an integer operation
 ]) {
     assert.equal(relayHex.split(before).length, 2);
     const blob = Buffer.from(relayHex.replace(before, after), 'hex');
@@ -1317,11 +1317,11 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     execFileSync(validator, [path]);
     const hex = readFileSync(path).toString('hex');
     for (const [before, after] of [
-        ['220136', '220336'], // removed tee destination
-        ['220136', '210136'], // consume the store operand
-        ['701a2001', '701a2003'], // read a removed local
-        ['701a2001', '706b2001'], // binary operation instead of drop
-        ['701a2001', '70452001'], // leave an extra value on the stack
+        ['220236', '220336'], // removed tee destination
+        ['220236', '210236'], // consume the store operand
+        ['701a2002', '701a2003'], // read a removed local
+        ['701a2002', '706b2002'], // binary operation instead of drop
+        ['701a2002', '70452002'], // leave an extra value on the stack
     ]) {
         assert.equal(hex.split(before).length, 2, before);
         const blob = Buffer.from(hex.replace(before, after), 'hex');
