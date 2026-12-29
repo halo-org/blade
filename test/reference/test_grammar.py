@@ -1,4 +1,5 @@
 """Check EBNF predictions, native acceptance, erasure slots and canonical output."""
+from itertools import chain
 from random import Random
 import re
 import sys
@@ -582,11 +583,57 @@ def resumed_forms():
     yield from continuations(sites, layers, leaves)
 
 
+def contextual_forms():
+    # Contextual heads are labels here, not attributes or declarations.
+    # Resume at an optional payload's close, a field offset, a binding's
+    # type or the next operation requirement, including dotted names.
+    sites = tuple(module(decl) for decl in (
+        '(enum Event (generic T U) u16 (None 0) (state 0xff FOCUS) (op 256 U))',
+        '(enum Result u8 (Ok 1 (slice T)) (handle 0 FOCUS))',
+        '(struct S (layout 32 8) (escape FOCUS 0) (ct u64 24))',
+        '(struct S (open-record) (generic T U) (with FOCUS) (pure U))',
+        '(fn f (generic T U (needs lift ((state T)) FOCUS)) ((x T)) U x)',
+        '(fn f (generic T U (needs map (((Pair x y) FOCUS)) U)) () T x)',
+        '(effect E (op load ((op FOCUS)) T (uses (read op))) (op end () T))',
+        '(effect E (op load () T) (op save (((mut x) FOCUS)) T (spec (ensures true))))'))
+    layers = ('(mut-slice FOCUS)', '(array FOCUS 0xff)', '(array FOCUS 2)')
+    leaves = ('(array U 0x10~)', '(ref io.Stream~)', '(mut-ref io.Item~)', '(slice (ref T)~)')
+    yield from continuations(sites, layers, leaves)
+
+    # A mut binder nested inside a contextual pattern may be followed by
+    # another binder, another parameter or a statement in a match arm.
+    sites = (function('(let (state _ FOCUS tail) n) n'),
+             function('(let ((op x y) FOCUS _) n) n'),
+             function('(match n (case (or A B) 0) (case (with FOCUS) n))'),
+             function('(match n (case (handle FOCUS _) n) (case _ 1))'),
+             function('(handle n (with E (op get (((state FOCUS) T)) T n)))'),
+             module('(effect E (op load (((ct FOCUS) T) (x U)) T))'),
+             module('(fn f (generic T (needs a (((pure FOCUS) T)) T)) () T x)'),
+             module('(fn f ((x T) (((op _) FOCUS) U)) T x)'))
+    layers = ('(escape FOCUS _)', '(_ FOCUS (mut y))', '(effect _ FOCUS)')
+    yield from continuations(sites, layers, ('(mut cell~)',))
+
+    # Calls with those same heads can also be complete expressions. A
+    # close inside a proof, method or contract must restore that context.
+    sites = (function(slots='(proof (assert FOCUS) (by simp))'),
+             function(slots='(proof (decreases FOCUS) (show true))'),
+             function('(fn ((op T)) (spec (requires FOCUS) (ensures true)) op) n'),
+             function('(fn f (x y) (proof (by lemma FOCUS y)) x) n'),
+             function('(handle (op n) (with E (op get () T (escape FOCUS n))))'),
+             function('(while true (invariant FOCUS true) (decreases n) unit) n'),
+             module('(effect E (op get () T (spec (requires FOCUS) (ensures true))))'),
+             module('(struct S (layout 16 8) (inv true FOCUS) (state T 0))'))
+    layers = ('(with FOCUS)', '(op n FOCUS)', '(pure (state FOCUS))')
+    leaves = ('(len (source n)~)', '(comptime (effect n)~)',
+              '(not (pure true)~)', '(if (op n) (with n) (state n)~)')
+    yield from continuations(sites, layers, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
     seen = set()
-    for left, child, suffix in resumed_forms():
+    for left, child, suffix in chain(resumed_forms(), contextual_forms()):
         prefix = left + child
         opener = len(tokens(left))
         resume = len(tokens(prefix))
@@ -618,7 +665,7 @@ def recovery_boundaries(cli, grammars):
                     assert f'  ::: {cli.input}:{line - 1}:4' in lines and note in lines, lines
                 elif mode == 'fmt':
                     assert tokens(results[0].stdout.decode()) == stream
-    assert len(seen) == 3 * (384 + 256 + 32 + 256)
+    assert len(seen) == 3 * (384 + 256 + 32 + 256 + 256 + 64 + 256)
     print(f'resumed_forms={len(seen) // 3} resumed_span_pairs={2 * len(seen) // 3}')
     return len(seen)
 
