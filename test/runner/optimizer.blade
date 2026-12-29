@@ -497,6 +497,83 @@
     (need (== checks 192) "singleton and narrow immediate coverage")
     (return checks))
 
+  (fn occurrences ((image (slice u8)) (op (slice u8))) u64
+    (uses (read image op))
+    (bounds (stack 2048) (steps 36028797018963968))
+
+    (let (mut code) image)
+    (let (mut count) (type u64 0))
+    (while (> (len code) 0)
+      (decreases (len code))
+      (let offset (find code op))
+      (when (== offset (len code)) (return count))
+      (set! count (+ count 1))
+      (set! code (rest code (+ offset 1))))
+
+    (return count))
+
+  (fn paired-code ((code (slice u8)) (short (slice u8)) (long (slice u8))) unit
+    (uses linux (read code short long))
+    (bounds (stack 32768) (heap 1048576) (steps 36028797018963968))
+
+    (let wide (hex-bytes "b92500000031d248f7f1"))
+    (let narrow (hex-bytes "b9fb00000031d248f7f1"))
+    (need (== (occurrences code wide) 1) "repeated wide division")
+    (need (has code (join wide (hex-bytes "4889c34889d0"))) "wide quotient lost")
+    (need (== (occurrences code narrow) 2) "narrow division and final remainder")
+    (need (has code (join narrow (hex-bytes "4989c04889d0"))) "narrow quotient lost")
+    (need
+      (== (occurrences code (hex-bytes "b92f00000031d248f7f1")) 2)
+      "different dividends")
+    (need
+      (== (occurrences code (hex-bytes "b91100000031d248f7f1")) 2) "aliased dividend")
+    (need (has code (hex-bytes "eb00b8")) "empty write")
+    (need (has code (hex-bytes "eb06610a22625c63b8")) "decoded bytes")
+    (need
+      (has code (join (hex-bytes "eb7f") (join short (hex-bytes "b8"))))
+      "last short literal jump")
+    (need
+      (has code (join (hex-bytes "e980000000") (join long (hex-bytes "b8"))))
+      "first near literal jump"))
+
+  (fn paired-division ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (let file "test/blade/codegen/paired_division.blade")
+    (canonical s file)
+    (let short (mmap 127))
+    (let long (mmap 128))
+    (for i 0 127
+      (set! (at short i) 115))
+
+    (for i 0 128
+      (set! (at long i) 116))
+
+    (let expected (join "a\n\"b\\c" (join short long)))
+    (let exits (hex-bytes "b9ae2aa2b827f94849c8ef833bb374d8c9d8e1d915eaffff"))
+    (let (mut count) (type u64 0))
+    (for i 0 2
+      (let cc (select (== i 0) dev release))
+      (let (mut tiers) (Cursor "--internal-dev --internal-release build"))
+      (while (> (len tiers.data) 0)
+        (decreases (len tiers.data))
+        (let tier (next-item (ref tiers)))
+        (build-image s (args cc (args tier file)) "@/paired")
+        (verify-both s "@/paired" 0)
+        (when (not (same tier "--internal-dev"))
+          (paired-code (load (path s "@/paired")) short long)
+          (set! count (+ count 10)))
+        (let (mut command) (type (slice u8) "@/paired"))
+        (for j 0 (len exits)
+          (execute s command (at exits j))
+          (require s (same s.output expected) "literal write content")
+          (set! count (+ count 1))
+          (set! command (args command "x")))))
+
+    (need (== count 184) "paired arithmetic and literal writes")
+    (return count))
+
   (fn compact-frames ((s (ref Launch))) u64
     (uses linux (write s))
     (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
@@ -1271,6 +1348,7 @@
               (parameter-homes s)
               (fixed-views s)
               (singleton-views s)
+              (paired-division s)
               (index-operands s row.data)
               (counted-loops s row.data)))
           (set! label "opt_edge_checks=")))
