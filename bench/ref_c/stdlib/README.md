@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 689 workloads in both Blade Dev and Release,
+The first command checks 721 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -95,6 +95,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [pumps](pumps.blade) | Buffered output through a bounded byte ring with intermittent consumers |
 | [replies](replies.blade) | HTTP/1.1 status and reason checks, short writes and decimal and hexadecimal payload sizes |
 | [prefaces](prefaces.blade) | HTTP/2 initial SETTINGS frame splits, acknowledgements, payload capacity and parameter limits |
+| [csvrows](csvrows.blade) | CSV input prefixes, empty fields, quoted line breaks, malformed endings and short-output retries |
+| [respin](respin.blade) | RESP3 pipelines, nested aggregates, nullable values, signed limits and malformed prefixes |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -183,6 +185,13 @@ The preface cases split the first HTTP/2 SETTINGS frame at every byte
 and retry incomplete reads with space for the entire payload. The C
 reader evaluates each prefix from scratch. The checksum covers bytes
 consumed, read and end statuses, payload storage and final frame fields.
+
+The CSV and RESP readers process every prefix as a final input. In the
+Blade fixtures a caret stands for a carriage return. The C CSV reader
+scans a complete field before calculating the byte where a short read
+must stop. It checks progress before and after the retry. The C RESP
+reader uses recursive descent. Each completed item contributes its tag,
+position, depth, frame offset, value and payload to the checksum.
 
 The LZ77 block rows check the status, size and full destination buffer,
 including any prefix written before failure. The C RESP writer consumes

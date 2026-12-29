@@ -229,5 +229,7 @@ int main(void) {
     bench_pumps();
     bench_replies();
     bench_prefaces();
+    bench_csvrows();
+    bench_respin();
     return fflush(stdout) != 0;
 }
