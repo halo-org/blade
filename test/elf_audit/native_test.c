@@ -39,11 +39,12 @@ static void control(const char *name) {
    the single load includes the frame table and footer. Replay cuts at
    header, row and footer boundaries through both command-line verifiers
    as well. The older small samples replay every cut after the header. */
-static unsigned tier_prefixes;
+static unsigned tier_prefixes, package_prefixes;
 static unsigned short_reads(const char *path, size_t length, size_t table) {
     const char *base = strrchr(path,'/');
     base = base ? base+1 : path;
-    int tier = !strncmp(base,"tier-",5);
+    int package = !strncmp(base,"pkg-",4);
+    int tier = package || !strncmp(base,"tier-",5);
     if (!tier && strcmp(base,"specialize.elf") && strcmp(base,"meter.elf") && strcmp(base,"loops.elf"))
         return 0;
     check(length > 120 && image.count == 1 && image.rx[0].size == length,base);
@@ -51,7 +52,8 @@ static unsigned short_reads(const char *path, size_t length, size_t table) {
     for (size_t n = tier ? 0 : 120; n < length; ++n) {
         check(!parse(&image,file,n),base);
         if (tier) {
-            ++tier_prefixes;
+            if (package) ++package_prefixes;
+            else ++tier_prefixes;
             int header = n <= 1 || n == 63 || n == 64 || n == 119 || n == 120;
             int frame = n >= table && ((n-table)%16 == 0 || (n-table)%16 == 15);
             if (!header && !frame && n < length-16) continue;
@@ -607,11 +609,14 @@ static void tier_headers(const char *base, size_t table) {
    ordinal, never by machine-code offset. The extra wide helper has no
    counterpart in the single-module products. */
 static unsigned tier_images, tight_rows, transferred, underfunded;
-static void tier_budgets(const char *base, size_t table, const Native *out) {
-    enum { TIERS = 6, ROWS = 64 };
+static unsigned package_images, package_rows, package_transfers;
+static void tier_budgets(const char *base, size_t table, const Native *out, int package) {
+    enum { TIERS = 6, ROWS = 256 };
     static uint64_t required[TIERS][ROWS], declared[ROWS];
     static unsigned common, entry;
-    unsigned tier = tier_images++ % TIERS;
+    /* Linux and replay have different closures. Each gets its own set of
+       Dev, checked and tuned budgets, without the wide helper variants. */
+    unsigned tier = package ? package_images++ % 3 : tier_images++ % TIERS;
     if (!tier) {
         common = out->frames;
         entry = out->entry;
@@ -640,7 +645,8 @@ static void tier_budgets(const char *base, size_t table, const Native *out) {
     for (unsigned i = 0; i < out->frames; ++i) {
         snprintf(name,sizeof name,"%s-tight-row-%u",base,i);
         replace(name,table+16*i+8,8,required[tier][i]-1);
-        ++tight_rows;
+        if (package) ++package_rows;
+        else ++tight_rows;
     }
     for (unsigned donor = 0; donor < tier; ++donor) {
         int enough = 1;
@@ -651,8 +657,9 @@ static void tier_budgets(const char *base, size_t table, const Native *out) {
         snprintf(name,sizeof name,"%s%s-from-%u",enough ? "exact-" : "",base,donor);
         control(enough ? NULL : name);
         if (enough) save_image(name,image.length);
-        else ++underfunded;
-        ++transferred;
+        else if (!package) ++underfunded;
+        if (package) ++package_transfers;
+        else ++transferred;
     }
     for (unsigned i = 0; i < out->frames; ++i)
         memcpy(file+table+16*i+8,&declared[i],8);
@@ -666,11 +673,15 @@ static unsigned profiles, measured_rows, shortened_rows;
 static void profile_contracts(const char *path, size_t table, const Native *out, int compiler) {
     const char *base = strrchr(path,'/');
     base = base ? base+1 : path;
+    if (!strncmp(base,"pkg-",4)) {
+        tier_budgets(base,table,out,1);
+        return;
+    }
     if (!compiler && strncmp(base,"tier-",5) && strncmp(base,"opt-",4) &&
         strncmp(base,"bench-",6)) return;
     if (!strncmp(base,"tier-",5)) {
         tier_headers(base,table);
-        tier_budgets(base,table,out);
+        tier_budgets(base,table,out,0);
     }
     ++profiles;
     size_t root = table+16*out->entry;
@@ -989,6 +1000,10 @@ int main(int argc, char **argv) {
     check(elf_headers && abi_headers && elf_headers+abi_headers == tier_images*960,"tier headers");
     check(tight_rows >= 350 && directory_cuts == (tier_images+tight_rows)*16,"tier directory");
     check(transferred == 75 && underfunded && underfunded < transferred,"tier transfers");
+    check(package_images == 6 && package_rows >= 700 && package_transfers == 6,"package tiers");
+    check(package_prefixes > 200000,"package short reads");
+    printf("package_images=%u package_rows=%u package_transfers=%u package_prefixes=%u\n",
+           package_images,package_rows,package_transfers,package_prefixes);
     printf("elf_headers=%u abi_headers=%u directory_cuts=%u\n",elf_headers,abi_headers,directory_cuts);
     printf("tight_rows=%u transferred=%u underfunded=%u\n",tight_rows,transferred,underfunded);
     check(profiles == 48 && measured_rows >= 680 && shortened_rows >= 590,"profile coverage");

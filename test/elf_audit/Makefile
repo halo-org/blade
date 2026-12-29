@@ -72,6 +72,8 @@ native-images: native-compiler
 endif
 NATIVE := native_test.c native.c image.c digest.c
 SAMPLES := specialize meter json status
+PKG := ../../examples/signed_pkg
+PKG_IMAGES := $(foreach app,linux replay,$(addprefix $(BUILD)/pkg-$(app)-,dev.elf build.elf tuned.elf))
 PROFILES := constants copy_edges counted_loops index_guards register_homes
 PROFILE_IMAGES := $(foreach p,$(PROFILES),$(addprefix $(BUILD)/tier-$(p)-,dev.elf build.elf tuned.elf wide-dev.elf wide-build.elf wide-tuned.elf))
 CT := ../blade/ct/ct_verify
@@ -85,7 +87,7 @@ OPT_IMAGES := $(CHECKED:%=$(BUILD)/opt-%.elf)
 CODEGEN := $(BUILD)/indices.elf $(BUILD)/loops.elf $(BUILD)/loops-wide.elf \
            $(BUILD)/homes.elf $(BUILD)/homes-wide.elf $(BUILD)/guards.elf $(BUILD)/routes.elf
 NATIVE_IMAGES := $(COMPILER)/blade_rel $(COMPILER)/blade1 $(SAMPLES:%=$(BUILD)/%.elf) \
-                 $(QUERY_IMAGES) $(CT_IMAGES) $(CHECKED:%=$(BUILD)/bench-%.elf) $(CODEGEN) $(PROFILE_IMAGES) $(OPT_IMAGES)
+                 $(QUERY_IMAGES) $(CT_IMAGES) $(CHECKED:%=$(BUILD)/bench-%.elf) $(CODEGEN) $(PROFILE_IMAGES) $(OPT_IMAGES) $(PKG_IMAGES)
 APP := ../../examples/status_app
 STD := --std --std-dir ../../src/std
 
@@ -99,6 +101,12 @@ native-images: | $(BUILD)
 	$(COMPILER)/blade_rel build --nonfunc $(STD) ../blade/stdlib/std_json.blade -o $(BUILD)/json.elf
 	$(COMPILER)/blade_rel build --nonfunc $(STD) $(APP)/page.blade $(APP)/status.blade \
 	    $(APP)/driver.blade $(APP)/replay.blade -o $(BUILD)/status.elf
+	@set -e; for app in linux replay; do \
+	    set -- --nonfunc $(STD) $(PKG)/$$app.blade $(PKG)/logic.blade $(PKG)/service.blade; \
+	    $(COMPILER)/blade1 --internal-dev "$$@" -o $(BUILD)/pkg-$$app-dev.elf; \
+	    $(COMPILER)/blade_rel build "$$@" -o $(BUILD)/pkg-$$app-build.elf; \
+	    $(COMPILER)/blade_rel --internal-release "$$@" -o $(BUILD)/pkg-$$app-tuned.elf; \
+	done
 	# Keep the sentinel in a register: immediate half-word stores are outside
 	# the structural subset. The Python check uses the unmodified fixture.
 	sed 's/(set! (at short i) 0xffff)/(set! (at short i) (u16 0xffff))/' \
@@ -162,12 +170,15 @@ native-check: native-images $(BUILD)/elf_audit $(BUILD)/native-gcc $(BUILD)/nati
 	    reject back-edge $$image; \
 	    reject options $$image --native --secrets=rdi; \
 	    reject options $$image --native --emit=$$dir/manifest; \
-	    for good in $(CT_IMAGES) $(CHECKED:%=$(BUILD)/bench-%.elf) $(CODEGEN) $(PROFILE_IMAGES) $(OPT_IMAGES); do \
+	    for good in $(CT_IMAGES) $(CHECKED:%=$(BUILD)/bench-%.elf) $(CODEGEN) $(PROFILE_IMAGES) $(OPT_IMAGES) $(PKG_IMAGES); do \
 	        $$audit $$good --native | grep -q '^accepted native structural-only '; \
 	    done; \
-	    $(BUILD)/native-gcc $$dir $(NATIVE_IMAGES); \
-	    $(BUILD)/native-clang - $(NATIVE_IMAGES); \
-	    $(BUILD)/native-san - $(NATIVE_IMAGES); \
+	    $(BUILD)/native-gcc $$dir $(NATIVE_IMAGES) >$(BUILD)/native-gcc.log; \
+	    $(BUILD)/native-clang - $(NATIVE_IMAGES) >$(BUILD)/native-clang.log; \
+	    $(BUILD)/native-san - $(NATIVE_IMAGES) >$(BUILD)/native-san.log; \
+	    cmp $(BUILD)/native-gcc.log $(BUILD)/native-clang.log; \
+	    cmp $(BUILD)/native-gcc.log $(BUILD)/native-san.log; \
+	    cat $(BUILD)/native-gcc.log $(BUILD)/native-clang.log $(BUILD)/native-san.log; \
 	    for bad in $$dir/*; do \
 	        case $$bad in */exact-*) \
 	            $$audit $$bad --native | grep -q '^accepted native structural-only '; \
