@@ -328,6 +328,18 @@ def alternating_bytes():
                 yield from lane_operands(disp, lane)
 
 
+def mirrored_words():
+    # Repeat the high half of a signed disp32, then complement just
+    # the low half. With one byte free in each half this covers every
+    # low byte without letting the high word collapse to a sign fill.
+    for high in (0x6c, -0x64):
+        for lane in range(256):
+            word = (high << 8) | lane
+            for mask in (0, 0xffff):
+                disp = (word << 16) | ((word ^ mask) & 0xffff)
+                yield from lane_operands(disp, lane)
+
+
 def move_lanes():
     # Walk a changed byte through every lane of two nonuniform constants.
     # A write to a 32-bit register zeroes its high half. Every 64-bit
@@ -689,6 +701,29 @@ def constant_links():
                 yield 'ret', 'ret'
 
 
+def stack_links():
+    # Link to both sides of a memory operand. Toggle the register
+    # banks on both stack instructions and cross the short displacement
+    # boundary at the same time, in each direction.
+    jumps = 'jo jb jae je jne jbe ja js jns jl jge jle jg'.split()
+    for band, disp in enumerate((-129, -128, 127, 128)):
+        for i, reg in enumerate(REGS):
+            for j, base in enumerate(REGS):
+                n = 256 * band + 16 * i + j
+                other = n ^ 0x188
+                yield f':save_{n} push {reg}', f'save_{n}: push {reg}'
+                load = f'mov {reg},[{base}{disp:+}]'
+                yield load, load
+                yield f':take_{n} pop {base}', f'take_{n}: pop {base}'
+                yield f'lea {base},save_{other}', f'lea {base},[rip+save_{other}]'
+                yield f'lea {reg},take_{other}', f'lea {reg},[rip+take_{other}]'
+                jump = f'{jumps[n % len(jumps)]} save_{other}'
+                yield jump, '{disp32} ' + jump
+                call = f'call take_{other}'
+                yield call, call
+                yield 'ret', 'ret'
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -834,6 +869,8 @@ def outside_seed():
                 yield f'cmovs {reg},{mem}'
                 yield f'shrd {mem},{narrow},{(j + k) % 16}'
                 yield f'bt {mem},{reg}'
+                yield f'bsf {reg},{mem}'
+                yield f'bsr {narrow},{mem}'
                 yield f'movzx {reg},byte ptr {mem}'
                 yield f'movsx {reg},word ptr {mem}'
                 yield f'movsxd {reg},dword ptr {mem}'
@@ -897,7 +934,10 @@ def rejected(asm):
                  f'shld dword ptr [{reg}+128],r15w,cl', f'shrd {reg},r13b,cl',
                  f'movzx {reg},dword ptr [{reg}+127]', f'movsx {reg},qword ptr [{reg}-128]',
                  f'movsxd {reg},dword ptr [{reg}+rsp*4]', f'movsx {reg},[rip+{reg}*8-129]',
-                 f'movzx word ptr [{reg}+128],al', f'movsxd byte ptr [{reg}],r8d']
+                 f'movzx word ptr [{reg}+128],al', f'movsxd byte ptr [{reg}],r8d',
+                 f'bsf {reg},word ptr [{reg}+127]', f'bsr {reg},r15d',
+                 f'bsr {reg},qword ptr [{reg}+rsp*4]', f'bsf {reg},[rip+{reg}*8-129]',
+                 f'bsf qword ptr [{reg}-128],r10', f'bsr {reg},byte ptr [{reg}+128]']
         for value in (-2**31 - 1, 2**31):
             cases.extend([f'mov r9,[{reg}{value:+}]', f'mov [{reg}{value:+}],r9'])
             cases.extend(f'{op} {reg},{value}' for op in (*ALU, 'test'))
@@ -948,6 +988,8 @@ def differential(asm):
     assert adjacent == 1310720, adjacent
     alternating = cross_independent(asm, alternating_bytes())
     assert alternating == 1310720, alternating
+    mirrored = cross_independent(asm, mirrored_words())
+    assert mirrored == 1310720, mirrored
     lanes = cross_independent(asm, move_lanes())
     assert lanes == 48960, lanes
     words = cross_independent(asm, signed_words())
@@ -982,14 +1024,16 @@ def differential(asm):
     assert directions == 8192, directions
     constants = cross_check(asm, constant_links())
     assert constants == 7168, constants
+    stacks = cross_check(asm, stack_links())
+    assert stacks == 8192, stacks
     relative = fixups + chains + nested + strided + shifts + arithmetic
     relative += variable + products + quotients + links + comparisons + widths
-    relative += directions + constants
+    relative += directions + constants + stacks
     unsupported, malformed = rejected(asm)
-    assert (unsupported, malformed) == (35664, 665)
+    assert (unsupported, malformed) == (37584, 707)
     total = len(batch) + 6 + extra + edges + disp8 + sib
     total += alu + extreme + carries + interior + seams + signs + ends + adjacent
-    total += alternating + lanes + words + immediates
+    total += alternating + mirrored + lanes + words + immediates
     print(f'GNU as: exact seed match, {total} instructions, '
           f'{relative} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
