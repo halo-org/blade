@@ -185,6 +185,33 @@ def stream_boundaries(exe):
     print(f'hex_stream_pairs={cases}')
 
 
+def stopped_reads(exe):
+    # A bad byte must flush the valid prefix and stop, not read another
+    # block. Use regular files so both inherited offsets are observable.
+    # Start inside the files to distinguish read boundaries from pages.
+    source, dest = exe.with_suffix('.in'), exe.with_suffix('.out')
+    cases = 0
+    for start in (1, 127, 4095):
+        for offset in (BLOCK - 1, BLOCK, BLOCK + 1, 2 * BLOCK - 1, 2 * BLOCK, 2 * BLOCK + 1):
+            for suffix in (b'', b'a', b'B;ignored\r3', b'#\xff\0!\nE'):
+                digits = b'5c' * ((offset - len(suffix)) // 2)
+                prefix = (digits + suffix).rjust(offset)
+                want, _ = decode_prefix(prefix)
+                source.write_bytes(b'!' * start + prefix + b'!' + b'00' * BLOCK)
+                guard = b'\xaa' * (start + BLOCK + 17)
+                dest.write_bytes(guard)
+                with source.open('rb') as inp, dest.open('r+b') as out:
+                    inp.seek(start)
+                    out.seek(start)
+                    checked(exe, stdin=inp, stdout=out, status=1)
+                    assert inp.tell() == start + (offset // BLOCK + 1) * BLOCK
+                    assert out.tell() == start + len(want)
+                assert dest.read_bytes() == guard[:start] + want + guard[start + len(want):]
+                cases += 1
+    assert cases == 72
+    print(f'hex_stopped_reads={cases}')
+
+
 def interactive_stream(exe):
     # Unlike subprocess.run with one input buffer, a round trip forces
     # the seed to flush on a short read before it can see the next byte.
@@ -278,6 +305,7 @@ def verify(exe):
     check(exe, b"A0" * BLOCK + b"Z", b"\xa0" * BLOCK, 1)
     check(exe, b"ff" * BLOCK + b"#" * BLOCK, b"\xff" * BLOCK)
     stream_boundaries(exe)
+    stopped_reads(exe)
     interactive_stream(exe)
     flush_frontiers(exe)
     io_errors(exe, b'ff')

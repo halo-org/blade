@@ -39,10 +39,38 @@ def compile_program(vm, sources, dest):
     return elapsed
 
 
+def mini_images(compiler, directory):
+    # Exercise every possible exit byte in a child compiled by Mini.
+    # The final digit lands on the last byte of its single 4096-byte
+    # read. Reuse the output path to catch stale exit bytes.
+    source, child = directory / 'long input', directory / 'mini child'
+    for result in range(256):
+        tail = f'{2**64 - 1} + {result + 1}'.encode()
+        source.write_bytes(tail.rjust(4096) + b'!')
+        assert not run(compiler, source, child)
+        body = struct.pack('<BIBI2s', 0xbf, result, 0xb8, 231, b'\x0f\x05')
+        assert read_exe(child)[120:] == body
+        assert not run(child, status=result)
+    # Invalid inputs must leave an existing output file untouched. Move
+    # the same invalid byte just inside the read and end on a plus sign.
+    previous = read_exe(child)
+    for text, status in ((b'', 3), (b'1!'.rjust(4096), 4), (b'1+'.rjust(4096) + b'2', 4)):
+        source.write_bytes(text)
+        assert not run(compiler, source, child, status=status)
+        assert read_exe(child) == previous
+    print('boot_mini_exit_bytes=256')
+
+
 def native(images, directory):
     assert run(images['hello']) == b'Hello, Blade!\n'
     assert run(images['echo']) == b''
     assert run(images['echo'], 'argv', '', 'a b', 'λ') == 'argv\n\na b\nλ\n'.encode()
+    # Raw argument bytes, including embedded newlines and non-UTF-8,
+    # separated by empty arguments and spanning multiple pages.
+    raw = bytes(range(1, 256)) * 17
+    for n in (255, 256, 257, 4095, 4096, 4097):
+        args = (b'', raw[:n], b'', raw[:n][::-1], b'')
+        assert run(images['echo'], *args) == b''.join(arg + b'\n' for arg in args)
     assert run(images['fib']) == struct.pack('<I', 317811)
     rng = random.Random(4194424)
     for size in (0, 1, 2, 7, 64, 127, 256):
@@ -543,6 +571,7 @@ def main(directory):
         run(vm, BOOT, alternate, erased)
         assert alternate.read_bytes() == images[name].read_bytes()
     native(images, directory)
+    mini_images(images['mini'], directory)
     guards(vm, directory)
     shared_guards(vm, directory)
     shared_returns(vm, directory)
