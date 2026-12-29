@@ -125,9 +125,17 @@ def run(name, command):
 
 def run_suites(bench):
     # Keep timed runs isolated and report in suite order.
-    names, commands = zip(*suites(bench))
-    with ThreadPoolExecutor(max_workers=1 if bench else len(names)) as pool:
-        yield from zip(names, pool.map(run, names, commands), strict=True)
+    jobs = list(suites(bench))
+    with ThreadPoolExecutor(max_workers=1 if bench else len(jobs)) as pool:
+        pending = {}
+        for name, command in jobs:
+            # test.sh --cli rewrites build/blade1 and build/blade_rel.
+            # Do not let the C matrix execute a partially rebuilt compiler.
+            if name == 'ref_c' and not bench:
+                pending['cli_native'].result()
+            pending[name] = pool.submit(run, name, command)
+        for name, future in pending.items():
+            yield name, future.result()
 
 
 def main():
