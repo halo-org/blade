@@ -128,6 +128,81 @@ for (let n = 0; n <= 3; n++) {
     checkMux(32768, n, data.length - 12);
 }
 
+// The tape stores the complete sequence of returns and handler entries,
+// one hexadecimal digit per event. An escape skips all intervening returns.
+const handoff = instantiate(load('handoff'));
+const mail = new Uint8Array(handoff.memory.buffer);
+const mailExit = Symbol('mail'), traceExit = Symbol('trace');
+function delivery(x, y) {
+    const events = [];
+    function route(key) {
+        events.push(8);
+        if (key === 2) throw mailExit;
+        if (key === 6) {
+            events.push(11);
+            throw traceExit;
+        }
+        events.push(9);
+        return key ^ 90;
+    }
+    function relay() {
+        events.push(2);
+        if (!y) return 10;
+        events.push(5);
+        if (y === 1) return null;
+        if (y % 2) return 11;
+        const reply = route(y);
+        events.push(3);
+        if (y === 4) return 12;
+        events.push(1);
+        return reply ^ 128;
+    }
+    let result;
+    try {
+        const first = route(x);
+        events.push(1);
+        const reply = relay();
+        if (reply !== null) events.push(4);
+        events.push(6, 7, 10);
+        result = first ^ (reply === null ? 20 : reply ^ 16) ^ 32 ^ 64;
+    } catch (exit) {
+        if (exit === mailExit) {
+            events.push(10);
+            result = 30 ^ 64;
+        } else if (exit === traceExit) result = 93;
+        else throw exit;
+    }
+    return {result, events};
+}
+function checkHandoff(src, n, dst) {
+    const input = mail.slice(src, src + n);
+    const {result, events} = delivery(input[0] || 0, input[1] || 0);
+    const before = mail[dst - 1], after = mail[dst + 12];
+    assert.equal(handoff.run(src, n, dst), result);
+    const [count, hi, lo] = new Uint32Array(mail.buffer, dst, 3);
+    assert.equal(count, events.length);
+    assert.equal(hi * 2 ** 32 + lo, events.reduce((v, digit) => v * 16 + digit, 0));
+    assert.deepEqual(mail.subarray(src, src + n), input);
+    assert.equal(mail[dst - 1], before);
+    assert.equal(mail[dst + 12], after);
+    ++runs;
+}
+mail.fill(0x5a);
+for (let i = 0; i < 65536; i++) {
+    mail[32768] = i & 255;
+    mail[32769] = i >>> 8;
+    checkHandoff(32768, 2, 65536);
+}
+for (const args of [[131071, 2, 65536], [131073, 0, 65536], [-1, 1, 65536],
+                    [32768, -1, 65536], [32768, 2, 131061], [32768, 2, -1]]) {
+    unchangedOnTrap(handoff, ...args);
+    for (let n = 0; n <= 3; n++) {
+        mail.set([255, 6, 2].slice(0, n), mail.length - n);
+        checkHandoff(mail.length - n, n, 65536);
+        checkHandoff(32768, n, mail.length - 12);
+    }
+}
+
 const raw = new Uint8Array(linear.memory.buffer);
 for (const address of [0, 65534, raw.length - 5]) {
     raw.fill(0x5a);
