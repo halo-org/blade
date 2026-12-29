@@ -1,0 +1,137 @@
+(module Ratchet
+  (export run)
+  (import)
+
+  (checked-slices)
+
+  (effect Ticket
+    (op post ((code u32) (amount u32)) u32))
+
+  (fn charge ((key u32) (value u32)) u32
+    (uses Ticket)
+    (bounds (stack 512) (steps 512))
+
+    (^ (Ticket.post key value) 0x80000003))
+
+  (struct Meter (open-record)
+    (calls u32)
+    (balance u32))
+
+  (struct Pair (open-record)
+    (low u32)
+    (high u32))
+
+  (enum Move u32
+    (Keep 0)
+    (Rise 7 u32)
+    (Fall 31 u32))
+
+  (fn less ((a u32) (b u32)) bool
+    (bounds (stack 256) (steps 256))
+
+    (< (^ a 0x80000000) (^ b 0x80000000)))
+
+  (fn arithmetic ((n u32) (count u32)) u32
+    (bounds (stack 256) (steps 256))
+
+    (let pad (- (u32 0) (>> n 31)))
+    (^ pad (>> (^ n pad) count)))
+
+  (fn classify ((key u32) (x u32)) Move
+    (bounds (stack 256) (steps 512))
+
+    (when (== (& key 1) 0) (return (Keep)))
+    (when (!= (& key 2) 0) (return (Fall x)))
+    (Rise x))
+
+  (fn delta ((op Move) (prior Move) (y u32)) u32
+    (bounds (stack 512) (steps 1024))
+
+    (match op
+      (case Keep y)
+      (case (Fall n) (- n y))
+      (case (Rise n)
+        (cond
+          (on (less n y)
+            (match prior
+              (case (Rise v) (+ v n))
+              (case (Fall v) (^ v n))
+              (case Keep (- y n))))
+          (+ n y)))))
+
+  (fn mix ((a u32) (b u32) (fee u32)) Pair
+    (bounds (stack 256) (steps 512))
+
+    (Pair (+ a fee) (^ b fee)))
+
+  (fn forward ((value Pair) (fee u32)) Pair
+    (bounds (stack 512) (steps 1024))
+
+    (mix value.high value.low fee))
+
+  (fn relay ((key u32) (value u32)) u32
+    (uses Ticket)
+    (bounds (stack 2048) (steps 4096))
+
+    (handle (charge key value)
+      (with Ticket
+        (op post ((code u32) (amount u32)) u32
+          (when (!= (& code 4) 0) (escape (- amount 19)))
+          (return (+ (Ticket.post code amount) 5))))))
+
+  (fn walk ((data (mut-slice u32)) (seed u32) (strict u32) (shift u32)) u32
+    (uses Ticket (write data))
+    (bounds (stack 4096) (steps 262144))
+
+    (let (mut state) (type Pair (Pair seed (^ seed 0x80000000))))
+    (let (mut prior) (type Move (Keep)))
+    (let (mut i) (type u32 0))
+    (while (< i 9)
+      (decreases (- 9 i))
+      (when (!= (& i 8) 0) (return (- state.low state.high)))
+      (let key (at data (+ i 8)))
+      (let x (at data i))
+      (let y state.high)
+      (let a state.low)
+      (let signed (arithmetic x shift))
+      (let logical (>> x shift))
+      (let left (<< y shift))
+      (let below (< x y))
+      (let negative (less x a))
+      (let clear (== (& x 16) 0))
+      (let step (classify key x))
+      (let change (delta step prior y))
+      (let (mut base) (type u32 (^ signed a)))
+      (when (== strict i) (set! base (+ base (payload step Rise))))
+      (let bill (relay key (+ base change)))
+      (let pair (forward state bill))
+      (let (mut p) (type u32 signed))
+      (when (or clear (< (- x y) 17)) (set! p logical))
+      (let (mut q) (type u32 (+ x change)))
+      (when (and below negative) (set! q left))
+      (let lo (^ pair.low p a key))
+      (let hi (+ pair.high q base y))
+      (set! state (Pair lo hi))
+      (set! prior step)
+      (set! (at data i) (^ lo hi))
+      (set! i (+ i 1)))
+
+    (- state.low state.high))
+
+  (fn run ((meter (mut-ref Meter)) (words (mut-slice u32))) u32
+    (uses (write meter words))
+    (bounds (stack 8192) (steps 524288))
+
+    (let shift (& (at words 0) 31))
+    (let strict (at words 1))
+    (let offset (at words 2))
+    (let seed meter.balance)
+    (let result
+      (handle (walk (window words offset 16) seed strict shift)
+        (with Ticket (state meter)
+          (op post ((code u32) (amount u32)) u32
+            (set! meter.calls (+ meter.calls 1))
+            (set! meter.balance (^ (+ meter.balance amount) code))
+            (when (!= (& code 8) 0) (escape (- code meter.balance)))
+            (return meter.balance)))))
+    (+ result meter.calls)))
