@@ -160,6 +160,22 @@ int main(int argc, char **argv) {
             p[8 - j] = p[j + 1] | 128;
         }
     }
+    /* Place arbitrary bytes one word apart at the same lane offset.
+       Reverse the surrounding hit and miss pattern in the second word. */
+    enum { borders = runs4 + quads * 32 };
+    _Static_assert(borders + 4095 + pairs * 32 <= size - block, "word borders");
+    for (unsigned w = 0; w < pairs; ++w) {
+        unsigned char *p = source + align + borders + w * 32 + w % 8;
+        p[0] = 0;
+        p[17] = 255;
+        for (unsigned j = 1; j < 8; ++j) {
+            unsigned index = (w + j) % 16;
+            p[j] = j % 2 ? hits[index] : misses[index];
+            p[j + 8] = j % 2 ? misses[index] : hits[index];
+        }
+        p[8] = w >> 8;
+        p[16] = w & 255;
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -211,6 +227,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {11, 8};
         feed(range, sizeof range);
         verify(align + runs4 + w * 32 + 11, 10);
+    }
+    for (unsigned w = 0; w < pairs; ++w) {
+        uint32_t range[] = {w % 8, 16};
+        feed(range, sizeof range);
+        verify(align + borders + w * 32 + range[0], 18);
     }
     finish_cases();
 }

@@ -288,5 +288,25 @@ int main(int argc, char **argv) {
             check(ast[list + 2].end + 1 == ast[list].end, "reopened string extent");
         }
     }
+    /* A comment after each atom hides delimiters that become ordinary
+       data in the strings on the way back out. End at the last byte. */
+    for (unsigned depth = 1; depth <= 16; ++depth) {
+        const char open[] = "(key; ) ( \"\n", close[] = "\"(; )\")";
+        size_t start = size - depth * (sizeof open + sizeof close - 2);
+        memset(source + size - 1024, '\n', 1024);
+        for (unsigned i = 0; i < depth; ++i) {
+            memcpy(source + start + i * (sizeof open - 1), open, sizeof open - 1);
+            memcpy(source + size - (i + 1) * (sizeof close - 1), close, sizeof close - 1);
+        }
+        exercise(1024);
+        check(used == 3 * depth, "comment and string count");
+        for (unsigned i = 0; i < depth; ++i) {
+            unsigned list = 2 * i + 1, atom = list + 1, tail = used - i;
+            check(ast[list].first == atom && ast[atom].next == atom + 1, "atom sibling");
+            check(ast[atom].end == ast[atom].start + 3, "comment starts after key");
+            check(ast[list].next == (i ? tail + 1 : 0), "enclosing sibling");
+            check(!ast[tail].next && ast[tail].end + 1 == ast[list].end, "string closes list");
+        }
+    }
     finish_cases();
 }

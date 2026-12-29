@@ -192,5 +192,19 @@ int main(int argc, char **argv) {
         a[count - lanes] = 5 * FLT_TRUE_MIN;
         exercise(sign * (2 * FLT_TRUE_MIN));
     }
+    /* Above twice the smallest normal value the spacing is two
+       subnormal units. Add one, two or three of these units in a
+       second window and check the two ties on either side. */
+    a[count - lanes] = 0;
+    const int rounded[] = {0, 2, 4};
+    for (int sign = -1; sign <= 1; sign += 2) {
+        a[8] = sign * FLT_MIN;
+        b[8] = 2;
+        b[count - lanes + 8] = (float)sign;
+        for (int i = 0; i < 3; ++i) {
+            a[count - lanes + 8] = (i + 1) * FLT_TRUE_MIN;
+            exercise(sign * (2 * FLT_MIN + rounded[i] * FLT_TRUE_MIN));
+        }
+    }
     finish_cases();
 }

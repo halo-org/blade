@@ -292,6 +292,31 @@ static void bands(unsigned n, unsigned first) {
     finish_trace();
 }
 
+/* Replace half of a cyclic range before restoring the keys in the
+   opposite order. Keep at least half the original keys live throughout. */
+static void replace_half(unsigned n, unsigned phase) {
+    words = used = 0;
+    root = alloc_node();
+    unsigned first = n * phase / 4;
+    for (unsigned i = 0; i < n; ++i) command(add, edge(i), 0);
+    for (unsigned i = 0; i < n / 2; ++i) {
+        unsigned index = (first + i) % n;
+        command(drop, edge(index), edge(index));
+        command(add, edge(index + n), 0);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT64_C(1) << 32, 1, &height) == n, "replacement count");
+    for (unsigned i = n; i; --i) {
+        unsigned index = (first + i - 1) % n;
+        int moved = i <= n / 2;
+        command(probe, edge(index), moved ? 0 : edge(index));
+        command(drop, edge(index + n), moved ? edge(index + n) : 0);
+        command(add, edge(index), moved ? 0 : edge(index));
+    }
+    for (unsigned i = 0; i < n; ++i) command(drop, edge(i), edge(i));
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -343,5 +368,7 @@ int main(int argc, char **argv) {
     }
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i)
         for (unsigned first = 0; first < 4; ++first) bands(domains[i], first);
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i)
+        for (unsigned phase = 0; phase < 4; ++phase) replace_half(domains[i], phase);
     finish_cases();
 }
