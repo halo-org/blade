@@ -72,8 +72,23 @@
     (feed s "@/app" "@xDDDD!" 1)
     (return (feed s "@/app" "@xDDD" 3)))
 
-  (fn mutate ((s (ref Launch)) (tool (slice u8))) u64
-    (uses linux (write s) (read tool))
+  (fn refusal ((s (ref Launch)) (command (slice u8)) (code u64)) unit
+    (uses linux (write s) (read command))
+    (bounds (stack 65536) (heap 8388608) (steps 288230376151711744))
+
+    (need (> code 0) command)
+    (let out (path s "@/app"))
+    (remove out)
+    (execute s (args dev command) code)
+    (no-output s out)
+    (let report (join s.output ""))
+    (let errors (join s.errors ""))
+    (execute s (args release command) code)
+    (no-output s out)
+    (return (require s (and (same s.output report) (same s.errors errors)) command)))
+
+  (fn mutate ((s (ref Launch))) u64
+    (uses linux (write s))
     (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
 
     (let (mut cases) (type Cursor (Cursor (load "test/runner/fixtures/corpus.edits"))))
@@ -90,20 +105,26 @@
       (save (path s "@/mutant.blade") (replacement text needle new))
       (let files (bundle module-name))
       (when (== code 8)
-        (image s (args tool (args "--internal-dev --nonfunc" files)))
-        (execute s (args tool "verify @/app") 8)
-        (set! controls (+ controls 1)))
-      (let command (args tool (args row.data files)))
+        (let (mut first) "")
+        (for i 0 2
+          (let tool (select (== i 0) dev release))
+          (image s (args tool (args "--internal-dev --nonfunc" files)))
+          (execute s (args tool "verify @/app") 8)
+          (require s (== (len s.output) 0) "refused image")
+          (if (== i 0)
+            (body
+              (set! first (join s.errors "")))
+            (body
+              (require s (same s.errors first) "verification refusal")))
+          (set! controls (+ controls 1))))
+      (let command (args row.data files))
       (let audit (same row.data "audit --strict"))
-      (let out (path s "@/app"))
-      (remove out)
-      (execute s (select audit command (args command "-o @/app")) code)
-      (no-output s out)
+      (refusal s (select audit command (args command "-o @/app")) code)
       (when (> (len reason) 0)
         (require s (or (has s.output reason) (has s.errors reason)) reason))
-      (set! controls (+ controls 1)))
+      (set! controls (+ controls 2)))
 
-    (need (== controls 24) "strict controls")
+    (need (== controls 48) "strict controls")
     (return controls))
 
   (struct StrictTotals
@@ -118,6 +139,22 @@
     (bounds (stack 2048) (heap 8192) (steps 1099511627776))
 
     (return (join "test/blade/proof/" (join name suffix))))
+
+  (fn paired-vectors ((s (ref Launch)) (name (slice u8))) u64
+    (uses linux (write s) (read name))
+    (bounds (stack 139264) (heap 16777216) (steps 1152921504606846976))
+
+    (let (mut rows) (Cursor (load (fixture name ".vectors"))))
+    (let (mut count) 0)
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (let (mut row) (Cursor (split (ref rows) 10)))
+      (let expected (decimal (split (ref row) 124)))
+      (compare-fed s "@/app" expected (binary row.data) "")
+      (set! count (+ count 1)))
+
+    (need (== count 12) name)
+    (return count))
 
   (fn vectors ((s (ref Launch)) (name (slice u8))) u64
     (uses linux (write s) (read name))
@@ -232,37 +269,77 @@
         (feed s "@/app" (binary "ff") 250)))
     (return 5))
 
+  (fn export-count ((report (slice u8))) u64
+    (uses (read report))
+    (bounds (stack 4096) (steps 288230376151711744))
+
+    (let (mut rows) (Cursor report))
+    (let (mut exported) false)
+    (let (mut count) 0)
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (let row (split (ref rows) 10))
+      (when (!= (at row 0) 32) (set! exported (== (find row "export ") 0)))
+      (when
+        (and exported (or (has row "requires [proved]") (has row "ensures [proved]")))
+        (set! count (+ count 1))))
+
+    (return count))
+
   (fn certify
-    ((s (ref Launch)) (t (ref StrictTotals)) (name (slice u8)) (owner (slice u8))) unit
-    (uses linux (write s t) (read name owner))
+    ((s (ref Launch))
+      (t (ref StrictTotals))
+      (name (slice u8))
+      (owner (slice u8))
+      (consumer (slice u8))) unit
+    (uses linux (write s t) (read name owner consumer))
     (bounds (stack 163840) (heap 67108864) (steps 18446744073709551615))
 
     (let file (fixture name ".blade"))
     (let expected (load (fixture name ".expected")))
     (need (has expected "unproved_clauses=0 unproved_export_clauses=0 ") name)
-    (need (has expected " unproved_bounds=0") name)
+    (if (same name "policy")
+      (body
+        (need
+          (and
+            (has expected " unproved_bounds=2")
+            (== (exact-count expected "  bounds [unproved] (steps 512)") 2))
+          "inherited handler budgets"))
+      (body
+        (need (has expected " unproved_bounds=0") name)))
+    (let (mut files) file)
+    (when (> (len consumer) 0)
+      (let client (fixture name ".client"))
+      (execute s (args release (args "fmt" client)) 0)
+      (require s (same s.output (load client)) client)
+      (set! files (args file client)))
     (execute s (args "build/blade_rel fmt" file) 0)
     (require s (same s.output (load file)) file)
     (for i 0 2
       (let tool (select (== i 0) dev release))
-      (execute s (args tool (args "audit --strict --nonfunc" file)) 0)
+      (execute s (args tool (args "audit --strict --nonfunc" files)) 0)
       (require s (same s.output expected) name))
 
-    (let clauses
-      (+ (lines expected "requires [proved]") (lines expected "ensures [proved]")))
-    (set! t.clauses (+ t.clauses clauses))
+    (set! t.clauses (+ t.clauses (export-count expected)))
     (set! t.loops (+ t.loops (lines expected "invariant [proved]")))
-    (return (replay-images s t name owner)))
+    (return (replay-images s t name owner consumer)))
 
-  (fn certify-quota ((s (ref Launch)) (t (ref StrictTotals))) unit
-    (uses linux (write s t))
+  (fn certify-opaque
+    ((s (ref Launch))
+      (t (ref StrictTotals))
+      (name (slice u8))
+      (owner (slice u8))
+      (consumer (slice u8))
+      (hidden u64)
+      (summary (slice u8))) unit
+    (uses linux (write s t) (read name owner consumer summary))
     (bounds (stack 180224) (heap 67108864) (steps 18446744073709551615))
 
-    (let file (fixture "quota" ".blade"))
-    (let client (fixture "quota" ".client"))
+    (let file (fixture name ".blade"))
+    (let client (fixture name ".client"))
     (let imported (args file client))
     (let unrelated (args file (fixture "channels" ".blade")))
-    (let expected (load (fixture "quota" ".imported")))
+    (let expected (load (fixture name ".imported")))
     (let (mut closed) (type (slice u8) ""))
     (for i 0 2
       (let tool (select (== i 0) dev release))
@@ -271,11 +348,8 @@
       (require s (same s.output (load input)) input)
       (let strict (args tool "audit --strict --nonfunc"))
       (execute s (args strict unrelated) 0)
-      (require s (exact-line s.output "  inv [proved] (private)") "closed quota")
-      (require s
-        (exact-line s.output
-          "proved_clauses=19 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=19 unproved_bounds=0")
-        "closed proof totals")
+      (require s (== (exact-count s.output "  inv [proved] (private)") hidden) name)
+      (require s (exact-line s.output summary) "closed proof totals")
       (if (== i 0)
         (body
           (set! closed (join s.output "")))
@@ -283,25 +357,34 @@
           (require s (same closed s.output) "closed reports")))
       (execute s (args strict imported) 6)
       (require s
-        (exact-line s.errors "error[E006]: unproved exported 'inv' clause")
-        "imported quota")
+        (same s.errors
+          "error[E006]: unproved exported 'inv' clause\n  = help: no replayable proof for this clause\n")
+        "imported invariant")
+      (require s (== (exact-count s.output "  inv [unproved] (private)") hidden) name)
       (require s (same s.output expected) "opaque report")
       (execute s (args tool (args "audit --status --nonfunc" imported)) 0)
       (require s (same s.output expected) "opaque status")
       (set! t.controls (+ t.controls 1)))
 
-    (set! t.clauses (+ t.clauses (lines expected "ensures [proved]")))
+    (set! t.clauses (+ t.clauses (export-count expected)))
     (set! t.loops (+ t.loops (lines expected "invariant [proved]")))
-    (return (replay-images s t "quota" "Quotas")))
+    (return (replay-images s t name owner consumer)))
 
   (fn replay-images
-    ((s (ref Launch)) (t (ref StrictTotals)) (name (slice u8)) (owner (slice u8))) unit
-    (uses linux (write s t) (read name owner))
+    ((s (ref Launch))
+      (t (ref StrictTotals))
+      (name (slice u8))
+      (owner (slice u8))
+      (consumer (slice u8))) unit
+    (uses linux (write s t) (read name owner consumer))
     (bounds (stack 147456) (heap 67108864) (steps 18446744073709551615))
 
-    (let paired (same name "quota"))
+    (let paired (> (len consumer) 0))
     (let file (fixture name ".blade"))
-    (let client (fixture "quota" ".client"))
+    (let client (fixture name ".client"))
+    (let other (path s (join "@/" consumer)))
+    (let client-proof (join other ".bproof"))
+    (let client-api (join other ".biface"))
     (let files (select paired (args file client) file))
     (let stem (path s (join "@/" owner)))
     (let proof-file (join stem ".bproof"))
@@ -311,8 +394,8 @@
       (remove proof-file)
       (remove api-file)
       (when paired
-        (remove (path s "@/Gate.bproof"))
-        (remove (path s "@/Gate.biface")))
+        (remove client-proof)
+        (remove client-api))
       (let (mut first) (type (slice u8) ""))
       (for i 0 2
         (let tool (select (== i tier) dev release))
@@ -326,8 +409,8 @@
         (fresh s api-file)
         (when paired
           (require s (exact-line s.errors (args cache client)) cache)
-          (fresh s (path s "@/Gate.bproof"))
-          (fresh s (path s "@/Gate.biface")))
+          (fresh s client-proof)
+          (fresh s client-api))
         (require s (same plain (load (path s "@/app"))) "strict cached image")
         (if (== i 0)
           (body
@@ -337,7 +420,11 @@
         (execute s "build/blade1 verify @/app" 0)
         (execute s "build/blade_rel verify @/app" 0)
         (set! t.images (+ t.images 1))
-        (set! t.runs (+ t.runs (vectors s name)))))
+        (if (and paired (not (same name "quota")))
+          (body
+            (set! t.runs (+ t.runs (paired-vectors s name))))
+          (body
+            (set! t.runs (+ t.runs (vectors s name)))))))
 
     (return unit))
 
@@ -358,15 +445,35 @@
     (return
       (need (and (> lost 0) (== (lines report "ensures [unproved]") lost)) detail)))
 
-  (fn reject-change ((s (ref Launch)) (line (slice u8))) unit
+  (fn check-spans ((s (ref Launch)) (detail (slice u8))) unit
+    (uses linux (read s detail))
+    (bounds (stack 16384) (heap 65536) (steps 288230376151711744))
+
+    (let (mut spans) (Cursor (path s detail)))
+    (let primary (split (ref spans) 35))
+    (let secondary (split (ref spans) 35))
+    (require s (== (prefix-lines s.errors "  --> ") 1) detail)
+    (require s (exact-line s.errors (args "  -->" primary)) detail)
+    (require s (== (prefix-lines s.errors "  ::: ") (u64 (> (len secondary) 0))) detail)
+    (when (> (len secondary) 0)
+      (require s (exact-line s.errors (args "  :::" secondary)) detail))
+    (when (> (len spans.data) 0) (require s (has s.errors spans.data) detail))
+    (return unit))
+
+  (fn reject-change ((s (ref Launch)) (line (slice u8))) bool
     (uses linux (write s) (read line))
-    (bounds (stack 131072) (heap 4194304) (steps 18446744073709551615))
+    (bounds (stack 131072) (heap 16777216) (steps 18446744073709551615))
 
     (let (mut row) (type Cursor (Cursor line)))
     (let name (split (ref row) 124))
     (let gate (same name "gate"))
-    (let file (select gate (fixture "quota" ".client") (fixture name ".blade")))
     (let mode (split (ref row) 124))
+    (let client (same mode "client"))
+    (let pair (or client (same mode "provider")))
+    (let file
+      (select gate
+        (fixture "quota" ".client")
+        (fixture name (select client ".client" ".blade"))))
     (let needle (split (ref row) 124))
     (let edit (split (ref row) 124))
     (let code (decimal (split (ref row) 124)))
@@ -377,112 +484,122 @@
     (let instances (same mode "instances"))
     (let census (same mode "census"))
     (let status (or instances census (same mode "status")))
-    (let build (same mode "build"))
+    (let build (or (same mode "build") (and pair (same name "escrow"))))
     (let strict (same mode "strict"))
-    (need (or build strict status (same mode "audit")) line)
+    (need (or pair build strict status (same mode "audit")) line)
     (let audit (select strict "audit --strict" "audit --strict --nonfunc"))
     (let (mut files) (type (slice u8) changed))
+    (when pair
+      (set! files
+        (select client
+          (args (fixture name ".blade") changed)
+          (args changed (fixture name ".client")))))
     (when gate (set! files (args (fixture "quota" ".blade") changed)))
     (when (and build (same name "quota"))
       (set! files (args changed (fixture "quota" ".client"))))
     (let command
       (select build
         (args "build --nonfunc" (args files "-o @/app"))
-        (args audit changed)))
-    (let out (path s "@/app"))
-    (let (mut report) (type (slice u8) ""))
-    (let (mut errors) (type (slice u8) ""))
-    (for i 0 2
-      (let tool (select (== i 0) dev release))
-      (remove out)
-      (execute s (args tool command) code)
-      (no-output s out)
-      (require s (exact-line s.errors header) line)
-      (if (== i 0)
+        (args audit files)))
+    (refusal s command code)
+    (require s (exact-line s.errors header) line)
+    (let report (join s.output ""))
+    (cond
+      (on pair (body (check-spans s detail)))
+      (on instances (body (check-instances report detail)))
+      (on census
         (body
-          (set! report (join s.output ""))
-          (set! errors (join s.errors "")))
+          (replayed report "export fn Census.bytes" detail)
+          (replayed report "export fn Census.words" detail)
+          (replayed report "export fn Census.tags" detail)
+          (replayed report "export fn Census.times" detail)
+          (require s (== (lines report "ensures [unproved]") 4) line)
+          (require s
+            (has report "unproved_clauses=4 unproved_export_clauses=4 ") line)))
+      (on status
         (body
-          (require s (and (same s.output report) (same s.errors errors)) line)))
-      (if status
-        (body
-          (cond
-            (on instances (body (check-instances report detail)))
-            (on census
-              (body
-                (replayed report "export fn Census.bytes" detail)
-                (replayed report "export fn Census.words" detail)
-                (replayed report "export fn Census.tags" detail)
-                (replayed report "export fn Census.times" detail)
-                (require s (== (lines report "ensures [unproved]") 4) line)
-                (require s
-                  (has report "unproved_clauses=4 unproved_export_clauses=4 ") line)))
-            (body
-              (require s (exact-line report detail) line)
-              (require s
-                (has report "unproved_clauses=1 unproved_export_clauses=1 ") line)))
-          (execute s (args tool (args "audit --status --nonfunc" changed)) 0)
-          (require s (same s.output report) line))
-        (body
-          (when (> (len detail) 0) (require s (has s.errors detail) line)))))
-
-    (return unit))
+          (require s (exact-line report detail) line)
+          (require s
+            (has report "unproved_clauses=1 unproved_export_clauses=1 ") line)))
+      (body
+        (when (> (len detail) 0) (require s (has s.errors detail) line))))
+    (when (or status (and pair (== (find header "error[E006]") 0)))
+      (require s (has report "[unproved]") line)
+      (for i 0 2
+        (let tool (select (== i 0) dev release))
+        (execute s (args tool (args "audit --status --nonfunc" files)) 0)
+        (require s (same s.output report) line)))
+    (return pair))
 
   (fn extra-strict ((s (ref Launch))) StrictTotals
     (uses linux (write s))
     (bounds (stack 196608) (heap 268435456) (steps 18446744073709551615))
 
     (let (mut totals) (type StrictTotals (StrictTotals 0 0 0 0 0)))
-    (certify s (ref totals) "limits" "CheckedOffsets")
-    (certify s (ref totals) "aliases" "WindowChecks")
-    (certify s (ref totals) "widths" "Widths")
+    (certify s (ref totals) "limits" "CheckedOffsets" "")
+    (certify s (ref totals) "aliases" "WindowChecks" "")
+    (certify s (ref totals) "widths" "Widths" "")
     (need (and (== totals.clauses 30) (== totals.loops 3)) "strict proof totals")
     (need (and (== totals.images 12) (== totals.runs 44)) "strict proof images")
-    (certify s (ref totals) "tiles" "Tiles")
-    (certify s (ref totals) "fields" "Fields")
-    (certify s (ref totals) "packing" "Packing")
-    (certify s (ref totals) "generics" "Searches")
+    (certify s (ref totals) "tiles" "Tiles" "")
+    (certify s (ref totals) "fields" "Fields" "")
+    (certify s (ref totals) "packing" "Packing" "")
+    (certify s (ref totals) "generics" "Searches" "")
     (need (and (== totals.clauses 66) (== totals.loops 12)) "extended proof totals")
     (need (and (== totals.images 28) (== totals.runs 132)) "extended proof images")
     (let (mut extra) (type u64 0))
     (let (mut boundaries) (type u64 0))
+    (let (mut imports) (type u64 0))
     (let (mut cases) (type Cursor (Cursor (load "test/blade/negative/strict.cases"))))
     (while (> (len cases.data) 0)
       (decreases (len cases.data))
       (let change (split (ref cases) 10))
-      (reject-change s change)
-      (if
-        (or
-          (== (find change "limits|") 0)
-          (== (find change "aliases|") 0)
-          (== (find change "widths|") 0))
+      (cond
+        (on (reject-change s change) (body (set! imports (+ imports 2))))
+        (on
+          (or
+            (== (find change "limits|") 0)
+            (== (find change "aliases|") 0)
+            (== (find change "widths|") 0))
+          (body
+            (set! totals.controls (+ totals.controls 2))))
+        (on
+          (or
+            (== (find change "tiles|") 0)
+            (== (find change "fields|") 0)
+            (== (find change "packing|") 0)
+            (== (find change "generics|") 0))
+          (body
+            (set! extra (+ extra 2))))
         (body
-          (set! totals.controls (+ totals.controls 2)))
-        (body
-          (if
-            (or
-              (== (find change "tiles|") 0)
-              (== (find change "fields|") 0)
-              (== (find change "packing|") 0)
-              (== (find change "generics|") 0))
-            (body
-              (set! extra (+ extra 2)))
-            (body
-              (set! boundaries (+ boundaries 2)))))))
+          (set! boundaries (+ boundaries 2)))))
 
     (need (== totals.controls 114) "strict proof controls")
     (need (== extra 162) "extended proof controls")
     (set! totals.controls (+ totals.controls extra))
-    (certify s (ref totals) "channels" "Channels")
-    (certify s (ref totals) "ring" "SampleRing")
-    (certify s (ref totals) "phases" "Phases")
-    (certify s (ref totals) "fragments" "Fragments")
-    (certify s (ref totals) "tally" "Census")
-    (certify-quota s (ref totals))
+    (certify s (ref totals) "channels" "Channels" "")
+    (certify s (ref totals) "ring" "SampleRing" "")
+    (certify s (ref totals) "phases" "Phases" "")
+    (certify s (ref totals) "fragments" "Fragments" "")
+    (certify s (ref totals) "tally" "Census" "")
+    (certify-opaque s
+      (ref totals) "quota" "Quotas" "Gate" 1
+      "proved_clauses=19 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=19 unproved_bounds=0")
     (need (and (== totals.clauses 128) (== totals.loops 28)) "boundary proof totals")
     (need (and (== totals.images 52) (== totals.runs 324)) "boundary proof images")
     (need (== boundaries 244) "boundary proof controls")
     (set! totals.controls (+ totals.controls boundaries))
+    (certify s (ref totals) "bands" "Bands" "Ranking")
+    (certify s (ref totals) "policy" "Policy" "Basket")
+    (certify s (ref totals) "splice" "Splice" "Mirror")
+    (certify s (ref totals) "scales" "Scales" "Samples")
+    (certify-opaque s
+      (ref totals) "escrow" "Escrow" "Accounts" 2
+      "proved_clauses=22 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=21 unproved_bounds=0")
+    (need (and (== totals.clauses 183) (== totals.loops 35)) "import proof totals")
+    (need (and (== totals.images 72) (== totals.runs 564)) "import proof images")
+    (need (== imports 270) "import proof controls")
+    (set! totals.controls (+ totals.controls imports))
     (return totals))
 
   (fn strict-corpus ((s (ref Launch))) unit
@@ -498,7 +615,6 @@
       (require s (same s.output (load name)) name))
 
     (let (mut first) (type (slice u8) ""))
-    (let (mut controls) (type u64 0))
     (for i 0 2
       (let tool (select (== i 0) dev release))
       (execute s (args tool (args "audit --strict" files)) 0)
@@ -509,9 +625,9 @@
         (body
           (require s (same first s.output) "strict report")))
       (packets s (args tool "--internal-dev") files)
-      (packets s (args tool "build") files)
-      (set! controls (+ controls (mutate s tool))))
+      (packets s (args tool "build") files))
 
+    (let controls (mutate s))
     (let extra (extra-strict s))
     (count-field "strict_exports=" (+ 20 extra.clauses))
     (count-field "strict_loops=" (+ 3 extra.loops))
