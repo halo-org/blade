@@ -1,5 +1,5 @@
 (module CryptoTrace
-  (export trace-pairs label-traces projection-vector replay-traces)
+  (export trace-pairs batch-traces label-traces projection-vector replay-traces)
   (import Process NativeTest LibraryCases)
 
   (const Stripe (array u32 4) (u32s 165 90 195 60))
@@ -1634,6 +1634,87 @@
         (set! pairs (+ pairs 1)))
       (need (not (same-events prior first)) "missing public length variation")
       (set! prior first))
+
+    (return pairs))
+
+  (fn batch-run
+    ((s (ref Launch)) (side (slice u8)) (want (slice u8)) (capture (mut-slice u8)))
+    (slice u8)
+    (uses linux (write s capture) (read side want))
+    (bounds (stack 65536) (heap 8388608) (steps 288230376151711744))
+
+    (let count (len pipeline-lengths))
+    (need (== (len want) count) side)
+    (let payload (mmap 64))
+    (fill-pattern side payload)
+    (let (mut inputs) (type (slice u8) ""))
+    (for i 0 count
+      (let n (at pipeline-lengths i))
+      (set! inputs (args inputs (window payload 0 n))))
+
+    (let previous s.memory)
+    (set! s.memory capture)
+    (execute s (args "@/trace" inputs) 0)
+    (let events s.errors)
+    (need (and (> (len events) 0) (== (% (len events) 16) 0)) side)
+    (let result s.output)
+    (need (== (len result) (* 2 count)) side)
+    (for i 0 count
+      (let n (at pipeline-lengths i))
+      (need
+        (and
+          (== (at result (* 2 i)) (checksum side n))
+          (== (at result (+ 1 (* 2 i))) (at want i))) side))
+
+    (set! s.memory previous)
+    (execute s (args "@/image" inputs) 0)
+    (require s (and (same s.output result) (== (len s.errors) 0)) side)
+    (return events))
+
+  (fn next-sample ((stream (ref Cursor))) (slice u8)
+    (uses linux (write stream))
+    (bounds (stack 2048) (steps 4398046511104))
+
+    (let events stream.data)
+    (need (>= (len events) 16) "missing CT sample")
+    (let words (view-as u64 events))
+    (let sum-entry (at words 0))
+    (for i 1 (/ (len events) 16)
+      (when (== (at words (* 2 i)) sum-entry)
+        (set! stream.data (rest events (* 16 i)))
+        (return (window events 0 (* 16 i)))))
+
+    (set! stream.data "")
+    (return events))
+
+  (fn batch-traces
+    ((s (ref Launch))
+      (captures (mut-slice u8))
+      (left (slice u8))
+      (right (slice u8))
+      (stripe (slice u8))
+      (ramp (slice u8))) u64
+    (uses linux (write s captures) (read left right stripe ramp))
+    (bounds (stack 131072) (heap 268435456) (steps 18446744073709551615))
+
+    (let size (len s.memory))
+    (let first (batch-run s "LEFT" left (window captures 0 size)))
+    (let other (window captures size size))
+    (let (mut pairs) (type u64 0))
+    (for k 0 3
+      (let side (select (== k 0) "RIGHT" (select (== k 1) "STRIPE" "RAMP")))
+      (let want (select (== k 0) right (select (== k 1) stripe ramp)))
+      (let (mut baseline) (Cursor first))
+      (let (mut compared) (Cursor (batch-run s side want other)))
+      (let (mut prior) (type (slice u8) ""))
+      (for i 0 (len pipeline-lengths)
+        (let sample (next-sample (ref baseline)))
+        (need (not (same-events prior sample)) "missing public length variation")
+        (need (same-events sample (next-sample (ref compared))) side)
+        (set! prior sample)
+        (set! pairs (+ pairs 1)))
+
+      (need (and (== (len baseline.data) 0) (== (len compared.data) 0)) side))
 
     (return pairs))
 
