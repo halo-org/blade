@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,905 workloads in both Blade Dev and Release,
+The first command checks 1,937 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -171,6 +171,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [schedslots](schedslots.blade) | Common meeting starts across two bitmap words, overlapping reservations and the final legal start |
 | [beacons](beacons.blade) | Nearest beacons on a square grid, including corner sources and ties at the greatest distance |
 | [medians](medians.blade) | Lower medians, tied scores and total absolute deviations across moving windows |
+| [frontkeys](frontkeys.blade) | Shared prefixes of sorted binary keys, including duplicate keys and carries across byte boundaries |
+| [deltapack](deltapack.blade) | Signed reading changes in one to four bytes, repeated readings and byte ring wraparound |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -714,6 +716,17 @@ Each median operation covers 24 windows. Blade sorts a copy of each
 window. C tracks a sliding histogram and takes the lowest score at
 which the cumulative count reaches half the window size. Both record
 the score, its frequency and the sum of absolute differences from it.
+
+Each group of 32 keys starts with one complete key. Each following key
+stores its shared prefix length and the bytes after the prefix. Blade
+compares byte slices. C counts the low bytes up to the highest bit that
+differs. Both check the encoded length, wire bytes and recovered keys.
+
+Each reading starts from the previous value or zero for the first
+reading. Zigzag encoding maps negative differences to odd numbers and
+other differences to even numbers. Blade writes the low seven bits
+first and decodes from a byte ring. C scans a linear buffer. Both
+verify every reading and include the encoded bytes in the checksum.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

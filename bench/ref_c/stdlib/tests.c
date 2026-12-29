@@ -80,6 +80,8 @@
 #include "schedslots.h"
 #include "beacons.h"
 #include "medians.h"
+#include "frontkeys.h"
+#include "deltapack.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1294,6 +1296,20 @@ static void medians_cases(void) {
           "constant median and zero deviation");
 }
 
+static void frontkeys_cases(void) {
+    check(frontkeys_sample(1, 0, 2, 0) == UINT64_C(0x3e8f9e2204103ee3),
+          "all-zero keys with empty suffixes");
+    check(frontkeys_sample(1, 63, 8, 1025) == UINT64_C(0x8640217107f953db),
+          "full-width keys across carries");
+}
+
+static void deltapack_cases(void) {
+    check(deltapack_sample(1, 0, 5, 64) == UINT64_C(0x8be049528a5ce078),
+          "zero and negative reading changes");
+    check(deltapack_sample(1, 61, 17, 1048576) == UINT64_C(0x1b7f7f29ecb388a),
+          "wrapped four-byte deltas");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1391,4 +1407,6 @@ void test_kernels(void) {
     schedslots_cases();
     beacons_cases();
     medians_cases();
+    frontkeys_cases();
+    deltapack_cases();
 }
