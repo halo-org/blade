@@ -197,12 +197,15 @@ def cascade_result(words):
 
 def kernel_commands(work, root, sim, name, *native):
     base = ROOT / 'test/blade/fuzz'
-    suffix = 'fixture' if name in ('conveyor', 'ratchet') else 'blade'
+    suffix = 'fixture' if name in ('conveyor', 'ratchet', 'carousel') else 'blade'
     src = base / f'{name}.{suffix}'
     commands = []
     files = native or (src,)
-    for compiler, tier in NATIVE:
-        exe = work / f'{name}-{tier}'
+    modes = NATIVE
+    if name == 'carousel':
+        modes += (('blade0', '--internal-dev'),)
+    for compiler, tier in modes:
+        exe = work / f'{name}-{compiler}-{tier}'
         checked(root / compiler, tier, '--nonfunc', *files,
                 base / f'run_{name}.blade', '-o', exe)
         commands.append(('native', (exe,)))
@@ -473,7 +476,100 @@ def ratchet_result(words):
     return pack('<22I', (result + calls) & mask, *out)
 
 
-def check_forwarding(work, root, sim, name, rows, model, width, header, counts):
+def carousel_rows(seed):
+    # Cross every count in 0..31 with two independent payloads per scenario.
+    words = [v & 0xffffffff for v in islice(splitmix(seed), 22)]
+    slot = (seed // 2) % 8
+    index = 6 + slot * 2
+    trial = (seed // 32) % 16
+    words[2:6] = 0, 8, 8, seed % 32
+    for i in range(8):
+        k = 6 + 2 * i
+        words[k] = (words[k] & ~15) | 16 | ((seed + i) % 4)
+    outcome = 'ok'
+    if trial == 1:
+        words[4] = slot
+        words[index] = (words[index] & ~3) | 1
+    elif trial in (2, 3, 4):
+        words[index] |= (trial - 1) * 4
+    elif trial == 5:
+        words[2:4] = slot, 8 - slot
+        words[6::2] = [2] * 8
+        words[7::2] = [127, 128, 0, 255, 256, 0xffffff80, 0x7fffffff, 0x80000000]
+    elif trial == 6:
+        words[2:4] = 8, 0
+        words[6] = 3
+    elif trial == 7:
+        words[:2] = 0xffffffff, 0x80000000
+        words[6::2] = [19, 2, 35, 1, 0, 51, 1, 2]
+    elif trial == 8:
+        # Outer escape must skip the second row's zero divisor and tag check.
+        words[4] = 1
+        words[6], words[8] = 8, 3
+    elif trial == 9:
+        words[3] = slot
+    elif trial == 10:
+        words[4], words[index] = slot, 2
+        outcome = 'tag'
+    elif trial == 11:
+        words[index] = 3
+        outcome = 'zero'
+    elif 12 <= trial < 14:
+        words[2] = 1 if trial == 12 else 0xffffffff
+        outcome = 'bounds'
+    elif trial >= 14:
+        words[5] = 32 if trial == 14 else 0xffffffff
+        words[6] = 1
+        outcome = 'shift'
+    yield outcome, words
+
+
+def carousel_result(words):
+    mask = 0xffffffff
+    calls, balance, start, count, strict, shift = words[:6]
+    assert start + count <= 8 and shift < 32
+    keys, data = words[6::2], words[7::2]
+    a, b = balance, balance ^ mask
+    order = list(range(start, start + count))
+    for i in order + order[::-1] + order:
+        key, x = keys[i], data[i]
+        kind = key % 4
+        if kind == 0:
+            left, right = b, a
+        elif kind == 1:
+            left, right = x << shift, (x ^ b) >> shift
+        elif kind == 2:
+            byte = x % 256
+            left, right = a + (byte if byte < 128 else byte - 256), b - byte
+        else:
+            divisor = key // 16
+            left, right = a // divisor, b % divisor
+        k, w = a ^ right, b + left
+        amount = k ^ w ^ key
+        if i - start == strict:
+            assert kind == 1
+            amount += x
+        if key & 4:
+            fee = amount - 23
+        else:
+            calls = (calls + 1) & mask
+            balance = ((balance ^ key) + amount) & mask
+            if key & 8:
+                result = balance - calls
+                break
+            fee = (balance + 7) ^ 0x40000001
+        change = w ^ fee
+        data[i] = (x + change) & mask
+        a, b = (k + 2 * fee + w) & mask, (change ^ data[i] ^ k) & mask
+    else:
+        result = a - b
+    out = words.copy()
+    out[7::2] = data
+    out[:2] = calls, balance
+    return pack('<23I', (result ^ calls) & mask, *out)
+
+
+def check_forwarding(work, root, sim, name, rows, model, width, header, counts, limit=32):
     # The portable ABI takes one module. Split the same code at the effect
     # declaration for native builds so forwarding crosses an import boundary.
     src = (ROOT / f'test/blade/fuzz/{name}.fixture').read_text()
@@ -491,10 +587,16 @@ def check_forwarding(work, root, sim, name, rows, model, width, header, counts):
         client = client.replace('(< (^ a 0x80000000) (^ b 0x80000000))', '(< (i32 a) (i32 b))')
         client = client.replace('(^ pad (>> (^ n pad) count))', '(u32 (>> (i32 n) count))')
         assert client.count('(i32 ') == 3
+    if name == 'carousel':
+        exports = '(export run Meter Cell)'
+        # Native shifts check their counts. Keep the explicit check only in
+        # the portable module, where shift counts otherwise wrap modulo 32.
+        client = client.replace('(assert (< shift 32))', '')
+        client = client.replace('(- (^ (u32 x) 128) 128)', '(u32 (i8 x))')
     consumer.write_text(client.replace('(export run)', exports))
     commands = kernel_commands(work, root, sim, name, sender, consumer)
     runs = traps = 0
-    for seed in range(32):
+    for seed in range(limit):
         for outcome, words in rows(seed):
             data = pack(f'<{width}I', *words)
             expected = model(words) if outcome == 'ok' else b''
@@ -502,7 +604,7 @@ def check_forwarding(work, root, sim, name, rows, model, width, header, counts):
                 packet = data if target == 'native' else header + data
                 status = 0
                 if not expected:
-                    status = {'native': 255, 'arm64': 65 if outcome == 'tag' else 67,
+                    status = {'native': 255, 'arm64': 67 if outcome == 'bounds' else 65,
                               'wasm32': 67}[target]
                 actual = checked(*command, data=packet, status=status).stdout
                 assert actual == expected, (name, target, outcome, seed, words,
@@ -523,6 +625,12 @@ def check_ratchet(work, root, sim):
     header = pack('<6I', 32768, 32776, 19, 84, 32768, 84)
     check_forwarding(work, root, sim, 'ratchet', ratchet_rows, ratchet_result,
                      21, header, (224, 128))
+
+
+def check_carousel(work, root, sim):
+    header = pack('<6I', 32768, 32776, 10, 88, 32768, 88)
+    check_forwarding(work, root, sim, 'carousel', carousel_rows, carousel_result,
+                     22, header, (640, 384), limit=1024)
 
 
 def checkpoint(seed):
@@ -875,6 +983,7 @@ def check_cross_fuzz(tmp, root):
     check_lattice(work, root, sim)
     check_conveyor(work, root, sim)
     check_ratchet(work, root, sim)
+    check_carousel(work, root, sim)
     check_reduction(work, root, 'flow', 1 << 19)
     check_reduction(work, root, 'spin', 1 << 20)
     check_reduction(work, root, 'division', 1 << 21)
