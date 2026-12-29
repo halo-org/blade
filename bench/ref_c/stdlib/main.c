@@ -255,5 +255,7 @@ int main(void) {
     bench_jsoncuts();
     bench_credits();
     bench_wraptrace();
+    bench_turns();
+    bench_streamio();
     return fflush(stdout) != 0;
 }
