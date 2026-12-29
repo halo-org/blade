@@ -147,9 +147,10 @@ interval includes the checksum fold but not process startup. Each row from
 `suite` uses a warmup and the median of five runs inside each sample in
 both languages.
 
-The report maps one sample row per workload before launching either
-benchmark. This keeps the storage for 101 pairs off the stack. Each
-interval uses 40 bits, enough for every allowed duration from 1 to
+Before launching either benchmark, the report maps one sample row per
+workload and one descriptor per batch of Blade output. This keeps the
+batch table and storage for 101 pairs off the stack. Each interval uses
+40 bits, enough for every allowed duration from 1 to
 1,000,000,000,000 ns. The report restores 64-bit values before
 calculating ratios and medians.
 
