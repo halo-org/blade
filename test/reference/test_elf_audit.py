@@ -5,7 +5,7 @@ from pathlib import Path
 import struct
 import sys
 
-from native_cli import ROOT, checked, header, workspace
+from native_cli import ROOT, checked, header, read_exe, workspace
 from test_hex0 import bootstrap, write_exe
 
 POLICY = ('--secrets=rdi', '--memory=0x600000:8')
@@ -166,7 +166,56 @@ def seeds(tmp):
     totals = check_report(image, audit(path, '--secrets=rdi'), actual)
     assert totals == [120, len(image)-120, 0]
     print(f'asm0_output_peak={actual}')
+    bootstrap_profiles(tmp)
     return rejected
+
+
+def bootstrap_profiles(tmp):
+    # Reassemble Lisp0 with the independently decoded asm0. Its seed ELF
+    # has no BLADETV1 contract and must not be accepted as compiler output.
+    directory = BUILD/'compiler'
+    seed = directory/'lisp0'
+    rebuilt = checked(tmp/'asm0', data=(ROOT/'lisp/lisp0.asm').read_bytes()).stdout
+    assert read_exe(seed) == rebuilt and len(rebuilt) <= 6143
+    audit(seed, '--native', error='native-structure')
+    dev, rel = directory/'blade1', directory/'blade_rel'
+    assert read_exe(dev) == read_exe(directory/'blade2')
+    assert read_exe(rel) == read_exe(directory/'blade_rel0') == read_exe(directory/'blade_rel2')
+    contracts = []
+    peaks = []
+    for path in dev, rel:
+        refusal = checked(path, 'verify', seed, status=8, error=None)
+        assert b'BLADETV1' in refusal.stderr
+        data = read_exe(path)
+        size, magic = struct.unpack_from('<Q8s', data, len(data)-16)
+        assert magic == b'BLADETV1' and size > 1000
+        table = len(data)-16*(size+1)
+        rows = list(struct.iter_unpack('<IHHQ', data[table:-16]))
+        # The entry shim ends in a relative jump. Derive the main row
+        # from that target rather than assuming main is the largest frame.
+        assert data[table-5] == 0xe9
+        delta, = struct.unpack_from('<i', data, table-4)
+        entry, = [i for i, row in enumerate(rows) if row[0] == table+delta]
+        _, policy, drop, declared = rows[entry]
+        assert policy == drop == 0 and declared <= 300168
+        contracts.append((entry, [row[1:] for row in rows]))
+        line, = audit(path, '--native')
+        assert line.startswith('accepted native structural-only ')
+        info = fields(line.removeprefix('accepted native '), 'structural-only')
+        bound = int(info['stack_ceiling'])
+        assert int(info['frames']) == size and 0 < bound <= min(declared, 266136)
+        peaks.append(bound)
+        exact = tmp/(path.name+'-exact')
+        subject = bytearray(data)
+        struct.pack_into('<Q', subject, table+16*entry+8, bound)
+        exact.write_bytes(subject)
+        assert audit(exact, '--native') == [line]
+        for verifier in dev, rel:
+            checked(verifier, 'verify', exact)
+    # Native frame starts may differ, but these builds of the same full
+    # compiler must agree on each function's declared ABI and budget.
+    assert contracts[0] == contracts[1]
+    print(f'lisp0_bytes={len(rebuilt)} compiler_rows={size} dev_peak={peaks[0]} release_peak={peaks[1]}')
 
 
 def multi_rx():
@@ -539,6 +588,41 @@ def dense_labels(tmp):
     return mismatches
 
 
+def rotating_labels(tmp):
+    # Hold the complete image, memory regions and number of secret
+    # registers fixed. Slide a window around the register file (excluding
+    # RSP) so every nontrivial population crosses the low/high byte split.
+    path = tmp/'rotations'
+    data = multi_rx()
+    path.write_bytes(data)
+    n = len(LABEL_BITS)
+    regions = [(2**k-1, 2**k+1) for k in range(4, 64, 4)]
+    memory = [f'--memory={lo}:2' for lo, _ in regions]
+    changed = 0
+    for size in range(1, n):
+        policies = {}
+        for start in range(n):
+            group = (LABEL_BITS*2)[start:start+size]
+            mask = sum(1 << bit for bit in group)
+            names = [REGISTERS[bit] for bit in group]
+            witness = tmp/f'rotated-{mask}.bin'
+            report = audit(path, '--secrets='+','.join(names), *memory, '--emit='+str(witness))
+            check_report(data, report, 16, witness, mask, regions)
+            flags = ['--secrets='+name for name in reversed(names)]
+            policies[mask] = flags, '--manifest='+str(witness)
+        assert len(policies) == n
+        for mask, (flags, _) in policies.items():
+            for other, (_, match) in policies.items():
+                if mask == other:
+                    assert 'trust=matched' in audit(path, *flags, *memory, match)[0]
+                else:
+                    audit(path, *flags, *memory, match, error='manifest-mismatch')
+                    changed += 1
+    assert changed == 2940
+    print(f'rotated_label_mismatches={changed}')
+    return changed
+
+
 def range_manifest(tmp):
     # Keep both digests correct while changing the reported extent of a
     # wholly unreachable RX segment. Neither the segment length nor its
@@ -850,6 +934,9 @@ def integrity(tmp, seed_rejections):
     assert attempts == rejected
     attempts += 105*2*13
     rejected += dense_labels(tmp)
+    assert attempts == rejected
+    attempts += 14*15*14
+    rejected += rotating_labels(tmp)
     assert attempts == rejected
     attempts += 9*8*2
     rejected += range_manifest(tmp)

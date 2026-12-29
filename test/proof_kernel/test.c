@@ -1888,6 +1888,189 @@ static void check_strict_join(void) {
     printf("strict_joins=%zu strict_joins_rejected=%zu\n",valid,negatives-before);
 }
 
+/* Each premise excludes one of the 16 assignments unless Q holds.
+   Resolve adjacent pairs, then pairs of pairs, up to the root. Reversing
+   any literal in a leaf admits its assignment as a countermodel. */
+static void check_assignment_tree(void) {
+    const unsigned ids[]={0,1,7,8,15,16,30,31};
+    size_t valid=0, before=negatives, cuts=prefixes;
+    for (unsigned q=0; q<COUNT(ids); ++q)
+    for (unsigned a=0; a<COUNT(ids); ++a) if (a!=q)
+    for (unsigned b=0; b<COUNT(ids); ++b) if (b!=q && b!=a)
+    for (unsigned c=0; c<COUNT(ids); ++c) if (c!=q && c!=a && c!=b)
+    for (unsigned d=0; d<COUNT(ids); ++d) if (d!=q && d!=a && d!=b && d!=c) {
+        const unsigned id[]={ids[a],ids[b],ids[c],ids[d],ids[q]};
+        Goal g={.atoms=MAX,.hyps=16,.goal={POS(id[4]),0}};
+        for (unsigned i=0; i<MAX; ++i) g.atom[i].op=PROP;
+        uint8_t p[62];
+        unsigned n=0;
+        for (unsigned leaf=0; leaf<16; ++leaf) {
+            Clause row={0,0};
+            for (unsigned j=0; j<5; ++j) {
+                if (leaf & POS(j)) row.neg|=POS(id[j]);
+                else row.pos|=POS(id[j]);
+            }
+            g.hyp[leaf]=row;
+            p[n++]=HYP; p[n++]=leaf;
+            for (unsigned j=0; leaf & POS(j); ++j) {
+                p[n++]=RES; p[n++]=id[j];
+            }
+        }
+        CHECK(n==sizeof p && VERIFY(g,p)==31);
+        ++valid;
+        for (unsigned i=0; i<n; ++i) {
+            CHECK(!check_goal(&g,p,i,&arena));
+            ++prefixes;
+        }
+        for (unsigned i=0; i<n; i+=2) {
+            if (p[i]==RES) {
+                BAD_FIELDS(g,p,EDIT(p[i+1],id[4]),EDIT(p[i+1],MAX));
+                continue;
+            }
+            unsigned leaf=p[i+1];
+            BAD_FIELDS(g,p,EDIT(p[i+1],leaf^1));
+            Clause row=g.hyp[leaf];
+            unsigned model=row.neg;
+            CHECK(!holds(g.goal,model));
+            for (unsigned j=0; j<5; ++j) {
+                uint32_t bit=POS(id[j]);
+                g.hyp[leaf]=(Clause){row.pos^bit,row.neg^bit};
+                for (unsigned h=0; h<16; ++h) CHECK(holds(g.hyp[h],model));
+                REJECT(g,p);
+            }
+            g.hyp[leaf]=row;
+        }
+    }
+    CHECK(valid==6720 && negatives-before==126*valid && prefixes-cuts==62*valid);
+    printf("assignment_trees=%zu assignment_tree_rejected=%zu\n",valid,negatives-before);
+}
+
+/* Ax+By, -By+Cz and -Cz+Dw cannot all be nonnegative if Ax+Dw<0.
+   Fill the certificate stack with 16 copies of each premise at weight
+   255. Individual partial sums exceed 2^42 in both directions. */
+static void check_full_width_sums(void) {
+    size_t before=negatives, valid=0;
+    for (unsigned x=1; x<=2*DIM; ++x)
+    for (unsigned y=1; y<=2*DIM; ++y) if (y!=x)
+    for (unsigned z=1; z<=2*DIM; ++z) if (z!=x && z!=y)
+    for (unsigned w=1; w<=2*DIM; ++w) if (w!=x && w!=y && w!=z)
+    for (unsigned signs=0; signs<4; ++signs) {
+        int b=signs & 1 ? INT32_MAX : -INT32_MAX;
+        int c=signs & 2 ? INT32_MAX : -INT32_MAX;
+        Goal g={.atoms=4,.hyps=4,.hyp={{1,0},{2,0},{4,0},{0,8}},
+                .atom={GE(0),GE(0),GE(0),GE(0)}};
+        g.atom[0].linear[x]=g.atom[3].linear[x]=INT32_MIN;
+        g.atom[0].linear[y]=b; g.atom[1].linear[y]=-b;
+        g.atom[1].linear[z]=c; g.atom[2].linear[z]=-c;
+        g.atom[2].linear[w]=g.atom[3].linear[w]=INT32_MIN;
+        uint8_t p[3*STACK+3];
+        unsigned n=0;
+        for (unsigned i=0; i<STACK; ++i) {
+            p[n++]=HYP; p[n++]=(x<y ? i : STACK-1-i)/(STACK/4);
+        }
+        p[n++]=FARKAS; p[n++]=FALSE; p[n++]=STACK;
+        memset(p+n,255,STACK);
+        CHECK(VERIFY(g,p)==STACK+1);
+        ++valid;
+        for (unsigned i=0; i<STACK; ++i) {
+            BAD_FIELDS(g,p,EDIT(p[n+i],254),EDIT(p[2*i+1],p[2*i+1]^1));
+        }
+        BAD_FIELDS(g,p,EDIT(p[n-1],STACK+1),EDIT(p[n-1],STACK-1),EDIT(p[n],0));
+        /* One unit of slack restores the simultaneous solution x=y=z=w=0. */
+        int origin[2*DIM+1]={0};
+        g.atom[3].linear[0]=-1;
+        for (unsigned i=0; i<4; ++i) CHECK(satisfied(&g.atom[i],origin,i==3));
+        REJECT(g,p);
+    }
+    CHECK(valid==1440 && negatives-before==132*valid);
+    printf("full_width_sums=%zu full_width_rejected=%zu\n",valid,negatives-before);
+}
+
+/* Swap unequal bits before adding, or flip equal bits before subtracting.
+   Neither the word nor its carry/borrow changes, even across a wrap.
+   If only one side flips at bit k, the difference is +/-2^k instead. */
+static void check_masked_pairs(void) {
+    size_t valid=0, before=negatives;
+    for (unsigned op=ADD; op<=SUB; ++op)
+    for (unsigned lo=0; lo<64; ++lo)
+    for (unsigned hi=lo; hi<64; ++hi) {
+        uint64_t mask=(UINT64_MAX<<lo) & (UINT64_MAX>>(63-hi));
+        unsigned match=op==ADD ? 2 : 3;
+        Goal g={.words=14,.atoms=2,.goal={1,0},
+            .word={VAR(0),VAR(1),WORD(XOR,0,1),WORD(NOT,2,0),
+                   {.op=CONST,.constant=mask},{.op=CONST,.constant=mask},
+                   WORD(AND,match,4),WORD(AND,match,5),WORD(XOR,0,6),WORD(XOR,1,7),
+                   WORD(op,0,1),WORD(op,8,9),WORD(SUB,10,11),{.op=CONST}},
+            .atom={ATOM(WORD_EQ,12,13),ATOM(FLAG_EQ,10,11)}};
+        const uint8_t flags[]={BLAST,1,9};
+        CHECK(VERIFY(g,scale)==1);
+        g.goal.pos=2;
+        CHECK(VERIFY(g,flags)==1);
+        g.goal.pos=1;
+        ++valid;
+        BAD(g,BLAST,0,1);  /* forbidden carry or borrow */
+        BAD(g,BLAST,0,25); /* spurious borrow in the difference */
+        for (unsigned k=0; k<64; ++k) {
+            uint64_t bit=UINT64_C(1)<<k, other=mask^bit;
+            g.word[5].constant=other;
+            /* x=0 and y=~0 for addition, x=y=0 for subtraction. */
+            if (op==ADD) CHECK(mask+~other!=UINT64_MAX);
+            else CHECK(mask-other!=0);
+            REJECT(g,scale);
+        }
+    }
+    CHECK(valid==4160 && negatives-before==66*valid);
+    printf("masked_pairs=%zu masked_pairs_rejected=%zu\n",valid,negatives-before);
+}
+
+/* Project (0+x)+y = x+y through a field with an arbitrary byte label.
+   With x:=y before y:=z, both occurrences become z. In reverse order
+   only the second becomes z. A proof of one instance cannot substitute
+   for the other even though both equalities hold. */
+static void check_projection_order(void) {
+    size_t before=negatives, valid=0;
+    for (unsigned x=0; x<4; ++x)
+    for (unsigned y=0; y<4; ++y) if (y!=x)
+    for (unsigned z=0; z<4; ++z) if (z!=x && z!=y)
+    for (unsigned tag=0; tag<=255; ++tag)
+    for (unsigned reverse=0; reverse<2; ++reverse) {
+        unsigned first=reverse ? 5 : 3, last=first+1;
+        Goal g={.objects=29,.atoms=7,.goal={POS(last),0},
+                .atom={E(5+x,x),E(9,10)}};
+        g.obj[4].op=ZERO;
+        for (unsigned i=0; i<4; ++i) {
+            g.obj[i].op=NAT;
+            g.obj[5+i]=(Object)FN(PLUS,4,i);
+        }
+        unsigned a[]={x,y,z,x,y}, b[]={y,y,z,z,z};
+        for (unsigned i=0; i<5; ++i) {
+            unsigned k=9+4*i;
+            g.obj[k]=(Object)FN(PLUS,5+a[i],b[i]);
+            g.obj[k+1]=(Object)FN(PLUS,a[i],b[i]);
+            g.obj[k+2]=(Object){APP,tag,k};
+            g.obj[k+3]=(Object){APP,tag,k+1};
+            g.atom[2+i]=(Atom)E(k+2,k+3);
+        }
+        uint8_t p[]={DEF,0,CONG,1,CONG,2,SAVE,LOAD,0,
+                     INST,first,reverse ? y : x,reverse ? z : y,SAVE,LOAD,1,
+                     INST,last,reverse ? x : y,reverse ? y : z};
+        CHECK(VERIFY(g,p)==9);
+        ++valid;
+        BAD_FIELDS(g,p,EDIT(p[8],1),EDIT(p[10],reverse ? 3 : 5),
+                   EDIT(p[11],p[18]),EDIT(p[12],p[19]),EDIT(p[15],0),
+                   EDIT(p[17],reverse ? 4 : 6),EDIT(p[18],p[11]),EDIT(p[19],p[12]));
+        for (unsigned i=0; i<3; ++i) {
+            Atom eq=g.atom[i ? first+i-1 : 2];
+            Object *left=&g.obj[eq.a], *right=&g.obj[eq.b];
+            BAD_FIELDS(g,p,EDIT(left->symbol,tag^1),EDIT(right->symbol,tag^128),
+                       EDIT(left->arg,right->arg),EDIT(right->arg,left->arg),
+                       EDIT(g.obj[right->arg].symbol,x));
+        }
+    }
+    CHECK(valid==12288 && negatives-before==23*valid);
+    printf("projection_orders=%zu projection_order_rejected=%zu\n",valid,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -1956,6 +2139,10 @@ int main(int argc, char **argv) {
     check_sign_wrap();
     check_disequality();
     check_strict_join();
+    check_assignment_tree();
+    check_full_width_sums();
+    check_masked_pairs();
+    check_projection_order();
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
