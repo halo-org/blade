@@ -9,6 +9,7 @@
 #include "sequences.h"
 #include "octets.h"
 #include "buffers.h"
+#include "fields.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -463,6 +464,22 @@ static void buffers_cases(void) {
     check(b.complete && b.next == 5 && !memcmp(dst, "345", 3), "decimal resume");
 }
 
+static void fields_cases(void) {
+    const uint8_t wire[] = {34, 'a', 34, 34, 'b', 34, 13, 10};
+    uint8_t dst[8] = {71}, text[] = {'a', 34, 'b'};
+    check(put_field(dst, 7, text, 3, 1) == 0 && dst[0] == 71, "CSV short destination");
+    check(put_field(dst, 8, text, 3, 1) == 8 && !memcmp(dst, wire, 8), "CSV quote and CRLF");
+    struct csv_in r = {0};
+    struct field f = next_field(&r, wire, 3, dst, 1, 0);
+    check(f.kind == 0 && f.written == 1 && f.consumed == 3, "split quote");
+    f = next_field(&r, wire+3, 5, dst+1, 0, 1);
+    check(f.kind == 1 && !f.consumed && !f.written, "blocked quote");
+    f = next_field(&r, wire+3, 5, dst+1, 2, 1);
+    check(f.kind == 3 && f.written == 2 && !memcmp(dst, text, 3), "resume quote");
+    check(next_field(&r, wire, 1, dst, 8, 1).kind == 5 &&
+          next_field(&r, wire, 8, dst, 8, 1).kind == 5, "sticky CSV error");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -486,4 +503,5 @@ void test_kernels(void) {
     sequences_cases();
     octets_cases();
     buffers_cases();
+    fields_cases();
 }

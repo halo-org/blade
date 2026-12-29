@@ -66,6 +66,7 @@ if ! "$compiler" "$@" -std=c11 -pedantic -Wall -Wextra -Werror -O3 -ffunction-se
     "$src/bench_sequences.c" "$src/sequences.c" \
     "$src/bench_octets.c" "$src/octets.c" \
     "$src/bench_buffers.c" "$src/buffers.c" \
+    "$src/bench_fields.c" "$src/fields.c" \
     "$src/tests.c" -lcrypto -o "$d/gcc"; then
     die 'C reference build failed. Check the C compiler and the OpenSSL development headers and libcrypto.'
 fi
@@ -75,7 +76,7 @@ for suite in $suites; do
     "$bin/blade_rel" build --std "bench/std/$suite.blade" -o "$d/$suite"
 done
 "$bin/blade_rel" build --std examples/rate_limiter/quota.blade "$src/metrics.blade" "$src/access.blade" -o "$d/access"
-edges='boundaries blocks messages profiles exchange pressure elections numbers draws sequences octets buffers'
+edges='boundaries blocks messages profiles exchange pressure elections numbers draws sequences octets buffers fields'
 for suite in $edges; do
     "$bin/blade_rel" build --std "$src/metrics.blade" "$src/$suite.blade" -o "$d/$suite"
 done
