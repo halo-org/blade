@@ -160,10 +160,11 @@
   (le 0x400000 8) (le 0x400000 8) (le 0 8) (le 0 8) (le 4096 8)))
 
 ; Private names shadow imports. Exports also support Module.name.
-(define private-slots 128)
 (define modules (vector 1024)) (define active #f) (define public (vector 1024))
-; Shared tables accept symbol-slot directly. Only the compact private
-; indexes need a modulus. Preserve collisions; unused slots are zero.
+; Use symbol-slot directly for private lookups on small module sets.
+; Above 512 KiB of slot storage, switch to compact indexes. Both forms
+; retain complete collision chains. Unoccupied slots contain zero.
+(define module-count 0) (define compact-tables #f) (define private-slots 1024)
 (define chain (lambda (b) (if (pair? b) b nil)))
 (define fetch (lambda (table key)
   (set! table (vector-ref table (symbol-slot key)))
@@ -218,6 +219,8 @@
   (if (if (assq k '((struct) (enum))) (= (head (third d)) 'generic) (= k 'instance))
     (fail "generic declarations require Direct" (second d)) nil)))
 (define prepare-module (lambda (m)
+  (set! module-count (+ module-count 1))
+  (if (= module-count 65) (begin (set! compact-tables #t) (set! private-slots 128)) nil)
   (module-header m)
   (if (= (head (third m)) 'export) nil (error "expected export"))
   (if (= (head (fourth m)) 'import) nil (error "expected import"))
@@ -283,7 +286,8 @@
     (begin (set! b (find-import key (fetch public key)))
       (if b (insert-at (car active) key b (% (symbol-slot key) private-slots)) nil) b))))
 (define find-name (lambda (key)
-  (cached-name key (vector-ref (car active) (% (symbol-slot key) private-slots)))))
+  (cached-name key (vector-ref (car active)
+    (if compact-tables (% (symbol-slot key) private-slots) (symbol-slot key))))))
 (define restore-module (lambda (saved value) (set! active saved) value))
 (define in-module (lambda (m f) (restore-module active (begin (set! active m) (f)))))
 
@@ -1103,19 +1107,6 @@
       (init-fields t (cdr fields) (cdr xs) base)))))
 (define construct-at (lambda (t xs off) (init-fields t (fields t) xs off) (frame off) t))
 (define construct (lambda (t xs) (construct-at t xs (cleared (width t)))))
-(define application (lambda (x item)
-  (if (if item (number? (car (cdr item))) #f)
-    (begin
-      (push-args (car (cdr (cdr (cdr item)))) (cdr x) #f)
-      (set! x (car (cdr (cdr (cdr (cdr item))))))
-      (if (if (pair? x) (assq (car x) aggregates) #f)
-        (begin (frame (reserve (width x))) (byte 0x50)) nil)
-      (if (> pc limit) (slow-le 0xe8 5) (set! pc (store-le! image pc 0xe8 5)))
-      (set! calls (cons pc (cons item calls)))
-      ; RET imm16 discards the arguments unless their total exceeds 16 bits.
-      (if (> (car (cdr item)) 65535) (immediate 0xc48348 0xc48148 (car (cdr item))) nil)
-      (if (= x 'bool) (set! bool-end pc) nil) x)
-    (construct-value x item))))
 (define construct-value (lambda (x item)
   (if item
     (if (= (car (cdr item)) 'struct) (construct (cdr item) (cdr x))
@@ -1231,11 +1222,28 @@
 (install '(ror32 rol32) (lambda (x)
   (expr (second x)) (byte 0x50) (spilled (third x)) (le 0xd358c189 4)
   (byte (if (= (car x) 'ror32) 0xc8 0xc0)) 'u32))
-; Avoid let closures and boxes on the hot expression dispatch path.
+; Check primitive handlers before private names. Most other applications
+; hit a known signature. Resolve them here and reserve the import walk
+; for misses. The name must match even when the bucket is occupied.
 (define dispatch (lambda (x p)
   (if (if (pair? p) (set! p (assq (car x) p)) #f) ((cdr p) x)
-    (application x (cached-name (car x)
-      (vector-ref (car active) (% (symbol-slot (car x)) private-slots)))))))
+    (begin
+      (set! p (vector-ref (car active)
+        (if compact-tables (% (symbol-slot (car x)) private-slots) (symbol-slot (car x)))))
+      (set! p (if (if (pair? p) (set! p (assq (car x) p)) #f) (cdr p)
+        (cached-name (car x) #f)))
+      (if (if p (number? (car (cdr p))) #f)
+        (begin
+          (push-args (car (cdr (cdr (cdr p)))) (cdr x) #f)
+          (set! x (car (cdr (cdr (cdr (cdr p))))))
+          (if (if (pair? x) (assq (car x) aggregates) #f)
+            (begin (frame (reserve (width x))) (byte 0x50)) nil)
+          (if (> pc limit) (slow-le 0xe8 5) (set! pc (store-le! image pc 0xe8 5)))
+          (set! calls (cons pc (cons p calls)))
+          ; RET imm16 discards the arguments unless their total exceeds 16 bits.
+          (if (> (car (cdr p)) 65535) (immediate 0xc48348 0xc48148 (car (cdr p))) nil)
+          (if (= x 'bool) (set! bool-end pc) nil) x)
+        (construct-value x p))))))
 (define expr (lambda (x)
   (if (pair? x) (dispatch x (vector-ref ops (symbol-slot (car x))))
     (if (symbol? x) (identifier x #f (assq x env))
