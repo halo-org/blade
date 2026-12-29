@@ -391,7 +391,7 @@ def nesting_edges(exe, grammars):
     print(f'nested_accepts={accepted} nested_rejections={rejected}')
 
 
-def continuation_spans(exe, grammars):
+def expression_spans():
     # The marker identifies the first incompatible lookahead, not the
     # enclosing form. Keep the parent and all its siblings well formed.
     pairs = [('(not n)', '(not n ~extra)'), ('(at data n)', '(at data~)'),
@@ -400,8 +400,6 @@ def continuation_spans(exe, grammars):
     positions = [('(f ', ' n n)'), ('(f n ', ' n)'), ('(f n n ', ')'),
                  ('(if true ', ' n)'), ('(if true n ', ')')]
     shells = [('(not ', ')'), ('(at data ', ')'), ('(f 1 ', ' n)'), ('(if true ', ' n)')]
-    compilers = (exe.exe.parent / 'blade1', exe.exe)
-    valid = refused = 0
     for depth in (0, 1, 4, 15, 31, 63, 127, 239):
         for left, right in positions:
             for level in range(depth):
@@ -409,34 +407,68 @@ def continuation_spans(exe, grammars):
                 left, right = begin + left, right + end
             for good, bad in pairs:
                 template = function(f'(let x\r\n   {left}LEAF{right}) (return x)')
-                source = template.replace('LEAF', good)
-                prefix, suffix = template.replace('LEAF', bad).split('~')
-                broken = prefix + suffix
-                line = prefix.count('\n') + 1
-                column = len(prefix.rsplit('\n', 1)[-1]) + 1
-                token = re.match(r'\)|\w+', suffix)[0]
-                expected = [f"error[E003]: syntax error: unexpected '{token}'",
-                            f'  --> {exe.input}:{line}:{column}']
-                scanned = tokens(source)
-                for mode, grammar in zip(('fmt', 'core'), grammars, strict=True):
-                    assert grammar.accepts(scanned) and not grammar.accepts(tokens(broken))
-                    exe.input.write_bytes(source.encode())
-                    outputs = [checked(cc, mode, exe.input).stdout for cc in compilers]
-                    assert outputs[0] == outputs[1]
-                    if mode == 'fmt':
-                        assert tokens(outputs[0].decode()) == scanned
-                    valid += len(compilers)
-                    exe.input.write_bytes(broken.encode())
-                    errors = []
-                    for cc in compilers:
-                        p = checked(cc, mode, exe.input, status=3, error=None)
-                        assert not p.stdout and p.stderr.decode().splitlines()[:2] == expected, (
-                            mode, depth, expected, p.stderr[:160])
-                        errors.append(p.stderr)
-                        refused += 1
-                    assert errors[0] == errors[1]
+                yield template, good, bad
+
+
+def type_spans():
+    # Keep the same leaf in aliases, records, variants and signatures.
+    # At each nesting level a slice resumes at a close, an array at a size.
+    sites = ('(type Alias LEAF)', '(struct Pair (a LEAF) (b u64))',
+             '(enum Item u8 (A 0 LEAF) (B 1))', '(fn x ((n LEAF)) u64 0)',
+             '(effect Read (op load ((n u64)) LEAF))')
+    pairs = (('(ref Pair)', '(ref Pair ~extra)'), ('(slice u8)', '(slice~)'),
+             ('(mut-ref Item)', '(mut-ref ~7)'), ('(array u64 3)', '(array u64~)'))
+    for depth in (0, 1, 2, 15, 63, 127):
+        nested = 'LEAF'
+        for i in range(depth):
+            nested = f'(slice {nested})' if i % 2 else f'(array {nested} 3)'
+        for site in sites:
+            template = module('(type Before u64)\r\n  ' + site.replace('LEAF', nested)
+                              + '\n  (const After u64 0)')
+            for good, bad in pairs:
+                yield template, good, bad
+
+
+def check_spans(exe, grammars, cases):
+    compilers = (exe.exe.parent / 'blade1', exe.exe)
+    valid = refused = 0
+    for template, good, bad in cases:
+        source = template.replace('LEAF', good)
+        prefix, suffix = template.replace('LEAF', bad).split('~')
+        broken = prefix + suffix
+        line = prefix.count('\n') + 1
+        column = len(prefix.rsplit('\n', 1)[-1]) + 1
+        token = re.match(r'\)|\w+', suffix)[0]
+        expected = [f"error[E003]: syntax error: unexpected '{token}'",
+                    f'  --> {exe.input}:{line}:{column}']
+        scanned = tokens(source)
+        for mode, grammar in zip(('fmt', 'core'), grammars, strict=True):
+            assert grammar.accepts(scanned) and not grammar.accepts(tokens(broken))
+            exe.input.write_bytes(source.encode())
+            outputs = [checked(cc, mode, exe.input).stdout for cc in compilers]
+            assert outputs[0] == outputs[1]
+            if mode == 'fmt':
+                assert tokens(outputs[0].decode()) == scanned
+            valid += len(compilers)
+            exe.input.write_bytes(broken.encode())
+            errors = []
+            for cc in compilers:
+                p = checked(cc, mode, exe.input, status=3, error=None)
+                assert not p.stdout and p.stderr.decode().splitlines()[:2] == expected, (
+                    mode, broken, expected, p.stderr[:160])
+                errors.append(p.stderr)
+                refused += 1
+            assert errors[0] == errors[1]
+    return valid, refused
+
+
+def continuation_spans(exe, grammars):
+    valid, refused = check_spans(exe, grammars, expression_spans())
     assert valid == refused == 960
     print(f'continuation_native_accepts={valid} continuation_exact_errors={refused}')
+    valid, refused = check_spans(exe, grammars, type_spans())
+    assert valid == refused == 480
+    print(f'type_native_accepts={valid} type_exact_errors={refused}')
 
 
 def verify(exe, bench):

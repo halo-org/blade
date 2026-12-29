@@ -387,6 +387,58 @@ def check_continuations(grammar, valid):
           f'continuation_group_rejects={missing}')
 
 
+def check_resume_stacks(grammar, valid):
+    # A row alone cannot tell us what happens when its list closes. Keep
+    # every distinct stack reached by the witnesses, including contexts
+    # that use the same child but return to different sibling sequences.
+    rows = grammar.machine()
+    states = {i: seq for seq, i in grammar.states.items()}
+    columns = {word: i for i, word in enumerate(witness_words(grammar))}
+
+    def step(stack, word):
+        action = rows[stack[0]][columns[word]]
+        if not action:
+            return None
+        if word == ')':
+            assert action == 1 and len(stack) > 1
+            return stack[1:]
+        if word.startswith('('):
+            return divmod(action, 256) + stack[1:]
+        return (action,) + stack[1:]
+
+    def flatten(stack):
+        return tuple(symbol for i in stack for symbol in states[i])
+
+    contexts = {(1,)}
+    for stream in valid:
+        stack = (1,)
+        pending = ('module',)
+        for word in stream:
+            pending = grammar.advance(pending, grammar.terms[columns[word]])
+            stack = step(stack, word)
+            assert stack and flatten(stack) == pending, (stream, word, stack)
+            contexts.add(stack)
+        assert stack == (0,)
+
+    # Check the whole remaining derivation, not just whether this token
+    # is allowed. A wrong parent can otherwise go unnoticed until EOF.
+    enabled = disabled = 0
+    for stack in contexts:
+        pending = flatten(stack)
+        for word, index in columns.items():
+            expected = grammar.advance(pending, grammar.terms[index])
+            after = step(stack, word)
+            if expected is None:
+                assert after is None, (stack, word, after)
+                disabled += 1
+            else:
+                assert after and flatten(after) == expected, (stack, word, expected)
+                enabled += 1
+    assert {stack[0] for stack in contexts} == set(states)
+    assert enabled and disabled and len(contexts) > len(rows)
+    print(f'resume_stacks={len(contexts)} enabled={enabled} disabled={disabled}')
+
+
 def check_predictions(grammar):
     # Compare packed machine witnesses to a direct walk over productions.
     valid, invalid = set(), set()
@@ -398,6 +450,7 @@ def check_predictions(grammar):
             invalid.add(stream)
     assert valid.isdisjoint(invalid)
     check_continuations(grammar, valid)
+    check_resume_stacks(grammar, valid)
     print(f'prediction_cells={len(grammar.states) * len(grammar.terms)} '
           f'unique_witnesses={len(valid)} rejection_samples={len(invalid)}')
     return valid, invalid

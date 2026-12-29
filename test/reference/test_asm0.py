@@ -267,6 +267,33 @@ def wide_moves(asm):
     print(f'asm0_wide_moves={len(source)}')
 
 
+def data_fields(asm):
+    # Walk each byte position separately. A fixed nonzero background
+    # exposes accidental truncation, missing stores and byte reversal.
+    lines, expected = [], bytearray()
+    for op, width in (('db', 1), ('dd', 4), ('dq', 8)):
+        for offset in range(width):
+            block = bytearray(range(0xa0, 0xa0 + width))
+            for byte in range(256):
+                block[offset] = byte
+                value = int.from_bytes(block, 'little')
+                for literal in (str(value), hex(value)):
+                    lines.append(f'{op} {literal}')
+                    expected.extend(block)
+                if width == 8 and block[-1] >= 128:
+                    lines.append(f'{op} {value - 2**64}')
+                    expected.extend(block)
+    assert len(lines) == 8576
+    data = b'\n'.join(line.encode() for line in lines)
+    assert run(asm, data) == elf(expected)
+    # Late invalid fields must not publish the valid prefix.
+    for op, limit in (('db', 256), ('dd', 2**32), ('dq', 2**64)):
+        for delta in (0, 1, 127, 255):
+            for literal in (str(limit + delta), hex(limit + delta)):
+                assert run(asm, data + f'\n{op} {literal}'.encode(), 1) == b''
+    print(f'asm0_data_fields={len(lines)}')
+
+
 def fixups(asm):
     # Interleave patch chains, including names with identical folded keys.
     # Labels are resolved in reverse order; only the end PC sets rel32.
@@ -409,6 +436,7 @@ if __name__ == '__main__':
         unary_and_product(assembler)
         relative_fields(assembler)
         wide_moves(assembler)
+        data_fields(assembler)
         fixups(assembler)
         malformed_operands(assembler)
         boundaries(assembler)
