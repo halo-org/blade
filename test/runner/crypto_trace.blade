@@ -1960,40 +1960,6 @@
 
     (return pairs))
 
-  (fn batch-run
-    ((s (ref Launch)) (side (slice u8)) (want (slice u8)) (capture (mut-slice u8)))
-    (slice u8)
-    (uses linux (write s capture) (read side want))
-    (bounds (stack 65536) (heap 8388608) (steps 288230376151711744))
-
-    (let count (len pipeline-lengths))
-    (need (== (len want) count) side)
-    (let payload (mmap 64))
-    (fill-pattern side payload)
-    (let (mut inputs) (type (slice u8) ""))
-    (for i 0 count
-      (let n (at pipeline-lengths i))
-      (set! inputs (args inputs (window payload 0 n))))
-
-    (let previous s.memory)
-    (set! s.memory capture)
-    (execute s (args "@/trace" inputs) 0)
-    (let events s.errors)
-    (need (and (> (len events) 0) (== (% (len events) 16) 0)) side)
-    (let result s.output)
-    (need (== (len result) (* 2 count)) side)
-    (for i 0 count
-      (let n (at pipeline-lengths i))
-      (need
-        (and
-          (== (at result (* 2 i)) (checksum side n))
-          (== (at result (+ 1 (* 2 i))) (at want i))) side))
-
-    (set! s.memory previous)
-    (execute s (args "@/image" inputs) 0)
-    (require s (and (same s.output result) (== (len s.errors) 0)) side)
-    (return events))
-
   (fn next-sample ((stream (ref Cursor))) (slice u8)
     (uses linux (write stream))
     (bounds (stack 2048) (steps 4398046511104))
@@ -2020,25 +1986,56 @@
     (uses linux (write s captures) (read left right stripe ramp))
     (bounds (stack 131072) (heap 268435456) (steps 18446744073709551615))
 
-    (let size (len s.memory))
-    (let first (batch-run s "LEFT" left (window captures 0 size)))
-    (let other (window captures size size))
+    (let count (len pipeline-lengths))
+    (let (mut command) (type (array u8 8192)))
+    (let (mut size) (type u64 0))
+    (let (mut expected) (type (array u8 152)))
+    (let (mut patterns) (Cursor "LEFT RIGHT STRIPE RAMP"))
+    (for k 0 4
+      (let side (next-item (ref patterns)))
+      (let want
+        (select (== k 0) left (select (== k 1) right (select (== k 2) stripe ramp))))
+      (need (== (len want) count) side)
+      (let payload (mmap 64))
+      (fill-pattern side payload)
+      (for i 0 count
+        (let n (at pipeline-lengths i))
+        (when (> size 0)
+          (set! (at command size) 32)
+          (set! size (+ size 1)))
+        (set! size (append command size (window payload 0 n)))
+        (let offset (* 2 (+ (* k count) i)))
+        (set! (at expected offset) (checksum side n))
+        (set! (at expected (+ offset 1)) (at want i))))
+
+    (let inputs (window command 0 size))
+    (let prior-memory s.memory)
+    (set! s.memory captures)
+    (execute s (args "@/trace" inputs) 0)
+    (require s (same s.output expected) "batched trace results")
+    (let (mut samples) (Cursor s.errors))
+    (need (== (% (len samples.data) 16) 0) "partial CT event")
+    (set! s.memory prior-memory)
+    (execute s (args "@/image" inputs) 0)
+    (require s
+      (and (same s.output expected) (== (len s.errors) 0)) "batched image results")
+    (let (mut baseline) (type (array Cursor 19)))
+    (let (mut prior) (type (slice u8) ""))
+    (for i 0 count
+      (let sample (next-sample (ref samples)))
+      (need (not (same-events prior sample)) "missing public length variation")
+      (set! (at baseline i data) sample)
+      (set! prior sample))
+
     (let (mut pairs) (type u64 0))
     (for k 0 3
       (let side (select (== k 0) "RIGHT" (select (== k 1) "STRIPE" "RAMP")))
-      (let want (select (== k 0) right (select (== k 1) stripe ramp)))
-      (let (mut baseline) (Cursor first))
-      (let (mut compared) (Cursor (batch-run s side want other)))
-      (let (mut prior) (type (slice u8) ""))
-      (for i 0 (len pipeline-lengths)
-        (let sample (next-sample (ref baseline)))
-        (need (not (same-events prior sample)) "missing public length variation")
-        (need (same-events sample (next-sample (ref compared))) side)
-        (set! prior sample)
-        (set! pairs (+ pairs 1)))
+      (for i 0 count
+        (let sample (next-sample (ref samples)))
+        (need (same-events (at baseline i data) sample) side)
+        (set! pairs (+ pairs 1))))
 
-      (need (and (== (len baseline.data) 0) (== (len compared.data) 0)) side))
-
+    (need (== (len samples.data) 0) "unexpected CT samples")
     (return pairs))
 
   (fn replay-one
