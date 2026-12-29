@@ -15,7 +15,9 @@
     (rejected u64)
     (refused u64)
     (modules u64)
-    (captures (mut-slice u8)))
+    (captures (mut-slice u8))
+    (routes (mut-slice u8))
+    (route-count u64))
 
   (fn verify-image ((s (ref Launch)) (t (ref Totals)) (status u64)) unit
     (uses linux (write s t))
@@ -422,6 +424,31 @@
     (need (== (at row end) 10) site)
     (return (substitute source site (window row 0 end))))
 
+  (fn record-route
+    ((t (ref Totals))
+      (name (slice u8))
+      (left (slice u8))
+      (right (slice u8))
+      (stripe (slice u8))
+      (ramp (slice u8))) unit
+    (uses linux (write t) (read name left right stripe ramp))
+    (bounds (stack 2048) (steps 36028797018963968))
+
+    (need (not (and (same left right) (same left stripe) (same left ramp))) name)
+    (need (< t.route-count 240) name)
+    (let size (* 4 19))
+    (let start (* size t.route-count))
+    (let second (append t.routes start left))
+    (let third (append t.routes second right))
+    (let fourth (append t.routes third stripe))
+    (need (== (append t.routes fourth ramp) (+ start size)) name)
+    (let row (window t.routes start size))
+    (for i 0 t.route-count
+      (need (not (same row (window t.routes (* size i) size))) name))
+
+    (set! t.route-count (+ t.route-count 1))
+    (return unit))
+
   (fn channel-row
     ((s (ref Launch))
       (t (ref Totals))
@@ -468,6 +495,7 @@
       (let right (projection-vector name channel "RIGHT" right-picks dual))
       (let stripe (projection-vector name channel "STRIPE" stripe-picks dual))
       (let ramp (projection-vector name channel "RAMP" ramp-picks dual))
+      (when (has name "bundle-") (record-route t name left right stripe ramp))
       (set! pairs
         (+ pairs (positive-label s t (args options program) left right stripe ramp)))
       (negative-label s t (args options swapped) target)
@@ -476,18 +504,21 @@
     (need (== cells 10) name)
     (return pairs))
 
-  (fn projection-matrix ((s (ref Launch)) (t (ref Totals)) (folds bool)) u64
-    (uses linux (write s t))
+  (fn projection-matrix
+    ((s (ref Launch)) (t (ref Totals)) (table (slice u8)) (expected u64)) u64
+    (uses linux (write s t) (read table))
     (bounds (stack 393216) (heap 1073741824) (steps 18446744073709551615))
 
     (let gate (load "test/blade/ct/ct_verify_gate.blade"))
     (let relay "test/blade/ct/ct_verify_relay.blade")
     (let project (load "test/blade/ct/ct_verify_project.blade"))
     (let dispatch "test/blade/ct/ct_verify_dispatch.blade")
-    (let projections
+    (let projections (load (join "test/blade/ct/" table)))
+    (let channels
       (load
-        (select folds "test/blade/ct/folds.cases" "test/blade/ct/projections.cases")))
-    (let channels (load "test/blade/ct/channels.cases"))
+        (select
+          (same table "bundles.cases") "test/blade/ct/routes.cases"
+          "test/blade/ct/channels.cases")))
     (let (mut cases) (Cursor projections))
     (need (== (len (split (ref cases) 64)) 0) "expected @projection")
     (let (mut count) (type u64 0))
@@ -511,7 +542,7 @@
       (set! pairs (+ pairs n))
       (set! count (+ count 1)))
 
-    (need (== count (select folds 20 8)) "CT projection count")
+    (need (== count expected) "CT projection count")
     (return pairs))
 
   (fn handler-matrix ((s (ref Launch)) (t (ref Totals)) (dual bool)) u64
@@ -595,7 +626,7 @@
     (need
       (and (== t.verified 440) (== t.rejected 328) (== t.refused 282))
       "CT argument-role coverage")
-    (let projected (projection-matrix s t false))
+    (let projected (projection-matrix s t "projections.cases" 8))
     (need
       (and
         (== t.verified 760)
@@ -616,17 +647,28 @@
         (== t.rejected 968)
         (== t.refused 922)
         (== paired 14820)) "CT paired handler coverage")
-    (let folded (projection-matrix s t true))
+    (let folded (projection-matrix s t "folds.cases" 20))
     (need
       (and
         (== t.verified 2520)
         (== t.rejected 1368)
         (== t.refused 1322)
         (== folded 22800)) "CT folded projection coverage")
+    (set! t.routes (mmap (* 240 4 19)))
+    (let bundled (projection-matrix s t "bundles.cases" 24))
+    (need
+      (and
+        (== t.verified 3480)
+        (== t.rejected 1848)
+        (== t.refused 1802)
+        (== t.route-count 240)
+        (== bundled 27360)) "CT bundled route coverage")
     (metric "ct_verified_images=" t.verified)
     (metric " ct_rejected_images=" t.rejected)
     (metric " crypto_modules=" t.modules)
     (metric " ct_rejected_builds=" t.refused)
-    (metric " ct_label_trace_pairs=" (+ pairs extra projected handled paired folded))
+    (metric " ct_total=" (+ t.verified t.rejected t.refused))
+    (metric " ct_label_trace_pairs="
+      (+ pairs extra projected handled paired folded bundled))
     (let _ (write 1 "\n"))
     (return unit)))
