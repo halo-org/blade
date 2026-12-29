@@ -1112,6 +1112,146 @@
         (and (== (- t.checks checks) 3840) (== (- t.controls controls) 192))
         "split diamond routing")))
 
+  (struct Bridge
+    (first u64)
+    (second u64)
+    (linked bool))
+
+  (fn bridge-part ((index u64) (file bool)) (slice u8)
+    (bounds (stack 512) (steps 512))
+
+    (when (== index 0)
+      (return (select file "@/route-main" "(module Route (export main))")))
+    (when (== index 1)
+      (return (select file "@/route-left" "(module Left (export left))")))
+    (when (== index 2)
+      (return (select file "@/route-right" "(module Right (export right))")))
+    (return (select file "@/route-source" "(module Source (export upper lower))")))
+
+  (fn bridge-queries
+    ((s (ref Launch))
+      (t (ref Tally))
+      (graph (ref Bridge))
+      (order (slice u64))
+      (files (slice u8))) unit
+    (uses linux (write s t) (read graph order files))
+    (bounds (stack 229376) (heap 67108864) (steps 18446744073709551615))
+
+    (let (mut names)
+      (Cursor
+        "Route.main Left.left Right.offset Right.right Source.upper Source.lower Left Source"))
+    (for i 0 8
+      (let name (next-item (ref names)))
+      (let decl (< i 6))
+      (let source (and decl (>= i 4)))
+      (let left (or (== i 1) (== i graph.first)))
+      (let right (or (== i 2) (== i 3) (== i graph.second) (and left graph.linked)))
+      (let leaf (select (== i 4) "upper" "lower"))
+      (let owner (select (< i 2) i (select (< i 4) (u64 2) (u64 3))))
+      (let (mut callers) (type (slice u8) ""))
+      (let (mut affected) (type (slice u8) ""))
+      (let (mut frame) (type u64 1))
+      (let (mut rank) (type u64 1))
+      (for j 0 4
+        (let node (at order j))
+        (when (== node owner) (set! frame (+ rank (u64 (or (== i 3) (== i 5))))))
+        (set! rank (+ rank (select (< node 2) 1 2)))
+        (when (and (== node 0) (or (== i 1) (== i 3)))
+          (set! callers (args callers "Route.main")))
+        (when (and (== node 1) (== i graph.first))
+          (set! callers (args callers "Left.left")))
+        (when (== node 2)
+          (when (== i graph.second) (set! callers (args callers "Right.offset")))
+          (when (or (== i 2) (and (== i 1) graph.linked))
+            (set! callers (args callers "Right.right"))))
+        (when (and (== node 3) source)
+          (set! affected
+            (args affected (join "(module Source (export " (join leaf "))")))))
+        (when
+          (or
+            (== i 7)
+            (and (== i 6) (!= node 3))
+            (and (== node 0) (or (== i 0) left right))
+            (and (== node 1) left)
+            (and (== node 2) right))
+          (set! affected (args affected (bridge-part node false)))))
+
+      (let options (args name files))
+      (query-both s
+        (args "inspect --affected" options)
+        (join (args "(affected" (args name affected)) ")\n"))
+      (add-checks t 2)
+      (when decl
+        (query-both s
+          (args "inspect --callers" options)
+          (join (args "(callers" (args name callers)) ")\n"))
+        (let query (args "inspect --why-slow" options))
+        (execute s (args dev query) 0)
+        (require s
+          (and
+            (== (len s.errors) 0)
+            (starts s.output (args "(why-slow" name))
+            (has s.output (args "(frame" (args (number frame) "(code-bytes")))) query)
+        (let expected (join s.output ""))
+        (exact-output s (args release query) expected)
+        (add-checks t 4)))
+
+    (return unit))
+
+  (fn bridge-order
+    ((s (ref Launch)) (t (ref Tally)) (graph (ref Bridge)) (order (slice u64))) unit
+    (uses linux (write s t) (read graph order))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (let (mut files) (type (slice u8) ""))
+    (for j 0 4
+      (set! files (args files (bridge-part (at order j) true))))
+
+    (bridge-queries s t graph order files)
+    (let left (select (== graph.first 4) (u64 14) (u64 4)))
+    (let offset (select (== graph.second 4) (u64 26) (u64 6)))
+    (let want (+ left offset (select graph.linked left (u64 0))))
+    (for i 0 2
+      (let cc (select (== i 0) dev release))
+      (let mode (select (== i 0) "--nonfunc --invariants" "--invariants --nonfunc"))
+      (build-image s (args cc (args "build" (args mode files))) "@/bridge-bin")
+      (quiet s (args cc "verify @/bridge-bin") 0)
+      (quiet s "@/bridge-bin" want)
+      (add-checks t 2))
+
+    (return unit))
+
+  (fn bridges ((s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 327680) (heap 2147483648) (steps 18446744073709551615))
+
+    (fixtures s "test/blade/cli/bridge.sources")
+    (let left (read-file s "@/route-left"))
+    (let right (read-file s "@/route-right"))
+    (let checks t.checks)
+    (let (mut order) (type (array u64 4)))
+    (for route 0 8
+      (let a (& route 1))
+      (let b (& (>> route 1) 1))
+      (let linked (>= route 4))
+      (let graph (Bridge (+ 4 a) (+ 4 b) linked))
+      (write-file s "@/route-left"
+        (replacement left "FIRST" (select (== a 0) "upper" "lower")))
+      (let body (replacement right "SECOND" (select (== b 0) "upper" "lower")))
+      (write-file s "@/route-right"
+        (replacement body "EXTRA" (select linked "(left)" "0")))
+      (for i 0 4
+        (for j 0 4
+          (for k 0 4
+            (when (and (!= i j) (!= i k) (!= j k))
+              (set! (at order 0) i)
+              (set! (at order 1) j)
+              (set! (at order 2) k)
+              (set! (at order 3) (- 6 (+ i j k)))
+              (bridge-order s t (ref graph) order))))))
+
+    (return (need (== (- t.checks checks) 8448) "bridge graph coverage")))
+
   (fn cli-workflows ((s (ref Launch)) (t (ref Tally))) unit
     (uses linux (write s t))
     (bounds (stack 327680) (heap 2147483648) (steps 18446744073709551615))
@@ -1152,6 +1292,7 @@
     (need (>= t.controls 165) "CLI control coverage")
     (cli-workflows s t)
     (split-orders s t)
+    (bridges s t)
     (metric "cli checks=" t.checks)
     (metric " controls=" t.controls)
     (let _ (write 1 "\n"))
