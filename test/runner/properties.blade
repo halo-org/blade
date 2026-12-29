@@ -198,7 +198,22 @@
     (save (path s "@/slots.blade") (slot-source (load "src/std/system/io_uring.blade")))
     "@/slots.blade test/property/storage.blade")
 
-  (fn smaller-witnesses ((s (ref Launch)) (record (slice u8)) (size u64)) u64
+  (fn wrap-witness ((s (ref Launch)) (expected (slice u8))) u64
+    (uses linux (write s) (read expected))
+    (bounds (stack 131072) (heap 33554432) (steps 18446744073709551615))
+
+    (let failure (join "error[E-PROPERTY]: stateful --hex " (join expected "\n")))
+    (let hex (window expected 0 (find expected " ")))
+    (need (and (== (find hex "3") 0) (== (% (len hex) 2) 0)) expected)
+    (execute s "@/mutant --wraps" 1)
+    (require s (same s.output failure) failure)
+    (execute s (args "@/mutant --hex" hex) 1)
+    (require s (same s.output failure) failure)
+    (quiet s (args "@/clean --hex" hex) 0)
+    (/ (len hex) 2))
+
+  (fn smaller-witnesses
+    ((s (ref Launch)) (record (slice u8)) (size u64) (include-deletions bool)) u64
     (uses linux (write s) (read record))
     (bounds (stack 131072) (heap 33554432) (steps 18446744073709551615))
 
@@ -214,7 +229,7 @@
             (set! (at candidate (+ n 1)) (at record (+ (* 2 i) 1)))
             (set! n (+ n 2))))
 
-        (when (< n (* 2 (- size 1)))
+        (when (< n (* 2 (select include-deletions size (- size 1))))
           (let text (type (slice u8) (window candidate 0 n)))
           (quiet s (args "@/mutant --hex" (select (== n 0) "-" text)) 0)
           (set! checks (+ checks 1)))))
@@ -256,12 +271,17 @@
           (args "@/fault.blade" model)))
       (build-image s (args compiler files) "@/mutant")
       (verify-both s "@/mutant" 0)
-      (let probes (verify-witness s suite row.data))
+      (let wraps (same suite "wraps"))
+      (let probes
+        (if wraps (wrap-witness s row.data) (verify-witness s suite row.data)))
+      (when wraps
+        (let all (smaller-witnesses s row.data probes true))
+        (set! subsets (+ subsets (- all probes))))
       (when
         (and
           (same suite "stateful")
           (or (== (find row.data "1") 0) (== (find row.data "2") 0)))
-        (set! subsets (+ subsets (smaller-witnesses s row.data probes))))
+        (set! subsets (+ subsets (smaller-witnesses s row.data probes false))))
       (set! deletions (+ deletions probes))
       (set! faults (+ faults 1)))
 
@@ -399,7 +419,7 @@
 
     (return (need (== (- c.rejected start) 7) "buffered invariant control count")))
 
-  (const StatefulTraces u64 24576)
+  (const StatefulTraces u64 32768)
 
   (fn edge-offset ((formats (slice u8))) u64
     (uses (read formats))
@@ -562,6 +582,11 @@
       (let _ (split (ref cursor) 10)))
 
     (let controls (window tail 0 (- (len tail) (len cursor.data))))
+    (let start cursor.data)
+    (for i 0 48
+      (let _ (split (ref cursor) 10)))
+
+    (let load-cases (window start 0 (- (len start) (len cursor.data))))
     (let cases (load "test/runner/fixtures/transitions.cases"))
     (let (mut messages) (type u64 0))
     (let (mut traces) (type u64 0))
@@ -597,12 +622,23 @@
       (set! traces (+ traces (decimal s.output)))
       (quiet s "@/clean --loadz" 2)
       (quiet s "@/clean --loads 1" 2)
-      (let loads (check-faults s compiler edges "stateful" cursor.data 48))
+      (let loads (check-faults s compiler edges "stateful" load-cases 48))
       (need
         (and (== loads.deletions 124) (== loads.subsets 256))
         "capacity witness subsequences")
       (set! deletions (+ deletions loads.deletions loads.subsets))
-      (set! faults (+ faults loads.variants)))
+      (set! faults (+ faults loads.variants))
+      (execute s "@/clean --wraps" 0)
+      (require s (same s.output "8192") edges)
+      (set! traces (+ traces (decimal s.output)))
+      (quiet s "@/clean --wrapz" 2)
+      (quiet s "@/clean --wraps 1" 2)
+      (let wraps (check-faults s compiler edges "wraps" cursor.data 52))
+      (need
+        (and (== wraps.deletions 125) (== wraps.subsets 187))
+        "wrap witness subsequences")
+      (set! deletions (+ deletions wraps.deletions wraps.subsets))
+      (set! faults (+ faults wraps.variants)))
 
     (count-field "fragment_messages=" messages)
     (count-field "action_traces=" traces)
