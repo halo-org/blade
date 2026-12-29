@@ -197,12 +197,12 @@ def cascade_result(words):
 
 def kernel_commands(work, root, sim, name, *native):
     base = ROOT / 'test/blade/fuzz'
-    suffix = 'fixture' if name in ('conveyor', 'ratchet', 'carousel') else 'blade'
+    suffix = 'fixture' if name in ('conveyor', 'ratchet', 'carousel', 'pivot') else 'blade'
     src = base / f'{name}.{suffix}'
     commands = []
     files = native or (src,)
     modes = NATIVE
-    if name == 'carousel':
+    if name in ('carousel', 'pivot'):
         modes += (('blade0', '--internal-dev'),)
     for compiler, tier in modes:
         exe = work / f'{name}-{compiler}-{tier}'
@@ -569,6 +569,106 @@ def carousel_result(words):
     return pack('<23I', (result ^ calls) & mask, *out)
 
 
+def pivot_rows(seed):
+    words = [v & 0xffffffff for v in islice(splitmix(seed), 29)]
+    slot = seed % 8
+    row = 5 + 3 * slot
+    trial = seed // 48
+    words[2:5] = 0, 8, 8
+    for i in range(8):
+        j = 5 + 3 * i
+        kind = (i + seed // 8) % 4
+        words[j] = (words[j] & ~15) | kind
+        if kind == 3:
+            words[j + 2] = (seed + i) % 32
+        else:
+            words[j + 2] = (words[j + 2] & ~3) | 2
+    outcome = 'ok'
+    if trial == 1:
+        words[2:4] = slot, 8 - slot
+    elif trial == 2:
+        words[2:4] = 8, 0
+        words[5:8] = 1, 0x80000000, 0xffffffff
+    elif trial == 3:
+        words[4], words[row], words[row + 2] = slot, 1, 0xfffffffd
+    elif trial in (4, 5):
+        words[row] |= 4 if trial == 4 else 8
+    elif trial == 6:
+        # Never evaluate a division after the outer handler exits.
+        words[5:11] = 8, 1, 0, 2, 0xffffffff, 0
+    elif trial == 7:
+        words[3] = 1 + slot
+        words[:2] = 0xffffffff, 0x80000000
+        for i in range(8):
+            j = 5 + 3 * i
+            words[j:j + 3] = 3, 0x80000000 ^ i, (seed + 13 * i) % 32
+    elif trial == 8:
+        for i in range(8):
+            j = 5 + 3 * i
+            words[j:j + 3] = 1 + i % 2, 0x80000000 + i, (3, 0xfffffffd)[i // 2 % 2]
+    elif trial == 9:
+        words[3] = 1 + slot
+        words[row] |= 12
+    elif trial == 10:
+        words[row], words[row + 2] = 1 + seed % 2, 0
+        outcome = 'zero'
+    elif trial == 11:
+        words[5:8] = 1 + seed % 2, 0x80000000, 0xffffffff
+        outcome = 'overflow'
+    elif trial == 12:
+        words[row], words[row + 2] = 3, (32, 0xffffffff)[seed % 2]
+        outcome = 'shift'
+    elif trial in (13, 14):
+        words[2] = 1 if trial == 13 else 0xffffffff
+        outcome = 'bounds'
+    elif trial == 15:
+        words[4], words[row] = slot, 0
+        outcome = 'tag'
+    yield outcome, words
+
+
+def pivot_result(words):
+    mask = 0xffffffff
+    calls, balance, start, count, strict = words[:5]
+    assert start + count <= 8
+    rows = [words[j:j + 3] for j in range(5, len(words), 3)]
+    active = rows[start:start + count]
+    state = balance
+    for i, (key, x, d) in enumerate(active):
+        kind = key & 3
+        sx = (x ^ 0x80000000) - 0x80000000
+        if kind in (1, 2):
+            sd = (d ^ 0x80000000) - 0x80000000
+            q, r = divmod(abs(sx), abs(sd))
+            if (sx < 0) != (sd < 0):
+                q = -q
+            if sx < 0:
+                r = -r
+            x = q if kind == 1 else r
+        elif kind == 3:
+            assert d < 32
+            x = sx >> d
+        amount = (state + x) & mask
+        if i == strict:
+            assert kind == 1
+            amount ^= d
+        if key & 4:
+            fee = amount ^ 23
+        else:
+            calls = (calls + 1) & mask
+            balance = ((balance + key) ^ (amount + 1)) & mask
+            if key & 8:
+                state = balance + calls
+                break
+            fee = balance + 2
+        mirror = active[-1 - i]
+        prior = mirror[1]
+        mirror[1] = ((prior ^ amount) + 2 * fee) & mask
+        state = (prior ^ (amount + fee)) & mask
+    return pack('<30I', (state - calls) & mask, calls, balance, start, count, strict,
+                *(v for row in rows for v in row))
+
+
 def check_forwarding(work, root, sim, name, rows, model, width, header, counts, limit=32):
     # The portable ABI takes one module. Split the same code at the effect
     # declaration for native builds so forwarding crosses an import boundary.
@@ -593,6 +693,14 @@ def check_forwarding(work, root, sim, name, rows, model, width, header, counts, 
         # the portable module, where shift counts otherwise wrap modulo 32.
         client = client.replace('(assert (< shift 32))', '')
         client = client.replace('(- (^ (u32 x) 128) 128)', '(u32 (i8 x))')
+    if name == 'pivot':
+        exports = '(export run Meter Item)'
+        # The portable kernel uses unsigned magnitudes. Native variants use
+        # signed operations with the same explicit overflow guard.
+        client = client.replace('(divide x d false)', '(u32 (/ (i32 x) (i32 d)))')
+        client = client.replace('(divide x d true)', '(u32 (% (i32 x) (i32 d)))')
+        client = client.replace('(slide x n)', '(u32 (>> (i32 x) n))')
+        assert client.count('(i32 ') == 5
     consumer.write_text(client.replace('(export run)', exports))
     commands = kernel_commands(work, root, sim, name, sender, consumer)
     runs = traps = 0
@@ -631,6 +739,12 @@ def check_carousel(work, root, sim):
     header = pack('<6I', 32768, 32776, 10, 88, 32768, 88)
     check_forwarding(work, root, sim, 'carousel', carousel_rows, carousel_result,
                      22, header, (640, 384), limit=1024)
+
+
+def check_pivot(work, root, sim):
+    header = pack('<6I', 32768, 32776, 9, 116, 32768, 116)
+    check_forwarding(work, root, sim, 'pivot', pivot_rows, pivot_result,
+                     29, header, (480, 288), limit=768)
 
 
 def checkpoint(seed):
@@ -1075,6 +1189,7 @@ def check_cross_fuzz(tmp, root):
     check_conveyor(work, root, sim)
     check_ratchet(work, root, sim)
     check_carousel(work, root, sim)
+    check_pivot(work, root, sim)
     check_reduction(work, root, 'flow', 1 << 19)
     check_reduction(work, root, 'spin', 1 << 20)
     check_reduction(work, root, 'division', 1 << 21)

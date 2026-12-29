@@ -1,0 +1,124 @@
+(module Pivot
+  (export run)
+  (import)
+
+  (checked-slices)
+
+  (effect Ticket
+    (op weigh ((key u32) (amount u32)) u32))
+
+  (fn charge ((key u32) (amount u32)) u32
+    (uses Ticket)
+    (bounds (stack 512) (steps 1024))
+
+    (- (Ticket.weigh key amount) 3))
+
+  (struct Meter (open-record)
+    (calls u32)
+    (balance u32))
+
+  (struct Item (open-record)
+    (code u32)
+    (word u32)
+    (arg u32))
+
+  (enum Turn u32
+    (Idle 0)
+    (Quot 7 u32)
+    (Rem 11 u32)
+    (Tilt 13 u32))
+
+  (fn classify ((key u32) (d u32)) Turn
+    (bounds (stack 256) (steps 512))
+
+    (let tag (& key 3))
+    (when (== tag 1) (return (Quot d)))
+    (when (== tag 2) (return (Rem d)))
+    (when (== tag 3) (return (Tilt d)))
+    (Idle))
+
+  (fn magnitude ((x u32)) u32
+    (bounds (stack 256) (steps 256))
+
+    (when (< x 0x80000000) (return x))
+    (- (u32 0) x))
+
+  (fn divide ((x u32) (d u32) (rem bool)) u32
+    (bounds (stack 512) (steps 1024))
+
+    (let q (/ (magnitude x) (magnitude d)))
+    (let mask (- (u32 0) (>> (^ x d) 31)))
+    (let signed (- (^ q mask) mask))
+    (when rem (return (- x (* d signed))))
+    signed)
+
+  (fn slide ((x u32) (d u32)) u32
+    (bounds (stack 256) (steps 512))
+
+    (assert (< d 32))
+    (let pad (- (u32 0) (>> x 31)))
+    (^ pad (>> (^ x pad) d)))
+
+  (fn apply ((turn Turn) (x u32)) u32
+    (bounds (stack 1024) (steps 4096))
+
+    (match turn
+      (case Idle x)
+      (case (Quot d) (divide x d false))
+      (case (Rem d) (divide x d true))
+      (case (Tilt n) (slide x n))))
+
+  (fn reflect (generic T) ((rows (mut-slice T)) (pos u32) (state u32) (fee u32)) u32
+    (uses (write rows))
+    (bounds (stack 512) (steps 512))
+
+    (let prior (at rows pos word))
+    (set! (at rows pos word) (+ (^ prior state) (<< fee 1)))
+    (^ prior (+ state fee)))
+
+  (instance commit reflect Item)
+
+  (fn relay ((code u32) (value u32)) u32
+    (uses Ticket)
+    (bounds (stack 2048) (steps 4096))
+
+    (handle (charge code value)
+      (with Ticket
+        (op weigh ((key u32) (amount u32)) u32
+          (when (!= (& key 4) 0) (escape (^ amount 23)))
+          (return (+ 5 (Ticket.weigh key (+ amount 1))))))))
+
+  (fn walk ((rows (mut-slice Item)) (strict u32) (salt u32)) u32
+    (uses Ticket (write rows))
+    (bounds (stack 4096) (steps 524288))
+
+    (let (mut state) (type u32 salt))
+    (for i 0 8
+      (when (< i (len rows))
+        (let (key word arg) (at rows i))
+        (let op (classify key arg))
+        (when (or (== (& key 3) 1) (== (& key 3) 2))
+          (assert (or (!= word 0x80000000) (!= arg 0xffffffff))))
+        (let (mut amount) (type u32 (+ state (apply op word))))
+        (when (== strict i) (set! amount (^ amount (payload op Quot))))
+        (let fee (relay key amount))
+        (let mirror (u32 (- (len rows) (+ i 1))))
+        (set! state (commit rows mirror amount fee))))
+
+    state)
+
+  (fn run ((meter (mut-ref Meter)) (rows (mut-slice Item))) u32
+    (uses (write meter rows))
+    (bounds (stack 8192) (steps 1048576))
+
+    (let (start count strict) (at rows 0))
+    (let seed meter.balance)
+    (let result
+      (handle (walk (window (window rows 1 8) start count) strict seed)
+        (with Ticket (state meter)
+          (op weigh ((key u32) (amount u32)) u32
+            (set! meter.calls (+ meter.calls 1))
+            (set! meter.balance (^ (+ meter.balance key) amount))
+            (when (!= (& key 8) 0) (escape (+ meter.balance meter.calls)))
+            (return meter.balance)))))
+    (- result meter.calls)))
