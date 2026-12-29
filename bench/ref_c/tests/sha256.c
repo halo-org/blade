@@ -269,5 +269,20 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 896; n < 960; ++n) message(input + offset, n);
+    /* Each 17-byte record carries a one-byte tag and two 64-bit
+       counters in opposite byte orders. Neither the record nor the
+       counters stay aligned with the hash block across the stream. */
+    for (unsigned i = 0; i < 64; ++i) {
+        uint8_t *record = input + 17 * i;
+        record[0] = (uint8_t)(128 + i);
+        uint64_t rising = (UINT64_C(1) << 32) - 32 + i;
+        uint64_t falling = (UINT64_C(1) << 63) + 31 - i;
+        for (unsigned j = 0; j < 8; ++j) {
+            record[1 + j] = (uint8_t)(rising >> (8 * j));
+            record[16 - j] = (uint8_t)(falling >> (8 * j));
+        }
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 960; n < 1024; ++n) message(input + offset, n);
     finish_cases();
 }

@@ -543,5 +543,32 @@ int main(int argc, char **argv) {
                   "quoted siblings");
         }
     }
+    /* A comment hides a close and a quote at every depth. Before
+       closing each list for real, attach a quoted list and a string
+       containing a semicolon. Check where each nested list resumes. */
+    const char open[] = "(a;)\"\n", close[] = "\"()\"\";\")";
+    for (unsigned depth = 1; depth <= 16; ++depth) {
+        size_t pos = size - depth * (sizeof open + sizeof close - 2);
+        memset(source + size - 1024, '\n', 1024);
+        for (unsigned j = 0; j < depth; ++j) {
+            memcpy(source + pos, open, sizeof open - 1);
+            pos += sizeof open - 1;
+        }
+        for (unsigned j = 0; j < depth; ++j) {
+            memcpy(source + pos, close, sizeof close - 1);
+            pos += sizeof close - 1;
+        }
+        exercise(1024);
+        check(used == 4 * depth && ast[1].end == size, "commented lists");
+        for (unsigned j = 0; j < depth; ++j) {
+            unsigned list = 2 * j + 1, quoted = used - 2 * j - 1;
+            check(ast[list].first == list + 1 && ast[list + 1].next == list + 2,
+                  "head before comment");
+            check(ast[list].next == (j ? quoted + 2 : 0), "resume after list");
+            check(!ast[quoted].first && ast[quoted].next == quoted + 1 &&
+                  !ast[quoted + 1].next && ast[quoted + 1].end + 1 == ast[list].end,
+                  "quoted children");
+        }
+    }
     finish_cases();
 }

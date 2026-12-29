@@ -352,5 +352,19 @@ int main(int argc, char **argv) {
         a[middle] = sign * (FLT_MIN + 2 * FLT_TRUE_MIN);
         exercise(sign * FLT_TRUE_MIN);
     }
+    /* A half unit is exactly halfway between consecutive floats at
+       2^23. Cancel the original value one lane later so the result
+       distinguishes the two ties, including for negative inputs. */
+    memset(a + middle, 0, 128 * sizeof *a);
+    memset(a + count - suffix, 0, suffix * sizeof *a);
+    b[4] = b[middle + 5] = b[count - lanes + 6] = 1;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int odd = 0; odd < 2; ++odd) {
+            a[4] = sign * (0x1p23f + odd);
+            a[middle + 5] = sign * 0.5f;
+            a[count - lanes + 6] = -a[4];
+            exercise(odd ? (float)sign : 0.0f);
+        }
+    }
     finish_cases();
 }
