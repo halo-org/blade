@@ -558,6 +558,8 @@
               "eb01001f 540000c9 51002042 f8624823 f8224803 35ffffa2 14000005 f8408423 f8008403 71002042 54ffffa1")))
         (when (clear-words (at a.values 1) length)
           (return (put-block a.out "b800441f 71001042 54ffffc1")))
+        (when (and (not a.checked) (== (at a.values 1) A64Imm))
+          (return (put-block a.out "34000082 3800141f 71000442 54ffffc1")))
         (to-register a 1 (at a.values 1))
         (when (and (== (at a.values 1) 0x1ffffffff) (clear-words A64Imm length))
           (return (put-block a.out "b8004401 71001042 54ffffc1")))
@@ -1303,21 +1305,23 @@
     (when (or (!= value 4294967296) (<= length 4294967296)) (return false))
     (== (& length 3) 0))
 
-  (fn split-stream ((a (ref AState))) unit
-    (uses (write a))
-    (bounds (stack 160) (steps 1024))
+  (fn split-stream ((w (mut-slice u32))) unit
+    (uses (write w))
+    (bounds (stack 152) (steps 689))
 
-    (let w (view-as u32 (window a.out.data 120 116)))
     (when (or (!= (at w 2) 0x2a0103f0) (!= (at w 1) 0x8b2041e9)) (return unit))
-    (let single (& (>> (at w 14) 10) 63))
+    (let (mut edge) (& (>> (at w 14) 10) 63))
     (let last (+ (& (>> (at w 13) 10) 31) (& (>> (at w 15) 16) 31)))
-    (let edge (select-word (> single last) single last))
+    (when (> last edge) (set! edge last))
+    (let tag (& (>> (at w 20) 10) 63))
+    (let pair (& (>> (at w 21) 15) 62))
+    (let final (& (>> (at w 24) 10) 63))
     (when
       (or
         (>= edge (& (>> (at w 18) 9) 62))
-        (>= edge (& (>> (at w 20) 10) 63))
-        (>= edge (& (>> (at w 21) 15) 62))
-        (>= edge (& (>> (at w 24) 10) 63)))
+        (>= edge tag)
+        (>= edge pair)
+        (>= edge final))
       (return unit))
     (set! (at w 0) 0x8b204069)
     (set! (at w 1) 0x8b22406a)
@@ -1336,7 +1340,26 @@
     (set! (at w 16) 0x54000149)
     (set! (at w 19) 0x1a820222)
     (set! (at w 27) 0x71000421)
-    (set! (at w 28) 0x54fffd41))
+    (set! (at w 28) 0x54fffd41)
+    (when (and (< final tag) (< final pair))
+      (let sub (at w 8))
+      (for k 8 16
+        (invariant (>= k 8) (<= k 16))
+        (set! (at w k) (at w (+ k 4))))
+
+      (set! (at w 7) 0x37300208)
+      (set! (at w 12) 0x540001c9)
+      (for i 16 18
+        (invariant (<= i 18))
+        (set! (at w i) (at w (+ i 8)))
+        (set! (at w (+ i 2)) (at w (+ i 4))))
+
+      (set! (at w 20) 0x540000c1)
+      (set! (at w 21) (at w 23))
+      (set! (at w 22) 0x14000004)
+      (set! (at w 23) sub)
+      (set! (at w 24) 0x6a0d017f)
+      (set! (at w 25) 0x1a9113e2)))
 
   (fn stream-loop ((a (ref AState)) (start u64) (jump bool)) bool
     (uses (write a))
@@ -1453,14 +1476,7 @@
     (set! (at w 11) 0x373001c8)
     (set! (at w 18) 0x1a830222)
     (set! (at w 27) (at tail 4))
-    (when
-      (and
-        (== start 124)
-        (== a.entry a.caller)
-        (not a.calls-entry)
-        (== (at a.params-map a.entry) 259)
-        (== count 16))
-      (set! a.split-ready true))
+    (set! a.split-ready (== count 16))
     true)
 
   (fn read-body ((a (ref AState)) (id u64)) unit
@@ -1532,6 +1548,71 @@
 
     (set! (at w n) (+ 0xb8004580 d))
     (set! (at a.label slot) (+ start 4)))
+
+  (fn same-block ((words (slice u32)) (start u64) (pattern (slice u8))) bool
+    (uses (read words pattern))
+    (bounds (stack 168) (steps 24576))
+    (spec
+      (ensures
+        (implies result (< (old start) 36))
+        (implies result (< (len (old pattern)) 100))))
+
+    (when (or (>= start 36) (>= (len pattern) 100)) (return false))
+    (let n (/ (+ (len pattern) 1) 9))
+    (assert (<= (+ start n) (len words)))
+    (for i 0 n
+      (invariant (<= i n))
+      (let token (window pattern (* 9 i) 8))
+      (when (!= (at words (+ start i)) (read-unsigned token 16)) (return false)))
+
+    true)
+
+  (fn raw-entry ((a (ref AState))) unit
+    (uses (write a))
+    (bounds (stack 296) (steps 1200000))
+
+    (let w (view-as u32 (window a.out.data 120 (- a.out.used 120))))
+    (when a.split-ready (return (split-stream w)))
+    (when (!= a.out.used 264) (return unit))
+    (let width (& (>> (at w 9) 10) 4095))
+    (let advance (at w 19))
+    (let step (& (>> advance 10) 4095))
+    (let first (at w 15))
+    (let last (at w 16))
+    (when
+      (or
+        (!= (& (at w 9) 0xffc003ff) 0x51000148)
+        (< width 16)
+        (!= (& width (- width 1)) 0)
+        (!= (& advance 0xffc003ff) 0x11000129)
+        (== step 0)
+        (!= (% width step) 0)
+        (and (!= first 0x6e23dc42) (!= first 0x4e23d442))
+        (and (!= last 0x6e22dc21) (!= last 0x4e22d421))
+        (not
+          (and
+            (same-block w 1
+              "2a0003ea 2a0103eb 2a0203ee 52800011 12000560 34000040 d4200000 2a0a03f0")
+            (same-block w 10 "2a0803e9 340001eb 3ce949e1 3cea49e2 3cee49e3")
+            (same-block w 17 "3ca949e1 5100116b")
+            (same-block w 20 "6b10013f 54000041 2a0803e9 1100414a 110041ce")
+            (same-block w 25
+              "35fffe6b 14000006 1e270220 bc6849e1 1e212800 1e260011 11001108 6b10011f 54ffff43 2a1103e0 d65f03c0"))))
+      (return unit))
+    (set! a.out.used 120)
+    (put-block a.out "12000429 34000049 d4200000")
+    (put-word a (+ 0x51000008 (<< width 10)))
+    (put-block a.out "8b20406a 8b22406e 8b28406f 34000161 3ce949e1 3cc10542 3cc105c3")
+    (put-word a first)
+    (put-word a last)
+    (put-word a 0x3ca949e1)
+    (put-word a advance)
+    (put-word a (+ (logical-immediate WOp.And (- width 1)) 0x129))
+    (put-block a.out "71001021 54fffee1 1e270020")
+    (put-word a (+ 0x7100001f (<< width 10)))
+    (put-word a 0x540000c3)
+    (to-register a 0 (+ A64Imm width))
+    (put-block a.out "bc4045e1 1e212800 71001000 54ffffa1 1e260000 d65f03c0"))
 
   (fn lower-body ((a (ref AState)) (id u64)) unit
     (uses (write a))
@@ -1625,12 +1706,14 @@
         (>= (at a.values 0) A64Imm)
         (not a.out.error)
         (stream-loop a (at a.pc id) (== a.low-pair a.out.used)))
-      (when a.split-ready (split-stream a))
       (set! a.out.used (- a.out.used 4)))
     (when (!= a.top 0) (emit-results a))
     (set! (at a.epilogues id) a.out.used)
     (save-registers a true)
-    (put-word a 0xd65f03c0))
+    (put-word a 0xd65f03c0)
+    (when
+      (and (not a.calls-entry) (== id a.entry) (== (at a.pc id) 124) (not a.out.error))
+      (raw-entry a)))
 
   (fn table-loop ((quads u64)) bool
     (bounds (stack 16) (steps 16))
