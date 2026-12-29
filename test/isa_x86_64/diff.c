@@ -1,5 +1,6 @@
 #include "model/x86.h"
 #include "enc/simd.h"
+#include "branch_matrix.h"
 
 #include <cpuid.h>
 #include <errno.h>
@@ -1085,6 +1086,52 @@ static unsigned indexed_updates(uint64_t base)
     return tested;
 }
 
+/* Use two different data words per encoding. The equality input checks
+   the sign extension of the immediate. The second puts the subtraction
+   on opposite sides of signed and unsigned comparison boundaries. */
+static unsigned indexed_branches(uint64_t base)
+{
+    uint8_t data[PAGE];
+    memset(data, 0x6b, sizeof data);
+    unsigned tested = 0, taken[16] = {0};
+    for (unsigned i = 0; i < BRANCH_CASES; ++i) {
+        IndexedBranch b;
+        encode_branch(&b, i);
+        Sequence seq = {.n = b.size};
+        memcpy(seq.code, b.code, b.size);
+        seq.expected[0] = CMP + 1;
+        seq.expected[b.jump] = JCC + 1;
+        seq.expected[b.move] = MOV + 1;
+        initial.gpr[b.reg] = base + 1024;
+        initial.gpr[b.index] = 29;
+        initial.gpr[R15] = UINT64_C(0xfedcba9876543210);
+        unsigned off = 1024 + 29 * b.scale + b.disp;
+        uint64_t sign = UINT64_C(1) << (b.width - 1), mask = sign + (sign - 1);
+        uint64_t rhs = (uint64_t)b.imm & mask;
+        for (unsigned alternate = 0; alternate < 2; ++alternate) {
+            uint64_t lhs = alternate ? rhs ^ (sign | 1) : rhs;
+            uint64_t diff = (lhs - rhs) & mask;
+            unsigned overflow = !!((lhs ^ rhs) & (lhs ^ diff) & sign);
+            unsigned even = 1;
+            for (unsigned bit = 0; bit < 8; ++bit) even ^= (diff >> bit) & 1;
+            unsigned cond[] = {overflow, lhs < rhs, lhs == rhs, lhs <= rhs,
+                               !!(diff & sign), even, (lhs ^ sign) < (rhs ^ sign),
+                               (lhs ^ sign) <= (rhs ^ sign)};
+            unsigned skip = cond[b.cc / 2] ^ (b.cc & 1);
+            initial.rflags = 0x202 | (alternate ? STATUS : 0);
+            memcpy(data + off, &lhs, b.width / 8);
+            if (!check(0, &seq, data) || memcmp(arena, data, PAGE) ||
+                actual.gpr[R15] != (skip ? initial.gpr[R15] : FALLTHROUGH))
+                fail(tested, &seq, "indexed branch");
+            taken[b.cc] += skip;
+            ++tested;
+        }
+    }
+    for (unsigned cc = 0; cc < LENGTH(taken); ++cc)
+        if (!taken[cc] || taken[cc] == tested / 16) abort();
+    return tested;
+}
+
 static void differential(unsigned count)
 {
     uint64_t base = (uintptr_t)arena;
@@ -1129,7 +1176,10 @@ static void differential(unsigned count)
     /* Keep the original differential corpus separately accountable. */
     unsigned extended = indexed_updates(base);
     if (extended != 327680) abort();
-    printf("extended_sequences=%u total_sequences=%u\n", extended, passed + extended);
+    unsigned branches = indexed_branches(base);
+    if (branches != 2 * BRANCH_CASES) abort();
+    printf("indexed_branches=%u extended_sequences=%u total_sequences=%u\n",
+           branches, extended + branches, passed + extended + branches);
     printf("indexed_selects=%u\n", selects);
     printf("emitted_sequences=%u native_sha=%d\n", count / 2, sha);
     for (unsigned op = 0; op < OP_COUNT; ++op) {
