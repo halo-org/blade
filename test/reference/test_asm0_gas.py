@@ -50,7 +50,7 @@ def instructions():
         for src in REGS:
             yield f'imul {dst}, {src}'
             yield f'test {dst}, {src}'
-            for disp in (-2**31, -129, -128, 1, 127, 128, 2**31 - 1):
+            for disp in (-2**31, -129, -128, -127, -1, 1, 126, 127, 128, 2**31 - 1):
                 yield f'test {dst}, [{src}{disp:+}]'
                 yield f'test [{src}{disp:+}], {dst}'
 
@@ -168,6 +168,41 @@ def sib_fields():
                         yield f'movb {reg},{seed}', f'movzx {reg},byte ptr {gas}'
                         rex = 'rex ' if i < 4 and base == 'rsp' else ''
                         yield f'movb {seed},{reg}', f'{rex}mov {gas},{LOW[i]}'
+
+
+def flag_operands():
+    # Complete the disp8 matrix for CMP and TEST. Operand order
+    # selects a different CMP opcode, but must leave TEST unchanged.
+    for base in REGS:
+        for reg in REGS:
+            for line in (f'test {reg},[{base}]', f'test [{base}],{reg}'):
+                yield line, '{disp8} ' + line
+        if base in ('rsp', 'r12'):
+            continue  # sib_fields
+        for disp in range(-128, 128):
+            if disp in (-128, -127, -125, -2, -1, 0, 1, 2, 125, 126, 127):
+                continue  # operands, instructions and boundary_operands
+            mem = f'[{base}{disp:+}]'
+            for reg in REGS:
+                for op in ('cmp', 'test'):
+                    for line in (f'{op} {reg},{mem}', f'{op} {mem},{reg}'):
+                        yield line, line
+
+
+def extreme_bytes():
+    # Hold the upper 24 bits at either signed endpoint. Even a low byte
+    # that could stand alone as a short displacement must use disp32 here.
+    for high in (-2**31, 2**31 - 256):
+        for low in range(256):
+            disp = high + low
+            if disp in (-2**31, -0x7fffff80, 0x7fffff80, 2**31 - 1):
+                continue  # already covered for all register pairs
+            for j, base in enumerate(REGS):
+                seed, gas = f'[{base}{disp:+#x}]', f'[{base}{disp:+}]'
+                for i, reg in enumerate(REGS):
+                    yield f'movb {reg},{seed}', f'movzx {reg},byte ptr {gas}'
+                    rex = 'rex ' if i < 4 and j < 8 else ''
+                    yield f'movb {seed},{reg}', f'{rex}mov {gas},{LOW[i]}'
 
 
 def move_lanes():
@@ -301,6 +336,20 @@ def strided_fixups():
         yield '"' + 'p' * 19 + '"', '.fill 19, 1, 112'
 
 
+def shift_chains():
+    # SAR by one has a shorter encoding. Cross each possible count with
+    # forward and backward references and the low and extended registers.
+    jumps = 'jo jb jae je jne jbe ja js jns jl jge jle jg'.split()
+    for count in range(64):
+        for i, reg in enumerate(REGS):
+            n = count * 16 + i
+            other = f'bit_{1023 - n}'
+            yield f':bit_{n} sar {reg},{count:#x}', f'bit_{n}: sar {reg},{count}'
+            yield f'lea {reg},{other}', f'lea {reg},[rip+{other}]'
+            branch = f'{jumps[n % len(jumps)]} {other}'
+            yield branch, '{disp32} ' + branch
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -375,6 +424,21 @@ def outside_seed():
             yield f'cmov{cc} {reg}, {REGS[15 - i]}'
             yield f'set{cc} {LOW[i]}'
 
+    # GNU as accepts these register widths, shift counts and memory
+    # sources. asm0 supports only its own whole-register dialect.
+    for i, base in enumerate(REGS):
+        for disp in (-129, -128, 127, 128):
+            mem = f'[{base}{disp:+}]'
+            for width in (WORD, DWORD, REGS):
+                reg = width[15 - i]
+                for cc in 'o no b ae e ne be a s ns p np l ge le g'.split():
+                    yield f'cmov{cc} {reg},{mem}'
+                for op in ('bt', 'btc', 'btr', 'bts'):
+                    yield f'{op} {mem},{reg}'
+            for width in ('byte', 'word', 'dword', 'qword'):
+                for op in ('shl', 'shr', 'sar'):
+                    yield f'{op} {width} ptr {mem},cl'
+
     # Explicit indices and scales are outside the seed dialect. Exercise
     # every real base/index pair including R12 as an index (unlike RSP).
     for i, base in enumerate(REGS):
@@ -402,7 +466,9 @@ def rejected(asm):
                  f'neg {reg}, 7', f'shr {reg}, r8', f'test {reg},', f'add {reg}, [rsp',
                  f'xor {reg},[{reg}+]', f'test [{reg}-],r9', f'sar {reg},256',
                  f'cmp {reg},[r12+r9*16]', f'mov r9,[{reg}+rsp*2-128]',
-                 f'mov [r12+{reg}*5+127],r8', f'lea r15,[{reg}+r8*8+]']
+                 f'mov [r12+{reg}*5+127],r8', f'lea r15,[{reg}+r8*8+]',
+                 f'cmovne {reg},byte ptr [r12]', f'bt word ptr [{reg}],r15',
+                 f'shr qword ptr [{reg}],dl', f'movzx {reg},qword ptr [r13]']
         for value in (-2**31 - 1, 2**31):
             cases.extend([f'mov r9,[{reg}{value:+}]', f'mov [{reg}{value:+}],r9'])
             cases.extend(f'{op} {reg},{value}' for op in (*ALU, 'test'))
@@ -435,6 +501,10 @@ def differential(asm):
     assert disp8 == 250880, disp8
     sib = cross_independent(asm, sib_fields())
     assert sib == 404672, sib
+    flags = cross_independent(asm, flag_operands())
+    assert flags == 220032, flags
+    extreme = cross_independent(asm, extreme_bytes())
+    assert extreme == 260096, extreme
     lanes = cross_independent(asm, move_lanes())
     assert lanes == 48960, lanes
     words = cross_independent(asm, signed_words())
@@ -449,11 +519,14 @@ def differential(asm):
     assert nested == 3174, nested
     strided = cross_check(asm, strided_fixups())
     assert strided == 11520, strided
+    shifts = cross_check(asm, shift_chains())
+    assert shifts == 3072, shifts
     unsupported, malformed = rejected(asm)
-    assert (unsupported, malformed) == (4880, 217)
-    total = len(batch) + 6 + extra + edges + disp8 + sib + lanes + words + immediates
+    assert (unsupported, malformed) == (9488, 245)
+    total = len(batch) + 6 + extra + edges + disp8 + sib
+    total += flags + extreme + lanes + words + immediates
     print(f'GNU as: exact seed match, {total} instructions, '
-          f'{fixups + chains + nested + strided} branch, data and RIP-relative lines, '
+          f'{fixups + chains + nested + strided + shifts} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
 
 

@@ -478,6 +478,30 @@ def signed_arithmetic(asm):
     assert run(program, b'') == b''
 
 
+def shift_results(asm):
+    # Check the CPU result, not just the encoding. Use the same bit pattern
+    # on either side of the sign boundary and exercise every legal count.
+    # Skip RSP so the program always retains a valid stack.
+    lines = []
+    mask = 2**64 - 1
+    for reg in REGS:
+        if reg == 'rsp':
+            continue
+        other = 'r8' if reg == 'rax' else 'rax'
+        for value in (0x6123456789abcdef, 0xe123456789abcdef):
+            signed = value if value < 2**63 else value - 2**64
+            for count in range(64):
+                for op, result in (('shl', value << count), ('shr', value >> count),
+                                   ('sar', signed >> count)):
+                    lines.append(f'mov {reg},{value:#x} {op} {reg},{count} '
+                                 f'mov {other},{result & mask:#x} cmp {reg},{other} jne fail')
+    assert len(lines) == 5760
+    source = '\n'.join(lines) + '\nmov rdi,0 jmp done :fail mov rdi,1 :done mov rax,60 syscall'
+    program = write_exe(asm.parent / 'shifts', run(asm, source.encode()))
+    assert run(program, b'') == b''
+    print(f'asm0_native_shifts={len(lines)}')
+
+
 def fibonacci(asm):
     source = PROGRAM.read_bytes()
     count = sum(line[:1].islower() for line in source.splitlines())
@@ -525,4 +549,5 @@ if __name__ == '__main__':
         malformed_operands(assembler)
         boundaries(assembler)
         signed_arithmetic(assembler)
+        shift_results(assembler)
         benchmark(assembler, fibonacci(assembler))
