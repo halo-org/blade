@@ -2454,6 +2454,71 @@ static void check_weighted_steps(void) {
     printf("weighted_steps=%zu weighted_steps_rejected=%zu\n",valid,negatives-before);
 }
 
+/* A balanced tree of eight unit premises and seven binary implications.
+   Check every choice of sign on all fifteen nodes. The layouts exercise
+   low, high and interleaved atom masks independently of the save order. */
+static void check_signed_trees(void) {
+    const unsigned start[]={0,31,15}, stride[]={1,31,7};
+    size_t before=negatives, valid=0, models=0;
+    for (unsigned layout=0; layout<COUNT(start); ++layout)
+    for (unsigned signs=0; signs<POS(15); ++signs) {
+        Goal g={.atoms=MAX,.hyps=15};
+        uint32_t bit[15], model=0;
+        unsigned id[15];
+        for (unsigned i=0; i<MAX; ++i) g.atom[i].op=PROP;
+        for (unsigned i=0; i<15; ++i) {
+            id[i]=(start[layout]+stride[layout]*i)%MAX;
+            bit[i]=POS(id[i]);
+            if (!(signs&POS(i))) model|=bit[i];
+        }
+        g.goal=(Clause){bit[0]&model,bit[0]&~model};
+        uint8_t p[100];
+        unsigned n=0;
+        for (unsigned i=15; i--;) {
+            uint32_t children=i<7 ? bit[2*i+1]|bit[2*i+2] : 0;
+            g.hyp[i]=(Clause){(bit[i]&model)|(children&~model),
+                              (bit[i]&~model)|(children&model)};
+            if (i<7) {
+                /* The descending order puts node j in slot 14-j. */
+                uint8_t join[]={LOAD,13-2*i,LOAD,12-2*i,HYP,i,RUP,3,1,
+                                id[i] | ((signs&POS(i)) ? NEG : 0)};
+                memcpy(p+n,join,sizeof join);
+                n+=sizeof join;
+            } else {
+                p[n++]=HYP; p[n++]=i;
+            }
+            if (i) p[n++]=SAVE;
+        }
+        CHECK(n==sizeof p && VERIFY(g,p)==50);
+        ++valid;
+        /* Reverse any literal in a row. Falsifying that node and its
+           ancestors now satisfies every premise but not the goal. */
+        for (unsigned i=0; i<15; ++i) {
+            uint32_t witness=model;
+            for (unsigned j=i+1; j; j/=2) witness^=bit[j-1];
+            CHECK(!holds(g.goal,witness));
+            Clause row=g.hyp[i];
+            for (uint32_t left=row.pos|row.neg; left; left&=left-1) {
+                uint32_t flip=left&-left;
+                g.hyp[i]=(Clause){row.pos^flip,row.neg^flip};
+                for (unsigned j=0; j<15; ++j) CHECK(holds(g.hyp[j],witness));
+                REJECT(g,p);
+                ++models;
+                g.hyp[i]=row;
+            }
+        }
+        /* The premises are valid again. Each join needs both distinct
+           child slots and the correct polarity on its conclusion. */
+        for (unsigned i=24; i<n; i+=11)
+            BAD_FIELDS(g,p,EDIT(p[i+1],p[i+3]),EDIT(p[i+3],p[i+1]),
+                       EDIT(p[i+9],p[i+9]^NEG));
+        CHECK(VERIFY(g,p)==50);
+    }
+    CHECK(valid==3*32768 && models==29*valid && negatives-before==50*valid);
+    printf("signed_trees=%zu tree_models=%zu tree_rejected=%zu\n",
+           valid,models,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -2533,7 +2598,8 @@ int main(int argc, char **argv) {
     check_wide_chains();
     check_instance_splices();
     check_weighted_steps();
-    CHECK(negatives>=13000000);
+    check_signed_trees();
+    CHECK(negatives>=18000000);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
