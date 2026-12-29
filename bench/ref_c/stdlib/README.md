@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,265 workloads in both Blade Dev and Release,
+The first command checks 1,297 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -131,6 +131,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [widekeys](widekeys.blade) | Unsigned 64-bit sort and first-match searches near zero and the largest key |
 | [treeupdates](treeupdates.blade) | B+ tree overwrites, gap searches and new maximum keys at capacity |
 | [deadlines](deadlines.blade) | Clock saturation, backward advances and timer ordering at the last tick |
+| [v6format](v6format.blade) | IPv6 zero runs, compressed CIDR spelling, short output windows and prefix parsing |
+| [querybytes](querybytes.blade) | Percent-encoded query values, empty keys, split escapes and short destination retries |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -485,6 +487,17 @@ Timers start close to the largest clock value. The first poll follows a
 backward clock request, the second stops one tick short of the limit and
 the last advances beyond it. The C model counts ticks down to zero and
 visits simultaneous events in insertion order.
+
+A moving zero run competes with two trailing zero groups. The C reference
+tries longer runs first and resolves ties from left to right. Window
+sizes cycle through 0–43 bytes. After the address write, the same buffer
+holds a CIDR prefix with host bits cleared. The checksum includes the
+parsed network and the contents of the buffer after each write.
+
+Each query ends its first value with a percent-encoded high byte. Both
+drivers check the field boundaries and include the whole destination
+after each decode. Two cuts inside the last escape and one short output
+must leave that destination unchanged before an exact-size retry.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

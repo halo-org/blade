@@ -265,5 +265,7 @@ int main(void) {
     bench_widekeys();
     bench_treeupdates();
     bench_deadlines();
+    bench_v6format();
+    bench_querybytes();
     return fflush(stdout) != 0;
 }
