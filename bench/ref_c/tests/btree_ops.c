@@ -391,6 +391,34 @@ static void extremes(unsigned n, int descending) {
     finish_trace();
 }
 
+/* Collapse the root without resetting the arena. Reopen in reverse
+   order with the same keys, checking for stale membership on both sides
+   of the unsigned midpoint before and after each insertion. */
+static void reopen(unsigned n, int descending) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t base = (UINT32_C(1) << 31) - n;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (unsigned i = 0; i < n; ++i) {
+            uint32_t key = base + 2 * (descending ? n - 1 - i : i);
+            command(probe, key, 0);
+            command(add, key, 0);
+            command(add, key, key);
+            command(probe, key + 1, 0);
+        }
+        int height = 0;
+        check(validate(root, 0, UINT64_C(1) << 32, 1, &height) == n, "reopened keys");
+        for (unsigned i = 0; i < n; ++i) {
+            uint32_t key = base + 2 * (descending ? i : n - 1 - i);
+            command(drop, key, key);
+            command(drop, key, 0);
+        }
+        check(!root, "reopen after empty tree");
+        descending = !descending;
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -455,6 +483,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         extremes(domains[i], 0);
         extremes(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        reopen(domains[i], 0);
+        reopen(domains[i], 1);
     }
     finish_cases();
 }

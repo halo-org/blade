@@ -195,5 +195,12 @@ int main(int argc, char **argv) {
         for (unsigned i = 0; i < 383; ++i) msg[i] = (uint8_t)(offset + i / 64);
         for (unsigned tail = 0; tail < 64; ++tail) message(msg, 320 + tail);
     }
+    /* Check a CRLF text stream with all 64 starting positions in
+       a line and every possible length of its final partial line. */
+    const char line[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz\r\n";
+    _Static_assert(sizeof line == 65, "line length");
+    for (unsigned i = 0; i < 9 * 64; ++i) input[i] = line[i % 64];
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 448; n < 512; ++n) message(input + offset, n);
     finish_cases();
 }

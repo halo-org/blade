@@ -224,5 +224,20 @@ int main(int argc, char **argv) {
         }
         compare_window(first, 22, 31);
     }
+    /* Leave all pivot samples free at width 23. Pin three high keys
+       on the left and three low keys on the right. The other keys
+       differ only across the sign boundary of the low word. */
+    for (unsigned word = 0; word < 131072; ++word) {
+        unsigned bits = word;
+        for (unsigned i = 0; i < 23; ++i) {
+            if (i == 1 || i == 4 || i == 7) data[i + 1] = UINT64_MAX;
+            else if (i == 15 || i == 18 || i == 21) data[i + 1] = 0;
+            else {
+                data[i + 1] = UINT64_C(0x1234567880000000) - (bits & 1);
+                bits >>= 1;
+            }
+        }
+        compare_range(23);
+    }
     finish_cases();
 }

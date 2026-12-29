@@ -374,5 +374,24 @@ int main(int argc, char **argv) {
             check(ast[left + 1].next == right && !ast[right].next, "right link");
         }
     }
+    /* Each close except the last frees a slot immediately reused
+       for an empty sibling. The innermost string looks like a list. */
+    for (unsigned depth = 1; depth <= 16; ++depth) {
+        memset(source + size - 1024, '\n', 1024);
+        size_t start = size - 4 * depth - 2;
+        memset(source + start, '(', depth);
+        memcpy(source + start + depth, "\"()\")", 5);
+        for (unsigned i = 1; i < depth; ++i) memcpy(source + size - 3 * i, "())", 3);
+        exercise(1024);
+        check(used == 2 * depth && ast[depth].first == depth + 1, "quoted leaf");
+        check(ast[depth + 1].end + 1 == ast[depth].end && !ast[depth + 1].next,
+              "quoted extent");
+        for (unsigned i = 1; i < depth; ++i) {
+            unsigned right = used + 1 - i;
+            check(ast[i].first == i + 1 && ast[i + 1].next == right, "reused slot");
+            check(!ast[right].first && !ast[right].next && ast[right].end + 1 == ast[i].end,
+                  "empty right sibling");
+        }
+    }
     finish_cases();
 }

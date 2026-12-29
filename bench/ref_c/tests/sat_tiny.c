@@ -413,6 +413,32 @@ static void parity(clause *f) {
     }
 }
 
+/* Force one row on (0, 1, 2) and one on (1, 2, last). The high
+   pair of the first row must agree with the low pair of the second. */
+static void shifted(clause *f) {
+    for (int a = 0; a < 8; ++a) {
+        for (int b = 0; b < 8; ++b) {
+            int n = 0;
+            for (int mask = 0; mask < 8; ++mask) {
+                if (mask != a) f[n++] = forbid(mask, 2);
+                if (mask != b) {
+                    clause c = forbid(mask, variables - 1);
+                    c.lit[0] += 2;
+                    c.lit[1] += 2;
+                    f[n++] = c;
+                }
+            }
+            int possible = (a >> 1) == (b & 3);
+            exercise(f, n, possible);
+            if (possible) {
+                const int *v = states[0].value;
+                check(v[0] + 2 * v[1] + 4 * v[2] == a && v[variables - 1] == b / 4,
+                      "shifted rows");
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -465,5 +491,6 @@ int main(int argc, char **argv) {
     compose(f);
     feedback(f);
     parity(f);
+    shifted(f);
     finish_cases();
 }
