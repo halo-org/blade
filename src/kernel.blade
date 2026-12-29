@@ -133,7 +133,7 @@
 
   (fn valid-context ((code (slice Inst)) (vcs (slice VC)) (id u32)) bool
     (uses (read code) (read vcs))
-    (bounds (stack 152) (steps 1769778))
+    (bounds (stack 144) (steps 1769775))
     (spec
       (requires
         (and
@@ -186,9 +186,11 @@
             (== v.b 2)
             (<= end 17)
             (== (+ end 1) (len code)))))
-      (let shape (and (and (== p 1) (== end 6)) (and (== a 2) (== v.b 4))))
       (return
-        (and shape (and (<= kind Claim.BitBound) (== op (+ kind ClaimOpcodeOffset))))))
+        (and
+          (and (== p 1) (== end 6) (== a 2) (== v.b 4))
+          (<= kind Claim.BitBound)
+          (== op (+ kind ClaimOpcodeOffset)))))
     (when (and (>= kind Claim.Postcondition) (!= (at code a ty) ValueType.Bool))
       (return false))
     (when (== kind Claim.Postcondition) (return (== op Opcode.Postcondition)))
@@ -211,11 +213,16 @@
     (let x (ref (at code i)))
     (return (| (u64 x.a) (<< (u64 x.b) 32))))
 
-  (fn is-constant ((code (slice Inst)) (i u64) (value u64)) bool
-    (uses (read code))
-    (bounds (stack 32) (steps 22))
+  (fn is-constant ((t (ref Inst)) (value u64)) bool
+    (uses (read t))
+    (bounds (stack 24) (steps 16))
+    (spec
+      (ensures
+        (== result
+          (and
+            (== t.op Opcode.Literal)
+            (and (== t.a (u32 value)) (== t.b (>> value 32)))))))
 
-    (let t (ref (at code i)))
     (return
       (and (== t.op Opcode.Literal) (and (== t.a (u32 value)) (== t.b (>> value 32))))))
 
@@ -265,9 +272,94 @@
 
     (return br.a))
 
+  (fn induction-guard ((op u8) (sub bool)) bool
+    (bounds (stack 16) (steps 14))
+    (spec
+      (ensures
+        (== result
+          (or
+            (and sub (== op Opcode.Subtract))
+            (and (not sub) (== op Opcode.LessEqual))))))
+
+    (return
+      (or (and sub (== op Opcode.Subtract)) (and (not sub) (== op Opcode.LessEqual)))))
+
+  (fn induction-refs ((i u32) (n u32) (h u32) (goal u32)) bool
+    (bounds (stack 24) (steps 17))
+    (spec
+      (ensures (== result (and (> n 0) (< n h) (> i h) (< i goal)))))
+
+    (return (and (> n 0) (< n h) (> i h) (< i goal))))
+
+  (fn stable-bound ((bound (ref Inst)) (ty u8) (length bool)) bool
+    (uses (read bound))
+    (bounds (stack 24) (steps 15))
+    (spec
+      (ensures
+        (== result
+          (and
+            (or length
+              (and (>= bound.op Opcode.Parameter) (<= bound.op Opcode.Literal)))
+            (== bound.ty ty)))))
+
+    (return
+      (and
+        (or length (and (>= bound.op Opcode.Parameter) (<= bound.op Opcode.Literal)))
+        (== bound.ty ty))))
+
+  (fn induction-header ((phi (ref Inst)) (h u32)) bool
+    (uses (read phi))
+    (bounds (stack 24) (steps 21))
+    (spec
+      (ensures
+        (== result
+          (and
+            (== phi.op Opcode.Phi)
+            (>= phi.ty ValueType.U8)
+            (<= phi.ty ValueType.U64)
+            (> phi.a 0)
+            (< phi.a h)))))
+
+    (return
+      (and
+        (== phi.op Opcode.Phi)
+        (>= phi.ty ValueType.U8)
+        (<= phi.ty ValueType.U64)
+        (> phi.a 0)
+        (< phi.a h))))
+
+  (fn induction-step ((inc (ref Inst)) (ty u8) (i u32) (next u64)) bool
+    (uses (read inc))
+    (bounds (stack 24) (steps 21))
+    (spec
+      (ensures
+        (== result
+          (and
+            (== inc.op Opcode.Add)
+            (== inc.ty ty)
+            (== inc.a i)
+            (> inc.b 0)
+            (< inc.b next)))))
+
+    (return
+      (and
+        (== inc.op Opcode.Add)
+        (== inc.ty ty)
+        (== inc.a i)
+        (> inc.b 0)
+        (< inc.b next))))
+
+  (fn induction-latch ((jump (ref Inst)) (h u32)) bool
+    (uses (read jump))
+    (bounds (stack 24) (steps 9))
+    (spec
+      (ensures (== result (and (== jump.op Opcode.Jump) (== jump.a h)))))
+
+    (return (and (== jump.op Opcode.Jump) (== jump.a h))))
+
   (fn prove-induction ((code (slice Inst)) (vcs (slice VC)) (id u32)) bool
     (uses (read code) (read vcs))
-    (bounds (stack 432) (steps 6553937))
+    (bounds (stack 312) (steps 6226237))
     (spec
       (requires (valid-context code vcs id))
       (ensures (implies result (inductive_obligation code vcs id))))
@@ -278,51 +370,47 @@
     (let pred (at code v.a))
     (when (== kind Claim.Nonnegative)
       (return (in-range pred.ty ValueType.U8 ValueType.U64)))
-    (let (mut i) (type u32 pred.a))
-    (let (mut n) (type u32 pred.b))
+    (let (mut i) pred.a)
+    (let (mut n) pred.b)
     (let sub (== kind Claim.Decrease))
     (when sub
       (set! i pred.b)
       (set! n pred.a))
-    (let op pred.op)
-    (let shape
-      (or (and sub (== op Opcode.Subtract)) (and (not sub) (== op Opcode.LessEqual))))
-    (let refs (and (prior-ref n h) (and (> i h) (< i v.a))))
-    (when (not (and shape refs)) (return false))
-    (let phi (at code i))
+    (when (not (and (induction-guard pred.op sub) (induction-refs i n h v.a)))
+      (return false))
+    (let phi (ref (at code i)))
     (let ty phi.ty)
-    (let init phi.a)
-    (let bound (at code n))
+    (let bound (ref (at code n)))
     (let view bound.a)
     (let length
       (and
-        (and (== bound.op Opcode.Length) (== ty ValueType.U64))
-        (and (prior-ref view n) (== (at code view op) Opcode.Parameter))))
-    (let stable
-      (and
-        (or length (in-range bound.op Opcode.Parameter Opcode.Literal))
-        (== bound.ty ty)))
-    (let header (and (== phi.op Opcode.Phi) (in-range ty ValueType.U8 ValueType.U64)))
-    (when (not (and stable (and header (prior-ref init h)))) (return false))
-    (when (== kind Claim.Initialization) (return (is-constant code init 0)))
+        (== bound.op Opcode.Length)
+        (== ty ValueType.U64)
+        (prior-ref view n)
+        (== (at code view op) Opcode.Parameter)))
+    (when (not (and (stable-bound bound ty length) (induction-header phi h)))
+      (return false))
+    (when (== kind Claim.Initialization) (return (is-constant (ref (at code phi.a)) 0)))
     (let next (u64 phi.b))
     (when (> next 65534) (return false))
-    (let start (+ v.site 1))
+    (let start (u64 (+ v.site 1)))
     (when (not (in-range next start (- (len code) 2))) (return false))
-    (let inc (at code next))
-    (let one inc.b)
-    (let add (and (== inc.op Opcode.Add) (== inc.ty ty)))
-    (let args (and (== inc.a i) (prior-ref one next)))
-    (when (not (and add args)) (return false))
-    (let jump (at code (+ next 1)))
-    (let latch (and (== jump.op Opcode.Jump) (== jump.a h)))
-    (when (not (and (is-constant code one 1) latch)) (return false))
-    (let (mut label) (type u64 0))
+    (let inc (ref (at code next)))
+    (when
+      (or
+        (not (induction-step inc ty i next))
+        (not
+          (and
+            (is-constant (ref (at code inc.b)) 1)
+            (induction-latch (ref (at code (+ next 1))) h))))
+      (return false))
+    (let (mut label) (type u64))
     (for j start next
+      (invariant (>= j start))
       (let t (ref (at code j)))
-      (when (and (in-range t.op Opcode.Block Opcode.Return) (!= j label))
-        (when (or (!= label 0) (!= t.op Opcode.Branch)) (return false))
-        (when (<= t.b (+ next 1)) (return false))
+      (when (and (>= t.op Opcode.Block) (<= t.op Opcode.Return) (!= j label))
+        (when (or (!= label 0) (!= t.op Opcode.Branch) (<= t.b (+ next 1)))
+          (return false))
         (set! label (+ j 1))
         (when (!= (at code label op) Opcode.Block) (return false))))
 
@@ -372,10 +460,11 @@
     (return (<= after (+ floor before))))
 
   (fn bit-bound ((op u64) (left u64) (right u64) (upper u64) (width u64)) bool
-    (bounds (stack 32) (steps 94))
+    (bounds (stack 32) (steps 93))
+    (spec
+      (ensures (implies result (and (>= (old width) 8) (<= (old width) 64)))))
 
-    (when (not (or (== width 8) (== width 16) (== width 32) (== width 64)))
-      (return false))
+    (when (or (< width 8) (> width 64) (!= (& width (- width 1)) 0)) (return false))
     (let mask (>> 0xffffffffffffffff (- 64 width)))
     (when (or (> upper mask) (> left mask)) (return false))
     (when (== op Opcode.BitAnd) (return (or (<= left upper) (<= right upper))))
@@ -386,15 +475,15 @@
 
   (fn prove-order-path ((code (slice Inst)) (end u64)) bool
     (uses (read code))
-    (bounds (stack 128) (steps 1188))
+    (bounds (stack 128) (steps 1132))
     (spec
       (ensures (implies result (<= (old end) 17))))
 
     (when (> end 17) (return false))
     (let goal (literal-bits code 2))
-    (let (mut from) (type u64 (>> goal 56)))
-    (let (mut total) (type u64 0))
-    (let (mut need) (type u64 (& goal 0xffffffffffff)))
+    (let (mut from) (>> goal 56))
+    (let (mut total) (type u64))
+    (let (mut need) (& goal 0xffffffffffff))
     (for i 2 end
       (invariant (<= i 17) (>= i 2))
       (let row (ref (at code i)))
@@ -408,9 +497,26 @@
 
     (return (and (== from (& (>> goal 48) 255)) (>= (+ total OrderBias) need))))
 
+  (fn comparison ((g (ref Inst))) bool
+    (uses (read g))
+    (bounds (stack 16) (steps 13))
+    (spec
+      (ensures
+        (== result
+          (and
+            (== g.ty ValueType.U64)
+            (>= g.aux Opcode.Equal)
+            (<= g.aux Opcode.GreaterEqual)))))
+
+    (return
+      (and
+        (== g.ty ValueType.U64)
+        (>= g.aux Opcode.Equal)
+        (<= g.aux Opcode.GreaterEqual))))
+
   (fn prove-interval ((code (slice Inst))) bool
     (uses (read code))
-    (bounds (stack 224) (steps 650))
+    (bounds (stack 200) (steps 641))
     (spec
       (ensures (implies result (== (len (old code)) 7))))
 
@@ -432,21 +538,20 @@
       (when (== g.op CheckOp.Residual)
         (return (and (== g.aux Opcode.Subtract) (residual-bound a b c d))))
       (return (and (== g.op CheckOp.BitBound) (bit-bound g.aux a b c d))))
-    (let math
-      (and
-        (== g.op CheckOp.UnsignedSafety)
-        (and
-          (and (>= g.ty ValueType.U8) (<= g.ty ValueType.U64))
-          (and (>= g.aux Opcode.Add) (<= g.aux Opcode.ShiftRight)))))
-    (let cmp
-      (and
-        (== g.ty ValueType.U64)
-        (and (>= g.aux Opcode.Equal) (<= g.aux Opcode.GreaterEqual))))
-    (let order
-      (and
-        (< g.op CheckOp.UnsignedSafety)
-        (and cmp (or (< g.op CheckOp.LoopRank) (== g.aux Opcode.Less)))))
-    (when (not (or math order)) (return false))
+    (when
+      (not
+        (or
+          (and
+            (== g.op CheckOp.UnsignedSafety)
+            (>= g.ty ValueType.U8)
+            (<= g.ty ValueType.U64)
+            (>= g.aux Opcode.Add)
+            (<= g.aux Opcode.ShiftRight))
+          (and
+            (< g.op CheckOp.UnsignedSafety)
+            (comparison g)
+            (or (< g.op CheckOp.LoopRank) (== g.aux Opcode.Less)))))
+      (return false))
     (return (range-holds g.aux g.ty a b c d)))
 
   (struct Interval
@@ -478,9 +583,16 @@
     (when (== op Opcode.BitOr) (return (Interval m mask)))
     (return (Interval 0 (- m (u64 rem)))))
 
+  (fn self-subtract ((op u64) (a u32) (b u32)) bool
+    (bounds (stack 24) (steps 9))
+    (spec
+      (ensures (== result (and (== op Opcode.Subtract) (== a b)))))
+
+    (return (and (== op Opcode.Subtract) (== a b))))
+
   (fn prove-direct ((code (slice Inst)) (vcs (slice VC)) (id u32)) bool
     (uses (read code) (read vcs))
-    (bounds (stack 720) (steps 15862842))
+    (bounds (stack 592) (steps 15797207))
     (spec
       (requires (valid-context code vcs id))
       (ensures
@@ -505,29 +617,30 @@
       (return (prove-induction code vcs id)))
     (let goal (>= kind Claim.Postcondition))
     (let index (== kind Claim.Index))
-    (let p v.path)
-    (let (mut pc) (type u32 v.site))
+    (let p (u64 v.path))
+    (let (mut pc) v.site)
     (when goal (set! pc v.a))
     (let x (ref (at code pc)))
-    (let (mut op) (type u64 x.op))
+    (let (mut op) x.op)
     (let a x.a)
     (let b x.b)
     (when (and index (not (in-range (at code b ty) ValueType.U8 ValueType.U64)))
       (return false))
-    (when (and goal (is-constant code pc 1)) (return true))
+    (when (and goal (is-constant x 1)) (return true))
     (let increment
       (and
         (not goal)
         (== op Opcode.Add)
         (== x.ty ValueType.U64)
-        (is-constant code b 1)))
-    (let (mut edge) (type u64 0))
+        (is-constant (ref (at code b)) 1)))
+    (let (mut edge) (type u64))
     (when (or index goal increment) (set! edge (entry-fact code p)))
     (when (or index goal)
-      (let (mut fact) (type u64 edge))
+      (let (mut fact) edge)
       (let end (u64 v.site))
       (when (> end 65535) (return false))
       (for i p end
+        (invariant (>= i p))
         (let t (ref (at code i)))
         (when (== t.op Opcode.Assume) (set! fact t.a))
         (when (and goal (== fact pc)) (return true))
@@ -538,18 +651,22 @@
             (when (and (== size.op Opcode.Length) (== size.a a)) (return true))))
         (set! fact 0))
 
-      (when index (return false))
       (when
-        (not (and (in-range op Opcode.Equal Opcode.GreaterEqual) (prior-pair a b pc)))
+        (or index
+          (not
+            (and (in-range op Opcode.Equal Opcode.GreaterEqual) (prior-pair a b pc))))
         (return false)))
     (let ty (at code a ty))
     (let rhs (ref (at code b)))
     (when (or (!= rhs.ty ty) (and (not goal) (!= x.ty ty))) (return false))
     (when (or (< ty ValueType.U8) (> ty ValueType.U64))
-      (let div (and (== kind Claim.Nonzero) (in-range ty ValueType.I8 ValueType.I64)))
-      (when (or (not div) (!= rhs.op Opcode.Literal)) (return false))
+      (when
+        (or
+          (not (and (== kind Claim.Nonzero) (in-range ty ValueType.I8 ValueType.I64)))
+          (!= rhs.op Opcode.Literal))
+        (return false))
       (return (!= (& (literal-bits code b) (unsigned-mask (- ty 4))) 0)))
-    (when (and (== op Opcode.Subtract) (== a b)) (return true))
+    (when (self-subtract op a b) (return true))
     (when (and increment (< a edge))
       (let upper (strict-bound code edge a))
       (when (and (!= upper 0) (== (at code upper ty) ValueType.U64)) (return true)))
@@ -784,7 +901,7 @@
       (arg u64)
       (s (mut-slice u64))) u64
     (uses (read code) (write s))
-    (bounds (stack 464) (steps 18504251))
+    (bounds (stack 464) (steps 18483133))
     (spec
       (requires
         (and (<= end 31) (< end (len code)) (>= (len s) 4096))
@@ -827,6 +944,41 @@
       (return (| (literal-bit i (== op Opcode.NotEqual)) (flip-signs arg))))
     (return 0))
 
+  (fn direct-binding
+    ((v (ref VC)) (id u32) (count u32) (target u64) (site u64) (kind u64)) bool
+    (uses (read v))
+    (bounds (stack 24) (steps 17))
+    (spec
+      (ensures
+        (== result
+          (and (== count 4) (== target id) (== site v.site) (== kind v.kind)))))
+
+    (return (and (== count 4) (== target id) (== site v.site) (== kind v.kind))))
+
+  (fn unused-argument ((rule u64) (y u64)) bool
+    (bounds (stack 16) (steps 13))
+    (spec
+      (ensures
+        (== result (and (!= y 0) (and (!= rule Rule.Gate) (!= rule Rule.Equality))))))
+
+    (return (and (!= y 0) (and (!= rule Rule.Gate) (!= rule Rule.Equality)))))
+
+  (fn needs-derivation ((rule u64)) bool
+    (bounds (stack 16) (steps 9))
+    (spec
+      (ensures (== result (and (!= rule Rule.UnitConflict) (!= rule Rule.Resolve)))))
+
+    (return (and (!= rule Rule.UnitConflict) (!= rule Rule.Resolve))))
+
+  (fn clause-goal ((kind u32) (end u32)) bool
+    (bounds (stack 16) (steps 13))
+    (spec
+      (ensures
+        (== result
+          (and (>= kind Claim.Postcondition) (<= kind Claim.Assertion) (<= end 31)))))
+
+    (return (and (>= kind Claim.Postcondition) (<= kind Claim.Assertion) (<= end 31))))
+
   (fn verify
     ((code (slice Inst))
       (vcs (slice VC))
@@ -835,7 +987,7 @@
       (count u32)
       (s (mut-slice u64))) bool
     (uses (read code) (read vcs) (read cert) (write s))
-    (bounds (stack 944) (steps 20982695443))
+    (bounds (stack 800) (steps 20961017267))
     (spec
       (requires
         (and
@@ -879,23 +1031,27 @@
     (let v (at vcs id))
     (let end v.site)
     (when (== (at cert 0) Rule.Direct)
-      (let single (and (== count 4) (== (at cert 1) id)))
-      (let bound (and (== (at cert 2) end) (== (at cert 3) v.kind)))
-      (return (and single (and bound (prove-direct code vcs id)))))
-    (when (or (not (in-range v.kind Claim.Postcondition Claim.Assertion)) (> end 31))
-      (return false))
+      (return
+        (and
+          (direct-binding (ref v) id count (at cert 1) (at cert 2) (at cert 3))
+          (prove-direct code vcs id))))
+    (when (not (clause-goal v.kind end)) (return false))
     (set! (at s 0) (<< (positive-bit v.a) 30))
     (let (mut n) (type u64 1))
     (let steps (u64 (/ count 4)))
     (when (> steps 1024) (return false))
     (for j 0 steps
-      (invariant (<= j steps) (<= n (+ j 1)) (entailed_or_negated_goal code v s n))
+      (invariant
+        (<= j 1024)
+        (<= j steps)
+        (<= n (+ j 1))
+        (entailed_or_negated_goal code v s n))
       (decreases (- steps j))
       (let p (* 4 j))
       (let rule (at cert p))
       (let x (at cert (+ p 1)))
       (let y (at cert (+ p 2)))
-      (let unused (and (!= y 0) (and (!= rule Rule.Gate) (!= rule Rule.Equality))))
+      (let unused (unused-argument rule y))
       (when (or unused (!= (at cert (+ p 3)) 0)) (return false))
       (let (mut c) (type u64 x))
       (when (== rule Rule.UnitConflict)
@@ -911,7 +1067,7 @@
         (let neg (<< pos 30))
         (when (or (== (& a pos) 0) (== (& b neg) 0)) (return false))
         (set! c (| (^ a pos) (^ b neg))))
-      (when (and (!= rule Rule.UnitConflict) (!= rule Rule.Resolve))
+      (when (needs-derivation rule)
         (set! c (derive-clause code v.path end rule x y s))
         (when (== c 0) (return false)))
       (when (== c 0) (return (== (+ p 4) count)))
