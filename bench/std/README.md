@@ -190,3 +190,28 @@ these pipelines reproduced all 48 rows. The reference calculations used
 Ed25519 and ChaCha20-Poly1305. The log benchmark also checks the final
 root and signature against literal reference bytes. The benchmarks do
 not need these tools at run time.
+
+## Boundary workloads
+
+Each `workset_` program checks eight workloads. Timings include assertions
+and the `mix` checksum described above. Each throughput figure counts the
+cases described below.
+
+- `workset_maps` runs batches of 64 map inserts with distinct or colliding
+  starting slots. It checks replacement at capacity and reuse of deleted
+  slots. The bitmap cases count removals and check the first free bit and
+  population after each removal.
+- `workset_numbers` counts integer conversions or input strings. It checks
+  signed and unsigned limits, all prefixes of two decimal limits and
+  decimal and hexadecimal output with exact and one-byte-short buffers.
+- `workset_paths` checks path lengths, embedded NULs, prefix copies,
+  argument copies and formatted log lines without making file system
+  calls. The units are paths, copies or attempted log lines.
+- `workset_radix` counts input lengths, damaged positions or candidate
+  symbols. Hex and Base64 round trips cover lengths 0 to 1,024. Failed
+  decodes must clear the output. The Base64 cases include noncanonical
+  padding bits.
+
+Independent Python calculations reproduced the reference rows using
+integer conversions, byte strings, dictionaries, sets and `base64`. The
+benchmarks do not need Python at run time.
