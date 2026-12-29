@@ -230,37 +230,69 @@
       (name (slice u8))
       (setup (slice u8))
       (member (slice u8))
+      (boxed bool)
+      (guarded bool)
       (counts (ref AuthorityCounts))) unit
     (uses linux (write s counts) (read sealed plain owner name setup member))
     (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
 
-    (let source (load "test/runner/fixtures/field_alias.in"))
+    (let source
+      (load
+        (select boxed "test/runner/fixtures/boxed_alias.in"
+          "test/runner/fixtures/field_alias.in")))
     (let imported (replacement source "$owner" owner))
     (let typed (replacement imported "$type" name))
     (let client (replacement typed "$setup" setup))
     (let file "@/loan.blade")
-    (let positive (replacement client "$access" "(set! copy snapshot)"))
+    (let positive
+      (replacement client "$access"
+        (select boxed "(set! parcel.slot obj)" "(set! copy snapshot)")))
     (save (path s file) positive)
     (for i 0 3
       (let mode (select (== i 0) "dev" "build"))
       (let cc (select (== i 2) "build/blade1 build" (compile-mode mode)))
-      (compare-images s (args cc "--nonfunc --invariants") sealed plain file)
+      (let strict (args cc "--nonfunc --invariants"))
+      (if (and boxed guarded)
+        (body
+          (let reason "Unproved VC: struct invariant")
+          (reject s (args strict (args sealed file)) 6 reason)
+          (require s (has s.errors "(slot ") name)
+          (reject s (args strict (args plain file)) 6 reason)
+          (require s (has s.errors "(slot ") name)
+          (set! counts.rejections (+ counts.rejections 2))
+          (compare-images s cc sealed plain file))
+        (body
+          (compare-images s strict sealed plain file)))
       (verify-both s "@/sealed" 0)
       (execute s "@/sealed" 0)
       (set! counts.programs (+ counts.programs 1)))
 
-    (let (mut probes)
-      (Cursor
-        "(let leaked loan.$field)|(let leaked snapshot.$field)|(let alias (ref copy)) (let leaked alias.$field)|(set! copy.$field 1)"))
-    (for i 0 4
-      (let leak (replacement (split (ref probes) 124) "$field" member))
+    (let fields
+      "(let leaked loan.$field)|(let leaked snapshot.$field)|(let alias (ref copy)) (let leaked alias.$field)|(set! copy.$field 1)")
+    (let nested
+      "(let value parcel.slot.$field)|(let loan (ref parcel.slot)) (let leak loan.$field)|(set! parcel.slot.$field 1)|(let (mut blank) (type Box))|(let (mut blank) (type (array Box 2)))|(let loan (ref parcel)) (let bytes (view-as u8 (ref-window loan)))")
+    (let (mut probes) (Cursor (select boxed nested fields)))
+    (for i 0 (select boxed 6 4)
+      (let storage (and boxed (>= i 3)))
+      (let reason
+        (select storage "error[E023]: private record storage"
+          "error[E023]: private record representation"))
+      (let code (split (ref probes) 124))
+      (let (mut leak) (type (slice u8) code))
+      (when (not storage) (set! leak (replacement code "$field" member)))
       (save (path s file) (replacement client "$access" leak))
       (let (mut modes) (Cursor "dev build release"))
+      (let (mut first) (type (slice u8) ""))
       (for j 0 3
         (let cc (compile-mode (next-item (ref modes))))
         (build-image s (args cc (args plain file)) "@/allowed")
-        (reject s (args cc (args sealed file)) 23 "private record representation")
-        (require s (has s.errors (path s file)) name)
+        (reject s (args cc (args sealed file)) 23 reason)
+        (require s (and (has s.errors (path s file)) (exact-line s.errors reason)) name)
+        (if (== j 0)
+          (body
+            (set! first (join s.errors "")))
+          (body
+            (require s (same first s.errors) "private field diagnostic parity")))
         (set! counts.rejections (+ counts.rejections 1))))
 
     (need (== (len probes.data) 0) "private field probes"))
@@ -273,6 +305,7 @@
     (let (mut images) (type u64 0))
     (let (mut rejected) (predictor-boundary s))
     (let (mut loans) (type AuthorityCounts))
+    (let (mut boxes) (type AuthorityCounts))
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
       (let (mut row) (type Cursor (Cursor (split (ref rows) 10))))
@@ -280,6 +313,9 @@
       (let owner (split (ref row) 124))
       (let name (split (ref row) 124))
       (let hidden (split (ref row) 124))
+      (let policy (split (ref row) 124))
+      (let guarded (same policy "inv"))
+      (need (or guarded (same policy "none")) policy)
       (let setup (split (ref row) 124))
       (let member (split (ref row) 124))
       (let ctor (split (ref row) 124))
@@ -291,7 +327,8 @@
       (let sealed (args row.data lib))
       (let plain (args row.data "@/open.blade"))
       (save (path s "@/open.blade") (opened (load lib) name hidden))
-      (field-aliases s sealed plain owner name setup member (ref loans))
+      (field-aliases s sealed plain owner name setup member false guarded (ref loans))
+      (field-aliases s sealed plain owner name setup member true guarded (ref boxes))
       (set! rejected
         (+ rejected (private-record s sealed plain owner name setup member ctor view)))
       (let (mut modes) (type Cursor (Cursor "dev build release")))
@@ -304,7 +341,12 @@
     (need (and (== images 48) (== rejected 267)) "opaque suite coverage")
     (need
       (and (== loans.programs 48) (== loans.rejections 192)) "private field coverage")
+    (need
+      (and (== boxes.programs 48) (== boxes.rejections 348))
+      "private aggregate coverage")
     (let matrix (authority s))
-    (count-field "opaque_controls=" (+ rejected matrix.rejections loans.rejections))
+    (count-field "opaque_controls="
+      (+ rejected matrix.rejections loans.rejections boxes.rejections))
     (return
-      (count-field "opaque_images=" (+ images loans.programs (* 2 matrix.programs))))))
+      (count-field "opaque_images="
+        (+ images loans.programs boxes.programs (* 2 matrix.programs))))))
