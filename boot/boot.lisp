@@ -55,7 +55,8 @@
 (define dword (lambda (n) (if (> pc limit) (slow-le n 4) (set! pc (store-le! image pc n 4)))))
 (define hole (lambda () (dword 0) (- pc 4)))
 (define patch (lambda (pos n) (store-le! image pos n 4)))
-; A pending jump holds its rel32 position, or (target . position) when
+; Record the end PC of each rel32 instruction, the base of its
+; displacement. A pending jump holds this PC, or (target . end) when
 ; resolved out of order. Settle from the inside out so intervening
 ; branches reach their final size before computing the displacement.
 (define pending nil) (define frozen 0) (define targets nil)
@@ -69,7 +70,7 @@
   (if (pair? xs)
     (begin
       (if (pair? (car xs))
-        (patch (cdr (car xs)) (- (car (car xs)) (+ 4 (cdr (car xs))))) nil)
+        (patch (- (cdr (car xs)) 4) (- (car (car xs)) (cdr (car xs)))) nil)
       (flush (cdr xs))) nil)))
 (define freeze (lambda ()
   (if (pair? targets) (begin (flush pending) (set! targets nil)) nil)
@@ -77,37 +78,43 @@
 ; The reserved width includes the four-byte displacement.
 (define jump (lambda (op n)
   (if (> pc limit) (slow-le op n) (set! pc (store-le! image pc op n)))
-  (set! pending (cons (- pc 4) pending))))
+  (set! pending (cons pc pending))))
 ; The open jumps themselves precede the one shrinking. Their resolved
 ; targets and the call sites are both newest first, so only visit the
 ; entries inside the moved suffix. A settled target is never read again.
-(define slide (lambda (xs p n)
-  (if (if (pair? xs) (> (car (car xs)) p) #f)
-    (begin (set-car! (car xs) (- (car (car xs)) n)) (slide (cdr xs) p n)) nil)))
+(define slide-targets (lambda (xs p n)
+  (if (if (pair? xs) (>= (car (car xs)) p) #f)
+    (begin (set-car! (car xs) (- (car (car xs)) n)) (slide-targets (cdr xs) p n)) nil)))
+; Calls are a flat list of (end item ...) so the moving PC is always
+; at the head. The startup call precedes every movable branch and
+; stops this walk. A call cannot end at the same PC as the branch.
+(define slide-calls (lambda (xs p n)
+  (if (> (car xs) p)
+    (begin (set-car! xs (- (car xs) n)) (slide-calls (cdr (cdr xs)) p n)) nil)))
 (define compact (lambda (p cc delta)
   ; Reuse cc for the bytes saved: three for JMP, four for Jcc.
   (if (= cc 0xe9)
-    (begin (store-le! image (- p 1) (+ 0xeb (* 256 delta)) 2) (set! cc 3))
-    (begin (store-le! image (- p 2) (+ (- cc 16) (* 256 delta)) 2) (set! cc 4)))
-  (set! pc (bytes-copy! image (- (+ p 4) cc) (bytes-slice image (+ p 4) pc)))
-  (if (> zero-pc p) (set! zero-pc (- zero-pc cc)) nil)
-  (if (> ret-pc p) (set! ret-pc (- ret-pc cc)) nil)
-  (if (pair? targets) (slide targets p cc) nil)
-  (slide calls p cc) (set! descriptor-end #f) (set! held #f) (set! bool-end #f)))
+    (begin (store-le! image (- p 5) (+ 0xeb (* 256 delta)) 2) (set! cc 3))
+    (begin (store-le! image (- p 6) (+ (- cc 16) (* 256 delta)) 2) (set! cc 4)))
+  (set! pc (bytes-copy! image (- p cc) (bytes-slice image p pc)))
+  (if (>= zero-pc p) (set! zero-pc (- zero-pc cc)) nil)
+  (if (>= ret-pc p) (set! ret-pc (- ret-pc cc)) nil)
+  (if (pair? targets) (slide-targets targets p cc) nil)
+  (slide-calls calls p cc) (set! descriptor-end #f) (set! held #f) (set! bool-end #f)))
 ; Even a short crossing jump may precede a long suffix. Bound each
 ; temporary byte copy to 512 bytes past the four-byte displacement.
 (define settle (lambda (p delta)
   (set! pending (cdr pending))
-  (if (if (< delta 128) (<= (- pc p) 516) #f)
-    (compact p (bytes-ref image (- p 1)) delta) (store-le! image p delta 4))
+  (if (if (< delta 128) (<= (- pc p) 512) #f)
+    (compact p (bytes-ref image (- p 5)) delta) (store-le! image (- p 4) delta 4))
   (if (pair? targets)
     (if (null? pending) (set! targets nil)
       (if (pair? (car pending))
-        (settle (cdr (car pending)) (- (car (car pending)) (+ (cdr (car pending)) 4))) nil)) nil)))
+        (settle (cdr (car pending)) (- (car (car pending)) (cdr (car pending)))) nil)) nil)))
 (define rel (lambda (site)
-  (if (= site pending) (settle (car site) (- pc (+ (car site) 4)))
+  (if (= site pending) (settle (car site) (- pc (car site)))
     (if (pair? (car site)) (begin (rel (cdr site)) (rel (car site)))
-      (if (< (car site) frozen) (begin (patch (car site) (- pc (+ (car site) 4))) (freeze))
+      (if (<= (car site) frozen) (begin (patch (- (car site) 4) (- pc (car site))) (freeze))
         (begin (set-car! site (cons pc (car site))) (set! targets (cons (car site) targets))))))))
 (define back (lambda (top)
   (if (< (- pc top) 127) (le (+ 0xeb (* 256 (- top (+ pc 2)))) 2)
@@ -115,20 +122,21 @@
 ; Traps use the same deferred rel32 fixups as calls.
 (define trap-target #f)
 ; A taken JAE keeps CF clear, so it can branch back to another JAE
-; that targets the trap. Remember the rel32 fixup, not its position:
-; slide updates it when a preceding branch shrinks. Do not cross
+; that targets the trap. Remember its list cell so slide-calls can
+; update its end PC when a preceding branch shrinks. Do not cross
 ; an open jump that could still shrink between the two sites.
 (define bounds-site #f)
 (define nearby (lambda (site)
-  ; From the end of the short jump to the opcode two bytes before the fixup.
-  (if (if site (<= (- pc (car site)) 124) #f)
+  ; Count the new short branch (2 bytes) and the old JAE (6 bytes)
+  ; in the 128-byte backward reach.
+  (if (if site (<= (- pc (car site)) 120) #f)
     (if (null? pending) #t (< (car pending) (car site))) #f)))
 (define guard (lambda (cc)
   (if (if (= cc 0x83) (nearby bounds-site) #f)
-    (le (+ 0x73 (* 256 (- (car bounds-site) (+ pc 4)))) 2)
+    (le (+ 0x73 (* 256 (- (car bounds-site) (+ pc 8)))) 2)
     (begin (le (+ 15 (* cc 256)) 6)
-      (set! calls (cons (cons (- pc 4) trap-target) calls))
-      (if (= cc 0x83) (set! bounds-site (car calls)) nil)))))
+      (set! calls (cons pc (cons trap-target calls)))
+      (if (= cc 0x83) (set! bounds-site calls) nil)))))
 ; A shared branch target must also have the same stack depth. Give
 ; operands evaluated under a temporary push their own guard site and
 ; restore the caller's site for use after the matching pop.
@@ -1071,7 +1079,7 @@
       (if (if (pair? x) (assq (car x) aggregates) #f)
         (begin (frame (reserve (width x))) (byte 0x50)) nil)
       (if (> pc limit) (slow-le 0xe8 5) (set! pc (store-le! image pc 0xe8 5)))
-      (set! calls (cons (cons (- pc 4) item) calls))
+      (set! calls (cons pc (cons item calls)))
       ; RET imm16 discards the arguments unless their total exceeds 16 bits.
       (if (> (car (cdr item)) 65535) (immediate 0xc48348 0xc48148 (car (cdr item))) nil)
       (if (= x 'bool) (set! bool-end pc) nil) x)
@@ -1243,14 +1251,14 @@
 (define cleanup (lambda (n)
   (set! epilogue (if (if (> n 0) (<= n 65535) #f)
     (pair (+ 0xc2c9 (* n 65536)) 4) '(0xc3c9 2)))))
-; A pending site between the two instructions could change the
-; displacement. Otherwise any shortening moves both or neither.
+; A pending branch may end exactly at the epilogue. Shortening it
+; moves both instructions; only an intervening branch is unsafe.
 (define finish-return (lambda ()
-  (if (if (< (- pc ret-pc) 127) (if (null? pending) #t (< (car pending) ret-pc)) #f)
+  (if (if (< (- pc ret-pc) 127) (if (null? pending) #t (<= (car pending) ret-pc)) #f)
     (le (+ 0xeb (* 256 (- ret-pc (+ pc 2)))) 2)
     (begin (set! ret-pc pc) (packed epilogue)))))
 (define return-zero (lambda ()
-  (if (if (< (- pc zero-pc) 127) (if (null? pending) #t (< (car pending) zero-pc)) #f)
+  (if (if (< (- pc zero-pc) 127) (if (null? pending) #t (<= (car pending) zero-pc)) #f)
     (le (+ 0xeb (* 256 (- zero-pc (+ pc 2)))) 2)
     (begin (set! zero-pc pc) (le 0xc031 2) (finish-return)))))
 (define zero-result (lambda (x)
@@ -1287,7 +1295,7 @@
     (+ (- cc (if (= (% cc 2) 0) 15 17)) (* 256 (- zero-pc pc))) 2)))
 (define when-body (lambda (xs outer no direct)
   (if (if (<= (- pc zero-pc) (if direct 132 126))
-        (if (if (null? outer) #t (< (car outer) zero-pc)) (zero-arm xs #f) #f) #f)
+        (if (if (null? outer) #t (<= (car outer) zero-pc)) (zero-arm xs #f) #f) #f)
     (if direct (reuse-zero (bytes-ref image (- pc 5))) (jump-zero no))
     (begin
       (if (if (pair? xs) (if (null? (cdr xs))
@@ -1425,7 +1433,7 @@
     (if (> arity 2) (error "main arity") nil)
     (if (= arity 1) (le 0x50c8ff48078b49 7) nil) ; argc - 1
     (if (= arity 2) (emit '(0x41 255 0x37 0x49 0x8d 0x47 8 0x50)) nil))
-  (le 0xe8 5) (set! calls (cons (cons (- pc 4) entry) calls)) (le 0xc789 2) (sys 231)
+  (le 0xe8 5) (set! calls (cons pc (cons entry calls))) (le 0xc789 2) (sys 231)
   (set! trap pc) (set! trap-target (cons pc nil))
   (byte 0xbf) (dword 255) (sys 231)))
 (define command (lambda (i) (let ((arg (argv i)))
@@ -1455,8 +1463,8 @@
 (each function functions)
 (define patch-calls (lambda (xs)
   (if (pair? xs)
-    (begin (store-le! image (car (car xs)) (- (car (cdr (car xs))) (+ 4 (car (car xs)))) 4)
-      (patch-calls (cdr xs))) nil)))
+    (begin (store-le! image (- (car xs) 4) (- (car (car (cdr xs))) (car xs)) 4)
+      (patch-calls (cdr (cdr xs)))) nil)))
 (patch-calls calls)
 (patch 96 pc) (patch 104 pc)
 (write-file output (bytes-slice image 0 pc))
