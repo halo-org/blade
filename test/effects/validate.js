@@ -678,6 +678,143 @@ for (const args of [[131068, 5, 65536], [131073, 0, 65536], [-1, 1, 65536],
 }
 assert.equal(runs - printStart, 333855);
 
+// Draws may issue two draws, turn into a move, or stop a whole sheet.
+// Only the outer handler restores state. Run the same command encoder
+// under each stack and check all three fields, including on rollback.
+const plotter = instantiate(load('plotter'));
+const canvas = new Uint8Array(plotter.memory.buffer);
+const surface = new DataView(canvas.buffer);
+const plotExits = new Set();
+function bitmap(seed = 0, a = 0, b = 0, c = 0, d = 0) {
+    let color = seed, cursor = seed & 15, hits = 0;
+    const base = {
+        draw(mark) {
+            color = (color * 5 + mark + cursor) & 255;
+            ++hits;
+            if (mark === 31) throw 331;
+            return color;
+        },
+        move(dx) {
+            cursor = (cursor + dx) & 15;
+            if (dx === 7) throw 332;
+            return cursor;
+        }
+    };
+    function local(lo, hi, work) {
+        try {
+            return work();
+        } catch (code) {
+            if (!Number.isInteger(code) || code < lo || code > hi) throw code;
+            plotExits.add(code);
+            return code;
+        }
+    }
+    function sign(t, byte) {
+        return t.draw(byte & 31) ^ (3 * t.move(byte >>> 5));
+    }
+    const rotate = {
+        draw(mark) {
+            const value = base.draw(mark ^ 8);
+            if (mark === 7) throw 25;
+            return value;
+        },
+        move: base.move
+    };
+    const snap = {
+        draw: rotate.draw,
+        move(dx) {
+            const position = rotate.move(dx ^ 1);
+            if (dx === 3) throw 24;
+            return position;
+        }
+    };
+    const margin = {
+        draw(mark) {
+            if (mark === 17) {
+                snap.move(2);
+                throw 22;
+            }
+            return snap.draw(mark);
+        },
+        move(dx) {
+            const position = snap.move(dx);
+            if (dx === 5) throw 23;
+            return position;
+        }
+    };
+    const mirror = {
+        draw(mark) {
+            if (mark === 0) throw 21;
+            return margin.draw(mark) ^ margin.draw(mark ^ 1);
+        },
+        move: margin.move
+    };
+    function line() {
+        return 3 * local(21, 21, () => sign(mirror, a)) + sign(margin, b);
+    }
+    function panel() {
+        return 5 * local(22, 23, line) + sign(snap, c);
+    }
+    function sheet() {
+        return 7 * local(24, 24, panel) + sign(rotate, d);
+    }
+    try {
+        const value = 11 * sign(base, a ^ b) + 9 * local(25, 25, sheet) + sign(base, c ^ d);
+        return [value & 255, color, cursor, hits];
+    } catch (fault) {
+        if (fault !== 331 && fault !== 332) throw fault;
+        plotExits.add(fault);
+        return [fault & 255, seed, seed & 15, 0];
+    }
+}
+function checkPlot(src, bytes, dst) {
+    canvas.set(bytes, src);
+    canvas.fill(0xa5, dst, dst + 12);
+    const left = canvas[dst - 1], right = canvas[dst + 12];
+    const status = plotter.run(src, bytes.length, dst);
+    const fields = [0, 4, 8].map(k => surface.getUint32(dst + k, true));
+    assert.deepEqual([status, ...fields], bitmap(...bytes));
+    assert.equal(canvas[dst - 1], left);
+    assert.equal(canvas[dst + 12], right);
+    assert.deepEqual([...canvas.subarray(src, src + bytes.length)], bytes);
+    ++runs;
+}
+canvas.fill(0x67);
+const plotStart = runs;
+const stops = [0, 6, 7, 16, 17, 22, 23, 96, 160, 192, 224,
+               0, 7, 17, 23, 31, 97, 161, 193, 224, 255];
+for (let x = 0; x < 256; ++x) {
+    const peer = (37 * x + 11) & 255;
+    for (const [j, stop] of stops.entries()) {
+        const pair = j < 11 ? [stop, x] : [x, stop];
+        checkPlot(65548, [11 * j, ...pair, peer, x ^ 165], 65528);
+    }
+    for (let n = 1; n <= 4; ++n) {
+        checkPlot(canvas.length - n, [x, peer, peer ^ 61, x ^ 7].slice(0, n), 65528);
+    }
+    for (let y = 0; y < 256; ++y) {
+        // Sweep every way the 12-byte state can straddle a page, even
+        // when an individual word crosses it. Also end exactly at EOF.
+        checkPlot(65548, [255, x, y, 1, 2], 65535 - (x % 11));
+        checkPlot(65531, [0, 16, x, y, 7], canvas.length - 12);
+        checkPlot(65533, [41, 6, 3, x, y], 65540);
+        checkPlot(canvas.length - 5, [x, 2, y, 17, 193], 65532);
+        checkPlot(32768, [y, x, 22, 161, 1], 65527);
+    }
+}
+checkPlot(canvas.length, [], 65528);
+assert.equal(runs - plotStart, 5 * 65536 + 6401);
+assert.deepEqual(plotExits, new Set([21, 22, 23, 24, 25, 331, 332]));
+for (const args of [[131068, 5, 65528], [131073, 0, 65528], [-1, 1, 65528],
+                    [32768, -1, 65528], [32768, 5, -12], [32768, 0, 131061]]) {
+    unchangedOnTrap(plotter, ...args);
+    checkPlot(65548, [39, 16, 0, 2, 1], 65528);
+    checkPlot(65548, [39, 1, 2, 7, 24], 65528);
+    checkPlot(65548, [39, 1, 2, 3, 224], 65528);
+    checkPlot(65548, [39, 1, 2, 3, 4], 65528);
+}
+assert.equal(runs - plotStart, 334105);
+
 const raw = new Uint8Array(linear.memory.buffer);
 for (const address of [0, 65534, raw.length - 5]) {
     raw.fill(0x5a);
