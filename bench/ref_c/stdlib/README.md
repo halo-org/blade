@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 2,001 workloads in both Blade Dev and Release,
+The first command checks 2,033 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -177,6 +177,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [jobpaths](jobpaths.blade) | Parallel job schedules with shared prerequisites, simultaneous completions and chains of dependent jobs |
 | [rimwalk](rimwalk.blade) | Circular elimination with different starting seats and wrapped strides |
 | [bagvalues](bagvalues.blade) | Single-use items, capacity limits and ties in the best attainable value |
+| [rectcover](rectcover.blade) | Area and perimeter of overlapping rectangles clipped to a grid |
+| [skyline](skyline.blade) | Largest rectangle under a skyline with equal bars and tied maxima |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -755,6 +757,18 @@ descending order so it cannot take an item twice. C tracks the lowest
 weight for each attainable value instead. Both record the best value
 at every capacity, the first capacity that reaches the final value and
 the number of improvements. Blade counts those improvements in a bitmap.
+
+Blade merges each rectangle into row masks, then counts boundary bits
+between adjacent rows and columns. C adds signed corner markers and
+sums them along both axes. Each covered cell contributes four edges
+minus two for each covered neighbor above or to the left. Both record
+the covered cells on every row, the total area and the perimeter.
+
+For every left edge, Blade extends a rectangle while tracking the
+shortest bar in its span. C maintains a stack of increasing heights
+and closes rectangles when a shorter bar arrives. The checksum covers
+the bar heights, the maximum area and a bitmap of all left edges that
+attain it.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

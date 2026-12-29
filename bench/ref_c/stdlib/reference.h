@@ -154,6 +154,8 @@ void bench_reachsets(void);
 void bench_jobpaths(void);
 void bench_rimwalk(void);
 void bench_bagvalues(void);
+void bench_rectcover(void);
+void bench_skyline(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,
