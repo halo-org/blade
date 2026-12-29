@@ -170,9 +170,9 @@ def sib_fields():
                         yield f'movb {seed},{reg}', f'{rex}mov {gas},{LOW[i]}'
 
 
-def flag_operands():
-    # Complete the disp8 matrix for CMP and TEST. Operand order
-    # selects a different CMP opcode, but must leave TEST unchanged.
+def alu_operands():
+    # Complete the disp8 matrix for ALU operations and TEST. Operand order
+    # selects a different ALU opcode, but must leave TEST unchanged.
     for base in REGS:
         for reg in REGS:
             for line in (f'test {reg},[{base}]', f'test [{base}],{reg}'):
@@ -184,7 +184,7 @@ def flag_operands():
                 continue  # operands, instructions and boundary_operands
             mem = f'[{base}{disp:+}]'
             for reg in REGS:
-                for op in ('cmp', 'test'):
+                for op in (*ALU, 'test'):
                     for line in (f'{op} {reg},{mem}', f'{op} {mem},{reg}'):
                         yield line, line
 
@@ -350,6 +350,21 @@ def shift_chains():
             yield branch, '{disp32} ' + branch
 
 
+def arithmetic_chains():
+    # A two-register IMUL can set both REX.R and REX.B. IDIV only has
+    # one explicit operand. Patch across both and cross the branch back
+    # with a RIP-relative load of the mirrored block's address.
+    for i, dst in enumerate(REGS):
+        for j, src in enumerate(REGS):
+            here, other = f'prod_{i}_{j}', f'quot_{j}_{i}'
+            yield f':{here} imul {dst},{src}', f'{here}: imul {dst},{src}'
+            yield f'jo {other}', f'{{disp32}} jo {other}'
+            yield f'lea {src},{other}', f'lea {src},[rip+{other}]'
+            yield f':quot_{i}_{j} cqo', f'quot_{i}_{j}: cqo'
+            yield f'idiv {dst}', f'idiv {dst}'
+            yield f'jmp {here}', f'{{disp32}} jmp {here}'
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -439,6 +454,17 @@ def outside_seed():
                 for op in ('shl', 'shr', 'sar'):
                     yield f'{op} {width} ptr {mem},cl'
 
+            # Unary multiplication and division require a width when
+            # the source is memory. IMUL also has a signed immediate form.
+            for size in ('byte', 'word', 'dword', 'qword'):
+                for op in ('div', 'idiv', 'mul', 'imul'):
+                    yield f'{op} {size} ptr {mem}'
+            for width in (WORD, DWORD, REGS):
+                yield f'imul {width[i]},{mem},{disp}'
+        for width in (LOW, WORD, DWORD, REGS):
+            yield f'sar {width[i]},cl'
+            yield f'shl {width[i]},64'
+
     # Explicit indices and scales are outside the seed dialect. Exercise
     # every real base/index pair including R12 as an index (unlike RSP).
     for i, base in enumerate(REGS):
@@ -468,7 +494,9 @@ def rejected(asm):
                  f'cmp {reg},[r12+r9*16]', f'mov r9,[{reg}+rsp*2-128]',
                  f'mov [r12+{reg}*5+127],r8', f'lea r15,[{reg}+r8*8+]',
                  f'cmovne {reg},byte ptr [r12]', f'bt word ptr [{reg}],r15',
-                 f'shr qword ptr [{reg}],dl', f'movzx {reg},qword ptr [r13]']
+                 f'shr qword ptr [{reg}],dl', f'movzx {reg},qword ptr [r13]',
+                 f'idiv {reg},127', f'imul {reg},dword ptr [r13],127',
+                 f'div qword ptr [{reg}+r9*3]', f'cmova {reg},r9d']
         for value in (-2**31 - 1, 2**31):
             cases.extend([f'mov r9,[{reg}{value:+}]', f'mov [{reg}{value:+}],r9'])
             cases.extend(f'{op} {reg},{value}' for op in (*ALU, 'test'))
@@ -501,8 +529,8 @@ def differential(asm):
     assert disp8 == 250880, disp8
     sib = cross_independent(asm, sib_fields())
     assert sib == 404672, sib
-    flags = cross_independent(asm, flag_operands())
-    assert flags == 220032, flags
+    alu = cross_independent(asm, alu_operands())
+    assert alu == 768832, alu
     extreme = cross_independent(asm, extreme_bytes())
     assert extreme == 260096, extreme
     lanes = cross_independent(asm, move_lanes())
@@ -521,12 +549,14 @@ def differential(asm):
     assert strided == 11520, strided
     shifts = cross_check(asm, shift_chains())
     assert shifts == 3072, shifts
+    arithmetic = cross_check(asm, arithmetic_chains())
+    assert arithmetic == 1536, arithmetic
     unsupported, malformed = rejected(asm)
-    assert (unsupported, malformed) == (9488, 245)
+    assert (unsupported, malformed) == (10832, 273)
     total = len(batch) + 6 + extra + edges + disp8 + sib
-    total += flags + extreme + lanes + words + immediates
+    total += alu + extreme + lanes + words + immediates
     print(f'GNU as: exact seed match, {total} instructions, '
-          f'{fixups + chains + nested + strided + shifts} branch, data and RIP-relative lines, '
+          f'{fixups + chains + nested + strided + shifts + arithmetic} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
 
 

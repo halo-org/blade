@@ -478,6 +478,33 @@ def signed_arithmetic(asm):
     assert run(program, b'') == b''
 
 
+def division_results(asm):
+    # IDIV truncates toward zero. Check both output registers against
+    # Python integers before multiplying back and adding the remainder.
+    # Keep the divisor out of RDX:RAX and preserve the stack pointer.
+    lines = []
+    for reg in REGS:
+        if reg in ('rax', 'rdx', 'rsp'):
+            continue
+        tmp = 'r8' if reg != 'r8' else 'rcx'
+        for n in (-2**63, -2**63 + 1, -2**32 - 1, -7, -1, 0, 1, 7, 2**32 + 1, 2**63 - 1):
+            for d in (-2**63, -2**32, -3, -1, 1, 3, 2**32, 2**63 - 1):
+                if n == -2**63 and d == -1:
+                    continue  # The quotient must fit in a signed register.
+                q = abs(n) // abs(d) * (-1 if (n < 0) != (d < 0) else 1)
+                r = n - d * q
+                lines.append(f'mov rax,{n} cqo mov {reg},{d} idiv {reg} '
+                             f'mov {tmp},{q} cmp rax,{tmp} jne fail '
+                             f'mov {tmp},{r} cmp rdx,{tmp} jne fail '
+                             f'imul rax,{reg} jo fail add rax,rdx jo fail '
+                             f'mov {tmp},{n} cmp rax,{tmp} jne fail')
+    assert len(lines) == 1027
+    source = '\n'.join(lines) + '\nmov rdi,0 jmp done :fail mov rdi,1 :done mov rax,60 syscall'
+    program = write_exe(asm.parent / 'division', run(asm, source.encode()))
+    assert run(program, b'') == b''
+    print(f'asm0_native_divisions={len(lines)}')
+
+
 def shift_results(asm):
     # Check the CPU result, not just the encoding. Use the same bit pattern
     # on either side of the sign boundary and exercise every legal count.
@@ -549,5 +576,6 @@ if __name__ == '__main__':
         malformed_operands(assembler)
         boundaries(assembler)
         signed_arithmetic(assembler)
+        division_results(assembler)
         shift_results(assembler)
         benchmark(assembler, fibonacci(assembler))
