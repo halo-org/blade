@@ -404,6 +404,17 @@ def wide_moves():
                 yield f'mov {reg},{value:#x}', f'movabs {reg},{value}'
 
 
+def high_dword_moves():
+    # A zero low dword prevents a borrow when negating the literal.
+    # Exhaust the two bytes above it while keeping bit 48 set in the
+    # magnitude. Neither sign can use a shortened immediate.
+    for word in range(65536):
+        magnitude = (65536 + word) << 32
+        for value in (magnitude, -magnitude):
+            for reg in REGS:
+                yield f'mov {reg},{value}', f'movabs {reg},{value:#x}'
+
+
 def signed_words():
     # Vary every byte of a disp32 against a nonzero background. Pass that
     # same signed word through the immediate encoder in a different radix.
@@ -911,6 +922,28 @@ def extension_links():
                 yield 'ret', 'ret'
 
 
+def adjacent_links():
+    # Each cell refers to a load in another cell and branches to the
+    # move immediately after it. Paired loads use different displacement
+    # widths. Also call the preceding load, wrapping at the first cell.
+    for band, disp in enumerate((-129, -128, 127, 128)):
+        for i, reg in enumerate(REGS):
+            for j, base in enumerate(REGS):
+                n = band * 256 + i * 16 + j
+                other = n ^ 0x188
+                yield f'lea {reg},addr_{other}', f'lea {reg},[rip+addr_{other}]'
+                load = f'mov {reg},[{base}{disp:+}]'
+                yield f':addr_{n} {load}', f'addr_{n}: {load}'
+                value = -(n + 1) << 32
+                yield f':next_{n} mov {base},{value}', f'next_{n}: movabs {base},{value}'
+                branch = f'jns next_{other}'
+                yield branch, '{disp32} ' + branch
+                call = f'call addr_{(n - 1) % 1024}'
+                yield call, call
+                yield f'lea {base},next_{other}', f'lea {base},[rip+next_{other}]'
+                yield 'ret', 'ret'
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -1084,6 +1117,9 @@ def outside_seed():
                 yield f'cmovnp {reg},{mem}'
                 yield f'xadd {mem},{narrow}'
                 yield f'cmpxchg {mem},{reg}'
+                yield f'cmovo {narrow},{mem}'
+                yield f'setns byte ptr {mem}'
+                yield f'rcl {size} ptr {mem},cl'
 
 
 def rejected(asm):
@@ -1150,7 +1186,10 @@ def rejected(asm):
                  f'xchg {reg},7', f'xchg [{reg}+rsp*4],r10',
                  f'cmovnp {reg},word ptr [{reg}-129]', f'cmovnp [{reg}],r10d',
                  f'xadd dword ptr [{reg}+128],r10', f'xadd [{reg}+r9*3],r10w',
-                 f'cmpxchg {reg},byte ptr [r13]', f'cmpxchg [{reg}+rsp*2],r10']
+                 f'cmpxchg {reg},byte ptr [r13]', f'cmpxchg [{reg}+rsp*2],r10',
+                 f'cmovo {reg},word ptr [{reg}+127]', f'cmovo qword ptr [{reg}],r8',
+                 f'setns word ptr [{reg}-128]', f'setns byte ptr [{reg}+r13*5]',
+                 f'rcl byte ptr [{reg}+128],dl', f'rcl dword ptr [rip+{reg}*4],cl']
         for value in (-2**31 - 1, 2**31):
             cases.extend([f'mov r9,[{reg}{value:+}]', f'mov [{reg}{value:+}],r9'])
             cases.extend(f'{op} {reg},{value}' for op in (*ALU, 'test'))
@@ -1213,6 +1252,8 @@ def differential(asm):
     assert lanes == 48960, lanes
     wide = cross_independent(asm, wide_moves())
     assert wide == 2097152, wide
+    high = cross_independent(asm, high_dword_moves())
+    assert high == 2097152, high
     words = cross_independent(asm, signed_words())
     assert words == 49152, words
     immediates = cross_independent(asm, immediate_bytes())
@@ -1259,15 +1300,18 @@ def differential(asm):
     assert aliases == 6144, aliases
     extensions = cross_check(asm, extension_links())
     assert extensions == 7168, extensions
+    neighbors = cross_check(asm, adjacent_links())
+    assert neighbors == 7168, neighbors
     relative = fixups + chains + nested + strided + shifts + arithmetic
     relative += variable + products + quotients + links + comparisons + widths
-    relative += directions + constants + stacks + payloads + accesses + boundaries + aliases + extensions
+    relative += directions + constants + stacks + payloads + accesses + boundaries
+    relative += aliases + extensions + neighbors
     unsupported, malformed = rejected(asm)
-    assert (unsupported, malformed) == (48144, 917)
+    assert (unsupported, malformed) == (51024, 959)
     total = len(batch) + 6 + extra + edges + disp8 + sib
     total += alu + extreme + carries + interior + seams + signs + ends + adjacent
     total += alternating + mirrored + nibbles + rotated + gray
-    total += lanes + wide + words + immediates + widened
+    total += lanes + wide + high + words + immediates + widened
     print(f'GNU as: exact seed match, {total} instructions, '
           f'{relative} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
