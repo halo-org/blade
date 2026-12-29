@@ -29,6 +29,7 @@
 #include "atoms.h"
 #include "settings.h"
 #include "emission.h"
+#include "ports.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -853,6 +854,19 @@ static void emission_cases(void) {
           !memcmp(out, ",\"\\u000a\"", 9) && out[9] == 165, "JSON escape retry");
 }
 
+static void ports_cases(void) {
+    struct sender s = {.parity=1};
+    uint8_t buf[67] = {0}, data[64] = {1};
+    check(send_packet(&s, 1, 2, 0, NULL, 0, buf, 3) == invalid_port, "sender parity");
+    check(send_packet(&s, 1, 1, 0, NULL, 0, buf, 3) == sent_ok, "open local port");
+    check(send_packet(&s, 2, 1, 64, data, 64, buf, 66) == short_packet &&
+          s.ports[0].remaining == 64 && buf[0] == 1, "short send keeps credit");
+    check(send_packet(&s, 2, 1, 64, data, 64, buf, 67) == sent_ok &&
+          send_packet(&s, 2, 1, 1, data, 1, buf, 4) == exhausted, "local credit");
+    check(send_packet(&s, 5, 1, 0, NULL, 0, buf, 3) == sent_ok &&
+          send_packet(&s, 2, 1, 1, data, 1, buf, 4) == invalid_port, "reset port");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -899,4 +913,5 @@ void test_kernels(void) {
     settings_cases();
     derivations_cases();
     emission_cases();
+    ports_cases();
 }
