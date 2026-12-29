@@ -20,10 +20,9 @@
 
   (fn next-register-node ((c (ref Driver)) (i u64)) u64
     (uses (read c))
-    (bounds (stack 64) (steps 128))
+    (bounds (stack 56) (steps 128))
 
-    (let k (kind c i))
-    (when (or (== k Tok.Invariant) (== k Tok.Decreases)) (return (next c i)))
+    (when (either (kind c i) Tok.Invariant Tok.Decreases) (return (next c i)))
     (return (+ i 1)))
 
   (fn forwards ((c (ref Driver)) (d u64) (arg u64) (end u64)) bool
@@ -86,37 +85,36 @@
 
   (fn plan-regs ((c (ref Driver)) (d u64) (body-id u64)) unit
     (uses (write c))
-    (bounds (stack 1648) (steps 4503599627370496))
+    (bounds (stack 1640) (steps 4503599627370496))
     (spec
       (ensures
         (== (& c.saves (old c.saves)) (old c.saves))
         (== (& c.saves 0x0ff7) (& (old c.saves) 0x0ff7))))
 
     (let ordinary (== (machine-policy c d) 0))
-    (let rank c.pc)
     (let end (next c d))
     (for i (+ d 3) end
       (invariant (<= i end))
-      (set! (at rank (at c.symbol i)) 0))
+      (set! (at c.pc (at c.symbol i)) 0))
 
     (let ret (after-second c d))
     (let n (u64 c.top))
     (when (not c.effects)
       (for param 0 n
-        (set! (at rank (at c.locals param key)) 0x10000000)))
+        (set! (at c.pc (at c.locals param key)) 0x10000000)))
     (for i body-id (- end 1)
       (let before (kind c i))
       (when (or (either before Tok.Let Tok.Var) (== before Tok.For))
-        (set! (at rank (at c.symbol (+ i 1))) 0x10000000)))
+        (set! (at c.pc (at c.symbol (+ i 1))) 0x10000000)))
 
-    (let (mut limit) 9)
-    (when c.process-args (set! limit 8))
+    (let (mut limit) (- 9 (u64 c.process-args)))
     (when c.extensions (set! limit 7))
     (when (and c.effects (== c.tags 0) ordinary) (set! limit 4))
     (let (mut forwarding)
       (and (> n 0) (<= n (- limit 4)) (not (aggregate-value c.result-type))))
     (let (mut shared) false)
     (let (mut min-uses) 2)
+    (let (mut counted) false)
     (let (mut leaf) true)
     (let (mut byte-load) false)
     (let (mut key) 0)
@@ -127,6 +125,8 @@
       (decreases (- end i))
       (let k (kind c i))
       (when (== k Tok.Call) (set! leaf false))
+      (when (and (== k Tok.For) (!= (kind c (after-second c i)) Tok.Name))
+        (set! counted true))
       (when (and leaf (== k Tok.Head))
         (let intrinsic (word c i))
         (when
@@ -166,12 +166,7 @@
       (when (== k Tok.Name)
         (set! key (at c.symbol i))
         (let before (kind c (- i 1)))
-        (let projected
-          (and
-            (<= (at rank key) 0x10000000)
-            (not (or (either before Tok.Let Tok.Var) (== before Tok.For)))
-            (!= (dotted-parts c i true) 0)))
-        (let (mut score) (at rank key))
+        (let (mut score) (at c.pc key))
         (when
           (and
             (== before Tok.Let)
@@ -183,39 +178,55 @@
         (when (and leaf (== (kind c (- i 2)) Tok.For) (== score 0x10000000))
           (set! score (+ score 1)))
         (when (== before Tok.Ref) (set! score (| score 0x20000000)))
-        (when (not projected) (set! (at rank key) (+ score 1))))
+        (when
+          (or
+            (> (at c.pc key) 0x10000000)
+            (either before Tok.Let Tok.Var)
+            (== before Tok.For)
+            (== (dotted-parts c i true) 0))
+          (set! (at c.pc key) (+ score 1))))
       (if
         (and byte-load (either k Tok.And Tok.Or) (classify c i (+ i 2) classification))
         (body
           (set! key (at c.symbol (+ i 2)))
-          (set! (at rank key) (+ (at rank key) 1))
+          (set! (at c.pc key) (+ (at c.pc key) 1))
           (set! i (next c i)))
         (body
           (set! i (next-register-node c i)))))
 
     (set! shared (and forwarding shared (not leaf) ordinary))
-    (set! (at rank (+ d 2)) 0)
+    (set! (at c.pc (+ d 2)) 0)
     (when shared
       (for i 0 n
         (invariant (<= i n))
         (set! key (at c.locals i key))
-        (set! (at rank key) (| (at rank key) 0x08000000))))
-    (when (and (not leaf) (!= min-uses 0)) (set! min-uses 4))
+        (set! (at c.pc key) (| (at c.pc key) 0x08000000))))
+    (let stack (number c (+ (slot c d Tok.Bounds) 2)))
+    (when (not leaf) (set! min-uses (* min-uses 2)))
     (when (or (and (not leaf) (< n min-uses)) c.matches (not ordinary))
       (set! min-uses 0))
     (let (mut compact) false)
-    (when
-      (and
-        (not leaf)
-        (not shared) ordinary
-        (<= (number c (+ (slot c d Tok.Bounds) 2)) 512)
-        (not c.effects))
-      (set! i (after-second c (owner c d)))
-      (while (and (< i (next c (owner c d))) (not compact))
-        (decreases (- (next c (owner c d)) i))
-        (when (== (kind c i) Tok.Fn)
-          (set! compact (aggregate-value (resolve-type c (after-second c i)))))
-        (set! i (next c i))))
+    (when (and ordinary (not shared))
+      (when
+        (and
+          (not c.matches)
+          (> n 1)
+          (or
+            (<= (number c (- (next c (slot c d Tok.Bounds)) 1)) 64)
+            (and
+              (descriptor (at c.locals 0 ty))
+              (!= (shape (at c.locals 1 ty)) 1)
+              (or
+                (and counted (< n 4) (or leaf (>= stack 256)) (<= stack 512))
+                (== min-uses 4)))))
+        (set! min-uses (+ 4 (* 2 (u64 (> n 4))))))
+      (when (and (not leaf) (<= stack 512) (not c.effects))
+        (set! i (after-second c (owner c d)))
+        (while (and (< i (next c (owner c d))) (not compact))
+          (decreases (- (next c (owner c d)) i))
+          (when (== (kind c i) Tok.Fn)
+            (set! compact (aggregate-value (resolve-type c (after-second c i)))))
+          (set! i (next c i)))))
     (for pick 0 limit
       (invariant (<= pick limit))
       (let j (% (+ pick (* (u64 (not leaf)) 4)) limit))
@@ -227,7 +238,7 @@
         (invariant (<= i end))
         (decreases (- end i))
         (set! key (at c.symbol i))
-        (let (mut score) (at rank key))
+        (let (mut score) (at c.pc key))
         (let before (kind c (- i 1)))
         (when (and (== score 0x10000001) (== before Tok.For))
           (set! score 0x10000002)
@@ -265,11 +276,11 @@
       (let (mut r) (+ 8 j))
       (when (== j 4) (set! r 3))
       (when (> j 4) (set! r (+ 7 j)))
-      (set! (at rank best) (+ 0x40000000 r))
+      (set! (at c.pc best) (+ 0x40000000 r))
       (when (>= j 4)
         (set! c.saves (| c.saves (<< 1 r)))
         (when (and shared (< pick n))
-          (set! (at rank (+ d 2)) (| (at rank (+ d 2)) (<< 1 r))))))
+          (set! (at c.pc (+ d 2)) (| (at c.pc (+ d 2)) (<< 1 r))))))
 
     (return unit))
 
@@ -288,7 +299,7 @@
 
   (fn volatile-bit ((c (ref Driver)) (id u64)) u64
     (uses (read c))
-    (bounds (stack 272) (steps 536870912))
+    (bounds (stack 264) (steps 536870912))
 
     (let (mut bits) 0)
     (let r (at c.pc (at c.symbol id)))
@@ -304,21 +315,18 @@
             (let reg (>> (at c.locals j pos) 32))
             (when (and (>= reg 8) (<= reg 11))
               (let name (word c (at c.locals j key)))
-              (let (mut match)
-                (equal name (window text (+ i 1) (- (len text) (+ i 1)))))
-              (when (and (not match) (== (len name) i))
-                (set! match true)
-                (for k 0 i
-                  (invariant (<= k i))
-                  (when (!= (at text k) (at name k)) (set! match false))))
-              (when match (set! bits (| bits (<< 1 reg)))))))
+              (when
+                (or
+                  (equal name (window text 0 i))
+                  (equal name (window text (+ i 1) (- (len text) (+ i 1)))))
+                (set! bits (| bits (<< 1 reg)))))))
         (return bits)))
 
     (return bits))
 
   (fn referenced ((c (ref Driver)) (lo u64) (hi u64)) u64
     (uses (read c))
-    (bounds (stack 328) (steps 2147483648))
+    (bounds (stack 320) (steps 2147483648))
     (spec
       (ensures (== result (& result 0x0f00)) (implies (>= lo hi) (== result 0))))
 
@@ -334,7 +342,7 @@
 
   (fn overwritten ((c (ref Driver)) (lo u64) (hi u64)) u64
     (uses (read c))
-    (bounds (stack 440) (steps 8589934592))
+    (bounds (stack 432) (steps 8589934592))
 
     (let (mut dead) 0)
     (let (mut seen) 0)
@@ -380,7 +388,7 @@
 
   (fn call-spills ((c (ref Driver)) (id u64)) u64
     (uses (read c))
-    (bounds (stack 584) (steps 34359738368))
+    (bounds (stack 576) (steps 34359738368))
     (spec
       (ensures (== result (& c.spills result))))
 
@@ -538,7 +546,7 @@
 
   (fn inherit-home ((c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 696) (steps 70368744177664))
+    (bounds (stack 688) (steps 70368744177664))
     (spec
       (ensures
         (implies
