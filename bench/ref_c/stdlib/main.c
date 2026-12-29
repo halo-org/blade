@@ -289,5 +289,7 @@ int main(void) {
     bench_signedcuts();
     bench_ringrelay();
     bench_sxoffsets();
+    bench_intties();
+    bench_drawlimits();
     return fflush(stdout) != 0;
 }

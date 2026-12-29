@@ -64,6 +64,8 @@
 #include "signedcuts.h"
 #include "ringrelay.h"
 #include "sxoffsets.h"
+#include "intties.h"
+#include "drawlimits.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1166,6 +1168,20 @@ static void sxoffsets_cases(void) {
           "quoted atom and end at the last byte");
 }
 
+static void intties_cases(void) {
+    check(intties_sample(1, 0, 7, 1) == UINT64_C(0x321715a4ad858761),
+          "all scores tied at the signed minimum");
+    check(intties_sample(1, 73, 127, 31) == UINT64_C(0x3ca3686b7f7688d),
+          "extreme ties in long sliding windows");
+}
+
+static void drawlimits_cases(void) {
+    check(drawlimits_sample(1, 0, 63, 3) == UINT64_C(0x2df0d04b2946215e),
+          "full signed draw interval");
+    check(drawlimits_sample(1, 127, 1, 1) == UINT64_C(0x14695fc74221592e),
+          "narrow interval across zero");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1247,4 +1263,6 @@ void test_kernels(void) {
     signedcuts_cases();
     ringrelay_cases();
     sxoffsets_cases();
+    intties_cases();
+    drawlimits_cases();
 }

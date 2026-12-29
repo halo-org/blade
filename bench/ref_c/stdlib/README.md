@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,649 workloads in both Blade Dev and Release,
+The first command checks 1,681 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -155,6 +155,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [signedcuts](signedcuts.blade) | Signed decimal prefixes at the 19-digit limit, negative zero, invalid signs and short formatting windows |
 | [ringrelay](ringrelay.blade) | Two byte rings with different capacities, clipped transfers, partial drains and queued suffixes |
 | [sxoffsets](sxoffsets.blade) | S-expression events near the maximum absolute byte offset, including split delimiters and terminal state reuse |
+| [intties](intties.blade) | First and last occurrences of signed extrema in sliding windows, including all-equal and two-valued inputs |
+| [drawlimits](drawlimits.blade) | Signed samples and unsigned offsets from shrinking intervals at both signed limits and across zero |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -612,6 +614,15 @@ leaves enough space to reach a different boundary in each workload.
 A closing parenthesis ends the atom without consuming the delimiter.
 The reader sees that byte again before the final space. A further call
 checks that completion or overflow is permanent.
+
+The extrema suite slides 16 windows over the same scores and varies the
+window length. Blade finds the first minimum and maximum and searches
+backward for each tied score. C tracks both positions in one pass.
+
+The draw suite uses each signed sample and an independent unsigned
+offset to choose the next pair of bounds. The wide cases include the
+entire signed domain, where the interval size wraps to zero in a 64-bit
+word. The checksum includes the final generator state.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
