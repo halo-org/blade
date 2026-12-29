@@ -5,8 +5,9 @@ Run from the repository root on x86-64 Linux:
     bench/std/check.sh
 
 The script builds every module twice, with Dev and Release code generation.
-Both compilers verify each executable. The script compares each tier's
-complete output with [checksums](checksums), including row order and labels.
+It uses `--nonfunc --invariants` and verifies each executable with both
+compilers. It compares each tier's complete output with
+[checksums](checksums), including row order and labels.
 An optional argument selects the compiler directory. The default is
 `build`. The script bootstraps `blade1` and `blade_rel` there if missing.
 
@@ -35,6 +36,29 @@ arguments to include timings. Both modes check the workload results.
   from 0 to 256 bytes in each direction. The checksum covers signatures,
   handshake flights and encrypted records. The fixed keys and reproducible
   HKDF inputs are **test fixtures only**.
+- `capabilities` signs payloads from 0 to 256 bytes, verifies full tokens,
+  renews leases and rotates signing keys. It checks the inclusive issue
+  time and exclusive expiry time. Rejected tokens must clear all 256
+  output bytes, including when just one target field differs.
+- `elections` runs three-member Raft scenarios. It checks the term after
+  a split vote, quorum commits, duplicate delivery after a lost reply,
+  a third replica catching up and replacement of an uncommitted suffix.
+- `prefix_routes` checks all 129 IPv6 prefix lengths, host-bit removal,
+  longest matches and misses. A full table must still accept replacement
+  of a prefix. IPv4 addresses and their IPv6 mappings use separate routes.
+- `records` checks chained BLAKE2s tags, X25519 agreement, HKDF direction
+  keys and HMAC with PBKDF2-derived keys. It sends 514 authenticated
+  records, covering every length from 0 to 256 bytes twice. It then checks
+  128 streams with distinct salts. Like `capabilities`, it uses fixed test
+  inputs that must not be used as production keys or parameters.
+- `render` checks canonical configuration text, recovery from duplicate
+  keys and HTML links built from configuration values. It splits a quoted
+  S-expression at every byte boundary, checks nested lists against depth
+  limits and retries an HTML close with the exact required capacity.
+- `streams` writes 20-digit integers in seven-byte chunks, compacts pending
+  output and reads lines across short buffers. It checks frame state after
+  partial writes and early EOF. The echo workload uses a local socket pair
+  and epoll to switch between read and write readiness.
 
 These workloads report elapsed nanoseconds for the whole batch, including
 checks and checksum updates. They do not perform external network I/O.
@@ -42,3 +66,21 @@ checks and checksum updates. They do not perform external network I/O.
 `--check` mode runs one batch and prints only the hexadecimal checksum.
 For comparisons against GCC on individual operations, see the
 [C reference suite](../ref_c/stdlib/README.md).
+
+## Checking the reference values
+
+The six programs from `capabilities` through `streams` in the list above
+report operations per second. Each operation is one outer loop iteration,
+except for Raft replication, which counts log entries. The programs check
+intermediate results and compare a final checksum with a fixed value.
+To reproduce their checksums, start at 1 and apply
+`h = ((h XOR value) * 1099511628211) mod 2^64` in the order shown by
+`mix` calls. `absorb` and `digest` mix one byte at a time.
+
+The reference inputs for those checksums come from expected event
+sequences, literal output bytes and independent implementations. The
+IPv6 cases use Python's `ipaddress` as a reference. The signed tokens
+use OpenSSL Ed25519 signatures over the domain and padded binary body.
+The record checks use Python's `hashlib` and `hmac`, plus libsodium for
+X25519 and ChaCha20-Poly1305. These tools are not required to run the
+benchmarks.
