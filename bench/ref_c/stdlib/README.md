@@ -123,10 +123,11 @@ interval includes the checksum fold but not process startup. Each row from
 `suite` uses a warmup and the median of five runs inside each sample in
 both languages.
 
-The report stores each interval in 40 bits to keep all 101 pairs within
-the 1 MiB stack frame limit. This preserves every allowed interval (1 to
-1,000,000,000,000 ns). It restores 64-bit values before calculating ratios
-and medians.
+The report maps one sample row per workload before launching either
+benchmark. This keeps the storage for 101 pairs off the stack. Each
+interval uses 40 bits, enough for every allowed duration from 1 to
+1,000,000,000,000 ns. The report restores 64-bit values before
+calculating ratios and medians.
 
 The columns ending in `_ns` give median nanoseconds. For byte workloads,
 `_Bps` gives bytes per second at those medians. For other workloads,
