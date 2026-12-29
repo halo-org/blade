@@ -282,6 +282,7 @@
     (SetCondition 0x1a9f07e0)
     (SelectOrOne 0x1a9f0400)
     (SelectZero 0x1a8003e0)
+    (AndWord 0x0a000000)
     (TestWord 0x6a00001f)
     (SetEqual 0x1a9f17e0)
     (ShiftLogicalRight 0x00400000)
@@ -311,6 +312,7 @@
     (LinearPairBase 0xaa0403ef)
     (LinearScalarBase 0xaa0303ef)
     (LoadLiteralVector 0x9c000000)
+    (TableAddress 0x1000000c)
     (LoadBit 0x400000)
     (Branch 0x14000000)
     (BranchConditional 0x54000000)
@@ -723,6 +725,10 @@
 
   (const WasmLessEqualU u64 77)
 
+  (const LocalTouch u64 0x200000000)
+
+  (const MaskPredicate u64 0xffffffffffffffff)
+
   (fn compare-chain ((a (ref AState)) (op u64) (end u64)) bool
     (uses (write a))
     (bounds (stack 568) (steps 266240))
@@ -739,9 +745,14 @@
     (let cc (- (u64 (at Conditions (- op WOp.EqZero))) 48))
     (when (== (>> (ir-word a) 16) OrSelect)
       (put-word a cmp)
-      (put-word a (+ AOp.ConditionalCompareGreater (<< home 5) (<< (^ cc 1) 12)))
+      (let masked (== (at a.scores (at a.ir (+ a.cur 1))) MaskPredicate))
+      (put-word a
+        (+
+          (select-word masked AOp.ConditionalCompareEqual AOp.ConditionalCompareGreater)
+          (<< home 5)
+          (<< (^ cc 1) 12)))
       (set! a.cur (+ a.cur 3))
-      (set! a.branch (+ AOp.BranchConditional 1))
+      (set! a.branch (+ AOp.BranchConditional (u64 (not masked))))
       (set! a.predicate 0)
       (set! a.top (+ i 1))
       (return true))
@@ -750,8 +761,6 @@
     (let tail (window a.ir (+ a.cur 2) 7))
     (let start (at tail 1))
     (let span (at tail 4))
-    (let test (at tail 5))
-    (let join (at tail 6))
     (when
       (or
         (!= (at tail 0) WOp.Const32)
@@ -759,10 +768,10 @@
         (!= (at tail 2) WOp.Subtract)
         (!= (at tail 3) WOp.Const32)
         (>= span 32)
-        (and (!= test WOp.Equal) (!= test WasmLessEqualU))
-        (and (!= join WOp.Or) (!= join WOp.And)))
+        (and (!= (at tail 5) WOp.Equal) (!= (at tail 5) WasmLessEqualU))
+        (and (!= (at tail 6) WOp.Or) (!= (at tail 6) WOp.And)))
       (return false))
-    (let either (== join WOp.Or))
+    (let either (== (at tail 6) WOp.Or))
     (let code
       (select-word either AOp.ConditionalCompareEqual AOp.ConditionalCompareGreater))
     (let scratch (+ i 1))
@@ -772,7 +781,7 @@
     (set! a.cur (+ a.cur 9))
     (set! a.top (+ i 1))
     (set! a.predicate (u8 a.top))
-    (let inverse (select-word (== test WOp.Equal) 1 8))
+    (let inverse (select-word (== (at tail 5) WOp.Equal) 1 8))
     (put-word a (+ AOp.SetCondition (<< inverse 12) (result-register a i)))
     true)
 
@@ -1119,7 +1128,7 @@
         (when (and first (== wasm-op WOp.LocalGet)) (set! rank (| rank A64Imm)))
         (when (and first (!= wasm-op WOp.LocalGet))
           (set! (at a.homes slot) (+ depth 1)))
-        (set! (at a.scores slot) (+ rank (<< 1 (* loops 2))))))
+        (set! (at a.scores slot) (+ rank LocalTouch (<< 1 (* loops 2))))))
 
     (set! a.cur start)
     (for i 0 count
@@ -1157,17 +1166,73 @@
           (set! a.saved (+ a.saved 1))))
       (set! (at a.homes local) reg)))
 
+  (fn mask-consumer ((a (ref AState)) (slot u64) (end u64)) bool
+    (uses (write a))
+    (bounds (stack 240) (steps 225000))
+
+    (for j 0 24
+      (invariant (<= j 24))
+      (when (>= (+ a.cur 7) end) (return false))
+      (let op (read-op a))
+      (when (<= op WOp.Call) (return false))
+      (when (and (< (- op WOp.LocalGet) 3) (== a.arg slot)) (return false))
+      (when (and (== op WOp.Subtract) (< (+ a.cur 7) end))
+        (let b (window a.ir a.cur 7))
+        (when
+          (and
+            (== (at b 0) WOp.Const32)
+            (< (at b 1) 64)
+            (< (- (u64 (at b 2)) WOp.Equal) 10)
+            (== (at b 3) WOp.LocalGet)
+            (== (at b 4) slot)
+            (== (at b 5) WOp.Or)
+            (== (at b 6) WOp.Select))
+          (return true))))
+
+    false)
+
+  (fn one-use ((score u64) (home u64)) bool
+    (bounds (stack 24) (steps 64))
+    (spec
+      (ensures
+        (implies result (!= (old home) 0))
+        (implies result (>= (old score) 17179869184))
+        (implies result (< (old score) 21474836480))))
+
+    (when (== home 0) (return false))
+    (when (< score 0x400000000) (return false))
+    (when (>= score 0x500000000) (return false))
+    (return true))
+
+  (fn single-mask ((a (ref AState)) (end u64)) bool
+    (uses (write a))
+    (bounds (stack 304) (steps 225128))
+
+    (let p a.cur)
+    (when (or (>= (+ p 2) end) (!= (at a.ir p) WOp.LocalSet)) (return false))
+    (let slot (at a.ir (+ p 1)))
+    (when (or (>= slot 128) (not (one-use (at a.scores slot) (at a.homes slot))))
+      (return false))
+    (set! a.cur (+ p 2))
+    (let fuse (mask-consumer a slot end))
+    (set! a.cur p)
+    (when fuse (set! (at a.scores slot) MaskPredicate))
+    fuse)
+
   (fn mask-test ((a (ref AState))) unit
     (uses (write a))
     (bounds (stack 408) (steps 524288))
 
-    (let i (- a.top 2))
-    (let x (operand-register a i))
-    (let y (operand-register a (+ i 1)))
-    (set! a.top (+ i 1))
+    (let x (operand-register a (- a.top 2)))
+    (let y (operand-register a (- a.top 1)))
+    (set! a.top (- a.top 1))
     (set! a.cur (+ a.cur 1))
+    (when (single-mask a (len a.ir))
+      (return
+        (put-word a
+          (+ AOp.AndWord (<< x 5) (<< y 16) (result-register a (- a.top 1))))))
     (put-word a (+ AOp.TestWord (<< x 5) (<< y 16)))
-    (put-word a (+ AOp.SetEqual (result-register a i))))
+    (put-word a (+ AOp.SetEqual (result-register a (- a.top 1)))))
 
   (fn reverse-argument ((signature u64) (b (slice u8))) bool
     (uses (read b))
@@ -1245,7 +1310,7 @@
       (set! (at a.space (+ 4160 id)) a.frame))
     (save-registers a false)
     (for i 0 count
-      (when (>= (at a.scores i) A64Imm)
+      (when (!= (& (at a.scores i) A64Imm) 0)
         (let home (at a.homes i))
         (let param (< i params-n))
         (when (!= home 0) (to-register a home (select-word param i A64Imm)))
@@ -1302,7 +1367,7 @@
           (linear-pointer a 1)
           (if (== length (+ A64Imm 32))
             (body
-              (put-block a.out "3dc00020 3dc00421 3d800000 3d800401"))
+              (put-block a.out "ad400420 ad000400"))
             (body
               (put-block a.out "3dc00020 3d800000")))
           (set! a.top 0)
@@ -1387,12 +1452,19 @@
     (save-registers a true)
     (put-word a AOp.ReturnLink))
 
+  (fn table-loop ((quads u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (implies result (>= (old quads) 6))))
+
+    (when (< quads 6) (return false))
+    (return true))
+
   (fn store-quads ((a (ref AState)) (i u64) (n u64)) unit
     (uses (write a))
-    (bounds (stack 152) (steps 1024))
+    (bounds (stack 144) (steps 1024))
 
     (cond
-      (on (> n 64) (body (put-word a (+ AOp.StoreTableVector (<< i 10) (& i 1)))))
       (on (!= (& i 1) 0) (body (put-word a (+ AOp.StoreTablePair (<< (- i 1) 15)))))
       (body
         (when (== (+ i 1) n) (put-word a (+ AOp.StoreTableVector (<< i 10)))))))
@@ -1405,10 +1477,16 @@
     (set! a.quads n)
     (set! a.table a.cur)
     (set! a.loads a.out.used)
-    (for i 0 n
-      (put-word a 0)
-      (store-quads a i n))
-
+    (if (table-loop n)
+      (body
+        (put-word a 0)
+        (put-word a 0xaa0f03ed)
+        (to-register a 8 (+ A64Imm n))
+        (put-block a.out "3cc10580 3c8105a0 71000508 54ffffa1"))
+      (body
+        (for i 0 n
+          (put-word a 0)
+          (store-quads a i n))))
     (set! a.cur (+ a.cur (* n 16)))
     (for i (* n 4) words
       (let x (ir-word a))
@@ -1515,12 +1593,31 @@
     (literal (slice u8))
     (space (mut-slice u64)))
 
+  (fn field-slot ((offset u64)) u64
+    (bounds (stack 24) (steps 64))
+
+    (when (< offset 64) (return offset))
+    (when (!= (& offset 3) 0) (return 512))
+    (+ 48 (>> offset 2)))
+
+  (fn note-field ((a (ref AState)) (peak u64)) u64
+    (uses (write a))
+    (bounds (stack 64) (steps 128))
+
+    (let k (field-slot a.arg))
+    (when (or (== k 0) (>= k (len a.levels))) (return peak))
+    (let hits (+ (at a.levels k) 1))
+    (set! (at a.levels k) hits)
+    (when (<= hits peak) (return peak))
+    (set! a.bias a.arg)
+    (return hits))
+
   (fn field-base ((a (ref AState))) unit
     (uses (write a))
-    (bounds (stack 248) (steps 1099511627776))
+    (bounds (stack 240) (steps 1099511627776))
 
     (set! a.cur a.start)
-    (let (mut peak) (type u64 7))
+    (let (mut peak) (type u64 2))
     (let n (u64 a.count))
     (for i 0 n
       (invariant (<= i n))
@@ -1532,12 +1629,7 @@
       (while (and (< (+ a.cur 1) end) (not a.failed))
         (decreases (- end a.cur))
         (let _ (read-op a))
-        (when (and a.memory (!= a.arg 0) (< a.arg (len a.levels)))
-          (let hits (+ (at a.levels a.arg) 1))
-          (set! (at a.levels a.arg) hits)
-          (when (> hits peak)
-            (set! peak hits)
-            (set! a.bias a.arg))))
+        (when a.memory (set! peak (note-field a peak))))
 
       (set! a.cur end))
 
@@ -1598,10 +1690,15 @@
 
     (set! a.cur a.table)
     (for i 0 a.quads
-      (let pc (+ a.loads (select-word (<= a.quads 64) (<< (+ i (>> i 1)) 2) (* i 8))))
-      (let distance (delta o.used pc))
-      (when (>= distance 262144) (return false))
-      (patch o pc (+ AOp.LoadLiteralVector (<< distance 5) (& i 1)) 4)
+      (when (or (== i 0) (not (table-loop a.quads)))
+        (let pc (+ a.loads (<< (+ i (>> i 1)) 2)))
+        (when (>= (delta o.used pc) 262144) (return false))
+        (patch o pc
+          (+
+            (select-word
+              (table-loop a.quads) AOp.TableAddress
+              (+ AOp.LoadLiteralVector (& i 1)))
+            (<< (delta o.used pc) 5)) 4))
       (for j 0 16
         (byte o (pick-byte a))))
 
