@@ -1099,6 +1099,68 @@ static void layout_boundaries(const char *path, size_t table) {
     control(NULL);
 }
 
+/* The four fuel initializers are independent ABI constants. Transfer a
+   power of two from one to another, preserving the sum modulo 2^32.
+   At bit 31 the reverse transfer is identical, so stop one bit earlier. */
+static unsigned fuel_pairs, load_windows;
+static void balanced_fuel(const char *path, size_t stub) {
+    const unsigned field[] = {1,7,13,19};
+    uint32_t original[4];
+    for (unsigned i = 0; i < 4; ++i) original[i] = le(file+stub+field[i],4);
+    check(original[0] == 257 && original[1] == 2 &&
+          original[2] == 257 && original[3] == 257,path);
+    Native out;
+    for (unsigned i = 0; i < 4; ++i)
+    for (unsigned j = 0; j < 4; ++j) {
+        if (i == j) continue;
+        for (unsigned bit = 0; bit < 31; ++bit) {
+            uint32_t delta = UINT32_C(1) << bit;
+            put_field(stub+field[i],original[i]+delta,4);
+            put_field(stub+field[j],original[j]-delta,4);
+            check(!audit_native(&image,&out) && out.pc == 0,path);
+            ++fuel_pairs;
+            ++rejected;
+        }
+        put_field(stub+field[i],original[i],4);
+        put_field(stub+field[j],original[j],4);
+    }
+    control(NULL);
+}
+
+/* Move the start of PT_LOAD through the two ELF headers. Keep every
+   instruction at its original address, with the entry still mapped.
+   Generic ELF permits these windows, the native ABI requires offset 0. */
+static void entry_windows(const char *path) {
+    const unsigned cuts[] = {1,63,64,65,119,120};
+    size_t n = image.length;
+    uint8_t header[120];
+    memcpy(header,file,sizeof header);
+    for (unsigned i = 0; i < sizeof cuts/sizeof *cuts; ++i) {
+        Native out;
+        size_t start = cuts[i];
+        put_field(72,start,8);
+        put_field(80,0x400000+start,8);
+        put_field(88,0x400000+start,8);
+        put_field(96,n-start,8);
+        put_field(104,n-start,8);
+        check(parse(&image,file,n) && image.count == 1,path);
+        check(image.rx[0].off == start && image.rx[0].size == n-start,path);
+        check(!audit_native(&image,&out) && out.pc == 0,path);
+        put_field(72,start-1,8); /* offset and virtual address no longer agree */
+        check(!parse(&image,file,n),path);
+        put_field(72,start,8);
+        put_field(104,n,8); /* executable zero fill */
+        check(!parse(&image,file,n),path);
+        put_field(96,n,8); /* past end of file */
+        check(!parse(&image,file,n),path);
+        load_windows += 4;
+        rejected += 4;
+    }
+    memcpy(file,header,sizeof header);
+    check(parse(&image,file,n),path);
+    control(NULL);
+}
+
 int main(int argc, char **argv) {
     check(argc >= 44,"expected directory or -, compilers, examples, CT cases and benchmarks");
     if (strcmp(argv[1],"-")) directory = argv[1];
@@ -1117,6 +1179,8 @@ int main(int argc, char **argv) {
         if (i <= 3) check(out.frames > 1000 && out.instructions > 100000,"full compiler");
         size_t table = n-16-16*out.frames;
         layout_boundaries(argv[i],table);
+        balanced_fuel(argv[i],table-28);
+        entry_windows(argv[i]);
         profile_contracts(argv[i],table,&out,i <= 3);
         if (i == 2) compiler(table);
         if (i == 4) compact(table,out.peak);
@@ -1145,6 +1209,9 @@ int main(int argc, char **argv) {
     unsigned images = argc-2;
     check(layout_checks == 542*images && shifted_loads == 6*images,"layout fields");
     check(layout_cuts == 18*images && rejected >= 60000,"layout coverage");
+    check(fuel_pairs == 372*images && load_windows == 24*images,"load and fuel coverage");
+    check(rejected >= 130000,"native rejection total");
+    printf("balanced_fuel=%u load_windows=%u\n",fuel_pairs,load_windows);
     printf("layout_fields=%u shifted_loads=%u layout_cuts=%u\n",
            layout_checks,shifted_loads,layout_cuts);
     printf("frame_start_aliases=%u\n",aliases);
