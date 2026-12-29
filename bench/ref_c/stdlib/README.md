@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 2,161 workloads in both Blade Dev and Release,
+The first command checks 2,257 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -187,6 +187,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [islands](islands.blade) | Connected components in binary grids with four-way adjacency |
 | [mirrors](mirrors.blade) | Overlapping palindromes in byte strings, grouped by start |
 | [alltokens](alltokens.blade) | Shortest windows containing all required token types |
+| [heatwait](heatwait.blade) | Days until the next strictly warmer reading |
+| [bracketmap](bracketmap.blade) | Distances between matching parentheses and unmatched positions |
+| [squaremap](squaremap.blade) | Upper left corners of all filled squares on a binary grid |
+| [paircost](paircost.blade) | Minimum transport distance along a line in each direction |
+| [sharedruns](sharedruns.blade) | Longest common runs of bytes and their earliest offsets |
+| [hopcount](hopcount.blade) | Fewest forward jumps to each position, including blocked paths |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -815,6 +821,40 @@ start. The token rows record the shortest suffix of each prefix that
 contains every required token, or zero if none exists. Blade searches
 backwards for each token. C tracks frequencies in a sliding window. An
 extra token counts toward window length but need not occur.
+
+The temperature rows record how long each day waits for a strictly
+warmer one, or zero if there is none. Blade stores readings in reverse
+order. For each higher temperature it finds the last matching byte in
+the prefix, which is the nearest later day at that temperature. C keeps
+a stack of days that have not yet seen a warmer reading.
+
+Blade pairs each closing parenthesis with the latest unmatched opener.
+C searches backwards, skipping an opener for each intervening close.
+Both record the distance at each matched close, the opening and paired
+position masks, and the number of unmatched parentheses.
+
+For each square size, the grid rows record a mask of all valid upper
+left corners and its population. Blade combines four adjacent squares
+to find the next larger ones. It masks the last column to prevent row
+wrap. C computes the largest square at each corner from its neighbors.
+
+The transport rows match unit supplies to unit demands along a line.
+Blade sorts and pairs the locations in order. C tracks the surplus at
+each cut between sites. A positive surplus must travel right and a
+negative one must arrive from the right. Both record total travel in
+each direction.
+
+The shared-run rows compare a byte string with a rotated copy in which
+every fifth byte is replaced. For each start in the original, Blade
+searches for successively longer windows. C tracks common prefixes for
+all starts in the second string. Ties favor the earliest offset. If no
+byte matches, the offset equals the string length.
+
+The jump rows allow every forward step up to a position's jump limit.
+Blade finds the first reachable predecessor that can jump to the target.
+This gives the shortest path because distances never decrease. C tracks
+the end of each reachable prefix by jump count. The checksum records
+each limit and distance, using the input length for unreachable targets.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

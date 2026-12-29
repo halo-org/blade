@@ -96,6 +96,12 @@
 #include "islands.h"
 #include "mirrors.h"
 #include "alltokens.h"
+#include "heatwait.h"
+#include "bracketmap.h"
+#include "squaremap.h"
+#include "paircost.h"
+#include "sharedruns.h"
+#include "hopcount.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1422,6 +1428,54 @@ static void alltokens_cases(void) {
           "repeated tokens");
 }
 
+static void heatwait_cases(void) {
+    check(heatwait_sample(1, 7, 64, 1) == UINT64_C(0x86957827a64ae7b3),
+          "no warmer day");
+    check(heatwait_sample(1, 22, 31, 11) == UINT64_C(0xdfe88776d59a911c),
+          "intervening ties");
+}
+
+static void bracketmap_cases(void) {
+    check(bracketmap_sample(1, 0, 64, 16) == UINT64_C(0x2589020d85cd846a),
+          "all open");
+    check(bracketmap_sample(1, 13, 64, 0) == UINT64_C(0xd1ce02f2754b566b),
+          "all close");
+    check(bracketmap_sample(1, 47, 32, 8) == UINT64_C(0xda6c54b005dbc122),
+          "nested and unmatched brackets");
+}
+
+static void squaremap_cases(void) {
+    check(squaremap_sample(1, 3, 8, 0) == UINT64_C(0x4efe15c813151841),
+          "empty grid");
+    check(squaremap_sample(1, 21, 8, 16) == UINT64_C(0x75b956cf3e19f827),
+          "all possible squares");
+    check(squaremap_sample(1, 41, 1, 16) == UINT64_C(0x00000100000001b3),
+          "one corner");
+}
+
+static void paircost_cases(void) {
+    check(paircost_sample(1, 31, 64, 1) == UINT64_C(0xfae2de5f9147b529),
+          "no transport needed");
+    check(paircost_sample(1, 63, 47, 117) == UINT64_C(0xfd686a040240feb5),
+          "transport across sparse sites");
+}
+
+static void sharedruns_cases(void) {
+    check(sharedruns_sample(1, 2, 33, 1) == UINT64_C(0x13540b5a76d43928),
+          "all suffixes match at offset zero");
+    check(sharedruns_sample(1, 18, 27, 16) == UINT64_C(0x62e564e49f05442b),
+          "partly copied run");
+}
+
+static void hopcount_cases(void) {
+    check(hopcount_sample(1, 0, 64, 1) == UINT64_C(0xbd21d4c2e065ffc1),
+          "blocked at start");
+    check(hopcount_sample(1, 29, 1, 7) == UINT64_C(0x0010fe00000e6fcd),
+          "already at target");
+    check(hopcount_sample(1, 41, 58, 6) == UINT64_C(0x8b58af6426ac14d1),
+          "alternative paths");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1535,4 +1589,10 @@ void test_kernels(void) {
     islands_cases();
     mirrors_cases();
     alltokens_cases();
+    heatwait_cases();
+    bracketmap_cases();
+    squaremap_cases();
+    paircost_cases();
+    sharedruns_cases();
+    hopcount_cases();
 }
