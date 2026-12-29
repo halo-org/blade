@@ -851,3 +851,29 @@ or packet, including the checks on the result.
 
 Independent Python references reproduce all 40 checksums. The benchmarks
 do not require Python.
+
+## Line formats, scheduling and framing
+
+Each module times eight cases. One operation includes the checks on the
+output or schedule.
+
+- `yflow_hashlines` counts newline-delimited files. The reader hashes
+  each line without its delimiter. It checks that hashing the same line
+  in two pieces gives the same SHA-512 digest. Cases include blank lines.
+- `yflow_hexrows` counts hex dumps. Each line starts with a hexadecimal
+  address. The reader checks that the address matches the next output
+  position before decoding the bytes. The last line may be short.
+- `yflow_lanes` counts batches of jobs. A ring rotates unfinished jobs
+  to the back of the queue after each time slice. A virtual clock tracks
+  elapsed time and the scheduler sums each job's waiting time.
+- `yflow_merges` counts batches of intervals. A sorted scan merges
+  overlapping and adjacent intervals. A bitmap checks both the number
+  of disjoint runs and their total length.
+- `yflow_stuffing` counts binary frames. The sender escapes delimiter
+  and escape bytes. The receiver decodes the frame from a byte ring
+  and checks the recovered payload. Cases range from an empty payload
+  to a frame that fills the ring.
+
+Independent Python references reproduce all 40 checksums. They compare
+SHA-512 output with libsodium. The benchmarks do not require Python or
+libsodium.
