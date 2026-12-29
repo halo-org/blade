@@ -2338,6 +2338,122 @@ static void check_wide_chains(void) {
            valid,negatives-before,prefixes-cuts);
 }
 
+/* Start from 0+x=x or nil++x=x and lift both sides under two
+   applications. Two valid certificates save different intermediate
+   instances in the same slot. The tails are not interchangeable. */
+static void check_instance_splices(void) {
+    size_t before=negatives, valid=0, splices=0;
+    for (unsigned list=0; list<2; ++list)
+    for (unsigned x=0; x<6; ++x)
+    for (unsigned y=0; y<6; ++y) if (y!=x)
+    for (unsigned w=y+1; w<6; ++w) if (w!=x)
+    for (unsigned z=0; z<6; ++z) if (z!=x && z!=y && z!=w)
+    for (unsigned tag=0; tag<=255; ++tag) {
+        Goal g={.objects=27,.atoms=6,.goal={POS(5),0}};
+        for (unsigned i=0; i<6; ++i) g.obj[i].op=list ? LIST : NAT;
+        g.obj[6].op=list ? NIL : ZERO;
+        unsigned vars[]={x,y,w,z};
+        for (unsigned i=0; i<4; ++i) {
+            unsigned t=7+5*i, v=vars[i];
+            g.obj[t]=(Object){list ? CAT : PLUS,v,6};
+            g.obj[t+1]=(Object){APP,tag,t};
+            g.obj[t+2]=(Object){APP,tag,v};
+            g.obj[t+3]=(Object){APP,255-tag,t+1};
+            g.obj[t+4]=(Object){APP,255-tag,t+2};
+            g.atom[i+2]=(Atom)E(t+3,t+4);
+        }
+        g.atom[0]=(Atom)E(7,x);
+        g.atom[1]=(Atom)E(8,9);
+        uint8_t cert[2][20];
+        for (unsigned i=0; i<2; ++i) {
+            unsigned v=vars[i+1];
+            uint8_t p[]={DEF,0,CONG,1,CONG,2,SAVE,LOAD,0,INST,3+i,x,v,
+                         SAVE,LOAD,1,INST,5,v,z};
+            CHECK(VERIFY(g,p)==9);
+            memcpy(cert[i],p,sizeof p);
+            ++valid;
+            BAD_FIELDS(g,p,EDIT(p[8],1),EDIT(p[10],4-i),EDIT(p[11],z),
+                       EDIT(p[12],v+1),EDIT(p[15],0),EDIT(p[15],2),
+                       EDIT(p[17],4),EDIT(p[19],z+1));
+            /* A complete proof followed by another live fact, a misplaced
+               phase change, or a truncated operand is not a certificate. */
+            uint8_t tail[sizeof p+3];
+            memcpy(tail,p,sizeof p);
+            uint8_t suffix[][3]={{LOAD,1},{INST,5,z},{RUP,1,255},{STEP}};
+            unsigned width[]={2,3,3,1};
+            for (unsigned j=0; j<COUNT(suffix); ++j) {
+                memcpy(tail+sizeof p,suffix[j],3);
+                CHECK(!check_goal(&g,tail,sizeof p+width[j],&arena));
+                ++negatives;
+            }
+        }
+        for (unsigned i=0; i<2; ++i) {
+            uint8_t p[20];
+            memcpy(p,cert[i],14);
+            memcpy(p+14,cert[1-i]+14,6);
+            REJECT(g,p);
+            ++splices;
+        }
+        /* Relabel both sides together. Local congruence still holds;
+           the substituted instance must preserve both labels. */
+        for (unsigned i=0; i<4; ++i)
+        for (unsigned level=0; level<2; ++level) {
+            unsigned a=8+5*i+2*level, path=i==2;
+            g.obj[a].symbol^=0x81;
+            g.obj[a+1].symbol^=0x81;
+            REJECT(g,cert[path]);
+            if (i==1 || i==2) CHECK(VERIFY(g,cert[1-path])==9);
+            g.obj[a].symbol^=0x81;
+            g.obj[a+1].symbol^=0x81;
+        }
+        CHECK(VERIFY(g,cert[0])==9 && VERIFY(g,cert[1])==9);
+    }
+    CHECK(valid==184320 && splices==valid && negatives-before==17*valid);
+    printf("instance_paths=%zu splices=%zu instance_paths_rejected=%zu\n",
+           valid,splices,negatives-before);
+}
+
+/* x>=2, y>=-3, z<=limit imply a(x-2)+b(y+3)>=z-limit.
+   Each step increases x and y by at least one, z by at most a+b.
+   Both bounds are tight, even when limit is near an int32 endpoint. */
+static void check_weighted_steps(void) {
+    size_t before=negatives, valid=0;
+    for (int a=1; a<=255; ++a)
+    for (int b=1; b<=255; ++b) if (a!=b) {
+        int limit=(a&1) ? INT32_MIN+1024 : INT32_MAX-1024;
+        int c=limit-2*a+3*b;
+        Goal g={.atoms=8,.hyps=6,.split=3,.next=7,.goal={POS(3),0},
+            .atom={GE(-2,1),GE(3,0,1),GE(limit,0,0,-1),GE(c,a,b,-1),
+                   GE(-1,-1,0,0,1),GE(-1,0,-1,0,0,1),GE(a+b,0,0,1,0,0,-1),
+                   GE(c,0,0,0,a,b,-1)},
+            .hyp={{1,0},{2,0},{4,0},{16,0},{32,0},{64,0}}};
+        uint8_t p[]={HYP,0,HYP,1,HYP,2,FARKAS,3,3,a,b,1,STEP,
+                     IH,HYP,3,HYP,4,HYP,5,FARKAS,7,4,1,a,b,1};
+        CHECK(VERIFY(g,p)==10);
+        ++valid;
+        BAD_FIELDS(g,p,EDIT(g.split,2),EDIT(g.split,4),EDIT(g.next,6),
+                   EDIT(p[5],3),EDIT(p[8],2),EDIT(p[8],4),EDIT(p[9],a-1),
+                   EDIT(p[10],b+1),EDIT(p[15],2),EDIT(p[22],3),EDIT(p[22],5),
+                   EDIT(p[23],2),EDIT(p[24],a+1),EDIT(p[25],b-1));
+        for (unsigned i=0; i<8; ++i) {
+            /* Weaken each premise in isolation. */
+            if (i==3 || i==7) continue;
+            ++g.atom[i].linear[0];
+            REJECT(g,p);
+            --g.atom[i].linear[0];
+        }
+        /* Strengthen, then relax, both copies of the invariant. */
+        --g.atom[3].linear[0];
+        --g.atom[7].linear[0];
+        REJECT(g,p);
+        g.atom[3].linear[0]+=2;
+        g.atom[7].linear[0]+=2;
+        CHECK(VERIFY(g,p)==10);
+    }
+    CHECK(valid==255*254 && negatives-before==21*valid);
+    printf("weighted_steps=%zu weighted_steps_rejected=%zu\n",valid,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -2415,7 +2531,9 @@ int main(int argc, char **argv) {
     check_projection_binders();
     check_forked_congruence();
     check_wide_chains();
-    CHECK(negatives>=8500000);
+    check_instance_splices();
+    check_weighted_steps();
+    CHECK(negatives>=13000000);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
