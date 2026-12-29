@@ -243,5 +243,7 @@ int main(void) {
     bench_refills();
     bench_duplex();
     bench_requests();
+    bench_mapkeys();
+    bench_resends();
     return fflush(stdout) != 0;
 }
