@@ -325,3 +325,48 @@ Independent Python calculations reproduce all 84 checksums using sorted
 maps, byte strings, `csv`, `html`, `json`, wire-format encoders and a
 reference LZ77 encoder. The key cases use libsodium through Python's
 `ctypes`. Running these programs does not require Python or libsodium.
+
+## Input and buffer boundaries
+
+Each `workvector_` program times eight workloads, including the checks
+and checksum updates. All keys, salts, nonces and password inputs are
+**public test fixtures only**. The operation counts use these units:
+
+- `workvector_aead` counts ChaCha20-Poly1305 records. A batch contains
+  513 records in one stream. The single-record cases initialize and
+  finish a separate stream for each record. Both modes check the final
+  flag, compare the recovered bytes and hash the entire wire image.
+- `workvector_blake` counts BLAKE2s digests of prefixes from 0 to 512
+  bytes. The chain cases replace the first 32 input bytes with the
+  previous digest before extending the prefix.
+- `workvector_config` counts tables of 1 to 64 entries. It tests duplicate
+  keys and short entry and text buffers. After each attempt it parses
+  the complete table and retries a short write with an exact fit.
+- `workvector_http` counts pairs of pipelined requests or individual
+  responses. Each pair splits 256 bytes between a fixed-length body
+  and a chunked body. The reader checks both message boundaries with
+  input windows of 1 or 73 bytes.
+- `workvector_kdf` counts derived outputs. PBKDF2-HMAC-SHA256 varies
+  password length across the hash block boundary. HKDF-SHA512 compares
+  separate extract and expand calls with the combined operation.
+- `workvector_mux` counts data frames. Up to eight streams exhaust their
+  credit, receive grants in reverse order and retry short sends. After
+  one side closes, the other sends a final 64-byte reply.
+- `workvector_network` counts address lookups. It varies the first bit
+  that differs from an IPv4 or IPv6 address, checks the longest match
+  and parses the selected prefix back from its canonical CIDR text.
+- `workvector_radix` counts messages. Hex and Base64 encoders process
+  packets of 1, 5, 31 or 127 bytes. Base64 carries incomplete triples
+  into the next packet. Both outputs must match a single encoding pass.
+- `workvector_uris` counts paths up to 64 segments deep. It compares
+  literal and percent-encoded dot segments and checks that normalizing
+  an already normalized path leaves the bytes unchanged.
+- `workvector_utf8` counts Unicode scalar values, excluding surrogates.
+  The prefix cases also try every incomplete encoding of each scalar
+  and require the decoder to consume no bytes.
+
+Independent Python calculations reproduce the 80 checksums. They use
+`hashlib`, `hmac` and libsodium for the cryptographic operations, byte
+strings for the wire formats, `ipaddress` for route selection and the
+standard Python codecs and path functions for text. Neither Python nor
+libsodium is required to run the benchmarks.
