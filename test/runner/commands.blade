@@ -1252,6 +1252,118 @@
 
     (return (need (== (- t.checks checks) 8448) "bridge graph coverage")))
 
+  (const RelayNames
+    (slice u8)
+    "North.compute North.north South.compute South.south Router.compute Router.other Router.pick Root.main")
+
+  (fn relay-exports ((node u64) (reached u64)) (slice u8)
+    (bounds (stack 256) (steps 256))
+
+    (when (and (== node 0) (!= (& reached 2) 0))
+      (return "(module North (export north))"))
+    (when (and (== node 1) (!= (& reached 8) 0))
+      (return "(module South (export south))"))
+    (when (and (== node 3) (!= (& reached 128) 0))
+      (return "(module Root (export main))"))
+    (when (== node 2)
+      (when (== (& reached 96) 96) (return "(module Router (export other pick))"))
+      (when (!= (& reached 32) 0) (return "(module Router (export other))"))
+      (when (!= (& reached 64) 0) (return "(module Router (export pick))")))
+    (return ""))
+
+  (fn relay-order
+    ((s (ref Launch))
+      (t (ref Tally))
+      (edges (slice u64))
+      (order (slice u64))
+      (want u64)) unit
+    (uses linux (write s t) (read edges order))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (let (mut files) (type (slice u8) ""))
+    (for j 0 4
+      (let node (at order j))
+      (let file
+        (select
+          (< node 2)
+          (select (== node 0) "@/north" "@/south")
+          (select (== node 2) "@/router" "@/root")))
+      (set! files (args files file)))
+
+    (let (mut names) (Cursor RelayNames))
+    (for i 0 8
+      (let name (next-item (ref names)))
+      (let bit (<< (u64 1) i))
+      (let (mut reached) bit)
+      (let (mut callers) (type (slice u8) ""))
+      (let (mut candidates) (Cursor RelayNames))
+      (for j 0 8
+        (let caller (next-item (ref candidates)))
+        (let deps (at edges j))
+        (when (!= (& deps bit) 0) (set! callers (args callers caller)))
+        (when (!= (& deps reached) 0) (set! reached (| reached (<< (u64 1) j)))))
+
+      (let (mut affected) (type (slice u8) ""))
+      (for j 0 4
+        (set! affected (args affected (relay-exports (at order j) reached))))
+
+      (let options (args name files))
+      (query-both s
+        (args "inspect --callers" options)
+        (join (args "(callers" (args name callers)) ")\n"))
+      (query-both s
+        (args "inspect --affected" options)
+        (join (args "(affected" (args name affected)) ")\n"))
+      (add-checks t 4))
+
+    (for j 0 2
+      (let cc (select (== j 0) dev release))
+      (quiet s (args cc (args "check" files)) 0)
+      (build-image s
+        (args cc (args "build --invariants --nonfunc" files)) "@/relay-bin")
+      (require s (== (+ (len s.errors) (len s.output)) 0) files)
+      (quiet s (args cc "verify @/relay-bin") 0)
+      (quiet s "@/relay-bin" want)
+      (add-checks t 4))
+
+    (return unit))
+
+  (fn relays ((s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 327680) (heap 2147483648) (steps 18446744073709551615))
+
+    (fixtures s "test/blade/cli/relay.sources")
+    (let template (read-file s "@/router"))
+    (let checks t.checks)
+    (let (mut order) (type (array u64 4)))
+    (let (mut edges) (type (array u64 8)))
+    (set! (at edges 1) 1)
+    (set! (at edges 3) 4)
+    (set! (at edges 7) 64)
+    (for route 0 8
+      (let first (== (& route 1) 0))
+      (let second (== (& route 2) 0))
+      (let linked (>= route 4))
+      (set! (at edges 4) (select first 2 8))
+      (set! (at edges 5) (select second 2 8))
+      (set! (at edges 6) (select linked 48 16))
+      (let a (replacement template "FIRST" (select first "north" "south")))
+      (let b (replacement a "SECOND" (select second "north" "south")))
+      (write-file s "@/router" (replacement b "EXTRA" (select linked "(other)" "0")))
+      (let want
+        (+ (select first (u64 9) (u64 33)) (select linked (select second 3 11) 0)))
+      (for i 0 4
+        (for j 0 4
+          (for k 0 4
+            (when (and (!= i j) (!= i k) (!= j k))
+              (set! (at order 0) i)
+              (set! (at order 1) j)
+              (set! (at order 2) k)
+              (set! (at order 3) (- 6 (+ i j k)))
+              (relay-order s t edges order want))))))
+
+    (return (need (== (- t.checks checks) 7680) "private relay graph coverage")))
+
   (fn cli-workflows ((s (ref Launch)) (t (ref Tally))) unit
     (uses linux (write s t))
     (bounds (stack 327680) (heap 2147483648) (steps 18446744073709551615))
@@ -1293,6 +1405,7 @@
     (cli-workflows s t)
     (split-orders s t)
     (bridges s t)
+    (relays s t)
     (metric "cli checks=" t.checks)
     (metric " controls=" t.controls)
     (let _ (write 1 "\n"))
