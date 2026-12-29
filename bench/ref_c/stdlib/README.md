@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 625 workloads in both Blade Dev and Release,
+The first command checks 657 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -91,6 +91,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [probes](probes.blade) | Generated dictionary operations across capacities, key strides and deletion patterns |
 | [spans](spans.blade) | Overlapping substring candidates, repeated prefixes and all six ASCII whitespace bytes |
 | [readings](readings.blade) | Buffered numeric fields split at every prefix, including empty fields and overflows |
+| [partitions](partitions.blade) | Filtering by bit masks, sorting duplicate keys, deduplication and lower bounds |
+| [pumps](pumps.blade) | Buffered output through a bounded byte ring with intermittent consumers |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -104,6 +106,11 @@ After one warmup the runner alternates Blade first and GCC first. Each
 interval includes the checksum fold but not process startup. Each row from
 `suite` uses a warmup and the median of five runs inside each sample in
 both languages.
+
+The report stores each interval in 40 bits to keep all 101 pairs within
+the 1 MiB stack frame limit. This preserves every allowed interval (1 to
+1,000,000,000,000 ns). It restores 64-bit values before calculating ratios
+and medians.
 
 The columns ending in `_ns` give median nanoseconds. For byte workloads,
 `_Bps` gives bytes per second at those medians. For other workloads,
@@ -156,6 +163,15 @@ read. The C reference finds the next delimiter before computing the number
 of full reads. Both implementations parse each assembled field as unsigned
 decimal, signed decimal and hexadecimal, including the last field if the
 input ends before a delimiter.
+
+Each partition operation selects keys, sorts the selected prefix and
+finds an insertion index after deduplication. The C reference copies
+matching keys to a separate list and counts distinct keys below the
+query. Both checksums include the sorted keys before and after deduplication.
+
+A pump operation appends a variable input to a buffered writer, sends as
+much as the ring can accept and polls a periodic consumer. The C model
+keeps one array with a boundary between readable and pending bytes.
 
 The LZ77 block rows check the status, size and full destination buffer,
 including any prefix written before failure. The C RESP writer consumes

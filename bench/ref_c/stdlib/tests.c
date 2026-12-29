@@ -30,6 +30,8 @@
 #include "settings.h"
 #include "emission.h"
 #include "ports.h"
+#include "partitions.h"
+#include "pumps.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -867,6 +869,27 @@ static void ports_cases(void) {
           send_packet(&s, 2, 1, 1, data, 1, buf, 4) == invalid_port, "reset port");
 }
 
+static uint64_t transcript(const uint64_t *words, size_t n) {
+    uint64_t h = 1;
+    for (size_t i = 0; i < n; ++i) h = fold(h, words[i]);
+    return h;
+}
+
+static void partitions_cases(void) {
+    const uint64_t keys[] = {4, 1, 4, 0, 2};
+    const uint64_t expected[] = {4, 0, 2, 4, 4, 3, 2, 0, 2, 4};
+    check(selected_keys(1, keys, 5, 1, 3) == transcript(expected, 10),
+          "even keys and distinct rank");
+}
+
+static void pumps_cases(void) {
+    struct pump_queue q = {0};
+    transfer_tick(1, &q, 4, 2, TEXT("abcde"), 1);
+    check(q.ready == 1 && q.pending == 2 && !memcmp(q.data, "bcd", 3), "partial transfer");
+    transfer_tick(1, &q, 4, 2, TEXT("xy"), 3);
+    check(!q.ready && q.pending == 3 && !memcmp(q.data, "dxy", 3), "writer retains suffix");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -914,4 +937,6 @@ void test_kernels(void) {
     derivations_cases();
     emission_cases();
     ports_cases();
+    partitions_cases();
+    pumps_cases();
 }
