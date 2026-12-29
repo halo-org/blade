@@ -372,6 +372,31 @@ def string_buckets(vm, directory):
         assert run(image) == ''.join(strings[i] for i in order).encode(), n
 
 
+def primitive_names(vm, directory):
+    # read-s1 interns these names before Blade sees them. They must still
+    # bind as ordinary Blade functions, independent of Lisp's arities.
+    names = ('car cdr cons vector vector-ref length make-bytes bytes-ref '
+             'bytes-slice vector-len read-all-from-bytes bytes-len symbol-slot '
+             'assq gc read-s1').split()
+    source, image = directory / 'names.blade', directory / 'names'
+
+    def compile_with(labels):
+        functions, checks = [], []
+        for i, name in enumerate(labels, 1):
+            functions.append(f'(fn {name} ((x u64)) u64 (bounds (stack 64) (steps 64)) '
+                             f'(return (+ x {i})))')
+            checks.append(f'(when (!= ({name} {i}) {2*i}) (return {i}))')
+        source.write_text(f"""(module Names (export main) (import)
+            {' '.join(functions)}
+            (fn main () u64 (bounds (stack 512) (steps 4096))
+              {' '.join(checks)} (return 42)))""")
+        compile_program(vm, [source], image)
+        assert run(image, status=42) == b''
+        return image.read_bytes()
+
+    assert compile_with(names) == compile_with(f'helper{i}' for i in range(len(names)))
+
+
 def wide_literals(vm, directory):
     # read-s1 changes representation at 16 characters. Check each byte
     # independently when the decimal and hex spellings cross that edge.
@@ -421,6 +446,7 @@ def main(directory):
     shared_returns(vm, directory)
     crossing_branches(vm, directory)
     string_buckets(vm, directory)
+    primitive_names(vm, directory)
     wide_literals(vm, directory)
     frame_tests(vm, directory)
     frame_arithmetic(vm, directory)

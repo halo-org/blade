@@ -202,6 +202,45 @@ def check_tags(vm, temp):
     errors(vm, source, {'invalid syntax': [r'"\x"', r'"\x0"', r'"\xfg"', r'"\xG1"']})
 
 
+def check_primitive_arities(vm, temp):
+    # This inventory is independent of the VM's opcode order. A literal
+    # call is checked while compiling, even in an untaken branch. Passing
+    # the same primitive as a value defers the check until dispatch.
+    names = (
+        'gc',
+        'car cdr null? pair? number? symbol? bytes? vector? vector make-bytes '
+        'length read-file argv print read emit-byte not bytes-len read-all-from-bytes '
+        'error symbol->bytes vector-len symbol-slot read-s1',
+        '+ - * / % < = cons vector-ref bytes-ref write-file > <= >= set-car! '
+        'set-cdr! bytes-eq? eq? == assq',
+        'vector-set! bytes-set! bytes-slice bytes-copy!',
+        'store-le!',
+    )
+    source = temp / 'arity.lisp'
+    check = program_checker(vm, source)
+    for arity, group in enumerate(names):
+        for name in group.split():
+            call = f'({name}{" nil" * arity})'
+            check(f'(if #f {call} (print 42))', '42\n')
+            for n in (arity - 1, arity + 1):
+                if n < 0:
+                    continue
+                args = ' nil' * n
+                for program in (f'(if #f ({name}{args}) (print 42))',
+                                f'((if #t {name} #f){args})'):
+                    source.write_text(program)
+                    result = checked(vm, source, status=1, error=b'lisp0: wrong arity\n')
+                    assert not result.stdout, program
+
+    # Aliases reset the opcode sequence. Check their results and the
+    # first primitive after the aliases through first-class calls.
+    check('''(let ((same eq?) (equal ==) (size vector-len)
+                   (copy bytes-copy!) (put store-le!) (out (make-bytes 4)))
+               (print (same (size (vector 3)) 3))
+               (print (equal (copy out 0 "ab") 2))
+               (print (put out 2 0x6463 2)) (print out))''', '#t\n#t\n4\nabcd\n')
+
+
 def check_tail_frames(vm, temp):
     # Grow a one-argument frame over the source, then shrink it to just
     # the closure. At arity 255 the move must copy 256 full-width words.
@@ -539,6 +578,7 @@ def test(temp):
         read_exe(exe)
         check_programs(exe, temp)
         check_tags(exe, temp)
+        check_primitive_arities(exe, temp)
         check_tail_frames(exe, temp)
         check_read_file(exe, temp)
         extensions(exe, temp)
