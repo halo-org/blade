@@ -1063,6 +1063,46 @@ def load_windows(tmp, sources, compiler, mode):
         refuse(elf)
     image[:120] = original[:120]
 
+    # Set the load bias to an odd number of alignment units.
+    # Cross the entry offset and the edges of the header fields. The
+    # unmodified permissions and alignment pass generic ELF, not native.
+    cuts = (0, 1, 23, 24, 31, 32, 63, 64, 111, 112, 119, 120)
+    for bit, start in product(range(12, 23), cuts):
+        align = 1 << bit
+        base = 0x800000 + align
+        addr = base + start
+        struct.pack_into('<Q', image, 24, base+120)
+        struct.pack_into('<6Q', image, 72, start, addr, addr, n-start, n-start, align)
+        assert addr % align == start and addr % (2*align) != start
+        refuse(native)
+        struct.pack_into('<Q', image, 112, 2*align)
+        refuse(elf)
+        struct.pack_into('<Q', image, 112, align)
+        for flags in (4, 7):  # NX entry, writable executable load
+            struct.pack_into('<I', image, 68, flags)
+            refuse(elf)
+        image[:120] = original[:120]
+
+    # Preserve the sum of the two signed displacements, moving the call
+    # and jump targets in opposite directions by up to one stub length.
+    call, = struct.unpack_from('<i', image, 128)
+    jump, = struct.unpack_from('<i', image, table-4)
+    assert 132+call == table-28 and 152 <= table+jump < table-28
+    for size, sign in product(range(1, 29), (-1, 1)):
+        struct.pack_into('<i', image, 128, call+size*sign)
+        struct.pack_into('<i', image, table-4, jump-size*sign)
+        refuse(native)
+    struct.pack_into('<i', image, 128, call)
+    struct.pack_into('<i', image, table-4, jump)
+
+    # Place section zero across the footer, from the full header down to
+    # an empty range. None of these edits changes the mapped extent.
+    struct.pack_into('<HHH', image, 58, 64, 1, 0)
+    for offset in range(n-64, n+1):
+        struct.pack_into('<Q', image, 40, offset)
+        refuse(native)
+    image[:120] = original[:120]
+
     # Check the individual initializers, not just their total. Enumerate
     # unordered pairs and both signs. The top bit is its own inverse.
     stub = table-28
@@ -1153,7 +1193,7 @@ def independent_controls(tmp):
             result = pool.submit(layout_boundaries, directory, sources, BUILD/'compiler'/compiler, mode)
             checks.append((result, per_layout))
         windows = list(product(subjects, profiles + [('blade_rel', '--internal-release')]))
-        per_window = 120*4 + 12*31
+        per_window = 120*4 + 11*12*4 + 28*2 + 65 + 12*31
         for i, (sources, (compiler, mode)) in enumerate(windows):
             directory = tmp/f'windows-{i}'
             directory.mkdir()
@@ -1296,7 +1336,7 @@ def integrity(tmp, seed_rejections):
     total, changed = independent_controls(tmp)
     attempts += total
     rejected += changed
-    assert attempts == rejected and rejected >= 80000
+    assert attempts == rejected and rejected >= 98000
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 
 

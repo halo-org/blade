@@ -1161,6 +1161,77 @@ static void entry_windows(const char *path) {
     control(NULL);
 }
 
+/* Keep every code byte and both relative branch origins fixed in the
+   file. Set the load bias to an odd multiple of the alignment. ELF
+   still maps the entry, but cannot accept twice the alignment, an NX
+   entry or a writable executable segment. */
+static unsigned rebased, rel_pairs, section_tails;
+static void rebased_loads(const char *path) {
+    const unsigned start[] = {0,1,63,64,119,120};
+    size_t n = image.length;
+    uint8_t header[120];
+    memcpy(header,file,sizeof header);
+    for (unsigned bit = 12; bit <= 22; ++bit)
+    for (unsigned i = 0; i < sizeof start/sizeof *start; ++i) {
+        unsigned align = 1u << bit, base = 0x800000+align;
+        unsigned off = start[i];
+        Native out;
+        put_field(24,base+120,8);
+        put_field(72,off,8);
+        put_field(80,base+off,8);
+        put_field(88,base+off,8);
+        put_field(96,n-off,8);
+        put_field(104,n-off,8);
+        put_field(112,align,8);
+        check(parse(&image,file,n) && image.count == 1,path);
+        check(image.rx[0].va+120-off == image.entry && image.rx[0].off == off,path);
+        check(!audit_native(&image,&out) && !out.pc,path);
+        put_field(112,2*align,8);
+        check(!parse(&image,file,n),path);
+        put_field(112,align,8);
+        file[68] = 4;
+        check(!parse(&image,file,n),path);
+        file[68] = 7;
+        check(!parse(&image,file,n),path);
+        file[68] = 5;
+        rebased += 4;
+        rejected += 4;
+    }
+    memcpy(file,header,sizeof header);
+    check(parse(&image,file,n),path);
+    control(NULL);
+}
+
+/* A matching adjustment to the two rel32 operands preserves the net
+   displacement, not either destination. Also claim a single ELF section
+   header with every possible number of its bytes left at EOF. Neither
+   family changes the parsed load, the frame directory or the footer. */
+static void relocation_pairs(const char *path, size_t table) {
+    uint32_t call = le(file+128,4), jump = le(file+table-4,4);
+    Native out;
+    for (int delta = -28; delta <= 28; ++delta) if (delta) {
+        put_field(128,call+delta,4);
+        put_field(table-4,jump-delta,4);
+        check(!audit_native(&image,&out) && !out.pc,path);
+        ++rel_pairs;
+        ++rejected;
+    }
+    put_field(128,call,4);
+    put_field(table-4,jump,4);
+    control(NULL);
+    put_field(58,64,2);
+    put_field(60,1,2);
+    for (unsigned left = 0; left <= 64; ++left) {
+        put_field(40,image.length-left,8);
+        check(!audit_native(&image,&out) && !out.pc,path);
+        ++section_tails;
+        ++rejected;
+    }
+    put_field(40,0,8);
+    put_field(58,0,4);
+    control(NULL);
+}
+
 int main(int argc, char **argv) {
     check(argc >= 44,"expected directory or -, compilers, examples, CT cases and benchmarks");
     if (strcmp(argv[1],"-")) directory = argv[1];
@@ -1181,6 +1252,8 @@ int main(int argc, char **argv) {
         layout_boundaries(argv[i],table);
         balanced_fuel(argv[i],table-28);
         entry_windows(argv[i]);
+        rebased_loads(argv[i]);
+        relocation_pairs(argv[i],table);
         profile_contracts(argv[i],table,&out,i <= 3);
         if (i == 2) compiler(table);
         if (i == 4) compact(table,out.peak);
@@ -1210,7 +1283,11 @@ int main(int argc, char **argv) {
     check(layout_checks == 542*images && shifted_loads == 6*images,"layout fields");
     check(layout_cuts == 18*images && rejected >= 60000,"layout coverage");
     check(fuel_pairs == 372*images && load_windows == 24*images,"load and fuel coverage");
-    check(rejected >= 130000,"native rejection total");
+    check(rebased == 6*11*4*images,"rebased load coverage");
+    check(rel_pairs == 56*images && section_tails == 65*images,"relative and section fields");
+    check(rejected >= 160000,"native rejection total");
+    printf("rebased_loads=%u relocation_pairs=%u section_tails=%u%c",
+           rebased,rel_pairs,section_tails,10);
     printf("balanced_fuel=%u load_windows=%u\n",fuel_pairs,load_windows);
     printf("layout_fields=%u shifted_loads=%u layout_cuts=%u\n",
            layout_checks,shifted_loads,layout_cuts);
