@@ -292,6 +292,25 @@ static void fork_join(uint32_t x, uint32_t y, uint32_t z) {
     returns(sum * (z ^ product) + (product - sum), lines / 10);
 }
 
+/* Read a product twice, then overwrite its register before the last
+   addition. Keep both the original and overwritten values observable. */
+static void replace_product(uint32_t x, uint32_t y, uint32_t z) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 10; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 1 + i / 7 % 6) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r%u %u\nmov r%u %u\nmul r%u r%u\nmov r0 %u\nxor r0 r%u\n"
+                         "sub r%u r%u\nmov r%u %u\nmul r0 r%u\nadd r0 r%u\nret\n",
+                         a, x, b, y, a, b, z, a, b, a, a, z, b, a);
+        check(n > 0 && (size_t)n < sizeof source - pos, "replace IR overflow");
+        pos += (size_t)n;
+        want += 2 * (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + 5 + 2 * 4 + 3 * 3 + 1;
+    }
+    exercise(want);
+    uint64_t product = (uint64_t)x * y;
+    returns((z ^ product) * (y - product) + z, lines / 10);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -384,5 +403,9 @@ int main(int argc, char **argv) {
     fork_join(0, UINT32_MAX, 1);
     fork_join(UINT32_MAX, UINT32_MAX, UINT32_MAX);
     fork_join(UINT32_C(1) << 31, INT32_MAX, 65537);
+    replace_product(0, UINT32_MAX, 1);
+    replace_product(UINT32_MAX, 1, 0);
+    replace_product(UINT32_MAX, UINT32_MAX, UINT32_MAX);
+    replace_product(65537, UINT32_C(1) << 31, INT32_MAX);
     finish_cases();
 }

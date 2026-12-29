@@ -269,6 +269,29 @@ static void alternating(unsigned n, unsigned parity) {
     finish_trace();
 }
 
+/* Remove each of four key bands in turn, keeping the other three
+   live. Probe every key before filling the hole in reverse order. */
+static void bands(unsigned n, unsigned first) {
+    words = used = 0;
+    root = alloc_node();
+    for (unsigned i = n; i; --i) command(add, edge(i - 1), 0);
+    for (unsigned round = 0; round < 4; ++round) {
+        unsigned band = (first + round) % 4, left = n;
+        for (unsigned i = band; i < n; i += 4) {
+            command(drop, edge(i), edge(i));
+            command(drop, edge(i), 0);
+            --left;
+        }
+        int height = 0;
+        check(validate(root, 0, UINT64_C(1) << 32, 1, &height) == left, "band deletion");
+        for (unsigned i = 0; i < n; ++i) command(probe, edge(i), i % 4 == band ? 0 : edge(i));
+        for (unsigned i = n; i; --i)
+            if ((i - 1) % 4 == band) command(add, edge(i - 1), 0);
+    }
+    for (unsigned i = 0; i < n; ++i) command(drop, edge(i), edge(i));
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -318,5 +341,7 @@ int main(int argc, char **argv) {
         alternating(n, 0);
         alternating(n, 1);
     }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i)
+        for (unsigned first = 0; first < 4; ++first) bands(domains[i], first);
     finish_cases();
 }
