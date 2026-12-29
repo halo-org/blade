@@ -971,6 +971,68 @@ def frame_aliases(tmp, sources, compiler, mode):
     return frames*(frames-1), rejected
 
 
+def layout_boundaries(tmp, sources, compiler, mode):
+    # Check distinct origins for the entry CALL, the stub JMP and frame
+    # offsets. A canonical native file has no ELF section table.
+    path, original, table, _, line = native_fixture(tmp, sources, compiler, mode)
+    end, stub = len(original), table-28
+    image = bytearray(original)
+    assert 132 + struct.unpack_from('<i', image, 128)[0] == stub
+    assert struct.unpack_from('<Q', image, 40)[0] == 0
+    assert struct.unpack_from('<HHH', image, 58) == (0, 0, 0)
+    rejected = 0
+
+    def refuse(data, reason=b'offset=0 rejected native-structure\n'):
+        nonlocal rejected
+        result = checked(AUDIT, '/dev/stdin', '--native', data=data, status=1)
+        assert result.stdout == reason, (sources, mode, result.stdout)
+        rejected += 1
+
+    for region in (range(120), range(stub, table+16), range(end-16, end+1)):
+        for target in region:
+            for offset, origin in ((128, 132), (table-4, table), (table, 0)):
+                if offset == 128 and target == stub:
+                    continue
+                struct.pack_into('<i', image, offset, target-origin)
+                refuse(image)
+                image[offset:offset+4] = original[offset:offset+4]
+            # Section header zero followed by a second header. The
+            # native ABI rejects these fields regardless of file extent.
+            struct.pack_into('<Q', image, 40, target)
+            struct.pack_into('<HHH', image, 58, 64, 2, 0)
+            refuse(image)
+            image[40:48], image[58:64] = original[40:48], original[58:64]
+
+    # An extra section table outside PT_LOAD must not turn bytes of the
+    # headers, code or frame directory into an ELF64 symbol table. Keep
+    # the entire original load extent, including its footer, in place.
+    sections = (end+7) & ~7
+    extended = image + bytearray(sections-end + 3*64)
+    struct.pack_into('<Q', extended, 40, sections)
+    struct.pack_into('<HHH', extended, 58, 64, 3, 0)
+    struct.pack_into('<IIQQQQIIQQ', extended, sections+64, 0, 3, 0, 0, 0, 1, 0, 0, 1, 0)
+    for offset in (0, 64, 120, stub, table, end-24):
+        struct.pack_into('<IIQQQQIIQQ', extended, sections+128,
+                         0, 2, 0, 0, offset, 24, 1, 1, 8, 24)
+        refuse(extended)
+
+    for shift in range(3):
+        alignment = 4096 << shift
+        address = 0x400000 + alignment
+        struct.pack_into('<Q', image, 24, address+120)
+        struct.pack_into('<QQ', image, 80, address, address)
+        struct.pack_into('<Q', image, 112, alignment)
+        refuse(image)
+        struct.pack_into('<Q', image, 112, alignment+1)
+        refuse(image, b'rejected elf\n')
+        image[:120] = original[:120]
+    for cut in (63, 64, 119, 120, 127, 128, 131, 132, stub-1, stub,
+                table-4, table-1, table, table+7, table+15, end-9, end-8, end-1):
+        refuse(original[:cut], b'rejected elf\n')
+    assert image == original and audit(path, '--native') == [line]
+    return rejected
+
+
 def native_pairs(tmp, sources, compiler, mode):
     # The canonical single segment, bootstrap entry and frame directory
     # are checked independently of the code. Toggle neighbouring bits in
@@ -1028,6 +1090,14 @@ def independent_controls(tmp):
             directory.mkdir()
             result = pool.submit(native_pairs, directory, sources, BUILD/'compiler'/compiler, mode)
             checks.append((result, (152+28+16)*8))
+        subjects = samples + directories + [[codegen/'constants.blade'], [codegen/'copy_edges.blade']]
+        layouts = list(product(subjects, profiles))
+        per_layout = 4*(120+44+17)-1 + 6 + 6 + 18
+        for i, (sources, (compiler, mode)) in enumerate(layouts):
+            directory = tmp/f'layout-{i}'
+            directory.mkdir()
+            result = pool.submit(layout_boundaries, directory, sources, BUILD/'compiler'/compiler, mode)
+            checks.append((result, per_layout))
         aliases = []
         for i, (sources, (compiler, mode)) in enumerate(product(directories, profiles)):
             directory = tmp/f'frame-aliases-{i}'
@@ -1045,6 +1115,7 @@ def independent_controls(tmp):
             attempts += expected
             rejected += count
             changes += count
+    print(f'layout_images={len(layouts)} layout_rejected={len(layouts)*per_layout}')
     print(f'frame_alias_images={len(aliases)} frame_start_aliases={changes}')
     print(f'native_pair_images={len(products)} pair_rejections={len(products)*196*8}')
     return attempts, rejected
@@ -1163,7 +1234,7 @@ def integrity(tmp, seed_rejections):
     total, changed = independent_controls(tmp)
     attempts += total
     rejected += changed
-    assert attempts == rejected and rejected >= 45000
+    assert attempts == rejected and rejected >= 60000
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 
 

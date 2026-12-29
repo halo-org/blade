@@ -1042,6 +1042,63 @@ static void compact(size_t table, uint64_t peak) {
 #undef BODY
 }
 
+/* The startup call must reach the stub, the stub's jump must reach a
+   function and the first frame must start after the runtime. Exercise
+   their distinct origins at every byte of the two headers, stub, first
+   directory row and footer. No edited image is executed. */
+static unsigned layout_checks, shifted_loads, layout_cuts;
+static void put_field(size_t at, uint64_t value, unsigned width) {
+    for (unsigned i = 0; i < width; ++i) file[at+i] = value >> (8*i);
+}
+static void layout_boundaries(const char *path, size_t table) {
+    Native out;
+    size_t n = image.length, stub = table-28;
+    const size_t start[] = {0,stub,n-16}, end[] = {120,table+16,n+1};
+    const size_t field[] = {128,table-4,table}, origin[] = {132,table,0};
+    unsigned before = layout_checks;
+    check(table+16 <= n-16 && le(file+128,4)+132 == stub,path);
+    for (unsigned i = 0; i < 3; ++i) {
+        uint64_t saved = le(file+field[i],4);
+        for (unsigned region = 0; region < 3; ++region) {
+            for (size_t pos = start[region]; pos < end[region]; ++pos) {
+                if (!i && pos == stub) continue;
+                put_field(field[i],pos-origin[i],4);
+                check(!audit_native(&image,&out),path);
+                ++layout_checks;
+            }
+        }
+        put_field(field[i],saved,4);
+    }
+    check(layout_checks-before == 3*(120+44+17)-1,path);
+    rejected += layout_checks-before;
+    /* Preserve the entry's segment-relative offset across a page move.
+       A valid generic mapping must still fail the fixed-address ABI. */
+    uint8_t header[120];
+    memcpy(header,file,sizeof header);
+    for (unsigned shift = 0; shift < 3; ++shift) {
+        uint64_t va = UINT64_C(0x400000) + (UINT64_C(4096) << shift);
+        put_field(24,va+120,8);
+        put_field(80,va,8);
+        put_field(88,va,8);
+        put_field(112,4096u << shift,8);
+        check(parse(&image,file,n) && !audit_native(&image,&out),path);
+        ++shifted_loads;
+        put_field(112,(4096u << shift)+1,8);
+        check(!parse(&image,file,n),path);
+        ++shifted_loads;
+        rejected += 2;
+    }
+    memcpy(file,header,sizeof header);
+    const size_t cuts[] = {63,64,119,120,127,128,131,132,stub-1,stub,
+                           table-4,table-1,table,table+7,table+15,n-9,n-8,n-1};
+    for (unsigned i = 0; i < sizeof cuts/sizeof *cuts; ++i) {
+        check(!parse(&image,file,cuts[i]),path);
+        ++layout_cuts;
+    }
+    check(parse(&image,file,n),path);
+    control(NULL);
+}
+
 int main(int argc, char **argv) {
     check(argc >= 44,"expected directory or -, compilers, examples, CT cases and benchmarks");
     if (strcmp(argv[1],"-")) directory = argv[1];
@@ -1059,6 +1116,7 @@ int main(int argc, char **argv) {
         check(out.frames && out.compact && out.peak,argv[i]);
         if (i <= 3) check(out.frames > 1000 && out.instructions > 100000,"full compiler");
         size_t table = n-16-16*out.frames;
+        layout_boundaries(argv[i],table);
         profile_contracts(argv[i],table,&out,i <= 3);
         if (i == 2) compiler(table);
         if (i == 4) compact(table,out.peak);
@@ -1084,6 +1142,11 @@ int main(int argc, char **argv) {
     check(package_prefixes > 200000,"package short reads");
     check(rejected >= 30000+aliases && directory_rejected >= 20000 && reordered,"directory fields");
     check(aliases >= 15000 && rejected >= 45000,"frame start aliases");
+    unsigned images = argc-2;
+    check(layout_checks == 542*images && shifted_loads == 6*images,"layout fields");
+    check(layout_cuts == 18*images && rejected >= 60000,"layout coverage");
+    printf("layout_fields=%u shifted_loads=%u layout_cuts=%u\n",
+           layout_checks,shifted_loads,layout_cuts);
     printf("frame_start_aliases=%u\n",aliases);
     printf("directory_rejected=%u reordered_frames=%u\n",directory_rejected,reordered);
     printf("package_images=%u package_rows=%u package_transfers=%u package_prefixes=%u\n",

@@ -71,7 +71,7 @@ COMPILER := $(BUILD)/compiler
 native-images: native-compiler
 endif
 NATIVE := native_test.c native.c image.c digest.c
-SAMPLES := specialize meter json status
+SAMPLES := specialize meter json status meter-dev meter-tuned status-dev status-tuned
 PKG := ../../examples/signed_pkg
 PKG_IMAGES := $(foreach app,linux replay,$(addprefix $(BUILD)/pkg-$(app)-,dev.elf build.elf tuned.elf))
 PROFILES := constants copy_edges counted_loops index_guards register_homes
@@ -97,10 +97,14 @@ native-compiler: | $(BUILD)
 
 native-images: | $(BUILD)
 	$(COMPILER)/blade_rel build --nonfunc ../runner/fixtures/specialize.blade -o $(BUILD)/specialize.elf
-	$(COMPILER)/blade_rel build --nonfunc ../../examples/meter/*.blade -o $(BUILD)/meter.elf
 	$(COMPILER)/blade_rel build --nonfunc $(STD) ../blade/stdlib/std_json.blade -o $(BUILD)/json.elf
-	$(COMPILER)/blade_rel build --nonfunc $(STD) $(APP)/page.blade $(APP)/status.blade \
-	    $(APP)/driver.blade $(APP)/replay.blade -o $(BUILD)/status.elf
+	@set -e; example() { dest=$(BUILD)/$$1; shift; \
+	    $(COMPILER)/blade1 --internal-dev "$$@" -o $$dest-dev.elf; \
+	    $(COMPILER)/blade_rel build "$$@" -o $$dest.elf; \
+	    $(COMPILER)/blade_rel --internal-release "$$@" -o $$dest-tuned.elf; }; \
+	example meter --nonfunc ../../examples/meter/*.blade; \
+	example status --nonfunc $(STD) $(APP)/page.blade $(APP)/status.blade \
+	    $(APP)/driver.blade $(APP)/replay.blade
 	@set -e; for app in linux replay; do \
 	    set -- --nonfunc $(STD) $(PKG)/$$app.blade $(PKG)/logic.blade $(PKG)/service.blade; \
 	    $(COMPILER)/blade1 --internal-dev "$$@" -o $(BUILD)/pkg-$$app-dev.elf; \
