@@ -1274,3 +1274,61 @@ for (const [name, op, evaluate] of [
 }
 assert.deepEqual([scheduled, scheduleTraps, scheduleFaults, scheduleRejects], [2480, 80, 16, 24]);
 console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRejects}));
+
+// The last use of n precedes the first write to value. Reuse parameter 1
+// for that tee, and drop only the result of the unused remainder. Its load
+// can alias the store, and either operand or the arithmetic itself can trap.
+{
+    const {host, memory, run, bytes} = portable(fixture('slots.blade'), 'slots', false, true);
+    assert(bytes <= 94, 'reused parameter and discarded remainder need no local group');
+    const mem = Buffer.from(memory.buffer);
+    let returns = 0, early = 0, late = 0;
+    for (const [p, out] of [[5, 97], [17, 17], [31, 35], [31, 33], [131064, 131068]]) {
+        for (const word of edges) for (const n of edges) for (const next of [0, 1, 0x80000000]) {
+            const input = wire(p, n, out, 8, out, 4, word, next);
+            mem.fill(0xa5);
+            wire(word, next).copy(mem, p);
+            const expected = Buffer.from(mem);
+            const value = n ? Math.floor(word / n) : 0;
+            if (n) expected.writeUInt32LE(value, out);
+            if (!n || !expected.readUInt32LE(p + 4)) {
+                compare(host, input, Buffer.alloc(0), 65);
+                assert.throws(() => run(p, n, out), WebAssembly.RuntimeError);
+                if (n) ++late; else ++early;
+            } else {
+                const answer = value < 32 ? 32 - value : value ^ 17;
+                compare(host, input, wire(answer, value));
+                assert.equal(run(p, n, out) >>> 0, answer >>> 0);
+                ++returns;
+            }
+            assert.deepEqual(mem, expected, 'memory at remainder or return');
+        }
+    }
+    for (const [p, out] of [[mem.length - 3, 5], [5, mem.length - 3], [mem.length - 4, 5]]) {
+        mem.fill(0x5a);
+        const expected = Buffer.from(mem);
+        if (p === mem.length - 4) expected.writeUInt32LE(0x5a5a5a5a / 2, out);
+        assert.throws(() => run(p, 2, out), WebAssembly.RuntimeError);
+        assert.deepEqual(mem, expected, 'fault before or after store');
+    }
+    assert.deepEqual([returns, early, late], [472, 120, 368]);
+    const path = join(dir, 'slots.wasm');
+    const malformed = join(dir, 'slots-control.wasm');
+    execFileSync(validator, [path]);
+    const hex = readFileSync(path).toString('hex');
+    for (const [before, after] of [
+        ['220136', '220336'], // removed tee destination
+        ['220136', '210136'], // consume the store operand
+        ['701a2001', '701a2003'], // read a removed local
+        ['701a2001', '706b2001'], // binary operation instead of drop
+        ['701a2001', '70452001'], // leave an extra value on the stack
+    ]) {
+        assert.equal(hex.split(before).length, 2, before);
+        const blob = Buffer.from(hex.replace(before, after), 'hex');
+        assert.equal(WebAssembly.validate(blob), false, after);
+        writeFileSync(malformed, blob);
+        assert.equal(spawnSync(validator, [malformed]).status, 1, after);
+    }
+    console.log(JSON.stringify({slot_returns: returns, slot_early_traps: early,
+        slot_late_traps: late, slot_faults: 3, slot_rejections: 5}));
+}
