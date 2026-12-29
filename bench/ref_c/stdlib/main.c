@@ -297,5 +297,7 @@ int main(void) {
     bench_ticketmoves();
     bench_runpairs();
     bench_lineitems();
+    bench_sweepends();
+    bench_livekeys();
     return fflush(stdout) != 0;
 }

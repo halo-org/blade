@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,777 workloads in both Blade Dev and Release,
+The first command checks 1,809 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -163,6 +163,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [ticketmoves](ticketmoves.blade) | Ticket order, inversions and maximum advance under tied deadlines |
 | [runpairs](runpairs.blade) | Run-length pairs across byte ring wraparound, partial runs and full capacity |
 | [lineitems](lineitems.blade) | Tab-separated quantities and signed prices, credits and invoice totals beyond 32 bits |
+| [sweepends](sweepends.blade) | Peak interval overlap, time at the peak, covered ticks and contiguous busy periods |
+| [livekeys](livekeys.blade) | Sliding key frequencies, final-copy eviction and peak distinct counts |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -659,6 +661,18 @@ Each invoice ends with its total on a separate line. A negative price
 marks a credit. The reader multiplies the quantities by the signed
 prices and compares their sum with the final line. C writes the lines
 with `snprintf` and reads the fields with `strtoimax`.
+
+Intervals include their start tick and exclude their end tick. Blade
+sorts endpoints with ends before starts at each tick. Touching
+intervals belong to the same busy period. C sums a difference array
+one tick at a time. Both record the first peak and total time at the
+peak, even when it recurs in different periods.
+
+The frequency window holds the last 1, 7, 16 or 31 observations. Blade
+uses a ring for arrival order and deletes a map entry only when the
+last copy leaves. C indexes a frequency array by key. Each of the 96
+updates contributes the new key, its multiplicity and the number of
+distinct keys to the checksum.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

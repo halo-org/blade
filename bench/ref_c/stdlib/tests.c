@@ -72,6 +72,8 @@
 #include "ticketmoves.h"
 #include "runpairs.h"
 #include "lineitems.h"
+#include "sweepends.h"
+#include "livekeys.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1230,6 +1232,20 @@ static void lineitems_cases(void) {
           "positive total beyond 32 bits");
 }
 
+static void sweepends_cases(void) {
+    check(sweepends_sample(1, 0, 3, 1) == UINT64_C(0xe896161907864c1c),
+          "three separated unit intervals");
+    check(sweepends_sample(1, 63, 63, 64) == UINT64_C(0x4fda83c01329e471),
+          "overlapping intervals through the last tick");
+}
+
+static void livekeys_cases(void) {
+    check(livekeys_sample(1, 0, 1, 3) == UINT64_C(0x86e15602c6669806),
+          "each new key expires the preceding observation");
+    check(livekeys_sample(1, 63, 31, 64) == UINT64_C(0xdb2d04dfcf05c207),
+          "repeated keys survive a window shift");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1319,4 +1335,6 @@ void test_kernels(void) {
     ticketmoves_cases();
     runpairs_cases();
     lineitems_cases();
+    sweepends_cases();
+    livekeys_cases();
 }
