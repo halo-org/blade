@@ -129,7 +129,7 @@ def boundary_operands():
 
 
 def displacement_bytes():
-    # Complete the disp8 space for full-word loads and low-byte stores.
+    # Complete the disp8 space for word and byte moves in both directions.
     # This pairs every possible ModRM r/m and reg field with every disp8,
     # including SIB bases and the low-byte registers that require REX.
     covered = {-128, -127, -1, 0, 1, 126, 127, -2, 2, -125, 125}
@@ -139,10 +139,30 @@ def displacement_bytes():
         for j, base in enumerate(REGS):
             mem = f'[{base}{disp:+}]'
             for i, reg in enumerate(REGS):
-                load = f'mov {reg},{mem}'
-                yield load, load
+                for pair in (f'{reg},{mem}', f'{mem},{reg}'):
+                    yield f'mov {pair}', f'mov {pair}'
+                yield f'movb {reg},{mem}', f'movzx {reg},byte ptr {mem}'
                 rex = 'rex ' if i < 4 and j < 8 else ''
                 yield f'movb {mem},{reg}', f'{rex}mov {mem},{LOW[i]}'
+
+
+def signed_words():
+    # Vary every byte of a disp32 against a nonzero background. Pass that
+    # same signed word through the immediate encoder in a different radix.
+    # Rotate the other register so the REX.B and REX.R bits vary separately.
+    for shift in range(0, 32, 8):
+        for byte in range(256):
+            bits = (0xa5c37f80 & ~(255 << shift)) | byte << shift
+            word = int.from_bytes(bits.to_bytes(4, 'little'), 'little', signed=True)
+            for index, base in enumerate(REGS):
+                reg = REGS[(byte + index + shift // 8) % 16]
+                op = ALU[(byte + index + shift) % len(ALU)]
+                seed, gas = f'[{base}{word:+#x}]', f'[{base}{word:+}]'
+                yield f'{op} {seed},{reg}', f'{op} {gas},{reg}'
+                yield f'{op} {reg},{seed}', f'{op} {reg},{gas}'
+                # Use TEST for RAX. GAS shortens other wide ALU operations.
+                immediate = 'test' if reg == 'rax' else op
+                yield f'{immediate} {reg},{word}', f'{immediate} {reg},{word:#x}'
 
 
 def immediate_bytes():
@@ -203,6 +223,26 @@ def crossing_chains():
         for i in range(256):
             line = f'call back_{(i * 31 + j) % 256}'
             yield line, line
+
+
+def nested_chains():
+    # A block refers both to its enclosing labels and to the next inner
+    # pair. Resolve the pending ends inside out across several 64 KiB gaps.
+    for i in range(48):
+        yield f':left_{i} call right_{i}', f'left_{i}: call right_{i}'
+        for j, reg in enumerate(REGS):
+            target = f'right_{(i + j) % 48}'
+            yield f'lea {reg},{target}', f'lea {reg},[rip+{target}]'
+            yield f'jb {target}', f'{{disp32}} jb {target}'
+        if i % 8 == 7:
+            gap = 65536 + i - 24
+            yield '"' + 'v' * gap + '"', f'.fill {gap}, 1, 118'
+    for i in reversed(range(48)):
+        yield f':right_{i} call left_{i}', f'right_{i}: call left_{i}'
+        for j, reg in enumerate(REGS):
+            target = f'left_{(i + j) % 48}' if j % 2 else f'right_{(i + j + 1) % 48}'
+            yield f'lea {reg},{target}', f'lea {reg},[rip+{target}]'
+            yield f'jge {target}', f'{{disp32}} jge {target}'
 
 
 def branches():
@@ -323,16 +363,21 @@ def differential(asm):
     edges = cross_independent(asm, boundary_operands())
     assert edges == 73728, edges
     disp8 = cross_independent(asm, displacement_bytes())
-    assert disp8 == 125440, disp8
+    assert disp8 == 250880, disp8
+    words = cross_independent(asm, signed_words())
+    assert words == 49152, words
     immediates = cross_independent(asm, immediate_bytes())
     assert immediates == 125580, immediates
     fixups = cross_check(asm, branches()) + cross_check(asm, interleaved())
     assert fixups == 2899, fixups
     chains = cross_check(asm, crossing_chains())
     assert chains == 4871, chains
+    nested = cross_check(asm, nested_chains())
+    assert nested == 3174, nested
     unsupported, malformed = rejected(asm)
-    print(f'GNU as: exact seed match, {len(batch) + 6 + extra + edges + disp8 + immediates} instructions, '
-          f'{fixups + chains} branch, data and RIP-relative lines, '
+    total = len(batch) + 6 + extra + edges + disp8 + words + immediates
+    print(f'GNU as: exact seed match, {total} instructions, '
+          f'{fixups + chains + nested} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
 
 
