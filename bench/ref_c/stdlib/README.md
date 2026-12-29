@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 2,065 workloads in both Blade Dev and Release,
+The first command checks 2,161 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -181,6 +181,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [skyline](skyline.blade) | Largest rectangle under a skyline with equal bars and tied maxima |
 | [minkeys](minkeys.blade) | Least cyclic rotations of binary keys with repeated prefixes |
 | [borders](borders.blade) | Matching prefixes and suffixes in periodic and damaged byte strings |
+| [rises](rises.blade) | Longest strictly increasing subsequences with repeated values |
+| [catchment](catchment.blade) | Water retained by a height profile, including tied spill heights |
+| [triads](triads.blade) | Vertex degrees and triangles in undirected graphs |
+| [islands](islands.blade) | Connected components in binary grids with four-way adjacency |
+| [mirrors](mirrors.blade) | Overlapping palindromes in byte strings, grouped by start |
+| [alltokens](alltokens.blade) | Shortest windows containing all required token types |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -782,6 +788,33 @@ input repeats a short pattern. Two of every three seeds flip one high
 bit. Blade compares overlapping prefix and suffix windows directly.
 C follows links from each prefix to its longest border. Both record
 all border lengths in descending order and their count.
+
+The increasing-subsequence rows record the longest strictly increasing
+subsequence ending at each position and mark every position that sets
+a new record. Blade keeps the smallest possible final value for each
+length and uses binary search to update it. C checks all earlier
+positions with smaller values. Equal values cannot extend a sequence.
+
+The catchment rows measure how much water a height profile can hold.
+Blade compares the tallest bars to the left and right of each cell.
+C fills one level at a time between the outermost bars at that height.
+The checksum covers the profile, wet positions, volume, greatest depth
+and number of wet cells.
+
+The graph rows count triangles through each vertex and in the whole
+graph. Blade intersects the neighbor sets at both ends of each edge.
+C visits each triple once. The grid rows group land cells connected by
+horizontal or vertical steps. Blade expands each component with bit
+shifts that exclude row wrap. C uses a queue. Both record each component
+mask and size in order of the first cell in row-major order.
+
+The palindrome rows include all matching spans of at least two bytes.
+Blade compares windows against the reversed string. C expands outward
+from each center. Both record the count and longest length at every
+start. The token rows record the shortest suffix of each prefix that
+contains every required token, or zero if none exists. Blade searches
+backwards for each token. C tracks frequencies in a sliding window. An
+extra token counts toward window length but need not occur.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

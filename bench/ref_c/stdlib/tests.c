@@ -90,6 +90,12 @@
 #include "skyline.h"
 #include "minkeys.h"
 #include "borders.h"
+#include "rises.h"
+#include "catchment.h"
+#include "triads.h"
+#include "islands.h"
+#include "mirrors.h"
+#include "alltokens.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1374,6 +1380,48 @@ static void borders_cases(void) {
           "no proper border");
 }
 
+static void rises_cases(void) {
+    check(rises_sample(1, 8, 64, 1) == UINT64_C(0xc7fe54a6c002d4b3),
+          "equal values cannot extend a subsequence");
+    check(rises_sample(1, 19, 43, 257) == UINT64_C(0x2601c4c20243e449),
+          "wide score range");
+}
+
+static void catchment_cases(void) {
+    check(catchment_sample(1, 31, 64, 1) == UINT64_C(0xcb8becfd4e4b0d91),
+          "flat surface");
+    check(catchment_sample(1, 5, 63, 7) == UINT64_C(0x95167e2f64ebd27e),
+          "multiple basins");
+}
+
+static void triads_cases(void) {
+    check(triads_sample(1, 42, 31, 0) == UINT64_C(0xf86a8c8241e18e99),
+          "no edges");
+    check(triads_sample(1, 0, 31, 17) == UINT64_C(0x4921a119ac8858a1),
+          "complete graph");
+}
+
+static void islands_cases(void) {
+    check(islands_sample(1, 0, 8, 16) == UINT64_C(0xa3beb44dde664c8c),
+          "single full-width island");
+    check(islands_sample(1, 7, 8, 0) == UINT64_C(0x08a97b0004e7feab),
+          "no land");
+}
+
+static void mirrors_cases(void) {
+    check(mirrors_sample(1, 12, 48, 1) == UINT64_C(0x568bc3ccc4dfc4d2),
+          "all spans match");
+    check(mirrors_sample(1, 51, 33, 256) == UINT64_C(0x40a4a35864345e90),
+          "wrapping byte values");
+}
+
+static void alltokens_cases(void) {
+    check(alltokens_sample(1, 3, 4, 8) == UINT64_C(0xd38f5326074c82ef),
+          "too few tokens");
+    check(alltokens_sample(1, 41, 64, 7) == UINT64_C(0x94e48ca895c0dc81),
+          "repeated tokens");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1481,4 +1529,10 @@ void test_kernels(void) {
     skyline_cases();
     minkeys_cases();
     borders_cases();
+    rises_cases();
+    catchment_cases();
+    triads_cases();
+    islands_cases();
+    mirrors_cases();
+    alltokens_cases();
 }

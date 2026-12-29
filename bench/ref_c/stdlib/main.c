@@ -315,5 +315,11 @@ int main(void) {
     bench_skyline();
     bench_minkeys();
     bench_borders();
+    bench_rises();
+    bench_catchment();
+    bench_triads();
+    bench_islands();
+    bench_mirrors();
+    bench_alltokens();
     return fflush(stdout) != 0;
 }
