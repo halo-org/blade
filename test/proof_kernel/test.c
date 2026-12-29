@@ -2071,6 +2071,165 @@ static void check_projection_order(void) {
     printf("projection_orders=%zu projection_order_rejected=%zu\n",valid,negatives-before);
 }
 
+/* Split u into complementary masks. Subtracting both pieces from 2u
+   leaves u. At every cut, the shifted-out bit equals the sum of the two
+   borrows, so the only possible carry tuples are 000, 011 and 101. */
+static void check_split_borrows(void) {
+    size_t before=negatives, valid=0;
+    for (unsigned lo=0; lo<64; ++lo)
+    for (unsigned hi=lo; hi<64; ++hi)
+    for (unsigned reverse=0; reverse<2; ++reverse) {
+        uint64_t mask=(UINT64_MAX<<lo) & (UINT64_MAX>>(63-hi));
+        if (reverse) mask=~mask;
+        Goal g={.words=12,.atoms=1,.goal={1,0},.atom={ATOM(WORD_EQ,11,4)},
+            .word={VAR(0),VAR(1),WORD(XOR,0,1),WORD(AND,0,1),WORD(OR,2,3),
+                   {.op=CONST,.constant=mask},{.op=CONST,.constant=~mask},
+                   WORD(AND,4,5),WORD(AND,4,6),WORD(DOUBLE,4,0),
+                   WORD(SUB,9,7),WORD(SUB,10,8)}};
+        const uint8_t p[]={BLAST,0,0x29};
+        CHECK(VERIFY(g,p)==1);
+        ++valid;
+        BAD(g,BLAST,0,0x2b); /* A shift without either borrow. */
+        BAD(g,BLAST,0,0xa9); /* Both borrows set. */
+        if (mask & (UINT64_MAX>>1)) BAD(g,BLAST,0,0x21);
+        if (~mask & (UINT64_MAX>>1)) BAD(g,BLAST,0,0x09);
+        for (unsigned k=0; k<64; ++k) {
+            uint64_t u=UINT64_C(1)<<k; /* x=y=u: omit or double-count this bit. */
+            for (unsigned j=5; j<=6; ++j) {
+                g.word[j].constant^=u;
+                CHECK(u+u-(u&g.word[5].constant)-(u&g.word[6].constant)!=u);
+                REJECT(g,p);
+                g.word[j].constant^=u;
+            }
+        }
+    }
+    CHECK(valid==4160 && negatives-before==132*valid-6);
+    printf("split_borrows=%zu split_borrow_rejected=%zu\n",valid,negatives-before);
+}
+
+/* Ten diamonds fill all 32 hypothesis and atom slots. Each fork loads
+   the same saved literal twice, proves two new units by RUP and rejoins
+   them by resolution. Vary the polarity of every join independently. */
+static void check_rup_ladder(void) {
+    size_t before=negatives, cuts=prefixes, valid=0;
+    for (unsigned stride=1; stride<=31; stride+=30)
+    for (unsigned signs=0; signs<1024; ++signs) {
+        Goal g={.atoms=MAX,.hyps=MAX};
+        uint8_t id[MAX], p[301]={HYP,0,SAVE};
+        unsigned n=3;
+        uint32_t flipped=0;
+        for (unsigned i=0; i<MAX; ++i) {
+            id[i]=(stride*i+(signs%MAX))%MAX;
+            g.atom[i].op=PROP;
+            if (i && i%3==0 && (signs & POS(i/3-1))) flipped|=POS(id[i]);
+        }
+        g.hyp[0].pos=POS(id[0]);
+        g.goal.pos=POS(id[31]);
+        for (unsigned i=1; i<MAX; i+=3) {
+            uint32_t prev=POS(id[i-1]);
+            for (unsigned j=i; j<=i+1 && j<MAX; ++j) {
+                g.hyp[j]=(Clause){POS(id[j])|(prev&flipped),prev&~flipped};
+                const uint8_t fork[]={LOAD,i-1,HYP,j,RUP,2,1,id[j]};
+                memcpy(p+n,fork,sizeof fork);
+                n+=sizeof fork;
+                if (j!=31) p[n++]=SAVE;
+            }
+            if (i==31) break;
+            uint32_t next=POS(id[i+2]);
+            g.hyp[i+2]=(Clause){next&~flipped,POS(id[i])|POS(id[i+1])|(next&flipped)};
+            const uint8_t join[]={LOAD,i,LOAD,i+1,HYP,i+2,RES,id[i+1],RES,id[i],SAVE};
+            memcpy(p+n,join,sizeof join);
+            n+=sizeof join;
+        }
+        CHECK(n==sizeof p && VERIFY(g,p)==145);
+        ++valid;
+        for (unsigned i=0; i<n; ++i) {
+            CHECK(!check_goal(&g,p,i,&arena));
+            ++prefixes;
+        }
+        for (unsigned i=3; i<n-8; i+=29) {
+            BAD_FIELDS(g,p,EDIT(p[i+1],p[i+1]+1),EDIT(p[i+10],p[i+1]+1),
+                       EDIT(p[i+7],p[i+7]^NEG),EDIT(p[i+16],p[i+16]^NEG),
+                       EDIT(p[i+19],p[i+21]),EDIT(p[i+21],p[i+19]),
+                       EDIT(p[i+25],p[i+27]),EDIT(p[i+27],p[i+25]));
+        }
+        /* Reverse one conclusion. All earlier outputs and the unaffected
+           sibling hold; the failed join and all later outputs are false. */
+        uint32_t earlier=0;
+        for (unsigned i=0; i<MAX; ++i) {
+            uint32_t bit=POS(id[i]), model=earlier^flipped;
+            if (i%3==1 && i<31) model|=POS(id[i+1]);
+            Clause row=g.hyp[i];
+            g.hyp[i]=(Clause){row.pos^bit,row.neg^bit};
+            CHECK(!holds(g.goal,model));
+            for (unsigned j=0; j<MAX; ++j) CHECK(holds(g.hyp[j],model));
+            REJECT(g,p);
+            g.hyp[i]=row;
+            earlier|=bit;
+        }
+    }
+    CHECK(valid==2048 && negatives-before==112*valid && prefixes-cuts==301*valid);
+    printf("rup_ladders=%zu rup_ladder_rejected=%zu\n",valid,negatives-before);
+}
+
+/* Project (a :: (nil ++ x)) ++ y = (a :: x) ++ y. Instantiate the
+   element and both lists in all six orders. Changing y reuses the two
+   cons nodes; the last projected root lands in the final object slot. */
+static void check_projection_binders(void) {
+    size_t before=negatives, valid=0;
+    for (unsigned x=0; x<4; ++x)
+    for (unsigned y=0; y<4; ++y) if (y!=x)
+    for (unsigned z=0; z<4; ++z) if (z!=x && z!=y)
+    for (unsigned tag=0; tag<=255; ++tag)
+    for (unsigned first=0; first<3; ++first)
+    for (unsigned second=0; second<3; ++second) if (first!=second) {
+        unsigned order[]={first,second,3-first-second};
+        unsigned arg[]={x,y,4}, actual[]={z,6-x-y-z,5};
+        Goal g={.objects=MAX,.atoms=7,.goal={POS(6),0},.atom={E(7,x),E(10,11),E(12,13)}};
+        for (unsigned i=0; i<4; ++i) g.obj[i].op=LIST;
+        g.obj[4].op=g.obj[5].op=OBJ;
+        g.obj[6].op=NIL;
+        g.obj[7]=(Object)FN(CAT,6,x);
+        g.obj[8]=(Object)FN(CAT,6,z);
+        g.obj[9].op=LIST; /* unused, but well sorted for substitutions */
+        unsigned n=10, cons=0;
+        uint8_t p[20]={DEF,0,CONG,1,CONG,2,CONG,3};
+        for (unsigned i=0; i<4; ++i) {
+            if (!i || order[i-1]!=1) {
+                cons=n;
+                g.obj[n++]=(Object)FN(CONS,arg[0]==x ? 7 : 8,arg[2]);
+                g.obj[n++]=(Object)FN(CONS,arg[0],arg[2]);
+            }
+            g.obj[n]=(Object)FN(CAT,cons,arg[1]);
+            g.obj[n+1]=(Object)FN(CAT,cons+1,arg[1]);
+            g.obj[n+2]=(Object){APP,tag,n};
+            g.obj[n+3]=(Object){APP,tag,n+1};
+            g.atom[3+i]=(Atom)E(n+2,n+3);
+            n+=4;
+            if (i==3) break;
+            unsigned j=order[i];
+            uint8_t step[]={INST,4+i,arg[j],actual[j]};
+            memcpy(p+8+4*i,step,sizeof step);
+            arg[j]=actual[j];
+        }
+        CHECK(n==MAX && VERIFY(g,p)==7);
+        ++valid;
+        for (unsigned i=8; i<20; i+=4) {
+            BAD_FIELDS(g,p,EDIT(p[i+1],p[i+1]-1),EDIT(p[i+2],p[i+3]),
+                       EDIT(p[i+3],p[i+2]),EDIT(p[i+3],9),EDIT(p[i+3],MAX));
+        }
+        for (unsigned i=3; i<=6; ++i) {
+            Object *left=&g.obj[g.atom[i].a], *right=&g.obj[g.atom[i].b];
+            Object *cat=&g.obj[right->arg], *cell=&g.obj[cat->arg];
+            BAD_FIELDS(g,p,EDIT(left->symbol,tag^128),EDIT(right->symbol,tag^1),
+                       EDIT(left->arg,right->arg),EDIT(cat->symbol,9),
+                       EDIT(cell->symbol,cell->symbol^1),EDIT(cell->arg,9));
+        }
+    }
+    CHECK(valid==36864 && negatives-before==39*valid);
+    printf("projection_binders=%zu projection_binder_rejected=%zu\n",valid,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -2143,6 +2302,9 @@ int main(int argc, char **argv) {
     check_full_width_sums();
     check_masked_pairs();
     check_projection_order();
+    check_split_borrows();
+    check_rup_ladder();
+    check_projection_binders();
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }

@@ -1012,6 +1012,57 @@ static void reserved_forms(void)
     }
 }
 
+/* Exactly 15 bytes including an imm32 after the addressing fields. A
+   further legacy prefix must not turn the last byte of the immediate
+   into the first byte of a new instruction. Only the model sees these. */
+static void immediate_limits(void)
+{
+    unsigned start = checks, before = controls;
+    for (unsigned ext = 0; ext < 4; ++ext)
+    for (unsigned mod = 0; mod < 3; ++mod)
+    for (unsigned sib = 0; sib < 256; ++sib) {
+        unsigned disp = mod == 2 || (!mod && (sib & 7) == 5) ? 4 : mod;
+        uint8_t bytes[16];
+        unsigned k = 8 - disp;
+        memset(bytes, 0x66, k);
+        bytes[k++] = 0x48 | ext;
+        bytes[k++] = 0xc7;
+        bytes[k++] = (mod << 6) | 4;
+        bytes[k++] = sib;
+        int32_t delta = disp == 4 ? DATA + 128 : disp ? -128 : 0;
+        memcpy(bytes + k, &delta, disp);
+        int32_t value = (int32_t)sib + INT32_MIN;
+        memcpy(bytes + 12, &value, 4);
+        Instruction ins;
+        assert(x86_decode(bytes + 1, 15, &ins) == STEP && ins.op == MOV);
+        assert(ins.length == 15 && ins.sib == sib + 1 && ins.bits == 64);
+        assert(ins.modrm == (mod << 6) + 5 && ins.displacement == (uint64_t)delta);
+        ++checks;
+        for (unsigned n = 0; n < 15; ++n) {
+            assert(x86_decode(bytes + 1, n, &ins) == PAGE_FAULT);
+            ++controls;
+        }
+        invalid_form(bytes, sizeof bytes);
+        if (mod == 2) {
+            reset();
+            for (unsigned j = 0; j < 16; ++j) r[j] = j + 1;
+            unsigned base = (sib & 7) + 8 * (ext & 1);
+            unsigned index = ((sib >> 3) & 7) + 4 * (ext & 2);
+            unsigned off = 128 + r[base];
+            if (index != RSP) off += r[index] << (sib >> 6);
+            int64_t stored = value;
+            memcpy(expected + off, &stored, sizeof stored);
+            one(bytes + 1, 15, MOV, x.cpu);
+        }
+        /* Change only the opcode extension, not length or SIB. */
+        for (unsigned group = 1; group < 8; ++group) {
+            bytes[k - 2] = (mod << 6) | (group << 3) | 4;
+            invalid_form(bytes + 1, 15);
+        }
+    }
+    printf("immediate_limits=%u immediate_controls=%u\n", checks-start, controls-before);
+}
+
 int main(void)
 {
     assert(x86_init(&x, BASE, sizeof mem, mem, pages, END));
@@ -1036,6 +1087,7 @@ int main(void)
     sib_matrix();
     legacy_vectors();
     reserved_forms();
+    immediate_limits();
     printf("verified_encodings=%u encoding_controls=%u\n", checks, controls);
     return 0;
 }

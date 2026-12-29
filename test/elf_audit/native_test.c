@@ -1,6 +1,6 @@
 /* Test the structural auditor on fresh images, never executing edited bytes.
    Edits preserve the parsed RX segment except for explicit length tests,
-   which resize and reparse the single segment. The CLI replays each case. */
+   which resize and reparse the single segment. The CLI replays saved cases. */
 #include "native.h"
 #include "decode.h"
 #include <stdio.h>
@@ -16,8 +16,7 @@ static void check(int ok, const char *what) {
         exit(1);
     }
 }
-static void record_rejection(const char *name, size_t length) {
-    ++rejected;
+static void save_image(const char *name, size_t length) {
     if (directory) {
         char path[1024];
         int size = snprintf(path,sizeof path,"%s/%s",directory,name);
@@ -25,6 +24,10 @@ static void record_rejection(const char *name, size_t length) {
         FILE *f = fopen(path,"wbx");
         check(f && fwrite(file,1,length,f) == length && !fclose(f),name);
     }
+}
+static void record_rejection(const char *name, size_t length) {
+    ++rejected;
+    save_image(name,length);
 }
 static void control(const char *name) {
     Native out;
@@ -36,7 +39,7 @@ static void control(const char *name) {
    the single load includes the frame table and footer. Replay cuts at
    header, row and footer boundaries through both command-line verifiers
    as well. The older small samples replay every cut after the header. */
-static unsigned tier_images, tier_prefixes;
+static unsigned tier_prefixes;
 static unsigned short_reads(const char *path, size_t length, size_t table) {
     const char *base = strrchr(path,'/');
     base = base ? base+1 : path;
@@ -45,7 +48,6 @@ static unsigned short_reads(const char *path, size_t length, size_t table) {
         return 0;
     check(length > 120 && image.count == 1 && image.rx[0].size == length,base);
     unsigned before = rejected;
-    if (tier) ++tier_images;
     for (size_t n = tier ? 0 : 120; n < length; ++n) {
         check(!parse(&image,file,n),base);
         if (tier) {
@@ -573,6 +575,90 @@ static void encoded(const char *path, size_t table) {
 #undef DAMAGE
 #undef EDGE
 
+/* Change each ELF and program-header bit in isolation. Some fields are
+   unconstrained in general static images but fixed by the native ABI.
+   Also shorten each directory prefix with a matching load extent: these
+   are well-formed ELF files, not short reads of the original segment. */
+static unsigned elf_headers, abi_headers, directory_cuts;
+static void tier_headers(const char *base, size_t table) {
+    size_t n = image.length;
+    Native out;
+    for (unsigned bit = 0; bit < 120*8; ++bit) {
+        file[bit/8] ^= 1u << (bit%8);
+        if (!parse(&image,file,n)) ++elf_headers;
+        else {
+            check(!audit_native(&image,&out),base);
+            ++abi_headers;
+        }
+        file[bit/8] ^= 1u << (bit%8);
+    }
+    for (size_t end = table; end <= n; ++end) {
+        for (unsigned k = 0; k < 8; ++k)
+            file[96+k] = file[104+k] = (uint64_t)end >> (8*k);
+        check(parse(&image,file,end),base);
+        check(audit_native(&image,&out) == (end == n),base);
+        directory_cuts += end != n;
+    }
+}
+
+/* Measure the smallest admissible budget of each row, including nested
+   calls. Replay the simultaneous tight table and each one-byte deficit
+   with both Blade verifiers. Transfer earlier tiers' budgets by source
+   ordinal, never by machine-code offset. The extra wide helper has no
+   counterpart in the single-module products. */
+static unsigned tier_images, tight_rows, transferred, underfunded;
+static void tier_budgets(const char *base, size_t table, const Native *out) {
+    enum { TIERS = 6, ROWS = 64 };
+    static uint64_t required[TIERS][ROWS], declared[ROWS];
+    static unsigned common, entry;
+    unsigned tier = tier_images++ % TIERS;
+    if (!tier) {
+        common = out->frames;
+        entry = out->entry;
+    }
+    check(out->frames == common+(tier >= 3) && out->frames <= ROWS && out->entry == entry,base);
+    for (unsigned i = 0; i < out->frames; ++i) {
+        size_t row = table+16*i;
+        uint64_t low = frame_minimum(table,le(file+row,4),base), high = le(file+row+8,8);
+        if (!tier || i == common) declared[i] = high;
+        check(declared[i] == high && low <= high,base);
+        while (low < high) {
+            uint64_t mid = low+(high-low)/2;
+            memcpy(file+row+8,&mid,8);
+            Native result;
+            if (audit_native(&image,&result)) high = mid;
+            else low = mid+1;
+        }
+        required[tier][i] = low;
+        memcpy(file+row+8,&low,8);
+    }
+    check(required[tier][entry] == out->peak,base);
+    control(NULL);
+    char name[96];
+    snprintf(name,sizeof name,"exact-%s",base);
+    save_image(name,image.length);
+    for (unsigned i = 0; i < out->frames; ++i) {
+        snprintf(name,sizeof name,"%s-tight-row-%u",base,i);
+        replace(name,table+16*i+8,8,required[tier][i]-1);
+        ++tight_rows;
+    }
+    for (unsigned donor = 0; donor < tier; ++donor) {
+        int enough = 1;
+        for (unsigned i = 0; i < common; ++i) {
+            memcpy(file+table+16*i+8,&required[donor][i],8);
+            if (required[donor][i] < required[tier][i]) enough = 0;
+        }
+        snprintf(name,sizeof name,"%s%s-from-%u",enough ? "exact-" : "",base,donor);
+        control(enough ? NULL : name);
+        if (enough) save_image(name,image.length);
+        else ++underfunded;
+        ++transferred;
+    }
+    for (unsigned i = 0; i < out->frames; ++i)
+        memcpy(file+table+16*i+8,&declared[i],8);
+    control(NULL);
+}
+
 /* The root's declared budget covers the earlier bootstrap profile too.
    Tighten only the test image to the observed peak, then try one byte
    less. The other rows have a lower bound from the prologue alone. */
@@ -582,6 +668,10 @@ static void profile_contracts(const char *path, size_t table, const Native *out,
     base = base ? base+1 : path;
     if (!compiler && strncmp(base,"tier-",5) && strncmp(base,"opt-",4) &&
         strncmp(base,"bench-",6)) return;
+    if (!strncmp(base,"tier-",5)) {
+        tier_headers(base,table);
+        tier_budgets(base,table,out);
+    }
     ++profiles;
     size_t root = table+16*out->entry;
     uint64_t limit = le(file+root+8,8);
@@ -895,8 +985,13 @@ int main(int argc, char **argv) {
     check(exercised == 16,"missing native instruction controls");
     check(rejected >= 3000+incomplete,"native structural coverage");
     check(incomplete >= 1000 && rejected >= 4500,"native short reads");
-    check(tier_images == 15 && tier_prefixes >= 15*120,"tiered short reads");
-    check(profiles == 33 && measured_rows >= 500 && shortened_rows >= 440,"profile coverage");
+    check(tier_images == 30 && tier_prefixes >= 30*120,"tiered short reads");
+    check(elf_headers && abi_headers && elf_headers+abi_headers == tier_images*960,"tier headers");
+    check(tight_rows >= 350 && directory_cuts == (tier_images+tight_rows)*16,"tier directory");
+    check(transferred == 75 && underfunded && underfunded < transferred,"tier transfers");
+    printf("elf_headers=%u abi_headers=%u directory_cuts=%u\n",elf_headers,abi_headers,directory_cuts);
+    printf("tight_rows=%u transferred=%u underfunded=%u\n",tight_rows,transferred,underfunded);
+    check(profiles == 48 && measured_rows >= 680 && shortened_rows >= 590,"profile coverage");
     printf("stack_profiles=%u stack_rows=%u frame_pairs=%u%c",profiles,measured_rows,shortened_rows,10);
     printf("tier_images=%u tier_prefixes=%u\n",tier_images,tier_prefixes);
     printf("native_short_reads=%u\n",incomplete);
