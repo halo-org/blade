@@ -645,3 +645,39 @@ for (const [name, expr, expected] of [
     }
 }
 console.log('comparison_barriers=125');
+
+// The first and last values here are compared, not added. Forward the
+// original loads across a read-only loop, never across a write or overlap.
+const compared = (offset, inside = '') => linearProgram(
+    '(let (mut a) (type u32 (load32 p 0))) (let (mut b) (type u32 (load32 p ' + offset + '))) ' +
+    '(for i 0 4 (set! a (+ a 1)) (set! b (- b 1)) ' + inside + ') ' +
+    '(store32 p 0 (< (load32 p 0) a)) (store32 p ' + offset + ' (signed-gt (load32 p ' + offset +
+    ') b)) (return (^ a b))');
+let compareRuns = 0;
+for (const [name, offset, store] of [['words', 4, false], ['alias', 2, false], ['write', 4, true]]) {
+    const code = compared(offset, store ? '(store32 p 0 i)' : '');
+    const {run, memory} = example('compare-' + name, code, name === 'words' ? 115 : Infinity);
+    const data = Buffer.from(memory.buffer);
+    for (const x of [0, 1, 0x7fffffff, 0x80000000, 0xffffffff]) {
+        for (const y of [0, 4, 0x7fffffff, 0x80000000, 0xffffffff]) {
+            data.fill(0xa5);
+            data.writeUInt32LE(x, 7);
+            data.writeUInt32LE(y, 7 + offset);
+            const expected = Buffer.from(data);
+            const a = (data.readUInt32LE(7) + 4) >>> 0;
+            const b = (y - 4) | 0;
+            if (store) expected.writeUInt32LE(3, 7);
+            expected.writeUInt32LE(Number(expected.readUInt32LE(7) < a), 7);
+            expected.writeUInt32LE(Number(expected.readInt32LE(7 + offset) > b), 7 + offset);
+            assert.equal(run(7), a ^ b, name);
+            assert.deepEqual(data, expected, name);
+            ++compareRuns;
+        }
+    }
+    // Fault on the second read. The first result must not have been stored.
+    const before = Buffer.from(data);
+    assert.throws(() => run(data.length - 4), WebAssembly.RuntimeError);
+    assert.deepEqual(data, before, name);
+}
+assert.equal(compareRuns, 75);
+console.log('forwarded_comparisons=75 second_load_faults=3');
