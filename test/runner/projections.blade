@@ -12,6 +12,7 @@
     (execute s (args release "audit --status @/subject") 0)
     (let status (join s.output ""))
     (let (mut count) (type u64 1))
+    (let (mut owner) (type (slice u8) ""))
     (let (mut line) (type (slice u8) "  ensures [proved] (<= result.value 0x10ffff)"))
     (cond
       (on (same stem "encoding/bytes")
@@ -45,12 +46,43 @@
         (body
           (set! line
             "  ensures [proved] (implies (!= result 0) (and (>= (old status) 200) (<= (old status) 599) (!= (old status) 204) (!= (old status) 205) (!= (old status) 304) (<= (len (old reason)) 1011)))")))
+      (on (same stem "encoding/sexpr")
+        (body
+          (set! owner "export fn Sexpr.sexpr-init")
+          (set! line "  ensures [proved] (== (sexpr-position r) (SexprPosition 0 0 0))")
+          (replayed status owner "  ensures [proved] (== r.limit (old limit))")))
+      (on (same stem "encoding/resp")
+        (body
+          (set! owner "export fn Resp.resp-init")
+          (set! line
+            "  ensures [proved] (== (resp-event result) (RespEvent RespKind.More 0 0 0 0 0))")
+          (replayed status owner "  ensures [proved] (== result.magnitude 0)")))
+      (on (same stem "collections/timer")
+        (body
+          (set! owner "export fn Timers.timer-init")
+          (set! line "  ensures [proved] (== (timer-len result) 0)")
+          (replayed status owner "  ensures [proved] (== result.allocated 0)")))
+      (on (same stem "collections/slab")
+        (body
+          (set! owner "export fn Slab.slab_init")
+          (set! line "  ensures [proved] (== (slab_bitmap result) 0)")
+          (replayed status "export fn Slab.slab_free"
+            "  ensures [proved] (implies result (< page 64))")))
+      (on (same stem "net/netaddr")
+        (body
+          (set! owner "export fn NetAddr.routes-init")
+          (set! line "  ensures [proved] (== (route-count (ref result)) 0)")
+          (replayed status "export fn NetAddr.format-ip"
+            "  ensures [proved] (<= result (len out))")))
       (on (same stem "encoding/csv")
         (body
           (set! line
             "  ensures [proved] (implies (!= result 0) (<= (len src) 0xffffffff))")))
       (body
         (need (same stem "encoding/utf8") stem)))
+    (when (> (len owner) 0)
+      (let marker (select (== lost 0) "  ensures [proved] " "  ensures [unproved] "))
+      (replayed status owner (join marker (rest line (len "  ensures [proved] ")))))
     (require s (== (exact-count status line) (- count lost)) label)
     (when (and (> lost 0) (has line "ensures [proved]"))
       (require s
@@ -137,6 +169,26 @@
       (require s (and (same s.output status) (same s.errors error)) line))
 
     (return unit))
+
+  (fn kernel-guards
+    ((s (ref Launch)) (owner (slice u8)) (claim (slice u8)) (edits (slice u8))) u64
+    (uses linux (write s) (read owner claim edits))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+
+    (let deps
+      "src/kernel.blade#src/lex.blade src/parse.blade src/check.blade src/mir.blade src/vcgen.blade#")
+    (let prefix (join deps (join owner (join "#" (join claim "#")))))
+    (let (mut pairs) (Cursor edits))
+    (let (mut count) (type u64 0))
+    (while (> (len pairs.data) 0)
+      (decreases (len pairs.data))
+      (let before (split (ref pairs) 35))
+      (let after (split (ref pairs) 35))
+      (need (and (> (len before) 0) (> (len after) 0)) owner)
+      (check-guard s (join prefix (join before (join "#" after))))
+      (set! count (+ count 1)))
+
+    count)
 
   (fn field-copies ((s (ref Launch))) unit
     (uses linux (write s))
@@ -295,7 +347,7 @@
       (audit s stem (edit-source src scope before row.data) lost line)
       (set! controls (+ controls 1)))
 
-    (need (and (== checks 10) (>= controls 67)) "missing proof cases")
+    (need (and (== checks 15) (>= controls 97)) "missing proof cases")
     (let (mut guards) (Cursor (load "test/runner/guards.cases")))
     (let (mut count) (type u64 0))
     (while (> (len guards.data) 0)
@@ -304,6 +356,31 @@
       (set! count (+ count 1)))
 
     (need (>= count 249) "missing success guards")
+    (let kernel-controls
+      (+
+        (kernel-guards s "private Kernel.valid-extent"
+          "(== result (and (!= x.root 0) (>= x.storage 1) (<= x.storage 3) (<= x.lo x.hi) (<= x.hi x.limit)))"
+          "(!= x.root 0)#(== x.root 0)#(>= x.storage 1)#(>= x.storage 0)#(<= x.storage 3)#(<= x.storage 4)#(<= x.lo x.hi)#(<= x.lo x.limit)#(<= x.hi x.limit)#(<= x.lo x.limit)")
+        (kernel-guards s "private Kernel.prior-pair"
+          "(== result (and (and (> x 0) (< x i)) (and (> y 0) (< y i))))"
+          "(> x 0)#(>= x 0)#(< x i)#(<= x i)#(> y 0)#(> x 0)#(< y i)#(< x i)")
+        (kernel-guards s "Kernel.valid-context" "(implies result (<= (len code) 65536))"
+          "(> (len code) 65536)#(> (len code) 65537)")
+        (kernel-guards s "Kernel.valid-context"
+          "(implies result (and (> id 0) (< id (len vcs))))"
+          "(<= id 0)#(< id 0)#(>= id (len vcs))#(> id (len vcs))")
+        (kernel-guards s "private Kernel.range-holds"
+          "(implies result (and (<= value hi) (<= lo c)))"
+          "(> value hi)#(> lo hi)#(> lo c)#(> value c)")
+        (kernel-guards s "private Kernel.accumulator-step"
+          "(== result (and (== start 0) (== stride 1) (<= initial start) (<= max-add stride)))"
+          "(== start 0)#(== start 1)#(== stride 1)#(== stride 2)#(<= initial start)#(<= initial stride)#(<= max-add stride)#(>= max-add stride)")
+        (kernel-guards s "private Kernel.residual-bound"
+          "(implies result (<= before gap))" "(> before gap)#(> after gap)")
+        (kernel-guards s "Kernel.flip-signs"
+          "(== result (| (>> m 30) (<< (& m 0x3fffffff) 30)))"
+          "(>> m 30)#(>> m 29)#(& m 0x3fffffff)#(& m 0x1fffffff)")))
+    (need (== kernel-controls 21) "kernel projection guards")
     (let widths "audit --status test/runner/fixtures/snapshot.blade")
     (execute s (args release widths) 0)
     (let status (join s.output ""))
@@ -335,7 +412,7 @@
     (execute s (args dev widths) 0)
     (require s (same s.output status) widths)
     (let _ (write 1 "guard_controls="))
-    (report count)
+    (report (+ count kernel-controls))
     (let _ (write 1 " projection_checks="))
     (report checks)
     (let _ (write 1 " projection_controls="))
