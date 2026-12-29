@@ -47,6 +47,80 @@
 
     (return unit))
 
+  (fn supported ((prefixes (slice u64)) (end u64)) u64
+    (uses (read prefixes))
+    (bounds (stack 512) (steps 65536))
+
+    (for i 0 end
+      (let n (- end i))
+      (let (mut votes) (type u64 0))
+      (for disk 0 3
+        (when (>= (at prefixes disk) n) (set! votes (+ votes 1))))
+
+      (when (>= votes 2) (return n)))
+
+    (return 0))
+
+  (fn wal-quorum ((words (slice u64))) unit
+    (uses linux (read words))
+    (bounds (stack 4096) (steps 1099511627776))
+
+    (let (mut saved) (type (array u64 3)))
+    (let (mut heard) (type (array u64 3)))
+    (let (mut pending) (type (array u64 3)))
+    (let (mut retry) (type (array u64 3)))
+    (let (mut durable) (type u64 0))
+    (let (mut ack) (type u64 0))
+    (for i 0 (/ (len words) 10)
+      (let frame (window words (* i 10) 10))
+      (let actor (at frame 0))
+      (let end (at frame 6))
+      (when (== actor 4)
+        (when (> ack durable)
+          (need (== (* (+ i 1) 10) (len words)) "WAL continued after loss"))
+        (for disk 0 3
+          (set! (at saved disk) durable)
+          (set! (at heard disk) durable)
+          (set! (at pending disk) 0)
+          (set! (at retry disk) 0)))
+      (when (and (> actor 0) (< actor 4))
+        (let disk (- actor 1))
+        (let cutoff (at pending disk))
+        (let faults (at frame 2))
+        (let now (at frame 4))
+        (let until (at retry disk))
+        (let outcome (at frame 5))
+        (cond
+          (on (and (== cutoff 0) (> end (at saved disk)))
+            (body
+              (need (== outcome 2) "WAL snapshot")
+              (set! (at pending disk) end)))
+          (on (< now until) (body (need (== outcome 10) "WAL retry too soon")))
+          (on (and (!= cutoff 0) (!= (& faults 1) 0))
+            (body
+              (need (== outcome 9) "WAL failed sync")
+              (set! (at retry disk) (+ now 2))))
+          (on (and (== cutoff 0) (>= (at heard disk) (at saved disk)))
+            (body
+              (need (== outcome 0) "WAL idle")))
+          (body
+            (when (!= cutoff 0)
+              (set! (at saved disk) cutoff)
+              (set! (at pending disk) 0)
+              (set! (at retry disk) 0))
+            (let dropped (!= (& faults 2) 0))
+            (need (== outcome (select dropped 11 3)) "WAL lost reply")
+            (when (not dropped)
+              (let reply (select (> until 0) end (at saved disk)))
+              (set! (at heard disk) reply))))
+        (set! durable (supported saved end))
+        (let confirmed (supported heard end))
+        (when (> confirmed ack) (set! ack confirmed)))
+      (need (== (at frame 7) durable) "WAL durable majority")
+      (need (== (at frame 8) ack) "WAL reported majority"))
+
+    (return unit))
+
   (const LocalCost (array u64 8) (items 3 7 11 13 5 6 4 9))
 
   (const CachedCost (array u64 8) (items 2 7 10 13 14 24 27 76))
@@ -140,7 +214,8 @@
 
     (if wal
       (body
-        (wal-prefix words))
+        (wal-prefix words)
+        (wal-quorum words))
       (body
         (dag-costs words)))
     (return mask))
@@ -185,8 +260,8 @@
     (let (mut count) (type u64 0))
     (for i 0 46
       (let offset (* i 80))
-      (for field 0 10
-        (let index (+ offset (* 8 field)))
+      (for byte 0 80
+        (let index (+ offset byte))
         (set! (at copy index) (^ (at trace index) 1))
         (feed s "@/check-trace" copy 2)
         (require s (== (len s.output) 0) "corrupt replay accepted")
@@ -252,7 +327,7 @@
     (invalid s "@/dst-release replay 18446744073709551616")
     (minimized s)
     (let corrupt (trace-controls s trace))
-    (need (== corrupt 554) "replay negative controls")
+    (need (== corrupt (+ 554 (* 46 10 7))) "replay negative controls")
     (when keep
       (for i 0 2
         (let file (select (== i 0) "dst-dev" "dst-release"))
@@ -375,6 +450,70 @@
     (need (== findings (select wal 30 18)) "DAG wrapped findings")
     (need (== digest (select wal 15036374337613019740 8043696530484617798)) workload)
     (return 512))
+
+  (fn shrink-history ((trace (slice u8)) (small (slice u8))) unit
+    (uses linux (read trace small))
+    (bounds (stack 8192) (steps 2199023255552))
+
+    (let _ (check-frame small true))
+    (need (< (len small) (len trace)) "WAL shrink size")
+    (let choices (view-as u64 trace))
+    (let kept (view-as u64 small))
+    (let (mut pos) (type u64 0))
+    (for i 0 (/ (len choices) 10)
+      (when (< pos (len kept))
+        (let old (window choices (* i 10) 4))
+        (let next (window kept pos 4))
+        (when
+          (and
+            (== (at old 0) (at next 0))
+            (>= (at old 1) (at next 1))
+            (== (& (at old 2) (at next 2)) (at next 2))
+            (== (at next 3) 0))
+          (set! pos (+ pos 10)))))
+
+    (need (== pos (len kept)) "WAL shrink choice order"))
+
+  (fn recovery-races ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (let (mut turns) (type u64 0))
+    (let (mut hash) (type u64 0))
+    (let (mut shrunk) (type u64 0))
+    (let (mut losses) (type u64 0))
+    (let (mut backoffs) (type u64 0))
+    (let (mut lagged) (type u64 0))
+    (let (mut discarded) (type u64 0))
+    (for i 0 1024
+      (let seed (digits-of (+ 8192 (* i 0x40000000000001))))
+      (dag-trace s (args "replay wal" seed))
+      (let trace (snapshot s.output))
+      (execute s (args "@/standalone replay" seed) 0)
+      (require s (same s.output trace) seed)
+      (let _ (check-frame trace true))
+      (set! turns (+ turns (/ (len trace) 80)))
+      (set! hash (+ (* hash 65599) (trace-digest trace)))
+      (let words (view-as u64 trace))
+      (let (mut prior) (type u64 0))
+      (for j 0 (/ (len words) 10)
+        (let frame (window words (* j 10) 10))
+        (when (== (at frame 5) 10) (set! backoffs (+ backoffs 1)))
+        (when (== (at frame 0) 4)
+          (set! discarded (+ discarded (- prior (at frame 6))))
+          (when (< (at frame 8) (at frame 7)) (set! lagged (+ lagged 1)))
+          (when (> (at frame 8) (at frame 7))
+            (execute s (args "@/standalone shrink" seed) 0)
+            (shrink-history trace s.output)
+            (set! shrunk (+ (* shrunk 65599) (trace-digest s.output)))
+            (set! losses (+ losses 1))))
+        (set! prior (at frame 6))))
+
+    (need
+      (and (== backoffs 45) (== lagged 230) (== discarded 9006)) "WAL recovery races")
+    (need (and (== turns 64044) (== hash 9899532583903905568)) "WAL recovery schedules")
+    (need (and (== losses 61) (== shrunk 17699942412780442580)) "WAL minimized losses")
+    (return 1024))
 
   (fn dag-controls ((s (ref Launch))) u64
     (uses linux (write s))
@@ -511,6 +650,8 @@
     (set! traces (+ traces (wrapped-seeds s true)))
     (set! traces (+ traces (wrapped-seeds s false)))
     (need (== traces 1314) "DAG extended trace count")
+    (set! traces (+ traces (recovery-races s)))
+    (need (== traces 2338) "WAL extended trace count")
     (count-field "dst_dag_trace_matches=" traces)
     (count-field "dst_dag_cli_controls=" (+ 6 (dag-controls s)))
     (fixture-controls s (load file))

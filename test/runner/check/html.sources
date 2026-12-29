@@ -173,3 +173,200 @@
       (check-byte one one valid))
 
     (return 0)))
+::ribbon.sexp
+(template ribbon (params dest label body)
+  (a (@ (href (slot dest)) (title (slot label))) "&" (slot body) "<"))
+::ribbon.map
+0 44 90
+1 91 94
+2 95 106
+3 107 110
+4 110 111
+::check_ribbon.blade
+(module RibbonCheck
+  (export main)
+  (import Tpl_ribbon Html)
+
+  (fn put-bytes ((dst (mut-slice u8)) (pos u64) (s (slice u8))) u64
+    (uses (read s) (write dst))
+    (bounds (stack 128) (heap 0) (steps 4096))
+
+    (assert (<= (len s) 64))
+    (for i 0 64
+      (when (< i (len s)) (set! (at dst (+ pos i)) (at s i))))
+
+    (+ pos (len s)))
+
+  (fn trial
+    ((url (slice u8))
+      (label (slice u8))
+      (text (slice u8))
+      (link (slice u8))
+      (title (slice u8))
+      (body-text (slice u8))
+      (status HtmlStatus)) unit
+    (uses (read url label text link title body-text status))
+    (bounds (stack 4096) (heap 0) (steps 200000000))
+
+    (let (mut expected) (type (array u8 240)))
+    (let start (put-bytes expected 0 "<a href=\""))
+    (let path (put-bytes expected start link))
+    (let middle (put-bytes expected path "\" title=\""))
+    (let end (put-bytes expected middle title))
+    (let left (put-bytes expected end "\">&amp;"))
+    (let right (put-bytes expected left body-text))
+    (let size (put-bytes expected right "&lt;</a>"))
+    (let valid (== status HtmlStatus.Ok))
+    (let (mut dst) (type (array u8 248)))
+    (for i 0 4
+      (let cap (select (== i 0) (u64 0) (+ (- size 2) i)))
+      (for j 0 248
+        (set! (at dst j) 165))
+
+      (let r (render-ribbon (window dst 3 cap) url label text))
+      (let want (select (and valid (< cap size)) HtmlStatus.Capacity status))
+      (assert (== r.status want))
+      (assert (== r.used (select (== want HtmlStatus.Ok) size (u64 0))))
+      (assert (== r.required (select valid size (u64 0))))
+      (for k 0 248
+        (if (and (>= k 3) (< k (+ r.used 3)))
+          (body
+            (assert (== (at dst k) (at expected (- k 3)))))
+          (body
+            (assert (== (at dst k) 165))))))
+
+    unit)
+
+  (fn scalars () unit
+    (bounds (stack 4608) (heap 0) (steps 9000000000000))
+
+    (let (mut seq) (type (array u8 4)))
+    (set! (at seq 2) 0x80)
+    (set! (at seq 3) 0xbf)
+    (for first 192 248
+      (let size (select (< first 224) (u64 2) (select (< first 240) (u64 3) (u64 4))))
+      (let mask (>> (u64 127) size))
+      (let floor
+        (select (== size 2) (u64 128) (select (== size 3) (u64 2048) (u64 65536))))
+      (set! (at seq 0) first)
+      (for second 0 256
+        (set! (at seq 1) second)
+        (let (mut cp) (type u64 (& first mask)))
+        (for i 1 4
+          (when (< i size) (set! cp (+ (* cp 64) (& (at seq i) 63)))))
+
+        (let valid
+          (and
+            (== (& second 192) 128)
+            (>= cp floor)
+            (<= cp 0x10ffff)
+            (or (< cp 0xd800) (> cp 0xdfff))))
+        (let status (select valid HtmlStatus.Ok HtmlStatus.BadBytes))
+        (let bytes (window seq 0 size))
+        (trial "/" bytes "" "/" bytes "" status)
+        (trial "/" "" bytes "/" "" bytes status)
+        (trial "/" bytes bytes "/" bytes bytes status)))
+
+    unit)
+
+  (fn links () unit
+    (bounds (stack 4608) (heap 0) (steps 150000000000))
+
+    (let (mut path) (type (array u8 4)))
+    (set! (at path 0) 47)
+    (set! (at path 1) 37)
+    (for b 0 256
+      (let invalid (or (< b 32) (== b 127) (== b 92)))
+      (for j 0 2
+        (let digits (select (== j 0) "0123456789abcdef" "0123456789ABCDEF"))
+        (set! (at path 2) (at digits (/ b 16)))
+        (set! (at path 3) (at digits (% b 16)))
+        (trial path "" "" path "" "" (select invalid HtmlStatus.BadUrl HtmlStatus.Ok))))
+
+    (let (mut address) (type (array u8 12)))
+    (let scheme "https://x/ok")
+    (for i 0 12
+      (set! (at address i) (at scheme i)))
+
+    (for bits 0 32
+      (for k 0 5
+        (set! (at address k) (^ (at scheme k) (u8 (<< (& (>> bits k) 1) 5)))))
+
+      (trial address "" "" address "" "" HtmlStatus.Ok)
+      (trial (window address 0 8) "" "" "" "" "" HtmlStatus.BadUrl))
+
+    (trial "/?a=1&b='x'" "&amp;\"'" "lt;>&" "/?a=1&amp;b=&#39;x&#39;"
+      "&amp;amp;&quot;&#39;" "lt;&gt;&amp;" HtmlStatus.Ok)
+    (trial "MAILTO:a+b@ex.test" "" "" "MAILTO:a+b@ex.test" "" "" HtmlStatus.Ok)
+    (trial "http://x:65535/" "" "" "http://x:65535/" "" "" HtmlStatus.Ok)
+    (trial "http://x:65536/" "" "" "" "" "" HtmlStatus.BadUrl)
+    (trial "http://x:0/" "" "" "" "" "" HtmlStatus.BadUrl)
+    (trial "/path%2" "" "" "" "" "" HtmlStatus.BadUrl)
+    (trial "a:b" "" "" "" "" "" HtmlStatus.BadUrl)
+    (trial "a/b:c" "" "" "a/b:c" "" "" HtmlStatus.Ok)
+    unit)
+
+  (fn edges () unit
+    (bounds (stack 9216) (heap 0) (steps 3000000000))
+
+    (let (mut data) (type (array u8 4097)))
+    (for i 0 4097
+      (set! (at data i) 38))
+
+    (trial "/" (window data 0 1025) "" "" "" "" HtmlStatus.Limit)
+    (trial "/" "" data "" "" "" HtmlStatus.Limit)
+    (set! (at data 0) 0xf4)
+    (set! (at data 1) 0x8f)
+    (set! (at data 2) 0xbf)
+    (for n 1 4
+      (trial "/" (window data 0 n) "" "" "" "" HtmlStatus.BadBytes)
+      (trial "/" "" (window data 0 n) "" "" "" HtmlStatus.BadBytes))
+
+    unit)
+
+  (fn maximum () unit
+    (bounds (stack 61440) (heap 0) (steps 500000000))
+
+    (let (mut data) (type (array u8 4096)))
+    (let (mut expected) (type (array u8 25700)))
+    (let (mut dst) (type (array u8 25700)))
+    (for i 0 4096
+      (set! (at data i) 38))
+
+    (let (mut pos) (type u64 (put-bytes expected 0 "<a href=\"/\" title=\"")))
+    (for j 0 1024
+      (set! pos (put-bytes expected pos "&amp;")))
+
+    (set! pos (put-bytes expected pos "\">&amp;"))
+    (for k 0 4096
+      (set! pos (put-bytes expected pos "&amp;")))
+
+    (let size (put-bytes expected pos "&lt;</a>"))
+    (for i 0 4
+      (let cap (select (== i 0) (u64 0) (+ (- size 2) i)))
+      (for j 0 25700
+        (set! (at dst j) 165))
+
+      (let r (render-ribbon (window dst 3 cap) "/" (window data 0 1024) data))
+      (assert (== r.status (select (< cap size) HtmlStatus.Capacity HtmlStatus.Ok)))
+      (assert (== r.required size))
+      (assert (== r.used (select (< cap size) (u64 0) size)))
+      (for k 0 25700
+        (if (and (>= k 3) (< k (+ r.used 3)))
+          (body
+            (assert (== (at dst k) (at expected (- k 3)))))
+          (body
+            (assert (== (at dst k) 165))))))
+
+    unit)
+
+  (fn main () u64
+    (bounds (stack 65536) (heap 0) (steps 9200000000000))
+    (spec
+      (ensures (== result 0)))
+
+    (scalars)
+    (links)
+    (edges)
+    (maximum)
+    0))
