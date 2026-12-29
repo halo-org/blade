@@ -342,6 +342,92 @@
     (set! stats.rejected (+ stats.rejected bad))
     (return unit))
 
+  (fn short-head ((word (slice u8))) u32
+    (uses (read word))
+    (bounds (stack 2048) (steps 1048576))
+
+    (when (same word "!=") (return Tok.Ne))
+    (when (same word "<<") (return Tok.Shl))
+    (when (same word "<=") (return Tok.Le))
+    (when (same word "==") (return Tok.Eq))
+    (when (same word ">=") (return Tok.Ge))
+    (when (same word ">>") (return Tok.Shr))
+    (when (same word "at") (return Tok.At))
+    (when (same word "by") (return Tok.By))
+    (when (same word "ct") (return Tok.Ct))
+    (when (same word "fn") (return Tok.Fn))
+    (when (same word "if") (return Tok.If))
+    (when (same word "on") (return Tok.On))
+    (when (same word "op") (return Tok.Op))
+    (when (same word "or") (return Tok.Or))
+    (let first (at word 0))
+    (when
+      (and
+        (name-byte first)
+        (not (and (>= first 48) (<= first 57)))
+        (name-byte (at word 1)))
+      (return Tok.Head))
+    (return BadToken))
+
+  (fn head-pairs ((stats (ref LiteralStats)) (arity u64)) unit
+    (uses linux (write stats))
+    (bounds (stack 49152) (heap 1048576) (steps 18446744073709551615))
+
+    (let operands (window " n n n" 0 (* arity 2)))
+    (let text (body-fn (join "(return (XY" (join operands "))"))))
+    (let start (find text "XY"))
+    (let (mut input) (type (array u8 256)))
+    (for i 0 (len text)
+      (set! (at input i) (at text i)))
+
+    (let (mut tokens) (type (array Token 128)))
+    (let (mut tree) (type (array Node 128)))
+    (let table (make-predictor))
+    (let total (lex text tokens))
+    (let (mut index) (type u64 total))
+    (for i 0 total
+      (when (== (u64 (at tokens i start)) start) (set! index i)))
+
+    (need (< index total) "two-byte head template")
+    (let (mut good) (type u64 0))
+    (let (mut bad) (type u64 0))
+    (for a 0 256
+      (set! (at input start) (u8 a))
+      (for b 0 256
+        (when (and (atom-byte a) (atom-byte b))
+          (set! (at input (+ start 1)) (u8 b))
+          (let kind (short-head (window input start 2)))
+          (let count (lex (window input 0 (len text)) (window tokens 0 total)))
+          (need (== (> count 0) (!= kind BadToken)) "short head acceptance")
+          (let valid
+            (or
+              (== kind Tok.Head)
+              (== kind Tok.Op)
+              (and (== arity 2) (<= kind Tok.Shr))
+              (and (>= arity 2) (or (== kind Tok.Or) (== kind Tok.At)))
+              (and (== arity 3) (== kind Tok.If))))
+          (when (> count 0)
+            (need
+              (and
+                (== count total)
+                (== (at tokens index kind) kind)
+                (== (u64 (at tokens index start)) start)
+                (== (at tokens index size) 2)) "short head kind and span")
+            (let n (parse-with (ref table) (window tokens 0 count) tree))
+            (when (!= valid (> n 0)) (need false (window input 0 (len text)))))
+          (if valid
+            (body
+              (set! good (+ good 1)))
+            (body
+              (set! bad (+ bad 1)))))))
+
+    (let accepted (select (== arity 1) 3332 (select (== arity 2) 3340 3335)))
+    (need
+      (and (== good accepted) (== (+ good bad) 62500)) "short head expression coverage")
+    (set! stats.accepted (+ stats.accepted good))
+    (set! stats.rejected (+ stats.rejected bad))
+    (return unit))
+
   (fn space-byte ((c u64)) bool
     (bounds (stack 64) (steps 64))
 
@@ -439,6 +525,9 @@
     (for role 0 4
       (reserved-pairs (ref stats) role false)
       (reserved-pairs (ref stats) role true))
+
+    (for arity 1 4
+      (head-pairs (ref stats) arity))
 
     (separator-pairs (ref stats) 2)
     (separator-pairs (ref stats) 9)
@@ -703,6 +792,29 @@
     (need (== checks (* 9 (+ 1 (* 2 layouts)))) "long header layouts")
     (return checks))
 
+  (fn choice-layouts ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 335544320) (steps 18446744073709551615))
+
+    (let (mut sizes) (Cursor "23 24 25 55 56 57 66 67 68 86 87 88"))
+    (let file (path s "@/choice"))
+    (let head
+      "(module Choices (export main) (import) (enum State u8 (Idle 1) (Done 2 u16)) (fn")
+    (let body-text
+      "((item State)) u64 (match item (case Idle 2) (case (Done code) (cond (on (== code 0) 0) (u64 code)))))")
+    (let (mut checks) (type u64 0))
+    (for i 0 12
+      (let name (header-name (decimal (next-item (ref sizes)))))
+      (let a (join "(fn main () u64 (+ (" (join name " (Idle)) (")))
+      (let main (join a (join name " (Done 77)))))")))
+      (save file (args (args head name) (args body-text main)))
+      (execute s "build/blade_rel fmt @/choice" 0)
+      (save file s.output)
+      (set! checks (+ checks (format-program s file "@/input" 79))))
+
+    (need (== checks (* 12 (+ 1 (* 2 layouts)))) "nested match and cond layouts")
+    (return checks))
+
   (fn formatter-checks ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 262144) (heap 335544320) (steps 18446744073709551615))
@@ -712,8 +824,9 @@
       (format-program s "test/blade/stdlib/std_seq.blade"
         "@/input src/std/collections/seq.blade" 0))
     (let wide (long-headers s))
-    (count-field "format_layouts=" (* 11 layouts))
-    (count-field "format_images=" (+ a b wide))
+    (let choices (choice-layouts s))
+    (count-field "format_layouts=" (* 23 layouts))
+    (count-field "format_images=" (+ a b wide choices))
     (let (mut cases)
       (type Cursor (Cursor (load "test/runner/fixtures/formatter.cases"))))
     (let (mut rejected) (type u64 0))
