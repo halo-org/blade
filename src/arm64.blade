@@ -150,7 +150,7 @@
     (second-bias u64)
     (params-map (array u64 66))
     (pc (array u64 66))
-    (epilogues (array u64 64))
+    (epilogues (array u32 64))
     (label (array u64 512))
     (levels (array u32 512))
     (saves (array u64 13))
@@ -350,7 +350,7 @@
 
   (fn control-op ((a (ref AState)) (wasm-op u64) (branch u64)) unit
     (uses (write a))
-    (bounds (stack 272) (steps 286720))
+    (bounds (stack 272) (steps 285696))
 
     (let here a.out.used)
     (let close (< wasm-op WOp.Branch))
@@ -361,6 +361,8 @@
     (when close
       (if (== wasm-op WOp.Else)
         (body
+          (set! (at a.label row) (+ here 0x1400000000000000))
+          (set! a.top (at a.levels row))
           (put-word a 0))
         (body
           (set! a.depth row)))
@@ -377,9 +379,6 @@
         (let conditional (!= code 0x14000000))
         (when (and conditional (>= dist 262144)) (return (fail-op a)))
         (patch a.out site (+ code (select-word conditional (<< dist 5) dist)) 4))
-      (when (== wasm-op WOp.Else)
-        (set! (at a.label row) (+ here 0x1400000000000000))
-        (set! a.top (at a.levels row)))
       (return unit))
     (when (== wasm-op WOp.Branch)
       (when (>= code 0x6b00001f)
@@ -928,7 +927,7 @@
 
   (fn arm-op ((a (ref AState)) (wasm-op u64)) unit
     (uses (write a))
-    (bounds (stack 592) (steps 2298333))
+    (bounds (stack 592) (steps 2298277))
 
     (when (or (<= wasm-op WOp.Call) (== wasm-op WOp.RemainderU)) (set! a.base-reg 0))
     (when (== wasm-op WOp.Trap) (return (put-word a 0xd4200000)))
@@ -1007,9 +1006,15 @@
         (set! wasm-op next)
         (set! y (- y 1))
         (set! a.cur (+ a.cur 1))))
-    (let i (- y 1))
+    (let (mut i) (- y 1))
     (let x (operand-register a i))
-    (set! a.top y)
+    (when (== wasm-op WOp.Multiply)
+      (set! shift 0x7c00)
+      (when (and (!= i 0) (== (at a.ir a.cur) WOp.Add) (not a.checked))
+        (set! i (- i 1))
+        (set! shift (<< (operand-register a i) 10))
+        (set! a.cur (+ a.cur 1))))
+    (set! a.top (+ i 1))
     (let v (at a.values y))
     (let (mut destination) i)
     (when (< wasm-op WOp.AddF32) (set! destination (result-register a i)))
@@ -1031,7 +1036,7 @@
       (set! encoding
         (read-unsigned
           (window
-            "0b000000 4b000000 1b007c00 00000000 1ac00800 00000000 00000000 0a000000 2a000000 4a000000 1ac02000 00000000 1ac02400 00000000 1ac02c00"
+            "0b000000 4b000000 1b000000 00000000 1ac00800 00000000 00000000 0a000000 2a000000 4a000000 1ac02000 00000000 1ac02400 00000000 1ac02c00"
             (* 9 (- wasm-op WOp.Add)) 8) 16)))
     (when (== wasm-op WOp.AddF32) (set! encoding 0x1e202800))
     (when (== wasm-op 0x1e4) (set! encoding 0x4e20d400))
@@ -1158,7 +1163,6 @@
           (set! best (& (at a.scores candidate) 0xffffffff))
           (set! local candidate)))
 
-      (when (== best 0) (return (reserve-choices a r free)))
       (let (mut reg)
         (-
           (at
@@ -1166,9 +1170,13 @@
             (+ (* free 18) r)) 48))
       (when (> reg 31) (return unit))
       (when (and (== reg 14) (!= a.bias 0)) (set! reg 13))
-      (when (>= r free)
+      (when
+        (and
+          (>= r free)
+          (or (!= best 0) (and (not a.checked) (== (& a.saved 1) 1) (> a.saved 3))))
         (set! (at a.saves a.saved) reg)
         (set! a.saved (+ a.saved 1)))
+      (when (== best 0) (return (reserve-choices a r free)))
       (set! (at a.homes local) reg)))
 
   (fn mask-consumer ((a (ref AState)) (marker u64) (p u64) (slot u64)) bool
@@ -1294,9 +1302,8 @@
     (let n (len w))
     (when (> (- n 8) 120) (return false))
     (let tail (window w (- n 5) 5))
-    (let back (at tail 4))
-    (let span (- 524288 (& (>> back 5) 524287)))
-    (when (or (!= (& back 0xff00001f) 0x54000001) (>= (+ span 2) n) (< span 5))
+    (let span (- 524288 (& (>> (at tail 4) 5) 524287)))
+    (when (or (!= (& (at tail 4) 0xff00001f) 0x54000001) (>= (+ span 2) n) (< span 5))
       (return false))
     (let prefix (u64 (- n (+ span 3))))
     (let head (window w prefix 4))
@@ -1352,13 +1359,12 @@
               0)))
         (return false)))
 
-    (let length (u64 (select-word jump 6 (- span 5))))
+    (let length (select-word jump 6 (- span 5)))
     (for i 0 length
       (invariant (<= i length))
       (let j (- n (+ i 5)))
       (set! (at w j) (at w (- j 1))))
 
-    (let offset (u32 jump))
     (if jump
       (body
         (set! (at w 0) (+ 0x8b2041e0 src))
@@ -1366,12 +1372,43 @@
         (set! (at w (- n 11)) (+ 0x373000e0 (& (>> (at w (- n 10)) 5) 31))))
       (body
         (set! (at head 0) (+ 0x8b0001e0 (* src 65537)))))
-    (set! (at head (- 1 offset)) (+ 0x8b0001e0 (* dst 65537)))
-    (set! (at head (- 2 offset)) (+ 0x34000000 (<< (+ span offset) 5) count))
-    (set! (at head (- 3 offset)) (+ 0x38401400 (<< src 5) input))
-    (set! (at tail 1) (+ 0x38001400 (<< dst 5) output offset))
+    (set! (at head (- 1 (u32 jump))) (+ 0x8b0001e0 (* dst 65537)))
+    (set! (at head (- 2 (u32 jump))) (+ 0x34000000 (<< (+ span (u32 jump)) 5) count))
+    (set! (at head (- 3 (u32 jump))) (+ 0x38401400 (<< src 5) input))
+    (set! (at tail 1) (+ 0x38001400 (<< dst 5) output (u32 jump)))
     (set! (at tail 2) (+ 0x71000400 (* count 33)))
-    (set! (at tail 3) (+ back (<< (- 2 offset) 5)))
+    (set! (at tail 3) (+ (at tail 4) (<< (- 2 (u32 jump)) 5)))
+    (when
+      (or a.checked
+        (not jump)
+        (!= prefix 6)
+        (!= span 20)
+        (!= (at w 2) 0x2a0203ea)
+        (!= dst 10)
+        (!= (& (at w 9) 0xffff03ff) 0x5101010b)
+        (> (+ (>> (& (u64 (at w 9)) 0x3fc00) 10) (^ a.mask 0xffffffff)) 127)
+        (!= (& (at w 10) 0xffff83ff) 0x51000104)
+        (!= (& (at w 11) 0xffff03ff) 0x7100011f)
+        (!= (& (at w 12) 0xffe0ffff) 0x7a401886)
+        (!= (at w 13) 0x1a9f87e3)
+        (!= (at w 15) 0x6a0d017f)
+        (!= (at w 17) 0x1a830222)
+        (!= (at w 18) 0x373000e8))
+      (return true))
+    (set! (at w 2) 0x8b2241ea)
+    (set! (at w 6) (+ 0x340002c0 count))
+    (set! (at w 7) (at w 8))
+    (set! (at w 8) (at w 9))
+    (set! (at w 17) (+ 0x7100009f (>> (& (at w 16) 0x1f0000) 6)))
+    (for i 1 6
+      (invariant (>= i 1) (<= i 6))
+      (set! (at w (- 17 i)) (at w (- 15 i))))
+
+    (set! (at w 9) 0x6a0d017f)
+    (set! (at w 10) 0x1a9113e2)
+    (set! (at w 11) 0x373001c8)
+    (set! (at w 18) 0x1a830222)
+    (set! (at w 27) (at tail 4))
     true)
 
   (fn read-body ((a (ref AState)) (id u64)) unit
@@ -1448,7 +1485,6 @@
     (uses (write a))
     (bounds (stack 736) (steps 17592186044416))
 
-    (when (at a.reversed id) (return unit))
     (set! a.cur (at a.index id))
     (read-body a id)
     (let count a.arg)
@@ -1487,9 +1523,10 @@
             (for i 0 2
               (invariant (<= i 2))
               (when (!= (at a.preloads i) 0)
-                (for j (- a.top 3) (- a.top 1)
-                  (when (== (at a.values j) (at a.choices i))
-                    (set! (at a.values j) (at a.preloads i)))))))
+                (for k 1 3
+                  (invariant (>= k 1) (<= k 3))
+                  (when (== (at a.values (- a.top (+ k 1))) (at a.choices i))
+                    (set! (at a.values (- a.top (+ k 1))) (at a.preloads i)))))))
           (when
             (and
               (== wasm-op WOp.Subtract)
@@ -1718,7 +1755,7 @@
 
   (fn emit-linear ((ir (slice u8)) (o (ref Buffer)) (abi (ref Entry))) bool
     (uses (read ir abi) (write o))
-    (bounds (stack 11456) (steps 36028797018963968))
+    (bounds (stack 11280) (steps 36028797018963968))
 
     (let (mut state) (type AState))
     (let a (ref state))
@@ -1755,18 +1792,38 @@
       (when (!= first a.entry) (emit-branch a 0x14000000 (at a.pc a.entry)))
       (for i 0 functions
         (invariant (<= i functions))
-        (lower-body a (% (+ i first) functions))
-        (when (or a.failed o.error) (return false)))
+        (let id (% (+ i first) functions))
+        (when (not (at a.reversed id))
+          (lower-body a id)
+          (when (or a.failed o.error) (return false))
+          (when (and (!= a.frame 0) (not a.checked))
+            (let pos (at a.epilogues id))
+            (let n (- o.used pos))
+            (for k 0 functions
+              (invariant (<= k functions))
+              (let prev (at a.epilogues k))
+              (when
+                (and
+                  (!= prev 0)
+                  (< prev pos)
+                  (equal-bytes (window o.data prev n) (window o.data pos n)))
+                (set! o.used pos)
+                (emit-branch a 0x14000000 prev))))))
 
       (when (!= a.copies 0)
         (set! (at a.pc 64) o.used)
-        (if (> a.copies 1)
+        (cond
+          (on (and (> a.copies 2) (not a.checked))
+            (body
+              (put-block o
+                "8b0001e0 8b0101e1 eb01001f 540001a9 14000003 f8624823 f8224803 71002042 54ffffa2 11002042 34000222 71000442 38624823 38224803 35ffffa2 d65f03c0 14000003 f8408423 f8008403 71002042 54ffffa2 11002042 340000a2 38401423 38001403 71000442 54ffffa1 d65f03c0")))
+          (on (== a.copies 1)
+            (body
+              (put-block o
+                "34000202 8b0001e0 8b0101e1 eb01001f 54000109 8b020000 8b020021 385ffc23 381ffc03 71000442 54ffffa1 d65f03c0 38401423 38001403 71000442 54ffffa1 d65f03c0")))
           (body
             (put-block o
-              "340003a2 8b0001e0 8b0101e1 1200044c eb01001f 540001c9 8b020000 8b020021 350000cc b85fcc23 b81fcc03 71001042 54ffffa1 d65f03c0 385ffc23 381ffc03 71000442 54ffffa1 d65f03c0 350000cc b8404423 b8004403 71001042 54ffffa1 d65f03c0 38401423 38001403 71000442 54ffffa1 d65f03c0"))
-          (body
-            (put-block o
-              "34000202 8b0001e0 8b0101e1 eb01001f 54000109 8b020000 8b020021 385ffc23 381ffc03 71000442 54ffffa1 d65f03c0 38401423 38001403 71000442 54ffffa1 d65f03c0")))))
+              "340003a2 8b0001e0 8b0101e1 1200044c eb01001f 540001c9 8b020000 8b020021 350000cc b85fcc23 b81fcc03 71001042 54ffffa1 d65f03c0 385ffc23 381ffc03 71000442 54ffffa1 d65f03c0 350000cc b8404423 b8004403 71001042 54ffffa1 d65f03c0 38401423 38001403 71000442 54ffffa1 d65f03c0")))))
 
     (set! a.cur a.table)
     (let quads (u64 a.quads))
@@ -1894,7 +1951,7 @@
 
   (fn wasm-heights ((ir (slice u8)) (space (mut-slice u64))) bool
     (uses (read ir) (write space))
-    (bounds (stack 10992) (steps 36028797018963968))
+    (bounds (stack 10736) (steps 36028797018963968))
 
     (let (mut state) (type AState))
     (let a (ref state))
@@ -2047,11 +2104,14 @@
       (ensures (implies (== result 0) (and (not o.error) (<= o.used (len o.data))))))
 
     (let space (view-as u64 (window work 1841152 33792)))
-    (for j 0 (len space)
+    (let total (u64 (len space)))
+    (for j 0 total
+      (invariant (<= j total))
       (set! (at space j) 0))
 
+    (let (mut code) 0)
     (when wasm
-      (let code (wasm-checked src nodes (window work 0 792576) o WMode.Checked))
+      (set! code (wasm-checked src nodes (window work 0 792576) o WMode.Checked))
       (when (!= code 0) (return code))
       (when (not (wasm-heights (window o.data 0 o.used) space))
         (diag-header StackError "unsupported checked Wasm stack operation")
@@ -2069,7 +2129,7 @@
       (diag-header 7 "unsupported ARM64 run signature or Linux option")
       (return 7))
     (arm-header work o)
-    (let code (arm-linear src nodes work o (ref abi) true))
+    (set! code (arm-linear src nodes work o (ref abi) true))
     (when (== code 7)
       (diag-header 7
         "ARM64 effect lowering failed: unsupported ABI or register pressure"))
