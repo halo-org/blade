@@ -70,6 +70,84 @@
 
     (return (- 65536 accepts)))
 
+  (struct Probes
+    (rejects u64)
+    (flips u64)
+    (hits u64))
+
+  (fn replay-sweep
+    ((code (slice Inst))
+      (goals (slice VC))
+      (cert (mut-slice u64))
+      (scratch (mut-slice u64))
+      (wide bool)
+      (stats (ref Probes))) unit
+    (uses (read code goals) (write cert scratch stats))
+    (bounds (stack 32768) (steps 18446744073709551615))
+
+    (let (mut table) (type (array CacheEntry 64)))
+    (let (mut data) (type (array u8 12288)))
+    (let frame (select wide (u64 34) (u64 6)))
+    (assert (== (solve code goals 1 cert scratch) 4))
+    (for i 0 64
+      (let row (ref (at table i)))
+      (set! row.root (+ 1 (* i 2)))
+      (set! row.hit true)
+      (set! row.index (+ 72 (% i 8)))
+      (set! row.records (window data (* i 192) (+ row.index frame 32)))
+      (let bytes (window row.records row.index frame))
+      (set! (at bytes 0) 4)
+      (set! (at bytes 1) (select wide 128 0))
+      (for j 0 4
+        (assert (< (at cert j) 256))
+        (set! (at bytes (+ 2 (* j (select wide 8 1)))) (at cert j))))
+
+    (let sentinel 0xc0ffeebabe)
+    (for width 1 65
+      (let rows (window table 0 width))
+      (for slot 0 width
+        (let root (at rows slot root))
+        (let original (at rows slot records))
+        (let pos (at rows slot index))
+        (set! (at rows 0 last-row) 255)
+        (set! (at cert 0) sentinel)
+        (assert (== (cache-search rows (- root 1) code goals 1 cert scratch) 0))
+        (assert (== (cache-search rows root code goals 2 cert scratch) 0))
+        (assert (and (== (at cert 0) sentinel) (== (at rows slot index) pos)))
+        (set! stats.rejects (+ stats.rejects 2))
+        (for kept 0 frame
+          (set! (at rows slot records) (window original 0 (+ pos kept 32)))
+          (let n (cache-search rows root code goals 1 cert scratch))
+          (assert (and (== n 0) (not (verify code goals 1 cert n scratch))))
+          (assert (== (at rows 0 last-row) slot))
+          (assert (and (== (at cert 0) sentinel) (== (at rows slot index) pos)))
+          (set! stats.rejects (+ stats.rejects 1)))
+
+        (set! (at rows slot records) original)
+        (set! (at cert 4) sentinel)
+        (when (== width 64)
+          (for bit 0 (* 8 (- frame 2))
+            (let offset (+ pos 2 (/ bit 8)))
+            (let saved (at original offset))
+            (set! (at original offset) (^ saved (u8 (<< 1 (% bit 8)))))
+            (let count (cache-search rows root code goals 1 cert scratch))
+            (assert (and (== count 4) (not (verify code goals 1 cert count scratch))))
+            (assert
+              (and (== (at cert 4) sentinel) (== (at rows slot index) (+ pos frame))))
+            (set! (at original offset) saved)
+            (set! (at rows slot index) pos)
+            (set! stats.flips (+ stats.flips 1))))
+        (let n (cache-search rows root code goals 1 cert scratch))
+        (assert (and (== n 4) (verify code goals 1 cert n scratch)))
+        (assert (== (at cert 4) sentinel))
+        (set! stats.hits (+ stats.hits 1))
+        (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+        (assert (== (at rows slot index) (+ pos frame)))
+        (set! (at rows slot index) pos)
+        (set! stats.rejects (+ stats.rejects 1))))
+
+    unit)
+
   (fn reseal () u64
     (uses linux)
     (bounds (stack 4096) (steps 8589934592))
@@ -100,5 +178,12 @@
     (assert (== (vcgen code 7 goals) 2))
     (let small (tag-sweep code goals cert scratch false))
     (let wide (tag-sweep code goals cert scratch true))
-    (report (+ small wide))
+    (let (mut stats) (type Probes))
+    (replay-sweep code goals cert scratch false (ref stats))
+    (replay-sweep code goals cert scratch true (ref stats))
+    (report (+ small wide stats.rejects))
+    (assert (== (write 1 " ") 1))
+    (report stats.flips)
+    (assert (== (write 1 " ") 1))
+    (report stats.hits)
     (return 0)))
