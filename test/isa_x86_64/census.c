@@ -1,0 +1,322 @@
+/* Inspect only the fixed-address, single-RX Blade and Lisp0 artifacts.
+   Do not execute the input. Keep the code spans for a second, independent
+   check of every boundary and mnemonic with GNU objdump. */
+#include "model/x86.h"
+
+#include <assert.h>
+#include <elf.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#ifdef NDEBUG
+#error "The instruction census requires assertions"
+#endif
+
+enum { BASE = 0x400000, HEAD = sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr),
+       LIMIT = 4 * 1024 * 1024, ROW = 16 };
+static uint8_t file[LIMIT], starts[LIMIT], targets[LIMIT];
+static unsigned hits[OP_COUNT], prefixes[256], modes[4], scales[4], width[16];
+static unsigned instructions, slices, cuts, branches, indirect, calls, returns;
+
+static uint64_t le(size_t at, unsigned bytes)
+{
+    uint64_t value = 0;
+    assert(bytes <= 8 && at <= LIMIT - bytes);
+    memcpy(&value, file + at, bytes);
+    return value;
+}
+
+/* Only skip positive JMP spans with a matching address witness. Strings
+   and constant arrays materialize the address immediately after the data.
+   Vector tables are addressed relative to the next instruction instead. */
+static int literal(unsigned start, unsigned end, unsigned limit)
+{
+    if (end <= start || end >= limit) return 0;
+    if (limit - end >= 5 && (file[end] == 0xb8 || file[end] == 0x68) &&
+        le(end + 1, 4) == BASE + start) return 1;
+    static const uint8_t shuffle[] = {0xf3,0x44,0x0f,0x6f,0x15,2,0,0,0,0xeb,16};
+    if (end - start == 16 && start >= HEAD + sizeof shuffle &&
+        !memcmp(file + start - sizeof shuffle, shuffle, sizeof shuffle))
+        return 1;
+    if (end - start == 80 && limit - end >= 45) {
+        /* One 16-byte nibble mask and four lookup vectors. Each broadcast
+           addresses its own row, in order. */
+        for (unsigned k = 0; k < 5; ++k) {
+            unsigned pos = end + 9 * k;
+            if (le(pos, 4) != 0x5a7de2c4 || file[pos+4] != 5 + 8*k ||
+                (uint32_t)(pos + 9 + le(pos+5, 4)) != start + 16*k) return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* Lisp0's fatal routine consumes the call's return address as its message.
+   The string reader's escape map follows the syntax diagnostic. */
+static unsigned message(unsigned start, unsigned end)
+{
+    unsigned p = start;
+    while (p < end && file[p] >= 32 && file[p] <= 126) ++p;
+    if (p == start || p + 2 > end || file[p] != 10 || file[p+1]) return start;
+    p += 2;
+    const uint8_t escapes[] = {'n','t','r','0',10,9,13,0};
+    if (p + sizeof escapes <= end && !memcmp(file + p, escapes, sizeof escapes))
+        p += sizeof escapes;
+    return p;
+}
+
+static void count(const uint8_t *p, Instruction ins)
+{
+    ++instructions;
+    ++hits[ins.op];
+    ++width[ins.length];
+    if (ins.modrm) {
+        unsigned modrm = ins.modrm - 1;
+        ++modes[modrm >> 6];
+        assert(!!ins.sib == ((modrm >> 6) != 3 && (modrm & 7) == 4));
+        if (ins.sib) ++scales[(ins.sib - 1) >> 6];
+    } else assert(!ins.sib);
+    unsigned i = 0;
+    while (i < ins.length && (p[i] == 0x66 || p[i] == 0xf2 || p[i] == 0xf3 ||
+                             (p[i] & 0xf0) == 0x40)) ++prefixes[p[i++]];
+    assert(i < ins.length);
+    if (p[i] == 0xc4 || p[i] == 0xc5 || p[i] == 0x62) ++prefixes[p[i]];
+    if (ins.op == CALL) ++calls;
+    if (ins.op == RET) ++returns;
+    if (ins.relative) ++branches;
+    else if (ins.op == CALL || ins.op == JMP) ++indirect;
+}
+
+static void collect(const char *path, int lisp, FILE *out)
+{
+    FILE *in = fopen(path, "rb");
+    assert(in);
+    unsigned n = fread(file, 1, LIMIT, in);
+    assert(feof(in) && !ferror(in) && !fclose(in) && n > HEAD + ROW);
+    Elf64_Ehdr header;
+    Elf64_Phdr segment;
+    memcpy(&header, file, sizeof header);
+    memcpy(&segment, file + sizeof header, sizeof segment);
+    assert(!memcmp(header.e_ident, ELFMAG, SELFMAG) && header.e_machine == EM_X86_64 &&
+           header.e_entry == BASE + HEAD && header.e_phnum == 1 &&
+           header.e_phoff == sizeof header && header.e_phentsize == sizeof segment &&
+           segment.p_type == PT_LOAD && segment.p_vaddr == BASE && !segment.p_offset &&
+           segment.p_filesz == n && segment.p_flags == (PF_R | PF_X));
+    unsigned end = n;
+    if (lisp) {
+        const char tail[] = "lisp0: ()#f#t#<procedure>#<cycle>";
+        for (end = HEAD; end + sizeof tail <= n; ++end)
+            if (!memcmp(file + end, tail, sizeof tail - 1)) break;
+        assert(end + sizeof tail <= n);
+    } else {
+        assert(!memcmp(file + n - 8, "BLADETV1", 8));
+        uint64_t functions = le(n - ROW, 8);
+        assert(functions && functions <= (n - HEAD - ROW) / ROW);
+        end -= (functions + 1) * ROW;
+    }
+    memset(starts, 0, end);
+    memset(targets, 0, end);
+    unsigned before = instructions, fatal = 0, messages = 0, code = 0;
+    for (unsigned pc = HEAD; pc < end;) {
+        Instruction ins;
+        if (x86_decode(file + pc, end - pc, &ins) != STEP) {
+            fprintf(stderr, "%s: unmodeled instruction at %#x (%02x)\n", path, pc, file[pc]);
+            exit(1);
+        }
+        assert(ins.length && ins.length <= 15 && ins.length <= end - pc);
+        for (unsigned k = 0; k < ins.length; ++k) {
+            Instruction partial;
+            assert(x86_decode(file + pc, k, &partial) == PAGE_FAULT);
+            ++cuts;
+        }
+        starts[pc] = 1;
+        count(file + pc, ins);
+        assert(fwrite(file + pc, 1, ins.length, out) == ins.length);
+        code += ins.length;
+        pc += ins.length;
+        if (!ins.relative) continue;
+        uint64_t target = pc + ins.displacement;
+        assert(target >= HEAD && target < end);
+        targets[target] = 1;
+        if (!lisp && ins.op == JMP && literal(pc, target, end)) pc = target;
+        if (lisp && ins.op == CALL) {
+            unsigned next = message(pc, end);
+            if (next != pc) {
+                assert(!fatal || fatal == target);
+                fatal = target;
+                ++messages;
+                pc = next;
+            }
+        }
+    }
+    for (unsigned pc = HEAD; pc < end; ++pc) assert(!targets[pc] || starts[pc]);
+    if (lisp) {
+        assert(messages && n - end >= 2 * 73);
+        for (unsigned p = n - 2 * 73; p < n; p += 2) {
+            unsigned handler = p - le(p, 2);
+            assert(handler < end && starts[handler]);
+        }
+    } else {
+        for (unsigned pos = end; pos < n - ROW; pos += ROW) {
+            unsigned entry = le(pos, 4);
+            assert(entry < end && starts[entry]);
+        }
+    }
+    ++slices;
+    printf("%s instructions=%u code=%u inline_data=%u\n", path,
+           instructions - before, code, end - HEAD - code);
+}
+
+static int mnemonic(Instruction d, const char *name)
+{
+    static const char *const conditions[] = {
+        "o","no","b","ae","e","ne","be","a","s","ns","p","np","l","ge","le","g"
+    };
+#define NAME(op) [op] = #op
+    static const char *const words[OP_COUNT] = {
+        NAME(MOV), NAME(MOVZX), NAME(MOVSX), NAME(LEA), NAME(ADD), NAME(OR), NAME(ADC),
+        NAME(SBB), NAME(AND), NAME(SUB), NAME(XOR), NAME(CMP), NAME(TEST), NAME(NOT), NAME(NEG),
+        NAME(MUL), NAME(IMUL), NAME(DIV), NAME(IDIV), NAME(ROL), NAME(ROR), NAME(SHL),
+        NAME(SHR), NAME(SAR), NAME(SETCC), NAME(CMOVCC), NAME(JMP), NAME(JCC), NAME(CALL),
+        NAME(RET), NAME(PUSH), NAME(POP), NAME(SYSCALL), NAME(NOP), NAME(INC), NAME(DEC),
+        NAME(BT), NAME(CMPS), NAME(LEAVE), NAME(MOVSB), NAME(STOSB), NAME(XCHG), NAME(CDQ),
+        NAME(BSF), NAME(POPCNT), NAME(BSWAP), NAME(SHLX), NAME(SHRX), NAME(SARX), NAME(MOVSQ),
+        NAME(STOSQ), NAME(LODSB), NAME(SCASB), NAME(BTS), NAME(STC), NAME(CPUID), NAME(XGETBV),
+        NAME(MOVDQU), NAME(MOVDQA), NAME(PSHUFB), NAME(PALIGNR), NAME(PBLENDW), NAME(ADDSS),
+        NAME(DIVSS), NAME(CVTSI2SS), NAME(SHA256MSG1), NAME(SHA256MSG2), NAME(SHA256RNDS2),
+        NAME(PADDD), NAME(PADDQ), NAME(PXOR), NAME(PAND), NAME(POR), NAME(PCMPEQB),
+        NAME(PMOVMSKB), NAME(VMOVDQU), NAME(VPADDD), NAME(VPADDQ), NAME(VPXOR), NAME(VPAND),
+        NAME(VPOR), NAME(VPCMPEQB), NAME(VPMOVMSKB), NAME(ADDPS), NAME(MULPS), NAME(VADDPS),
+        NAME(VMULPS), NAME(MOVD), NAME(VMOVD), NAME(PMADDWD), NAME(VPMADDWD), NAME(PSHUFD),
+        NAME(VPSHUFD), NAME(VPMULLD), NAME(VEXTRACTI128), NAME(VZEROUPPER), NAME(MOVUPS),
+        NAME(VMOVUPS), NAME(PCMPEQD), NAME(PCMPGTD), NAME(MOVMSKPS), NAME(PSRLD), NAME(PSUBD),
+        NAME(VPSUBD), NAME(VPSRLW), NAME(VPSHUFB), NAME(VBROADCASTI128), NAME(KMOVW),
+        NAME(KNOTW), NAME(KXORW), NAME(VMOVDQU64), NAME(VPBROADCASTQ), NAME(VPCMPUQ),
+        NAME(VPCOMPRESSQ),
+    };
+#undef NAME
+    switch (d.op) {
+    case JCC: case SETCC: case CMOVCC: {
+        const char *stem = d.op == JCC ? "j" : d.op == SETCC ? "set" : "cmov";
+        return !strncmp(name, stem, strlen(stem)) && !strcmp(name + strlen(stem), conditions[d.cc]);
+    }
+    case MOV: return !strcmp(name, "mov") || !strcmp(name, "movabs");
+    case MOVSX: return !strcmp(name, "movsx") || !strcmp(name, "movsxd");
+    case CDQ: return !strcmp(name, d.bits == 64 ? "cqo" : d.bits == 32 ? "cdq" : "cwd");
+    case VPCMPUQ: return !strcmp(name, "vpcmpltuq");
+    case MOVSB: case MOVSQ: return !strcmp(name, "movs");
+    case STOSB: case STOSQ: return !strcmp(name, "stos");
+    case LODSB: return !strcmp(name, "lods");
+    case SCASB: return !strcmp(name, "scas");
+    default: return words[d.op] && !strcasecmp(name, words[d.op]);
+    }
+}
+
+/* Compare the explicit address, not just the mnemonic. The displacement
+   comes from the model with all registers zero. Use the actual ModRM and
+   SIB fields to check the register names and scale in the listing. */
+static int address(Instruction d, const char *line)
+{
+    static const char *const regs[] = {
+        "rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi",
+        "r8","r9","r10","r11","r12","r13","r14","r15"
+    };
+    const char *p = strchr(line, '[');
+    if (!p) return 0;
+    ++p;
+    unsigned mod = (d.modrm - 1) >> 6;
+    unsigned base = ((d.sib ? d.sib : d.modrm) - 1) & 7;
+    int omitted = !mod && base == 5;
+    if (!omitted || !d.sib) {
+        const char *reg = omitted ? "rip" : regs[base + 8 * (d.rex & 1)];
+        if (strncmp(p, reg, strlen(reg))) return 0;
+        p += strlen(reg);
+    }
+    if (d.sib) {
+        unsigned sib = d.sib - 1, index = ((sib >> 3) & 7) + 4 * (d.rex & 2);
+        if (index != RSP) {
+            if (!omitted && *p++ != '+') return 0;
+            const char *r = regs[index];
+            if (strncmp(p, r, strlen(r))) return 0;
+            p += strlen(r);
+            if (*p++ != '*' || *p++ != '0' + (1 << (sib >> 6))) return 0;
+        }
+    }
+    if (*p == ']') return !d.displacement;
+    char *end;
+    uint64_t disp = strtoull(p, &end, 0);
+    return end != p && *end == ']' && disp == d.displacement;
+}
+
+/* The flat stream has no embedded data. A wrong model length will no
+   longer land on objdump's next address, even for the last instruction. */
+static void compare(const char *path, const char *listing)
+{
+    FILE *in = fopen(path, "rb"), *text = fopen(listing, "r");
+    assert(in && text);
+    unsigned n = fread(file, 1, LIMIT, in), pc = 0, checked = 0;
+    assert(n && feof(in) && !ferror(in) && !fclose(in));
+    unsigned addresses = 0;
+    char line[512], word[32], arg[32];
+    while (fgets(line, sizeof line, text)) {
+        unsigned offset;
+        int fields = sscanf(line, " %x: %31s %31s", &offset, word, arg);
+        if (fields < 2) continue;
+        int prefix = !strcmp(word, "rex") || !strcmp(word, "rep") ||
+                     !strcmp(word, "repz") || !strcmp(word, "repnz");
+        const char *op = prefix ? arg : word;
+        Instruction d;
+        assert(!prefix || fields == 3);
+        if (offset != pc || x86_decode(file + pc, n - pc, &d) != STEP || !mnemonic(d, op)) {
+            fprintf(stderr, "objdump mismatch at flat offset %#x: %s", pc, line);
+            exit(1);
+        }
+        if (d.modrm && (d.modrm - 1) < 192) {
+            if (!address(d, line)) {
+                fprintf(stderr, "address mismatch at flat offset %#x: %s", pc, line);
+                exit(1);
+            }
+            ++addresses;
+        }
+        pc += d.length;
+        if (d.relative) {
+            char *end;
+            assert(fields == 3 && !prefix && !strncmp(arg, "0x", 2));
+            uint64_t target = strtoull(arg, &end, 16);
+            assert(!*end && target == pc + d.displacement);
+        }
+        ++checked;
+    }
+    assert(!ferror(text) && !fclose(text) && pc == n);
+    printf("objdump_agreements=%u bytes=%u addresses=%u\n", checked, pc, addresses);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 4 && !strcmp(argv[1], "--compare")) {
+        compare(argv[2], argv[3]);
+        return 0;
+    }
+    if (argc != 21) return 2;
+    FILE *out = fopen(argv[1], "wb");
+    assert(out);
+    for (int i = 2; i < argc; ++i) collect(argv[i], i == 2, out);
+    assert(!fclose(out));
+    unsigned families = 0, rex = 0, longest = 0;
+    for (unsigned i = 0; i < OP_COUNT; ++i) families += !!hits[i];
+    for (unsigned i = 0x40; i <= 0x4f; ++i) rex += prefixes[i];
+    for (unsigned i = 1; i < 16; ++i) if (width[i]) longest = i;
+    assert(prefixes[0x66] && prefixes[0xf2] && prefixes[0xf3] && rex);
+    assert(prefixes[0xc4] && prefixes[0xc5] && prefixes[0x62]);
+    assert(hits[SYSCALL] && hits[JCC] && calls && returns && indirect);
+    assert(hits[SHA256RNDS2] && hits[VPCOMPRESSQ] && hits[SCASB]);
+    for (unsigned i = 0; i < 4; ++i) assert(modes[i] && scales[i]);
+    printf("modrm=%u/%u/%u/%u sib_scales=%u/%u/%u/%u\n",
+           modes[0], modes[1], modes[2], modes[3], scales[0], scales[1], scales[2], scales[3]);
+    printf("images=%u instructions=%u families=%u longest=%u truncated=%u "
+           "rex=%u vex2=%u vex3=%u evex=%u direct=%u indirect=%u calls=%u ret=%u syscalls=%u\n",
+           slices, instructions, families, longest, cuts, rex, prefixes[0xc5], prefixes[0xc4],
+           prefixes[0x62], branches, indirect, calls, returns, hits[SYSCALL]);
+}
