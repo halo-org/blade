@@ -251,5 +251,7 @@ int main(void) {
     bench_intersect();
     bench_overlays();
     bench_ballots();
+    bench_closings();
+    bench_jsoncuts();
     return fflush(stdout) != 0;
 }

@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,041 workloads in both Blade Dev and Release,
+The first command checks 1,073 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -117,6 +117,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [intersect](intersect.blade) | Duplicate removal, insertion ranks and intersections of two sorted sequences |
 | [overlays](overlays.blade) | IPv6 prefix aliases, host and fallback routes and replacement in full tables |
 | [ballots](ballots.blade) | Raft vote persistence, log freshness and election term exhaustion after restart |
+| [closings](closings.blade) | Split WebSocket close frames, endpoint-specific codes and malformed reasons |
+| [jsoncuts](jsoncuts.blade) | JSON string reads across split escapes, surrogate pairs and invalid hex digits |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -406,6 +408,14 @@ Each vote starts with a nonempty log from term one. The first candidate
 has an older, shorter, matching or newer log. The C model predicts which
 candidate wins the vote across a restart and whether the next timeout
 can advance the term.
+
+Close frames carry a two-byte status and a two-byte reason. The C model
+checks the code before the reason. A repeated read must report the same
+error or a closed stream without consuming another byte.
+
+Each JSON string is split before its closing quote. The C model predicts
+the first invalid byte or the end of the token. The checksum includes
+both reader offsets, event bounds and the status on a final empty read.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
