@@ -337,5 +337,20 @@ int main(int argc, char **argv) {
             exercise(sign * (4.0f + 2 * odd));
         }
     }
+    /* Multiply by the predecessor of one. At FLT_MIN this is a tie
+       rounding up, but two subnormal units above it the product sits
+       just below a tie. Cancel FLT_MIN in the next lane to expose it. */
+    memset(a, 0, prefix * sizeof *a);
+    memset(a + middle, 0, 128 * sizeof *a);
+    memset(a + count - suffix, 0, suffix * sizeof *a);
+    b[middle] = 0x1.fffffep-1f;
+    b[count - lanes + 1] = 1;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        a[count - lanes + 1] = -sign * FLT_MIN;
+        a[middle] = sign * FLT_MIN;
+        exercise(0.0f);
+        a[middle] = sign * (FLT_MIN + 2 * FLT_TRUE_MIN);
+        exercise(sign * FLT_TRUE_MIN);
+    }
     finish_cases();
 }

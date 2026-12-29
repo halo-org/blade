@@ -259,5 +259,15 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 832; n < 896; ++n) message(input + offset, n);
+    /* Include literal padding-like bytes inside the message. Walk
+       the marker and a trailing nonzero byte across word and block
+       boundaries, ending on every possible partial-block length. */
+    memset(input, 0, 1024);
+    for (unsigned i = 0; i < 16; ++i) {
+        input[64 * i + i] = 0x80;
+        input[64 * i + 63 - i] = (uint8_t)(i + 1);
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 896; n < 960; ++n) message(input + offset, n);
     finish_cases();
 }

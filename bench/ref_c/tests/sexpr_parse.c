@@ -518,5 +518,30 @@ int main(int argc, char **argv) {
                   !ast[atom].next && ast[atom].end + 1 == ast[list].end, "resumed siblings");
         }
     }
+    /* After each close, attach three adjacent siblings, including
+       at top level. Quoted parentheses must not touch the stack. End
+       with an empty list so removing its close invalidates the input. */
+    const char siblings[] = ")\"(\"x\")\"";
+    for (unsigned depth = 1; depth <= 16; ++depth) {
+        size_t start = size - 3 - depth * sizeof siblings;
+        memset(source + size - 1024, '\n', 1024);
+        memset(source + start, '(', depth);
+        source[start + depth] = 'z';
+        for (unsigned i = 0; i < depth; ++i)
+            memcpy(source + start + depth + 1 + i * (sizeof siblings - 1),
+                   siblings, sizeof siblings - 1);
+        memcpy(source + size - 2, "()", 2);
+        exercise(1024);
+        check(used == 4 * depth + 2 && !ast[depth + 1].next, "innermost atom");
+        check(!ast[used].first && ast[used].end == size, "final empty list");
+        for (unsigned list = 1; list <= depth; ++list) {
+            unsigned id = depth + 2 + 3 * (depth - list);
+            check(ast[list].first == list + 1 && ast[list].next == id, "list siblings");
+            check(ast[id].next == id + 1 && ast[id + 1].next == id + 2 &&
+                  ast[id + 2].next == (list == 1 ? used : 0) &&
+                  ast[id + 2].end == ast[list].end + 7,
+                  "quoted siblings");
+        }
+    }
     finish_cases();
 }

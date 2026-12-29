@@ -599,6 +599,38 @@ static void conjunction(clause *f) {
     }
 }
 
+/* Vote on the first input and both table outputs. The four possible
+   input pairs give a four-bit vote mask, with x0 set in rows 1 and 3. */
+static void majority(clause *f) {
+    for (int a = 0; a < 16; ++a) {
+        for (int b = 0; b < 16; ++b) {
+            int votes = (a & b) | (10 & (a | b));
+            for (int want = 0; want < 2; ++want) {
+                int n = 0;
+                for (int pair = 0; pair < 4; ++pair) {
+                    f[n++] = forbid(pair + 4 * (1 - ((a >> pair) & 1)), 2);
+                    f[n++] = forbid(pair + 4 * (1 - ((b >> pair) & 1)), 3);
+                }
+                for (int row = 0; row < 8; ++row) {
+                    int sum = (row & 1) + ((row >> 1) & 1) + (row >> 2);
+                    if ((sum >= 2) == want) continue;
+                    clause c = forbid(row, 3);
+                    c.lit[1] += 2; /* Vote on x0, x2 and x3. */
+                    f[n++] = c;
+                }
+                int possible = want ? votes != 0 : votes != 15;
+                exercise(f, n, possible);
+                if (possible) {
+                    const int *v = states[0].value;
+                    int pair = v[0] + 2 * v[1];
+                    check(v[2] == ((a >> pair) & 1) && v[3] == ((b >> pair) & 1) &&
+                          (v[0] + v[2] + v[3] >= 2) == want, "majority witness");
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -658,5 +690,6 @@ int main(int argc, char **argv) {
     edge_rows(f);
     bridge(f);
     conjunction(f);
+    majority(f);
     finish_cases();
 }

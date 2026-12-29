@@ -579,6 +579,30 @@ static void fill_centers(unsigned n, int reverse) {
     finish_trace();
 }
 
+/* Move a contiguous run one key at a time. Reinsert the hole left by
+   the previous delete, including after a root split or contraction. */
+static void slide_one(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t base = (UINT32_C(1) << 31) - n / 2;
+    for (unsigned i = 1; i <= n; ++i) command(add, base + i, 0);
+    for (unsigned i = 1; i <= n; ++i) {
+        uint32_t key = base + (reverse ? n + 1 - i : i);
+        uint32_t hole = reverse ? key + 1 : key - 1;
+        command(drop, key, key);
+        command(add, hole, 0);
+        command(probe, key, 0);
+        command(probe, hole, hole);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "shifted run");
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t key = base + i + (reverse ? 2 : 0);
+        command(drop, key, key);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -671,6 +695,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         fill_centers(domains[i], 0);
         fill_centers(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        slide_one(domains[i], 0);
+        slide_one(domains[i], 1);
     }
     finish_cases();
 }
