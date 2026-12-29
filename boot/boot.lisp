@@ -1047,7 +1047,10 @@
 (define jcc (lambda (yes x cc)
   (if cc
     (begin (set! cc (condition x cc))
-      (jump (if yes (car (cdr cc)) (car (cdr (cdr cc)))) 6))
+      ; Emit both opcode bytes and the reserved rel32 at once.
+      (set! cc (if yes (car (cdr cc)) (car (cdr (cdr cc)))))
+      (if (> pc limit) (slow-le cc 6) (set! pc (store-le! image pc cc 6)))
+      (set! pending (cons pc pending)))
     (branch-test yes (dispatch x (assq (car x) (vector-ref ops (symbol-slot (car x)))))))))
 ; Compare frame scalars in place. The sign-extended imm8 has the
 ; same value for either signedness, so the left type still selects CC.
@@ -1521,9 +1524,11 @@
 (define restore-env (lambda (saved result) (set! env saved) result))
 (define sequence (lambda (xs)
   (if (null? xs) (error "missing statement")
-    (if (assq (if (pair? (car xs)) (car (car xs)) (car xs)) '((invariant) (decreases)))
-      (sequence (cdr xs))
-      (restore-env env (body xs #f #f))))))
+    (if (pair? (car xs))
+      (if (assq (car (car xs)) '((invariant) (decreases))) (sequence (cdr xs))
+        (restore-env env (statement (car xs) (car (car xs)) (cdr xs) #f #f)))
+      (if (assq (car xs) '((invariant) (decreases))) (sequence (cdr xs))
+        (restore-env env (body xs #f #f)))))))
 (define block (lambda (x)
   (if (not (= (car x) 'body)) (error "expected body") nil)
   (if (null? (cdr x)) #f (restore-env env (body (cdr x) #f #f)))))
