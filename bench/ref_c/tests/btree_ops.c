@@ -1,13 +1,13 @@
 #include "../btree_ops.c"
 #include "cases.h"
 
-static unsigned validate(uint32_t id, uint32_t low, uint32_t high, int depth, int *height) {
+static unsigned validate(uint32_t id, uint64_t low, uint64_t high, int depth, int *height) {
     check(id > 0 && id <= used && depth < 16, "invalid B-tree link");
     node *p = &pool[id];
     check(p->n <= max && (id == root || p->n >= min), "B-tree occupancy");
     unsigned total = p->n;
     for (unsigned i = 0; i <= p->n; ++i) {
-        uint32_t end = i == p->n ? high : p->key[i];
+        uint64_t end = i == p->n ? high : p->key[i];
         check(low < end, "B-tree order");
         check(!!p->child[i] == !!p->child[0], "B-tree node shape");
         if (p->child[i]) {
@@ -51,7 +51,10 @@ static void command(enum operation op, uint32_t key, uint32_t expected) {
     uint32_t prior = lookup(key);
     check(prior == expected, "unexpected prior membership");
     found[words++] = prior;
-    if (op == add && !prior) insert(key);
+    if (op == add && !prior) {
+        if (!root) root = alloc_node();
+        insert(key);
+    }
     if (op == drop && prior) remove_key(key);
     uint32_t after = lookup(key);
     check(after == (op == add ? key : op == drop ? 0 : expected), "stale membership");
@@ -136,6 +139,49 @@ static void churn(unsigned n, unsigned mode) {
     finish_trace();
 }
 
+/* Drain by deleting a live root separator on every step. After each
+   collapse rebuild in the same arena without resetting the allocator.
+   Alternate unsigned endpoints with neighbors across the sign boundary. */
+static uint32_t edge(unsigned i) {
+    switch (i % 4) {
+        case 0: return UINT32_MAX - i / 4;
+        case 1: return 1 + i / 4;
+        case 2: return INT32_MAX - i / 4;
+        default: return (UINT32_C(1) << 31) + i / 4;
+    }
+}
+
+static void separators(unsigned n) {
+    words = used = 0;
+    root = alloc_node();
+    for (unsigned round = 0; round < 4; ++round) {
+        unsigned before = used;
+        for (unsigned i = 0; i < n; ++i) {
+            uint32_t k = edge(round % 2 ? n - i - 1 : i);
+            command(add, k, 0);
+            command(add, k, k);
+        }
+        if (round) check(used > before, "missing fresh root");
+        command(probe, 0, 0);
+        for (unsigned left = n; left; --left) {
+            if (left <= 32 || left % 64 == 0 || left == n) {
+                int height = 0;
+                check(validate(root, 0, UINT64_C(1) << 32, 1, &height) == left,
+                      "separator count");
+            }
+            node *p = &pool[root];
+            unsigned index = round == 0 ? 0 : round == 1 ? p->n - 1 :
+                             round == 2 ? p->n / 2 : (left % 2 ? 0 : p->n - 1);
+            uint32_t k = p->key[index];
+            command(drop, k, k);
+            command(drop, k, 0);
+        }
+        check(!root, "root did not collapse");
+        for (unsigned i = 0; i < n; ++i) command(probe, edge(i), 0);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -163,5 +209,10 @@ int main(int argc, char **argv) {
                                 511, 512, 513, 1024};
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i)
         for (unsigned mode = 0; mode < 4; ++mode) churn(domains[i], mode);
+    for (unsigned n = 1; n <= 2 * max + 2; ++n) separators(n);
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i)
+        if (domains[i] > 2 * max + 2) separators(domains[i]);
+    for (unsigned n = 4095; n <= 4097; ++n) separators(n);
+    for (unsigned n = 8191; n <= 8193; ++n) separators(n);
     finish_cases();
 }
