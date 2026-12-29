@@ -629,11 +629,25 @@ def contextual_forms():
     yield from continuations(sites, layers, leaves)
 
 
+def place_forms():
+    # The same at head can be a writable place or the value passed to a
+    # reference. Resume before its index, optional field or outer close.
+    sites = (function('(set! (at FOCUS n key) n) n'),
+             function('(set! (at rows FOCUS key) n) n'),
+             function('(touch (mut-ref (at rows FOCUS))) n'),
+             function('(let item (ref (at FOCUS n))) n'))
+    layers = ('(+ 1 FOCUS)', '(window rows FOCUS n)', '(old FOCUS)')
+    leaves = ('(- (len rows) 1~)', '(>> (at rows n) 1~)',
+              '(% (f n) 4~)', '(if true (old n) (f n)~)')
+    yield from continuations(sites, layers, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
     seen = set()
-    for left, child, suffix in chain(resumed_forms(), contextual_forms()):
+    accepted = refused = 0
+    for left, child, suffix in chain(resumed_forms(), contextual_forms(), place_forms()):
         prefix = left + child
         opener = len(tokens(left))
         resume = len(tokens(prefix))
@@ -643,8 +657,13 @@ def recovery_boundaries(cli, grammars):
             note += " or '(case ...)'"
         # A second illegal sibling makes it observable if error recovery
         # reports a later token instead of the first bad continuation.
-        for tail, reason in [(suffix, None), ('', 'unexpected end of file'),
-                             ('illegal 99' + suffix, "syntax error: unexpected 'illegal'")]:
+        # The invalid head fuses with '(' across a CRLF. Highlight the
+        # head on the next line, not the opening delimiter on this one.
+        variants = ((suffix, None, line, 6, 0),
+                    ('', 'unexpected end of file', line, 6, 1),
+                    ('illegal 99' + suffix, "syntax error: unexpected 'illegal'", line, 6, 7),
+                    ('( \r\n  import bad)' + suffix, "syntax error: unexpected 'import'", line + 1, 3, 6))
+        for tail, reason, row, col, width in variants:
             text = prefix + tail
             assert text not in seen
             seen.add(text)
@@ -661,12 +680,22 @@ def recovery_boundaries(cli, grammars):
                 if reason:
                     lines = results[0].stderr.decode().splitlines()
                     assert not results[0].stdout
-                    assert lines[:2] == [f'error[E003]: {reason}', f'  --> {cli.input}:{line}:6']
+                    assert lines[:2] == [f'error[E003]: {reason}', f'  --> {cli.input}:{row}:{col}']
                     assert f'  ::: {cli.input}:{line - 1}:4' in lines and note in lines, lines
+                    primary = 'unexpected here' if tail else 'expected more input'
+                    secondary = 'while parsing this form' if tail else 'unclosed form started here'
+                    assert lines[4].endswith('|' + ' ' * col + '^' * width + ' ' + primary), lines
+                    mark = '|    ' + '-' * len(stream[opener]) + ' ' + secondary
+                    assert any(part.endswith(mark) for part in lines), lines
                 elif mode == 'fmt':
                     assert tokens(results[0].stdout.decode()) == stream
-    assert len(seen) == 3 * (384 + 256 + 32 + 256 + 256 + 64 + 256)
-    print(f'resumed_forms={len(seen) // 3} resumed_span_pairs={2 * len(seen) // 3}')
+            if reason:
+                refused += 1
+            else:
+                accepted += 1
+    assert accepted == 384 + 256 + 32 + 256 + 256 + 64 + 256 + 128
+    assert refused == 3 * accepted and len(seen) == accepted + refused
+    print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
 
 
