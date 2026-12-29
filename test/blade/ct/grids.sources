@@ -1,0 +1,103 @@
+::ct_verify_mux.blade
+(module GridMux
+  (export Cell pick)
+  (import Ct)
+
+  (struct Cell (open-record)
+    (top u64)
+    (base u64))
+
+  (fn pick ((tag u64) (x u64) (y u64)) u64
+    (ct)
+    (bounds (stack 512) (steps 2048))
+
+    (let bit (& tag 1))
+    (let a (ct_select_u64 bit x y))
+    (let b (ct_select_u64 bit y x))
+    (return (ct_select_u64 (& (>> tag 1) 1) (+ a (* b 3) 7) (^ (* a 5) b 11)))))
+::ct_verify_grids.blade
+(module GridCarrier
+  (export route)
+  (import GridMux LabelGate Ct)
+
+  (fn extract ((data (slice u8)) (grid (slice Cell))) u64
+    (ct)
+    (uses (read data grid))
+    (bounds (stack 4096) (steps 1000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64) (!= (len grid) 24)) (return 0))
+    (let mid (>> n 1))
+    (return (u64 (at data mid))))
+
+  (fn route ((data (slice u8)) (rows (slice Cell))) u64
+    (ct)
+    (uses (read data rows))
+    (bounds (stack 8192) (steps 2500000))
+
+    (let width (len data))
+    (when (or (== width 0) (!= (len rows) 25)) (return 0))
+    (let grid (window rows 1 24))
+    (let raw (+ (extract data grid) (* 7 (u64 (at data (- width 1))))))
+    (let value raw)
+    (return (consume value width data))))
+::ct_verify_feed.blade
+(module GridFeed
+  (export main)
+  (import GridMux GridCarrier Ct)
+
+  (fn sum ((data (slice u8))) u64
+    (ct)
+    (uses (read data))
+    (bounds (stack 256) (steps 4096))
+
+    (let n (len data))
+    (when (> n 64) (return 0))
+    (let (mut total) (type u64 0))
+    (for i 0 n
+      (set! total (+ total (u64 (at data i)))))
+
+    (return total))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 32768) (steps 4000000))
+
+    (when (!= (argc) 2) (return 0))
+    (let data (argv 1))
+    (let n (len data))
+    (when (or (== n 0) (> n 64)) (return 1))
+    (let (mut result) (type (array u8 2)))
+    (set! (at result 0) (u8 (sum data)))
+    (let last (- n 1))
+    (let (mut lanes) (type (array Cell 4)))
+    (for i 0 4
+      (let offset (/ (* i last) 7))
+      (set! (at lanes i) (Cell (at data offset) (at data (- last offset)))))
+
+    (let (mut rows) (type (array Cell 32)))
+    (let start (+ 2 (% n 4)))
+    (for i 0 4
+      (let pos (% (+ n i) 4))
+      (let left (at lanes pos))
+      (let right (at lanes (% (+ pos 1) 4)))
+      (let tag (^ left.top right.base))
+      (let swap (& tag 1))
+      (let x (ct_select_u64 swap left.base right.top))
+      (let y (ct_select_u64 swap right.top left.base))
+      (set! (at rows (+ start i)) left)
+      (set! (at rows (+ start 4 i)) (Cell x y))
+      (set!
+        (at rows (+ start 8 i))
+        (Cell
+          (pick (+ left.base right.top) left.top right.base)
+          (pick tag left.base right.top))))
+
+    (for i 0 12
+      (let cell (at rows (+ start i)))
+      (set! (at rows (+ start 12 i)) (Cell cell.base cell.top)))
+
+    (let outer (window rows 1 30))
+    (let view (window outer (- start 2) 25))
+    (set! (at result 1) (u8 (route data view)))
+    (return (u64 (!= (write 1 result) 2)))))
