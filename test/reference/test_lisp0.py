@@ -21,6 +21,30 @@ def build(directory):
     return write_exe(directory / 'lisp0', assemble(asm0, SOURCE.read_bytes()))
 
 
+def check_handlers(asm0, source, image):
+    # Rebuild the table as ordinary jumps so stale offsets can be repaired
+    # before Lisp0 is able to bootstrap the native layout checker.
+    body, marker, table = source.partition(b'\n:handler_table\n')
+    rows = re.findall(rb'# back16 (\w+) +(\d+) (.+)', table)
+    assert [int(op) for _, op, _ in rows] == list(range(73))
+    jumps = b''.join(b'jmp ' + label + b'\n' for label, _, _ in rows)
+    probe = assemble(asm0, body + marker + jumps)
+    start = len(probe) - 5 * len(rows)
+    assert len(image) == start + 2 * len(rows)
+    fixes = []
+    for i, (opcode, displacement) in enumerate(struct.iter_unpack('<Bi', probe[start:])):
+        assert opcode == 0xe9
+        target = start + 5 * (i + 1) + displacement
+        assert 120 <= target < start
+        slot = start + 2 * i
+        expected = struct.pack('<H', slot - target)
+        if image[slot:slot+2] != expected:
+            label, _, description = rows[i]
+            fixes.append(f'    db {expected[0]:#04x} db {expected[1]:#04x}  '
+                         f'# back16 {label.decode()}  {i} {description.decode()}')
+    assert not fixes, 'stale Lisp0 handler offsets\n' + '\n'.join(fixes)
+
+
 def reject(vm, message, *args):
     p = checked(vm, *args, status=1, error=None)
     assert message in p.stderr.decode(), (args, message, p.stderr)
@@ -568,8 +592,9 @@ def test(temp):
     ns = median_ns(11, vm, build, temp)
     print(f'bootstrap_hex0_asm0_lisp0_ms={ns / 1e6:.6f}')
     print(f'lisp0_binary_bytes={vm.stat().st_size}')
-    assert vm.stat().st_size < 6680
     asm = SOURCE.read_bytes()
+    check_handlers(temp / 'asm0', asm, vm.read_bytes())
+    assert vm.stat().st_size <= 6460
     print(f'lisp0_asm_lines={len(asm.splitlines())}')
     size = b'16777216  # bytes per semispace'
     assert asm.count(size) == 1, 'missing semispace sizing instruction'
