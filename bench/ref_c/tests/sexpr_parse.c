@@ -308,5 +308,25 @@ int main(int argc, char **argv) {
             check(!ast[tail].next && ast[tail].end + 1 == ast[list].end, "string closes list");
         }
     }
+    /* With no spaces, each delimiter ends one token and begins the next.
+       Semicolons and parentheses inside the string remain ordinary data. */
+    for (unsigned n = 1; n <= 32; ++n) {
+        const char group[] = "()id\"(;)\"";
+        size_t start = size - 2 - n * (sizeof group - 1);
+        memset(source + size - 1024, '\n', 1024);
+        source[start] = '(';
+        for (unsigned i = 0; i < n; ++i)
+            memcpy(source + start + 1 + i * (sizeof group - 1), group, sizeof group - 1);
+        source[size - 1] = ')';
+        exercise(1024);
+        check(used == 1 + 3 * n && ast[1].first == 2, "adjacent group count");
+        for (unsigned i = 2; i <= used; i += 3) {
+            node empty = ast[i], atom = ast[i + 1], text = ast[i + 2];
+            check(!empty.first && empty.next == i + 1 && atom.next == i + 2, "adjacent links");
+            check(empty.end == atom.start && atom.end == text.start, "adjacent spans");
+            check(text.end == text.start + 5 && text.next == (i + 2 == used ? 0 : i + 3),
+                  "adjacent string");
+        }
+    }
     finish_cases();
 }

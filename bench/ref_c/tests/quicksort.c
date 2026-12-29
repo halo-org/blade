@@ -179,5 +179,19 @@ int main(int argc, char **argv) {
         }
         compare_range(22);
     }
+    /* At width 21 force opposite pivots regardless of the middle key.
+       C samples both ends, Blade both quarter points. Exhaust all words
+       over the adjacent keys below and above the 32-bit carry. */
+    for (unsigned word = 0; word < 131072; ++word) {
+        unsigned bits = word;
+        data[1] = data[21] = UINT64_MAX;
+        data[6] = data[16] = 0;
+        for (unsigned i = 2; i <= 20; ++i) {
+            if (i == 6 || i == 16) continue;
+            data[i] = (uint64_t)UINT32_MAX + (bits & 1);
+            bits >>= 1;
+        }
+        compare_range(21);
+    }
     finish_cases();
 }

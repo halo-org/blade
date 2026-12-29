@@ -317,6 +317,30 @@ static void replace_half(unsigned n, unsigned phase) {
     finish_trace();
 }
 
+/* Widen a central gap, probing both surviving edges after each erase.
+   Refill the gap from its edges, alternating high and low keys. */
+static void hollow(unsigned n, unsigned reverse) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t base = (UINT32_C(1) << 31) - n / 2;
+    for (unsigned i = 0; i < n; ++i) command(add, base + (reverse ? n - i - 1 : i), 0);
+    uint32_t lo = base + n / 2, hi = lo;
+    for (unsigned i = 0; i < n / 2; ++i) {
+        uint32_t key = i % 2 == reverse ? --lo : hi++;
+        command(drop, key, key);
+        command(probe, lo - 1, lo - 1);
+        command(probe, hi, hi);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT64_C(1) << 32, 1, &height) == n - n / 2, "central gap");
+    while (lo < hi) {
+        command(add, --hi, 0);
+        if (lo < hi) command(add, lo++, 0);
+    }
+    for (unsigned i = 0; i < n; ++i) command(drop, base + i, base + i);
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -370,5 +394,9 @@ int main(int argc, char **argv) {
         for (unsigned first = 0; first < 4; ++first) bands(domains[i], first);
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i)
         for (unsigned phase = 0; phase < 4; ++phase) replace_half(domains[i], phase);
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        hollow(domains[i], 0);
+        hollow(domains[i], 1);
+    }
     finish_cases();
 }
