@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 945 workloads in both Blade Dev and Release,
+The first command checks 977 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -111,6 +111,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [requests](requests.blade) | HTTP/1.1 request writing and segmented reads with fixed-length and chunked bodies |
 | [mapkeys](mapkeys.blade) | CBOR map order on split byte-string keys, duplicate keys and width transitions |
 | [resends](resends.blade) | Partial echo frames, deferred headers, zero-byte sends, EOF, excessive acknowledgements and reset |
+| [drains](drains.blade) | Ring reads interleaved with bursts, lookahead, empty requests and clears |
+| [splitcrc](splitcrc.blade) | CRC-32 and CRC-32C over two spans with a gap and intact or damaged trailers |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -371,6 +373,16 @@ Each echo operation starts a partial write and offers a second header
 before the first frame drains. The C reference predicts the read and
 write ranges from the two frame lengths. EOF permits a final write.
 Reset and malformed acknowledgements stop progress immediately.
+
+Each drain operation performs 32 writes and reads, then pops the remaining
+queue one byte at a time. The C reference shifts unread bytes to the front
+of a linear buffer. A short read must preserve the previous contents of
+the unread part of the destination.
+
+Each packet skips a gap between two spans. Blade appends a little-endian
+checksum to each running state, first as written and then with one bit
+flipped. The C reference assembles each packet and recomputes both
+checksums from scratch using bitwise polynomial division.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
