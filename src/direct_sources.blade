@@ -3,44 +3,62 @@
   (import DirectContext DirectEffects DirectGenerics Diag Lex Normalize Parse Patterns
     Session)
 
+  (fn source-record ((path (slice u8)) (start u64) (end u64) (root u64) (marker u64))
+    SourceFile
+    (uses (read path))
+    (bounds (stack 72) (steps 8))
+    (spec
+      (ensures
+        (== result.start start)
+        (== result.end end)
+        (== result.root root)
+        (== result.marker marker)))
+
+    (SourceFile path start end root marker))
+
   (fn input-features ((c (ref Driver)) (src (slice u8)) (tree (slice Node))) bool
     (uses (write c) (read src tree))
-    (bounds (stack 232) (steps 1099511627776))
+    (bounds (stack 216) (steps 1099511627776))
 
-    (let (mut patterns) (type bool false))
+    (let (mut patterns) false)
     (assert (<= (len tree) 262144))
     (for i 0 262144
       (invariant (<= i (len tree)))
       (when (== i (len tree)) (return patterns))
-      (let k (at tree i kind))
+      (let node (ref (at tree i)))
       (when
         (or
-          (== k Tok.Group)
-          (== k Tok.Case)
-          (and (== k Tok.Let) (== (at tree (+ i 1) kind) Tok.Head)))
+          (== node.kind Tok.Group)
+          (== node.kind Tok.Case)
+          (and (== node.kind Tok.Let) (== (at tree (+ i 1) kind) Tok.Head)))
         (set! patterns true))
-      (when (== k Tok.Comptime) (set! c.folding true))
-      (when (and (>= k Tok.Effect) (<= k Tok.Escape)) (set! c.effects true))
-      (when (and (== k Tok.Uses) (effect-row src tree i)) (set! c.effects true)))
+      (when (== node.kind Tok.Comptime) (set! c.folding true))
+      (when
+        (or
+          (and (>= node.kind Tok.Effect) (<= node.kind Tok.Escape))
+          (and (== node.kind Tok.Uses) (effect-row src tree i node.end)))
+        (set! c.effects true)))
 
-    (return patterns))
+    patterns)
 
-  (fn effect-row ((src (slice u8)) (tree (slice Node)) (i u64)) bool
+  (fn effect-row ((src (slice u8)) (tree (slice Node)) (i u64) (end u64)) bool
     (uses (read src tree))
-    (bounds (stack 160) (steps 17179869184))
+    (bounds (stack 136) (steps 17179869184))
 
-    (let end (u64 (at tree i end)))
     (assert (<= end 262144))
-    (let (mut x) (type u64 (+ i 1)))
-    (for j x end
+    (let (mut x) (+ i 1))
+    (for j i end
+      (invariant (>= j i))
       (assert (<= j x))
       (when (== x j)
-        (when (== (at tree x kind) Tok.Name)
-          (let name (window src (at tree x start) (at tree x size)))
-          (when (not (fx-reserved name)) (return true)))
-        (set! x (at tree x end))))
+        (when
+          (and
+            (== (at tree j kind) Tok.Name)
+            (not (fx-reserved (window src (at tree j start) (at tree j size)))))
+          (return true))
+        (set! x (at tree j end))))
 
-    (return false))
+    false)
 
   (fn ingest
     ((c (ref Driver))
@@ -62,7 +80,7 @@
             (== (kind c (old c.count)) Tok.Module)))))
 
     (let base c.size)
-    (let (mut end) (type u64 base))
+    (let (mut end) (type u64))
     (if c.buffered
       (body
         (set! end (at c.files c.file-count end)))
@@ -75,37 +93,36 @@
       (explain-lex path slice-src)
       (return 0))
     (let start c.count)
-    (let count
-      (parse-with table
-        (window tokens 0 n)
-        (window c.nodes start (- (len c.nodes) start))))
+    (let input-tokens (window tokens 0 n))
+    (let tree (window c.nodes start (- (len c.nodes) start)))
+    (let count (parse-with table input-tokens tree))
     (when (== count 0)
-      (explain-parse path slice-src (window tokens 0 n) n)
+      (explain-parse path slice-src input-tokens n)
       (return 0))
-    (when
-      (and validate
-        (not (validate-attributes path slice-src (window c.nodes start count) 4)))
+    (let parsed (window tree 0 count))
+    (when (and validate (not (validate-attributes path slice-src parsed 4)))
       (let _ (exit-group 4)))
-    (when (< c.file-count (len c.files))
-      (when (>= c.file-count 64) (return 0))
-      (let (mut marker) (type u64 0))
-      (when (== (kind c (+ start 2)) Tok.Pure)
-        (set! marker (at c.nodes (+ start 2) start))
-        (set! c.pure-roots (| c.pure-roots (<< (u64 1) c.file-count))))
-      (set! (at c.files c.file-count) (SourceFile path base end start marker))
-      (set! c.file-count (+ c.file-count 1)))
+    (let file c.file-count)
+    (when (< file (len c.files))
+      (when (>= file 64) (return 0))
+      (let marker-id (+ start 2))
+      (let marker-node (ref (at c.nodes marker-id)))
+      (let (mut marker) (type u64))
+      (when (== marker-node.kind Tok.Pure)
+        (set! marker marker-node.start)
+        (set! c.pure-roots (| c.pure-roots (<< 1 file))))
+      (set! (at c.files file) (source-record path base end start marker))
+      (set! c.file-count (+ file 1)))
     (set! c.size end)
-    (let (mut peak) (type u64 count))
+    (let (mut lowered) count)
     (when (not c.syntax-only)
-      (let tree (window c.nodes start (- (len c.nodes) start)))
-      (let (mut lowered) (type u64 count))
-      (when (input-features c slice-src (window tree 0 count))
+      (when (input-features c slice-src parsed)
         (set! lowered (lower-patterns path slice-src tree count (view-as Node tokens))))
-      (when (> lowered peak) (set! peak lowered))
       (when (!= (normalize path slice-src tree lowered (view-as u32 tokens)) lowered)
         (let _ (exit-group 9))))
     (set! c.count (+ start (at c.nodes start end)))
-    (return peak))
+    (when (> lowered count) (return lowered))
+    count)
 
   (fn core-source ((c (ref Driver)) (path (slice u8)) (start u64) (base u64)) bool
     (uses linux (read c path))
@@ -120,31 +137,29 @@
       (when (== (kind c j) Tok.Vec)
         (explain-not-core path
           (window c.source base (- c.size base))
-          (u64 (at c.nodes j start))
-          (u64 (at c.nodes j size)))
+          (at c.nodes j start)
+          (at c.nodes j size))
         (return false)))
 
-    (return true))
+    true)
 
   (fn strip-marker ((c (ref Driver)) (start u64)) unit
     (uses (write c))
     (bounds (stack 104) (steps 1073741824))
 
-    (when (!= (kind c (+ start 2)) Tok.Pure) (return unit))
+    (let first (+ start 2))
+    (when (!= (kind c first) Tok.Pure) (return unit))
     (let module-node (ref (at c.nodes start)))
     (set! module-node.end (- module-node.end 1))
     (set! module-node.flat (- module-node.flat 7))
     (set! c.count (- c.count 1))
-    (let first (+ start 2))
     (let nodes (u64 c.count))
     (assert (<= nodes 262144))
     (for i first nodes
       (invariant (>= i first))
       (set! (at c.nodes i) (at c.nodes (+ i 1)))
       (let item (ref (at c.nodes i)))
-      (set! item.end (- item.end 1)))
-
-    (return unit))
+      (set! item.end (- item.end 1))))
 
   (fn prepare-module ((c (ref Driver)) (start u64) (lower bool)) bool
     (uses (write c))
@@ -167,7 +182,7 @@
         (- c.count start)
         (view-as Node c.values)))
     (set! c.count (+ start n))
-    (return (!= n 0)))
+    (!= n 0))
 
   (fn index-module ((c (ref Driver)) (start u64) (base u64)) unit
     (uses linux (write c))
@@ -178,7 +193,7 @@
         (== (next c start) c.count)
         (== (at c.nodes start start) (+ base (old (at c.nodes start start))))))
 
-    (let (mut aliases) (type bool false))
+    (let (mut aliases) false)
     (let nodes (u64 c.count))
     (assert (<= nodes 262144))
     (for i start nodes
@@ -187,59 +202,57 @@
       (set! node.start (+ base node.start))
       (set! node.end (+ start node.end))
       (set! (at c.module-id i) start)
-      (let k node.kind)
-      (if (or (== k Tok.Name) (== k Tok.Head))
+      (if (or (== node.kind Tok.Name) (== node.kind Tok.Head))
         (body
+          (let tag (& node.flat 0xff000000))
+          (let (mut symbol) i)
           (cond
-            (on (< node.flat PatternBinder)
-              (body
-                (set! (at c.symbol i) (intern c i node.start node.size))))
             (on (>= node.flat 0x80000000)
               (body
                 (set! c.matches true)
-                (set! (at c.symbol i) (+ start (& node.flat 0x7fffffff)))))
-            (on (== (& node.flat 0xff000000) PatternBinder)
+                (set! symbol (+ start (& node.flat 0x7fffffff)))))
+            (on (== tag PatternBinder)
               (body
-                (set! (at c.values (& node.flat 0xffffff) root) i)
-                (set! (at c.symbol i) i)))
-            (on (== (& node.flat 0xff000000) PatternUse)
+                (set! (at c.values (& node.flat 0xffffff) root) i)))
+            (on (== tag PatternUse)
               (body
-                (set! (at c.symbol i) (at c.values (& node.flat 0xffffff) root))))
-            (on
-              (or
-                (== node.flat PatternDiscard)
-                (== (& node.flat 0xff000000) PatternField))
-              (body
-                (set! (at c.symbol i) i)))
+                (set! symbol (at c.values (& node.flat 0xffffff) root))))
             (body
-              (set! (at c.symbol i) (intern c i node.start node.size)))))
+              (when (and (!= node.flat PatternDiscard) (!= tag PatternField))
+                (set! symbol (intern c i node.start node.size)))))
+          (set! (at c.symbol i) symbol))
         (body
-          (when (and (== k Tok.Ref) (== node.size (len "mut-ref")) (!= c.file-count 0))
+          (when
+            (and
+              (== node.kind Tok.Ref)
+              (== node.size (len "mut-ref"))
+              (!= c.file-count 0))
             (set! c.exclusive-modules
-              (| c.exclusive-modules (<< (u64 1) (- c.file-count 1)))))
-          (when (== k Tok.Type) (set! aliases true))
-          (when (== k Tok.Group) (set! c.templates true)))))
+              (| c.exclusive-modules (<< 1 (- c.file-count 1)))))
+          (when (== node.kind Tok.Type) (set! aliases true))
+          (when (== node.kind Tok.Group) (set! c.templates true)))))
 
     (let imports (after-second c start))
-    (let first (+ imports 1))
+    (let first (u64 (+ imports 1)))
     (let end (u64 (next c imports)))
     (assert (<= end 262144))
-    (for j first end
-      (let key (at c.symbol j))
+    (for imported first end
+      (invariant (>= imported first))
+      (let key (at c.symbol imported))
       (let prior (at c.pc key))
       (when (!= prior 0)
-        (diag-header-item 4 "duplicate import of module " (word c j) "")
-        (diag-node c j "module imported more than once")
+        (diag-header-item 4 "duplicate import of module " (word c imported) "")
+        (diag-node c imported "module imported more than once")
         (diag-node-sec c prior "first imported here")
         (diag-help "remove the duplicate name from '(import ...)'")
         (let _ (exit-group 4)))
-      (set! (at c.pc key) j))
+      (set! (at c.pc key) imported))
 
-    (for j first end
-      (set! (at c.pc (at c.symbol j)) 0))
+    (for clear first end
+      (invariant (>= clear first))
+      (set! (at c.pc (at c.symbol clear)) 0))
 
-    (when aliases (index-records c start))
-    (return unit))
+    (when aliases (index-records c (+ start 2) nodes)))
 
   (fn load-module
     ((c (ref Driver))
@@ -268,7 +281,7 @@
       (let _ (exit-group 4)))
     (when (not (prepare-module c start true)) (return false))
     (index-module c start base)
-    (return (declare-file c start)))
+    (declare-file c start))
 
   (fn field-label ((c (ref Driver)) (id u64)) bool
     (uses (read c))
@@ -281,24 +294,24 @@
       (let end (next c parent))
       (when (> end id) (return (and (== (kind c parent) Tok.Field) (== end (+ id 1))))))
 
-    (return false))
+    false)
 
   (fn clause-header ((k u64)) bool
     (bounds (stack 16) (steps 13))
     (spec
       (ensures (== result (or (== k Tok.Inv) (== k Tok.Spec) (== k Tok.Uses)))))
 
-    (return (or (== k Tok.Inv) (== k Tok.Spec) (== k Tok.Uses))))
+    (or (== k Tok.Inv) (== k Tok.Spec) (== k Tok.Uses)))
 
   (fn check-header ((c (ref Driver)) (d u64)) unit
     (uses (read c))
     (bounds (stack 856) (steps 4398046511104))
 
-    (let generic (== (kind c (+ d 2)) Tok.Generic))
     (let first (+ d 2))
-    (let (mut term-end) (type u64 first))
-    (let (mut post-end) (type u64 first))
-    (let (mut args) (type u64 0))
+    (let generic (== (kind c first) Tok.Generic))
+    (let (mut term-end) first)
+    (let (mut post-end) first)
+    (let (mut args) d)
     (let end (u64 (next c d)))
     (assert (<= end 262144))
     (for i first end
@@ -310,82 +323,74 @@
       (when
         (or (clause-header k) (and (== (kind c d) Tok.Const) (== i (after-second c d))))
         (set! term-end (next c i)))
+      (let prev (kind c (- i 1)))
       (when
         (and
           (or (== k Tok.Name) (and (== k Tok.Head) (< i term-end)))
-          (!= (kind c (- i 1)) Tok.Op)
-          (!= (kind c (- i 1)) Tok.Needs))
+          (!= prev Tok.Op)
+          (!= prev Tok.Needs))
         (let rep (at c.binding (at c.symbol i)))
         (let alias (at c.symbol rep))
-        (when (and (> rep (+ (owner c d) 2)) (!= alias 0) (!= alias d))
-          (let (mut binder) (type u64 0))
+        (when (and (!= alias 0) (!= alias d) (== (owner c rep) (owner c d)))
+          (let (mut binder) (type u64))
           (when generic (set! binder (formal c d i)))
-          (let value
-            (and
-              (< i term-end)
+          (when
+            (not
               (or
-                (!= binder 0)
-                (and (< i post-end) (result-name c i))
                 (and
-                  (== k Tok.Name)
-                  (or (and (!= args 0) (contains c args i)) (field-label c i))))))
-          (when (not (or value (== (kind c binder) Tok.Name)))
+                  (<= (next c i) term-end)
+                  (or
+                    (!= binder 0)
+                    (and (== post-end term-end) (result-name c i))
+                    (and
+                      (== k Tok.Name)
+                      (or (and (!= args d) (contains c args i)) (field-label c i)))))
+                (== (kind c binder) Tok.Name)))
             (die-span2 c i
               (+ alias 1) 23 "private representation in exported signature"
               "this name is private to the module" "public name declared here"
-              "use the public type name instead")))))
+              "use the public type name instead"))))))
 
-    (return unit))
-
-  (fn index-records ((c (ref Driver)) (m u64)) unit
+  (fn index-records ((c (ref Driver)) (exports u64) (end u64)) unit
     (uses (write c))
     (bounds (stack 1048) (steps 140737488355328))
 
-    (let exports (+ m 2))
-    (let first (next c (next c exports)))
     (let names (+ exports 1))
     (let stop (u64 (next c exports)))
+    (let first (u64 (next c stop)))
     (assert (<= stop 262144))
-    (for i names stop
-      (set! (at c.binding (at c.symbol i)) exports))
+    (for exported names stop
+      (invariant (>= exported names))
+      (set! (at c.binding (at c.symbol exported)) exports))
 
-    (let end (u64 (next c m)))
     (assert (<= end 262144))
-    (let (mut d) (type u64 first))
-    (for i first end
-      (assert (<= i d))
-      (when (== i d)
-        (let key (at c.symbol (+ d 1)))
-        (when
-          (and
-            (== (kind c d) Tok.Struct)
-            (!= (kind c (+ d 2)) Tok.Generic)
-            (!= (at c.binding key) exports))
-          (set! (at c.binding key) d))
-        (set! d (next c d))))
+    (for record first end
+      (invariant (>= record first))
+      (when (and (== (kind c record) Tok.Struct) (!= (kind c (+ record 2)) Tok.Generic))
+        (let key (at c.symbol (+ record 1)))
+        (when (!= (at c.binding key) exports) (set! (at c.binding key) record))))
 
-    (set! d first)
-    (for i first end
-      (assert (<= i d))
-      (when (== i d)
+    (let (mut d) first)
+    (for alias first end
+      (invariant (>= alias first))
+      (assert (<= alias d))
+      (when (== alias d)
+        (let target (+ d 2))
+        (let name (+ d 1))
         (when
           (and
             (== (kind c d) Tok.Type)
-            (== (kind c (+ d 2)) Tok.Name)
-            (== (at c.binding (at c.symbol (+ d 1))) exports))
-          (let rep (at c.binding (at c.symbol (+ d 2))))
+            (== (kind c target) Tok.Name)
+            (== (at c.binding (at c.symbol name)) exports))
+          (let rep (at c.binding (at c.symbol target)))
           (when (> rep exports)
             (when
-              (or
-                (!= (primitive (word c (+ d 1))) 0)
-                (!= (primitive (word c (+ d 2))) 0))
-              (die-msg c
-                (+ d 1) 23 "invalid private record alias"
+              (or (!= (primitive (word c name)) 0) (!= (primitive (word c target)) 0))
+              (die-msg c name 23 "invalid private record alias"
                 "name conflicts with a primitive type"
                 "rename the record or its alias"))
             (when (!= (at c.symbol rep) 0)
-              (die-span2 c
-                (+ d 1)
+              (die-span2 c name
                 (+ (at c.symbol rep) 1) 23 "ambiguous private record export"
                 "second public name for the same record" "first public name"
                 "export only one name for this record"))
@@ -394,17 +399,16 @@
         (set! d (next c d))))
 
     (set! d first)
-    (for i first end
-      (assert (<= i d))
-      (when (== i d)
+    (for header first end
+      (invariant (>= header first))
+      (assert (<= header d))
+      (when (== header d)
         (when
           (and
             (!= (kind c d) Tok.Meta)
             (== (at c.binding (at c.symbol (+ d 1))) exports))
           (check-header c d))
-        (set! d (next c d))))
-
-    (return unit))
+        (set! d (next c d)))))
 
   (fn index-visibility ((c (ref Driver)) (flags (mut-slice u8)) (masks (mut-slice u64)))
     unit
@@ -436,12 +440,11 @@
       (invariant (<= i files))
       (let m (at c.files i root))
       (set! (at flags m) i)
-      (let imports (after-second c m))
-      (let (mut mask) (type u64 0))
+      (let (mut mask) (type u64))
       (for j 0 files
         (invariant (<= j files))
-        (let peer (at c.files j root))
-        (when (contains c imports (+ peer 1)) (set! mask (| mask (<< (u64 1) j)))))
+        (when (contains c (after-second c m) (+ (at c.files j root) 1))
+          (set! mask (| mask (<< 1 j)))))
 
       (set! (at masks i) mask))
 
@@ -451,9 +454,7 @@
     (for i 0 declarations
       (invariant (<= i declarations))
       (let d (at c.decl i))
-      (let m (owner c d))
-      (let key (at c.symbol (+ d 1)))
-      (set! (at flags d) (u8 (contains c (+ m 2) key))))
+      (set! (at flags d) (u8 (published c d))))
 
     (set! c.visibility flags)
     (set! c.indexed-scopes false)
@@ -464,8 +465,7 @@
       (when (and (!= (at flags d) 0) (shared-name c flags d declarations))
         (return unit)))
 
-    (set! c.indexed-scopes true)
-    (return unit))
+    (set! c.indexed-scopes true))
 
   (fn shared-name ((c (ref Driver)) (flags (slice u8)) (d u64) (declarations u64)) bool
     (uses (read c flags))
