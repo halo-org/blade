@@ -68,6 +68,8 @@
 #include "drawlimits.h"
 #include "leasehits.h"
 #include "activetags.h"
+#include "timejoins.h"
+#include "ticketmoves.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1198,6 +1200,20 @@ static void activetags_cases(void) {
           "holds across all four delay classes");
 }
 
+static void timejoins_cases(void) {
+    check(timejoins_sample(1, 3, 3, 2) == UINT64_C(0x276f2d8c4c6cbb5d),
+          "earlier timestamp on an equal gap");
+    check(timejoins_sample(1, 57, 64, 5) == UINT64_C(0x79b42b2d200238ab),
+          "last timestamp beyond a sparse range");
+}
+
+static void ticketmoves_cases(void) {
+    check(ticketmoves_sample(1, 1, 7, 1) == UINT64_C(0xff0b6bcb20b95674),
+          "equal priorities preserve ticket order");
+    check(ticketmoves_sample(1, 63, 64, 37) == UINT64_C(0x1bbf80581051021d),
+          "the last ticket uses the high bit");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1283,4 +1299,6 @@ void test_kernels(void) {
     drawlimits_cases();
     leasehits_cases();
     activetags_cases();
+    timejoins_cases();
+    ticketmoves_cases();
 }
