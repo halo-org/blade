@@ -1332,3 +1332,92 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     console.log(JSON.stringify({slot_returns: returns, slot_early_traps: early,
         slot_late_traps: late, slot_faults: 3, slot_rejections: 5}));
 }
+
+// Both arms write memory before updating the same local. Factor matching
+// additions only. A different source, subtraction or multi-byte constant
+// must not be mistaken for the one-byte addition shared by the two arms.
+{
+    const driver = join(dir, 'steps-main.blade');
+    writeFileSync(driver, `(module StepsMain
+  (export main)
+  (import Steps)
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 4096) (steps 65536))
+    (let (mut input) (type (array u32 4)))
+    (let (mut output) (type (array u32 3)))
+    (when (!= (read 0 (view-as u8 input)) 16) (return 1))
+    (let answer (run input (at input 3) (window output 1 2)))
+    (set! (at output 0) answer)
+    (when (!= (write 1 (view-as u8 output)) 12) (return 2)) 0))`);
+    const kernel = `(module Steps
+  (export run)
+  (import)
+  (linear-memory)
+
+  (fn run ((src (slice u32)) (n u32) (dst (mut-slice u32))) u32
+    (uses (read src) (write dst))
+    (bounds (stack 1024) (steps 4096))
+    (let choice (at src 1))
+    (let (mut value) (type u32 (/ (at src 0) n)))
+    (let ignored 65535)
+    (if (== (& choice 1) 0)
+      (body
+        (set! (at dst 0) value)
+        (set! value LEFT))
+      (body
+        (set! (at dst 0) (^ value choice))
+        (set! value RIGHT)))
+    (set! (at dst 1) value)
+    (let late (% value (at src 2)))
+    (let dead 0xffffffff)
+    (return (^ value choice))))`;
+    const variants = [
+        ['join', '(+ value 63)', '(+ value 5)', (v, odd) => v + (odd ? 5 : 63)],
+        ['subtract', '(- value 63)', '(- value 5)', (v, odd) => v - (odd ? 5 : 63)],
+        ['source', '(+ value 63)', '(+ choice 5)', (v, odd, choice) => odd ? choice + 5 : v + 63],
+        ['long', '(+ value 8193)', '(+ value 127)', (v, odd) => v + (odd ? 127 : 8193)],
+    ];
+    let returned = 0, early = 0, late = 0;
+    for (const [suffix, left, right, update] of variants) {
+        const name = 'steps-' + suffix;
+        const file = join(dir, name + '.blade');
+        writeFileSync(file, kernel.replace('LEFT', left).replace('RIGHT', right));
+        const native = join(dir, name + '-x64');
+        emit(compiler, ['build', '--nonfunc', file, driver], native);
+        execFileSync(compiler, ['verify', native]);
+        const {host, run, memory, bytes} = portable(file, name, false, true);
+        execFileSync(validator, [join(dir, name + '.wasm')]);
+        if (suffix === 'join') assert(bytes <= 123, 'dead constants or duplicate updates survived');
+        const mem = Buffer.from(memory.buffer);
+        const p = 7, out = mem.length - 8;
+        for (const word of edges) for (const n of [0, 1, 3, 0xffffffff]) {
+            for (const choice of [0, 1, 0x80000000, 0xffffffff]) for (const divisor of [0, 7]) {
+                const data = wire(word, choice, divisor);
+                mem.fill(0xa5);
+                data.copy(mem, p);
+                const expected = Buffer.from(mem);
+                const value = n ? Math.floor(word / n) : 0;
+                const first = choice & 1 ? value ^ choice : value;
+                const second = update(value, choice & 1, choice) >>> 0;
+                const result = (second ^ choice) >>> 0;
+                if (n) wire(first, second).copy(expected, out);
+                const trap = !n || !divisor;
+                const response = trap ? Buffer.alloc(0) : wire(result, first, second);
+                compare(native, wire(word, choice, divisor, n), response, trap ? 255 : 0);
+                compare(host, Buffer.concat([wire(p, n, out, data.length, out, 8), data]),
+                    response, trap ? 65 : 0);
+                if (trap) {
+                    assert.throws(() => run(p, n, out), WebAssembly.RuntimeError);
+                    if (n) ++late; else ++early;
+                } else {
+                    assert.equal(run(p, n, out) >>> 0, result);
+                    ++returned;
+                }
+                assert.deepEqual(mem, expected, name + ': stores at trap or return');
+            }
+        }
+    }
+    assert.deepEqual([returned, early, late], [384, 256, 384]);
+    console.log(JSON.stringify({step_returns: returned, step_early_traps: early, step_late_traps: late}));
+}
