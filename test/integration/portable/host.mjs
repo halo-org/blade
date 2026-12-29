@@ -139,6 +139,24 @@ for (const boundary of [16, 256, 4096, 32764]) {
     }
 }
 
+// Rotate three full-size slots. Each result becomes the next block's
+// prefix, followed by the resident suffix, without a host-side copy.
+const slots = [src, dst, end - 32768];
+const ring = Buffer.from(edge.memory.buffer);
+for (const [i, slot] of slots.entries()) {
+    ring.fill([0x61, 0xff, 0x7f][i], slot, slot + 32768);
+    Buffer.from('f48fbfbf', 'hex').copy(ring, slot + width);
+}
+const expected = Buffer.from(ring.subarray(src));
+for (const [i, n] of [32768, width + 3, width, 0, width + 4, 32767,
+                      256, width + 1, 257, 32768, width + 4, 1].entries()) {
+    const from = slots[i % 3], to = slots[(i + 1) % 3];
+    const data = expected.subarray(from - src, from - src + n);
+    reference(data).copy(expected, to - src);
+    assert.equal(edge.run(from, n, to), width);
+    assert.deepEqual(ring.subarray(src), expected);
+}
+
 const input = Buffer.alloc(dst - src);
 for (;;) {
     const n = readSync(process.stdin.fd, input, 0, input.length);

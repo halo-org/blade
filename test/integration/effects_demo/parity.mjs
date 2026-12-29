@@ -162,6 +162,28 @@ for (let i = 1; i <= 5; ++i) {
     }
 }
 
+// Read overlapping candidate lines from one resident byte stream. A
+// successful short prefix can become a length error, a bad digit or
+// a full color as the window advances. Leave the previous result live.
+const stream = Buffer.from('?#abc#DEF\n#012f#bad024#0abC7D\n');
+const base = bytes.length - stream.length;
+stream.copy(bytes, base);
+for (let i = 0; i < stream.length; ++i) {
+    for (const n of [4, 5, 7, 8]) {
+        if (i + n > stream.length) continue;
+        const input = stream.subarray(i, i + n);
+        const line = Buffer.from(reference(input));
+        const status = Number(line[0] === 33);
+        const dst = n % 2 ? base - 8 : p;
+        const expected = Buffer.from(bytes.subarray(p));
+        line.copy(expected, dst - p);
+        assert.equal(run(base + i, n, dst), status);
+        assert.deepEqual(bytes.subarray(p), expected);
+        simulate(input, base + i, dst, line, status);
+        ++v8;
+    }
+}
+
 // Invalid ranges must trap before touching either input or output. The same
 // instance must still accept a line ending exactly at the memory boundary.
 let traps = 0;
