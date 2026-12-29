@@ -120,10 +120,13 @@ build/pkg-replay
 ```
 
 Replay exits silently with status 0. Its 960 schedules pair 16 transfer
-sizes with 60 cases. They cover short and failed I/O, clock boundaries,
+sizes with 60 cases covering short and failed I/O, clock boundaries,
 tampering, expired and misdirected grants, signed malformed packages and
-rollback. A separate sequence checks trace exhaustion, recovery and the
-terminal version.
+rollback. Five boundary cases at the same transfer sizes bring the total
+to 1,040. They test empty frames on each input, truncated and corrupted
+signatures and a write that stops one byte short of a complete receipt.
+A separate sequence checks trace exhaustion, recovery and the terminal
+version.
 
 Blade checks `(pure)` on the domain logic and on the replay, which handles
 the service's effects in memory. The service itself requires Console,

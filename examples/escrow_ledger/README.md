@@ -152,5 +152,8 @@ after each step. A digest of the 12 checkpoints matches an independent
 fixture generated with Node's crypto module. Negative cases include
 correctly signed overspending, stale nonces, expired captures, incorrect
 receipt hashes, forged signatures and a one-bit change at each byte of
-the first command. In-memory handlers exercise 640 schedules including
-truncation and failed writes.
+the first command. In-memory handlers exercise 640 schedules pairing
+40 cases with 16 transfer sizes. Five boundary cases at the same transfer
+sizes bring the total to 720. They cover one-key setups, commands without
+a signature, writes that stop after 103 of 104 bytes, zero nonces and
+zero serial numbers.

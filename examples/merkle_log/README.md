@@ -133,7 +133,9 @@ in bytes and the proof padded with zeros to 128 bytes.
 
 Replay processes the same eight signed updates twice. It tests conflicting
 views, rollback, corrupted hashes, invalid signatures and truncated proofs.
-The 512 schedules pair 32 cases with 16 transfer sizes on the memory host.
+It also checks that an empty leaf and a single zero byte both fail to
+match the signed membership fixture. The 512 schedules pair 32 cases
+with 16 transfer sizes on the memory host.
 
 Blade checks the pure logic and replay modules, zero heap and the declared
 resource bounds. The postconditions and loop invariants cover local
