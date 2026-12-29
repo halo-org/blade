@@ -774,6 +774,37 @@ def reference_forms():
     yield from continuations(values, layers, leaves)
 
 
+def optional_forms():
+    # The close of a type may resume at an initializer or at the end of
+    # the type expression. Cross both choices with continuations that
+    # still need a sibling, a method, a proof step or a statement.
+    contexts = (module('(const word Buffer (comptime CAST))'),
+                module('(struct Page (inv (valid CAST) true) (entry u8))'),
+                function('(let item CAST) (return item)'),
+                function('(if true CAST (empty n))'),
+                function('(handle CAST (with Cache (op fetch () Buffer n)))'),
+                function(slots='(proof (by rewrite CAST n) (show true))'))
+    sites = tuple(site.replace('CAST', cast) for site in contexts
+                  for cast in ('(type FOCUS)', '(factory (type FOCUS (load n)))'))
+    layers = ('(array FOCUS 0x20)', '(mut-slice FOCUS)', '(slice FOCUS)')
+    leaves = ('(slice io.Cell~)', '(mut-slice (ref Buffer)~)',
+              '(array (array u8 4) 16~)', '(array (mut-ref io.Cell) 0xff~)')
+    yield from continuations(sites, layers, leaves)
+
+    # AT admits an optional field both as a place and as a value. Nest
+    # complete AT and TYPE expressions in either required operand so a
+    # field or initializer cannot migrate from the enclosing form.
+    contexts = ('(set! TARGET n)', '(consume (ref TARGET))', '(consume (mut-ref TARGET))')
+    targets = ('(at FOCUS n)', '(at rows FOCUS)',
+               '(at (load FOCUS) n payload)', '(at entries FOCUS payload)')
+    sites = tuple(function(site.replace('TARGET', target) + ' (return n)')
+                  for site in contexts for target in targets)
+    layers = ('(at FOCUS n)', '(at rows FOCUS index)', '(type Index FOCUS)')
+    leaves = ('(at (load n) 1 payload~)', '(at rows (+ n 1) index~)',
+              '(type (slice u8) (bytes ") (")~)', '(type Index (offset n)~)')
+    yield from continuations(sites, layers, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -781,7 +812,7 @@ def recovery_boundaries(cli, grammars):
     accepted = refused = 0
     for left, child, suffix in chain(resumed_forms(), contextual_forms(),
                                      place_forms(), step_forms(), branch_forms(),
-                                     operand_forms(), reference_forms()):
+                                     operand_forms(), reference_forms(), optional_forms()):
         prefix = left + child
         opener = len(tokens(left))
         resume = len(tokens(prefix))
@@ -828,7 +859,7 @@ def recovery_boundaries(cli, grammars):
             else:
                 accepted += 1
     assert accepted == (384 + 256 + 32 + 256 + 256 + 64 + 256 + 128 + 320 + 256
-                        + 384 + 320 + 352 + 448 + 432 + 432)
+                        + 384 + 320 + 352 + 448 + 432 + 432 + 384 + 384)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
