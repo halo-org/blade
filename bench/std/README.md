@@ -460,3 +460,46 @@ Independent Python references reproduce all 80 checksums using standard
 codecs, byte strings, dictionaries and hash functions. They use libsodium
 for X25519, ChaCha20, ChaCha20-Poly1305 and Ed25519. Neither Python nor
 libsodium is needed to run these benchmarks.
+
+## Transfer workloads
+
+Each `xfer_` module runs eight cases. Rates include the checks performed
+by the receiver. Keys, salts, nonces and iteration counts are **public
+test fixtures only**.
+
+- `xfer_approvals` counts documents. The author signs a BLAKE2s digest
+  and the reviewer signs the digest together with the author's signature.
+  Each document requires two Ed25519 verifications.
+- `xfer_armor` counts records. The sender derives a root key once with
+  PBKDF2-HMAC-SHA256 and uses HKDF for each record's key and nonce.
+  The receiver decodes the Base64 ciphertext and tag, opens the
+  ChaCha20-Poly1305 record and compares the plaintext with the input.
+- `xfer_bindings` counts messages in both directions. The peers agree on
+  an X25519 shared secret and derive two directional keys with HKDF.
+  A hex-encoded 128-bit HMAC-SHA256 tag must verify only in the intended
+  direction.
+- `xfer_chunks` counts HTTP/1.1 responses carrying Base64 data as a JSON
+  string. The sender alternates between Content-Length and chunked
+  framing across decimal and hexadecimal length boundaries.
+- `xfer_frames` counts masked WebSocket frames stored in RESP bulk
+  strings. The receiver splits each frame into two reads and checks the
+  unmasked binary payload.
+- `xfer_markup` counts CSV rows. The reader renders each decoded field as
+  both a title attribute and text in a single HTML element. Quotes in
+  the field require different escaping in all three contexts.
+- `xfer_packets` counts HTTP/2 DATA frames on eight streams. Each frame
+  carries a tagged LZ77 block with one literal run and one back-reference.
+  The receiver restores the repeated pattern and computes its CRC-32.
+- `xfer_rank` counts batches of 128 keys. A B-tree alternates minimum
+  and maximum removals. Binary search in a sorted copy checks the rank
+  of each removed key.
+- `xfer_slots` counts batches of 64 timers. A FIFO supplies 32 handles
+  for cancellation and replacement. Stale handles must not cancel the
+  replacements, even when all deadlines coincide.
+- `xfer_traces` counts events. A trace ring and a byte ring receive the
+  same payloads in pairs. The reader reconstructs each payload in two
+  reads and updates a running CRC-32.
+
+Independent Python references reproduce all 80 checksums. They use
+libsodium for Ed25519, X25519, ChaCha20 and ChaCha20-Poly1305. The
+benchmarks do not need Python or libsodium at runtime.
