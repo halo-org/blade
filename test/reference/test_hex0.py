@@ -214,6 +214,38 @@ def interactive_stream(exe):
     print(f'hex_stream_roundtrips={len(endings) * 257}')
 
 
+def flush_frontiers(exe):
+    # Give the decoder no more input until this entire decoded run is
+    # available. Each atomic pipe write closes one comment and ends with
+    # another, leaving the high nibble of the next output byte pending.
+    sizes = [n + delta for n in (8, 16, 64, 128, 256, 512, 1024) for delta in (-1, 0, 1)]
+    sizes.extend((2047, 1, 2046))
+    data = bytes(range(256)) * (1 + sum(sizes) // 256)
+    for tail, status in ((b'', 1), (b'\r!', 1), (b'\n', 0)):
+        with Popen([exe], stdin=PIPE, stdout=PIPE, stderr=PIPE, bufsize=0) as proc:
+            try:
+                pos = 0
+                for i, size in enumerate(sizes):
+                    end = pos + size
+                    digits = data[pos:end+1].hex().encode()
+                    start = (b'\r', b'\n', b'\r\n')[i % 3]
+                    chunk = (start + digits[1:-1] if i else digits[:-1]) + b'#'
+                    assert len(chunk) <= 4096
+                    assert proc.stdin.write(chunk) == len(chunk)
+                    while pos < end:
+                        assert select([proc.stdout], [], [], 5)[0], (i, pos)
+                        got = proc.stdout.read(end - pos)
+                        assert got and got == data[pos:pos+len(got)], (i, pos)
+                        pos += len(got)
+                last = data[pos:pos+1] if not status else b''
+                rest = tail + last.hex()[1:].encode()
+                assert proc.communicate(rest, timeout=5) == (last, b'')
+                assert proc.returncode == status
+            finally:
+                proc.kill()
+    print(f'hex_flush_runs={3 * len(sizes)}')
+
+
 def verify(exe):
     check(exe, SOURCE.read_bytes(), exe.read_bytes())
     print("self_host_exact_match=1")
@@ -247,6 +279,7 @@ def verify(exe):
     check(exe, b"ff" * BLOCK + b"#" * BLOCK, b"\xff" * BLOCK)
     stream_boundaries(exe)
     interactive_stream(exe)
+    flush_frontiers(exe)
     io_errors(exe, b'ff')
 
     # At a partial write the kernel clips the output and the retry fails.
