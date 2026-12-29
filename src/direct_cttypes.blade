@@ -72,52 +72,55 @@
     (when (or (== n 0) (> n 65536)) (return 0))
     (| (<< n 24) 0x400000 item))
 
+  (fn fits-member ((size u64) (offset u64) (width u64)) bool
+    (bounds (stack 24) (steps 11))
+    (spec
+      (ensures (== result (and (<= width size) (<= offset (- size width))))))
+
+    (and (<= width size) (<= offset (- size width))))
+
   (fn layout-members ((c (ref Driver)) (v (ref CtMachine)) (d u64) (record bool)) bool
     (uses (read c) (write v))
     (bounds (stack 224) (steps 407896185))
 
-    (let meta v.info)
-    (let def (ref (at meta d)))
-    (let size def.ty)
-    (let first (u64 (members c d)))
+    (let variant (not record))
+    (let def (ref (at v.info d)))
+    (let tag (u32 def.source))
+    (let first (members c d))
     (let stop (u64 (next c d)))
     (assert (<= stop 262144))
     (let turns (u64 (+ (count-list c first stop) v.fuel)))
     (assert (<= turns 1310720))
-    (let (mut m) (type u64 first))
+    (let (mut m) first)
     (let (mut earlier) (type u64 first))
     (for turn 0 turns
       (invariant (<= turn turns))
       (assert (<= earlier m))
       (assert (<= m stop))
       (when (== m stop) (return true))
-      (let part (ref (at meta m)))
+      (let part (ref (at v.info m)))
       (when (== earlier first)
         (let base (elem part.ty))
-        (let invalid-zero (and (>= base 256) (!= (at meta (- base 256) parent) 0)))
-        (if record
+        (if (and (!= (>> base 8) 0) (!= (at v.info (- base 256) parent) 0))
           (body
-            (when invalid-zero (set! def.parent 1)))
+            (when record (set! def.parent 1)))
           (body
-            (when (and (== part.offset 0) (not invalid-zero)) (set! def.parent 0))
-            (when (> part.offset (maximum (u32 def.source))) (return false)))))
-      (if (and (not record) (< earlier m))
+            (when (and variant (== part.offset 0)) (set! def.parent 0))))
+        (when (and variant (> part.offset (maximum tag))) (return false)))
+      (if (and variant (< earlier m))
         (body
           (when (== v.fuel 0)
             (set! v.fault CtFault.Fuel)
             (return false))
           (set! v.fuel (- v.fuel 1))
-          (when (or (== part.offset (at meta earlier offset)) (same c earlier m))
+          (when (or (== part.offset (at v.info earlier offset)) (same c earlier m))
             (return false))
-          (set! earlier (next c earlier)))
+          (set! earlier (at c.nodes earlier end)))
         (body
-          (let (mut offset) (type u64 part.offset))
-          (when (not record) (set! offset def.offset))
-          (when
-            (and
-              (!= part.ty CtType.Unit)
-              (or (> offset size) (> (size-of v part.ty) (- size offset))))
-            (return false))
+          (let (mut offset) (type u64 def.offset))
+          (when record (set! offset part.offset))
+          (when (!= part.ty CtType.Unit)
+            (when (not (fits-member def.ty offset (size-of v part.ty))) (return false)))
           (set! m (next c m))
           (set! earlier first))))
 
@@ -169,7 +172,7 @@
             (when (!= (kind c field) Tok.Name) (return false))))
         (body
           (set! def.source (next c member))
-          (let (mut pos) (type u64 (+ member 1)))
+          (let (mut pos) (+ member 1))
           (if record
             (body
               (set! field pos)
@@ -188,9 +191,10 @@
             (body
               (when (or (< value CtType.U8) (> value CtType.U64)) (return false))
               (set! def.source value)
-              (set! def.offset (& (at c.pc d) 255))
+              (let layout (at c.pc d))
+              (set! def.offset (& layout 255))
               (set! def.ty (size-of v value))
-              (when (!= def.offset 0) (set! def.ty (>> (at c.pc d) 8)))))
+              (when (!= def.offset 0) (set! def.ty (>> layout 8)))))
           (when (or (== def.ty 0) (> def.ty CtStorage))
             (set! def.ty 0)
             (return false))
@@ -200,11 +204,10 @@
           (when (== parent 0) (return true))
           (set! d parent))
         (body
-          (let part (ref (at meta member)))
-          (set! part.ty value)
-          (when (== part.ty 0) (return false))
-          (let base (elem part.ty))
-          (when (>= base 256)
+          (set! (at meta member ty) value)
+          (when (== value 0) (return false))
+          (let base (elem value))
+          (when (!= (>> base 8) 0)
             (let child (- base 256))
             (when (== (at meta child ty) 0)
               (when (!= (at meta child source) 0) (return false))
@@ -381,15 +384,15 @@
     (bounds (stack 232) (steps 35651971))
 
     (let (mut op) (type u64 (at c.pc id)))
-    (let (mut arg) (type u64 (+ id 1)))
     (let end (u64 (next c id)))
     (assert (<= end 262144))
     (when (<= op CtType.U64)
-      (let ty (at v.info arg ty))
+      (let ty (at v.info (+ id 1) ty))
       (when
         (or (== ty CtType.Bool) (unsigned ty) (and (>= ty 256) (not (aggregate v ty))))
         (return op))
       (return 0))
+    (let (mut arg) (type u64 (+ id 1)))
     (let (mut result-type) (type u64 (at v.info id ty)))
     (when (== op CtOperand.Variant)
       (let ty (at v.info (at v.info id source) ty))
@@ -399,8 +402,8 @@
       (when (or (>= arg end) (!= (next c arg) end) (not (compatible c v ty arg)))
         (return 0))
       (return result-type))
-    (let (mut param) (type u64 0))
-    (let (mut stop) (type u64 0))
+    (let (mut param) (type u64))
+    (let (mut stop) (type u64))
     (if (== op CtOperand.Record)
       (body
         (set! op (- result-type 256))
@@ -522,7 +525,7 @@
 
     (let k (kind c id))
     (let a (+ id 1))
-    (let end (next c id))
+    (let end (u64 (at c.nodes id end)))
     (when (== k Tok.Name) (return (at v.info id ty)))
     (when (== k Tok.Integer) (return CtType.Literal))
     (when (or (== k Tok.True) (== k Tok.False)) (return CtType.Bool))
@@ -604,6 +607,5 @@
         (return CtType.Bool))
       (return 0))
     (when (not (unsigned ty)) (return 0))
-    (when (or (== k Tok.Lt) (== k Tok.Gt) (== k Tok.Le) (== k Tok.Ge))
-      (return CtType.Bool))
+    (when (comparison k) (return CtType.Bool))
     ty))
