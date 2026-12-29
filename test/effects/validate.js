@@ -326,6 +326,74 @@ for (const args of [[131071, 2, 65536], [-1, 0, 65536], [32768, -1, 65536],
     checkSwitch(65548, [125], 65536);
 }
 
+// Two handlers translate a debit before forwarding it. Local escapes
+// keep previous writes. A policy veto or a failed store cancels the batch.
+const journal = instantiate(load('journal'));
+const ledger = new Uint8Array(journal.memory.buffer);
+function settle(x = 0, y = 0, z = 0) {
+    const opening = x ^ y ^ z ^ 37, state = [opening, 0, 0];
+    const cancel = code => [code & 255, opening, 0, 0];
+    const replies = [];
+    for (const n of [x, y ^ z, z]) {
+        if (n === 127) return cancel(300);
+        if (n % 4 === 1) {
+            replies.push(11);
+        } else if (!n) {
+            return [14 ^ 23 ^ 29, ...state];
+        } else if (n === 255) {
+            replies.push(42 ^ 131);
+        } else {
+            if (n === 2) return [47 ^ 29, ...state];
+            if (n === 4) return cancel(301);
+            state[2] = n ^ 96;
+            state[0] = (state[0] + 3 * state[2]) & 255;
+            ++state[1];
+            if (n === 3) return [49 ^ 29, ...state];
+            replies.push(state[0] ^ 51 ^ 13 ^ 131);
+        }
+    }
+    const [a, b, c] = replies;
+    return [(a ^ (b * 5) ^ (c * 17) ^ 23 ^ 29) & 255, ...state];
+}
+function post(src, bytes, dst) {
+    ledger.set(bytes, src);
+    const state = new Uint32Array(ledger.buffer, dst, 3);
+    state.fill(0x5ac0ffee);
+    const guard = [ledger[dst - 1], ledger[dst + 12]];
+    const result = journal.run(src, bytes.length, dst);
+    assert.deepEqual([result, ...state], settle(...bytes));
+    assert.deepEqual([ledger[dst - 1], ledger[dst + 12]], guard);
+    assert.deepEqual([...ledger.subarray(src, src + bytes.length)], bytes);
+    ++runs;
+}
+ledger.fill(0x39);
+const posted = runs;
+for (let i = 0; i < 65536; ++i) {
+    const x = i >>> 8, y = i & 255;
+    post(32768 + (x & 7), [x, y], 65536 + (y & 28));
+    post(65533, [x, y, x ^ y], 65536);
+    post(65548, [x, y, (x + y + 1) & 255], 65536);
+}
+assert.equal(runs - posted, 3 * 65536);
+// Replay the same three-byte schedules as the native and ARM64 probes.
+const amounts = [0, 1, 2, 3, 4, 5, 6, 126, 127, 128, 254, 255];
+for (const [j, value] of amounts.entries()) {
+    for (let x = 0; x < 256; ++x) {
+        const z = (x + j * 37) & 255;
+        post(ledger.length - 3, [x, value ^ z, z], 65536);
+    }
+}
+assert.equal(runs - posted, 3 * 65536 + 3072);
+for (const args of [[131072, 1, 65536], [131073, 0, 65536], [-1, 1, 65536],
+                    [32768, -1, 65536], [32768, 3, -12], [32768, 0, 131061]]) {
+    unchangedOnTrap(journal, ...args);
+    post(ledger.length, [], 65536);
+    post(ledger.length - 1, [255], 65536);
+    post(32768, [7, 123, 4], ledger.length - 12);
+    post(32768, [6, 10, 4], 65536);
+    post(32768, [8, 9, 3], 65536);
+}
+
 const raw = new Uint8Array(linear.memory.buffer);
 for (const address of [0, 65534, raw.length - 5]) {
     raw.fill(0x5a);
