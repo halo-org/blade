@@ -1184,6 +1184,52 @@ def show_forms():
             yield from marked_forms(site, leaves)
 
 
+def length_forms():
+    # LEN takes one operand. An extra token might fit as an index,
+    # a field name or the next expression in a surrounding invariant.
+    # Close the marked LEN before resuming any of those forms.
+    sites = tuple(function(site) for site in (
+        '(at rows FOCUS)', '(at records FOCUS value)', '(set! (at page FOCUS) v) n',
+        '(window bytes FOCUS n)', '(window bytes start FOCUS)',
+        '(for j FOCUS end (emit j)) n', '(for j start FOCUS (decreases left) (step)) n',
+        '(while ok (invariant FOCUS ready) (step)) n',
+        '(when (== FOCUS n) (step)) n', '(cond (on ready FOCUS) n)',
+        '(if active FOCUS (len other))', '(return (body (fetch) FOCUS))'))
+    sites += (function(slots='(spec (requires (< n FOCUS)) (ensures ok))'),
+              function(slots='(proof (by length FOCUS n) (show done))'),
+              module('(const width u64 (comptime FOCUS))'),
+              module('(struct Row (inv (<= FOCUS n) ready) (size u64))'))
+    for data in nested_forms('(read-block n)', ('(tail FOCUS)', '(if ok FOCUS backup)')):
+        leaves = (f'(len {data}~)', f'(len (old {data})~)',
+                  f'(len (at {data} n key)~)', f'(len (body (fetch n) {data})~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
+def return_forms():
+    # RETURN ends after one result even when that result contains
+    # another return. Exercise continuations at the last item in a
+    # method, loop or case and before a sibling in the same body.
+    sites = tuple(function(site) for site in (
+        'FOCUS', '(let offset n) FOCUS', '(when ready FOCUS) (return 0)',
+        '(for i 0 n (invariant ok) FOCUS) n', '(while more (step) FOCUS) n',
+        '(if active (body FOCUS) n)', '(if ready n (body (log n) FOCUS))',
+        '(cond (on ok (body FOCUS)) n)', '(return (body FOCUS n))',
+        '(match x (case Ready FOCUS) (case _ 0))',
+        '(match x (case Empty 0) (case (Some v) (log v) FOCUS))',
+        '(let f (fn ((v T)) (body FOCUS))) (f n)',
+        '(fn named (x) (body FOCUS (cleanup x))) n',
+        '(handle x (with E (op get () T FOCUS) (op end () T n)))',
+        '(handle x (with E (state s) (op read ((v T)) T (step) FOCUS)))',
+        '(let v (body (when stop FOCUS) n)) v'))
+    for value in nested_forms('(offset n)', ('(if ok (body (tick) FOCUS) n)', '(+ n FOCUS)')):
+        leaves = (f'(return {value}~)', f'(return (if ready {value} 0)~)',
+                  f'(return (body (when abort (return 0)) {value})~)',
+                  f'(return (match v (case A n) (case _ {value}))~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1198,7 +1244,8 @@ def recovery_boundaries(cli, grammars):
                                      declaration_forms(), decreases_forms(), state_forms(),
                                      lambda_result_forms(), mutable_forms(), fallback_forms(),
                                      update_forms(), initializer_forms(), assertion_forms(),
-                                     conditional_forms(), show_forms()):
+                                     conditional_forms(), show_forms(),
+                                     length_forms(), return_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1253,7 +1300,7 @@ def recovery_boundaries(cli, grammars):
                         + 384 + 320 + 352 + 448 + 432 + 432 + 384 + 384 + 512 + 384
                         + 384 + 256 + 320 + 256 + 256 + 384 + 256 + 256 + 384
                         + 256 + 384 + 256 + 320 + 640 + 512 + 512
-                        + 512 + 560)
+                        + 512 + 560 + 512 + 512)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
