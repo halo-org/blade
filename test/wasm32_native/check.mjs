@@ -624,3 +624,24 @@ cells[0] = cells.length - 1;
 assert.throws(() => address.run(0), WebAssembly.RuntimeError);
 assert.equal(cells[0], cells.length);
 console.log('value_barriers=7');
+
+// Only a right-hand operand one word below the top needs a reversed
+// comparison. An extra live word or a conditional update precludes it.
+for (const [name, expr, expected] of [
+    ['left', '(< key (load32 p 4))', (x, y) => x < y],
+    ['right', '(< (load32 p 4) key)', (x, y) => y < x],
+    ['deep', '(- 17 (< (load32 p 4) key))', (x, y) => 17 - (y < x)],
+    ['difference', '(< (- (load32 p 4) key) 17)', (x, y) => ((y - x) >>> 0) < 17],
+    ['updated', '(< (load32 p 4) key)', (x, y) => y < (y ? 7 : x)],
+]) {
+    const change = name === 'updated' ? '(when (load32 p 4) (set! key 7)) ' : '';
+    const {run, memory} = example('order-' + name, linearProgram(
+        '(let (mut key) (type u32 (load32 p 0))) (store32 p 0 13) ' + change + '(return ' + expr + ')'));
+    const data = new Uint32Array(memory.buffer);
+    for (const x of [0, 7, 17, 0x80000000, 0xffffffff]) for (const y of [0, 1, 7, 17, 0xffffffff]) {
+        data.set([x, y]);
+        assert.equal(run(0), Number(expected(x, y)), name);
+        assert.deepEqual(data.slice(0, 2), Uint32Array.of(13, y));
+    }
+}
+console.log('comparison_barriers=125');
