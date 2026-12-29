@@ -266,20 +266,26 @@ static int address(Instruction d, const char *line)
     return end != p && *end == ']' && disp == d.displacement;
 }
 
-static void branch_stream(FILE *out)
+static void indexed_stream(FILE *out)
 {
-    for (unsigned i = 0; i < BRANCH_CASES; ++i) {
-        IndexedBranch b;
-        encode_branch(&b, i);
-        unsigned start[] = {0, b.jump, b.move, b.size};
-        enum X86Op op[] = {CMP, JCC, MOV};
-        for (unsigned j = 0; j < 3; ++j) {
+    for (unsigned i = 0; i < BRANCH_CASES + CARRY_CASES; ++i) {
+        IndexedCase b;
+        int carry = i >= BRANCH_CASES;
+        if (carry) encode_carry(&b, i - BRANCH_CASES);
+        else encode_branch(&b, i);
+        unsigned start[] = {0, b.next, carry ? b.size : b.move, b.size};
+        enum X86Op op[] = {carry ? (i & 1 ? SBB : ADC) : CMP, carry ? SETCC : JCC, MOV};
+        for (unsigned j = 0; j < (carry ? 2u : 3u); ++j) {
             const uint8_t *p = b.code + start[j];
             Instruction d;
             assert(x86_decode(p, b.size - start[j], &d) == STEP);
             assert(d.op == op[j] && d.length == start[j + 1] - start[j]);
             if (!j) assert(d.bits == b.width && d.sib && d.displacement == (uint64_t)b.disp);
-            if (j == 1) assert(d.relative && d.cc == b.cc && d.displacement == b.size - b.move);
+            if (j == 1) {
+                assert(d.cc == b.cc);
+                if (carry) assert(d.bits == 8 && d.sib && d.displacement == (uint64_t)(b.disp + FLAG_SLOT));
+                else assert(d.relative && d.displacement == b.size - b.move);
+            }
             for (unsigned k = 0; k < d.length; ++k) {
                 Instruction partial;
                 assert(x86_decode(p, k, &partial) == PAGE_FAULT);
@@ -315,7 +321,7 @@ static void compare(const char *path, const char *listing)
 {
     FILE *in = fopen(path, "rb"), *text = fopen(listing, "r");
     assert(in && text);
-    static uint8_t flat[LIMIT + BRANCH_CASES * sizeof(((IndexedBranch *)0)->code)];
+    static uint8_t flat[LIMIT + (BRANCH_CASES + CARRY_CASES) * sizeof(((IndexedCase *)0)->code)];
     unsigned n = fread(flat, 1, sizeof flat, in), pc = 0, checked = 0;
     assert(n && feof(in) && !ferror(in) && !fclose(in));
     unsigned addresses = 0, immediates = 0;
@@ -338,7 +344,8 @@ static void compare(const char *path, const char *listing)
                 fprintf(stderr, "address mismatch at flat offset %#x: %s", pc, line);
                 exit(1);
             }
-            if (d.op == CMP && d.sib) immediates += immediate(flat + pc, d, line);
+            if ((d.op == CMP || d.op == ADC || d.op == SBB) && d.sib)
+                immediates += immediate(flat + pc, d, line);
             ++addresses;
         }
         pc += d.length;
@@ -376,13 +383,14 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < 4; ++i) assert(modes[i] && scales[i]);
     assert(span127 && span128);
     unsigned original = instructions;
-    branch_stream(out);
-    assert(instructions == original + 3 * BRANCH_CASES);
+    indexed_stream(out);
+    assert(instructions == original + 3 * BRANCH_CASES + 2 * CARRY_CASES);
     assert(!fclose(out));
     unsigned families = 0, rex = 0, longest = 0;
     for (unsigned i = 0; i < OP_COUNT; ++i) families += !!hits[i];
     for (unsigned i = 0x40; i <= 0x4f; ++i) rex += prefixes[i];
     for (unsigned i = 1; i < 16; ++i) if (width[i]) longest = i;
+    printf("carry_templates=%u\n", CARRY_CASES);
     printf("image_instructions=%u branch_templates=%u\n", original, BRANCH_CASES);
     printf("lea_disp127=%u lea_disp128=%u\n", span127, span128);
     printf("modrm=%u/%u/%u/%u sib_scales=%u/%u/%u/%u\n",
