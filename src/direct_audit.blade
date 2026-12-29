@@ -100,13 +100,16 @@
     (spec
       (ensures
         (<= result 9)
+        (<= (< result 2) (== result 0))
+        (<= (< result 6) (<= result 2))
+        (<= (< result 9) (<= result 6))
         (implies (== result 0) (and (not c.out.error) (== c.audit-gap 0)))))
 
     (let o c.out)
     (when o.error (return AuditStatus.Capacity))
     (when (not (send-bytes o)) (return AuditStatus.Output))
     (let gap c.audit-gap)
-    (when (== gap 0) (return AuditStatus.Ok))
+    (when (== gap 0) (return 0))
     (let k (u32 c.audit-kind))
     (diag-header-item AuditStatus.Unproved "unproved exported "
       (token-label k) " clause")
@@ -230,6 +233,13 @@
 
     (return (or (== k Tok.For) (== k Tok.While))))
 
+  (fn explicit-budget ((bound u64) (flat u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and (!= bound 0) (== (& flat 0x40000000) 0)))))
+
+    (return (and (!= bound 0) (== (& flat 0x40000000) 0))))
+
   (fn cost-report ((c (ref Driver)) (peaks (slice StackPeak))) u64
     (uses linux (read peaks) (write c))
     (bounds (stack 1312) (steps 72057594037927936))
@@ -267,7 +277,7 @@
         (let cost (ref (at c.costs d)))
         (let bound cost.budget)
         (let peak (ref (at peaks (- cost.frame 1))))
-        (let explicit (and (!= bound 0) (== (& (at c.nodes d flat) 0x40000000) 0)))
+        (let explicit (explicit-budget bound (at c.nodes d flat)))
         (let (mut stack) (type u64))
         (let (mut heap) (type u64))
         (let (mut steps) (type u64))
@@ -363,9 +373,24 @@
     (return
       (and (>= code Blocker.ControlFlow) (<= code Blocker.Stack) (< index count))))
 
+  (fn nibble ((value u64)) u8
+    (bounds (stack 16) (steps 12))
+    (spec
+      (ensures (<= result 15) (== result (u8 (& value 15)))))
+
+    (return (u8 (& value 15))))
+
+  (fn prefix-byte ((o (ref Buffer)) (value u64)) unit
+    (uses (write o))
+    (bounds (stack 80) (steps 128))
+
+    (let digits "0123456789abcdef")
+    (byte o (at digits (nibble (>> value 4))))
+    (byte o (at digits (nibble value))))
+
   (fn profile-blocker ((c (ref Driver)) (info (slice u64)) (count u64)) unit
     (uses (write c) (read info))
-    (bounds (stack 296) (steps 34359738368))
+    (bounds (stack 272) (steps 34359738368))
 
     (let o c.out)
     (let code (at info FailureSlot.Code))
@@ -380,11 +405,9 @@
             (body
               (show-count o "compact-opcode (at " (at info FailureSlot.Offset))
               (text o ") (prefix 0x")
-              (let digits "0123456789abcdef")
               (for i 0 4
-                (let b (u8 (>> (at info FailureSlot.Bytes) (* 8 i))))
-                (byte o (at digits (>> b 4)))
-                (byte o (at digits (& b 15))))
+                (invariant (<= i 4))
+                (prefix-byte o (>> (at info FailureSlot.Bytes) (* 8 i))))
 
               (byte o Punctuation.Close)))))
       (on (ct-blocker code) (body (text o "constant-time")))
@@ -604,6 +627,14 @@
 
     (return (or (== x decisive) (== y decisive))))
 
+  (fn known-truth ((value bool)) u64
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (>= result Truth.False) (<= result Truth.True)))
+
+    (when value (return Truth.True))
+    (return Truth.False))
+
   (fn truth ((c (ref Driver)) (i u64)) u64
     (uses (read c))
     (bounds (stack 1232) (steps 4398046511104))
@@ -627,29 +658,22 @@
               (or
                 (and (== (kind c a) Tok.Not) (equivalent c (+ a 1) b))
                 (and (== (kind c b) Tok.Not) (equivalent c a (+ b 1))))
-              (if (== k Tok.And)
-                (body
-                  (return Truth.False))
-                (body
-                  (return Truth.True)))))
+              (return (known-truth (!= k Tok.And)))))
           (when (negate-known implies x) (set! x (- TruthPairSum x)))
           (let (mut decisive) (type u64 Truth.True))
           (when (== k Tok.And) (set! decisive Truth.False))
           (when (decisive-operand x y decisive) (return decisive))
           (when (== x y) (return x)))
         (when (comparison k)
-          (when (equivalent c a b)
-            (when (irreflexive k) (return Truth.False))
-            (return Truth.True))
-          (when (and (== (kind c a) Tok.Integer) (== (kind c b) Tok.Integer))
+          (when (equivalent c a b) (return (known-truth (not (irreflexive k)))))
+          (when (literal-endpoints (kind c a) (kind c b))
             (let left (number c a))
             (let right (number c b))
-            (when (integer-relation k left right) (return Truth.True))
-            (return Truth.False))
+            (return (known-truth (integer-relation k left right))))
           (when (known-pair x y)
-            (when (== k Tok.Eq) (return (+ 1 (u64 (== x y)))))
-            (when (== k Tok.Ne) (return (+ 1 (u64 (!= x y)))))))))
-    (return Truth.Unknown))
+            (when (== k Tok.Eq) (return (known-truth (== x y))))
+            (when (== k Tok.Ne) (return (known-truth (!= x y))))))))
+    (return 0))
 
   (fn oversized-tree ((span u64) (header u64)) bool
     (bounds (stack 24) (steps 16))
@@ -760,6 +784,13 @@
 
     (return (and (== k tag) (== count 2))))
 
+  (fn folded-head ((head bool) (flat u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and head (== flat FoldPrefix)))))
+
+    (return (and head (== flat FoldPrefix))))
+
   (fn hidden ((c (ref Driver)) (i u64)) bool
     (uses (read c))
     (bounds (stack 1160) (steps 4398046511104))
@@ -768,10 +799,11 @@
     (let count (- (next c i) i))
     (let node (ref (at c.nodes i)))
     (when (== node.size 0) (return true))
-    (when (and (is-head k) (== node.flat FoldPrefix))
+    (when (folded-head (is-head k) node.flat)
       (when (== node.start (at c.nodes (- i 1) start)) (return true)))
-    (when (and (== k Tok.Name) (> i 2) (== (kind c (- i 2)) Tok.Type))
-      (return (!= (at c.symbol (- i 2)) 0)))
+    (when (== k Tok.Name)
+      (assert (>= i 2))
+      (when (== (kind c (- i 2)) Tok.Type) (return (!= (at c.symbol (- i 2)) 0))))
     (when (signature-bounds c.signature k) (return true))
     (when (private-syntax k) (return true))
     (when (empty-effects k count) (return true))
@@ -879,6 +911,27 @@
 
     (return (and record (== i (+ d 1)) (== flat OpenRecordName))))
 
+  (fn printed-head ((head bool) (k u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and head (!= k Tok.Meta)))))
+
+    (return (and head (!= k Tok.Meta))))
+
+  (fn tag-names ((left u64) (right u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and (== left Tok.Name) (== right Tok.Name)))))
+
+    (return (and (== left Tok.Name) (== right Tok.Name))))
+
+  (fn atomic-form ((head bool) (opaque bool)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (or (not head) opaque))))
+
+    (return (or (not head) opaque)))
+
   (fn compact ((c (ref Driver)) (d u64)) unit
     (uses (write c))
     (bounds (stack 5512) (steps 140737488355328))
@@ -919,7 +972,7 @@
                   (byte o Punctuation.Space))))
             (set! space true)
             (let indexed (and (== k Tok.Field) (== (kind c (+ i 1)) Tok.At)))
-            (when (and (is-head k) (!= k Tok.Meta))
+            (when (printed-head (is-head k) k)
               (set! (at closes depth) (next c i))
               (set! (at dots depth) 0)
               (let tag
@@ -929,9 +982,7 @@
                     (equal (word c i) "tag")
                     (and
                       (== (next c i) (+ i 3))
-                      (and
-                        (== (kind c (+ i 1)) Tok.Name)
-                        (== (kind c (+ i 2)) Tok.Name))))))
+                      (tag-names (kind c (+ i 1)) (kind c (+ i 2)))))))
               (if (dotted-form k indexed tag)
                 (body
                   (set! (at dots depth) (next c (+ i 1)))
@@ -960,7 +1011,7 @@
                   (text o (word c i)))))
             (when (open-record-name record d i (at c.nodes i flat))
               (text o " (open-record)"))
-            (if (or (not (is-head k)) (opaque-head k))
+            (if (atomic-form (is-head k) (opaque-head k))
               (body
                 (set! i (next c i)))
               (body
@@ -1080,6 +1131,13 @@
 
     (return true))
 
+  (fn unresolved-import ((matches u64) (seen u64) (root u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and (!= matches 1) (!= seen root)))))
+
+    (return (and (!= matches 1) (!= seen root))))
+
   (fn include-import ((c (ref Driver)) (root u64) (i u64) (n u64)) u64
     (uses (write c))
     (bounds (stack 200) (steps 4398046511104))
@@ -1093,7 +1151,7 @@
     (for visit dep nodes
       (when (>= dep nodes)
         (let mark (at c.symbol i))
-        (when (and (!= matches 1) (!= (at seen mark) root))
+        (when (unresolved-import matches (at seen mark) root)
           (set! (at seen mark) root)
           (if (== matches 0)
             (body
@@ -1171,6 +1229,13 @@
 
     (return 0))
 
+  (fn effect-function ((effects bool) (k u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and effects (== k Tok.Fn)))))
+
+    (return (and effects (== k Tok.Fn))))
+
   (fn public-view ((c (ref Driver)) (m u64)) bool
     (uses (write c))
     (bounds (stack 5704) (steps 4503599627370496))
@@ -1235,7 +1300,7 @@
             (when
               (and (declaration-kind k (at c.nodes d flat) Tok.Fn) (not (contract c d)))
               (let _ (exit-group AuditStatus.Invalid)))
-            (when (and c.effects (== k Tok.Fn) (fx-row c d 0 d))
+            (when (and (effect-function c.effects k) (fx-row c d 0 d))
               (text o "open ")
               (qualified-name c m d)
               (byte o Punctuation.Newline))
@@ -1250,6 +1315,13 @@
     (exports u64)
     (unproved-bounds u64)
     (proved-bounds u64))
+
+  (fn unproved-atom ((k u64) (evidence u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and (!= k Tok.And) (!= evidence Evidence.Proved)))))
+
+    (return (and (!= k Tok.And) (!= evidence Evidence.Proved))))
 
   (fn uncovered ((c (ref Driver)) (id u64)) u64
     (uses (read c))
@@ -1274,8 +1346,7 @@
     (for cursor i end
       (assert (<= cursor i))
       (when (== i cursor)
-        (when (and (!= (kind c i) Tok.And) (!= (at c.evidence i) Evidence.Proved))
-          (return i))
+        (when (unproved-atom (kind c i) (at c.evidence i)) (return i))
         (set! i (next-conjunct c i))))
 
     (return 0))
@@ -1441,6 +1512,13 @@
 
     (return unit))
 
+  (fn visible-budget ((explicit bool) (k u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (or explicit (== k Tok.Stack)))))
+
+    (return (or explicit (== k Tok.Stack))))
+
   (fn mark-bounds ((c (ref Driver)) (d u64)) unit
     (uses (write c))
     (bounds (stack 152) (steps 33554432))
@@ -1453,7 +1531,7 @@
     (for cursor i end
       (assert (<= cursor i))
       (when (== i cursor)
-        (when (or explicit (== (kind c i) Tok.Stack))
+        (when (visible-budget explicit (kind c i))
           (set! (at c.evidence i) Evidence.Proved))
         (set! i (next c i))))
 
