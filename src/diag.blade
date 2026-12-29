@@ -104,7 +104,7 @@
 
   (fn diag-code ((code u64) (header bool)) unit
     (uses linux)
-    (bounds (stack 88) (steps 119))
+    (bounds (stack 72) (steps 118))
     (spec
       (ensures (wrote-error-code code header)))
 
@@ -117,9 +117,8 @@
 
     (when header
       (let _ (write 2 "error[")))
-    (let _ (write 2 (window buf 0 4)))
-    (when header
-      (let _ (write 2 "]: "))))
+    (let _ (write 2 buf))
+    (when header (return (diag-write "]: "))))
 
   (struct DiagnosticSpan (open-record)
     (path (slice u8))
@@ -139,10 +138,9 @@
 
   (fn write-percent-quoted ((text (slice u8))) unit
     (uses linux (read text))
-    (bounds (stack 144) (steps 167772236))
+    (bounds (stack 128) (steps 167772233))
 
     (diag-write "\"")
-    (let hex "0123456789abcdef")
     (let (mut escape) (type (array u8 3)))
     (set! (at escape 0) 37)
     (let (mut start) 0)
@@ -153,8 +151,8 @@
       (let b (at text i))
       (when (or (> (- b 32) 94) (== b 37) (== b 34) (== b 92))
         (when (!= i start) (diag-write (window text start (- i start))))
-        (set! (at escape 1) (at hex (>> b 4)))
-        (set! (at escape 2) (at hex (& b 15)))
+        (set! (at escape 1) (at "0123456789abcdef" (>> b 4)))
+        (set! (at escape 2) (at "0123456789abcdef" (& b 15)))
         (let _ (write 2 escape))
         (set! start (+ i 1))))
 
@@ -248,30 +246,13 @@
 
   (fn diag-header ((code u64) (msg (slice u8))) unit
     (uses linux (read msg))
-    (bounds (stack 120) (steps 149))
+    (bounds (stack 104) (steps 149))
     (spec
       (ensures (wrote-header code msg)))
 
     (diag-code code true)
     (diag-write msg)
     (finish-line))
-
-  (fn write-item ((prefix (slice u8)) (item (slice u8)) (suffix (slice u8))) unit
-    (uses linux (read prefix item suffix))
-    (bounds (stack 72) (steps 98))
-
-    (diag-write prefix)
-    (let size (len item))
-    (when (> size 0)
-      (diag-write "'")
-      (if (> size 48)
-        (body
-          (diag-write (window item 0 48))
-          (diag-write "..."))
-        (body
-          (diag-write item)))
-      (diag-write "'"))
-    (diag-write suffix))
 
   (fn diag-header-item
     ((code u64) (prefix (slice u8)) (item (slice u8)) (suffix (slice u8))) unit
@@ -281,7 +262,17 @@
       (ensures (wrote-header-item code prefix item suffix)))
 
     (diag-code code true)
-    (write-item prefix item suffix)
+    (diag-write prefix)
+    (when (> (len item) 0)
+      (diag-write "'")
+      (if (> (len item) 48)
+        (body
+          (diag-write (window item 0 48))
+          (diag-write "..."))
+        (body
+          (diag-write item)))
+      (diag-write "'"))
+    (diag-write suffix)
     (finish-line))
 
   (fn diag-help ((msg (slice u8))) unit
@@ -522,26 +513,30 @@
 
     (return false))
 
+  (const ScanClass
+    (slice u8)
+    "7777777778877877777777777777777784544444664443340000000000444444411111122222222222222222222454424111111222222252222222222224444777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777")
+
   (fn name-ok ((word (slice u8))) bool
     (uses (read word))
-    (bounds (stack 64) (steps 121634841))
+    (bounds (stack 64) (steps 119537692))
 
     (let size (len word))
     (let (mut separator) true)
     (assert (<= size 2097152))
     (for i 0 size
-      (invariant (<= i size))
-      (let c (at word i))
-      (let sep (<= (- c 45) 1))
+      (invariant (<= i (len word)) (<= i size))
+      (let ch (at word i))
+      (let byte-class (at ScanClass ch))
       (when
         (not
           (or
-            (== c 95)
-            (<= (- (| c 32) 97) 25)
-            (and (!= i 0) (<= (- c 48) 9))
-            (and sep (not separator))))
+            (<= (- byte-class 49) 1)
+            (== ch 110)
+            (and (!= i 0) (== byte-class 48))
+            (and (== byte-class 51) (not separator))))
         (return false))
-      (set! separator sep))
+      (set! separator (== byte-class 51)))
 
     (return (not separator)))
 
@@ -596,36 +591,36 @@
 
   (fn report ((path (slice u8)) (src (slice u8)) (issue (ref Complaint))) unit
     (uses linux (read path src issue))
-    (bounds (stack 600) (steps 377617921))
+    (bounds (stack 592) (steps 377617921))
 
-    (let pos issue.pos)
     (cond
       (on (== issue.kind Report.Byte)
         (body
           (let _
-            (syntax-error path src pos issue.span "unexpected non-ASCII or control byte"
-              ""))
-          (write-value "  = note: found byte " (at src pos) 2)
+            (syntax-error path src issue.pos issue.span
+              "unexpected non-ASCII or control byte" ""))
+          (write-value "  = note: found byte " (at src issue.pos) 2)
           (finish-line)
           (diag-help "use printable ASCII (0x20..0x7e)")))
       (on (== issue.kind Report.Newline)
         (body
           (let _
             (syntax-error path src
-              (+ pos issue.span) PointWidth "raw newline inside string literal" ""))
-          (diag-secondary path src pos PointWidth "string started here")
+              (+ issue.pos issue.span) PointWidth "raw newline inside string literal"
+              ""))
+          (diag-secondary path src issue.pos PointWidth "string started here")
           (diag-help "write '\\n' for a newline")))
       (on (== issue.kind Report.Digit)
         (body
-          (diag-header-item 3 issue.msg (window src pos issue.span) "")
-          (diag-span path src pos issue.span "unexpected here")
+          (diag-header-item 3 issue.msg (window src issue.pos issue.span) "")
+          (diag-span path src issue.pos issue.span "unexpected here")
           (diag-help issue.help)))
       (body
-        (let _ (syntax-error path src pos issue.span issue.msg issue.help)))))
+        (let _ (syntax-error path src issue.pos issue.span issue.msg issue.help)))))
 
   (fn string-stop ((src (slice u8)) (start u64)) u64
     (uses (read src))
-    (bounds (stack 56) (steps 125829147))
+    (bounds (stack 56) (steps 121634849))
     (spec
       (requires (<= start (len src)) (<= (len src) 2097152))
       (ensures (<= result 2097152) (<= start result) (<= result (len src))))
@@ -634,15 +629,14 @@
     (assert (<= n 2097152))
     (let (mut escaped) false)
     (for i start n
-      (invariant (<= start i) (<= i n))
+      (invariant (<= i 2097152) (<= i (len src)) (<= start i) (<= i n))
       (let c (at src i))
-      (when (> (- c 32) 94) (return i))
       (if escaped
         (body
-          (when (and (!= c 110) (!= c 34) (!= c 92)) (return i))
+          (when (!= (at ScanClass c) 53) (return i))
           (set! escaped false))
         (body
-          (when (== c 34) (return i))
+          (when (or (== c 34) (> (- c 32) 94)) (return i))
           (set! escaped (== c 92)))))
 
     (return n))
@@ -652,30 +646,27 @@
     (bounds (stack 112) (steps 127926519))
 
     (let j (string-stop src (+ i 1)))
-    (when (< j (len src))
-      (let c (at src j))
-      (when (or (== c 10) (== c 13))
-        (return (complain issue Report.Newline i (- j i) "" "")))
-      (when (or (< c 32) (> c 126))
-        (return (complain issue Report.Byte j PointWidth "" "")))
-      (when (== c 34)
-        (let end (+ j 1))
-        (when (or (== end (len src)) (lex-delim (at src end))) (return end))
-        (return
-          (complain issue Report.Syntax end PointWidth
-            "missing whitespace after string literal"
-            "separate tokens with whitespace or ')'")))
+    (when (>= j (len src))
+      (return
+        (complain issue Report.Syntax i PointWidth "unterminated string literal"
+          "add a closing '\"' before the end of the line")))
+    (let c (at src j))
+    (when (or (== c 10) (== c 13))
+      (return (complain issue Report.Newline i (- j i) "" "")))
+    (when (or (< c 32) (> c 126))
+      (return (complain issue Report.Byte j PointWidth "" "")))
+    (when (!= c 34)
       (return
         (complain issue Report.Syntax
           (- j 1) 2 "invalid escape sequence in string literal"
           "valid escapes in Blade strings are '\\n', '\\\"', and '\\\\'")))
+    (let end (+ j 1))
+    (when (== end (len src)) (return end))
+    (when (lex-delim (at src end)) (return end))
     (return
-      (complain issue Report.Syntax i PointWidth "unterminated string literal"
-        "add a closing '\"' before the end of the line")))
-
-  (const DigitClass
-    (slice u8)
-    "2222222222222222222222222222222222222222222222220000000000222222211111122222222222222222222222222111111222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222")
+      (complain issue Report.Syntax end PointWidth
+        "missing whitespace after string literal"
+        "separate tokens with whitespace or ')'")))
 
   (fn digit-stop ((src (slice u8)) (start u64) (end u64) (limit u64)) u64
     (uses (read src))
@@ -692,7 +683,7 @@
     (for j start end
       (invariant (<= j 2097152) (<= j end) (<= start j))
       (let c (at src j))
-      (when (> (at DigitClass c) limit) (return j)))
+      (when (> (at ScanClass c) limit) (return j)))
 
     (return end))
 
@@ -714,14 +705,13 @@
             "add a hex digit after '0x'")))
       (set! start (+ i 2)))
     (let j (digit-stop src start end (+ 48 (u64 hex))))
-    (when (< j end)
-      (when hex
-        (return
-          (complain issue Report.Digit j PointWidth "invalid hexadecimal digit "
-            "use 0-9, a-f or A-F")))
+    (when (>= j end) (return end))
+    (when hex
       (return
-        (complain issue Report.Digit j PointWidth "invalid decimal digit " "use 0-9")))
-    (return end))
+        (complain issue Report.Digit j PointWidth "invalid hexadecimal digit "
+          "use 0-9, a-f or A-F")))
+    (return
+      (complain issue Report.Digit j PointWidth "invalid decimal digit " "use 0-9")))
 
   (const NameHelp
     (slice u8)
@@ -742,15 +732,15 @@
     (let n (len src))
     (assert (<= n 2097152))
     (for i start n
-      (invariant (<= start i) (<= i n))
-      (let c (at src i))
-      (when (and (!= c 32) (!= c 13) (> (- c 9) 1)) (return i)))
+      (invariant (<= i 2097152) (<= i (len src)) (<= start i) (<= i n))
+      (let ch (at src i))
+      (when (!= (at ScanClass ch) 56) (return i)))
 
     (return n))
 
   (fn atom-stop ((src (slice u8)) (start u64)) u64
     (uses (read src))
-    (bounds (stack 48) (steps 73400346))
+    (bounds (stack 48) (steps 69206046))
     (spec
       (requires (< start (len src)) (<= (len src) 2097152))
       (ensures (<= result 2097152) (<= start result) (<= result (len src))))
@@ -758,15 +748,15 @@
     (let n (len src))
     (assert (<= n 2097152))
     (for i start n
-      (invariant (<= start i) (<= i n) (<= i 2097152))
-      (let c (at src i))
-      (when (or (<= (- c 40) 1) (> (- c 33) 93)) (return i)))
+      (invariant (<= i (len src)) (<= start i) (<= i n) (<= i 2097152))
+      (let ch (at src i))
+      (when (>= (at ScanClass ch) 54) (return i)))
 
     (return n))
 
   (fn scan-atom ((issue (ref Complaint)) (src (slice u8)) (pos u64)) u64
     (uses (write issue) (read src))
-    (bounds (stack 256) (steps 329258347))
+    (bounds (stack 256) (steps 325064070))
 
     (let head (== (at src pos) 40))
     (let (mut i) pos)
@@ -777,7 +767,8 @@
           (complain issue Report.Syntax pos PointWidth "unclosed '(' at end of file"
             HeadHelp)))
       (let first (at src i))
-      (when (or (== first 40) (== first 41)) (return i))
+      (when (== first 40) (return i))
+      (when (== first 41) (return i))
       (when (== first 34)
         (return
           (complain issue Report.Syntax i PointWidth "expected form head after '('"
@@ -826,7 +817,7 @@
     (assert (<= n 2097152))
     (let (mut i) first)
     (for step 0 n
-      (invariant (<= step i) (<= i n) (<= step n) (<= step 2097152))
+      (invariant (<= step (len src)) (<= step i) (<= i n) (<= step n) (<= step 2097152))
       (when (== i n) (return false))
       (let c (at src i))
       (cond
@@ -853,7 +844,7 @@
 
   (fn explain-lex ((path (slice u8)) (src (slice u8))) unit
     (uses linux (read path src))
-    (bounds (stack 712) (steps 958787079032873))
+    (bounds (stack 704) (steps 958787079032873))
     (spec
       (ensures
         (and
@@ -893,7 +884,7 @@
       (set! (at has (at exp i)) true))
 
     (cond
-      (on (and (at has Tok.Integer) (and (at has Tok.Name) (at has Tok.True)))
+      (on (and (at has Tok.Integer) (at has Tok.Name) (at has Tok.True))
         (body
           (if (at has Tok.Return)
             (body
@@ -903,7 +894,7 @@
       (on (and (at has Tok.Return) (at has Tok.Let) (at has Tok.If))
         (body
           (diag-write "a statement")))
-      (on (and (at has Tok.Array) (and (at has Tok.Slice) (at has Tok.Name)))
+      (on (and (at has Tok.Array) (at has Tok.Slice) (at has Tok.Name))
         (body
           (diag-write "a type")))
       (on (and (at has Tok.Fn) (at has Tok.Struct) (at has Tok.Enum))
@@ -937,39 +928,25 @@
     (when (at has Tok.Close) (diag-write " or ')'"))
     (finish-line))
 
-  (fn migration-hint ((k u32) (expected (slice u32))) bool
-    (uses linux (read expected))
-    (bounds (stack 376) (steps 6085))
+  (fn migration-hint ((k u32)) (slice u8)
+    (bounds (stack 24) (steps 52))
+    (spec
+      (ensures (<= (len result) 77)))
 
-    (let (mut hint) "")
-    (cond
-      (on (== k Tok.Params)
-        (body
-          (set! hint "write parameters as '((name T) ...)' or '()'")))
-      (on (== k Tok.Body)
-        (body
-          (set! hint
-            "write the items directly; use '(body ...)' only in expression slots")))
-      (on (== k Tok.Call)
-        (body
-          (set! hint
-            "call directly with '(f args...)'; discard a result with '(let _ (f args...))'")))
-      (on (== k Tok.Var)
-        (body
-          (set! hint "use '(let (mut x) (type T value))' or '(let (mut x) (type T))'")))
-      (on (== k Tok.Put) (body (set! hint "use '(set! (at buffer index) value)'")))
-      (on (== k Tok.Field)
-        (body
-          (set! hint "use 'record.member' or '(at records index member)'")))
-      (on (== k Tok.Meta)
-        (body
-          (set! hint
-            "write the attribute directly, for example '(ct)' or '(checked-slices)'")))
-      (body
-        (return false)))
-    (write-expected expected)
-    (diag-help hint)
-    (return true))
+    (when (== k Tok.Params) (return "write parameters as '((name T) ...)' or '()'"))
+    (when (== k Tok.Body)
+      (return "write the items directly; use '(body ...)' only in expression slots"))
+    (when (== k Tok.Call)
+      (return
+        "call directly with '(f args...)'; discard a result with '(let _ (f args...))'"))
+    (when (== k Tok.Var)
+      (return "use '(let (mut x) (type T value))' or '(let (mut x) (type T))'"))
+    (when (== k Tok.Put) (return "use '(set! (at buffer index) value)'"))
+    (when (== k Tok.Field)
+      (return "use 'record.member' or '(at records index member)'"))
+    (when (== k Tok.Meta)
+      (return "write the attribute directly, for example '(ct)' or '(checked-slices)'"))
+    (return ""))
 
   (fn has-spelling ((kind u32)) bool
     (bounds (stack 16) (steps 13))
@@ -991,7 +968,7 @@
           (implies (== count 0) (wrote-header 3 "empty token stream")))))
 
     (let (mut info) (type (array u32 112)))
-    (let reason (parse-diagnose (window tokens 0 count) (window info 0 112)))
+    (let reason (parse-diagnose (window tokens 0 count) info))
     (when (== reason 1)
       (let _ (syntax-error path src 0 PointWidth "empty token stream" ModuleHelp))
       (return unit))
@@ -1015,27 +992,29 @@
       (body
         (assert (< idx count))
         (let t (ref (at tokens idx)))
-        (let pos t.start)
-        (let size t.size)
         (when (== reason 4)
           (let _
-            (syntax-error path src pos size "unexpected closing ')'"
+            (syntax-error path src t.start t.size "unexpected closing ')'"
               "remove the unmatched ')'"))
           (return unit))
         (when (== reason 5)
           (let _
-            (syntax-error path src pos size "nesting exceeds 256 forms"
+            (syntax-error path src t.start t.size "nesting exceeds 256 forms"
               "split the expression into local bindings"))
           (return unit))
         (when (== reason 7)
           (let _
-            (syntax-error path src pos size "unexpected tokens after top-level module"
+            (syntax-error path src t.start t.size
+              "unexpected tokens after top-level module"
               "keep one module per source file"))
           (return unit))
-        (let text (window src pos size))
+        (let text (window src t.start t.size))
         (diag-header-item 3 "syntax error: unexpected " text "")
-        (diag-span path src pos size "unexpected here")
-        (when (migration-hint t.kind expected) (return unit))
+        (diag-span path src t.start t.size "unexpected here")
+        (let hint (migration-hint t.kind))
+        (when (!= (len hint) 0)
+          (write-expected expected)
+          (return (diag-help hint)))
         (if (has-spelling t.kind)
           (body
             (set! word text))
@@ -1061,8 +1040,7 @@
       (invariant (<= ei exp-n))
       (let ek (at expected ei))
       (when (and (is-head ek) (!= ek Tok.Head))
-        (let lbl (token-label ek))
-        (let d (edit-distance word lbl))
+        (let d (edit-distance word (token-label ek)))
         (when (and (> d 0) (< d best-dist))
           (set! best-dist d)
           (set! best-k ek))))
@@ -1074,7 +1052,7 @@
 
   (fn explain-io ((code u64) (what (slice u8)) (path (slice u8)) (err u64)) unit
     (uses linux (read what path))
-    (bounds (stack 168) (steps 1655))
+    (bounds (stack 168) (steps 1648))
     (spec
       (ensures
         (and
@@ -1092,14 +1070,12 @@
       (diag-write ": ")
       (write-errno err))
     (finish-line)
-    (cond
-      (on (== err 0) (body (diag-help "reduce the input size")))
-      (on (== err 9) (body (diag-help "check that the stream is open")))
-      (on (== err 21) (body (diag-help "specify a file, not a directory")))
-      (on (== err 40) (body (diag-help "use a direct path, not a symbolic link")))
-      (on (== err 28) (body (diag-help "free disk space or change the output path")))
-      (body
-        (diag-help "check the path, parent directory and permissions"))))
+    (when (== err 0) (return (diag-help "reduce the input size")))
+    (when (== err 9) (return (diag-help "check that the stream is open")))
+    (when (== err 21) (return (diag-help "specify a file, not a directory")))
+    (when (== err 40) (return (diag-help "use a direct path, not a symbolic link")))
+    (when (== err 28) (return (diag-help "free disk space or change the output path")))
+    (diag-help "check the path, parent directory and permissions"))
 
   (const Usage
     (slice u8)
@@ -1107,7 +1083,7 @@
 
   (fn explain-cli ((msg (slice u8))) unit
     (uses linux (read msg))
-    (bounds (stack 152) (steps 194))
+    (bounds (stack 136) (steps 194))
     (spec
       (ensures (and (wrote-header 1 msg) (wrote-help Usage))))
 
@@ -1155,7 +1131,7 @@
 
   (fn explain-verify ((path (slice u8)) (info (slice u64))) unit
     (uses linux (read path info))
-    (bounds (stack 240) (steps 33054))
+    (bounds (stack 240) (steps 33050))
     (spec
       (requires (>= (len info) 4))
       (ensures
@@ -1172,93 +1148,76 @@
     (diag-write "ELF verification failed for '")
     (diag-write path)
     (diag-write "'")
-    (cond
-      (on (== reason 1)
-        (body
-          (write-value ": invalid image size\n  = note: image size is " a 0)
-          (diag-write " bytes (must be 224..4194304 bytes)\n")))
-      (on (== reason 2)
-        (body
-          (write-value
-            ": missing or corrupt 'BLADETV1' trailer\n  = note: expected magic 0x3156544544414c42 at offset "
-            b 8)
-          (write-value ", found " a 16)
-          (finish-line)
-          (diag-help "rebuild the ELF with 'blade build'")))
-      (on (== reason 3)
-        (body
-          (write-value
-            ": invalid function table size in trailer\n  = note: trailer reports " a 0)
-          (write-value " functions in " b 0)
-          (diag-write " bytes\n")))
-      (on (== reason 4)
-        (body
-          (write-value
-            ": invalid ELF64 header, segment permissions, or startup/trap stub\n  = note: header or stub check failed near offset "
-            a 8)
-          (finish-line)
-          (diag-help "check the single R-X PT_LOAD segment and trap stubs")))
-      (on (== reason 5)
-        (body
-          (write-value ": corrupt function table entry in trailer\n  = note: entry #" a
-            0)
-          (write-value " has invalid PC range, policy, or cleanup (" b 8)
-          (write-value " / " c 8)
-          (diag-write ")\n")))
-      (on (== reason 6)
-        (body
-          (write-value ": invalid entry point metadata\n  = note: entry index #" a 0)
-          (diag-write " is out of range or has non-zero cleanup/policy\n")))
-      (on (== reason 7)
-        (body
-          (write-value
-            ": machine-code CFG or stack-discipline check failed\n  = note: rejected function #"
-            a 0)
-          (write-value " in code range " b 8)
-          (write-value ".." c 8)
-          (finish-line)
-          (diag-help
-            "check x86-64 opcodes, RSP alignment, branch targets and stack depth at joins")))
-      (on (== reason 8)
-        (body
-          (write-value
-            ": constant-time '(ct)' check failed\n  = note: unsupported or secret-dependent operation in function #"
-            a 0)
-          (write-value " (" b 8)
-          (write-value ".." c 8)
-          (diag-write ")\n")
-          (diag-help
-            "use public control flow and addresses, and constant-time operations")))
-      (on (== reason 9)
-        (body
-          (write-value
-            ": unbounded call cycle in native call graph\n  = note: cycle includes function #"
-            a 0)
-          (write-value "\n  = note: unresolved stack bounds: " b 0)
-          (finish-line)
-          (diag-help
-            "replace recursive calls with a loop or an explicit bounded stack")))
-      (on (== reason 10)
-        (body
-          (write-value ": declared stack bound exceeded\n  = note: function #" a 0)
-          (write-value " declared " b 0)
-          (write-value " bytes, but native CFG peak requires " c 0)
-          (write-value " bytes\n  = help: increase '(bounds (stack ...))' to at least "
-            c 0)
-          (finish-line)))
-      (on (== reason 11)
-        (body
-          (diag-write ": constant-time call-site taint evidence check failed\n")
-          (diag-help "check public argument requirements at every constant-time call")))
-      (body
-        (finish-line)))
+    (when (== reason 1)
+      (write-value ": invalid image size\n  = note: image size is " a 0)
+      (diag-write " bytes (must be 224..4194304 bytes)\n"))
+    (when (== reason 2)
+      (write-value
+        ": missing or corrupt 'BLADETV1' trailer\n  = note: expected magic 0x3156544544414c42 at offset "
+        b 8)
+      (write-value ", found " a 16)
+      (finish-line)
+      (diag-help "rebuild the ELF with 'blade build'"))
+    (when (== reason 3)
+      (write-value
+        ": invalid function table size in trailer\n  = note: trailer reports " a 0)
+      (write-value " functions in " b 0)
+      (diag-write " bytes\n"))
+    (when (== reason 4)
+      (write-value
+        ": invalid ELF64 header, segment permissions, or startup/trap stub\n  = note: header or stub check failed near offset "
+        a 8)
+      (finish-line)
+      (diag-help "check the single R-X PT_LOAD segment and trap stubs"))
+    (when (== reason 5)
+      (write-value ": corrupt function table entry in trailer\n  = note: entry #" a 0)
+      (write-value " has invalid PC range, policy, or cleanup (" b 8)
+      (write-value " / " c 8)
+      (diag-write ")\n"))
+    (when (== reason 6)
+      (write-value ": invalid entry point metadata\n  = note: entry index #" a 0)
+      (diag-write " is out of range or has non-zero cleanup/policy\n"))
+    (when (== reason 7)
+      (write-value
+        ": machine-code CFG or stack-discipline check failed\n  = note: rejected function #"
+        a 0)
+      (write-value " in code range " b 8)
+      (write-value ".." c 8)
+      (finish-line)
+      (diag-help
+        "check x86-64 opcodes, RSP alignment, branch targets and stack depth at joins"))
+    (when (== reason 8)
+      (write-value
+        ": constant-time '(ct)' check failed\n  = note: unsupported or secret-dependent operation in function #"
+        a 0)
+      (write-value " (" b 8)
+      (write-value ".." c 8)
+      (diag-write ")\n")
+      (diag-help "use public control flow and addresses, and constant-time operations"))
+    (when (== reason 9)
+      (write-value
+        ": unbounded call cycle in native call graph\n  = note: cycle includes function #"
+        a 0)
+      (write-value "\n  = note: unresolved stack bounds: " b 0)
+      (finish-line)
+      (diag-help "replace recursive calls with a loop or an explicit bounded stack"))
+    (when (== reason 10)
+      (write-value ": declared stack bound exceeded\n  = note: function #" a 0)
+      (write-value " declared " b 0)
+      (write-value " bytes, but native CFG peak requires " c 0)
+      (write-value " bytes\n  = help: increase '(bounds (stack ...))' to at least " c 0)
+      (finish-line))
+    (when (== reason 11)
+      (diag-write ": constant-time call-site taint evidence check failed\n")
+      (diag-help "check public argument requirements at every constant-time call"))
+    (when (or (< reason 1) (> reason 11)) (finish-line))
     (when (or (== reason 1) (== reason 3) (== reason 5) (== reason 6))
-      (diag-help "rebuild the ELF with 'blade build'")))
+      (return (diag-help "rebuild the ELF with 'blade build'"))))
 
   (fn explain-check
     ((path (slice u8)) (src (slice u8)) (nodes (slice Node)) (info (slice u64))) unit
     (uses linux (read path src nodes info))
-    (bounds (stack 552) (steps 75527719))
+    (bounds (stack 552) (steps 75527717))
     (spec
       (requires (>= (len info) 4))
       (ensures
@@ -1273,43 +1232,31 @@
     (let reason (at info 0))
     (let idx (at info 1))
     (let (mut help) "check the module header and declaration names")
-    (cond
-      (on (== reason 1)
-        (body
-          (diag-header 4 "single-module AST capacity exceeded")
-          (set! help "split the module and use 'blade build'")))
-      (on (== reason 2)
-        (body
-          (diag-header 4 "invalid module or duplicate declaration")))
-      (on (== reason 3)
-        (body
-          (diag-header 4 "generic or effect form requires multi-module mode")
-          (set! help "compile with 'blade build FILE -o OUT'")))
-      (on (== reason 4)
-        (body
-          (diag-header 4 "unresolved name or invalid binding")
-          (set! help "check spelling and declare each name once before use")))
-      (on (== reason 5)
-        (body
-          (diag-header 4 "type, mutability, borrow, or call-signature mismatch")
-          (set! help
-            "match the declared types; writes need '(let (mut x) ...)' or an exclusive loan")))
-      (on (== reason 6)
-        (body
-          (diag-header 4 "cannot bound resource cost")
-          (set! help "use a literal loop limit and a constant allocation size")))
-      (on (== reason 7)
-        (body
-          (diag-header 4 "function exceeds declared budget")
-          (set! help
-            "reduce work or raise the matching '(steps N)' or '(heap N)' limit")))
-      (on (== reason 8)
-        (body
-          (diag-header 4 "missing return")
-          (set! help "end the function body with '(return ...)'")))
-      (on (== reason 9) (body (diag-header 4 "duplicate function declaration")))
-      (body
-        (diag-header 4 "invalid module")))
+    (when (== reason 1)
+      (diag-header 4 "single-module AST capacity exceeded")
+      (set! help "split the module and use 'blade build'"))
+    (when (== reason 2) (diag-header 4 "invalid module or duplicate declaration"))
+    (when (== reason 3)
+      (diag-header 4 "generic or effect form requires multi-module mode")
+      (set! help "compile with 'blade build FILE -o OUT'"))
+    (when (== reason 4)
+      (diag-header 4 "unresolved name or invalid binding")
+      (set! help "check spelling and declare each name once before use"))
+    (when (== reason 5)
+      (diag-header 4 "type, mutability, borrow, or call-signature mismatch")
+      (set! help
+        "match the declared types; writes need '(let (mut x) ...)' or an exclusive loan"))
+    (when (== reason 6)
+      (diag-header 4 "cannot bound resource cost")
+      (set! help "use a literal loop limit and a constant allocation size"))
+    (when (== reason 7)
+      (diag-header 4 "function exceeds declared budget")
+      (set! help "reduce work or raise the matching '(steps N)' or '(heap N)' limit"))
+    (when (== reason 8)
+      (diag-header 4 "missing return")
+      (set! help "end the function body with '(return ...)'"))
+    (when (== reason 9) (diag-header 4 "duplicate function declaration"))
+    (when (or (< reason 1) (> reason 9)) (diag-header 4 "invalid module"))
     (when (< idx (len nodes))
       (let n (ref (at nodes idx)))
       (diag-span path src n.start n.size ""))
@@ -1321,7 +1268,7 @@
 
   (fn explain-compile-status ((path (slice u8)) (status u64)) unit
     (uses linux (read path))
-    (bounds (stack 152) (steps 270))
+    (bounds (stack 136) (steps 261))
     (spec
       (ensures
         (and
@@ -1333,29 +1280,22 @@
 
     (let (mut msg) "check failed for ")
     (let (mut help) "check for duplicate 'main' or invalid contracts")
-    (cond
-      (on (== status 5)
-        (body
-          (set! msg "MIR lowering failed for ")
-          (set! help
-            "define '(fn main () u64 ...)' and keep functions within 256 MIR instructions")))
-      (on (== status 6)
-        (body
-          (set! msg "unproved verification condition in ")
-          (set! help "check overflow, divisors, shifts and contracts")))
-      (on (== status 7)
-        (body
-          (set! msg "x86-64 emission failed for ")
-          (set! help "check call targets and image size")))
-      (on (== status 8)
-        (body
-          (set! msg "translation validation failed for ")
-          (set! help "report a minimal failing program and compiler revision")))
-      (on (== status 9)
-        (body
-          (set! msg "compiler capacity exceeded for ")
-          (set! help "reduce input size or function count")))
-      (body))
+    (when (== status 5)
+      (set! msg "MIR lowering failed for ")
+      (set! help
+        "define '(fn main () u64 ...)' and keep functions within 256 MIR instructions"))
+    (when (== status 6)
+      (set! msg "unproved verification condition in ")
+      (set! help "check overflow, divisors, shifts and contracts"))
+    (when (== status 7)
+      (set! msg "x86-64 emission failed for ")
+      (set! help "check call targets and image size"))
+    (when (== status 8)
+      (set! msg "translation validation failed for ")
+      (set! help "report a minimal failing program and compiler revision"))
+    (when (== status 9)
+      (set! msg "compiler capacity exceeded for ")
+      (set! help "reduce input size or function count"))
     (diag-code status true)
     (diag-write msg)
     (diag-write path)

@@ -5,7 +5,7 @@
   (fn problem ((fault u64)) (slice u8)
     (bounds (stack 24) (steps 256))
     (spec
-      (ensures (> (len result) 0) (<= (len result) 43)))
+      (ensures (> (len result) 0) (<= (len result) 43) (>= (len result) 25)))
 
     (when (== fault CtFault.Fuel) (return "comptime step limit exceeded"))
     (when (== fault CtFault.Space) (return "comptime storage limit exceeded"))
@@ -21,7 +21,7 @@
   (fn remedy ((fault u64)) (slice u8)
     (bounds (stack 24) (steps 256))
     (spec
-      (ensures (> (len result) 0) (<= (len result) 70)))
+      (ensures (> (len result) 0) (<= (len result) 70) (>= (len result) 43)))
 
     (when (== fault CtFault.Fuel)
       (return "reduce iterations; the module shares 1048576 steps"))
@@ -65,7 +65,7 @@
     (uses (read c v))
     (bounds (stack 144) (steps 17179869184))
 
-    (when (<= ty CtType.U64) (return (and (>= ty CtType.U8) (<= n (maximum (u32 ty))))))
+    (when (<= ty CtType.U64) (return (and (>= ty CtType.U8) (<= n (maximum ty)))))
     (when (aggregate v ty) (return false))
     (let d (- ty 256))
     (let first (u64 (members c d)))
@@ -130,7 +130,7 @@
 
   (fn enter ((c (ref Driver)) (v (ref CtMachine)) (i u64)) unit
     (uses (write c v))
-    (bounds (stack 1400) (steps 72057594037927936))
+    (bounds (stack 1392) (steps 72057594037927936))
 
     (let cast (primitive-scalar c i ValueType.U64))
     (when (>= cast ValueType.U8)
@@ -159,11 +159,10 @@
       (set! v.fault CtFault.Effect)
       (return unit))
     (set! (at c.pc i) (+ d 256))
-    (let mark (at c.pc d))
-    (when (== mark 128)
+    (when (== (at c.pc d) 128)
       (set! v.fault CtFault.Cycle)
       (return unit))
-    (when (!= mark 0) (return unit))
+    (when (!= (at c.pc d) 0) (return unit))
     (when (>= v.depth 256)
       (set! v.fault CtFault.Depth)
       (return unit))
@@ -309,16 +308,12 @@
     (when (== k Tok.Integer)
       (set! (at c.pc i) (number c i))
       (return unit))
+    (when (or (<= k Tok.And) (== k Tok.Or) (== k Tok.Bor)) (return unit))
+    (when
+      (or (== k Tok.True) (== k Tok.False) (== k Tok.If) (== k Tok.When) (== k Tok.Not))
+      (return unit))
     (when
       (or
-        (<= k Tok.And)
-        (== k Tok.Or)
-        (== k Tok.Bor)
-        (== k Tok.True)
-        (== k Tok.False)
-        (== k Tok.If)
-        (== k Tok.When)
-        (== k Tok.Not)
         (== k Tok.Len)
         (== k Tok.Assert)
         (== k Tok.Set)
@@ -352,6 +347,17 @@
 
     (when (!= v.depth 0) (reject c root root CtFault.Fuel)))
 
+  (fn output-buffer ((source (mut-slice u8)) (start u64)) Buffer
+    (uses (write source))
+    (bounds (stack 56) (steps 6))
+    (spec
+      (ensures
+        (== result (Buffer source start false))
+        (== result.used start)
+        (== result.error false)))
+
+    (Buffer source start false))
+
   (fn materialize ((c (ref Driver)) (v (ref CtMachine)) (root u64) (total u64)) u64
     (uses linux (write c v))
     (bounds (stack 928) (steps 140737488355328))
@@ -361,13 +367,13 @@
     (when (> size v.fuel) (reject c root root CtFault.Fuel))
     (set! v.fuel (- v.fuel size))
     (let node (ref (at c.nodes root)))
-    (let (mut out) (Buffer c.source c.size false))
+    (let (mut out) (output-buffer c.source c.size))
     (if (== v.ty CtType.Bool)
       (body
         (set! node.kind Tok.False)
         (when (!= v.value 0) (set! node.kind Tok.True)))
       (body
-        (set! node.start (u32 c.size))
+        (set! node.start c.size)
         (if (aggregate v v.ty)
           (body
             (text (ref out) (window v.bytes v.value size))
@@ -375,7 +381,7 @@
           (body
             (show-count (ref out) "" v.value)
             (set! node.kind Tok.Integer)))
-        (set! node.size (u32 (- out.used c.size)))))
+        (set! node.size (- out.used c.size))))
     (when out.error (reject c root root CtFault.Space))
     (set! c.size out.used)
     (+ total size))
@@ -417,8 +423,8 @@
     (assert (<= nodes 262144))
     (let (mut slots) (type u64))
     (for i 0 nodes
-      (invariant (<= i nodes))
-      (clear-slot c i blank)
+      (invariant (<= slots i) (<= i nodes))
+      (clear-slot c slots blank)
       (set! slots (+ slots 1)))
 
     (set! machine.symbols c.symbol)
@@ -429,28 +435,27 @@
     (let globals (u64 c.globals))
     (assert (<= globals 4096))
     (for j 0 globals
-      (invariant (<= j globals))
+      (invariant (<= slots nodes) (<= j globals))
       (let d (at c.decl j))
-      (when (== (kind c d) Tok.Const)
+      (when (kind-is c d Tok.Const)
         (let root (after-second c d))
-        (when (== (kind c root) Tok.Comptime)
-          (let file (owner c d))
-          (when (!= module-id file)
-            (set! module-id file)
+        (when (kind-is c root Tok.Comptime)
+          (when (!= module-id (owner c d))
+            (set! module-id (owner c d))
             (set! total 0)
             (set! machine.fuel CtSteps))
           (let ty (declared c (+ d 2)))
           (when (not (prepare-data c (ref machine) ty d))
-            (when (== machine.fuel 0) (reject c root root CtFault.Fuel))
+            (when (zero-word machine.fuel) (reject c root root CtFault.Fuel))
             (reject c root (+ d 2) CtFault.Type))
           (validate c (ref machine) root)
           (when (not (ce-eval (ref machine) (+ root 1) ty))
             (reject c root machine.site machine.fault))
           (set! total (materialize c (ref machine) root total)))))
 
+    (let last (- nodes 1))
     (for reset 0 nodes
       (invariant (<= reset nodes))
-      (set! slots (- slots 1))
-      (clear-slot c slots blank))
+      (clear-slot c (- last reset) blank))
 
-    (assert (== slots 0))))
+    (assert (== (+ last 1) slots))))
