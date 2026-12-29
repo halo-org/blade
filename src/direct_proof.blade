@@ -362,9 +362,10 @@
   (fn before-end ((c (ref Driver)) (i u64) (parent u64)) bool
     (uses (read c))
     (bounds (stack 32) (steps 16))
+    (spec
+      (ensures (== result (< i (at c.nodes parent end)))))
 
-    (let end (at c.nodes parent end))
-    (return (< i end)))
+    (return (< i (at c.nodes parent end))))
 
   (fn wrong-tag ((c (ref Driver)) (id u64) (tag u32)) bool
     (uses (read c))
@@ -376,6 +377,8 @@
 
   (fn preceding ((id u64)) u64
     (bounds (stack 16) (steps 5))
+    (spec
+      (ensures (== result (old (- id 1)))))
 
     (return (- id 1)))
 
@@ -449,7 +452,7 @@
     (uses (read c))
     (bounds (stack 32) (steps 32))
     (spec
-      (ensures (== result (at c.nodes (+ id 1) end))))
+      (ensures (== result (at c.nodes (+ id 1) end)) (<= result 0xffffffff)))
 
     (return (at c.nodes (+ id 1) end)))
 
@@ -574,6 +577,37 @@
       (when (and (== param.root root) (== param.lo x.lo)) (return root)))
     (return 0))
 
+  (fn range-check ((goal u8) (ty u8) (op u16)) Inst
+    (bounds (stack 40) (steps 8))
+    (spec
+      (ensures
+        (== result.op (old goal))
+        (== result.ty (old ty))
+        (== result.aux (old op))
+        (== result.a 2)
+        (== result.b 4)
+        (== result (Inst goal ty op 2 4))))
+
+    (return (Inst goal ty op 2 4)))
+
+  (fn range-witness
+    ((code (mut-slice Inst))
+      (goal u64)
+      (ty u64)
+      (op u64)
+      (a u64)
+      (b u64)
+      (x u64)
+      (y u64)) unit
+    (uses (write code))
+    (bounds (stack 112) (steps 1024))
+
+    (proof-literal code 2 a)
+    (proof-literal code 3 b)
+    (proof-literal code 4 x)
+    (proof-literal code 5 y)
+    (set! (at code 6) (range-check (u8 goal) (u8 ty) (u16 op))))
+
   (fn projection
     ((c (ref Driver)) (id u64) (goal u64) (op u64) (ty u64) (x ProofSpan) (y ProofSpan))
     unit
@@ -597,11 +631,7 @@
     (when (and (or (>= op 13) (== op 4)) (correlated x y))
       (set! xx x.lo)
       (set! yy y.lo))
-    (proof-literal code 2 x.lo)
-    (proof-literal code 3 xx)
-    (proof-literal code 4 b)
-    (proof-literal code 5 yy)
-    (proof-inst code 6 (u8 goal) (u8 ty) (u16 op) 2 4)
+    (range-witness code goal ty op x.lo xx b yy)
     (discharge c id 7 1))
 
   (fn bound-local ((c (ref Driver)) (id u64)) u64
@@ -1444,11 +1474,7 @@
     (bounds (stack 1392) (steps 41000000000000))
 
     (proof-block c.proof-code 1)
-    (proof-literal c.proof-code 2 a)
-    (proof-literal c.proof-code 3 b)
-    (proof-literal c.proof-code 4 x)
-    (proof-literal c.proof-code 5 y)
-    (proof-inst c.proof-code 6 (u8 goal) 5 (u16 op) 2 4)
+    (range-witness c.proof-code goal 5 op a b x y)
     (return (try-replay c 7)))
 
   (fn guard-position ((c (ref Driver)) (j u64) (end u64)) u64
@@ -4448,13 +4474,15 @@
           (refine-pre c (next-index spec-id)))
         (body
           (prove-list c (next-index spec-id) 34 false false 0))))
-    (when (not (scan-block c (last-child c d) false))
+    (let first (u64 (last-child c d)))
+    (when (not (scan-block c first false))
       (check-return c (point-span 0 5) 0)
       (when c.effects (set! (at c.flow (second-index d)) 1)))
     (when (nonzero-word (method-spec c d))
-      (for i (last-child c d) (next c d)
-        (when (tagged c i Tok.Return)
-          (when (== (at c.flow i) 0) (proof-error c i 35))
+      (for j first (next c d)
+        (invariant (>= j first))
+        (when (tagged c j Tok.Return)
+          (when (== (at c.flow j) 0) (proof-error c j 35))
           (set! (at c.flow (second-index d)) (+ 1 (at c.flow (second-index d))))))))
 
   (fn op-binding ((c (ref Driver)) (op u64) (id u64) (post bool)) u64
@@ -4630,12 +4658,35 @@
     (route u64)
     (bits u64))
 
+  (fn term ((base u64) (offset u64) (ty u64)) Affine
+    (bounds (stack 48) (steps 8))
+    (spec
+      (ensures
+        (== result.base (old base))
+        (== result.offset (old offset))
+        (== result.ty (old ty))
+        (== result (Affine base offset ty))))
+
+    (return (Affine base offset ty)))
+
   (fn absent () Affine
     (bounds (stack 48) (steps 16))
     (spec
       (ensures (== result.base 0) (== result.offset 0) (== result.ty 0)))
 
     (return (Affine 0 0 0)))
+
+  (fn initial-path () PathState
+    (bounds (stack 56) (steps 7))
+    (spec
+      (ensures
+        (== result.top 0)
+        (== result.edges 0)
+        (== result.vertices 2)
+        (== result.gaps 0)
+        (== result (PathState 0 0 2 0))))
+
+    (return (PathState 0 0 2 0)))
 
   (fn fixed ((n u64)) Affine
     (bounds (stack 48) (steps 64))
@@ -4667,12 +4718,10 @@
     (bounds (stack 256) (steps 2048))
 
     (when (or (zero-word ty) (>= s.path.vertices 256)) (return (absent)))
-    (let (mut v) (type Affine))
-    (set! v.base s.path.vertices)
-    (set! v.ty ty)
+    (let v (term s.path.vertices 0 ty))
     (set! s.path.vertices (+ s.path.vertices 1))
     (fact s (fixed 0) v false)
-    (fact s v (Affine 1 0 5) false)
+    (fact s v (term 1 0 5) false)
     (when (< ty 5) (fact s v (fixed (span-max ty)) false))
     (return v))
 
@@ -4699,7 +4748,7 @@
         (!= (== ty 12) (== x.ty 12))
         (and (< ty 5) (> x.ty ty) (not (precedes c s x (fixed (span-max ty)) false))))
       (return (fresh s ty)))
-    (return (Affine x.base x.offset ty)))
+    (return (term x.base x.offset ty)))
 
   (fn bind-version ((s (ref Linear)) (key u64) (x Affine)) unit
     (uses (write s))
@@ -4735,21 +4784,19 @@
     (when (or (not (unsigned-word x.ty)) (>= (+ x.offset n) (>> OrderBias 1)))
       (return (absent)))
     (when add
-      (let upper (Affine x.base (+ x.offset n) x.ty))
-      (let (mut max) (type Affine))
-      (set! max.base 1)
-      (set! max.ty 5)
+      (let upper (term x.base (+ x.offset n) x.ty))
+      (let (mut max) (term 1 0 5))
       (when (< x.ty 5) (set! max (fixed (span-max x.ty))))
       (when (precedes c s upper max false) (return upper))
       (when claim (return (absent)))
       (let v (fresh s x.ty))
       (fact s v upper false)
       (return v))
-    (when (<= n x.offset) (return (Affine x.base (- x.offset n) x.ty)))
+    (when (<= n x.offset) (return (term x.base (- x.offset n) x.ty)))
     (let safe (precedes c s (fixed n) x false))
     (when (and claim (not safe)) (return (absent)))
     (let v (fresh s x.ty))
-    (let plus (Affine v.base n v.ty))
+    (let plus (term v.base n v.ty))
     (when safe (fact s plus x false))
     (fact s x plus false)
     (return v))
@@ -4808,13 +4855,13 @@
     (when (== k Tok.Integer) (return (fixed (number c id))))
     (when (and (not claim) (or (comparison k) (among k Tok.Not Tok.And Tok.Or)))
       (return (fresh s 1)))
-    (when (either k Tok.True Tok.False) (return (Affine 0 (u64 (== k Tok.True)) 1)))
+    (when (either k Tok.True Tok.False) (return (term 0 (u64 (== k Tok.True)) 1)))
     (let end (next c id))
     (let a (next-index id))
     (when (>= a end) (return (absent)))
     (let x (ref (at s.terms a)))
     (when (== k Tok.Len)
-      (when (== x.ty 12) (return (Affine x.base x.offset 5)))
+      (when (== x.ty 12) (return (term x.base x.offset 5)))
       (when (not claim) (return (fresh s 5))))
     (let b (next c a))
     (when (and (== k Tok.Head) (== b end))
@@ -5220,12 +5267,12 @@
           (when (and (tagged c child Tok.Body) (not (implicit-value c child)))
             (return unit)))))
 
-    (set! s.path (PathState 0 0 2 0))
+    (set! s.path (initial-path))
     (set! s.stable (!= (& (at c.evidence d) PreservesLengths) 0))
     (set! s.bad false)
     (set! s.result (absent))
     (set! c.subject d)
-    (fact s (fixed 0x3fffffffffff) (Affine 1 0 5) false)
+    (fact s (fixed 0x3fffffffffff) (term 1 0 5) false)
     (for node block-id (next c d)
       (invariant (>= node block-id))
       (let k (kind c node))
@@ -5305,7 +5352,7 @@
     (when (or (zero-word arg) (not (scalar-leaf c arg))) (return (absent)))
     (let ty (span-type c (next-index f)))
     (let v (affine c s arg false))
-    (when (and (== ty 12) (== v.ty 12)) (return (Affine v.base v.offset 5)))
+    (when (and (== ty 12) (== v.ty 12)) (return (term v.base v.offset 5)))
     (when (and (== ty 5) (inv-number v.ty)) (return v))
     (return (absent)))
 
@@ -5419,7 +5466,7 @@
             (exact-size c bound 2)
             (member-name c (next-index bound) g (word c p))))
         (return false))
-      (bind-version s (at c.symbol (next-index bound)) (Affine right.base 0 12)))
+      (bind-version s (at c.symbol (next-index bound)) (term right.base 0 12)))
     (when (and (value-name c a) (not (same c a dest)))
       (when (not (unsigned-source c a dest site)) (return false))
       (bind-version s (at c.symbol a) (fresh s 5)))
@@ -5479,7 +5526,7 @@
                 (nonzero-word (find-parameter c (second-index fn-id) x))))
             (return false))
           (when (or zero construct (and store (member-name c x f "")))
-            (set! s.path (PathState 0 0 2 0))
+            (set! s.path (initial-path))
             (let (mut rhs) (type Affine))
             (if (zero-word g)
               (body
@@ -5848,6 +5895,19 @@
     (member u64)
     (value u64))
 
+  (fn inv-site ((mode u64) (d u64) (base u64) (member u64) (value u64)) InvSite
+    (bounds (stack 64) (steps 8))
+    (spec
+      (ensures
+        (== result.mode (old mode))
+        (== result.d (old d))
+        (== result.base (old base))
+        (== result.member (old member))
+        (== result.value (old value))
+        (== result (InvSite mode d base member value))))
+
+    (return (InvSite mode d base member value)))
+
   (fn inv-operand ((c (ref Driver)) (s (ref InvState)) (site InvSite) (id u64) (f u64))
     ProofSpan
     (uses linux (read c s))
@@ -6016,7 +6076,7 @@
       (when (nonzero-word d)
         (when (tagged c d Tok.Struct)
           (representation c id (+ d 256))
-          (when (tagged c (+ d 5) Tok.Inv) (inv-clauses c s (InvSite 3 d end 0 a)))
+          (when (tagged c (+ d 5) Tok.Inv) (inv-clauses c s (inv-site 3 d end 0 a)))
           (return (inv-value (+ d 256) id)))
         (when (tagged c d Tok.Fn)
           (return (inv-value (inv-type c (after-second c d)) id))))
@@ -6094,7 +6154,7 @@
     (when (and (nonzero-word d) zero)
       (fresh-storage c id ty)
       (when (!= (shape ty) 0) (proof-error c id 43))
-      (inv-clauses c s (InvSite 4 d 0 0 0)))
+      (inv-clauses c s (inv-site 4 d 0 0 0)))
     (when (and s.pure (or (inv-number ty) (descriptor ty)))
       (when zero (inv-add c s x 0 (point-span 0 ty)))
       (when (nonzero-word arg)
@@ -6122,7 +6182,7 @@
           (when (singleton value)
             (inv-add c s (inv-value t (| (<< id 20) f)) 0 (point-span value.lo t)))
           (set! f (next c f))))
-      (inv-clauses c s (InvSite 1 d id 0 0))))
+      (inv-clauses c s (inv-site 1 d id 0 0))))
 
   (fn inv-store ((c (ref Driver)) (s (ref InvState)) (a u64) (b u64)) unit
     (uses linux (write c s))
@@ -6147,7 +6207,7 @@
         (when (or (zero-word d) (not (== (at c.values f root) f)))
           (inv-reset s)
           (return unit))
-        (inv-clauses c s (InvSite 2 d base f b))
+        (inv-clauses c s (inv-site 2 d base f b))
         (let ty (inv-type c (next-index f)))
         (let v (inv-cast (at c.values b) ty))
         (inv-reset s)
@@ -6199,7 +6259,7 @@
         (invariant (<= slot slots))
         (let x (ref (at c.locals slot)))
         (let d (inv-decl c x.ty))
-        (when (nonzero-word d) (inv-clauses c s (InvSite 1 d x.pos 0 0))))
+        (when (nonzero-word d) (inv-clauses c s (inv-site 1 d x.pos 0 0))))
 
       (set! s.seeded true))
     (let (mut i) end)
@@ -6547,7 +6607,7 @@
           (invariant (>= field-id first))
           (set! (at c.values field-id) (unknown-span)))
 
-        (inv-clauses c (ref s) (InvSite 0 d 0 0 0))))
+        (inv-clauses c (ref s) (inv-site 0 d 0 0 0))))
 
     (when (not active) (return unit))
     (set! c.preserving true)
