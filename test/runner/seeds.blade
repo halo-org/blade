@@ -721,6 +721,100 @@
     (need (== checks (* 256 6)) "comments between rotated hex nibbles")
     checks)
 
+  (fn mixed-width-fixups ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
+
+    (let names "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15")
+    (let (mut elf) (type (array u8 166)))
+    (let _ (append elf 0 (window (load "build/hex0") 0 120)))
+    (let (mut checks) (type u64 0))
+    (for base 0 2
+      (let src (select (== base 0) "[rsp+" "[r12+"))
+      (let dest (select (== base 0) "[r12-" "[rsp-"))
+      (let (mut xs) (Cursor names))
+      (for x 0 16
+        (let lhs (next-item (ref xs)))
+        (let (mut ys) (Cursor names))
+        (for y 0 16
+          (let rhs (next-item (ref ys)))
+          (let first (args ":back call ahead lea" (join rhs ",back sub")))
+          (let last (args "je back lea" (join lhs ",ahead :ahead call here")))
+          (for step 0 2
+            (let plus (+ 120 (% x 8) (* 8 step)))
+            (let minus (+ 121 (% y 8) (* 8 (% (+ x y step) 2))))
+            (let read (join lhs (join "," (join src (join (number plus) "]")))))
+            (let write (join dest (join (number minus) (join "]," rhs))))
+            (let code (args (args first read) (args ":here or" (args write last))))
+            (let here (+ (u64 136) (select (< plus 128) 1 4)))
+            (let branch (+ here 4 (select (<= minus 128) 1 4)))
+            (let ahead (+ branch 13))
+            (set! (at elf 120) 0xe8)
+            (rel32 elf 121 ahead)
+            (for i 0 2
+              (let load (== i 0))
+              (let reg (select load x y))
+              (let rex (+ 0x48 (* 4 (/ reg 8))))
+              (let field (* 8 (% reg 8)))
+              (let pos (select load (u64 132) here))
+              (let disp (select load plus (- 0x100000000 minus)))
+              (let narrow (select load (< plus 128) (<= minus 128)))
+              (set! (at elf pos) (+ rex (select load base (- 1 base))))
+              (set! (at elf (+ pos 1)) (select load 0x2b 0x09))
+              (set! (at elf (+ pos 2)) (+ field (select narrow 0x44 0x84)))
+              (set! (at elf (+ pos 3)) 0x24)
+              (for j 0 (select narrow 1 4)
+                (set! (at elf (+ pos 4 j)) (u8 (>> disp (* 8 j)))))
+
+              (let lea (select load (+ branch 6) (u64 125)))
+              (set! (at elf lea) rex)
+              (set! (at elf (+ lea 1)) 0x8d)
+              (set! (at elf (+ lea 2)) (+ field 5))
+              (rel32 elf (+ lea 3) (select load ahead (u64 120))))
+
+            (set! (at elf branch) 0x0f)
+            (set! (at elf (+ branch 1)) 0x84)
+            (rel32 elf (+ branch 2) 120)
+            (set! (at elf ahead) 0xe8)
+            (rel32 elf (+ ahead 1) here)
+            (set! checks
+              (+ checks (encoded s code (window elf 0 (+ ahead 5)) "stack=48")))))))
+
+    (need (== checks (* 2 16 16 2 3)) "paired ALU displacement widths and rel32 fixups")
+    checks)
+
+  (fn hex-refills ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
+
+    (let upper "0123456789ABCDEF")
+    (let lower "0123456789abcdef")
+    (let input (mmap 16390))
+    (set! (at input 0) 35)
+    (let (mut want) (type (array u8 2)))
+    (set! (at want 0) 222)
+    (let (mut checks) (type u64 0))
+    (for mode 0 2
+      (let hash (== mode 0))
+      (let digit (select hash (u64 16383) (u64 16382)))
+      (let _ (append input (- digit 3) "\nde"))
+      (let _ (append input (+ digit 1) (binary (select hash "23ff0d" "3b00ff0a"))))
+      (for i 0 256
+        (set! (at want 1) i)
+        (set! (at input digit) (at upper (/ i 16)))
+        (set! (at input 16387) (at lower (% i 16)))
+        (compare-fed s "@/hex0" 0 (window input 0 16388) want)
+        (compare-fed s "@/hex0" 1 (window input 0 16387) (window want 0 1))
+        (set! (at input 16388) (at upper (% i 16)))
+        (set! (at input 16389) 33)
+        (compare-fed s "@/hex0" 1 input want)
+        (set! (at input 16387) 63)
+        (compare-fed s "@/hex0" 1 input (window want 0 1))
+        (set! checks (+ checks 4))))
+
+    (need (== checks (* 2 256 4)) "pending hex digit and comment at 16 KiB refill")
+    checks)
+
   (fn coupled-fields ((s (ref Launch)) (simulate bool)) u64
     (uses linux (write s))
     (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
@@ -737,12 +831,18 @@
       (let size (at header 12))
       (for bit 0 64
         (let delta (<< (u64 1) bit))
-        (for mode 0 2
-          (if (== mode 0)
-            (body
-              (set! (at header 3) (+ base delta 120))
-              (set! (at header 10) (+ base delta))
-              (set! (at header 11) (+ base delta)))
+        (for mode 0 3
+          (cond
+            (on (== mode 0)
+              (body
+                (set! (at header 3) (+ base delta 120))
+                (set! (at header 10) (+ base delta))
+                (set! (at header 11) (+ base delta))))
+            (on (== mode 1)
+              (body
+                (set! (at header 9) delta)
+                (set! (at header 10) (+ base delta))
+                (set! (at header 11) (+ base delta))))
             (body
               (set! (at header 12) (+ size delta))
               (set! (at header 13) (+ size delta))))
@@ -758,7 +858,8 @@
           (let _ (append image 0 (window original 0 120))))))
 
     (need
-      (== checks (select simulate 512 384)) "relocated entry and matching ELF extents")
+      (== checks (select simulate 768 576))
+      "relocated entry, load offset and matching ELF extents")
     checks)
 
   (fn seed ((s (ref Launch))) unit
@@ -813,7 +914,7 @@
         (header-crossings s true)
         (coupled-fields s true)))
     (let digits (digit-pairs s))
-    (let resumed (+ (hex-resume s) (interrupted-pairs s)))
+    (let resumed (+ (hex-resume s) (interrupted-pairs s) (hex-refills s)))
     (let register-checks (register-domain s))
     (let labels
       (+
@@ -821,8 +922,9 @@
         (addressing s)
         (conditionals s)
         (sib-fixups s)
-        (crossed-labels s)))
-    (let asm-simulations (+ (* 2 256 7) (* 2 2 2 16 32)))
+        (crossed-labels s)
+        (mixed-width-fixups s)))
+    (let asm-simulations (+ (* 2 256 7) (* 2 2 2 16 32) (* 2 2 16 16 2)))
     (let hex-simulations (* 2 3 256))
     (count-field "seed_checks="
       (+ 19 count (* 256 6) 512 176 simulated digits resumed register-checks labels))
