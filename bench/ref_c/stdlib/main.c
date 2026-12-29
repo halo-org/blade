@@ -257,5 +257,7 @@ int main(void) {
     bench_wraptrace();
     bench_turns();
     bench_streamio();
+    bench_labelcase();
+    bench_linkports();
     return fflush(stdout) != 0;
 }
