@@ -228,6 +228,96 @@
 
     unit)
 
+  (fn interleaved
+    ((code (slice Inst))
+      (goals (slice VC))
+      (cert (mut-slice u64))
+      (scratch (mut-slice u64))) Probes
+    (uses (read code goals) (write cert scratch))
+    (bounds (stack 32768) (steps 18446744073709551615))
+
+    (let (mut table) (type (array CacheEntry 64)))
+    (let (mut data) (type (array u8 12288)))
+    (let (mut proof) (type (array u64 4)))
+    (assert (== (solve code goals 1 cert scratch) 4))
+    (for j 0 4
+      (assert (< (at cert j) 256))
+      (set! (at proof j) (at cert j)))
+
+    (for i 0 64
+      (let start (+ 72 (% i 8)))
+      (let bytes (window data (* 192 i) (+ start 46 32)))
+      (set! (at bytes start) 4)
+      (set! (at bytes (+ start 6)) 4)
+      (set! (at bytes (+ start 7)) 128)
+      (set! (at bytes (+ start 40)) 4)
+      (let wide (view-as u64 (window bytes (+ start 8) 32)))
+      (for j 0 4
+        (set! (at bytes (+ start 2 j)) (at proof j))
+        (set! (at bytes (+ start 42 j)) (at proof j))
+        (set! (at wide j) (at proof j)))
+
+      (set! (at table i root) (+ 7 (* i 11)))
+      (set! (at table i hit) true)
+      (set! (at table i index) start)
+      (set! (at table i records) bytes))
+
+    (let (mut stats) (type Probes))
+    (let sentinel 0x5aef0055)
+    (for width 2 65
+      (let rows (window table 0 width))
+      (for slot 0 width
+        (let peer (% (+ slot (/ width 2)) width))
+        (assert (!= peer slot))
+        (let start (+ 72 (% slot 8)))
+        (let other (+ 72 (% peer 8)))
+        (let bytes (at rows slot records))
+        (for trial 0 257
+          (let clean (== trial 256))
+          (let offset (+ start 8 (/ trial 8)))
+          (let saved (at bytes offset))
+          (when (not clean) (set! (at bytes offset) (^ saved (u8 (<< 1 (% trial 8))))))
+          (set! (at rows slot index) start)
+          (set! (at rows peer index) (+ other 6))
+          (set! (at rows 0 last-row) (u8 peer))
+          (for turn 0 5
+            (let primary (== (% turn 2) 0))
+            (let current (select primary slot peer))
+            (let paused (select primary peer slot))
+            (let before (at rows paused index))
+            (let root (at rows current root))
+            (set! (at cert 4) sentinel)
+            (let n (cache-search rows root code goals 1 cert scratch))
+            (assert (and (== n 4) (== (at cert 4) sentinel)))
+            (assert (== (at rows 0 last-row) current))
+            (assert (== (at rows paused index) before))
+            (let consumed
+              (select (== turn 0) (u64 6) (select (< turn 3) (u64 40) (u64 46))))
+            (assert
+              (== (at rows current index) (+ (select primary start other) consumed)))
+            (let corrupt (and (not clean) (== turn 2)))
+            (for j 0 4
+              (let flipped (and corrupt (== j (/ trial 64))))
+              (let bit (select flipped (<< (u64 1) (% trial 64)) (u64 0)))
+              (assert (== (at cert j) (^ (at proof j) bit))))
+
+            (assert (== (verify code goals 1 cert n scratch) (not corrupt)))
+            (when corrupt (set! stats.flips (+ stats.flips 1)))
+            (when clean (set! stats.hits (+ stats.hits 1))))
+
+          (set! (at bytes offset) saved))
+
+        (for i 0 2
+          (let current (select (== i 0) peer slot))
+          (let root (at rows current root))
+          (set! (at cert 0) sentinel)
+          (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+          (assert (== (at cert 0) sentinel))
+          (assert (== (at rows current index) (+ 118 (% current 8))))
+          (set! stats.rejects (+ stats.rejects 1)))))
+
+    (return stats))
+
   (fn reseal () u64
     (uses linux)
     (bounds (stack 4096) (steps 8589934592))
@@ -244,7 +334,7 @@
     (uses linux)
     (bounds (stack 65536) (heap 81920) (steps 18446744073709551615))
 
-    (when (== (argc) 2) (return (reseal)))
+    (when (and (== (argc) 2) (same (argv 1) "seal")) (return (reseal)))
     (let code (view-as Inst (mmap 84)))
     (let goals (view-as VC (mmap 40)))
     (let cert (view-as u64 (mmap 32768)))
@@ -256,6 +346,14 @@
     (set! (at code 5) (Inst 2 5 0 42 0))
     (set! (at code 6) (Inst 34 5 15 2 4))
     (assert (== (vcgen code 7 goals) 2))
+    (when (== (argc) 2)
+      (let stream (interleaved code goals cert scratch))
+      (report stream.rejects)
+      (assert (== (write 1 " ") 1))
+      (report stream.flips)
+      (assert (== (write 1 " ") 1))
+      (report stream.hits)
+      (return 0))
     (let small (tag-sweep code goals cert scratch false))
     (let wide (tag-sweep code goals cert scratch true))
     (let (mut stats) (type Probes))
