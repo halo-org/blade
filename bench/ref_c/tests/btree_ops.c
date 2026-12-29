@@ -182,6 +182,28 @@ static void separators(unsigned n) {
     finish_trace();
 }
 
+/* Slide a full window across the sign boundary, replacing every key
+   twice. Alternate which operation runs first at the occupancy limit. */
+static void slide(unsigned n, unsigned grow_first) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t first = (UINT32_C(1) << 31) - n;
+    for (unsigned i = 0; i < n; ++i) command(add, first + i, 0);
+    for (unsigned i = 0; i < 2 * n; ++i) {
+        uint32_t old = first + i, next = old + n;
+        if (grow_first) command(add, next, 0);
+        command(drop, old, old);
+        if (!grow_first) command(add, next, 0);
+        command(probe, old, 0);
+        command(probe, old + 1, old + 1);
+        command(probe, next, next);
+        int height = 0;
+        check(validate(root, old, next + 1, 1, &height) == n, "sliding window");
+    }
+    for (unsigned i = 3 * n; i > 2 * n; --i) command(drop, first + i - 1, first + i - 1);
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -214,5 +236,9 @@ int main(int argc, char **argv) {
         if (domains[i] > 2 * max + 2) separators(domains[i]);
     for (unsigned n = 4095; n <= 4097; ++n) separators(n);
     for (unsigned n = 8191; n <= 8193; ++n) separators(n);
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        slide(domains[i], 0);
+        slide(domains[i], 1);
+    }
     finish_cases();
 }

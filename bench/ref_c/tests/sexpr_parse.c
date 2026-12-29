@@ -125,6 +125,28 @@ static void binary_strings(void) {
     }
 }
 
+/* Reopen the list stack on each side of an empty sibling. The same
+   depth slots must build two independent chains, not link their leaves. */
+static void reopen(void) {
+    for (unsigned depth = 1; depth <= 16; ++depth) {
+        size_t start = size - 4 * depth - 4;
+        memset(source + size - 1024, '\n', 1024);
+        memset(source + start, '(', depth);
+        source[start + depth] = 'a';
+        memset(source + start + depth + 1, ')', depth);
+        memcpy(source + start + 2 * depth + 1, "()", 2);
+        memset(source + start + 2 * depth + 3, '(', depth);
+        source[size - depth - 1] = 'b';
+        memset(source + size - depth, ')', depth);
+        exercise(1024);
+        unsigned empty = depth + 2;
+        check(used == 2 * depth + 3 && ast[1].next == empty, "left list");
+        check(!ast[empty].first && ast[empty].next == empty + 1, "empty sibling");
+        check(!ast[empty + 1].next && ast[empty + 1].end == size, "right list");
+        check(!ast[depth + 1].next && !ast[used].next, "isolated leaves");
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -179,5 +201,6 @@ int main(int argc, char **argv) {
     boundaries();
     siblings();
     binary_strings();
+    reopen();
     finish_cases();
 }

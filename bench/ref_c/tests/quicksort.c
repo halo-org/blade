@@ -25,11 +25,13 @@ static void compare_range(uint32_t n) {
     compare_window(1, n, n + 2);
 }
 
-/* The first width below the partition threshold, then the first two
-   partitioned widths. Vary all ten runs independently, including equal
+/* Both insertion limits (Blade 15, C 20) and the first two widths
+   beyond each. Vary all ten runs independently, including equal
    samples, and move the window through all eight cache-line positions. */
 static void cutoffs(void) {
-    for (uint32_t n = 15; n <= 17; ++n) {
+    const uint32_t widths[] = {15, 16, 17, 20, 21, 22};
+    for (unsigned w = 0; w < sizeof widths / sizeof *widths; ++w) {
+        uint32_t n = widths[w];
         for (unsigned mask = 0; mask < 1024; ++mask) {
             unsigned first = mask % 8;
             unsigned length = first + n + (mask / 8) % 8;

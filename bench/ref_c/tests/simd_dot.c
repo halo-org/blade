@@ -117,5 +117,17 @@ int main(int argc, char **argv) {
     exercise(2 * FLT_TRUE_MIN);
     b[middle + 63] = -1.5f;
     exercise(-2 * FLT_TRUE_MIN);
+    /* Exactly 32 subnormal products reach the least normal value.
+       Remove a single ulp from the last lane to fall just below it. */
+    a[middle + 63] = 0;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int i = 0; i < lanes; ++i) {
+            a[middle + i] = FLT_MIN / lanes;
+            b[middle + i] = (float)sign;
+        }
+        exercise(sign * FLT_MIN);
+        a[middle + lanes - 1] -= FLT_TRUE_MIN;
+        exercise(sign * (FLT_MIN - FLT_TRUE_MIN));
+    }
     finish_cases();
 }

@@ -81,6 +81,16 @@ int main(int argc, char **argv) {
         for (unsigned j = 0; j < n + 2; ++j) p[j] = (unsigned char)(j * 127 + w);
         p[0] = p[n + 1] = '"';
     }
+    /* Repeat each ASCII byte beside its high-bit twin in alternating
+       lanes. The high-bit copy must never inherit delimiter flags. */
+    enum { twins = pages + spans * 12288, runs = 128 * 8 };
+    _Static_assert(twins + 4095 + runs * 128 <= size - block, "twin windows overlap");
+    for (unsigned w = 0; w < runs; ++w) {
+        unsigned char *p = source + align + twins + w * 128 + w % 8;
+        p[0] = '(';
+        for (unsigned j = 1; j <= 64; ++j) p[j] = (w / 8) | ((j % 2) << 7);
+        p[65] = ')';
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -102,6 +112,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {4095 - w % 64, 4095 + w / 64};
         feed(range, sizeof range);
         verify(align + pages + w * 12288 + range[0], range[1] + 2);
+    }
+    for (unsigned w = 0; w < runs; ++w) {
+        uint32_t range[] = {w % 8, 64};
+        feed(range, sizeof range);
+        verify(align + twins + w * 128 + range[0], range[1] + 2);
     }
     finish_cases();
 }
