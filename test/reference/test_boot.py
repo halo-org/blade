@@ -408,6 +408,38 @@ def literal_boundaries(vm, directory):
     print(f'boot_literal_edges={len(lengths)}')
 
 
+def descriptor_splits(vm, directory):
+    # Vary the first literal to slide the second pointer and length across
+    # a page. Check both jump encodings next to the moving descriptor.
+    source, image = directory / 'split.blade', directory / 'split'
+    cases = 0
+    for size in (110, 111):
+        suffix = 'B' + 'c' * (size - 2) + 'D'
+
+        def check(n):
+            prefix = 'q' * n
+            source.write_text(f"""(module Split (export main) (import)
+                (fn main () u64 (uses stdout) (bounds (stack 512) (steps 4096))
+                  (let _ (write 1 "{prefix}")) (let _ (write 1 "{suffix}"))
+                  (return 0)))""")
+            compile_program(vm, [source], image)
+            code = image.read_bytes()
+            pos = code.index(suffix.encode())
+            assert struct.unpack_from('<QQ', code, pos - 16) == (0x400000 + pos, size)
+            assert code[pos + size] == 0 and run(image) == (prefix + suffix).encode()
+            jump = struct.pack('<Bb', 0xeb, 127) if size == 110 else struct.pack('<Bi', 0xe9, 128)
+            assert code[:pos - 16].endswith(jump), (n, size)
+            return pos - 16
+
+        fixed = check(512) - 512
+        for edge in (4096, 16384, 65536):
+            for split in range(17):
+                assert check(edge - fixed - split) == edge - split
+                cases += 1
+    assert cases == 102
+    print(f'boot_descriptor_splits={cases}')
+
+
 def primitive_names(vm, directory):
     # read-s1 interns these names before Blade sees them. They must still
     # bind as ordinary Blade functions, independent of Lisp's arities.
@@ -483,6 +515,7 @@ def main(directory):
     crossing_branches(vm, directory)
     string_buckets(vm, directory)
     literal_boundaries(vm, directory)
+    descriptor_splits(vm, directory)
     primitive_names(vm, directory)
     wide_literals(vm, directory)
     frame_tests(vm, directory)
