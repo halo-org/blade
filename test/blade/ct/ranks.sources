@@ -1,0 +1,93 @@
+::ct_verify_mux.blade
+(module RankMux
+  (export Sample earlier combine)
+  (import Ct)
+
+  (struct Sample (open-record)
+    (score u64)
+    (weight u64))
+
+  (fn earlier ((x u64) (y u64) (a u64) (b u64)) u64
+    (ct)
+    (bounds (stack 256) (steps 1024))
+
+    (let swap (>> (sub64 y x) 63))
+    (return (ct_select_u64 swap b a)))
+
+  (fn combine ((x u64) (y u64) (tag u64)) u64
+    (ct)
+    (bounds (stack 512) (steps 2048))
+
+    (let low (ct_min_u64 x y))
+    (let high (ct_max_u64 x y))
+    (let first (ct_select_u64 (& (>> tag 3) 1) high low))
+    (return (& 65535 (+ (* 17 first) (^ tag (* x 3)) y)))))
+::ct_verify_ranks.blade
+(module RankCarrier
+  (export route)
+  (import RankMux LabelGate Ct)
+
+  (fn extract ((data (slice u8)) (rank (slice Sample))) u64
+    (ct)
+    (uses (read data rank))
+    (bounds (stack 4096) (steps 1000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64) (!= (len rank) 16)) (return 0))
+    (let mid (>> n 1))
+    (return (u64 (at data mid))))
+
+  (fn route ((data (slice u8)) (rows (slice Sample))) u64
+    (ct)
+    (uses (read data rows))
+    (bounds (stack 8192) (steps 2500000))
+
+    (let width (len data))
+    (when (or (== width 0) (!= (len rows) 18)) (return 0))
+    (let rank (window rows 1 16))
+    (let raw (+ (extract data rank) (* 31 (u64 (at data (/ width 3))))))
+    (let value raw)
+    (return (consume value width data))))
+::ct_verify_feed.blade
+(module LabelFeed
+  (export feed)
+  (import RankMux RankCarrier Ct)
+
+  (fn feed ((data (slice u8))) u64
+    (uses (read data))
+    (bounds (stack 32768) (steps 4000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64)) (return 1))
+    (let last (- n 1))
+    (let (mut lanes) (type (array Sample 8)))
+    (for i 0 8
+      (let pos (/ (+ (* last i) 3) 7))
+      (let a (u64 (at data pos)))
+      (let b (u64 (at data (- last pos))))
+      (let score (& 15 (^ a (+ n (* 3 i)))))
+      (set! (at lanes i) (Sample score (+ (* 13 b) (* 3 a) (* 17 i)))))
+
+    (for phase 0 8
+      (for i 0 4
+        (let j (+ (* 2 i) (& phase 1)))
+        (when (< j 7)
+          (let a (at lanes j))
+          (let b (at lanes (+ j 1)))
+          (let low (ct_min_u64 a.score b.score))
+          (let high (ct_max_u64 a.score b.score))
+          (let left (earlier a.score b.score a.weight b.weight))
+          (let right (^ left a.weight b.weight))
+          (set! (at lanes j) (Sample low left))
+          (set! (at lanes (+ j 1)) (Sample high right)))))
+
+    (let (mut rows) (type (array Sample 24)))
+    (let start (+ 3 (& n 3)))
+    (for i 0 8
+      (let item (at lanes i))
+      (set! (at rows (+ start i)) item)
+      (set! (at rows (+ start 8 i)) (Sample item.weight item.score)))
+
+    (let outer (window rows 2 22))
+    (let view (window outer (- start 3) 18))
+    (return (route data view))))
