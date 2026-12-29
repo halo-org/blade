@@ -317,6 +317,17 @@ def adjacent_bytes():
                 yield from lane_operands(disp, lane)
 
 
+def alternating_bytes():
+    # Match the low byte of each half-word or flip just its sign bit.
+    # This separates a duplicated byte from a sign-extended short offset.
+    # The fixed 5a byte excludes earlier walks through both high bytes.
+    for high in (0x35, -0x35):
+        for lane in range(256):
+            for flip in (0, 0x80):
+                disp = (high << 24) | (lane << 16) | 0x5a00 | (lane ^ flip)
+                yield from lane_operands(disp, lane)
+
+
 def move_lanes():
     # Walk a changed byte through every lane of two nonuniform constants.
     # A write to a 32-bit register zeroes its high half. Every 64-bit
@@ -652,6 +663,32 @@ def direction_links():
                 yield 'ret', 'ret'
 
 
+def constant_links():
+    # Reference both ends of a MOV across the signed and unsigned imm32
+    # limits. A register can gain a REX prefix independently of whether
+    # the move needs a full imm64. Visit register pairs in reverse order
+    # across each boundary so the same block contains both fixup senses.
+    limits = (-2**31 - 1, -2**31, 2**32 - 1, 2**32)
+    jumps = 'jo jb jae je jne jbe ja js jns jl jge jle jg'.split()
+    for band, value in enumerate(limits):
+        for i, reg in enumerate(REGS):
+            dest = DWORD[i] if 0 <= value < 2**32 else reg
+            for j, base in enumerate(REGS):
+                n = 256 * band + 16 * i + j
+                other = n ^ 511
+                yield f':value_{n} mov {reg},{value:#x}', f'value_{n}: mov {dest},{value}'
+                disp = (-129, -128, 127, 128)[j % 4]
+                test = f'test [{base}{disp:+}],{reg}'
+                yield f':after_{n} {test}', f'after_{n}: {test}'
+                yield f'lea {reg},value_{other}', f'lea {reg},[rip+value_{other}]'
+                yield f'lea {base},after_{other}', f'lea {base},[rip+after_{other}]'
+                jump = f'{jumps[n % len(jumps)]} after_{other}'
+                yield jump, '{disp32} ' + jump
+                call = f'call value_{other}'
+                yield call, call
+                yield 'ret', 'ret'
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -798,6 +835,8 @@ def outside_seed():
                 yield f'shrd {mem},{narrow},{(j + k) % 16}'
                 yield f'bt {mem},{reg}'
                 yield f'movzx {reg},byte ptr {mem}'
+                yield f'movsx {reg},word ptr {mem}'
+                yield f'movsxd {reg},dword ptr {mem}'
                 yield f'cmovns {reg},{mem}'
                 yield f'shld {mem},{reg},cl'
                 divide = 'idiv' if op == 'div' else 'div'
@@ -855,7 +894,10 @@ def rejected(asm):
                  f'imul {reg},word ptr [rip-128],7', f'call byte ptr [{reg}+r14*3]',
                  f'btr byte ptr [{reg}+r12*8+127],al', f'btc word ptr [{reg}-129],r10d',
                  f'bts [{reg}+rsp*4-128],r9', f'bt qword ptr [rip+{reg}*2],r12',
-                 f'shld dword ptr [{reg}+128],r15w,cl', f'shrd {reg},r13b,cl']
+                 f'shld dword ptr [{reg}+128],r15w,cl', f'shrd {reg},r13b,cl',
+                 f'movzx {reg},dword ptr [{reg}+127]', f'movsx {reg},qword ptr [{reg}-128]',
+                 f'movsxd {reg},dword ptr [{reg}+rsp*4]', f'movsx {reg},[rip+{reg}*8-129]',
+                 f'movzx word ptr [{reg}+128],al', f'movsxd byte ptr [{reg}],r8d']
         for value in (-2**31 - 1, 2**31):
             cases.extend([f'mov r9,[{reg}{value:+}]', f'mov [{reg}{value:+}],r9'])
             cases.extend(f'{op} {reg},{value}' for op in (*ALU, 'test'))
@@ -904,6 +946,8 @@ def differential(asm):
     assert ends == 1310720, ends
     adjacent = cross_independent(asm, adjacent_bytes())
     assert adjacent == 1310720, adjacent
+    alternating = cross_independent(asm, alternating_bytes())
+    assert alternating == 1310720, alternating
     lanes = cross_independent(asm, move_lanes())
     assert lanes == 48960, lanes
     words = cross_independent(asm, signed_words())
@@ -936,13 +980,16 @@ def differential(asm):
     assert widths == 9216, widths
     directions = cross_check(asm, direction_links())
     assert directions == 8192, directions
+    constants = cross_check(asm, constant_links())
+    assert constants == 7168, constants
     relative = fixups + chains + nested + strided + shifts + arithmetic
-    relative += variable + products + quotients + links + comparisons + widths + directions
+    relative += variable + products + quotients + links + comparisons + widths
+    relative += directions + constants
     unsupported, malformed = rejected(asm)
-    assert (unsupported, malformed) == (33744, 623)
+    assert (unsupported, malformed) == (35664, 665)
     total = len(batch) + 6 + extra + edges + disp8 + sib
     total += alu + extreme + carries + interior + seams + signs + ends + adjacent
-    total += lanes + words + immediates
+    total += alternating + lanes + words + immediates
     print(f'GNU as: exact seed match, {total} instructions, '
           f'{relative} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
