@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 217 workloads once without pinning or printing
+The first command checks 230 workloads once without pinning or printing
 times. The second also measures performance on CPU 5 using `taskset`. Set
 `CPU` to another allowed CPU number if needed. Pinning must succeed.
 
@@ -59,6 +59,7 @@ on fixed inputs from collapsing into one operation.
 | [sequences](sequences.blade) | Sequence searches, predicates, extrema, folds, mapping, filtering and ordering |
 | [octets](octets.blade) | Short hex and Base64 inputs, padding errors, UTF-8 scalar boundaries and byte operations |
 | [buffers](buffers.blade) | Input refills, delimiter stops, partial output, retained bytes and decimal resumption |
+| [fields](fields.blade) | CSV field sizing, quoting, short writes, split reads and malformed fields |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -117,6 +118,9 @@ lowercase hex. `hex-short` and `base64-short` each count a complete encode
 and decode of 0 to 64 bytes as one operation.
 
 Partial buffer reads include the byte count and stop reason in the checksum.
+
+The CSV rows check consumed and written lengths independently. `csv-round-trip`
+writes and reads one field per operation.
 
 The [rate limiter](../../../examples/rate_limiter/quota.blade) handles
 two tenants at 125 ms intervals. The C reference tracks each tenant's
