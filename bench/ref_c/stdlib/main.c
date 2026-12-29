@@ -237,5 +237,7 @@ int main(void) {
     bench_pointers();
     bench_backrefs();
     bench_continuations();
+    bench_scalarwalk();
+    bench_recode();
     return fflush(stdout) != 0;
 }
