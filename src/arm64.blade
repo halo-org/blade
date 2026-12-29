@@ -119,6 +119,7 @@
     (count u64)
     (limit u64)
     (entry u64)
+    (scratch-limit u8)
     (memory bool)
     (failed bool)
     (align-mask u8)
@@ -137,7 +138,7 @@
     (quads u64)
     (loads u64)
     (values (array u64 13))
-    (homes (array u64 128))
+    (homes (array u32 128))
     (scores (array u64 128))
     (index (array u32 64))
     (reversed (array bool 66))
@@ -145,6 +146,7 @@
     (preloads (array u8 2))
     (base-free bool)
     (calls-entry bool)
+    (split-ready bool)
     (low-pair u32)
     (bias u64)
     (second-bias u64)
@@ -553,7 +555,7 @@
         (when copy
           (return
             (put-block a.out
-              "eb01001f 54000109 8b020000 8b020021 b85fcc23 b81fcc03 71001042 54ffffa1 14000005 b8404423 b8004403 71001042 54ffffa1")))
+              "eb01001f 540000c9 51002042 f8624823 f8224803 35ffffa2 14000005 f8408423 f8008403 71002042 54ffffa1")))
         (when (clear-words (at a.values 1) length)
           (return (put-block a.out "b800441f 71001042 54ffffc1")))
         (to-register a 1 (at a.values 1))
@@ -569,7 +571,7 @@
     (when (and (>= signature 512) (> live 10)) (return (fail-op a)))
     (when (== (>> signature 8) 1)
       (if
-        (and (== live 1) (< (- (at a.values 0) 8) 23) (== (at a.ir a.cur) WOp.Store32))
+        (and (== live 1) (< (- (at a.values 0) 4) 27) (== (at a.ir a.cur) WOp.Store32))
         (body
           (set! dest 0)
           (set! (at a.values 1) 0))
@@ -1078,6 +1080,7 @@
       (set! (at a.preloads i) 0))
 
     (set! a.leaf true)
+    (set! a.saved 0)
     (let (mut short-stack) true)
     (set! a.top 0)
     (let (mut loops) 0)
@@ -1086,6 +1089,7 @@
       (let wasm-op (read-op a))
       (when (== wasm-op WOp.Call)
         (set! a.leaf false)
+        (when (or a.checked (!= a.arg 65)) (set! a.saved 1))
         (when (and (< a.arg 64) (not (at a.reversed a.arg))) (set! short-stack false))
         (when (>= a.arg 64) (set! a.top (- a.top 3))))
       (when (and (== wasm-op WOp.Select) (> loops 0) a.leaf (<= (- a.top 3) 10))
@@ -1136,7 +1140,6 @@
       (set! (at a.homes clear) 0))
 
     (set! (at a.saves 0) 30)
-    (set! a.saved (u64 (not a.leaf)))
     (when (and short-stack (not a.leaf) (not a.calls-entry))
       (set! a.leaf true)
       (when (!= a.mask 0xffffffff) (set! a.mask 0))
@@ -1169,10 +1172,16 @@
             "CDEFGHIJKL@A......@CDEFGHIJKL@A.....@ACDEFGHIJKLM.....@ABCDEFGHIJKLM....89:;CDEFGHIJKL@A..89:;>CDEFGHIJKL@A.89:;>@CDEFGHIJKL@A89:;>@ACDEFGHIJKLM"
             (+ (* free 18) r)) 48))
       (when (> reg 31) (return unit))
+      (when
+        (and
+          (== a.caller a.entry)
+          (< (- reg (u8 (select-word a.leaf 27 19))) (- 8 a.scratch-limit)))
+        (set! reg (- (u8 (select-word a.leaf 34 26)) reg)))
       (when (and (== reg 14) (!= a.bias 0)) (set! reg 13))
       (when
         (and
           (>= r free)
+          (>= reg 8)
           (or (!= best 0) (and (not a.checked) (== (& a.saved 1) 1) (> a.saved 3))))
         (set! (at a.saves a.saved) reg)
         (set! a.saved (+ a.saved 1)))
@@ -1294,6 +1303,41 @@
     (when (or (!= value 4294967296) (<= length 4294967296)) (return false))
     (== (& length 3) 0))
 
+  (fn split-stream ((a (ref AState))) unit
+    (uses (write a))
+    (bounds (stack 160) (steps 1024))
+
+    (let w (view-as u32 (window a.out.data 120 116)))
+    (when (or (!= (at w 2) 0x2a0103f0) (!= (at w 1) 0x8b2041e9)) (return unit))
+    (let single (& (>> (at w 14) 10) 63))
+    (let last (+ (& (>> (at w 13) 10) 31) (& (>> (at w 15) 16) 31)))
+    (let edge (select-word (> single last) single last))
+    (when
+      (or
+        (>= edge (& (>> (at w 18) 9) 62))
+        (>= edge (& (>> (at w 20) 10) 63))
+        (>= edge (& (>> (at w 21) 15) 62))
+        (>= edge (& (>> (at w 24) 10) 63)))
+      (return unit))
+    (set! (at w 0) 0x8b204069)
+    (set! (at w 1) 0x8b22406a)
+    (for i 2 7
+      (invariant (>= i 2) (<= i 7))
+      (set! (at w i) (at w (+ i 2))))
+
+    (for j 8 15
+      (invariant (>= j 8) (<= j 15))
+      (set! (at w j) (at w (+ j 1))))
+
+    (set! (at w 5) 0x34000301)
+    (set! (at w 7) 0x363000a8)
+    (set! (at w 11) 0x1400000f)
+    (set! (at w 15) 0x1a9f87e2)
+    (set! (at w 16) 0x54000149)
+    (set! (at w 19) 0x1a820222)
+    (set! (at w 27) 0x71000421)
+    (set! (at w 28) 0x54fffd41))
+
   (fn stream-loop ((a (ref AState)) (start u64) (jump bool)) bool
     (uses (write a))
     (bounds (stack 360) (steps 65536))
@@ -1409,6 +1453,14 @@
     (set! (at w 11) 0x373001c8)
     (set! (at w 18) 0x1a830222)
     (set! (at w 27) (at tail 4))
+    (when
+      (and
+        (== start 124)
+        (== a.entry a.caller)
+        (not a.calls-entry)
+        (== (at a.params-map a.entry) 259)
+        (== count 16))
+      (set! a.split-ready true))
     true)
 
   (fn read-body ((a (ref AState)) (id u64)) unit
@@ -1494,6 +1546,7 @@
     (set! a.cur body-start)
     (when a.failed (return unit))
     (set! a.low-pair 0)
+    (set! a.split-ready false)
     (begin-frame a (& (at a.params-map id) 255) count)
     (set! a.base-reg 0)
     (set! a.top 0)
@@ -1572,6 +1625,7 @@
         (>= (at a.values 0) A64Imm)
         (not a.out.error)
         (stream-loop a (at a.pc id) (== a.low-pair a.out.used)))
+      (when a.split-ready (split-stream a))
       (set! a.out.used (- a.out.used 4)))
     (when (!= a.top 0) (emit-results a))
     (set! (at a.epilogues id) a.out.used)
@@ -1755,7 +1809,7 @@
 
   (fn emit-linear ((ir (slice u8)) (o (ref Buffer)) (abi (ref Entry))) bool
     (uses (read ir abi) (write o))
-    (bounds (stack 11280) (steps 36028797018963968))
+    (bounds (stack 10880) (steps 36028797018963968))
 
     (let (mut state) (type AState))
     (let a (ref state))
@@ -1785,6 +1839,29 @@
       (when abi.pair (put-word a 0x52a00023)))
     (let entry o.used)
     (let first (select-word a.checked 0 a.entry))
+    (set! a.scratch-limit 8)
+    (when (not a.calls-entry)
+      (for t 0 functions
+        (invariant (<= t functions))
+        (when (not (at a.reversed t)) (lower-body a t))
+        (when (or a.failed o.error) (return false)))
+
+      (set! a.scratch-limit 4)
+      (let code (view-as u32 (window o.data entry (- o.used entry))))
+      (let words (u64 (len code)))
+      (for ins 0 words
+        (invariant (<= ins words))
+        (let word (at code ins))
+        (let d (& word 31))
+        (when
+          (and
+            (< d 8)
+            (>= d a.scratch-limit)
+            (!= (& word 0x7c000000) 0x14000000)
+            (!= (>> word 24) 0x7a))
+          (set! a.scratch-limit (u8 (+ d 1))))
+        (when (and (== (>> word 22) 0xa5) (< (- (& (>> word 10) 31) 4) 4))
+          (set! a.scratch-limit 8))))
     (for pass 0 2
       (invariant (<= pass 2))
       (set! o.used entry)
@@ -1951,7 +2028,7 @@
 
   (fn wasm-heights ((ir (slice u8)) (space (mut-slice u64))) bool
     (uses (read ir) (write space))
-    (bounds (stack 10736) (steps 36028797018963968))
+    (bounds (stack 10232) (steps 36028797018963968))
 
     (let (mut state) (type AState))
     (let a (ref state))
