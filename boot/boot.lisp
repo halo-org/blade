@@ -488,11 +488,9 @@
       (begin (le 0x007f0ff3c0ef0f66 8) ; pxor xmm0,xmm0; movdqu [rax],xmm0
         (if (= n 16) nil (begin (le 0x407f0ff3 4) (byte (- n 16)))))
       (begin (le 0xb9c031c78948 6) (dword n) (le 0xaaf3 2))))))
-(define cleared (lambda (size)
-  (let ((off (reserve size)))
-    (frame off)
-    (clear-block size (assq size clear-ops))
-    off)))
+(define clear-slot (lambda (size off)
+  (frame off) (clear-block size (assq size clear-ops)) off))
+(define cleared (lambda (size) (clear-slot size (reserve size))))
 ; A fresh scalar binding leaves its value in RAX. Code motion and loop
 ; entry invalidate the marker. Direct argument pushes preserve RAX.
 (define held #f) (define held-offset 0)
@@ -721,18 +719,22 @@
 (define address (lambda (x)
   (if (symbol? x) (local-address x (assq x env))
     (if (= (car x) 'at) (indexed-place x #f) (fail "not assignable" x)))))
-(define view-type (lambda (base elem)
-  (let ((result (descriptor elem))) (if (= (head base) 'slice) (pair 'slice elem) result))))
+; Pass window operands as arguments instead of capturing the caller's
+; locals in nested let frames. Preserve the order of emitted operations.
+(define view-result (lambda (base elem result)
+  (if (= (head base) 'slice) (pair 'slice elem) result)))
+(define view-type (lambda (base elem) (view-result base elem (descriptor elem))))
+(define window-code (lambda (xs base elem)
+  (spilled-as 'u64 (car xs)) (byte 0x50) (spilled-as 'u64 (car (cdr xs)))
+  ; mov rdx,rax; pop rcx; pop rax; pop rsi; sub rsi,rcx
+  (le 0x485e5859c28948 7) (le 0xce29 2) (guard 0x82)
+  ; CMP changes flags but not the stack. If count exceeds the
+  ; remainder, JB keeps CF set and takes the preceding JB rel32.
+  (le 0xf572d63948 5) ; cmp rsi,rdx; jb -11
+  (scale 0xc96b48 (width elem)) (le 0xc80148 3) (view-type base elem)))
+(define window-base (lambda (xs base) (window-code xs base (push-sequence base))))
 (install '(window) (lambda (x)
-  (let ((base (effective (expr (second x)))))
-    (let ((elem (push-sequence base)))
-      (spilled-as 'u64 (third x)) (byte 0x50) (spilled-as 'u64 (fourth x))
-      ; mov rdx,rax; pop rcx; pop rax; pop rsi; sub rsi,rcx
-      (le 0x485e5859c28948 7) (le 0xce29 2) (guard 0x82)
-      ; CMP changes flags but not the stack. If count exceeds the
-      ; remainder, JB keeps CF set and takes the preceding JB rel32.
-      (le 0xf572d63948 5) ; cmp rsi,rdx; jb -11
-      (scale 0xc96b48 (width elem)) (le 0xc80148 3) (view-type base elem)))))
+  (window-base (cdr (cdr x)) (effective (expr (car (cdr x)))))))
 (define byte-count (lambda (elem) (scale 0xd26b48 (width elem))))
 ; RDX holds an unsigned byte count. SHR discards partial elements just
 ; like DIV for power-of-two widths. A byte view needs neither operation.
@@ -743,10 +745,10 @@
       (if shift (le (+ 0xe8c148 (* (second shift) 0x1000000)) 4)
         (begin (le 0xb9d231 3) (dword n) (le 0xf1f748 3)))
       (le 0x58c28948 4))))) ; mov rdx,rax; pop rax
-(install '(view-as) (lambda (x)
-  (let ((elem (canonical (second x))) (base (expr (third x))))
-    (byte-count (unpack base))
-    (element-count (width elem)) (view-type base elem))))
+(define view-as (lambda (elem base)
+  (byte-count (unpack base))
+  (element-count (width elem)) (view-type base elem)))
+(install '(view-as) (lambda (x) (view-as (canonical (second x)) (expr (third x)))))
 (define pointer (lambda (t) (if (slice? t) (le 0x008b48 3) nil) 'u64))
 (define convert-block (lambda (t from)
   (if (assq t unions) (fail "enum mismatch" t) nil)
