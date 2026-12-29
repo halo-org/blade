@@ -428,6 +428,72 @@ def check_conveyor(work, root, sim):
     print(f'conveyor_runs={runs} conveyor_traps={traps}')
 
 
+def checkpoint(seed):
+    # Each item can leave the inner handler, the outer handler, or neither.
+    # Record effects before and after each possible exit separately.
+    base = next(splitmix(seed)) & 0x7ffffffffffffff8
+    salt = next(splitmix(seed + 1)) & 255
+    inner = seed // 8 % 4
+    outer = (inner + 1) % 4
+    values = []
+    balance = edge_sum = edge_done = host_done = calls = 0
+    for i in range(8):
+        key = (seed + i) % 8
+        if key == 0:
+            values.append(1024 + 17)
+            continue
+        calls += 1
+        if key == 1:
+            values.append(29)
+            continue
+        balance = (balance + base + key) & MASK
+        edge_sum = (edge_sum + balance) & MASK
+        charge = balance ^ salt
+        edge_done += 1
+        host_done += 1
+        if charge % 4 == outer:
+            values.append(43)
+            continue
+        edge_done += 2
+        result = 37 if charge % 4 == inner else 513 + ((charge ^ seed) & 255)
+        values.append(1024 + result)
+    return pack('<14Q', *values, 8, edge_sum, edge_done, calls, balance, host_done)
+
+
+def caravan(seed):
+    salt = next(splitmix(seed))
+    acc = next(splitmix(seed + 1))
+    rows = [(seed // 16 % 4 + i, salt ^ (257 * i), 16 + seed // 36 % 16 - i)
+            for i in range(10)]
+    outer = seed // 4 % 3
+    inner = seed // 12 % 3
+    slots = list(range(1, 9))[outer:outer + 6][inner:inner + 1 + seed % 4]
+    prior = last = 0
+    for turn in range(3):
+        for index in slots:
+            key, word, total = rows[index]
+            tag = (key + turn) % 4
+            if tag == 0:
+                change = acc
+            elif tag == 1:
+                change = (word + acc) ^ (word if total & 1 else 0)
+            elif tag == 2:
+                change = acc - (word & 65535)
+            elif word & 1:
+                change = word ^ acc
+            elif prior == 1:
+                change = word + last
+            elif prior == 2:
+                change = word ^ (last & 65535)
+            else:
+                change = word - acc
+            new_total = (total + change) & MASK
+            rows[index] = key + 3, word ^ (change & MASK), new_total
+            acc ^= new_total
+            prior, last = tag, word
+    return b''.join(pack('<3Q', *row) for row in rows)
+
+
 def ribbon(seed):
     words = [next(splitmix(seed + i)) for i in range(16)]
     count = 1 + seed % 8
@@ -609,7 +675,14 @@ def check_reduction(work, root, name, mask):
         assert provider.read_bytes() == (work / 'seed-2a/move.blade').read_bytes()
     else:
         assert not (work / directory / 'move.blade').exists()
-    for other in {'features', 'flow', 'spin', 'division', 'orbit', 'tandem', 'ribbon'} - {name}:
+    if name == 'checkpoint':
+        issuer = work / directory / 'issuer.blade'
+        assert issuer.read_bytes() == (work / 'seed-2a/issuer.blade').read_bytes()
+    else:
+        assert not (work / directory / 'issuer.blade').exists()
+    phases = {'features', 'flow', 'spin', 'division', 'orbit', 'tandem', 'ribbon',
+              'checkpoint', 'caravan'}
+    for other in phases - {name}:
         assert not (work / directory / f'{other}.blade').exists()
 
 
@@ -622,11 +695,11 @@ def check_cross_fuzz(tmp, root):
             'test/runner/process.blade', 'test/property/cross_fuzz.blade',
             '-o', work / 'cross', cwd=ROOT)
     # Cover every ordered payload pair and all 64 shifts on both sides.
-    seeds = (*range(448), 1 << 63, MASK - 1, MASK)
+    seeds = (*range(704), 1 << 63, MASK - 1, MASK)
     loans = set()
     for seed in seeds:
         case = work / f'seed-{seed:x}'
-        checked('./cross', case.name, '--trial', f'{seed:x}', '1ffffff', cwd=work)
+        checked('./cross', case.name, '--trial', f'{seed:x}', '7ffffff', cwd=work)
         value, error = TYPES[seed % 9], TYPES[(seed // 9) % 9]
         source = (case / 'features.blade').read_text()
         assert f'(instance Maybe Option {value})' in source
@@ -646,7 +719,8 @@ def check_cross_fuzz(tmp, root):
         assert actual == expected, (seed, actual.hex(), expected.hex())
         assert not checked(case / 'spin', 'trap', status=255).stdout
         for name, model, traps in (('division', division, 4), ('orbit', orbit, 3),
-                                   ('ribbon', ribbon, 6)):
+                                   ('ribbon', ribbon, 6), ('checkpoint', checkpoint, 2),
+                                   ('caravan', caravan, 4)):
             assert checked(case / name).stdout == model(seed), (name, seed)
             for n in range(1, traps + 1):
                 assert not checked(case / name, *(['trap'] * n), status=255).stdout
@@ -661,6 +735,16 @@ def check_cross_fuzz(tmp, root):
         offset = (seed % 7) * 16 + (seed & 8)
         region = f'pairs bytes [{offset}, {offset + 8})'
         assert f'{region} and {region}'.encode() in conflict.stderr, (seed, conflict.stderr)
+    # The first 25 feature bits still select exactly the old cases.
+    checked('./cross', 'legacy', '--trial', '2a', '1ffffff', cwd=work)
+    legacy = work / 'legacy'
+    current = work / 'seed-2a'
+    for name in ('case', 'features', 'alias', 'flow', 'spin', 'division', 'orbit',
+                 'move', 'tandem', 'ribbon'):
+        file = f'{name}.blade'
+        assert (current / file).read_bytes() == (legacy / file).read_bytes()
+    for name in ('issuer', 'checkpoint', 'caravan'):
+        assert not (legacy / f'{name}.blade').exists()
     assert len(loans) == 8 * 7 * 2  # Every disjoint pair in both argument orders.
     sim = work / 'sim'
     checked(root / 'blade_rel', '--internal-dev', ROOT / 'test/arm64/sim.blade', '-o', sim)
@@ -674,6 +758,8 @@ def check_cross_fuzz(tmp, root):
     check_reduction(work, root, 'orbit', 1 << 22)
     check_reduction(work, root, 'tandem', 1 << 23)
     check_reduction(work, root, 'ribbon', 1 << 24)
+    check_reduction(work, root, 'checkpoint', 1 << 25)
+    check_reduction(work, root, 'caravan', 1 << 26)
     print(f'cross_feature_seeds={len(seeds)}')
 
 
