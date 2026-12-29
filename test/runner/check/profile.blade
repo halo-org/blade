@@ -474,6 +474,83 @@
 
     (return rank))
 
+  (fn quartet-rows ((s (ref Launch)) (cc (slice u8)) (n u64) (phase u64)) u64
+    (uses linux (write s) (read cc))
+    (bounds (stack 393216) (heap 134217728) (steps 18446744073709551615))
+
+    (let src (mmap 65536))
+    (let (mut end) (append src 0 "(module Quartet (export main) (import)"))
+    (for i 0 n
+      (let name (select (== (+ i 1) n) "main" (join "item" (number i))))
+      (let kind (& (^ i (>> i 2) phase) 3))
+      (let signature (select (> kind 1) "() u64 (uses linux)" "() u64"))
+      (let stack (number (+ 512 (* 8 (% (+ i phase) n)))))
+      (let constant (select (== kind 0) "3" "4294967299"))
+      (let branch
+        (select
+          (== kind 2) "(if (== (argc) 1) 3 4)"
+          "(if (== (argc) 1) 3 (if (== (argc) 2) 4 5))"))
+      (let limits (join " (bounds (stack " (join stack ") (steps 128)) (return ")))
+      (let prefix (args " (fn" (args name signature)))
+      (set! end (append src (append src end prefix) limits))
+      (set! end (append src (append src end (select (< kind 2) constant branch)) "))")))
+
+    (save (path s "@/quartet") (window src 0 (append src end ")")))
+    (build-image s (args cc "--nonfunc @/quartet") "@/quartet-bin")
+    (verify-both s "@/quartet-bin" 0)
+    (quiet s "@/quartet-bin" 3)
+    (let image (fetch s "@/quartet-bin"))
+    (let table (- (len image) (* 16 (+ n 1))))
+    (let first (little image table 4))
+    (let (mut sizes) (type (array u64 4)))
+    (for i 0 4
+      (let offset (+ table (* 16 i)))
+      (let width (- (little image (+ offset 16) 4) (little image offset 4)))
+      (set! (at sizes (^ i phase)) width))
+
+    (for i 1 4
+      (need (> (at sizes i) (at sizes (- i 1))) "quartet frame widths"))
+
+    (execute s "@/profile @/quartet-bin --all" 0)
+    (let all (join s.output ""))
+    (let (mut rows) (Cursor all))
+    (let peak (+ 512 (* 8 (- n 1))))
+    (summary (heading (ref rows)) (len image) n (- table (+ first 28)) peak)
+    (let (mut rank) (type u64 0))
+    (let (mut shown) (type u64 (len all)))
+    (for group 0 4
+      (let (mut start) first)
+      (for index 0 n
+        (let kind (^ (% index 4) (% (/ index 4) 4) phase))
+        (let width (at sizes kind))
+        (when (== kind (- 3 group))
+          (when (== rank 20) (set! shown (- (len all) (len rows.data))))
+          (let row (read-row (ref rows)))
+          (set! rank (+ rank 1))
+          (let stack
+            (select (>= (+ index phase) n) (- (+ index phase) n) (+ index phase)))
+          (need
+            (and
+              (== row.rank rank)
+              (== row.id (+ index 1))
+              (== row.size width)
+              (== row.start start)
+              (== row.stack-size (+ 512 (* stack 8)))) "quartet row order and offset"))
+        (set! start (+ start width)))
+
+      (need (== (+ start 28) table) "quartet function extent"))
+
+    (end-fields rows.data)
+    (need (== rank n) "quartet row count")
+    (execute s "@/profile-dev @/quartet-bin --all" 0)
+    (require s (same s.output all) "quartet profile hosts")
+    (for tier 0 2
+      (let tool (select (== tier 0) "@/profile-dev" "@/profile"))
+      (execute s (args tool "@/quartet-bin") 0)
+      (require s (same s.output (window all 0 shown)) "quartet profile cutoff"))
+
+    (return rank))
+
   (fn profile-prefix ((s (ref Launch)) (image (slice u8)) (start u64) (size u64)) u64
     (uses linux (write s) (read image))
     (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
@@ -583,10 +660,18 @@
     (let compiler-rows (fresh-frames s true))
     (let workload-rows (fresh-frames s false))
     (let (mut tied) (type u64 0))
+    (let (mut quartets) (type u64 0))
     (let (mut triads) (type u64 0))
     (for tier 0 2
       (let cc
         (select (== tier 0) "build/blade_rel --internal-dev" "build/blade_rel build"))
+      (let (mut blocks) (Cursor "5 10 16 20 32 48"))
+      (for i 0 6
+        (let boundary (* 4 (decimal (next-item (ref blocks)))))
+        (for size (- boundary 1) (+ boundary 2)
+          (for phase 0 4
+            (set! quartets (+ quartets (quartet-rows s cc size phase))))))
+
       (let (mut counts) (Cursor "6 7 10 20 21 42 43 85"))
       (for i 0 8
         (let edge (* 3 (decimal (next-item (ref counts)))))
@@ -603,9 +688,11 @@
           (set! tied (+ tied (tied-rows s n cc order))))))
 
     (need (== tied 30012) "profile tie and stripe coverage")
+    (need (== quartets 12576) "profile quartet coverage")
     (need (== triads 12636) "profile triad coverage")
     (count-field "profile_rows="
-      (+ previous compiler-rows workload-rows tied triads wide-peaks compact-peaks))
+      (+ previous compiler-rows workload-rows tied triads quartets wide-peaks
+        compact-peaks))
     (let data (fetch s "@/elf"))
     (let size (len data))
     (invalid s (load file))
