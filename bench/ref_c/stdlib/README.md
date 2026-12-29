@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,105 workloads in both Blade Dev and Release,
+The first command checks 1,137 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -121,6 +121,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [jsoncuts](jsoncuts.blade) | JSON string reads across split escapes, surrogate pairs and invalid hex digits |
 | [credits](credits.blade) | Split HTTP/2 window updates, reserved bits, flow control and credit exhaustion |
 | [wraptrace](wraptrace.blade) | Trace replay after wraparound, malformed lengths and sequence mismatches |
+| [turns](turns.blade) | Full ring rotations, rejected pushes, reverse scans and FIFO order |
+| [streamio](streamio.blade) | Memory host read, write and diagnostic faults followed by retries |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -427,6 +429,16 @@ The second trace record always wraps around the end of a 65-byte ring.
 The C model builds it in wire order. Both drivers check the popped event
 and replay the frame with and without changes. A bad length or reserved
 sequence must leave the destination intact even with a valid checksum.
+
+The ring starts full at every possible head position. After removing up
+to 64 items, each run tries to append a burst, scans the ring backwards
+and drains it forwards. The C model keeps the items in a flat array and
+compacts it once before the burst.
+
+The memory host starts each channel at the same offset. One or more
+channels fail on the first transfer. Both rounds check positions, return
+values and whole buffers, including bytes beyond the transfer limits of
+16 for reads and 65 for writes.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
