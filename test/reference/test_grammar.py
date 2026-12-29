@@ -676,13 +676,56 @@ def step_forms():
     yield from continuations(sites, layers, leaves)
 
 
+def branch_forms():
+    # Enter each position of a sequence with an optional next arm or a
+    # required fallback. Alternate single expressions and two-level arms
+    # so a close can resume either an expression or a statement list.
+    sites = tuple(function(body) for body in (
+        '(cond (on FOCUS n) (on false (body n)) n)',
+        '(cond (on true n) (on FOCUS (body n)) (body 0))',
+        '(cond (on true FOCUS) (on false 1) 2)',
+        '(cond (on true n) (on false FOCUS) (body 0))',
+        '(cond (on true n) (on false 1) FOCUS)',
+        '(match FOCUS (case A n) (case _ 0))',
+        '(match n (case (Some x) (let y FOCUS) y) (case None 0))',
+        '(match n (case (or A B) n) (case _ (return FOCUS)))',
+        '(when FOCUS (return n)) (return 0)',
+        '(while FOCUS (invariant true) (decreases n) (step)) n',
+        '(for i FOCUS n (invariant true) (step i)) n',
+        '(for i 0 FOCUS (decreases n) (step i)) n'))
+    layers = ('(cond (on true FOCUS) n)', '(if false 0 FOCUS)',
+              '(match n (case (or A B) FOCUS) (case _ 0))')
+    leaves = ('(ref (at cells n value)~)', '(!= (old n) (next n)~)',
+              '(<< n (low mask)~)', '(comptime (if true 1 0)~)')
+    yield from continuations(sites, layers, leaves)
+
+    # Resume at an argument after a lambda body, a proof step or the
+    # next method in a handler. The last two handler shapes also need to
+    # unwind a stateful clause before reaching another with clause.
+    sites = tuple(function(body) for body in (
+        '(apply (fn (x y) FOCUS) n n)',
+        '(apply n (fn ((x T)) (body (let y FOCUS) y)))',
+        '(fold (fn f ((x T) (y T)) (spec (requires true) (ensures true)) FOCUS) n)',
+        '(apply (fn f (x) (proof (show FOCUS) (by done)) x) n)',
+        '(let f (fn ((v T)) (proof (by lemma v FOCUS)) v)) (f n)',
+        '(handle FOCUS (with E (op next () u64 n)) (with F (op end () unit unit)))',
+        '(handle n (with E (op next () u64 (return FOCUS)) (op end () unit unit)))',
+        '(handle n (with E (op put ((x T)) T (escape x FOCUS n))))',
+        '(handle n (with E (state s) (op put ((v T)) T (return FOCUS))) (with F (op end () T n)))',
+        '(handle n (with E (state s) (op get () T (let x FOCUS) x)) (with F (op get () T n)))'))
+    layers = ('(fn (y) FOCUS)', '(apply FOCUS n)', '(body (let tmp n) FOCUS)')
+    leaves = ('(mut-ref (at rows n entry)~)', '(fn inner (v) (body v)~)',
+              '(len (window rows 0 n)~)', '(match n (case (Some v) v) (case _ n)~)')
+    yield from continuations(sites, layers, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
     seen = set()
     accepted = refused = 0
     for left, child, suffix in chain(resumed_forms(), contextual_forms(),
-                                     place_forms(), step_forms()):
+                                     place_forms(), step_forms(), branch_forms()):
         prefix = left + child
         opener = len(tokens(left))
         resume = len(tokens(prefix))
@@ -728,7 +771,7 @@ def recovery_boundaries(cli, grammars):
                 refused += 1
             else:
                 accepted += 1
-    assert accepted == 384 + 256 + 32 + 256 + 256 + 64 + 256 + 128 + 320 + 256
+    assert accepted == 384 + 256 + 32 + 256 + 256 + 64 + 256 + 128 + 320 + 256 + 384 + 320
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
