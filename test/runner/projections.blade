@@ -365,6 +365,22 @@
     (let location (join (number line) (join ":" (number column))))
     (join "  --> " (join (path s "@/subject") (join ":" location))))
 
+  (fn ordered-claims
+    ((s (ref Launch)) (status (slice u8)) (owner (slice u8)) (lines (slice Cursor)))
+    unit
+    (uses linux (read s status owner lines))
+    (bounds (stack 8192) (steps 18446744073709551615))
+
+    (let (mut prior) (find status owner))
+    (for i 0 (len lines)
+      (let line (at lines i data))
+      (replayed status owner line)
+      (let pos (find status line))
+      (require s (> pos prior) line)
+      (set! prior pos))
+
+    (return unit))
+
   (fn ledger-projections ((s (ref Launch)) (copies bool)) u64
     (uses linux (write s))
     (bounds (stack 196608) (heap 268435456) (steps 18446744073709551615))
@@ -443,14 +459,7 @@
             (let inputs (at orders j data))
             (let status (projection-audit s inputs (!= mask 0)))
             (require s (exact-line status summary) inputs)
-            (let (mut prior) (find status owner))
-            (for i 0 4
-              (let line (at lines i data))
-              (replayed status owner line)
-              (let pos (find status line))
-              (require s (> pos prior) line)
-              (set! prior pos))
-
+            (ordered-claims s status owner lines)
             (replayed status "private fn Ledger.slot"
               "  ensures [proved] (== result index)")
             (replayed status "export fn Vault.credit"
@@ -469,6 +478,82 @@
     (clause (slice u8))
     (fault (slice u8))
     (marker (slice u8)))
+
+  (fn receipt-projections ((s (ref Launch)) (rotated bool)) u64
+    (uses linux (write s))
+    (bounds (stack 196608) (heap 268435456) (steps 18446744073709551615))
+
+    (let (mut orders) (type (array Cursor 24)))
+    (transfer-orders "@/subject" orders)
+    (let (mut fields) (type (array Projection 3)))
+    (set!
+      (at fields 0)
+      (Projection "(== result.serial-id (old id))" "(== result.serial-id (old x))"
+        "<serial>"))
+    (set!
+      (at fields 1)
+      (Projection "(== result.debit-id (old x))" "(== result.debit-id (old y))"
+        "<debit>"))
+    (set!
+      (at fields 2)
+      (Projection "(== result.credit-id (old y))" "(== result.credit-id (old id))"
+        "<credit>"))
+    (let (mut marked) (load "test/blade/strict_corpus/settlement.blade"))
+    (for i 0 3
+      (set! marked (replacement marked (at fields i clause) (at fields i marker))))
+
+    (when rotated
+      (set! marked (replacement marked "(Receipt x y id)" "(Receipt y id x)")))
+    (let (mut checks) (type u64 0))
+    (let (mut controls) (type u64 0))
+    (for mask 0 8
+      (let (mut lost) (type u64 0))
+      (for i 0 3
+        (when (!= (& mask (<< 1 i)) 0) (set! lost (+ lost 1))))
+
+      (let missing (number lost))
+      (let summary
+        (args
+          (join "proved_clauses=" (number (- 23 lost)))
+          (args
+            (join "unproved_clauses=" missing)
+            (args (join "unproved_export_clauses=" missing) "unproved_bounds=33"))))
+      (for order 0 6
+        (let (mut text) marked)
+        (let (mut failed) (type (slice u8) ""))
+        (let (mut lines) (type (array Cursor 3)))
+        (for i 0 3
+          (let slot (% (+ order (* i (+ 1 (/ order 3)))) 3))
+          (let fault (!= (& mask (<< 1 slot)) 0))
+          (let clause
+            (select (!= rotated fault) (at fields slot fault) (at fields slot clause)))
+          (when (and fault (== (len failed) 0)) (set! failed clause))
+          (let prefix (select fault "  ensures [unproved] " "  ensures [proved] "))
+          (set! (at lines i data) (join prefix clause))
+          (set! text (replacement text (at fields i marker) clause)))
+
+        (save (path s "@/subject") text)
+        (let location (first-failure s text failed))
+        (for j 0 (len orders)
+          (let inputs (at orders j data))
+          (let status (projection-audit s inputs (!= mask 0)))
+          (require s (exact-line status summary) inputs)
+          (ordered-claims s status "export fn Settlement.receipt" lines)
+          (replayed status "export fn Settlement.serial"
+            "  ensures [proved] (== result r.serial-id)")
+          (replayed status "export fn Vault.deposit"
+            "  ensures [proved] (== result.left (old a))")
+          (replayed status "private fn Transfer.key"
+            "  ensures [proved] (== result index)")
+          (if (== mask 0)
+            (body
+              (set! checks (+ checks 1)))
+            (body
+              (require s (exact-line s.errors location) location)
+              (set! controls (+ controls 1)))))))
+
+    (need (and (== checks 144) (== controls 1008)) "receipt projection permutations")
+    controls)
 
   (fn triple-clauses ((s (ref Launch)) (sections (slice u8))) u64
     (uses linux (write s) (read sections))
@@ -515,14 +600,7 @@
             (set! text (replacement text (at probes i marker) clause)))
 
           (let status (projection-status s text stem))
-          (let (mut previous) (find status owner))
-          (for i 0 3
-            (let line (at lines i data))
-            (replayed status owner line)
-            (let start (find status line))
-            (require s (> start previous) owner)
-            (set! previous start))
-
+          (ordered-claims s status owner lines)
           (when (!= mask 0) (set! count (+ count 1))))))
 
     (need (and (== count 84) (== (len cases.data) 0)) "three independent projections")
@@ -659,6 +737,9 @@
     (set! controls
       (+ controls (ledger-projections s false) (ledger-projections s true)))
     (set! checks (+ checks 16 12 (* 2 144)))
+    (set! controls
+      (+ controls (receipt-projections s false) (receipt-projections s true)))
+    (set! checks (+ checks (* 2 144)))
     (let extra (predicates s))
     (let (mut guards) (Cursor (load "test/runner/guards.cases")))
     (let (mut count) (type u64 0))
