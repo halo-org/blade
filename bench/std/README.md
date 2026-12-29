@@ -713,3 +713,25 @@ fixtures.
 - `xview_deltas` counts batches of timestamps. The writer sorts each
   batch and stores the gaps from the previous timestamp in a CBOR array,
   starting at zero. The reader reconstructs every timestamp.
+- `xview_frames` counts binary WebSocket frames. The server checks the
+  ChaCha20-Poly1305 ciphertext against the ChaCha20 stream. The client
+  reads the frame and authenticates the channel, length and sequence
+  number before comparing the plaintext. Cases include both sides of the
+  126-byte frame length transition.
+- `xview_pages` counts paginated scans of a sparse B-tree. The first
+  key on each page must match a lower-bound lookup. A bitmap checks
+  that every row appears exactly once across all pages.
+- `xview_tail` counts trace snapshots after 32 writes to an overwrite
+  ring. The reader compares an incremental CRC-32 of the surviving
+  payloads with the CRC-32 of their concatenation.
+- `xview_ticks` counts runs of 128 timer deliveries. The virtual clock
+  advances to each deadline and the scheduler sets the next deadline
+  for that timer. The checksum covers the delivery order and the sorted
+  counts per timer.
+- `xview_zones` counts traffic summaries. Longest-prefix matching assigns
+  128 IPv4 packets to three zones. Each CSV row contains the packet and
+  byte counts for each zone.
+
+Independent Python references reproduce all 80 checksums. They use
+libsodium for Ed25519 and ChaCha20-Poly1305. The benchmarks do not
+require Python or libsodium.
