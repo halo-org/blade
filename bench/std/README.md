@@ -552,3 +552,25 @@ fixtures only**.
 Independent Python references reproduce all 88 checksums. They use
 libsodium for X25519, Ed25519, ChaCha20 and ChaCha20-Poly1305. Running
 the benchmarks requires neither Python nor libsodium.
+
+## Record pipelines
+
+Each module runs eight cases. The operation count includes complete
+batches where the benchmark processes several records at once.
+
+- `xpipe_batches` counts batches of 96 jobs. A ring holds the pending
+  jobs in arrival order. A B-tree tracks the smallest key and maps jobs
+  to slab pages. A reverse map must agree before the worker can release
+  a page for the next job.
+- `xpipe_cache` counts batches of 24 expirations. A 191-byte trace ring
+  keeps only the newest events. The reader checks sequence numbers and
+  folds a CRC-32 of each surviving payload into the checksum.
+- `xpipe_frames` counts HTTP/1.1 requests sent as HTTP/2 DATA. The sender
+  alternates between a content length and chunked encoding. The receiver
+  joins two frame fragments, applies flow control and checks the request.
+- `xpipe_labels` counts DNS questions. The reader expands a shared suffix
+  before the writer pairs the question with its sequence number in a CBOR
+  array and hashes the array with SHA-256.
+- `xpipe_letters` counts CSV rows. Each field contains an HTML span whose
+  text is a JSON string. Reading the field must recover the exact markup,
+  including escaped entities and embedded quotes.
