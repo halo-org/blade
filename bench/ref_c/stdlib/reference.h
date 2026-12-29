@@ -84,6 +84,8 @@ void bench_scalarwalk(void);
 void bench_recode(void);
 void bench_ranks(void);
 void bench_refills(void);
+void bench_duplex(void);
+void bench_requests(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,
