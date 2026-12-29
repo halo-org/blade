@@ -3,11 +3,49 @@
   (export main)
   (import Rpc)
 
-  (fn interrupt ((state State) (frame (mut-slice u8)) (received u64)) unit
-    (uses (read state) (write frame))
-    (bounds (stack 1736) (heap 0) (steps 8732))
+  (fn malformed () unit
+    (bounds (stack 1912) (heap 0) (steps 483148))
 
-    (let (mut t) (type Transition (tick state (Failed) frame)))
+    (let (mut frame) (type (array u8 65)))
+    (for i 0 65
+      (invariant (<= i 65))
+      (set! (at frame i) 205))
+
+    (for length 0 66
+      (invariant (<= length 66))
+      (when (!= length 64)
+        (let t (tick (Header) (Bytes "?") (window frame 0 length)))
+        (assert (is t.state Closed))
+        (assert (is t.action Close))))
+
+    (let (mut input) (type (array u8 64)))
+    (for h 64 257
+      (invariant (<= h 257))
+      (set! (at input 0) (u8 h))
+      (let t (tick (Header) (Bytes (window input 0 1)) (window frame 0 64)))
+      (assert (is t.state Closed))
+      (assert (is t.action Close)))
+
+    (set! (at input 0) 1)
+    (for n 0 65
+      (invariant (<= n 65))
+      (when (!= n 1)
+        (let t (tick (Header) (Bytes (window input 0 n)) (window frame 0 64)))
+        (assert (is t.state Closed))
+        (assert (is t.action Close))))
+
+    (for i 0 65
+      (invariant (<= i 65))
+      (assert (== (at frame i) 205)))
+
+    unit)
+
+  (fn interrupt
+    ((state State) (event Event) (frame (mut-slice u8)) (size u64) (received u64)) unit
+    (uses (read state event) (write frame))
+    (bounds (stack 1712) (heap 0) (steps 8732))
+
+    (let (mut t) (type Transition (tick state event frame)))
     (assert (is t.state Closed))
     (assert (is t.action Close))
     (set! t (tick t.state (Bytes "x") frame))
@@ -22,52 +60,87 @@
     (set! t (tick t.state (Failed) frame))
     (assert (is t.state Closed))
     (assert (is t.action Close))
-    (assert (== (at frame 0) 63))
+    (assert (== (at frame 0) size))
     (for i 1 64
       (invariant (<= i 64))
       (assert (== (at frame i) (select (<= i received) (u8 i) (u8 173)))))
 
     unit)
 
-  (fn replay ((split u64)) unit
-    (bounds (stack 2576) (heap 0) (steps 44928))
+  (fn pending ((action Action) (pos u64) (size u64)) unit
+    (uses (read action))
+    (bounds (stack 72) (heap 0) (steps 1766))
+
+    (assert (is action Write))
+    (let bytes (payload action Write))
+    (let n (u64 (len bytes)))
+    (assert (<= n 64))
+    (assert (== n (- (+ 1 size) pos)))
+    (for i 0 n
+      (invariant (<= i n))
+      (let j (+ pos i))
+      (assert (== (at bytes i) (select (== j 0) (u8 size) (u8 j)))))
+
+    unit)
+
+  (fn replay ((size u64) (split u64) (sent u64)) unit
+    (bounds (stack 2976) (heap 0) (steps 109655))
 
     (let (mut frame) (type (array u8 64)))
     (let (mut wire) (type (array u8 64)))
-    (set! (at wire 0) 63)
+    (set! (at wire 0) (u8 size))
     (for i 1 64
       (invariant (<= i 64))
       (set! (at frame i) 173)
       (set! (at wire i) (u8 i)))
 
     (let (mut t) (type Transition (tick (Header) (Bytes (window wire 0 1)) frame)))
-    (assert (== (payload t.action Read) 63))
+    (assert (== (payload t.action Read) size))
     (when (> split 0) (set! t (tick t.state (Bytes (window wire 1 split)) frame)))
-    (when (< split 63)
-      (assert (== (payload t.action Read) (- 63 split)))
-      (interrupt t.state frame split)
-      (set! t (tick t.state (Bytes (window wire (+ split 1) (- 63 split))) frame)))
+    (when (< split size)
+      (let left (- size split))
+      (assert (== (payload t.action Read) left))
+      (interrupt t.state (Failed) frame size split)
+      (interrupt t.state (Bytes "") frame size split)
+      (interrupt t.state (Bytes (window wire 0 (+ left 1))) frame size split)
+      (interrupt t.state (Timer) frame size split)
+      (set! t (tick t.state (Bytes (window wire (+ split 1) left)) frame)))
     (assert (is t.action Wait))
-    (interrupt t.state frame 63)
+    (interrupt t.state (Failed) frame size size)
+    (interrupt t.state (Sent 1) frame size size)
     (set! t (tick t.state (Timer) frame))
-    (assert (== (len (payload t.action Write)) 64))
-    (when (> split 0)
-      (set! t (tick t.state (Sent split) frame))
-      (assert (== (len (payload t.action Write)) (- 64 split))))
-    (interrupt t.state frame 63)
-    (set! t (tick t.state (Sent (- 64 split)) frame))
+    (pending t.action 0 size)
+    (when (> sent 0)
+      (set! t (tick t.state (Sent sent) frame))
+      (pending t.action sent size))
+    (let remaining (- (+ size 1) sent))
+    (interrupt t.state (Failed) frame size size)
+    (interrupt t.state (Sent 0) frame size size)
+    (interrupt t.state (Sent (+ remaining 1)) frame size size)
+    (interrupt t.state (Bytes "x") frame size size)
+    (set! t (tick t.state (Sent remaining) frame))
     (assert (is t.state Done))
     (assert (is t.action Ready))
-    (interrupt t.state frame 63)
+    (interrupt t.state (Failed) frame size size)
     unit)
 
   (fn main () u64
-    (bounds (stack 2608) (heap 0) (steps 2876172))
+    (bounds (stack 3072) (heap 0) (steps 28301713862))
     (spec
       (ensures (== result 0)))
 
-    (for split 0 64
-      (invariant (<= split 64))
-      (replay split))
+    (malformed)
+    (let (mut count) (type u64 0))
+    (for size 1 64
+      (invariant (<= size 64))
+      (let length (u64 (+ size 1)))
+      (assert (<= length 64))
+      (for split 0 length
+        (invariant (<= split length))
+        (for sent 0 length
+          (invariant (<= sent length))
+          (replay size split sent)
+          (set! count (+ count 1)))))
 
+    (assert (== count 89439))
     0))
