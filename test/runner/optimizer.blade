@@ -336,6 +336,113 @@
 
     (return (+ checks (home-boundaries s src))))
 
+  (fn view-opcodes ((data (slice u8))) unit
+    (uses linux (read data))
+    (bounds (stack 32768) (heap 1048576) (steps 36028797018963968))
+
+    (need
+      (has data (hex-bytes "554889e54883ec00eb14")) "indexed string has no frame copy")
+    (need
+      (has data (hex-bytes "48a548a5488d45f04889c3")) "passed descriptor still copied")
+    (need
+      (has data (hex-bytes "48a548a5488d45f04989c0")) "rebound descriptor still copied")
+    (need
+      (has data (hex-bytes "488d4518ba01000000488b4d104839d10f83"))
+      "ref view retains one guarded element")
+    (need
+      (has data (hex-bytes "488b004869d20400000048c1ea02"))
+      "unknown slice still rescales")
+    (need (has data (hex-bytes "4c89e04c89e9488d048850")) "proved lane store")
+    (need (has data (hex-bytes "4c89e04c89f18b048848")) "proved lane load")
+    (need (has data (hex-bytes "4c89c94883f9080f83")) "dynamic lane limit retained")
+    (need
+      (has data (hex-bytes "ba080000004c89c94839d10f83"))
+      "fixed vector view retains lane count")
+    (need (has data (hex-bytes "4d31c0e90300000041ffc0")) "direct word counter zero")
+    (need (has data (hex-bytes "4d31c0e90700000031c0b001")) "direct boolean zero"))
+
+  (fn zero-homes ((s (ref Launch)) (src Source)) u64
+    (uses linux (write s) (read src))
+    (bounds (stack 131072) (heap 33554432) (steps 18446744073709551615))
+
+    (let (mut types) (Cursor "u8 u16 u32 u64 i8 i16 i32 i64"))
+    (let (mut checks) (type u64 0))
+    (while (> (len types.data) 0)
+      (decreases (len types.data))
+      (let ty (next-item (ref types)))
+      (for initial 0 3
+        (let suffix (select (== initial 0) ")" (select (== initial 1) " 0)" " 3)")))
+        (let decl (join "(type " (join ty suffix)))
+        (let input (path s "@/home-count"))
+        (remove input)
+        (save input (edit-source src "counter" "(type u32 0)" decl))
+        (for i 0 2
+          (let cc (select (== i 0) dev release))
+          (let (mut tiers) (Cursor "--internal-dev --internal-release build"))
+          (while (> (len tiers.data) 0)
+            (decreases (len tiers.data))
+            (let tier (next-item (ref tiers)))
+            (build-image s (args cc (args tier "@/home-count")) "@/counter")
+            (verify-both s "@/counter" 0)
+            (execute s "@/counter" (select (== initial 2) 3 0))
+            (set! checks (+ checks 1))))))
+
+    (return checks))
+
+  (fn fixed-views ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (let file "test/blade/codegen/fixed_views.blade")
+    (canonical s file)
+    (let core (source file))
+    (let array-type "(array f32 8)")
+    (let vector-type "(vec f32 8)")
+    (let data (edit-source core "dynamic" array-type vector-type))
+    (let input-file (path s "@/vector-views"))
+    (save input-file
+      (edit-source (Source data core.nodes) "prefix" array-type vector-type))
+    (let src (source input-file))
+    (let (mut expected)
+      (Cursor
+        "0 0x40000000 0x40800000 0x40c00000 0x41000000 0x41200000 0x41400000 0x41600000 0x41800000 0 0"))
+    (let (mut checks) (type u64 0))
+    (for variant 0 11
+      (let loop (select (== variant 10) "(for j 0 " "(for i 0 "))
+      (let bound (select (== variant 10) (u64 9) variant))
+      (let edited
+        (edit-source src "prefix"
+          (join loop "8")
+          (join loop (window "0123456789" bound 1))))
+      (let input (path s "@/view-input"))
+      (remove input)
+      (save input
+        (edit-source
+          (Source edited src.nodes) "main" "0x41800000"
+          (next-item (ref expected))))
+      (for i 0 2
+        (let cc (select (== i 0) dev release))
+        (let (mut tiers) (Cursor "--internal-dev --internal-release build"))
+        (while (> (len tiers.data) 0)
+          (decreases (len tiers.data))
+          (let tier (next-item (ref tiers)))
+          (build-image s (args cc (args tier "@/view-input")) "@/fixed-views")
+          (verify-both s "@/fixed-views" 0)
+          (execute s "@/fixed-views" (select (> variant 8) 255 0))
+          (set! checks (+ checks 1))
+          (when (== variant 8)
+            (let (mut cmd) (type (slice u8) "@/fixed-views"))
+            (for k 0 6
+              (set! cmd (args cmd "x"))
+              (execute s cmd 255)
+              (set! checks (+ checks 1)))
+
+            (when (not (same tier "--internal-dev"))
+              (view-opcodes (load (path s "@/fixed-views")))
+              (set! checks (+ checks 11)))))))
+
+    (return (+ checks (zero-homes s src))))
+
   (fn compact-frames ((s (ref Launch))) u64
     (uses linux (write s))
     (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
@@ -1108,6 +1215,7 @@
               (compact-indices s row.data)
               (compact-frames s)
               (parameter-homes s)
+              (fixed-views s)
               (index-operands s row.data)
               (counted-loops s row.data)))
           (set! label "opt_edge_checks=")))
