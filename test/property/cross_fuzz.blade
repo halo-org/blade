@@ -64,9 +64,11 @@
 
   (const Splice u64 1073741824)
 
-  (const Features u64 31)
+  (const Weave u64 2147483648)
 
-  (const Full u64 2147483647)
+  (const Features u64 32)
+
+  (const Full u64 4294967295)
 
   (struct Recipe
     (parts u64)
@@ -1675,6 +1677,73 @@
 
     out)
 
+  (fn weave-source ((seed u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 65536) (heap 8192) (steps 18446744073709551615))
+
+    (let (mut text) (Text (mmap 8192) 0))
+    (let t (ref text))
+    (emit t "(module Weave (export main) (import) (checked-slices) ")
+    (emit t "(struct Block (generic T) (a T) (b T)) ")
+    (emit t "(instance Pair Block u64) (instance Tile Block Pair) ")
+    (emit t "(enum Mode u32 (Empty 0) (Fill 0xffffffff u64) (Copy 0x80000000 u8)) ")
+    (emit t "(fn repeat ((buf (mut-slice u8)) (gap u64) (back bool)) unit ")
+    (emit t "(uses (write buf)) (let n (- (len buf) gap)) ")
+    (emit t "(let leading (window buf 0 n)) (let trailing (window buf gap n)) ")
+    (emit t "(for i 0 96 (when (< i n) ")
+    (emit t "(if back (body (let k (- n (+ i 1))) ")
+    (emit t "(set! (at leading k) (at trailing k))) ")
+    (emit t "(body (set! (at trailing i) (at leading i)))))) unit) ")
+    (emit t "(fn lane ((y u64) (shift u64) (d u64)) Tile ")
+    (emit t "(let a (Pair (<< y shift) (u64 (>> (i64 y) shift)))) ")
+    (emit t "(Tile a (Pair (/ y d) (% y d)))) ")
+    (emit t
+      "(fn main () u64 (uses linux) (bounds (stack 8192) (heap 0) (steps 262144)) ")
+    (emit t "(spec (ensures (== result 0))) (let (mut tiles) (type (array Tile 4))) ")
+    (emit t "(let x (u64 ")
+    (digits t (sample seed 5))
+    (emit t ")) (let shift (select (== (argc) 2) (u64 64) (u64 ")
+    (digits t (% seed 64))
+    (emit t "))) (for i 0 4 (let y (+ x (* i 65537))) ")
+    (emit t "(let d (select (== (argc) 5) (u64 0) (+ 3 i))) ")
+    (emit t "(set! (at tiles i) (lane y shift d))) ")
+    (emit t "(let data (window (view-as u8 tiles) 16 96)) ")
+    (emit t "(let mode (if (== (argc) 4) (Copy (u8 x)) (Fill ")
+    (digits t (+ 1 (% (/ seed 2) 96)))
+    (emit t "))) (let size (select (== (argc) 3) (u64 97) (payload mode Fill))) ")
+    (emit t "(repeat data size ")
+    (emit t (select (enabled seed 1) "true" "false"))
+    (emit t ") (assert (== (write 1 (view-as u8 tiles)) 128)) 0))")
+    (window t.data 0 t.used))
+
+  (fn weave-model ((seed u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 8192) (heap 128) (steps 1073741824))
+
+    (let x (sample seed 5))
+    (let out (mmap 128))
+    (let words (view-as u64 out))
+    (let shift (% seed 64))
+    (for j 0 4
+      (let pos (* j 4))
+      (let y (+ x (* 65537 j)))
+      (let mask (- (u64 0) (>> y 63)))
+      (set! (at words pos) (* y (<< (u64 1) shift)))
+      (set! (at words (+ pos 1)) (^ mask (>> (^ mask y) shift)))
+      (let q (/ y (+ 3 j)))
+      (set! (at words (+ pos 2)) q)
+      (set! (at words (+ pos 3)) (- y (* q (+ 3 j)))))
+
+    (let period (+ 1 (% (/ seed 2) 96)))
+    (let back (enabled seed 1))
+    (for j 0 96
+      (let k (% j period))
+      (let dst (select back (- 111 j) (+ 16 j)))
+      (let src (select back (- 111 k) (+ 16 k)))
+      (set! (at out dst) (at out src)))
+
+    out)
+
   (fn feature-audit ((s (ref Launch)) (file (slice u8)) (clauses (slice u8))) unit
     (uses linux (write s) (read file clauses))
     (bounds (stack 131072) (heap 4194304) (steps 1152921504606846976))
@@ -1836,7 +1905,10 @@
       (aggregate-trial s "abacus" (abacus-source seed) (abacus-model seed) 4))
     (when (enabled mask Splice)
       (mark " splice")
-      (aggregate-trial s "splice" (splice-source seed) (splice-model seed) 4)))
+      (aggregate-trial s "splice" (splice-source seed) (splice-model seed) 4))
+    (when (enabled mask Weave)
+      (mark " weave")
+      (aggregate-trial s "weave" (weave-source seed) (weave-model seed) 4)))
 
   (fn hex ((value u64)) (slice u8)
     (uses linux)
@@ -1864,6 +1936,8 @@
     (uses (read log))
     (bounds (stack 4096) (steps 1099511627776))
 
+    (let weave (find log " weave"))
+    (when (< weave (len log)) (return (rest log weave)))
     (let splice (find log " splice"))
     (when (< splice (len log)) (return (rest log splice)))
     (let abacus (find log " abacus"))
@@ -1921,6 +1995,8 @@
           (save (path s (if (== edit 0) "@/initial.blade" "@/edit.blade")) source)
           (let _ (write-line 2 source)))
 
+        (when (enabled mask Weave)
+          (save (path s "@/weave.blade") (weave-source run.seed)))
         (when (enabled mask Splice)
           (save (path s "@/splice.blade") (splice-source run.seed)))
         (when (enabled mask Abacus)
