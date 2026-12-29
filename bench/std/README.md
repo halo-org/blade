@@ -958,3 +958,33 @@ checks the result. Each case uses 64 inputs.
 Independent Python references reproduce all 40 checksums. They include
 an exact-weight planner and a spanning tree built by merging components
 in edge order. The benchmarks do not require Python.
+
+## Bit planes, time slices and message streams
+
+Each module times eight cases. One operation includes all the checks for
+one batch of samples, jobs, symbols, messages or words.
+
+- `yorbit_planes` packs integer samples into separate bit planes, with
+  the first sample in the low bit of each plane. Each plane starts on
+  a byte boundary. The decoder reassembles the samples and compares
+  them with the original bytes. The checksum includes the CRC-32 of
+  both representations.
+- `yorbit_quanta` schedules jobs in a round-robin queue. All jobs arrive
+  together. Each time slice adds to the waiting time of every other
+  queued job. The checksum includes the completion order, completion
+  times and total waiting time.
+- `yorbit_ranks` encodes each symbol by its position in a list, then
+  moves it to the front. A second list decodes the positions from a
+  byte ring. The benchmark checks each symbol and the final list order.
+- `yorbit_receipts` writes messages with one-byte lengths to a byte
+  ring. The reader compares each payload with the original, then hashes
+  the entire sequence of lengths and payloads with SHA-512. The length
+  bytes distinguish empty messages from missing ones.
+- `yorbit_wrap` fits as many whole words as possible on each line. It
+  replaces spaces with line breaks without changing the buffer length.
+  No input word is wider than the line limit.
+
+Independent Python references reproduce all 40 checksums. They compute
+completion times directly, derive symbol ranks from last occurrences
+and check SHA-512 against both hashlib and libsodium. The benchmarks do
+not require Python or libsodium.
