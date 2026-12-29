@@ -947,6 +947,24 @@ def splice(seed):
     return buf
 
 
+def weave(seed):
+    x = next(splitmix(seed))
+    buf = bytearray()
+    shift = seed % 64
+    for j in range(4):
+        y = (x + 65537 * j) & MASK
+        signed = (y ^ (1 << 63)) - (1 << 63)
+        buf.extend(pack('<QqQQ', (y << shift) & MASK, signed >> shift, *divmod(y, j + 3)))
+    # Unlike splice, each write can supply a later read. The initial
+    # bytes at the leading or trailing edge repeat across the window.
+    period = 1 + seed // 2 % 96
+    if seed & 1:
+        buf[16:112] = (buf[112 - period:112] * 96)[-96:]
+    else:
+        buf[16:112] = (buf[16:16 + period] * 96)[:96]
+    return buf
+
+
 def check_shuttle(case, seed, root):
     # Only the second call in the loop gets two exclusive loans to one
     # cell. Its first call still has disjoint, simultaneously live loans.
@@ -1140,7 +1158,7 @@ def check_reduction(work, root, name, mask):
     else:
         assert not (work / directory / 'issuer.blade').exists()
     phases = {'features', 'flow', 'spin', 'division', 'orbit', 'tandem', 'ribbon',
-              'checkpoint', 'caravan', 'hinge', 'shuttle', 'abacus', 'splice'}
+              'checkpoint', 'caravan', 'hinge', 'shuttle', 'abacus', 'splice', 'weave'}
     for other in phases - {name}:
         assert not (work / directory / f'{other}.blade').exists()
 
@@ -1158,7 +1176,7 @@ def check_cross_fuzz(tmp, root):
     loans = set()
     for seed in seeds:
         case = work / f'seed-{seed:x}'
-        checked('./cross', case.name, '--trial', f'{seed:x}', '7fffffff', cwd=work)
+        checked('./cross', case.name, '--trial', f'{seed:x}', 'ffffffff', cwd=work)
         value, error = TYPES[seed % 9], TYPES[(seed // 9) % 9]
         source = (case / 'features.blade').read_text()
         assert f'(instance Maybe Option {value})' in source
@@ -1181,7 +1199,7 @@ def check_cross_fuzz(tmp, root):
                                    ('ribbon', ribbon, 6), ('checkpoint', checkpoint, 2),
                                    ('caravan', caravan, 4), ('hinge', hinge, 2),
                                    ('shuttle', shuttle, 3), ('abacus', abacus, 4),
-                                   ('splice', splice, 4)):
+                                   ('splice', splice, 4), ('weave', weave, 4)):
             assert checked(case / name).stdout == model(seed), (name, seed)
             for n in range(1, traps + 1):
                 assert not checked(case / name, *(['trap'] * n), status=255).stdout
@@ -1232,6 +1250,12 @@ def check_cross_fuzz(tmp, root):
     for file in old.glob('*.blade'):
         if file.name != 'formatted.blade':
             assert file.read_bytes() == (current / file.name).read_bytes(), file.name
+    checked('./cross', 'pre-weave', '--trial', '2a', '7fffffff', cwd=work)
+    old = work / 'pre-weave'
+    assert not (old / 'weave.blade').exists()
+    for file in old.glob('*.blade'):
+        if file.name != 'formatted.blade':
+            assert file.read_bytes() == (current / file.name).read_bytes(), file.name
     assert len(loans) == 8 * 7 * 2  # Every disjoint pair in both argument orders.
     sim = work / 'sim'
     checked(root / 'blade_rel', '--internal-dev', ROOT / 'test/arm64/sim.blade', '-o', sim)
@@ -1254,6 +1278,7 @@ def check_cross_fuzz(tmp, root):
     check_reduction(work, root, 'shuttle', 1 << 28)
     check_reduction(work, root, 'abacus', 1 << 29)
     check_reduction(work, root, 'splice', 1 << 30)
+    check_reduction(work, root, 'weave', 1 << 31)
     print(f'cross_feature_seeds={len(seeds)}')
 
 
