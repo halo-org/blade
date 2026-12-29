@@ -84,6 +84,8 @@
 #include "deltapack.h"
 #include "reachsets.h"
 #include "jobpaths.h"
+#include "rimwalk.h"
+#include "bagvalues.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1326,6 +1328,20 @@ static void jobpaths_cases(void) {
           "shared prerequisites and tied deadlines");
 }
 
+static void rimwalk_cases(void) {
+    check(rimwalk_sample(1, 0, 1, 1) == UINT64_C(0x00000100000001b3),
+          "last seat");
+    check(rimwalk_sample(1, 33, 66, 61) == UINT64_C(0xa961acbcdc854ac4),
+          "stride across two bitmap words");
+}
+
+static void bagvalues_cases(void) {
+    check(bagvalues_sample(1, 0, 1, 1) == UINT64_C(0x000365000002e176),
+          "exact fit");
+    check(bagvalues_sample(1, 63, 1, 1) == UINT64_C(0x08a97b0004e7feab),
+          "no item fits");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1427,4 +1443,6 @@ void test_kernels(void) {
     deltapack_cases();
     reachsets_cases();
     jobpaths_cases();
+    rimwalk_cases();
+    bagvalues_cases();
 }

@@ -309,5 +309,7 @@ int main(void) {
     bench_deltapack();
     bench_reachsets();
     bench_jobpaths();
+    bench_rimwalk();
+    bench_bagvalues();
     return fflush(stdout) != 0;
 }
