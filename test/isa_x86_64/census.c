@@ -54,17 +54,13 @@ static int literal(unsigned start, unsigned end, unsigned limit)
 }
 
 /* Lisp0's fatal routine consumes the call's return address as its message.
-   The string reader's escape map follows the syntax diagnostic. */
+   The string reader has a separate escape map, not a fatal message. */
 static unsigned message(unsigned start, unsigned end)
 {
     unsigned p = start;
     while (p < end && file[p] >= 32 && file[p] <= 126) ++p;
     if (p == start || p + 2 > end || file[p] != 10 || file[p+1]) return start;
-    p += 2;
-    const uint8_t escapes[] = {'n','t','r','0',10,9,13,0};
-    if (p + sizeof escapes <= end && !memcmp(file + p, escapes, sizeof escapes))
-        p += sizeof escapes;
-    return p;
+    return p + 2;
 }
 
 static void count(const uint8_t *p, Instruction ins)
@@ -118,6 +114,8 @@ static void collect(const char *path, int lisp, FILE *out)
     }
     memset(starts, 0, end);
     memset(targets, 0, end);
+    const uint8_t escapes[] = {'n','t','r','0',92,34,10,9,13,0,92,34};
+    unsigned map = 0, reader = 0;
     unsigned before = instructions, fatal = 0, messages = 0, code = 0;
     for (unsigned pc = HEAD; pc < end;) {
         Instruction ins;
@@ -136,6 +134,16 @@ static void collect(const char *path, int lisp, FILE *out)
         assert(fwrite(file + pc, 1, ins.length, out) == ins.length);
         code += ins.length;
         pc += ins.length;
+        /* Lisp0 keeps the six escape keys and values after a RET. Also
+           require the reader's RIP-relative LEA to name that exact span. */
+        if (lisp && ins.op == RET && end - pc >= sizeof escapes &&
+            !memcmp(file + pc, escapes, sizeof escapes)) {
+            assert(!map);
+            map = pc;
+            pc += sizeof escapes;
+        }
+        if (lisp && ins.op == LEA && ins.modrm == 0x3d + 1 &&
+            map && pc + ins.displacement == map) ++reader;
         if (!ins.relative) continue;
         uint64_t target = pc + ins.displacement;
         assert(target >= HEAD && target < end);
@@ -153,7 +161,7 @@ static void collect(const char *path, int lisp, FILE *out)
     }
     for (unsigned pc = HEAD; pc < end; ++pc) assert(!targets[pc] || starts[pc]);
     if (lisp) {
-        assert(messages && n - end >= 2 * 73);
+        assert(reader && messages && n - end >= 2 * 73);
         for (unsigned p = n - 2 * 73; p < n; p += 2) {
             unsigned handler = p - le(p, 2);
             assert(handler < end && starts[handler]);

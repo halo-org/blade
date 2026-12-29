@@ -73,7 +73,7 @@ endif
 NATIVE := native_test.c native.c image.c digest.c
 SAMPLES := specialize meter json status
 PROFILES := constants copy_edges counted_loops index_guards register_homes
-PROFILE_IMAGES := $(foreach p,$(PROFILES),$(addprefix $(BUILD)/tier-$(p)-,dev.elf build.elf tuned.elf))
+PROFILE_IMAGES := $(foreach p,$(PROFILES),$(addprefix $(BUILD)/tier-$(p)-,dev.elf build.elf tuned.elf wide-dev.elf wide-build.elf wide-tuned.elf))
 CT := ../blade/ct/ct_verify
 CT_CORE := ../../src/std/core/ct.blade
 CRYPTO := ../../src/std/crypto
@@ -125,11 +125,15 @@ native-images: | $(BUILD)
 	    $(CRYPTO)/hkdf.blade $(CT)_hkdf.blade; \
 	ct chacha --nonfunc $(CRYPTO)/chacha20.blade $(CT)_chacha20.blade; \
 	ct crypto --nonfunc $(CT_MODULES) $(CT)_crypto.blade
-	@set -e; for p in $(PROFILES); do \
-	    src=../blade/codegen/$$p.blade; dest=$(BUILD)/tier-$$p; \
-	    $(COMPILER)/blade1 --internal-dev $$src -o $$dest-dev.elf; \
-	    $(COMPILER)/blade_rel build $$src -o $$dest-build.elf; \
-	    $(COMPILER)/blade_rel --internal-release $$src -o $$dest-tuned.elf; \
+	# Preserve source order for transfers between the six products.
+	@set -e; profile() { dest=$$1; shift; \
+	    $(COMPILER)/blade1 --internal-dev "$$@" -o $$dest-dev.elf; \
+	    $(COMPILER)/blade_rel build "$$@" -o $$dest-build.elf; \
+	    $(COMPILER)/blade_rel --internal-release "$$@" -o $$dest-tuned.elf; }; \
+	for p in $(PROFILES); do \
+	    src=../blade/codegen/$$p.blade; \
+	    profile $(BUILD)/tier-$$p $$src; \
+	    profile $(BUILD)/tier-$$p-wide $$src $(BUILD)/wide.blade; \
 	done
 	@set -e; for p in $(CHECKED); do \
 	    $(COMPILER)/blade_rel build $(BENCH)/$$p.blade $(BENCH)/native/$$p.blade \
@@ -165,7 +169,10 @@ native-check: native-images $(BUILD)/elf_audit $(BUILD)/native-gcc $(BUILD)/nati
 	    $(BUILD)/native-clang - $(NATIVE_IMAGES); \
 	    $(BUILD)/native-san - $(NATIVE_IMAGES); \
 	    for bad in $$dir/*; do \
-	        case $$bad in */incomplete-*) reason=elf;; *) reason=native-structure;; esac; \
+	        case $$bad in */exact-*) \
+	            $$audit $$bad --native | grep -q '^accepted native structural-only '; \
+	            $(COMPILER)/blade1 verify $$bad; $(COMPILER)/blade_rel verify $$bad; continue;; \
+	            */incomplete-*) reason=elf;; *) reason=native-structure;; esac; \
 	        reject $$reason $$bad --native; \
 	        for c in blade1 blade_rel; do \
 	            rc=0; $(COMPILER)/$$c verify $$bad >/dev/null 2>&1 || rc=$$?; \

@@ -120,6 +120,50 @@ def fixtures():
     return exact, len(safe) + len(leaks) - 2
 
 
+def label_flows():
+    # Compare every pair of entry labels against the operands actually
+    # consumed by each fixture, including labels killed before use.
+    cases = [('SPILL', 24, 'branch', {'rdi'}), ('CROSS_CALL', 16, 'branch', {'rdi'}),
+             ('CARRY', 8, 'branch', {'rsi', 'rdi'}), ('TAKEN_BRANCH', 8, 'branch', {'rdi', 'rsi'}),
+             ('SPILL_CLEAR', 16, 'branch', set()), ('REGISTER_CLEAR', 8, 'branch', set()),
+             ('DIVIDEND_HIGH', 8, 'div', {'rdi'}), ('DIVISOR', 8, 'div', {'rdi'}),
+             ('PUBLIC_DIV', 8, 'div', set()), ('ADDRESS', 8, 'address', {'rdi'}),
+             ('CMOV_ADDRESS', 8, 'address', {'rdi'})]
+    public = secret = 0
+    for name, stack, kind, inputs in cases:
+        path = BUILD/f'{name}.elf'
+        image = path.read_bytes()
+        for pair in combinations([REGISTERS[i] for i in LABEL_BITS], 2):
+            labels = '--secrets='+','.join(pair)
+            if inputs.intersection(pair):
+                audit(path, labels, error='secret-'+kind)
+                secret += 1
+            else:
+                check_report(image, audit(path, labels), stack)
+                public += 1
+    assert secret == 6*14 + 2*27 and public+secret == len(cases)*105
+    print(f'pair_public={public} pair_secret={secret}')
+
+    # Enumerate half-open regions straddling two neighbouring data words.
+    # The unaligned dword in OVERLAP uses the last byte of the first word
+    # and three bytes of the second. Compare byte sets, not interval math.
+    public = secret = 0
+    for name, start, width in [('SECRET_MEM', 0, 8), ('OVERLAP', 7, 4), ('PUBLIC_MEM', 8, 8)]:
+        path = BUILD/f'{name}.elf'
+        image = path.read_bytes()
+        touched = set(range(start, start+width))
+        for lo, hi in combinations(range(-1, 18), 2):
+            policy = f'--memory={0x600000+lo:#x}:{hi-lo}'
+            if touched.intersection(range(lo, hi)):
+                audit(path, policy, error='secret-branch')
+                secret += 1
+            else:
+                check_report(image, audit(path, policy), 8)
+                public += 1
+    assert public == 2*(1+45)+36+21 and public+secret == 3*171
+    print(f'region_public={public} region_secret={secret}')
+
+
 def flipped(data, index):
     altered = bytearray(data)
     altered[index] ^= 1
@@ -815,6 +859,34 @@ def paired_policies(tmp):
     return mismatches
 
 
+def streamed_manifest(tmp):
+    # Check EOF at every byte of a full-policy witness independently of
+    # the image length. Each proper prefix and each single-byte deletion
+    # must fail, even inside repeated zero bytes and the last coverage run.
+    path, witness = tmp/'stream-image', tmp/'stream.bin'
+    data = multi_rx()
+    path.write_bytes(data)
+    regions = [(i*4096, i*4096+i+1) for i in range(16)]
+    flags = ['--secrets='+','.join(REGISTERS[i] for i in LABEL_BITS)]
+    flags.extend(f'--memory={lo}:{hi-lo}' for lo, hi in regions)
+    report = audit(path, *flags, '--emit='+str(witness))
+    check_report(data, report, 16, witness, sum(1 << i for i in LABEL_BITS), regions)
+    trusted = witness.read_bytes()
+    # Header, policy, three segment descriptors and five coverage runs.
+    assert len(trusted) == 68+16*16+3*56+5*5
+    match = '--manifest=/dev/stdin'
+    mismatches = 0
+    for i in range(len(trusted)):
+        for altered in (trusted[:i], trusted[:i]+trusted[i+1:], trusted[:i]+trusted[i:i+1]+trusted[i:]):
+            refusal = checked(AUDIT, path, *flags, match, data=altered, status=1)
+            assert refusal.stdout == b'rejected manifest-mismatch\n'
+            mismatches += 1
+    accepted = checked(AUDIT, path, *flags, match, data=trusted).stdout.decode().splitlines()
+    assert 'trust=matched' in accepted[0] and accepted[1:] == report[1:]
+    print(f'manifest_stream_mismatches={mismatches}')
+    return mismatches
+
+
 def integrity(tmp, seed_rejections):
     data = multi_rx()
     path, manifest = tmp/'multi', tmp/'trusted.bin'
@@ -953,6 +1025,9 @@ def integrity(tmp, seed_rejections):
     attempts += 7*8*4*3
     rejected += paired_policies(tmp)
     assert attempts == rejected
+    attempts += 3*517
+    rejected += streamed_manifest(tmp)
+    assert attempts == rejected
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 
 
@@ -968,6 +1043,7 @@ if __name__ == '__main__':
         raise SystemExit('usage: test_elf_audit.py [AUDITOR BUILD]')
     with workspace(BUILD) as tmp:
         exact, expected = fixtures()
+        label_flows()
         translation_pair(tmp)
         streamed_images(tmp)
         segment_boundaries(tmp)

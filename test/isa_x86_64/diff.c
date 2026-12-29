@@ -958,6 +958,66 @@ static void emitted_paths(uint64_t base, unsigned count, int sha)
     }
 }
 
+/* A narrow compare selects an entire payload and writes its decision to
+   a parallel byte array. Test all conditions at each displacement edge,
+   with the two operands interpreted independently of the model flags. */
+static unsigned indexed_select(uint64_t base)
+{
+    static const unsigned regs[][2] = {
+        {RBP,RCX}, {R13,RCX}, {RBP,R12}, {R13,R12},
+        {R12,RDI}, {R12,R10}, {RBX,R12}, {R8,R9}
+    };
+    static const int disp[] = {-256,-129,-128,-1,0,1,127,128};
+    unsigned tested = 0;
+    uint8_t data[PAGE], want[PAGE];
+    memset(data, 0xa5, PAGE);
+    initial.rflags = 0x202;
+    initial.gpr[R15] = UINT64_C(0x55dd77bb33cc99ee);
+    for (unsigned w = 8; w <= 64; w *= 2) {
+        uint64_t sign = UINT64_C(1) << (w - 1), mask = sign + (sign - 1);
+        const uint64_t pairs[][2] = {
+            {0,0}, {0,1}, {mask,0}, {1,mask}, {sign,1}, {sign-1,mask},
+            {sign-1,sign}, {sign,sign-1}
+        };
+        for (unsigned j = 0; j < LENGTH(pairs); ++j) {
+            uint64_t a = pairs[j][0], b = pairs[j][1], d = (a - b) & mask;
+            unsigned overflow = !!((a ^ b) & (a ^ d) & sign);
+            unsigned even = 1;
+            for (unsigned bit = 0; bit < 8; ++bit) even ^= (d >> bit) & 1;
+            unsigned cond[] = {overflow,a < b,a == b,a <= b,!!(d & sign),even,
+                               (a ^ sign) < (b ^ sign),(a ^ sign) <= (b ^ sign)};
+            initial.gpr[R14] = a | ~mask;
+            uint64_t payload = b | (UINT64_C(0xcafefeed65894000) & ~mask);
+            for (unsigned i = 0; i < LENGTH(regs); ++i)
+            for (unsigned scale = 1; scale <= 8; scale *= 2)
+            for (unsigned k = 0; k < LENGTH(disp); ++k) {
+                unsigned r = regs[i][0], index = regs[i][1];
+                initial.gpr[r] = base + 512;
+                initial.gpr[index] = 17;
+                unsigned off = 512 + 17 * scale + disp[k];
+                memcpy(data + off, &payload, sizeof payload);
+                memcpy(want, data, PAGE);
+                for (unsigned cc = 0; cc < 16; ++cc) {
+                    Sequence seq = {0}, *s = &seq;
+                    XCode out = x_init(s->code, sizeof s->code, NULL, 0), *c = &out;
+                    XRM source = xs(r, index, scale, disp[k]);
+                    PUT(CMP, x_alu(c, X_CMP, w, X_R14, source, 0));
+                    PUT(CMOVCC, x_cmov(c, cc, 64, X_R15, source));
+                    PUT(SETCC, x_set(c, cc, xs(r, index, scale, disp[k] + 1024)));
+                    s->n = c->n;
+                    unsigned take = cond[cc / 2] ^ (cc & 1);
+                    want[off + 1024] = take;
+                    uint64_t selected = take ? payload : initial.gpr[R15];
+                    if (!check(0, s, data) || actual.gpr[R15] != selected ||
+                        memcmp(arena, want, PAGE)) fail(tested, s, "indexed select");
+                    ++tested;
+                }
+            }
+        }
+    }
+    return tested;
+}
+
 static void differential(unsigned count)
 {
     uint64_t base = (uintptr_t)arena;
@@ -997,6 +1057,9 @@ static void differential(unsigned count)
     }
     int sha = probes();
     emitted_paths(base, count / 2, sha);
+    unsigned selects = indexed_select(base);
+    passed += selects;
+    printf("indexed_selects=%u\n", selects);
     printf("emitted_sequences=%u native_sha=%d\n", count / 2, sha);
     for (unsigned op = 0; op < OP_COUNT; ++op) {
         if (!coverage[op]) {

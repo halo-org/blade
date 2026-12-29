@@ -73,7 +73,12 @@ def report(name, text):
         if [v for k, v in pairs if k == 'native_replay'] != ['2']:
             raise ValueError('missing native controls replay')
     if name == 'isa_x86_64':
-        for key, expected in [('diff_sequences', '262144'), ('diff_mismatches', '0')]:
+        sha = [v for k, v in pairs if k == 'native_sha']
+        if sha not in (['0'] * 3, ['1'] * 3):
+            raise ValueError(f'inconsistent native SHA coverage: {sha}')
+        # One in eight of the 131072 emitted paths is model-only without SHA-NI.
+        count = '524288' if sha[0] == '1' else '507904'
+        for key, expected in [('diff_sequences', count), ('diff_mismatches', '0')]:
             if [v for k, v in pairs if k == key] != [expected] * 3:
                 raise ValueError(f'expected three {key}={expected} reports')
     return {'metrics': metrics}
