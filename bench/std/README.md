@@ -776,3 +776,27 @@ converted record or batch.
 Independent Python references reproduce all 80 checksums. They compare
 SHA-512 output with libsodium. The benchmarks do not require Python or
 libsodium.
+
+## Batch lookups and ordering
+
+Each module times eight cases. One operation processes and checks a
+whole batch.
+
+- `ybatch_balances` counts batches of payments. A map tracks the sum and
+  payment count for each account. The report ranks accounts by total
+  and checks the sum and count against the input.
+- `ybatch_cooldowns` counts runs of 128 requests. A timer clears each
+  client's busy bit when the cooldown ends. A table of deadlines checks
+  every admission decision.
+- `ybatch_evictions` counts batches of 128 cache lookups. A ring selects
+  the oldest entry on a miss when the cache is full. The cache returns
+  its slab page before allocating a page for the new key.
+- `ybatch_matches` counts batches of 32 timestamp queries. Two B-trees
+  index samples in opposite orders. A pair of lower bounds finds the
+  nearest sample and breaks ties in favor of the earlier timestamp.
+- `ybatch_orders` counts batches of tickets. Sorting by priority preserves
+  arrival order within a priority. A bitmap counts how many earlier
+  tickets each ticket passes.
+
+Independent Python references reproduce all 40 checksums. The benchmarks
+do not require Python.
