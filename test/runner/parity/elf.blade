@@ -441,6 +441,125 @@
     (expect-status c "build/blade_rel build --cache=@ @/input -o @/plain" 8)
     (return (expect-status c "@/plain" 34)))
 
+  (fn metadata ((image (slice u8)) (stacks (slice u8)) (count u64)) unit
+    (uses linux (read image stacks))
+    (bounds (stack 32768) (heap 4194304) (steps 72057594037927936))
+
+    (let size (len image))
+    (let header
+      (binary
+        "7f454c4602010100 0000000000000000 02003e0001000000 7800400000000000 4000000000000000 0000000000000000 0000000040003800 0100000000000000 0100000005000000 0000000000000000 0000400000000000 0000400000000000"))
+    (need (same (window image 0 96) header) "ELF64 load header")
+    (let sizes (view-as u64 (window image 96 24)))
+    (need
+      (and (== (at sizes 0) size) (== (at sizes 1) size) (== (at sizes 2) 4096))
+      "single segment size")
+    (need (same (rest image (- size 8)) "BLADETV1") "audit trailer")
+    (need (== (at (view-as u64 (window image (- size 16) 8)) 0) count) "function count")
+    (let table (- (- size 16) (* count 16)))
+    (let (mut limits) (Cursor stacks))
+    (let (mut previous) (type u64 0))
+    (for i 0 count
+      (let row (window image (+ table (* i 16)) 16))
+      (let pc (at (view-as u32 row) 0))
+      (let flags (at (view-as u32 row) 1))
+      (let stack (at (view-as u64 row) 1))
+      (when (== i 0) (need (or (== pc 168) (== pc 198)) "first function"))
+      (need (and (> pc previous) (< pc (- table 28))) "ordered function range")
+      (need (== (& flags 0x7ffff) 0) "ordinary policy and aligned cleanup")
+      (need (== stack (decimal (next-item (ref limits)))) "declared stack")
+      (set! previous pc))
+
+    (return (end-fields limits.data)))
+
+  (fn malformed ((c (ref Audit)) (bad (slice u8)) (reason (slice u8))) unit
+    (uses linux (write c) (read bad reason))
+    (bounds (stack 131072) (heap 4194304) (steps 576460752303423488))
+
+    (let s c.s)
+    (save (path s "@/metadata") bad)
+    (let (mut hosts) (Cursor "build/blade0 build/blade1 build/blade_rel"))
+    (let (mut diagnosis) (type (slice u8) ""))
+    (for i 0 3
+      (expect-status c (args (next-item (ref hosts)) "verify @/metadata") 8)
+      (when (== i 0) (set! diagnosis (join s.errors "")))
+      (require s
+        (and (== (len s.output) 0) (has s.errors reason) (same diagnosis s.errors))
+        reason))
+
+    (return unit))
+
+  (fn envelope-controls ((c (ref Audit)) (image (slice u8)) (count u64)) unit
+    (uses linux (write c) (read image))
+    (bounds (stack 196608) (heap 67108864) (steps 1152921504606846976))
+
+    (let size (len image))
+    (let (mut cuts) (Cursor "0 119 120 223"))
+    (for i 0 4
+      (malformed c
+        (window image 0 (decimal (next-item (ref cuts)))) "invalid image size"))
+
+    (let data (mmap size))
+    (let _ (append data 0 image))
+    (for i 0 8
+      (let index (+ (- size 8) i))
+      (set! (at data index) (^ (at image index) 1))
+      (malformed c data "missing or corrupt 'BLADETV1' trailer")
+      (set! (at data index) (at image index)))
+
+    (let lengths (view-as u64 (window data (- size 16) 8)))
+    (let (mut bad) (Cursor "0 4096 4097 4294967297"))
+    (for i 0 4
+      (set! (at lengths 0) (decimal (next-item (ref bad))))
+      (malformed c data "invalid function table size"))
+
+    (set! (at lengths 0) count)
+    (set! (at data 68) 7)
+    (malformed c data "invalid ELF64 header")
+    (set! (at data 68) (at image 68))
+    (for i 0 count
+      (let index (+ (- (- size 16) (* count 16)) (* i 16) 6))
+      (set! (at data index) (| (at image index) 1))
+      (malformed c data "invalid PC range, policy, or cleanup")
+      (set! (at data index) (at image index)))
+
+    (return (need (same data image) "fixture restoration")))
+
+  (fn stage-matrix ((c (ref Audit))) unit
+    (uses linux (write c))
+    (bounds (stack 327680) (heap 536870912) (steps 18446744073709551615))
+
+    (let s c.s)
+    (let (mut fixtures-list)
+      (Cursor
+        "probe 42 1 16|tuned 37 3 16 96 176|stateless 11 2 128 256|prefix 0 3 64 128 512|slide 42 3 256 256 1024|immediates 42 2 1024 2048|aggregate 42 4 256 128 128 512|collision 42 1 512|be32 0 1 128"))
+    (for i 0 9
+      (let (mut row) (Cursor (split (ref fixtures-list) 124)))
+      (let file (join "@/" (next-item (ref row))))
+      (let expected (decimal (next-item (ref row))))
+      (let count (decimal (next-item (ref row))))
+      (for tier 0 2
+        (let mode (select (== tier 0) "--internal-dev" "--internal-release"))
+        (let (mut hosts)
+          (Cursor
+            "build/blade0 build/blade1 build/blade2 build/blade_rel build/blade_rel2"))
+        (for j 0 5
+          (let host (next-item (ref hosts)))
+          (let dest (select (== j 0) "@/first" "@/round"))
+          (remove (path s dest))
+          (expect-status c (args host (args mode (args file (args "-o" dest)))) 0)
+          (fresh s (path s dest))
+          (when (> j 0) (same-file s "@/first" dest))
+          (expect-status c (args host (args "verify" dest)) 0)
+          (expect-status c dest expected)
+          (require s (== (+ (len s.output) (len s.errors)) 0) file))
+
+        (let image (load (path s "@/first")))
+        (metadata image row.data count)
+        (envelope-controls c image count)))
+
+    (return (end-fields fixtures-list.data)))
+
   (fn native-elf ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -476,6 +595,8 @@
     (policy c "--internal-dev")
     (policy c "--internal-release")
     (targets c)
-    (count-field "native_audit_checks=" c.checks)
     (need (== c.checks 617) "ELF audit matrix")
+    (stage-matrix c)
+    (need (== c.checks 1925) "staged ELF matrix")
+    (count-field "native_audit_checks=" c.checks)
     (return unit)))
