@@ -1082,6 +1082,48 @@ def replay_stages(tmp, root, images, env):
     print(f'stage_rebuilds={builds} stage_verify_pairs={verified} stale_images_restored=9')
 
 
+def cold_seed_layouts(tmp, root, images, env):
+    # Run the real shell driver on private seeds. Split the two digits
+    # of each byte across a comment, including a 16 KiB read in asm0's
+    # input to hex0. Neither source ends with a newline.
+    work = tmp / 'seed layouts'
+    seed = work / 'seed'
+    seed.mkdir(parents=True)
+    driver = work / 'bootstrap.sh'
+    shutil.copy(ROOT / 'bootstrap.sh', driver)
+    for name in ('src', 'lisp', 'boot'):
+        (work / name).symlink_to(ROOT / name)
+    sources = {}
+    for name in ('hex0', 'asm0'):
+        marker = '#' if name == 'hex0' else ';'
+        digits = read_exe(root / name).hex()
+        text = '\t'.join(f'{hi.upper()} {marker} 0F\r\n{lo}'
+                         for hi, lo in zip(digits[::2], digits[1::2], strict=True))
+        if name == 'asm0':
+            text = text.replace(';', ';' + 'F' * 16384, 1)
+        sources[name] = text.encode('ascii')
+        (seed / f'{name}.hex').write_bytes(sources[name])
+    out = work / 'cold [1]'
+    run(driver, out, env=env)
+    for name in ('hex0', 'asm0', 'lisp0', *images):
+        assert read_exe(out / name) == read_exe(root / name), name
+
+    # Drop the final low nibble or replace it with a non-digit. A valid
+    # prefix, even an almost complete seed, must not start the next stage.
+    rejected = 0
+    for name, following in [('hex0', 'asm0'), ('asm0', 'lisp0')]:
+        path = seed / f'{name}.hex'
+        for end, message in [(b'', b'incomplete hex seed\n'), (b'!', b'invalid hex seed\n')]:
+            path.write_bytes(sources[name][:-1] + end)
+            out = work / f'failed {rejected}'
+            p = checked(driver, out, env=env, status=1, error=message if name == 'hex0' else b'')
+            assert not p.stdout and not (out / 'blade0').exists()
+            assert not (out / following).exists() or not (out / following).read_bytes()
+            rejected += 1
+        path.write_bytes(sources[name])
+    print(f'cold_seed_rejections={rejected}')
+
+
 def fixed_point_cases(tmp, root, images):
     # Exercise the actual Lisp0 gate independently of the shell driver.
     # A mismatch in any input must suppress the success marker.
@@ -1172,6 +1214,7 @@ def test_bootstrap(samples=1):
                 assert read_exe(out) == images[name]
         fixed_point_cases(tmp, root, images)
         replay_stages(tmp, root, images, env)
+        cold_seed_layouts(tmp, root, images, env)
         run(root / 'blade_rel2', '--internal-dev', *SOURCES, '-o', tmp / 'roundtrip')
         assert read_exe(tmp / 'roundtrip') == images['blade1']
         for name in images:
