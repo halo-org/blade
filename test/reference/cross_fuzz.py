@@ -573,7 +573,7 @@ def pivot_rows(seed):
     words = [v & 0xffffffff for v in islice(splitmix(seed), 29)]
     slot = seed % 8
     row = 5 + 3 * slot
-    trial = seed // 48
+    trial = seed // 48 % 16
     words[2:5] = 0, 8, 8
     for i in range(8):
         j = 5 + 3 * i
@@ -624,6 +624,11 @@ def pivot_rows(seed):
     elif trial == 15:
         words[4], words[row] = slot, 0
         outcome = 'tag'
+    if seed >= 768:
+        words[4] |= 16
+        # The signed minimum divided by -1 traps only in the signed bank.
+        if trial == 11:
+            outcome = 'ok'
     yield outcome, words
 
 
@@ -633,11 +638,19 @@ def pivot_result(words):
     assert start + count <= 8
     rows = [words[j:j + 3] for j in range(5, len(words), 3)]
     active = rows[start:start + count]
+    rolling = strict >= 16
     state = balance
     for i, (key, x, d) in enumerate(active):
         kind = key & 3
         sx = (x ^ 0x80000000) - 0x80000000
-        if kind in (1, 2):
+        if rolling:
+            if kind == 1:
+                x //= d
+            elif kind == 2:
+                x %= d
+            elif kind == 3:
+                x <<= d
+        elif kind in (1, 2):
             sd = (d ^ 0x80000000) - 0x80000000
             q, r = divmod(abs(sx), abs(sd))
             if (sx < 0) != (sd < 0):
@@ -649,7 +662,7 @@ def pivot_result(words):
             assert d < 32
             x = sx >> d
         amount = (state + x) & mask
-        if i == strict:
+        if i == (strict & 15):
             assert kind == 1
             amount ^= d
         if key & 4:
@@ -665,6 +678,12 @@ def pivot_result(words):
         prior = mirror[1]
         mirror[1] = ((prior ^ amount) + 2 * fee) & mask
         state = (prior ^ (amount + fee)) & mask
+        if rolling:
+            # Rotate only the word field. Codes and divisors stay in place.
+            snapshot = [r[1] for r in active]
+            step = 1 if key & 16 else -1
+            for j, row in enumerate(active):
+                row[1] = snapshot[(j + step) % count]
     return pack('<30I', (state - calls) & mask, calls, balance, start, count, strict,
                 *(v for row in rows for v in row))
 
@@ -744,7 +763,7 @@ def check_carousel(work, root, sim):
 def check_pivot(work, root, sim):
     header = pack('<6I', 32768, 32776, 9, 116, 32768, 116)
     check_forwarding(work, root, sim, 'pivot', pivot_rows, pivot_result,
-                     29, header, (480, 288), limit=768)
+                     29, header, (1008, 528), limit=1536)
 
 
 def checkpoint(seed):
