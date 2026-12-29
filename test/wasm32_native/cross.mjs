@@ -1133,3 +1133,76 @@ for (const [before, after] of [
     assert.equal(spawnSync(validator, [moduleFile]).status, 1, before);
 }
 console.log(JSON.stringify({valueCases, valueTraps, valueRejections: 5}));
+
+// A store separates the retained right operand from a second, possibly
+// overlapping load. Swapping the stack operands must preserve signedness.
+const orderSource = readFileSync(fixture('orders.blade'), 'utf8');
+let orderCases = 0, orderTraps = 0, orderFaults = 0, orderRejections = 0;
+for (const [op, reversed, test] of [
+    ['==', '46', (x, y) => x === y],
+    ['!=', '47', (x, y) => x !== y],
+    ['<', '4b', (x, y) => x < y],
+    ['>', '49', (x, y) => x > y],
+    ['<=', '4f', (x, y) => x <= y],
+    ['>=', '4d', (x, y) => x >= y],
+    ['signed-lt', '4a', (x, y) => (x | 0) < (y | 0)],
+    ['signed-gt', '48', (x, y) => (x | 0) > (y | 0)],
+]) {
+    const name = 'orders-' + reversed;
+    const file = join(dir, name + '.blade');
+    writeFileSync(file, orderSource.replace('(< (load32', '(' + op + ' (load32'));
+    const {host, memory, run, bytes} = portable(file, name, false, true);
+    assert(bytes <= 97, name + ': reloaded comparison operand');
+    const mem = Buffer.from(memory.buffer);
+    for (const [p, out] of [[5, 101], [17, 17], [31, 33], [131060, 131064]]) {
+        for (const key of edges) for (const other of edges) for (const n of [0xffffffff, 9]) {
+            const data = wire(key, other);
+            const input = Buffer.concat([wire(p, n, out, data.length, out, 8), data]);
+            mem.fill(0);
+            data.copy(mem, p);
+            const expected = Buffer.from(mem);
+            expected.writeUInt32LE(n, out);
+            const take = test(expected.readUInt32LE(p + 4), key);
+            if (take) expected.writeUInt32LE(key, out + 4);
+            if (take && n === 9) {
+                compare(host, input, Buffer.alloc(0), 65);
+                assert.throws(() => run(p, n, out), WebAssembly.RuntimeError);
+                ++orderTraps;
+            } else {
+                const answer = take ? key : n;
+                compare(host, input, Buffer.concat([wire(answer), expected.subarray(out, out + 8)]));
+                assert.equal(run(p, n, out) >>> 0, answer, name);
+                ++orderCases;
+            }
+            assert.deepEqual(mem, expected, name + ': memory through comparison');
+        }
+    }
+    // A fault on the first load or store leaves memory untouched. A fault
+    // on the second load must expose the completed intervening store.
+    const end = mem.length;
+    for (const [p, out] of [[end - 3, 3], [5, end - 3], [end - 4, 7]]) {
+        mem.fill(0xa5);
+        const expected = Buffer.from(mem);
+        if (p === end - 4) expected.writeUInt32LE(9, out);
+        assert.throws(() => run(p, 9, out), WebAssembly.RuntimeError);
+        assert.deepEqual(mem, expected, name + ': operand fault');
+        ++orderFaults;
+    }
+    const path = join(dir, name + '.wasm');
+    execFileSync(validator, [path]);
+    const hex = readFileSync(path).toString('hex');
+    for (const [before, after] of [
+        ['22032002', '21032002'], // consume the retained operand
+        ['22032002', '22042002'], // absent tee destination
+        ['280004' + reversed, '28000454'], // i64 operands required
+    ]) {
+        assert.equal(hex.split(before).length, 2, name);
+        const blob = Buffer.from(hex.replace(before, after), 'hex');
+        assert.equal(WebAssembly.validate(blob), false, name);
+        writeFileSync(moduleFile, blob);
+        assert.equal(spawnSync(validator, [moduleFile]).status, 1, name);
+        ++orderRejections;
+    }
+}
+assert.deepEqual([orderCases, orderTraps, orderFaults, orderRejections], [3094, 1002, 24, 24]);
+console.log(JSON.stringify({orderCases, orderTraps, orderFaults, orderRejections}));
