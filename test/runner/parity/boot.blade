@@ -1,6 +1,6 @@
 (module BootParity
   (export boot-parity)
-  (import NativeTest Process Workspace BootFiles Fixtures Trials)
+  (import NativeTest Process Workspace BootFiles Fixtures Trials LibraryCases)
 
   (fn image ((s (ref Launch)) (t (ref ParityTotals)) (files (slice u8))) unit
     (uses linux (write s t) (read files))
@@ -240,6 +240,133 @@
     (set! t.checks (+ t.checks 1))
     (return unit))
 
+  (fn packet-oracle ((s (ref Launch)) (t (ref ParityTotals))) (slice u8)
+    (uses linux (write s t))
+    (bounds (stack 196608) (heap 8388608) (steps 18446744073709551615))
+
+    (let file (path s "@/answers"))
+    (remove file)
+    (quiet s "@/lisp0 @/evaluate.lisp @/answers" 0)
+    (let expected (load file))
+    (need
+      (and (== (len expected) 769) (== (at expected 0) 74)) "Empty -> Small -> Wide")
+    (set! t.checks (+ t.checks 1))
+    (for i 0 256
+      (let x (+ i 10))
+      (need (== (at expected (+ 1 i)) (u8 (+ (* 50 x) 100))) "Small -> Wide -> Values")
+      (need (== (at expected (+ 257 i)) (u8 (+ (* 32 x) 95))) "Wide -> Values -> Small")
+      (need
+        (== (at expected (+ 513 i)) (u8 (+ (* 160 x) 254))) "Values -> Small -> Wide")
+      (set! t.checks (+ t.checks 3)))
+
+    (return expected))
+
+  (fn packet-runs ((s (ref Launch)) (t (ref ParityTotals)) (expected (slice u8))) unit
+    (uses linux (write s t) (read expected))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+
+    (let (mut pair) (type (array u8 2)))
+    (set! (at pair 0) 0)
+    (set! (at pair 1) 0)
+    (compare-fed s "@/native" 0 pair (window expected 0 1))
+    (set! t.checks (+ t.checks 1))
+    (for i 0 3
+      (set! (at pair 0) (u8 (+ i 1)))
+      (for x 0 256
+        (set! (at pair 1) (u8 x))
+        (let offset (+ (+ (* i 256) 1) x))
+        (compare-fed s "@/native" 0 pair (window expected offset 1))
+        (set! t.checks (+ t.checks 1))))
+
+    (for n 0 2
+      (compare-fed s "@/native" 255 (window pair 0 n) "")
+      (set! t.controls (+ t.controls 1)))
+
+    (let (mut invalid) (Cursor "4 7 42 99 255"))
+    (for i 0 5
+      (set! (at pair 0) (u8 (decimal (next-item (ref invalid)))))
+      (compare-fed s "@/native" 254 pair "")
+      (set! t.controls (+ t.controls 1)))
+
+    (return unit))
+
+  (fn packet-direct ((s (ref Launch)) (t (ref ParityTotals)) (expected (slice u8))) unit
+    (uses linux (write s t) (read expected))
+    (bounds (stack 393216) (heap 268435456) (steps 18446744073709551615))
+
+    (let (mut hosts) (Cursor "@/blade0 @/blade1 @/blade2 @/blade_rel @/blade_rel2"))
+    (let (mut report) (type (slice u8) ""))
+    (let (mut diagnostic) (type (slice u8) ""))
+    (for stage 0 5
+      (let host (next-item (ref hosts)))
+      (execute s (args host "audit --status @/packet.blade") 0)
+      (when (== stage 0)
+        (require s
+          (and
+            (exact-line s.output "  ensures [proved] (!= result 256)")
+            (exact-line s.output "  ensures [proved] (<= result 255)")
+            (== (exact-count s.output "  ensures [proved] (< result 256)") 2)
+            (exact-line s.output "  ensures [proved] (<= result 1)")
+            (has s.output "proved_clauses=5 unproved_clauses=0")) "packet contracts")
+        (set! report (snapshot s.output)))
+      (require s (and (== (len s.errors) 0) (same s.output report)) "packet audit")
+      (set! t.checks (+ t.checks 1))
+      (for tier 0 2
+        (let cmd (args host (select (== tier 0) "--internal-dev" "--internal-release")))
+        (let baseline (select (== tier 0) "@/packet-dev" "@/packet-release"))
+        (build-image s
+          (args cmd "@/packet.blade")
+          (select (== stage 0) baseline "@/native"))
+        (require s (== (+ (len s.errors) (len s.output)) 0) "packet build")
+        (when (> stage 0)
+          (same-file s baseline "@/native")
+          (set! t.checks (+ t.checks 1)))
+        (when (== stage 4)
+          (quiet s "@/blade1 verify @/native" 0)
+          (quiet s "@/blade_rel verify @/native" 0)
+          (set! t.checks (+ t.checks 2))
+          (packet-runs s t expected))
+        (reject s (args cmd "@/false.blade") 6 "Unproved VC: ensures render: ==")
+        (when (== (len diagnostic) 0) (set! diagnostic (snapshot s.errors)))
+        (require s
+          (and (== (len s.output) 0) (same s.errors diagnostic)) "packet error")
+        (set! t.controls (+ t.controls 1))))
+
+    (return unit))
+
+  (fn packets ((s (ref Launch)) (t (ref ParityTotals))) unit
+    (uses linux (write s t))
+    (bounds (stack 786432) (heap 536870912) (steps 18446744073709551615))
+
+    (let checks t.checks)
+    (let controls t.controls)
+    (fixtures s "test/blade/parity/payload.cases")
+    (let expected (packet-oracle s t))
+    (let template (load (path s "@/packet")))
+    (let (mut widths) (Cursor "u8 u16 u32"))
+    (for width 0 3
+      (let packet (replacement template "$1" (next-item (ref widths))))
+      (for mode 0 2
+        (let helpers (load (path s (select (== mode 0) "@/concrete" "@/generic"))))
+        (let source (replacement packet "$2" helpers))
+        (save (path s "@/packet.blade") source)
+        (save
+          (path s "@/false.blade")
+          (replacement source "(!= result 256)" "(== result 0)"))
+        (if (== mode 0)
+          (body
+            (image s t "@/packet.blade")
+            (packet-runs s t expected))
+          (body
+            (reject s "@/lisp0 boot/boot.lisp @/packet.blade" 1
+              "generic declarations require Direct")
+            (set! t.controls (+ t.controls 1))))
+        (packet-direct s t expected)))
+
+    (need
+      (and (== (- t.checks checks) 12409) (== (- t.controls controls) 168))
+      "packet matrix"))
+
   (fn boot-parity ((s (ref Launch)) (t (ref ParityTotals))) unit
     (uses linux (write s t))
     (bounds (stack 851968) (heap 1073741824) (steps 18446744073709551615))
@@ -253,6 +380,7 @@
     (small-blocks s t)
     (views s t)
     (records s t)
+    (packets s t)
     (image s t "@/edges.blade")
     (quiet s "@/native" 42)
     (set! t.checks (+ t.checks 2))
