@@ -209,5 +209,6 @@ int main(void) {
     bench_journals();
     bench_branches();
     bench_alarms();
+    bench_names();
     return fflush(stdout) != 0;
 }

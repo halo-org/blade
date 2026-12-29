@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 399 workloads in both Blade Dev and Release,
+The first command checks 412 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -75,6 +75,7 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [journals](journals.blade) | Trace queue eviction, wraparound, sequence limits, frame checksums and decoding |
 | [branches](branches.blade) | Ordered inserts, split thresholds, deletion, refills, lower bounds and scans after deletion |
 | [alarms](alarms.blade) | Interleaved scheduling, clock movement, cancellation, saturation and expiry |
+| [names](names.blade) | DNS name expansion and writing, invalid pointers, short buffers and response matching |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -192,6 +193,11 @@ The alarm rows schedule 96 timers while moving a virtual clock. Each
 step polls one timer and the final drain checks the remaining deadlines
 and tags. Time crosses the 32-bit boundary but saturates at the 64-bit
 limit. The C clock uses the same sorted queue as the queue rows.
+
+The name rows write uncompressed labels after expansion. A compression
+pointer must refer to an earlier segment outside the header. The checksums
+cover the bytes consumed and the full destination, even on failure. The
+response rows match one question and fold case only for ASCII letters.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
