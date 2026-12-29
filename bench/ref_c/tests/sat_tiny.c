@@ -514,6 +514,33 @@ static void spokes(clause *f) {
     }
 }
 
+/* Each edge of a triangle fixes its endpoints and a private third
+   bit. The incoming and outgoing edges must agree at every vertex. */
+static void edge_rows(clause *f) {
+    const int extra[] = {3, 4, variables - 1};
+    for (int word = 0; word < 512; ++word) {
+        int rows[] = {word & 7, (word >> 3) & 7, word >> 6};
+        int n = 0, possible = 1;
+        for (int i = 0; i < 3; ++i) {
+            int next = (i + 1) % 3;
+            if (((rows[i] >> 1) & 1) != (rows[next] & 1)) possible = 0;
+            for (int mask = 0; mask < 8; ++mask) {
+                if (mask == rows[i]) continue;
+                clause c = forbid(mask, extra[i]);
+                c.lit[0] += 2 * i;
+                c.lit[1] += 2 * (next - 1);
+                f[n++] = c;
+            }
+        }
+        exercise(f, n, possible);
+        if (possible) {
+            const int *v = states[0].value;
+            for (int i = 0; i < 3; ++i)
+                check(v[i] + 2 * v[(i + 1) % 3] + 4 * v[extra[i]] == rows[i], "edge row");
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -570,5 +597,6 @@ int main(int argc, char **argv) {
     sliding(f);
     corners(f);
     spokes(f);
+    edge_rows(f);
     finish_cases();
 }

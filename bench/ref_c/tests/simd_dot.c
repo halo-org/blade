@@ -291,5 +291,21 @@ int main(int argc, char **argv) {
             exercise((float)(sign * (1 + 2 * odd)));
         }
     }
+    /* Step from the largest subnormal up to the smallest normal in
+       one lane. Subtract the starting value there and retain one unit
+       alongside a two-unit contribution from the opposite end. */
+    a[2] = a[middle + 2] = a[count - lanes + 2] = a[3] = 0;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int i = 0; i < lanes; i += lanes - 1) {
+            int other = lanes - 1 - i;
+            b[i] = b[middle + i] = b[count - lanes + i] = b[other] = 1;
+            a[i] = sign * (FLT_MIN - FLT_TRUE_MIN);
+            a[middle + i] = sign * FLT_TRUE_MIN;
+            a[count - lanes + i] = -a[i];
+            a[other] = sign * 2 * FLT_TRUE_MIN;
+            exercise(sign * 3 * FLT_TRUE_MIN);
+            a[i] = a[middle + i] = a[count - lanes + i] = a[other] = 0;
+        }
+    }
     finish_cases();
 }

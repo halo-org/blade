@@ -278,5 +278,22 @@ int main(int argc, char **argv) {
         }
         compare_range(39);
     }
+    /* Force the C endpoint median below the unsigned midpoint and the
+       Blade quarter-point median above it. Mirror 17 independent pairs
+       around the fixed samples. */
+    for (unsigned word = 0; word < 131072; ++word) {
+        unsigned bits = word;
+        data[1] = data[40] = pivot - 1;
+        data[11] = data[31] = pivot + 1;
+        data[10] = 0;
+        data[30] = UINT64_MAX;
+        for (unsigned i = 2; i <= 20; ++i) {
+            if (i == 10 || i == 11) continue;
+            data[i] = bits & 1 ? pivot + i : pivot - i;
+            data[41 - i] = bits & 1 ? pivot - i : pivot + i;
+            bits >>= 1;
+        }
+        compare_range(40);
+    }
     finish_cases();
 }

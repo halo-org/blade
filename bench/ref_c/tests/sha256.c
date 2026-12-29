@@ -224,5 +224,17 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 640; n < 704; ++n) message(input + offset, n);
+    /* Each record is a big-endian sequence number followed by its
+       bytewise complement. Both fragment edges cross record boundaries. */
+    for (unsigned i = 0; i < 104; ++i) {
+        uint32_t seq = UINT32_C(0x00ffffd0) + i;
+        for (unsigned j = 0; j < 4; ++j) {
+            uint8_t byte = (uint8_t)(seq >> (24 - 8 * j));
+            input[8 * i + j] = byte;
+            input[8 * i + 4 + j] = (uint8_t)~byte;
+        }
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 704; n < 768; ++n) message(input + offset, n);
     finish_cases();
 }
