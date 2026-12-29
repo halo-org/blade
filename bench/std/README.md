@@ -6,8 +6,9 @@ Run from the repository root on x86-64 Linux:
 
 The script builds every module twice, with Dev and Release code generation.
 It uses `--nonfunc --invariants` and verifies each executable with both
-compilers. It compares each tier's complete output with
-[checksums](checksums), including row order and labels.
+compilers. It compares Dev and Release output for each module and names
+the module if they differ. It also compares each tier's complete output
+with [checksums](checksums), including row order and labels.
 An optional argument selects the compiler directory. The default is
 `build`. The script bootstraps `blade1` and `blade_rel` there if missing.
 
