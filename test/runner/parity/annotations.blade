@@ -10,11 +10,18 @@
     (items (mut-slice Symbol))
     (size u64))
 
+  (struct Reference
+    (name (slice u8))
+    (after u64)
+    (width u64)
+    (decoded u64))
+
   (struct Notes
     (pc u64)
     (body-bytes (mut-slice u8))
     (labels Table)
-    (targets Table)
+    (targets (mut-slice Reference))
+    (pending u64)
     (words Table)
     (width u64)
     (calls u64)
@@ -59,12 +66,12 @@
 
     (return 0xffffffffffffffff))
 
-  (fn symbol ((table (ref Table)) (name (slice u8)) (value u64) (unique bool)) unit
+  (fn symbol ((table (ref Table)) (name (slice u8)) (value u64)) unit
     (uses linux (write table) (read name))
     (bounds (stack 4096) (steps 36028797018963968))
 
     (need (and (> (len name) 0) (< table.size (len table.items))) "symbol capacity")
-    (when unique (need (== (position table name) 0xffffffffffffffff) name))
+    (need (== (position table name) 0xffffffffffffffff) name)
     (set! (at table.items table.size) (Symbol name value))
     (set! table.size (+ table.size 1))
     (return unit))
@@ -104,7 +111,7 @@
       (need (and (>= b 97) (<= b 122)) text))
 
     (let key (packed word))
-    (symbol (ref n.words) word key true)
+    (symbol (ref n.words) word key)
     (need
       (and
         (== (len code) (+ n.width 1))
@@ -125,7 +132,32 @@
     (when (>= offset (/ limit 2))
       (need (>= pc limit) name)
       (set! pc (- pc limit)))
-    (return (symbol (ref n.targets) name pc false)))
+    (need (and (> (len name) 0) (< n.pending (len n.targets))) "reference capacity")
+    (set! (at n.targets n.pending) (Reference name n.pc width pc))
+    (set! n.pending (+ n.pending 1))
+    unit)
+
+  (fn reaches ((r Reference) (value u64) (label u64)) bool
+    (bounds (stack 256) (steps 128))
+
+    (let displacement (if (== r.width 1) (i64 (i8 value)) (i64 (i32 value))))
+    (== displacement (- (i64 label) (i64 r.after))))
+
+  (fn check-targets ((n (ref Notes))) unit
+    (uses linux (read n))
+    (bounds (stack 8192) (steps 576460752303423488))
+
+    (for i 0 n.pending
+      (let r (at n.targets i))
+      (let label (position (ref n.labels) r.name))
+      (need (and (< label n.pc) (== label r.decoded)) r.name)
+      (let field (window n.body-bytes (- r.after r.width) r.width))
+      (let value (little field))
+      (need (reaches r value label) r.name)
+      (for bit 0 (* 8 r.width)
+        (need (not (reaches r (^ value (<< (u64 1) bit)) label)) r.name)))
+
+    unit)
 
   (fn branch ((op (slice u8)) (opcode u8) (size u64)) bool
     (uses (read op))
@@ -165,7 +197,7 @@
     (let (mut op) (type (slice u8) (token (ref parts))))
     (let size (len op))
     (when (and (> size 0) (== (at op (- size 1)) 58))
-      (symbol (ref n.labels) (window op 0 (- size 1)) n.pc true)
+      (symbol (ref n.labels) (window op 0 (- size 1)) n.pc)
       (set! op (token (ref parts))))
     (need (> (len op) 0) line)
     (set! n.pc (append n.body-bytes n.pc code))
@@ -287,7 +319,7 @@
     (set! n.body-bytes (mmap 65536))
     (set! n.labels.items (view-as Symbol (mmap 24576)))
     (set! n.words.items (view-as Symbol (mmap 24576)))
-    (set! n.targets.items (view-as Symbol (mmap 24576)))
+    (set! n.targets (view-as Reference (mmap 20480)))
     (set! n.width 1)
     (set! n.registers
       (Cursor "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15"))
@@ -296,10 +328,7 @@
       (decreases (len input.data))
       (note n (split (ref input) 10)))
 
-    (for i 0 n.targets.size
-      (let t (at n.targets.items i))
-      (need (== (position (ref n.labels) t.key) t.position) t.key))
-
+    (check-targets n)
     (execute s (args "@/../oracle h" (number n.pc)) 0)
     (let rebuilt (join s.output (window n.body-bytes 120 (- n.pc 120))))
     (need (same rebuilt (load (path s (join "@/../" name)))) name)
