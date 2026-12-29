@@ -204,11 +204,15 @@
 
   (fn append-prefix ((r (ref Replica)) (m Message)) bool
     (uses (write r) (read m))
-    (bounds (stack 120) (steps 164))
+    (bounds (stack 120) (steps 163))
 
     (set! r.role 0)
     (let (mut end) (type u64 m.index))
-    (when (or (> end r.used) (!= (log-term r end) m.prev)) (return false))
+    (when
+      (or
+        (> end r.used)
+        (!= (select (== end 0) (u64 0) (at r.log (- end 1) term)) m.prev))
+      (return false))
     (when (!= m.stamp 0)
       (set! end (+ end 1))
       (when (and (<= end r.used) (!= (log-term r end) m.stamp))
@@ -225,7 +229,7 @@
 
   (fn acknowledge ((r (ref Replica)) (m Message)) unit
     (uses (write r) (read m))
-    (bounds (stack 56) (steps 62))
+    (bounds (stack 56) (steps 53))
 
     (let index m.index)
     (let slot (- m.sender 1))
@@ -236,6 +240,25 @@
       (assert (<= index r.used))
       (set! r.commit index))
     (return unit))
+
+  (fn addressed ((local u64) (sender u64) (target u64) (kind u64)) bool
+    (bounds (stack 16) (steps 30))
+    (spec
+      (ensures
+        (implies result (== target local))
+        (implies result (!= sender local))
+        (implies result (>= sender 1))
+        (implies result (<= sender 3))
+        (implies result (>= kind RequestVote))
+        (implies result (<= kind AppendReply))))
+
+    (when
+      (or
+        (or (!= target local) (== sender local))
+        (or (< sender 1) (> sender 3))
+        (or (< kind RequestVote) (> kind AppendReply)))
+      (return false))
+    (return true))
 
   (fn raft-receive ((r (ref Replica)) (m Message)) Message
     (uses (write r) (read m))
@@ -253,32 +276,29 @@
         (<= result.commit 0)
         (<= result.kind 4)))
 
-    (let (mut none) (type Message))
-    (when
-      (or
-        (or (!= m.target r.id) (== m.sender r.id))
-        (or
-          (or (< m.sender 1) (> m.sender 3))
-          (or (< m.kind RequestVote) (> m.kind AppendReply))))
-      (return none))
-    (when (> m.term r.term)
-      (set! r.term m.term)
-      (set! r.role 0)
-      (set! r.vote 0))
-    (when (== m.kind RequestVote)
-      (let ok (select (== m.term r.term) (grant r m) (u64 0)))
-      (return (Message 2 r.id m.sender r.term 0 0 0 0 0 ok)))
-    (when (== m.kind AppendEntries)
-      (when (and (== m.term r.term) (append-prefix r m))
-        (let index (+ m.index (u64 (!= m.stamp 0))))
-        (return (Message 4 r.id m.sender r.term index 0 0 0 0 1)))
-      (return (Message 4 r.id m.sender r.term 0 0 0 0 0 0)))
-    (when (or (!= m.term r.term) (== m.ok 0)) (return none))
-    (when (and (== m.kind VoteReply) (== r.role Candidate))
-      (for i 0 3
-        (invariant (<= i 3))
-        (set! (at r.matched i) 0))
+    (when (addressed r.id m.sender m.target m.kind)
+      (when (> m.term r.term)
+        (set! r.term m.term)
+        (set! r.role 0)
+        (set! r.vote 0))
+      (when (== m.kind AppendEntries)
+        (when (and (== m.term r.term) (append-prefix r m))
+          (let index (+ m.index (u64 (!= m.stamp 0))))
+          (return (Message 4 r.id m.sender r.term index 0 0 0 0 1)))
+        (return (Message 4 r.id m.sender r.term 0 0 0 0 0 0)))
+      (when (== m.kind RequestVote)
+        (let ok (select (== m.term r.term) (grant r m) (u64 0)))
+        (return (Message 2 r.id m.sender r.term 0 0 0 0 0 ok)))
+      (when (not (or (!= m.term r.term) (== m.ok 0)))
+        (if (and (== m.kind AppendReply) (== r.role Leader))
+          (body
+            (acknowledge r m))
+          (body
+            (when (and (== m.kind VoteReply) (== r.role Candidate))
+              (for i 0 3
+                (invariant (<= i 3))
+                (set! (at r.matched i) 0))
 
-      (set! r.role 2))
-    (when (and (== m.kind AppendReply) (== r.role Leader)) (acknowledge r m))
+              (set! r.role 2))))))
+    (let (mut none) (type Message))
     (return none)))
