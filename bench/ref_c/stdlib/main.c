@@ -307,5 +307,7 @@ int main(void) {
     bench_medians();
     bench_frontkeys();
     bench_deltapack();
+    bench_reachsets();
+    bench_jobpaths();
     return fflush(stdout) != 0;
 }

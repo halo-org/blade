@@ -82,6 +82,8 @@
 #include "medians.h"
 #include "frontkeys.h"
 #include "deltapack.h"
+#include "reachsets.h"
+#include "jobpaths.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1310,6 +1312,20 @@ static void deltapack_cases(void) {
           "wrapped four-byte deltas");
 }
 
+static void reachsets_cases(void) {
+    check(reachsets_sample(1, 0, 1, 1) == UINT64_C(0x9ffaac085635bc91),
+          "no path to an isolated vertex");
+    check(reachsets_sample(1, 1, 1, 4) == UINT64_C(0x8a6160004e51d35),
+          "self loop and repeated edges");
+}
+
+static void jobpaths_cases(void) {
+    check(jobpaths_sample(1, 0, 2, 1) == UINT64_C(0x6cb79c22271c8f48),
+          "two simultaneous roots");
+    check(jobpaths_sample(1, 4, 19, 3) == UINT64_C(0x231630fc6712dabb),
+          "shared prerequisites and tied deadlines");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1409,4 +1425,6 @@ void test_kernels(void) {
     medians_cases();
     frontkeys_cases();
     deltapack_cases();
+    reachsets_cases();
+    jobpaths_cases();
 }

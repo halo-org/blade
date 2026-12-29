@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,937 workloads in both Blade Dev and Release,
+The first command checks 1,969 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -173,6 +173,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [medians](medians.blade) | Lower medians, tied scores and total absolute deviations across moving windows |
 | [frontkeys](frontkeys.blade) | Shared prefixes of sorted binary keys, including duplicate keys and carries across byte boundaries |
 | [deltapack](deltapack.blade) | Signed reading changes in one to four bytes, repeated readings and byte ring wraparound |
+| [reachsets](reachsets.blade) | Nonempty paths in directed graphs, including repeated edges, isolated vertices and cycles |
+| [jobpaths](jobpaths.blade) | Parallel job schedules with shared prerequisites, simultaneous completions and chains of dependent jobs |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -727,6 +729,18 @@ reading. Zigzag encoding maps negative differences to odd numbers and
 other differences to even numbers. Blade writes the low seven bits
 first and decodes from a byte ring. C scans a linear buffer. Both
 verify every reading and include the encoded bytes in the checksum.
+
+Each graph row starts as a bitmap of direct neighbors. Blade visits
+each possible intermediate vertex and merges its row into those that
+can reach it. C searches from every vertex with a stack. Both check
+the direct edges, all reachable sets and their sizes, and the number
+of vertices that can reach themselves by at least one edge.
+
+The first two jobs start together. Every other job waits for one or
+two earlier jobs. Blade clears prerequisite bits as timers expire and
+schedules each job when its last bit clears. C visits jobs in ID order
+and takes the later finish time of the prerequisites. Both record each
+start and finish time and the duration of the whole schedule.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
