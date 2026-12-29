@@ -4,11 +4,16 @@ Run from the repository root on x86-64 Linux:
 
     bench/std/check.sh
 
-The script builds every module twice, with Dev and Release code generation.
-It uses `--nonfunc --invariants` and verifies each executable with both
-compilers. It compares Dev and Release output for each module and names
-the module if they differ. It also compares each tier's complete output
-with [checksums](checksums), including row order and labels.
+The script checks formatting and builds every module with Dev and Release
+code generation. It uses `--nonfunc --invariants` and verifies each executable
+with both compilers. The two `audit --status --nonfunc` reports must match.
+Every top-level function declared in a benchmark must have proved stack,
+zero heap and step bounds. This check excludes imports and generated generic
+instances.
+
+The script compares Dev and Release output for each module and names the
+module if they differ. It compares each tier's complete output with
+[checksums](checksums), including row order and labels.
 An optional argument selects the compiler directory. The default is
 `build`. The script bootstraps `blade1` and `blade_rel` there if missing.
 
@@ -133,3 +138,55 @@ batch. `archive-recover` counts a complete truncation sweep as one case.
 `lease-handover` and `lease-heartbeat` count log entries.
 `channel-transcript` counts tags, `channel-carries` counts packets and
 `channel-duplex` counts messages across both sessions and directions.
+
+## Stateful pipelines
+
+The six `workload_` programs have eight workloads each. Like the combined
+workflows, they include checks in the timings. All seeds, keys, salts,
+nonces and signed data are **public test fixtures only**.
+
+- `workload_allocator` runs a queue of 64 live pages. Generated actions
+  rotate the queue, recycle pages and change priorities. A byte ring
+  carries priorities alongside the FIFO of page versions. The benchmark
+  compares a B+ tree range scan with sorted tickets, a sequence search
+  for the first pending ticket and a bitmap of eligible pages.
+- `workload_formats` loads two configuration records, one with embedded
+  quotes and a comma. It reads split CSV fields, writes a JSON array
+  and checks the corresponding S-expression. A CBOR array carries the
+  list and a four-byte UTF-8 scalar inside a RESP bulk value. The reader
+  rebuilds both binary envelopes and compares them byte for byte. Cases
+  include malformed inputs, reader resets and short output buffers.
+- `workload_gateway` maps DNS A and AAAA answers to four Mux streams by
+  longest CIDR match. It normalizes URI paths and forwards fixed and
+  chunked HTTP/1 bodies through HTTP/2 DATA frames. A WebSocket ping
+  separates two fragments of each Mux message. After all streams run
+  out of credit, the relay grants one byte to each in reverse order.
+- `workload_log` builds SHA-256 trees for every prefix of 16 entries.
+  It carries an unpaired node up a level and checks every inclusion path.
+  The reader verifies Ed25519 signatures on CBOR tree heads. Duplicate
+  and older heads must leave the accepted size and root unchanged. This
+  tests increasing sizes, not consistency proofs between trees.
+- `workload_sealed` compresses four LZ77 blocks per archive. HKDF separates
+  the keys for the header, HMAC and authenticated stream. The receiver
+  reads ChaCha20-Poly1305 records through a 37-byte ring. It verifies the
+  manifest HMAC, checks the CRC32 of each compressed block and compares
+  the restored bytes, Adler32 and SHA-512 with the original input.
+- `workload_tenants` commits two rounds of quotas to a three-replica Raft
+  log. Each committed index fences a capability lease. A B+ tree holds
+  each tenant's remaining quota. After early renewal the previous lease
+  cannot spend that quota and its timer cannot evict the new lease. The
+  benchmark checks all 48 decisions in the trace journal.
+
+Throughput counts batches for `pool-*` and requests for `edge-*`. The
+format cases count records or Unicode scalars. Log cases count leaves,
+tree heads or individual paths. The three stream cases in `workload_sealed`
+count archives. The other cases count blocks, key expansions, headers or
+ring transfers. Tenant cases count grants, except `tenant-table`,
+`tenant-quotas` and `tenant-overlap`, which count complete batches.
+
+The checksums use the `mix` formula above. Independent Python models of
+these pipelines reproduced all 48 rows. The reference calculations used
+`hashlib`, `hmac` and `zlib` for hashes and checksums, and libsodium for
+Ed25519 and ChaCha20-Poly1305. The log benchmark also checks the final
+root and signature against literal reference bytes. The benchmarks do
+not need these tools at run time.
