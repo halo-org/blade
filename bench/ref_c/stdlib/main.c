@@ -291,5 +291,7 @@ int main(void) {
     bench_sxoffsets();
     bench_intties();
     bench_drawlimits();
+    bench_leasehits();
+    bench_activetags();
     return fflush(stdout) != 0;
 }
