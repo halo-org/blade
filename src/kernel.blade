@@ -15,6 +15,8 @@
 
   (const ClaimOpcodeOffset u32 23)
 
+  (const ConflictBit u64 0x1000000000000000)
+
   (fn valid-extent ((x Extent)) bool
     (uses (read x))
     (bounds (stack 24) (steps 21))
@@ -100,7 +102,7 @@
 
   (fn propagate-units ((s (slice u64)) (n u64) (assumptions u64)) u64
     (uses (read s))
-    (bounds (stack 120) (steps 1969199))
+    (bounds (stack 120) (steps 1905709))
     (spec
       (requires
         (<= n (min (len s) 1024))
@@ -112,8 +114,8 @@
         (or (== result (<< 1 60)) (== (& assumptions result) assumptions))))
 
     (when (> n 1024) (return assumptions))
-    (let (mut facts) (type u64 assumptions))
-    (let (mut dead) (type u64 (flip-signs assumptions)))
+    (let (mut facts) assumptions)
+    (let (mut dead) (flip-signs assumptions))
     (for pass 0 31
       (invariant (unit_consequence s n assumptions facts) (<= pass 31))
       (decreases (- 31 pass))
@@ -122,7 +124,7 @@
         (let c (at s i))
         (when (== (& c facts) 0)
           (let free (^ c (& c dead)))
-          (when (== free 0) (return (<< 1 60)))
+          (when (== free 0) (return ConflictBit))
           (when (== (& free (- free 1)) 0)
             (set! facts (| facts free))
             (set! dead (flip-signs facts)))))
@@ -714,7 +716,7 @@
 
   (fn negative-cycle ((code (slice Inst)) (end u64) (m u64)) bool
     (uses (read code))
-    (bounds (stack 320) (steps 8525))
+    (bounds (stack 320) (steps 8521))
     (spec
       (requires (and (<= end 31) (< end (len code))))
       (ensures
@@ -724,10 +726,10 @@
     (when (> end 31) (return false))
     (let (mut incoming) (type (array u8 32)))
     (let (mut outgoing) (type (array u8 32)))
-    (let (mut sum) (type u64 0))
-    (let (mut total) (type u64 0))
-    (let (mut left) (type u64 m))
-    (let (mut pos) (type u64 1))
+    (let (mut sum) (type u64))
+    (let (mut total) (type u64))
+    (let (mut left) m)
+    (let (mut pos) 1)
     (for i 1 end
       (invariant (>= i 1) (<= i 31) (balanced_prefix incoming outgoing code m i))
       (let pair (| pos (<< pos 30)))
@@ -769,7 +771,7 @@
   (fn congruent
     ((code (slice Inst)) (path u64) (goal u64) (m u64) (cls (mut-slice u64))) bool
     (uses (read code) (write cls))
-    (bounds (stack 288) (steps 15804498))
+    (bounds (stack 288) (steps 15804436))
     (spec
       (requires (< goal (len cls)) (and (<= (len cls) 31) (< (len cls) (len code))))
       (ensures
@@ -799,8 +801,8 @@
     (for pass 0 end
       (invariant (<= pass 31) (equality_closure_prefix code cls m) (<= pass end))
       (decreases (- end pass))
-      (let (mut store) (type u64 0))
-      (let (mut changed) (type bool false))
+      (let (mut store) (type u64))
+      (let (mut changed) false)
       (for i 1 end
         (let t (ref (at code i)))
         (let op t.op)
@@ -832,7 +834,7 @@
 
   (fn bitwise-equal ((code (slice Inst)) (i u64) (s (mut-slice u64))) bool
     (uses (read code) (write s))
-    (bounds (stack 272) (steps 441446))
+    (bounds (stack 264) (steps 439653))
     (spec
       (requires (< i 31) (< i (len code)) (>= (len s) 4096))
       (ensures
@@ -847,16 +849,16 @@
     (let ty (at code a ty))
     (when (not (in-range ty ValueType.U8 ValueType.U64)) (return false))
     (let width (<< 8 (- (u64 ty) 2)))
-    (let (mut uniform) (type bool true))
+    (let (mut uniform) true)
     (for col 0 64
       (invariant (checked_columns code i col) (<= col 64))
       (let mask (* (u64 (< col width)) 0xffff))
       (let carry (& mask 0xff00))
       (let carry-live (u64 (< (+ col 1) width)))
-      (let (mut out) (type u64 0x10000))
-      (let (mut inputs) (type u64 0xf0f0ccccaaaa))
+      (let (mut out) 0x10000)
+      (let (mut inputs) 0xf0f0ccccaaaa)
       (for j 1 i
-        (invariant (>= j 1) (<= j 30))
+        (invariant (>= j 1) (<= j 30) (< col 64))
         (let t (ref (at code j)))
         (let pos (+ 2048 j))
         (set! (at s pos) 0x10000)
@@ -874,11 +876,10 @@
             (let left (at s (+ 2048 t.a)))
             (let right (at s (+ 2048 t.b)))
             (when (< (| left right) 0x10000)
-              (let (mut z) (type u64 (^ left right)))
+              (let (mut z) (^ left right))
               (when math
                 (let lhs (^ left (* mask (u64 (== t.op Opcode.Subtract)))))
-                (let gen (| (& lhs right) (& (^ lhs right) carry)))
-                (let next (* gen carry-live))
+                (let next (* (| (& lhs right) (& (^ lhs right) carry)) carry-live))
                 (when (and (!= out 0x10000) (!= out next)) (return false))
                 (set! out next)
                 (set! z (^ z carry)))
@@ -892,6 +893,13 @@
 
     (return true))
 
+  (fn local-assumption ((op u8) (i u64) (path u64) (x u32)) bool
+    (bounds (stack 16) (steps 17))
+    (spec
+      (ensures (== result (and (> i path) (== op Opcode.Assume) (> x 0) (< x i)))))
+
+    (return (and (> i path) (== op Opcode.Assume) (> x 0) (< x i))))
+
   (fn derive-clause
     ((code (slice Inst))
       (path u64)
@@ -901,7 +909,7 @@
       (arg u64)
       (s (mut-slice u64))) u64
     (uses (read code) (write s))
-    (bounds (stack 464) (steps 18483133))
+    (bounds (stack 456) (steps 18481272))
     (spec
       (requires
         (and (<= end 31) (< end (len code)) (>= (len s) 4096))
@@ -919,10 +927,10 @@
     (let x t.a)
     (let y t.b)
     (when (== rule Rule.Assume)
-      (let (mut fact) (type u64 0))
+      (let (mut fact) (type u64))
       (when (== i path) (set! fact (entry-fact code path)))
-      (let hypothesis (and (> i path) (and (== op Opcode.Assume) (prior-ref x i))))
-      (when (and hypothesis (== (at code x ty) ValueType.Bool)) (set! fact x))
+      (when (and (local-assumption op i path x) (== (at code x ty) ValueType.Bool))
+        (set! fact x))
       (when (!= fact 0) (return (positive-bit fact)))
       (return 0))
     (when (!= t.ty ValueType.Bool) (return 0))
@@ -987,7 +995,7 @@
       (count u32)
       (s (mut-slice u64))) bool
     (uses (read code) (read vcs) (read cert) (write s))
-    (bounds (stack 800) (steps 20961017267))
+    (bounds (stack 800) (steps 20894097843))
     (spec
       (requires
         (and
