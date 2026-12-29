@@ -559,8 +559,27 @@ def shift_results(asm):
             for count in range(64):
                 for op, result in (('shl', value << count), ('shr', value >> count),
                                    ('sar', signed >> count)):
-                    lines.append(f'mov {reg},{value:#x} {op} {reg},{count} '
-                                 f'mov {other},{result & mask:#x} cmp {reg},{other} jne fail')
+                    # A zero count preserves CMP's flags. Otherwise check
+                    # the last bit shifted out, the sign and the zero flag.
+                    # OF has a defined new value only at count one.
+                    low = result & mask
+                    carry = 0
+                    if count:
+                        bit = 64 - count if op == 'shl' else count - 1
+                        carry = (value >> bit) & 1
+                    checks = ['jae fail' if carry else 'jb fail',
+                              'jne fail' if count == 0 or low == 0 else 'je fail',
+                              'jns fail' if count and low >> 63 else 'js fail']
+                    if count <= 1:
+                        overflow = count and op != 'sar' and (value ^ low) >> 63
+                        if overflow:
+                            label = f'sign_{len(lines)}'
+                            checks.append(f'jo {label} jmp fail :{label}')
+                        else:
+                            checks.append('jo fail')
+                    flags = ' '.join(checks)
+                    lines.append(f'mov {reg},{value:#x} cmp {reg},{reg} {op} {reg},{count} '
+                                 f'{flags} mov {other},{low:#x} cmp {reg},{other} jne fail')
     assert len(lines) == 5760
     source = '\n'.join(lines) + '\nmov rdi,0 jmp done :fail mov rdi,1 :done mov rax,60 syscall'
     program = write_exe(asm.parent / 'shifts', run(asm, source.encode()))
