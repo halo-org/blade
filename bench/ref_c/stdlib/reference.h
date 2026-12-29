@@ -164,6 +164,12 @@ void bench_triads(void);
 void bench_islands(void);
 void bench_mirrors(void);
 void bench_alltokens(void);
+void bench_heatwait(void);
+void bench_bracketmap(void);
+void bench_squaremap(void);
+void bench_paircost(void);
+void bench_sharedruns(void);
+void bench_hopcount(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,

@@ -321,5 +321,11 @@ int main(void) {
     bench_islands();
     bench_mirrors();
     bench_alltokens();
+    bench_heatwait();
+    bench_bracketmap();
+    bench_squaremap();
+    bench_paircost();
+    bench_sharedruns();
+    bench_hopcount();
     return fflush(stdout) != 0;
 }
