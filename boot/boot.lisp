@@ -338,26 +338,46 @@
         (begin (width t) (let ((p (assq t unions))) (if p (third p) (width (third t)))))
         (payload-align ty))))))
 (define padded (lambda (x a) (* a (/ (+ x (- a 1)) a))))
+; A width query may arrange a record before its declaration is checked.
+; Stage the resolved types beside the cells that will hold them. Keep the
+; original field lists, including their generated offsets, for diagnostics
+; until the declaration pass validates the alignment.
+(define inferred nil)
+(define publish-field (lambda (p)
+  (set-car! (car p) (cdr p))
+  (set-cdr! (car p) (car (cdr (car p))))))
+(define finish-layout (lambda (t record)
+  (if record (begin (payload-align t) (each publish-field (cdr record)))
+    (explicit-record t))))
 (define arrange (lambda (t)
   (if (= (head (car (cdr (cdr t)))) 'layout) nil
-    (let ((size 0) (align 1) (names nil) (fs (rest2 t)))
+    (begin
       (if (member t visiting) (fail "recursive struct" t) nil)
       (set! visiting (cons t visiting))
-      (if (= (head (third t)) 'inv) (set! fs (cdr fs)) nil)
-      (each (lambda (f)
-        (if (null? (rest2 f)) nil (fail "unexpected field offset" f))
-        (if (assq (car f) names) (fail "duplicate field" f) nil)
-        (set! names (cons f names))
-        (let ((ty (member-type t (second f))))
-          (let ((a (record-align ty)) (w (width ty)))
-            (set! align (larger a align))
-            (set! size (padded size a))
-            (set-cdr! (cdr f) (cons size nil))
-            (set! size (+ size w))))) fs)
+      (arrange-fields t (if (= (head (third t)) 'inv) (rest3 t) (rest2 t)) 0 1 nil nil)
+      (set! visiting (cdr visiting))))))
+(define arrange-fields (lambda (t fs size align names ready)
+  (if (not (null? fs))
+    (begin
+      (if (null? (rest2 (car fs))) nil (fail "unexpected field offset" (car fs)))
+      (if (assq (car (car fs)) names) (fail "duplicate field" (car fs)) nil)
+      (arrange-type t fs size align (cons (car fs) names) ready
+        (member-type t (car (cdr (car fs))))))
+    (begin
       (set! size (padded size align))
       (if (if (> size 0) (<= size 65536) #f) nil (fail "bad struct size" t))
       (set-cdr! (cdr t) (cons (cons 'layout (pair size align)) (rest2 t)))
-      (set! visiting (cdr visiting))))))
+      (if ready (set! inferred (bind t ready inferred)) nil)))))
+(define arrange-type (lambda (t fs size align names ready ty)
+  (arrange-offset t fs size align names ready ty (record-align ty) (width ty))))
+(define arrange-offset (lambda (t fs size align names ready ty a w)
+  (set! size (padded size a))
+  (set-cdr! (cdr (car fs)) (cons size nil))
+  ; With positive sizes and alignments, padding places each field at
+  ; or after the previous end. The padded record covers every field.
+  ; Leave unusual widths to the explicit bounds and overlap checks.
+  (arrange-fields t (cdr fs) (+ size w) (if (< a align) align a) names
+    (if ready (if (< w 1) #f (if (< a 1) #f (bind (cdr (car fs)) ty ready))) #f))))
 ; A layout entry is (enum-declaration size payload-offset). The tag starts
 ; at zero. Both the offset and the final size respect every member alignment.
 (define layout-enum (lambda (t)
@@ -1458,9 +1478,11 @@
   (if (null? xs) nil
     (cons (prepare (read-s1 (read-file (car xs)))) (read-modules (cdr xs))))))
 (each (lambda (ms) (each register-module ms)) (read-modules files))
-(each (lambda (p)
-  (let ((t (car p)))
-    (if (= (car t) 'enum) (layout-enum t) (explicit-record t)))) owners)
+(define finish-type (lambda (t)
+  (if (= (car t) 'enum) (layout-enum t)
+    (begin (arrange t) (finish-layout t (assq t inferred))))))
+(each (lambda (p) (finish-type (car p))) owners)
+(set! inferred nil)
 (set! image (make-bytes (+ limit 8)))
 (startup)
 (each signature functions)
