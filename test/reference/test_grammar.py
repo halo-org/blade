@@ -507,6 +507,70 @@ def continuation_spans(exe, grammars):
     return len(sources)
 
 
+def resumed_forms():
+    # Mark a position after a complete child. Its close must have restored
+    # the parent continuation, including the optional next match arm.
+    leaves = ('(not (at data n)~)', '(if true n (pick n)~)',
+              '(at data (+ n 1) field~)', '(== n (f n)~)',
+              '(cond (on true n) (f n)~)', '(match n (case A (f n))~)')
+    sites = ('(if FOCUS n 0)', '(if true FOCUS 0)', '(if true 0 FOCUS)',
+             '(cond (on true FOCUS) n)', '(match n (case A FOCUS) (case B n))',
+             '(handle FOCUS (with E (op load () u64 n)))', '(fn ((x u64)) FOCUS)',
+             '(body (let y FOCUS) y)')
+    layers = ('(f 0 FOCUS n)', '(at data FOCUS)', '(not FOCUS)', '(if FOCUS n n)')
+    for depth in (0, 3, 8, 16, 32, 64, 128, 240):
+        for site in sites:
+            outer = site
+            for i in range(depth):
+                outer = layers[i % len(layers)].replace('FOCUS', outer)
+            template = function(f'(let value {outer}) (return value)')
+            left, right = template.split('FOCUS')
+            for leaf in leaves:
+                child, close = leaf.split('~')
+                yield left + '\r\n   ', child + '\n     ', close + right
+
+
+def recovery_boundaries(cli, grammars):
+    machines = [predict.span_machine(g) for g in grammars]
+    compilers = (cli.exe.parent / 'blade1', cli.exe)
+    seen = set()
+    for left, child, suffix in resumed_forms():
+        prefix = left + child
+        opener = len(tokens(left))
+        resume = len(tokens(prefix))
+        line = prefix.count('\n') + 1
+        note = "  = note: expected ')'"
+        if child.startswith('(match '):
+            note += " or '(case ...)'"
+        # A second illegal sibling makes it observable if error recovery
+        # reports a later token instead of the first bad continuation.
+        for tail, reason in [(suffix, None), ('', 'unexpected end of file'),
+                             ('illegal 99' + suffix, "syntax error: unexpected 'illegal'")]:
+            text = prefix + tail
+            assert text not in seen
+            seen.add(text)
+            stream = tokens(text)
+            assert stream and stream[opener] == child.split()[0]
+            cli.input.write_bytes(text.encode())
+            for mode, grammar, machine in zip(('fmt', 'core'), grammars, machines, strict=True):
+                assert grammar.first_error(stream) == (resume if reason else None)
+                assert machine(stream) == ((resume, opener) if reason else None)
+                results = [checked(cc, mode, cli.input, status=3 if reason else 0,
+                                   error=None if reason else b'') for cc in compilers]
+                assert results[0].stdout == results[1].stdout
+                assert results[0].stderr == results[1].stderr
+                if reason:
+                    lines = results[0].stderr.decode().splitlines()
+                    assert not results[0].stdout
+                    assert lines[:2] == [f'error[E003]: {reason}', f'  --> {cli.input}:{line}:6']
+                    assert f'  ::: {cli.input}:{line - 1}:4' in lines and note in lines, lines
+                elif mode == 'fmt':
+                    assert tokens(results[0].stdout.decode()) == stream
+    assert len(seen) == 1152
+    print(f'resumed_forms={len(seen) // 3} resumed_span_pairs={2 * len(seen) // 3}')
+    return len(seen)
+
+
 def checked_spans(cli, grammars, source):
     # Insert an illegal sibling or stop just before each close. Locate the
     # containing form from the original source, independently of the two
@@ -601,6 +665,7 @@ def verify(exe, bench):
     lexical_boundaries(exe, (full, core))
     nesting_edges(exe, (full, core))
     item_tests = continuation_spans(exe, (full, core))
+    resume_tests = recovery_boundaries(exe, (full, core))
     corpus_tests = checked_corpus(exe, (full, core))
     assert len(FILES) == 5
     print(f'grammar_productions={full.count} core_productions={core.count} LL1_conflicts=0')
@@ -689,7 +754,7 @@ def verify(exe, bench):
     assert audit.count('(fn ')==audit.count('(spec')==6 and '(axiom put8 ' in audit
     assert not any(t in audit for t in ['(proof','(body','(invariant'])
     assert exe.text('audit', data=function(slots=SPEC)) == exe.text('audit', data=function(slots=SPEC+PROOF))
-    print(f'negative_rejections={len(bad)} tests_passed={len(bad)+len(good)+len(FILES)+corpus_tests+item_tests} '
+    print(f'negative_rejections={len(bad)} tests_passed={len(bad)+len(good)+len(FILES)+corpus_tests+item_tests+resume_tests} '
           f'spec_audit_lines={len(audit.splitlines())}')
     grammar_examples.run()
     grammar_examples.check_examples(exe)

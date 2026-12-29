@@ -324,6 +324,36 @@ def group_edits(stream):
     assert not stack
 
 
+def span_machine(grammar):
+    """Return the first failing token and the still-open parent token."""
+    rows = grammar.machine()
+    columns = {term: i for i, term in enumerate(grammar.terms)}
+
+    def scan(stream):
+        state, stack = 1, []
+        for i, word in enumerate(stream):
+            term = grammar.literal.get(word)
+            if term is None:
+                term, = (kind for kind, pattern in grammar.lexical.items()
+                         if pattern.fullmatch(word))
+            action = rows[state][columns[term]]
+            if not action:
+                return i, stack[-1][1] if stack else None
+            if word == ')':
+                assert action == 1
+                state, _ = stack.pop()
+            elif word.startswith('('):
+                state, resume = divmod(action, 256)
+                stack.append((resume, i))
+            else:
+                state = action
+        if state or stack:
+            return len(stream), stack[-1][1] if stack else None
+        return None
+
+    return scan
+
+
 def check_continuations(grammar, valid):
     # The prediction walk expands productions onto one flat stack. Here
     # run the generated machine instead, saving exactly one continuation
