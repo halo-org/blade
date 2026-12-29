@@ -22,6 +22,7 @@
 #include "journals.h"
 #include "branches.h"
 #include "alarms.h"
+#include "names.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -705,6 +706,23 @@ static void alarms_cases(void) {
     check(event.ticket && !event.tag && !a.count, "zero tag is present");
 }
 
+static void names_cases(void) {
+    uint8_t msg[19] = {7, 9, 1, 0, 0, 1, [12]=1, 'H', 0, 0, 1, 0, 1};
+    uint8_t reply[19];
+    memcpy(reply, msg, sizeof msg);
+    reply[2] = 0x81;
+    reply[13] = 'h';
+    check(response_match(msg, 19, reply, 19) == 19 && !response_match(msg, 19, reply, 18),
+          "DNS question case and length");
+    reply[12] = 192;
+    reply[13] = 12;
+    check(!response_match(msg, 19, reply, 19), "DNS question pointer loop");
+    uint8_t out[4] = {88};
+    check(!name_write(msg+12, 3, out, 2) && out[0] == 88 && !name_write(msg+12, 4, out, 4),
+          "atomic DNS name write");
+    check(name_write(msg+12, 3, out, 3) == 3 && !memcmp(out, msg+12, 3), "DNS name copy");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -742,4 +760,5 @@ void test_kernels(void) {
     journal_cases();
     branches_cases();
     alarms_cases();
+    names_cases();
 }
