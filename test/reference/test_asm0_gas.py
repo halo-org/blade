@@ -364,6 +364,19 @@ def rotated_displacements():
                 yield from lane_operands(disp, lane)
 
 
+def gray_displacements():
+    # Consecutive Gray codes change a single bit in the middle byte.
+    # Flip that byte's sign or all its bits while the outer bytes
+    # distinguish reversal, sign extension and a plain byte swap.
+    for high in (0x27, -0x27):
+        for lane in range(256):
+            low = int(f'{lane:08b}'[::-1], 2)
+            gray = lane ^ (lane >> 1)
+            for flip in (0, 0x80, 0xff):
+                disp = (high << 24) | (lane << 16) | ((gray ^ flip) << 8) | low
+                yield from lane_operands(disp, lane)
+
+
 def move_lanes():
     # Walk a changed byte through every lane of two nonuniform constants.
     # A write to a 32-bit register zeroes its high half. Every 64-bit
@@ -734,6 +747,8 @@ def stack_links():
         for i, reg in enumerate(REGS):
             for j, base in enumerate(REGS):
                 n = 256 * band + 16 * i + j
+                # Flip both register banks and the low bit of the band
+                # to pair each forward reference with a backward one.
                 other = n ^ 0x188
                 yield f':save_{n} push {reg}', f'save_{n}: push {reg}'
                 load = f'mov {reg},[{base}{disp:+}]'
@@ -799,6 +814,29 @@ def byte_access_links():
                 yield jump, '{disp32} ' + jump
                 call = f'call past_{other}'
                 yield call, call
+                yield 'ret', 'ret'
+
+
+def word_boundary_links():
+    # Label both the move and the data word that follows it. Changing
+    # the immediate width changes the distance between the labels.
+    values = (-2**31, 2**31, 2**32 - 1, 2**32)
+    for band, value in enumerate(values):
+        for i, reg in enumerate(REGS):
+            for j, dst in enumerate(REGS):
+                n = band * 256 + i * 16 + j
+                # Flip both register banks and the low bit of the band
+                # to pair each forward reference with a backward one.
+                other = n ^ 0x188
+                target = DWORD[i] if 0 <= value < 2**32 else reg
+                yield f':imm_{n} mov {reg},{value:#x}', f'imm_{n}: mov {target},{value}'
+                yield f':word_{n} dq {value}', f'word_{n}: .quad {value}'
+                yield f'lea {dst},imm_{other}', f'lea {dst},[rip+imm_{other}]'
+                yield f'lea {reg},word_{other}', f'lea {reg},[rip+word_{other}]'
+                call = f'call imm_{other}'
+                yield call, call
+                branch = f'jne word_{other}'
+                yield branch, '{disp32} ' + branch
                 yield 'ret', 'ret'
 
 
@@ -949,6 +987,8 @@ def outside_seed():
                 yield f'bt {mem},{reg}'
                 yield f'rol {size} ptr {mem},cl'
                 yield f'cmovg {reg},{mem}'
+                yield f'rcr {size} ptr {mem},cl'
+                yield f'setbe byte ptr {mem}'
                 yield f'xadd {mem},{reg}'
                 yield f'cmpxchg {mem},{narrow}'
                 yield f'bsf {reg},{mem}'
@@ -1025,7 +1065,10 @@ def rejected(asm):
                  f'xadd {reg},qword ptr [r12+127]', f'cmpxchg {reg},[r13-128]',
                  f'rol qword ptr [{reg}-128],dl', f'rol {reg},[r13+128]',
                  f'cmovg byte ptr [{reg}],r9b', f'cmovg {reg},word ptr [r12+127]',
-                 f'cmovg {reg},[rip+{reg}*4]', f'rol dword ptr [{reg}+rsp*2],cl']
+                 f'cmovg {reg},[rip+{reg}*4]', f'rol dword ptr [{reg}+rsp*2],cl',
+                 f'rcr {reg},dl', f'rcr qword ptr [{reg}],{reg}',
+                 f'rcr byte ptr [{reg}+rsp*4],cl', f'setbe {reg},al',
+                 f'setbe word ptr [{reg}+127]', f'setbe byte ptr [{reg}+r9*3]']
         for value in (-2**31 - 1, 2**31):
             cases.extend([f'mov r9,[{reg}{value:+}]', f'mov [{reg}{value:+}],r9'])
             cases.extend(f'{op} {reg},{value}' for op in (*ALU, 'test'))
@@ -1082,6 +1125,8 @@ def differential(asm):
     assert nibbles == 1310720, nibbles
     rotated = cross_independent(asm, rotated_displacements())
     assert rotated == 1310720, rotated
+    gray = cross_independent(asm, gray_displacements())
+    assert gray == 1966080, gray
     lanes = cross_independent(asm, move_lanes())
     assert lanes == 48960, lanes
     words = cross_independent(asm, signed_words())
@@ -1122,14 +1167,16 @@ def differential(asm):
     assert payloads == 5376, payloads
     accesses = cross_check(asm, byte_access_links())
     assert accesses == 7168, accesses
+    boundaries = cross_check(asm, word_boundary_links())
+    assert boundaries == 7168, boundaries
     relative = fixups + chains + nested + strided + shifts + arithmetic
     relative += variable + products + quotients + links + comparisons + widths
-    relative += directions + constants + stacks + payloads + accesses
+    relative += directions + constants + stacks + payloads + accesses + boundaries
     unsupported, malformed = rejected(asm)
-    assert (unsupported, malformed) == (41424, 791)
+    assert (unsupported, malformed) == (43344, 833)
     total = len(batch) + 6 + extra + edges + disp8 + sib
     total += alu + extreme + carries + interior + seams + signs + ends + adjacent
-    total += alternating + mirrored + nibbles + rotated + lanes + words + immediates
+    total += alternating + mirrored + nibbles + rotated + gray + lanes + words + immediates
     print(f'GNU as: exact seed match, {total} instructions, '
           f'{relative} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
