@@ -1273,12 +1273,149 @@
     (need (same name "drift") name)
     (return (scan-step width raw (scan-step raw width 141))))
 
+  (fn stencil-sample ((data (slice u8)) (index u64)) u64
+    (uses (read data))
+    (bounds (stack 64) (steps 128))
+
+    (let span (- (len data) 1))
+    (let pos (/ (+ 11 (* span index 2)) 22))
+    (return (+ (u64 (at data pos)) (* index 17))))
+
+  (fn stencil-blend ((x u64) (y u64) (tag u64)) u64
+    (bounds (stack 64) (steps 128))
+
+    (let small (select (< x y) x y))
+    (return (% (+ (^ (* 7 x) tag) (* 3 (+ x y)) (* 8 small)) 65536)))
+
+  (fn stencil-value ((source (slice u8)) (data (slice u8))) u64
+    (uses linux (read source data))
+    (bounds (stack 2048) (steps 1099511627776))
+
+    (let n (len data))
+    (let mid (/ n 2))
+    (let (mut smooth) (type (array u64 12)))
+    (let (mut edge) (type (array u64 12)))
+    (for i 0 12
+      (let left (stencil-sample data (- (select (== i 0) (u64 2) i) 1)))
+      (let right (stencil-sample data (select (== i 11) (u64 10) (+ i 1))))
+      (let center (stencil-sample data i))
+      (set! (at smooth i) (+ (* right 5) (* center 3) left))
+      (set! (at edge i) (stencil-blend left right center)))
+
+    (when (same source "carrier-stencil-low")
+      (return (+ (at edge 0) (* 11 (at smooth 0)))))
+    (when (same source "carrier-stencil-high")
+      (return (^ (* (at smooth 11) 17) (at edge 11))))
+    (when (same source "carrier-stencil-halo")
+      (return (stencil-blend (at smooth 1) (at edge 10) n)))
+    (when (same source "carrier-stencil-iris")
+      (let pos (% n 12))
+      (return (stencil-blend (at smooth pos) (at edge pos) mid)))
+    (when (same source "carrier-stencil-flare")
+      (let pos (% mid 12))
+      (let a (at edge pos))
+      (let b (at smooth (- 11 pos)))
+      (when (< (% a 16) 8) (return (^ a (* b 19))))
+      (return (+ (* b 7) a)))
+    (when (same source "carrier-stencil-stripe")
+      (let (mut total) (type u64 0))
+      (for i 0 12
+        (when (== (% i 2) 0) (set! total (+ total (* (at smooth i) (+ 1 (/ i 2)))))))
+
+      (return total))
+    (when (same source "carrier-stencil-slope")
+      (let (mut total) (type u64 mid))
+      (for i 0 12
+        (when (== (% i 2) 1) (set! total (^ total (* (at edge i) (+ 3 (/ i 2)))))))
+
+      (return total))
+    (when (same source "carrier-stencil-cross")
+      (let (mut total) (type u64 n))
+      (for i 0 12
+        (set! total (stencil-blend (at smooth i) (at edge (- 11 i)) total)))
+
+      (return total))
+    (when (same source "carrier-stencil-red")
+      (return
+        (+
+          (* 24389 (at smooth 0))
+          (* 841 (at smooth 3))
+          (* 29 (at smooth 6))
+          (at smooth 9))))
+    (when (same source "carrier-stencil-green")
+      (let (mut total) (type u64 n))
+      (for i 0 12
+        (when (== (% i 3) 1) (set! total (^ (at edge i) (* total 37)))))
+
+      (return total))
+    (when (same source "carrier-stencil-blue")
+      (return
+        (+
+          (* 923521 mid)
+          (* 29791 (at smooth 2))
+          (* 961 (at smooth 7))
+          (* 31 (at edge 0))
+          (at edge 5))))
+    (when (same source "carrier-stencil-shadow")
+      (let low (select (< (at smooth 4) (at smooth 7)) (at smooth 4) (at smooth 7)))
+      (let high (select (> (at edge 3) (at edge 8)) (at edge 3) (at edge 8)))
+      (return (^ (* 59 high) low)))
+    (when (same source "carrier-stencil-tone")
+      (let pos (% n 6))
+      (let x (at edge (+ 6 pos)))
+      (return (+ (select (== (% x 2) 0) x (at smooth pos)) (* 41 (at edge pos)))))
+    (when (same source "carrier-stencil-focus")
+      (let x (at smooth 6))
+      (when (<= n 8) (return x))
+      (let y (stencil-blend x n (at edge 5)))
+      (return (+ y (select (< n 48) (u64 0) (* 31 (at smooth 1))))))
+    (when (same source "carrier-stencil-tint")
+      (let i (* 6 (% mid 2)))
+      (when (< (% mid 4) 2) (return (+ (* 71 (at smooth (+ i 5))) (at smooth i))))
+      (return (+ (* 71 (at edge (+ i 5))) (at edge i))))
+    (when (same source "carrier-stencil-ridge")
+      (let (mut power) (type u64 1))
+      (let (mut total) (type u64 0))
+      (for i 0 12
+        (let x (at smooth (- 11 i)))
+        (let y (at edge (- 11 i)))
+        (set! total (+ total (* power (select (< x y) y x))))
+        (set! power (* power 3)))
+
+      (return (+ total (* power 29))))
+    (need (same source "carrier-stencil-mask") source)
+    (let a (stencil-blend (at smooth 2) (at edge 4) n))
+    (let b (stencil-blend (at edge 9) (at smooth 8) mid))
+    (when (< (% b 64) 32) (return (^ b (* a 61))))
+    (return (+ (* b 47) a)))
+
+  (fn stencil-transport ((name (slice u8)) (raw u64) (width u64)) u64
+    (uses linux (read name))
+    (bounds (stack 256) (steps 1099511627776))
+
+    (when (same name "sum")
+      (return (+ raw width (* 3 (/ raw 4)) (* 4 (/ raw 8)) (* 5 (/ raw 16)))))
+    (when (same name "zone")
+      (when (<= width 32) (return (^ width (* raw 31))))
+      (return (+ 103 (* raw 43))))
+    (when (same name "pick")
+      (when (< (% raw 32) 16) (return (+ width (* raw 67))))
+      (return (^ 42 (* raw 53))))
+    (need (same name "mix") name)
+    (return (stencil-blend raw (stencil-blend width raw 79) (+ width 13))))
+
   (fn transported-value ((name (slice u8)) (data (slice u8))) u64
     (uses linux (read name data))
     (bounds (stack 2048) (steps 2199023255552))
 
     (let (mut parts) (Cursor name))
     (let source (split (ref parts) 46))
+    (when (has source "carrier-stencil-")
+      (let last (u64 (at data (- (len data) 1))))
+      (return
+        (stencil-transport parts.data
+          (+ (stencil-value source data) (* 29 last))
+          (len data))))
     (when (has source "carrier-scan-")
       (let sample (u64 (at data (/ (len data) 4))))
       (return
