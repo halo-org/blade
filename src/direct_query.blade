@@ -4,12 +4,24 @@
 
   (const CallerFound u64 1)
 
+  (fn emit-text ((c (ref Driver)) (s (slice u8))) unit
+    (uses (write c) (read s))
+    (bounds (stack 112) (steps 104857623))
+
+    (text c.out s))
+
+  (fn punctuate ((c (ref Driver)) (ch u64)) unit
+    (uses (write c))
+    (bounds (stack 64) (steps 31))
+
+    (byte c.out ch))
+
   (fn qualified-name ((c (ref Driver)) (d u64)) unit
     (uses (write c))
     (bounds (stack 144) (steps 1073741824))
 
     (text c.out (word c (next-index (owner c d))))
-    (byte c.out Punctuation.Dot)
+    (punctuate c Punctuation.Dot)
     (return (text c.out (word c (next-index d)))))
 
   (fn inline-view ((c (ref Driver)) (d u64)) unit
@@ -55,12 +67,12 @@
     (let row (slot c d Tok.Uses))
     (let saved c.out.used)
     (when (not root)
-      (text c.out " (reachable ")
+      (emit-text c " (reachable ")
       (qualified-name c label))
-    (byte c.out Punctuation.Space)
+    (punctuate c Punctuation.Space)
     (if (zero-word row)
       (body
-        (text c.out "(uses"))
+        (emit-text c "(uses"))
       (body
         (compact c row)
         (when c.out.error (return unit))
@@ -78,15 +90,15 @@
           (set! active true)
           (if (== (parameter-access c p) LoanMode.Write)
             (body
-              (text c.out " (write "))
+              (emit-text c " (write "))
             (body
-              (text c.out " (read ")))
-          (text c.out (word c p))
-          (byte c.out Punctuation.Close))))
+              (emit-text c " (read ")))
+          (emit-text c (word c p))
+          (punctuate c Punctuation.Close))))
 
     (cond
-      (on root (body (byte c.out Punctuation.Close)))
-      (on active (body (text c.out "))")))
+      (on root (body (punctuate c Punctuation.Close)))
+      (on active (body (emit-text c "))")))
       (body
         (set! c.out.used saved))))
 
@@ -110,6 +122,14 @@
       (ensures (== result (or (== k Tok.Let) (== k Tok.Var)))))
 
     (return (or (== k Tok.Let) (== k Tok.Var))))
+
+  (fn starts-at ((c (ref Driver)) (i u64) (offset u32)) bool
+    (uses (read c))
+    (bounds (stack 24) (steps 9))
+    (spec
+      (ensures (== result (== (at c.nodes i start) offset))))
+
+    (== (at c.nodes i start) offset))
 
   (fn query-edges ((c (ref Driver)) (d u64) (target u64) (tail u64)) u64
     (uses (write c))
@@ -150,7 +170,7 @@
                 (== target callee)
                 (and
                   (kind-is c target Tok.Generic)
-                  (== (at c.nodes callee start) (at c.nodes target start))))
+                  (starts-at c callee (at c.nodes target start))))
               (return CallerFound))
             (if reverse
               (body
@@ -218,9 +238,9 @@
     (bounds (stack 1000) (steps 562949953421312))
 
     (when (!= (at c.pc root) Visit.Unseen)
-      (text c.out " (module ")
-      (text c.out (word c (next-index root)))
-      (text c.out " (export")
+      (emit-text c " (module ")
+      (emit-text c (word c (next-index root)))
+      (emit-text c " (export")
       (let exports (+ root 2))
       (let begin (+ exports 1))
       (let end (u64 (next c exports)))
@@ -228,10 +248,10 @@
       (for i begin end
         (invariant (>= i begin))
         (when (or modules (!= (at c.pc (find-decl c i)) Visit.Unseen))
-          (byte c.out Punctuation.Space)
-          (text c.out (word c i))))
+          (punctuate c Punctuation.Space)
+          (emit-text c (word c i))))
 
-      (text c.out "))")))
+      (emit-text c "))")))
 
   (fn has-edges ((k u64)) bool
     (bounds (stack 16) (steps 9))
@@ -240,9 +260,16 @@
 
     (return (or (== k Tok.Fn) (== k Tok.Const))))
 
+  (fn mark-constant ((c (ref Driver)) (d u64) (state u64)) unit
+    (uses (write c))
+    (bounds (stack 72) (steps 27))
+
+    (when (== (kind c d) Tok.Const)
+      (set! (at c.pc (at c.symbol (next-index d))) state)))
+
   (fn query-affected ((c (ref Driver)) (declarations (slice u64)) (target u64)) unit
     (uses (write c) (read declarations))
-    (bounds (stack 1304) (steps 72057594037927936))
+    (bounds (stack 1296) (steps 72057594037927936))
 
     (let files (u64 c.file-count))
     (assert (<= files 64))
@@ -259,20 +286,19 @@
       (body
         (for j 0 files
           (invariant (<= j files))
-          (let imports (after-second c (at c.files j root)))
+          (let root (at c.files j root))
+          (let imports (after-second c root))
           (let first (next-index imports))
           (let stop (u64 (next c imports)))
           (assert (<= stop 262144))
           (for i first stop
-            (reverse-edge c (at c.files j root) (find-module c i 0) i))))
+            (reverse-edge c root (find-module c i 0) i))))
       (body
         (let count (len declarations))
         (assert (<= count 4096))
         (for j 0 count
           (invariant (<= j count))
-          (let d (at declarations j))
-          (when (kind-is c d Tok.Const)
-            (set! (at c.pc (at c.symbol (next-index d))) Visit.ConstantName)))
+          (mark-constant c (at declarations j) Visit.ConstantName))
 
         (for item 0 count
           (invariant (<= item count))
@@ -281,16 +307,14 @@
             (and
               (kind-is c target Tok.Generic)
               (!= d target)
-              (== (at c.nodes d start) (at c.nodes target start)))
+              (starts-at c d (at c.nodes target start)))
             (reverse-edge c d target d))
           (when (has-edges (kind c d))
             (let _ (query-edges c d 0 0))))
 
         (for clear 0 count
           (invariant (<= clear count))
-          (let d (at declarations clear))
-          (when (kind-is c d Tok.Const)
-            (set! (at c.pc (at c.symbol (next-index d))) Visit.Unseen)))))
+          (mark-constant c (at declarations clear) Visit.Unseen))))
     (set! (at c.scratch 0) target)
     (set! (at c.pc target) Visit.Seen)
     (let (mut tail) 1)
@@ -428,19 +452,19 @@
           (when (== visit i)
             (let gap (uncovered c i))
             (when (nonzero-word gap)
-              (text c.out " (")
-              (text c.out (word c list))
-              (byte c.out Punctuation.Space)
+              (emit-text c " (")
+              (emit-text c (word c list))
+              (punctuate c Punctuation.Space)
               (gap-reason c d list gap)
-              (byte c.out Punctuation.Space)
+              (punctuate c Punctuation.Space)
               (if private
                 (body
-                  (text c.out "(private)"))
+                  (emit-text c "(private)"))
                 (body
                   (set! i gap)
                   (compact c gap)
                   (when (not c.out.error) (set! c.out.used (- c.out.used 1)))))
-              (byte c.out Punctuation.Close))
+              (punctuate c Punctuation.Close))
             (set! i (next c i)))))))
 
   (fn inspect-query
@@ -482,10 +506,10 @@
     (let target-kind (kind c target))
     (let template
       (and (== target-kind Tok.Generic) (== (at c.nodes target flat) Tok.Fn)))
-    (byte c.out Punctuation.Open)
-    (text c.out (window mode 2 (- (len mode) 2)))
-    (byte c.out Punctuation.Space)
-    (text c.out name)
+    (punctuate c Punctuation.Open)
+    (emit-text c (window mode 2 (- (len mode) 2)))
+    (punctuate c Punctuation.Space)
+    (emit-text c name)
     (cond
       (on
         (and
@@ -497,19 +521,19 @@
         (body
           (if (published c target)
             (body
-              (text c.out " export "))
+              (emit-text c " export "))
             (body
-              (text c.out " private ")))
+              (emit-text c " private ")))
           (inline-view c target)))
       (on (equal mode "--why-unproved")
         (body
           (cond
             (on (== target-kind Tok.Generic)
               (body
-                (text c.out " (not-verified template)")))
+                (emit-text c " (not-verified template)")))
             (on (zero-word (at c.decl index))
               (body
-                (text c.out " (not-verified open-effect)")
+                (emit-text c " (not-verified open-effect)")
                 (query-gaps c (slot c target Tok.Spec))))
             (body
               (query-gaps c (at c.decl index))
@@ -527,7 +551,7 @@
                       (same c (next-index d) key))
                     (show-count c.out " (specialization " j)
                     (query-gaps c d)
-                    (byte c.out Punctuation.Close))))))))
+                    (punctuate c Punctuation.Close))))))))
       (on (and (!= target-kind Tok.Fn) (not (and template (equal mode "--callers"))))
         (body
           (diag-header-item AuditStatus.Invalid "expected a concrete function, found "
@@ -546,11 +570,11 @@
               (let label (source-label c d))
               (when (== (at c.pc label) Visit.Unseen)
                 (set! (at c.pc label) Visit.Seen)
-                (byte c.out Punctuation.Space)
+                (punctuate c Punctuation.Space)
                 (qualified-name c label))))))
       (body
         (query-effects c target)))
-    (text c.out ")\n")
+    (emit-text c ")\n")
     (when c.out.error
       (diag-header AuditStatus.Capacity "inspection exceeds 4 MiB output limit")
       (return AuditStatus.Capacity))

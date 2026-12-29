@@ -161,7 +161,7 @@
   (fn reject-budget
     ((c (ref Driver)) (acc (ref Account)) (cost u64) (repeat u64) (status u64)) unit
     (uses linux (read c acc))
-    (bounds (stack 888) (steps 2147483648))
+    (bounds (stack 856) (steps 2147483648))
 
     (let fn-id acc.fn-id)
     (let id (next-index fn-id))
@@ -170,15 +170,15 @@
         (reject-steps c fn-id acc.unguarded
           "no loop bound below the u64 maximum was proved"
           "guard the bound before the loop with '(assert (<= n N))' or '(when (> n N) (return ...))' for a literal N")))
+    (let name (word c id))
     (let (mut used) acc.ticks)
     (let (mut loc) (slot c fn-id Tok.Bounds))
     (when (zero-word loc) (set! loc id))
     (if (== status Limit.Heap)
       (body
         (diag-write "heap budget: ")
-        (write-line (word c id))
-        (diag-header-item Limit.Heap "function "
-          (word c id) " exceeds declared heap budget")
+        (write-line name)
+        (diag-header-item Limit.Heap "function " name " exceeds declared heap budget")
         (when (and (!= loc id) (kind-is c (third-index loc) Tok.Heap))
           (set! loc (+ loc 4)))
         (diag-node c loc "declared heap budget exceeded")
@@ -188,9 +188,8 @@
         (set! used acc.allocated))
       (body
         (diag-write "steps budget: ")
-        (write-line (word c id))
-        (diag-header-item Limit.Steps "function "
-          (word c id) " exceeds declared steps budget")
+        (write-line name)
+        (diag-header-item Limit.Steps "function " name " exceeds declared steps budget")
         (when (!= loc id) (set! loc (- (next c loc) 1)))
         (diag-node c loc "declared steps budget exceeded")
         (diag-node-sec c acc.loop "while accounting for this loop")
@@ -253,13 +252,27 @@
 
     (return (Fixup mode target)))
 
+  (fn type-stamp ((root u64)) u64
+    (bounds (stack 16) (steps 5))
+    (spec
+      (ensures (== result (old (<< root 3)))))
+
+    (<< root 3))
+
+  (fn edge-bit ((mode u64)) u64
+    (bounds (stack 16) (steps 6))
+    (spec
+      (ensures (== result (old (<< (u64 1) mode)))))
+
+    (<< (u64 1) mode))
+
   (fn positive ((c (ref Driver)) (root u64)) unit
     (uses linux (write c))
     (bounds (stack 1256) (steps 2251799813685248))
 
     (let (mut required) 0)
     (set! (at c.calls 0) (type-link 0 root))
-    (set! (at c.pc root) (| (<< root 3) 1))
+    (set! (at c.pc root) (| (type-stamp root) 1))
     (let (mut end) 1)
     (let capacity (u64 (* 3 c.globals)))
     (assert (<= capacity 12288))
@@ -289,23 +302,23 @@
                       (== target root)
                       (or
                         (== link.mode 2)
-                        (and (zero-word link.mode) (!= (kind c target) Tok.Enum)))))
+                        (and (zero-word link.mode) (not (kind-is c target Tok.Enum))))))
                   (reject c t Limit.RecursiveType))
                 (when (kind-is c target Tok.Struct)
                   (let authority (record-authority c target))
                   (when (nonzero-word authority)
                     (when (zero-word required) (set! required authority))
                     (when (!= required authority) (set! required 0xffffffff))))
-                (let bit (<< (u64 1) link.mode))
+                (let bit (edge-bit link.mode))
                 (let (mut stamp) (at c.pc target))
-                (when (!= (>> stamp 3) root) (set! stamp (<< root 3)))
+                (when (!= (>> stamp 3) root) (set! stamp (type-stamp root)))
                 (when (zero-word (& stamp bit))
                   (set! (at c.pc target) (| stamp bit))
                   (set! (at c.calls end) (type-link link.mode target))
                   (set! end (next-index end)))))
             (set! child (next c child))))))
 
-    (when (!= (kind c root) Tok.Type) (set! (at c.nodes root flat) required)))
+    (when (not (kind-is c root Tok.Type)) (set! (at c.nodes root flat) required)))
 
   (fn prove-rank ((c (ref Driver)) (site u64) (fuel u64) (step u64)) unit
     (uses linux (write c))
@@ -333,17 +346,28 @@
     (unguarded u64)
     (waiting u64))
 
+  (fn commit-charge ((acc (ref Account)) (total u64) (work u64)) unit
+    (uses (write acc))
+    (bounds (stack 24) (steps 9))
+    (spec
+      (ensures (== acc.allocated (old total)) (== acc.ticks (old work))))
+
+    (set! acc.allocated total)
+    (set! acc.ticks work)
+    (return unit))
+
   (fn charge-cost
     ((c (ref Driver)) (acc (ref Account)) (bytes u64) (ticks u64) (repeat u64)) unit
     (uses linux (read c) (write acc))
-    (bounds (stack 944) (steps 4294967296))
+    (bounds (stack 912) (steps 4294967296))
 
     (when (not (fits-cost acc.allocated bytes repeat acc.space))
       (reject-budget c acc bytes repeat Limit.Heap))
     (when (not (fits-cost acc.ticks ticks repeat acc.work))
       (reject-budget c acc ticks repeat Limit.Steps))
-    (set! acc.allocated (+ acc.allocated (* bytes repeat)))
-    (set! acc.ticks (+ acc.ticks (* ticks repeat))))
+    (commit-charge acc
+      (+ acc.allocated (* bytes repeat))
+      (+ acc.ticks (* ticks repeat))))
 
   (fn scalar-max ((c (ref Driver)) (id u64)) u64
     (uses linux (read c))
@@ -688,7 +712,8 @@
     (bounds (stack 1440) (steps 1125899906842624))
 
     (let code (next-index id))
-    (when (or (>= code end) (!= (kind c code) Tok.Integer)) (reject c id Limit.Heap))
+    (when (or (>= code end) (not (kind-is c code Tok.Integer)))
+      (reject c id Limit.Heap))
     (let nr (number c code))
     (let arity (- (at (word c id) 7) 48))
     (when
@@ -711,7 +736,7 @@
 
   (fn charge-tags ((c (ref Driver)) (acc (ref Account)) (target u64) (repeat u64)) unit
     (uses linux (write c acc))
-    (bounds (stack 1024) (steps 1099511627776))
+    (bounds (stack 992) (steps 1099511627776))
 
     (charge-cost c acc 0 3 repeat)
     (let tags (u64 c.tags))
@@ -733,6 +758,15 @@
 
     (CallCharge target repeat space work))
 
+  (fn has-tags ((c (ref Driver)) (target u64)) bool
+    (uses (read c))
+    (bounds (stack 40) (steps 19))
+    (spec
+      (ensures
+        (== result (and (nonzero-word c.tags) (nonzero-word (at c.flow target))))))
+
+    (and (nonzero-word c.tags) (nonzero-word (at c.flow target))))
+
   (fn account-call ((c (ref Driver)) (acc (ref Account)) (node u64) (repeat u64)) unit
     (uses linux (write c acc))
     (bounds (stack 1696) (steps 2251799813685248))
@@ -749,9 +783,8 @@
       (when (and (== (len s) 8) (equal (window s 0 7) "syscall"))
         (account-syscall c acc id (next c node) repeat))
       (return unit))
-    (when (!= (kind c target) Tok.Fn) (return unit))
-    (when (and (nonzero-word c.tags) (nonzero-word (at c.flow target)))
-      (charge-tags c acc target repeat))
+    (when (not (kind-is c target Tok.Fn)) (return unit))
+    (when (has-tags c target) (charge-tags c acc target repeat))
     (when (== target acc.fn-id)
       (when (>= (next-index id) (next c node)) (reject c id Limit.Rank))
       (recursive-cost c acc id repeat)
@@ -765,17 +798,43 @@
     (when (nonzero-word (len c.charges))
       (set! (at c.charges node) (call-charge target repeat charge.lo charge.hi))))
 
+  (fn initial-cost
+    ((row (ref FunctionCost)) (limit u64) (allocated u64) (ticks u64) (depth u64)) unit
+    (uses (write row))
+    (bounds (stack 24) (steps 21))
+    (spec
+      (ensures
+        (== row.budget (old limit))
+        (== row.heap-charge (old allocated))
+        (== row.steps-charge (old ticks))
+        (== row.inferred-heap (old allocated))
+        (== row.inferred-steps (old ticks))
+        (== row.depth (old depth))))
+
+    (set! row.budget limit)
+    (set! row.heap-charge allocated)
+    (set! row.steps-charge ticks)
+    (set! row.inferred-heap allocated)
+    (set! row.inferred-steps ticks)
+    (set! row.depth depth)
+    (return unit))
+
+  (fn adjust-cost ((row (ref FunctionCost)) (space u64) (work u64)) unit
+    (uses (write row))
+    (bounds (stack 24) (steps 9))
+    (spec
+      (ensures (== row.inferred-heap (old space)) (== row.inferred-steps (old work))))
+
+    (set! row.inferred-heap space)
+    (set! row.inferred-steps work)
+    (return unit))
+
   (fn record-cost ((c (ref Driver)) (acc (ref Account)) (budget u64)) unit
     (uses linux (write c) (read acc))
     (bounds (stack 1072) (steps 1125899906842624))
 
     (let result-row (ref (at c.costs acc.fn-id)))
-    (set! result-row.budget budget)
-    (set! result-row.heap-charge acc.allocated)
-    (set! result-row.steps-charge acc.ticks)
-    (set! result-row.inferred-heap acc.allocated)
-    (set! result-row.inferred-steps acc.ticks)
-    (set! result-row.depth acc.depth)
+    (initial-cost result-row budget acc.allocated acc.ticks acc.depth)
     (let (mut max-heap) 0)
     (let (mut max-steps) 0)
     (let stop (u64 (next c acc.fn-id)))
@@ -785,7 +844,8 @@
       (invariant (>= i start))
       (let charge (ref (at c.charges i)))
       (when (and (nonzero-word charge.target) (nonzero-word charge.repeat))
-        (let heap (* charge.heap-charge charge.repeat))
+        (let callee (ref (at c.costs charge.target)))
+        (let (mut heap) (* charge.heap-charge charge.repeat))
         (let steps (* charge.steps-charge charge.repeat))
         (when (> heap max-heap)
           (set! result-row.heap-site i)
@@ -795,24 +855,18 @@
           (set! max-steps steps))
         (when
           (or
-            (> (at c.costs charge.target inferred-heap) charge.heap-charge)
-            (> (at c.costs charge.target inferred-steps) charge.steps-charge))
+            (> callee.inferred-heap charge.heap-charge)
+            (> callee.inferred-steps charge.steps-charge))
           (reject c i Limit.Cycle))
-        (let spare-heap
-          (*
-            (- charge.heap-charge (at c.costs charge.target inferred-heap))
-            charge.repeat))
+        (set! heap (* (- charge.heap-charge callee.inferred-heap) charge.repeat))
         (let spare-steps
-          (*
-            (- charge.steps-charge (at c.costs charge.target inferred-steps))
-            charge.repeat))
-        (when (not (fits-cost 0 spare-heap acc.depth result-row.inferred-heap))
+          (* (- charge.steps-charge callee.inferred-steps) charge.repeat))
+        (when (not (fits-cost 0 heap acc.depth result-row.inferred-heap))
           (reject c i Limit.Heap))
         (when (not (fits-cost 0 spare-steps acc.depth result-row.inferred-steps))
           (reject c i Limit.Steps))
-        (set! result-row.inferred-heap
-          (- result-row.inferred-heap (* spare-heap acc.depth)))
-        (set! result-row.inferred-steps
+        (adjust-cost result-row
+          (- result-row.inferred-heap (* heap acc.depth))
           (- result-row.inferred-steps (* spare-steps acc.depth))))))
 
   (fn pop-loops ((c (ref Driver)) (acc (ref Account)) (i u64) (repeat u64)) u64
@@ -899,6 +953,16 @@
 
     (return (ProofSpan space work 0 0)))
 
+  (fn use-limits ((acc (ref Account)) (space u64) (work u64)) unit
+    (uses (write acc))
+    (bounds (stack 24) (steps 9))
+    (spec
+      (ensures (== acc.space (old space)) (== acc.work (old work))))
+
+    (set! acc.space space)
+    (set! acc.work work)
+    (return unit))
+
   (fn account-fn ((c (ref Driver)) (d u64)) bool
     (uses linux (write c))
     (bounds (stack 1960) (steps 72057594037927936))
@@ -908,8 +972,7 @@
     (let inferred
       (or (zero-word budget) (nonzero-word (& (at c.nodes d flat) 0x40000000))))
     (when (not inferred)
-      (set! acc.space (budget-heap c budget))
-      (set! acc.work (number c (- (next c budget) 1))))
+      (use-limits (ref acc) (budget-heap c budget) (number c (- (next c budget) 1))))
     (let (mut repeat) 1)
     (let (mut i) (last-child c d))
     (let stop (u64 (next c d)))
@@ -921,12 +984,7 @@
         (set! repeat (pop-loops c (ref acc) i repeat))
         (let k (kind c i))
         (charge-cost c (ref acc) 0 1 repeat)
-        (when
-          (or
-            (== k Tok.Escape)
-            (and
-              (== k Tok.Return)
-              (and (nonzero-word c.tags) (nonzero-word (at c.flow d)))))
+        (when (or (== k Tok.Escape) (and (== k Tok.Return) (has-tags c d)))
           (charge-cost c (ref acc) 0 1 repeat))
         (if (in-pair k Tok.While Tok.For)
           (body
@@ -963,7 +1021,7 @@
     (assert (<= passes 4097))
     (for pass 0 passes
       (invariant (<= pass c.globals) (<= pass passes))
-      (let (mut progress) (type bool))
+      (let (mut progress) false)
       (let (mut pending) 0)
       (for j 0 count
         (invariant (< pass passes) (<= j c.globals) (<= j count))
@@ -1020,8 +1078,10 @@
   (fn contract-field ((c (ref Driver)) (id u64) (d u64) (key u64)) u64
     (uses (read c))
     (bounds (stack 968) (steps 1125899906842624))
+    (spec
+      (ensures (implies (!= result 0) (!= d 0))))
 
-    (when (zero-word d) (return 0))
+    (when (== d 0) (return 0))
     (representation c id (+ 256 d))
     (let field (field-node c d key))
     (when (== field (next c d)) (return 0))
@@ -1147,7 +1207,7 @@
         (set! c.inferred true))
       (when function (contract-access c d))
       (when (== k Tok.Effect) (check-operations c d))
-      (when (or (== k Tok.Struct) (in-pair k Tok.Enum Tok.Type)) (positive c d)))
+      (when (in-triple k Tok.Struct Tok.Enum Tok.Type) (positive c d)))
 
     (for reset 0 declarations
       (invariant (<= reset declarations))
