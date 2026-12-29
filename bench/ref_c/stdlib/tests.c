@@ -56,6 +56,8 @@
 #include "objectkeys.h"
 #include "argviews.h"
 #include "clocksteps.h"
+#include "fusedmaps.h"
+#include "hexfields.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1102,6 +1104,20 @@ static void clocksteps_cases(void) {
           "clock saturation");
 }
 
+static void fusedmaps_cases(void) {
+    check(fusedmaps_sample(1, 0, 7, 1) == UINT64_C(0x0),
+          "sparse filter");
+    check(fusedmaps_sample(1, 255, 129, 256) == UINT64_C(0x9dff89f3873534eb),
+          "all elements selected");
+}
+
+static void hexfields_cases(void) {
+    check(hexfields_sample(1, 0, 1, 0) == UINT64_C(0x654d2692a8098db9),
+          "no prior field");
+    check(hexfields_sample(1, 95, 17, 103) == UINT64_C(0x7dc1e17f478e014e),
+          "invalid field after valid prefixes");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1175,4 +1191,6 @@ void test_kernels(void) {
     objectkeys_cases();
     argviews_cases();
     clocksteps_cases();
+    fusedmaps_cases();
+    hexfields_cases();
 }
