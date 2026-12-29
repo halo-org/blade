@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 817 workloads in both Blade Dev and Release,
+The first command checks 849 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -103,6 +103,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [pointers](pointers.blade) | DNS suffix expansion across the offset high byte, 16-hop limit and 255-byte name ceiling |
 | [backrefs](backrefs.blade) | Consecutive LZ77 matches, overlapping suffixes, two-byte distances and short or malformed blocks |
 | [continuations](continuations.blade) | Partial client and server WebSocket writes, interleaved pings and binary message reassembly |
+| [scalarwalk](scalarwalk.blade) | UTF-8 scalar probes at every offset and prefix around overlong sequences, surrogate limits and the last code point |
+| [recode](recode.blade) | Hex and Base64 digit corruption, discarded bits, length errors and destination clearing |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -325,6 +327,15 @@ Each port operation drives a local Mux sender without incoming credit.
 It retries short data and close frames and attempts to send after a
 half-close or reset. Both drivers check the status, byte count and full
 output buffer for every frame.
+
+Each scalar cut scans every offset, including the end of the prefix. The
+checksum includes the input bytes, decoded values, widths and whole-prefix
+count. The C reference derives widths by counting leading one bits.
+
+Each recoding starts with an exact encode. A missing digit leaves the
+destination unchanged. Invalid symbols or padding bits clear only the
+requested output range. The checksum includes the supplied text and the
+entire 64-byte destination.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
