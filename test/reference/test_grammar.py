@@ -642,12 +642,47 @@ def place_forms():
     yield from continuations(sites, layers, leaves)
 
 
+def step_forms():
+    # An item can end a loop or a case, precede another step, or close a
+    # body that supplies one expression. The first offending token still
+    # belongs to the marked item, not to the enclosing sequence.
+    sites = (function('FOCUS n'), function('(let y (body FOCUS n)) y'),
+             function('(match n (case (or A B) FOCUS n) (case _ 1))'),
+             function('(match n (case A 0) (case (Some x) FOCUS))'),
+             function('(if true (body FOCUS n) n)'),
+             function('(fn aux ((x u8)) (body FOCUS x)) n'),
+             function('(handle x (with E (op get () u64 FOCUS n) (op next () u64 n)))'),
+             function('(handle x (with E (state s) (op put ((v T)) unit FOCUS)))'),
+             function('(for j 0 n (invariant true) (decreases n) FOCUS n) n'),
+             function('(while true (invariant true) FOCUS) n'))
+    layers = ('(when true FOCUS unit)', '(for i 0 1 FOCUS)', '(while false FOCUS unit)')
+    leaves = ('(return (f n)~)', '(set! (at rows n field) (get n)~)',
+              '(assert (not (empty n))~)', '(let ((mut x) y) (split n)~)')
+    yield from continuations(sites, layers, leaves)
+
+    # Resume from a nested type into either a value or a close. Lambda
+    # and handler parameter lists can instead continue at another binder.
+    sites = (module('(const table FOCUS (comptime (build 0)))'),
+             module('(type Buffer FOCUS) (type Alias Buffer)'),
+             function('(let (mut y) (type FOCUS)) y'),
+             function('(let y (type FOCUS (read n))) y'),
+             function('(fn ((x FOCUS) (y U)) (f x y)) n'),
+             function('(fn rec ((x T) (op FOCUS)) (spec (ensures true)) x) n'),
+             function('(handle x (with E (op get ((a FOCUS) (b T)) T a)))'),
+             function('(handle x (with E (op set ((v T)) FOCUS (escape v))))'))
+    layers = ('(array FOCUS 3)', '(slice FOCUS)', '(array FOCUS 0x80)')
+    leaves = ('(mut-slice T~)', '(array (ref io.Cell) 5~)',
+              '(slice (array u8 8)~)', '(mut-ref Buffer~)')
+    yield from continuations(sites, layers, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
     seen = set()
     accepted = refused = 0
-    for left, child, suffix in chain(resumed_forms(), contextual_forms(), place_forms()):
+    for left, child, suffix in chain(resumed_forms(), contextual_forms(),
+                                     place_forms(), step_forms()):
         prefix = left + child
         opener = len(tokens(left))
         resume = len(tokens(prefix))
@@ -693,7 +728,7 @@ def recovery_boundaries(cli, grammars):
                 refused += 1
             else:
                 accepted += 1
-    assert accepted == 384 + 256 + 32 + 256 + 256 + 64 + 256 + 128
+    assert accepted == 384 + 256 + 32 + 256 + 256 + 64 + 256 + 128 + 320 + 256
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
