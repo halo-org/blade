@@ -301,5 +301,7 @@ int main(void) {
     bench_livekeys();
     bench_bytestuff();
     bench_pathstack();
+    bench_wraplines();
+    bench_schedslots();
     return fflush(stdout) != 0;
 }

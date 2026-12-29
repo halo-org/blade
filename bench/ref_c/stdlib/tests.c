@@ -76,6 +76,8 @@
 #include "livekeys.h"
 #include "bytestuff.h"
 #include "pathstack.h"
+#include "wraplines.h"
+#include "schedslots.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1262,6 +1264,20 @@ static void pathstack_cases(void) {
           "retained names and escapes between parents");
 }
 
+static void wraplines_cases(void) {
+    check(wraplines_sample(1, 7, 14, 20) == UINT64_C(0xc1f5a6024938235b),
+          "full line with one padding character");
+    check(wraplines_sample(1, 63, 115, 8) == UINT64_C(0xb1e73e4020b51e35),
+          "short last line with two padding characters");
+}
+
+static void schedslots_cases(void) {
+    check(schedslots_sample(1, 0, 1, 1) == UINT64_C(0x8278d9dc318567),
+          "every idle tick is a possible start");
+    check(schedslots_sample(1, 63, 13, 13) == UINT64_C(0x2ec4301b4a862f3),
+          "no shared interval long enough");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1355,4 +1371,6 @@ void test_kernels(void) {
     livekeys_cases();
     bytestuff_cases();
     pathstack_cases();
+    wraplines_cases();
+    schedslots_cases();
 }
