@@ -412,5 +412,25 @@ int main(int argc, char **argv) {
                   "string after comment");
         }
     }
+    /* Show a quoted opener before each descent and a quoted close
+       on the way back. None of the strings need separating spaces. */
+    for (unsigned depth = 1; depth <= 16; ++depth) {
+        size_t start = size - 8 * depth - 2;
+        memset(source + size - 1024, '\n', 1024);
+        for (unsigned i = 0; i < depth; ++i) {
+            memcpy(source + start + 4 * i, "(\"(\"", 4);
+            memcpy(source + size - 4 * (i + 1), "\")\")", 4);
+        }
+        memcpy(source + start + 4 * depth, "\"\"", 2);
+        exercise(1024);
+        check(used == 3 * depth + 1 && ast[1].end == size, "quoted descent");
+        for (unsigned i = 0; i < depth; ++i) {
+            unsigned left = 2 * i + 2, right = used - i;
+            check(ast[left - 1].first == left && ast[left].next == left + 1, "quoted opener");
+            check(ast[left + 1].next == right && !ast[right].next, "quoted close");
+            check(ast[left].end == ast[left + 1].start && ast[left + 1].end == ast[right].start,
+                  "adjacent quoted spans");
+        }
+    }
     finish_cases();
 }

@@ -250,5 +250,18 @@ int main(int argc, char **argv) {
         }
         compare_range(34);
     }
+    /* Both median samplers see the true median at width 35. Reverse
+       mirrored pairs independently to vary which elements need to
+       cross the partition without changing the pivot or either rank. */
+    for (unsigned word = 0; word < 131072; ++word) {
+        data[18] = pivot;
+        for (unsigned i = 0; i < 17; ++i) {
+            uint64_t distance = i + 1;
+            unsigned swap = (word >> i) & 1;
+            data[1 + i] = swap ? pivot + distance : pivot - distance;
+            data[35 - i] = swap ? pivot - distance : pivot + distance;
+        }
+        compare_range(35);
+    }
     finish_cases();
 }

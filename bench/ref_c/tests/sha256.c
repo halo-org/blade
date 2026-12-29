@@ -207,5 +207,14 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < 10 * 64; ++i) input[i] = i % 2 ? 0 : ' ' + (i / 2) % 95;
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 512; n < 576; ++n) message(input + offset, n);
+    /* Treat UTF-8 as bytes. Start and stop both inside and between
+       three-byte characters, without replacing partial sequences. */
+    for (unsigned i = 0; i < 240; ++i) {
+        input[3 * i] = 0xe4;
+        input[3 * i + 1] = 0xb8;
+        input[3 * i + 2] = 0x80 + i % 64;
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 576; n < 640; ++n) message(input + offset, n);
     finish_cases();
 }

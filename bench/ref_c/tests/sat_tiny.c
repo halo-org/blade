@@ -464,6 +464,31 @@ static void sliding(clause *f) {
     }
 }
 
+/* Three triples cover the faces (0,1,2), (0,2,last) and (1,2,last).
+   Compare their shared bits directly before checking the complete
+   assignment returned for each compatible set of rows. */
+static void corners(clause *f) {
+    for (int word = 0; word < 512; ++word) {
+        int a = word & 7, b = (word >> 3) & 7, c = word >> 6;
+        int n = 0;
+        for (int mask = 0; mask < 8; ++mask) {
+            if (mask != a) f[n++] = forbid(mask, 2);
+            clause face = forbid(mask, variables - 1);
+            face.lit[1] += 2;
+            if (mask != b) f[n++] = face;
+            face.lit[0] += 2;
+            if (mask != c) f[n++] = face;
+        }
+        int possible = (a & 1) == (b & 1) && a / 2 == c % 4 && b / 2 == c / 2;
+        exercise(f, n, possible);
+        if (possible) {
+            const int *v = states[0].value;
+            check(v[0] + 2 * v[1] + 4 * v[2] == a && v[variables - 1] == b / 4,
+                  "shared faces");
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -518,5 +543,6 @@ int main(int argc, char **argv) {
     parity(f);
     shifted(f);
     sliding(f);
+    corners(f);
     finish_cases();
 }

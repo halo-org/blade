@@ -421,6 +421,24 @@ static void factors(uint32_t x, uint32_t y, uint32_t z) {
     returns((d * d - (uint64_t)z * z) ^ z, lines / 10);
 }
 
+/* Read the same mask before and after multiplying it in place.
+   Both products must use the original third operand. */
+static void masked_products(uint32_t x, uint32_t mask, uint32_t z) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 8; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 1 + i / 7 % 6) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmov r%u %u\nxor r0 r%u\n"
+                         "mul r0 r%u\nmul r%u r%u\nxor r0 r%u\nret\n",
+                         x, a, mask, b, z, a, b, a, b, a);
+        check(n > 0 && (size_t)n < sizeof source - pos, "masked IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + 2 * 4 + 2 * 3 + 1;
+    }
+    exercise(want);
+    returns(((uint64_t)(x ^ mask) * z) ^ ((uint64_t)mask * z), lines / 8);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -541,5 +559,9 @@ int main(int argc, char **argv) {
     factors(1, UINT32_MAX, 65537);
     factors(UINT32_MAX, 0, INT32_MAX);
     factors(UINT32_C(1) << 31, 65535, UINT32_MAX);
+    masked_products(0, UINT32_MAX, 7);
+    masked_products(UINT32_MAX, UINT32_MAX, UINT32_MAX);
+    masked_products(65537, 1, UINT32_MAX);
+    masked_products(UINT32_MAX, INT32_MAX, UINT32_C(1) << 31);
     finish_cases();
 }

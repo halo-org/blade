@@ -449,6 +449,32 @@ static void twins(unsigned n, unsigned phase) {
     finish_trace();
 }
 
+/* Replace the outermost keys of a contiguous middle band with
+   keys at the opposite end of the domain. Empty the middle while
+   keeping the population fixed, then drain the new bands inward. */
+static void scatter(unsigned n, unsigned phase) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t base = (UINT32_C(1) << 31) - n / 2;
+    for (unsigned i = 0; i < n; ++i) command(add, base + i, 0);
+    for (unsigned i = 0; i < n; ++i) {
+        int left = (i + phase) % 2;
+        uint32_t key = base + (left ? i / 2 : n - 1 - i / 2);
+        uint32_t dest = left ? UINT32_MAX - i / 2 : i / 2 + 1;
+        command(drop, key, key);
+        command(add, dest, 0);
+        command(probe, key, 0);
+        command(probe, dest, dest);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT64_C(1) << 32, 1, &height) == n, "scattered bands");
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t key = (i + phase) % 2 ? UINT32_MAX - i / 2 : i / 2 + 1;
+        command(drop, key, key);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -521,6 +547,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         twins(domains[i], 0);
         twins(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        scatter(domains[i], 0);
+        scatter(domains[i], 1);
     }
     finish_cases();
 }
