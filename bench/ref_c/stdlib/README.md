@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 913 workloads in both Blade Dev and Release,
+The first command checks 945 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -109,6 +109,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [refills](refills.blade) | Multiword bitmap release strides, repeated releases, out-of-range bits and refilling the lowest free slot |
 | [duplex](duplex.blade) | Bidirectional Mux credit, split frames, half-close and reset from either endpoint |
 | [requests](requests.blade) | HTTP/1.1 request writing and segmented reads with fixed-length and chunked bodies |
+| [mapkeys](mapkeys.blade) | CBOR map order on split byte-string keys, duplicate keys and width transitions |
+| [resends](resends.blade) | Partial echo frames, deferred headers, zero-byte sends, EOF, excessive acknowledgements and reset |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -358,6 +360,17 @@ Request rows encode a POST with one Host header and one framing header.
 The byte limit per read ranges from 1 to 37. The C reference splits each
 header line and body separately to predict event kinds and consumed
 lengths.
+
+Each CBOR map has two byte-string keys and two Boolean values. The reader
+gets a prefix followed by the whole map. The C reference predicts item
+boundaries from the schema and compares the encoded keys. The checksum
+covers the wire bytes, cursor positions, depth, item fields and status,
+including repeated errors after an invalid key.
+
+Each echo operation starts a partial write and offers a second header
+before the first frame drains. The C reference predicts the read and
+write ranges from the two frame lengths. EOF permits a final write.
+Reset and malformed acknowledgements stop progress immediately.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
