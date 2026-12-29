@@ -21,8 +21,16 @@ for src in bench/std/*.blade; do
         "$bin/blade1" verify "$d/$tier"
         "$bin/blade_rel" verify "$d/$tier"
         echo "[${name%.blade}]" >>"$d/$tier.out"
-        "$d/$tier" --check >>"$d/$tier.out"
+        if ! "$d/$tier" --check >"$d/$tier.rows"; then
+            echo "$name failed in $tier mode" >&2
+            exit 1
+        fi
+        cat "$d/$tier.rows" >>"$d/$tier.out"
     done
+    if ! cmp "$d/dev.rows" "$d/release.rows"; then
+        echo "Dev and Release checksums differ for $name" >&2
+        exit 1
+    fi
 done
 cmp bench/std/checksums "$d/dev.out"
 cmp bench/std/checksums "$d/release.out"
