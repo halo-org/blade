@@ -209,18 +209,39 @@ def check_diagnostics(compilers, work):
     # formatted output. Refusing a file must not leave an executable behind.
     path = work / 'bad input.blade'
     out = work / 'refused'
-    prefix = b'(module Bad (export main) (import)\r\n  (fn main () u64\r\n    (return '
-    for value, code, offset in [(b'123q', 3, 3), (b'unknown', 12, 0), (b'false', 21, 0)]:
+    cases = ((b'123q', 3, 3), (b'unknown', 12, 0), (b'false', 21, 0))
+
+    def check(prefix, value, code, delta):
         path.write_bytes(prefix + value + b')))\n')
-        where = f'{path}:3:{len(prefix.splitlines()[-1]) + 1 + offset}'.encode()
-        errors = []
+        line = prefix.count(b'\n') + 1
+        column = len(prefix) + delta - prefix.rfind(b'\n')
+        where = f'  --> {path}:{line}:{column}'.encode()
+        errors = set()
         for exe in compilers:
             p = checked(exe, 'build', path, '-o', out, status=code, error=None)
             assert not p.stdout and not out.exists()
             assert p.stderr.startswith(f'error[E{code:03}]:'.encode()), p.stderr
-            assert p.stderr.splitlines()[1].strip() == b'--> ' + where, p.stderr
-            errors.append(p.stderr)
-        assert len(set(errors)) == 1
+            assert p.stderr.splitlines()[1] == where, p.stderr[:200]
+            errors.add(p.stderr)
+        assert len(errors) == 1
+
+    head = b'(module Bad (export main) (import)\r\n  (fn main () u64'
+    tail = b'    (return '
+    for case in cases:
+        check(head + b'\r\n' + tail, *case)
+
+    # Move the failing byte over a page, alternating long and short columns.
+    count = 0
+    for offset in (4095, 4096, 4097, 8191, 8192, 8193):
+        for value, code, delta in cases:
+            for gap in (b' ', b'\r\n'):
+                start = head + b'\n'
+                spaces = offset - len(start + gap + tail) - delta
+                prefix = start + b' ' * spaces + gap + tail
+                assert len(prefix) + delta == offset
+                check(prefix, value, code, delta)
+                count += 1
+    print(f'native_cli_page_diagnostics={count}')
 
 
 def check_chain(compilers, library):
