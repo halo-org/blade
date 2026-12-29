@@ -60,6 +60,8 @@
 #include "hexfields.h"
 #include "utfstrides.h"
 #include "configout.h"
+#include "byteorder.h"
+#include "signedcuts.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1134,6 +1136,20 @@ static void configout_cases(void) {
           "maximum section name");
 }
 
+static void byteorder_cases(void) {
+    check(byteorder_sample(1, 0, 7, 0) == UINT64_C(0xc8bca6366577571),
+          "matching binary spans");
+    check(byteorder_sample(1, 127, 127, 128) == UINT64_C(0xe31a2fb9e5ed7013),
+          "leading high bit difference");
+}
+
+static void signedcuts_cases(void) {
+    check(signedcuts_sample(1, 8, 19, 1) == UINT64_C(0xff2c039bc19379d6),
+          "minimum signed decimal");
+    check(signedcuts_sample(1, 7, 20, 3) == UINT64_C(0x58052d91cc2cd131),
+          "leading plus sign");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1211,4 +1227,6 @@ void test_kernels(void) {
     hexfields_cases();
     utfstrides_cases();
     configout_cases();
+    byteorder_cases();
+    signedcuts_cases();
 }

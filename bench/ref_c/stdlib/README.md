@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,585 workloads in both Blade Dev and Release,
+The first command checks 1,617 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -151,6 +151,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [hexfields](hexfields.blade) | Optional hexadecimal fields at every prefix with mixed case, invalid bytes, excess width and fallback to the last valid value |
 | [utfstrides](utfstrides.blade) | UTF-8 scalar counts across repeated ASCII runs with one- to four-byte separators, partial tails and a damaged final byte |
 | [configout](configout.blade) | Configuration rewrites with scoped booleans, padded numbers and quoted strings in short and exact output windows |
+| [byteorder](byteorder.blade) | Exact binary differences, embedded zero bytes and prefix and suffix matches after moving a single changed byte |
+| [signedcuts](signedcuts.blade) | Signed decimal prefixes at the 19-digit limit, negative zero, invalid signs and short formatting windows |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -586,6 +588,17 @@ another control byte, a quote or a backslash. The first attempts to
 write the key and value allow space for the token but not its separator.
 The checksum covers the whole output after these attempts and after the
 object closes. A close between the key and its value must fail.
+
+Each binary comparison uses two copies of the same bytes, including an
+interior zero. One copy has a byte selected by the iteration number and
+XORed with a mask. For each cut the checksum includes the exact signed
+difference in both length orders, not just the ordering of the strings.
+
+The decimal reader tries each prefix of a field with up to 20 digits.
+The last digit varies to cover both sides of the signed 64-bit limits.
+Each accepted value is printed with one byte too little and then with
+exactly enough room. The checksum includes the entire destination and
+both guards after each attempt.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
