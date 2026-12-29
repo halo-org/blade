@@ -4,6 +4,11 @@
     classify stable-counter-limit)
   (import DirectContext Lex X64 Check)
 
+  (fn either ((n u64) (a u64) (b u64)) bool
+    (bounds (stack 16) (steps 9))
+
+    (return (or (== n a) (== n b))))
+
   (fn aggregate-value ((t u64)) bool
     (bounds (stack 40) (steps 128))
     (spec
@@ -16,7 +21,7 @@
     (bounds (stack 64) (steps 128))
 
     (let k (kind c i))
-    (when (or (== k 35) (== k 25)) (return (next c i)))
+    (when (or (== k Tok.Invariant) (== k Tok.Decreases)) (return (next c i)))
     (return (+ i 1)))
 
   (fn forwards ((c (ref Driver)) (d u64) (arg u64) (end u64)) bool
@@ -49,11 +54,12 @@
     (let end (next c id))
     (when (>= a end) (return 0))
     (let b (next c a))
-    (when (or (>= b end) (!= (next c b) end)) (return 0))
     (when
       (or
-        (and (!= (kind c a) Tok.Name) (!= (kind c a) Tok.At))
-        (and (!= (kind c b) Tok.Name) (!= (kind c b) Tok.At)))
+        (>= b end)
+        (!= (next c b) end)
+        (not (either (kind c a) Tok.Name Tok.At))
+        (not (either (kind c b) Tok.Name Tok.At)))
       (return 0))
     (let d (find-decl c id))
     (when (or (== d 0) (!= (kind c d) Tok.Fn)) (return 0))
@@ -98,7 +104,7 @@
         (set! (at rank (at c.locals param key)) 0x10000000)))
     (for i body-id (- end 1)
       (let before (kind c i))
-      (when (or (== before Tok.For) (== before Tok.Let) (== before Tok.Var))
+      (when (or (either before Tok.Let Tok.Var) (== before Tok.For))
         (set! (at rank (at c.symbol (+ i 1))) 0x10000000)))
 
     (let (mut limit) 9)
@@ -141,17 +147,17 @@
           (set! leaf false)))
       (when
         (and
-          (or (== k Tok.Shr) (== k Tok.Div))
+          (either k Tok.Shr Tok.Div)
           (or (== (kind c (- i 1)) Tok.Head) (== (kind c (- i 2)) Tok.At)))
         (set! min-uses 0))
       (when forwarding
-        (when (or (== k Tok.Head) (== k 23))
-          (let name (+ i (u64 (== k 23))))
+        (when (either k Tok.Head Tok.Call)
+          (let name (+ i (u64 (== k Tok.Call))))
           (when (and (same c name (+ d 1)) (forwards c d (+ name 1) (next c i)))
             (set! shared true)))
         (when
           (and
-            (or (== k 51) (== k 48))
+            (either k Tok.Set Tok.Ref)
             (== (kind c (+ i 1)) Tok.Name)
             (!= (find-slot c (+ i 1)) 0))
           (set! forwarding false)))
@@ -161,7 +167,7 @@
         (let projected
           (and
             (<= (at rank key) 0x10000000)
-            (not (or (== before Tok.For) (== before Tok.Let) (== before Tok.Var)))
+            (not (or (either before Tok.Let Tok.Var) (== before Tok.For)))
             (!= (dotted-parts c i true) 0)))
         (let (mut score) (at rank key))
         (when
@@ -174,12 +180,10 @@
           (set! score (+ score 2)))
         (when (and leaf (== (kind c (- i 2)) Tok.For) (== score 0x10000000))
           (set! score (+ score 1)))
-        (when (== before 48) (set! score (| score 0x20000000)))
+        (when (== before Tok.Ref) (set! score (| score 0x20000000)))
         (when (not projected) (set! (at rank key) (+ score 1))))
       (if
-        (and byte-load
-          (or (== k Tok.And) (== k Tok.Or))
-          (classify c i (+ i 2) classification))
+        (and byte-load (either k Tok.And Tok.Or) (classify c i (+ i 2) classification))
         (body
           (set! key (at c.symbol (+ i 2)))
           (set! (at rank key) (+ (at rank key) 1))
@@ -232,7 +236,7 @@
           (and leaf
             (== before Tok.For)
             (== (kind c (+ i 1)) Tok.Integer)
-            (or (== (kind c (+ i 2)) Tok.Len) (== (kind c (+ i 2)) Tok.Name)) ordinary)
+            (either (kind c (+ i 2)) Tok.Len Tok.Name) ordinary)
           (set! score (+ score 3)))
         (when
           (and
@@ -396,16 +400,16 @@
       (let (mut stmt) (+ scope 1))
       (while (<= (next c stmt) id)
         (decreases (- id stmt))
-        (when (or (== (kind c stmt) 38) (== (kind c stmt) 60))
+        (when (either (kind c stmt) Tok.Let Tok.Var)
           (set! defined (| defined (volatile-bit c (+ stmt 1)))))
         (set! stmt (next c stmt)))
 
       (let end (next c stmt))
       (let k (kind c stmt))
       (set! live (| live (referenced c end (next c scope))))
-      (when (and (!= (at c.pc (+ d 2)) 0) (or (!= id stmt) (== k 23)))
+      (when (and (!= (at c.pc (+ d 2)) 0) (or (!= id stmt) (== k Tok.Call)))
         (set! live (& live (^ 0xffffffffffffffff (overwritten c end (next c scope))))))
-      (when (or (== k Tok.For) (== k Tok.While))
+      (when (either k Tok.For Tok.While)
         (when (== k Tok.For)
           (let iter (volatile-bit c (+ stmt 1)))
           (set! live (| live iter))
@@ -495,7 +499,7 @@
           (== result (<< (scalar-home c stop (local-type c stop)) 32)))))
 
     (let t (local-type c stop))
-    (when (and (!= t ValueType.U32) (!= t ValueType.U64)) (return 0))
+    (when (not (either t ValueType.U32 ValueType.U64)) (return 0))
     (let r (scalar-home c stop t))
     (when
       (or
@@ -513,12 +517,7 @@
       (let k (kind c i))
       (when
         (and
-          (or
-            (== k Tok.Set)
-            (== k Tok.Let)
-            (== k Tok.Var)
-            (== k Tok.For)
-            (== k Tok.Ref))
+          (or (either k Tok.Set Tok.Let) (either k Tok.Var Tok.For) (== k Tok.Ref))
           (same c (+ i 1) stop))
         (return 0)))
 
@@ -558,7 +557,7 @@
     (for i (+ d 3) (next c d)
       (when (and (!= i id) (== key (at c.symbol i)))
         (let k (kind c (- i 1)))
-        (when (or (< i (after-second c d)) (== k Tok.For) (== k 38) (== k 60))
+        (when (or (< i (after-second c d)) (either k Tok.Let Tok.Var) (== k Tok.For))
           (return 0))))
 
     (for r 8 12
@@ -577,9 +576,9 @@
       (ensures (implies result (<= (at bits-out 1) 1))))
 
     (let op (kind c id))
-    (when (and (!= op 15) (!= op 44)) (return false))
+    (when (not (either op Tok.And Tok.Or)) (return false))
     (let all-ones 0xffffffffffffffff)
-    (let (mut outside) (== op 15))
+    (let (mut outside) (== op Tok.And))
     (let (mut mask) (* all-ones (u64 outside)))
     (let (mut pos) id)
     (let end (next c id))
@@ -589,17 +588,21 @@
       (let k (kind c pos))
       (when (not (comparison k)) (return false))
       (let name (+ pos 1))
-      (when (or (!= (kind c name) Tok.Name) (not (same c name ch))) (return false))
-      (when (!= (kind c (+ pos 2)) Tok.Integer) (return false))
+      (when
+        (or
+          (!= (kind c name) Tok.Name)
+          (not (same c name ch))
+          (!= (kind c (+ pos 2)) Tok.Integer))
+        (return false))
       (let n (number c (+ pos 2)))
       (when (>= n 64) (return false))
       (let bit (<< (u64 1) n))
       (let (mut bits) bit)
-      (when (or (== k 7) (== k 12)) (set! bits (- bit 1)))
-      (when (or (== k 9) (== k 11)) (set! bits (| bit (- bit 1))))
-      (let high (or (== k 0) (== k 11) (== k 12)))
+      (when (either k Tok.Lt Tok.Ge) (set! bits (- bit 1)))
+      (when (either k Tok.Le Tok.Gt) (set! bits (| bit (- bit 1))))
+      (let high (or (either k Tok.Gt Tok.Ge) (== k Tok.Ne)))
       (when high (set! bits (^ bits all-ones)))
-      (if (== op 15)
+      (if (== op Tok.And)
         (body
           (set! mask (& mask bits))
           (set! outside (and outside high)))
