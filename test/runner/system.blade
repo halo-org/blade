@@ -297,17 +297,27 @@
     (let replace
       "(let (mut alias) (type Address (Address ip.family key.bits ip.hi ip.lo))) (assert (route-put t (ref alias) (+ 31 i))) (assert (== (route-count t) 6)) (let next (route-lookup t (ref ip))) (assert (== next.value (+ 31 i))) (same (ref next.prefix) (ref key)))) (return 0)))")
     (let run (args setup (args shuffle (args insert (args check replace)))))
-    (for family 0 2
-      (let mapped (== family 1))
-      (let stem (select mapped "::ffff:" ""))
-      (let (mut bits) (Cursor "0 8 9 17 25 32"))
-      (let (mut ips)
-        (Cursor
-          "11.0.0.1 10.127.255.254 10.135.127.255 10.135.200.127 10.135.200.136 10.135.200.135"))
+    (let (mut nets)
+      (Cursor
+        "10.135.200.135 ::ffff:10.135.200.135 2001:db8::81 203.0.113.95 fd00::8000:5"))
+    (let (mut widths)
+      (Cursor
+        "0 8 9 17 25 32 96 104 105 113 121 128 0 32 63 64 65 128 0 1 7 15 23 31 0 1 7 55 95 127"))
+    (let ipv4
+      "11.0.0.1 10.127.255.254 10.135.127.255 10.135.200.127 10.135.200.136 10.135.200.135")
+    (let mid
+      "2001:db9::81 2001:db8:0:2::81 2001:db8:0:1::81 2001:db8::8000:0:0:81 2001:db8::80 2001:db8::81")
+    (let subnet
+      "75.0.113.95 201.0.113.95 203.2.113.95 203.0.115.95 203.0.113.93 203.0.113.95")
+    (let tail
+      "7d00::8000:5 ff00::8000:5 fd00::200:0:0:8000:5 fd00::2:8000:5 fd00::8000:7 fd00::8000:5")
+    (let (mut ips) (Cursor (args (args ipv4 ipv4) (args mid (args subnet tail)))))
+    (for family 0 5
+      (let network (next-item (ref nets)))
+      (let stem (select (== family 1) "::ffff:" ""))
       (let (mut program) (join (window suite 0 start) entry))
       (for i 0 6
-        (let width (+ (decimal (next-item (ref bits))) (select mapped 96 0)))
-        (let key (join stem (join "10.135.200.135/" (digits-of width))))
+        (let key (join network (join "/" (next-item (ref widths)))))
         (let address (join stem (next-item (ref ips))))
         (let values (join (digits-of i) (join "|" (join key (join "|" address)))))
         (let line
@@ -316,7 +326,8 @@
 
       (check-prefixes s p (args program run)))
 
-    (return (* 2 (* 720 12))))
+    (need (== (+ (len nets.data) (len widths.data) (len ips.data)) 0) "routing probes")
+    (return (* 5 (* 720 12))))
 
   (fn fixture-cuts
     ((s (ref Launch)) (p (ref Plan)) (file (slice u8)) (names (slice u8))) unit
@@ -503,6 +514,37 @@
 
     (need (and (== (- p.edges controls) 20) (== (- p.live live) 20480)) "epoll tokens"))
 
+  (fn fragmented-frames ((s (ref Launch)) (p (ref Plan))) unit
+    (uses linux (write s p))
+    (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
+
+    (let file "test/blade/stdlib/async_live.blade")
+    (let src (load file))
+    (let deps (window p.second 0 (find p.second file)))
+    (let live p.live)
+    (let (mut chunks) (Cursor "5 7 15 17 31 33 63 65"))
+    (while (> (len chunks.data) 0)
+      (decreases (len chunks.data))
+      (let n (next-item (ref chunks)))
+      (let part (formatted "(window src off (select (< left $1) left (u64 $1)))" n))
+      (let split-input (changed src "(window src off left)" part))
+      (for side 0 2
+        (let budget (select (== side 0) "1" "64"))
+        (let drive (args "(reactor-drive pair.server s" (join budget ")")))
+        (let data (changed split-input "(reactor-drive pair.server s token)" drive))
+        (store s "@/live" data)
+        (for pass 0 2
+          (let tier (select (== pass 0) "dev" "release"))
+          (let cmd
+            (args (compile-mode tier) (args "--invariants" (join deps "@/live"))))
+          (build-image s cmd "@/fragments")
+          (check-image s p tier "@/fragments" p.probe)
+          (execute s "@/fragments" 0)
+          (require s (== (len s.output) 0) "fragmented frame echo")
+          (set! p.live (+ p.live 1024)))))
+
+    (need (== (- p.live live) 32768) "fragmented frame census"))
+
   (fn rewatch ((s (ref Launch)) (p (ref Plan))) unit
     (uses linux (write s p))
     (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
@@ -602,6 +644,7 @@
     (set! p.controls (+ p.controls 1))
     (need (and (== p.runs 256) (== p.edges 14)) "async replay coverage")
     (watch-tokens s p)
+    (fragmented-frames s p)
     (rewatch s p)
     (fixture-cuts s p "test/blade/stdlib/async_corpus.blade" "requests")
     (metric "async_replays=" p.runs)
@@ -790,6 +833,38 @@
       (and (== (- p.runs positive) 360) (== (- p.edges before) 29310))
       "batch length matrix"))
 
+  (fn mixed-batches ((s (ref Launch)) (p (ref Plan)) (src Source)) unit
+    (uses linux (write s p) (read src))
+    (bounds (stack 524288) (heap 268435456) (steps 18446744073709551615))
+
+    (let base (window src.data 0 (find src.data "  (fn order ")))
+    (let entry
+      "(fn main () u64 (bounds (stack 65536) (steps 1073741824)) (spec (ensures (== result 0))) (let (mut jobs) (type (array UringJob 6))) (let (mut data) (type (array u8 8193)))")
+    (let start
+      "(let (mut accepted) (type u64 0)) (let (mut oversize) (type u64 0)) (for rank 0 15625 (let (mut code) (type u64 rank)) (let (mut polls) (type u64 0)) (let (mut io) (type u64 0)) (let (mut cancels) (type u64 0))")
+    (let decode
+      "(for i 0 6 (let digit (% code 5)) (set! code (/ code 5)) (let bit (<< (u64 1) i)) (when (== digit 1) (set! polls (| polls bit))) (when (== digit 2) (set! cancels (| cancels bit))) (when (>= digit 3) (set! io (| io bit)))")
+    (let ops
+      "(let op (cond (on (== digit 0) UringOp.Nop) (on (== digit 1) UringOp.PollIn) (on (== digit 2) UringOp.Cancel) (on (== digit 3) UringOp.Read) UringOp.Write)) (set! (at jobs i) (UringJob op 0 (window data 0 8192) 0)))")
+    (let model
+      "(let must (<< polls 1)) (let allowed (<< (| polls io) 1)) (let ok (and (== (& must cancels) must) (== (& allowed cancels) cancels))) (assert (== (valid-batch jobs) ok))")
+    (let last
+      "(when ok (set! accepted (+ accepted 1)) (when (!= (& io 32) 0) (set! (at jobs 5 buf) data) (assert (not (valid-batch jobs))) (set! oversize (+ oversize 1))))) (assert (and (== accepted 2457) (== oversize 1296))) (return 0)))")
+    (let body-text (args (args entry start) (args (args decode ops) (args model last))))
+    (store s "@/mixed" (join base body-text))
+    (let (mut modes) (Cursor p.modes))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let tier (next-item (ref modes)))
+      (let cmd (args (compile-mode tier) "--nonfunc --invariants @/mixed"))
+      (build-image s cmd "@/mix")
+      (check-image s p tier "@/mix" 0)
+      (execute s "@/mix" 0)
+      (set! p.runs (+ p.runs 2457))
+      (set! p.edges (+ p.edges (- 15625 2457) 1296)))
+
+    (return unit))
+
   (fn ownership ((s (ref Launch)) (p (ref Plan))) unit
     (uses linux (write s p))
     (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615))
@@ -898,6 +973,7 @@
         (slot-cases s p pure)
         (batch-cases s p pure)
         (batch-widths s p pure)
+        (mixed-batches s p pure)
         (edited-controls s p pure)
         (uring s p)
         (set! key "uring"))
