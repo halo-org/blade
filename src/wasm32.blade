@@ -3584,12 +3584,68 @@
     (while (< p (len b))
       (decreases (- (len b) p))
       (let op (at b p))
-      (when (< op WOp.Call) (return false))
+      (when (< op WOp.Call) (return (== (+ p 1) (len b))))
       (when (and (< (- op WOp.LocalGet) 3) (== slot (operand-byte b p)))
         (return (!= op WOp.LocalGet)))
       (set! p (next-op b p)))
 
     false)
+
+  (fn last-store ((o (ref Buffer)) (start u64) (index u64)) unit
+    (uses (write o))
+    (bounds (stack 360) (steps 2147483648))
+
+    (let b (window o.data start (- o.used start)))
+    (when
+      (or
+        (< (len b) 22)
+        (!= (& (packed-word b 0) 0xffffff) 0x204003)
+        (>= (at b 3) index))
+      (return unit))
+    (let (mut p) 4)
+    (let (mut height) (type u64))
+    (let (mut reads) (type u64))
+    (for j 0 128
+      (invariant (<= j 128))
+      (when (> (+ p 2) (len b)) (return unit))
+      (let op (at b p))
+      (let arg (operand-byte b p))
+      (let bit (<< (u64 1) (& arg 63)))
+      (let q (next-op b p))
+      (when (or (== op WOp.Store32) (== op WOp.Store8))
+        (let tail (+ q 13))
+        (when
+          (or
+            (!= height 1)
+            (> tail (len b))
+            (!= (packed-word b q) (| 0x4100226a01410020 (* 0x1000000000100 index)))
+            (!= (>> (packed-word b (+ q 5)) 32) 0x0b000d49))
+          (return unit))
+        (let last (- (at b (+ q 8)) 1))
+        (when (or (> last 62) (not (replaced b tail (u8 index)))) (return unit))
+        (let (mut i) 4)
+        (while (< i p)
+          (decreases (- p i))
+          (when (and (== (at b i) WOp.LocalGet) (== (operand-byte b i) index))
+            (set! (at b i) WOp.Const32)
+            (set! (at b (+ i 1)) last))
+          (set! i (next-op b i)))
+
+        (set! o.used start)
+        (emit-bytes o (window b 2 (- q 2)))
+        (return (emit-bytes o (window b tail (- (len b) tail)))))
+      (cond
+        (on (or (== op WOp.LocalGet) (== op WOp.Const32))
+          (body
+            (when (== op WOp.LocalGet) (set! reads (| reads bit)))
+            (set! height (+ height 1))))
+        (on (== op WOp.LocalTee)
+          (body
+            (when (or (<= arg index) (!= (& reads bit) 0)) (return unit))))
+        (on (and (>= height 2) (word-binary op)) (body (set! height (- height 1))))
+        (body
+          (return unit)))
+      (set! p q)))
 
   (fn rewrite-caller
     ((c (ref Wasm)) (o (ref Buffer)) (b (slice u8)) (links (slice WLink)) (j u64)) unit
@@ -3704,6 +3760,7 @@
         (invariant (<= i arity))
         (when (!= (& available (<< 1 i)) 0) (set! spare i))))
 
+    (when (not o.error) (last-store o start arity))
     (set! peak (- peak arity))
     (close-section o
       (- start SectionReservation)
@@ -3826,16 +3883,16 @@
       (le o MemoryExport 8)
       (byte o 0))
     (let (mut seen) (type u64))
-    (for j 3 imports
-      (invariant (<= j imports))
-      (let export-name (node-text c j))
+    (for export-id 3 imports
+      (invariant (<= export-id imports) (>= export-id 3))
+      (let export-name (node-text c export-id))
       (let id (lookup-name c true export-name))
-      (require-portable c j
+      (require-portable c export-id
         (and
           (< id function-count)
           (< (at c.procs id results) 2)
           (== (& seen (<< 1 id)) 0)
-          (not (and c.memory (spelled c j "memory")))))
+          (not (and c.memory (spelled c export-id "memory")))))
       (set! seen (| seen (<< 1 id)))
       (emit-immediate o BareLEB (len export-name))
       (emit-bytes o export-name)
