@@ -811,13 +811,12 @@
 
   (const batch-last (slice u8) "@/d @/e @/f @/g")
 
-  (fn batch-output ((s (ref Launch)) (job (slice u8))) Cursor
-    (uses linux (write s) (read job))
+  (fn batch-output ((s (ref Launch)) (job (slice u8)) (last (slice u8))) Cursor
+    (uses linux (write s) (read job last))
     (bounds (stack 98304) (heap 6291456) (steps 18446744073709551615))
 
     (let group (args "@/cell-runner @" job))
-    (return
-      (Cursor (paired-output s (args group batch-first) (args group batch-last)))))
+    (return (Cursor (paired-output s (args group batch-first) (args group last)))))
 
   (fn verify-vectors ((s (ref Launch))) unit
     (uses linux (write s))
@@ -874,7 +873,7 @@
       (save (path s (join lane "/lengths")) (args a (args b c))))
 
     (need (== (len lengths.data) 0) "extra CT record lengths")
-    (let (mut reports) (batch-output s "vectors"))
+    (let (mut reports) (batch-output s "vectors" batch-last))
     (set! lengths.data sizes)
     (let (mut last) (type u64 0))
     (let (mut count) (type u64 0))
@@ -935,7 +934,8 @@
     (let receipt (same source "@/ct_verify_receipt_trace.blade"))
     (let prefix (same source "@/ct_verify_prefix_trace.blade"))
     (let slot (same source "@/ct_verify_slot_trace.blade"))
-    (let extended (or slot prefix receipt parcel archive binding))
+    (let journal (same source "@/ct_verify_journal_trace.blade"))
+    (let extended (or journal slot prefix receipt parcel archive binding))
     (let identity
       (or duet badge roster directory-keys
         (same source "@/ct_verify_identity_trace.blade")))
@@ -975,6 +975,7 @@
       (when badge (replay-answers answers "test/blade/ct/badge.cases" sizes))
       (when parcel (replay-answers answers "test/blade/ct/parcel.cases" sizes))
       (when duet (replay-answers answers "test/blade/ct/duet.cases" sizes))
+      (when journal (replay-answers answers "test/blade/ct/journal.cases" sizes))
       (when slot (replay-answers answers "test/blade/ct/slot.cases" sizes))
       (when prefix (replay-answers answers "test/blade/ct/prefix.cases" sizes))
       (when receipt (replay-answers answers "test/blade/ct/receipt.cases" sizes))
@@ -1007,16 +1008,17 @@
     (uses linux (write s) (read names))
     (bounds (stack 131072) (heap 8388608) (steps 18446744073709551615))
 
-    (let (mut dirs) (Cursor (args batch-first batch-last)))
+    (let last (args batch-last "@/h"))
+    (let (mut dirs) (Cursor (args batch-first last)))
     (let (mut tasks) (Cursor names))
-    (for i 0 7
+    (for i 0 8
       (let lane (next-item (ref dirs)))
       (let family (next-item (ref tasks)))
       (need (> (len family) 0) "missing CT replay family")
       (save (path s (join lane "/replay")) family))
 
     (need (== (len tasks.data) 0) names)
-    (return (batch-output s "replay")))
+    (return (batch-output s "replay" last)))
 
   (fn replay-report ((t (ref Totals)) (reports (ref Cursor)) (name (slice u8))) u64
     (uses linux (write t reports) (read name))
@@ -1132,7 +1134,7 @@
         (== t.route-count 1200)
         (== transported 54720)) "CT carrier coverage")
     (let (mut first-reports)
-      (replay-batch s "record identity context stream envelope directory prefix"))
+      (replay-batch s "record identity context stream envelope directory prefix slot"))
     (let records-traced (replay-report t (ref first-reports) "record"))
     (let identities-traced (replay-report t (ref first-reports) "identity"))
     (need
@@ -1172,7 +1174,7 @@
         (== t.route-count 3360)
         (== tiles 100320)) "CT tile coverage")
     (let (mut second-reports)
-      (replay-batch s "binding roster archive badge parcel duet receipt"))
+      (replay-batch s "binding roster archive badge parcel duet receipt journal"))
     (let binding-traced (replay-report t (ref second-reports) "binding"))
     (let roster-traced (replay-report t (ref second-reports) "roster"))
     (need
@@ -1214,7 +1216,6 @@
       "CT parcel and duet replays")
     (let receipt-traced (replay-report t (ref second-reports) "receipt"))
     (need (and (== receipt-traced 234) (== t.verified 29940)) "CT receipt replays")
-    (need (== (len second-reports.data) 0) "unexpected second replay report")
     (let looms (carrier-matrix s t "loom" 16))
     (need
       (and
@@ -1225,7 +1226,6 @@
         (== looms 145920)) "CT loom coverage")
     (let prefix-traced (replay-report t (ref first-reports) "prefix"))
     (need (and (== prefix-traced 234) (== t.verified 35064)) "CT prefix replays")
-    (need (== (len first-reports.data) 0) "unexpected first replay report")
     (let trees (carrier-matrix s t "tree" 17))
     (need
       (and
@@ -1234,9 +1234,9 @@
         (== t.refused 20202)
         (== t.route-count 9440)
         (== trees 155040)) "CT tree coverage")
-    (fixtures s "test/blade/ct/replays.sources")
-    (let slots-traced (crypto-replays s t "@/ct_verify_slot_trace.blade"))
+    (let slots-traced (replay-report t (ref first-reports) "slot"))
     (need (and (== slots-traced 234) (== t.verified 40508)) "CT slot replays")
+    (need (== (len first-reports.data) 0) "unexpected first replay report")
     (let scans (carrier-matrix s t "scan" 17))
     (need
       (and
@@ -1245,6 +1245,9 @@
         (== t.refused 22922)
         (== t.route-count RouteCount)
         (== scans 155040)) "CT scan coverage")
+    (let journal-traced (replay-report t (ref second-reports) "journal"))
+    (need (and (== journal-traced 234) (== t.verified 45952)) "CT journal replays")
+    (need (== (len second-reports.data) 0) "unexpected second replay report")
     (metric "ct_verified_images=" t.verified)
     (metric " ct_rejected_images=" t.rejected)
     (metric " crypto_modules=" t.modules)
@@ -1254,8 +1257,8 @@
     (metric " ct_crypto_trace_pairs="
       (+ records-traced identities-traced contexts-traced streams-traced
         envelopes-traced directory-traced binding-traced roster-traced archive-traced
-        badge-traced parcel-traced duet-traced receipt-traced prefix-traced
-        slots-traced))
+        badge-traced parcel-traced duet-traced receipt-traced prefix-traced slots-traced
+        journal-traced))
     (metric " ct_label_trace_pairs="
       (+ pairs extra projected handled paired folded bundled cascaded transported framed
         panels tiles braids grids rings looms trees scans))
