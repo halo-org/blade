@@ -981,6 +981,60 @@
       (and (== count 2048) (== short 336) (== wraps 21)) "wrapped arithmetic coverage")
     count)
 
+  (fn mask-flanks ((s (ref Launch)) (node (slice u8))) u64
+    (uses linux (write s) (read node))
+    (bounds (stack 393216) (heap 134217728) (steps 18446744073709551615))
+
+    (let (mut count) (type u64 0))
+    (let (mut short) (type u64 0))
+    (let (mut negative) (type u64 0))
+    (let (mut endpoints) (type u64 0))
+    (for distance 0 32
+      (let mask (- (<< (u64 1) distance) 1))
+      (let scale (>> (u64 0x80000000) distance))
+      (for lane 0 8
+        (let radius (^ mask (* 0x01010101 (+ 1 lane))))
+        (let x (select (== (& lane 1) 0) (- 2147483648 radius) (+ 2147483648 radius)))
+        (let delta (+ scale lane 1))
+        (let y (select (< lane 4) delta (- 4294967296 delta)))
+        (for op 0 7
+          (let rhs (select (< op 4) y distance))
+          (let expected
+            (if (< op 4) (restoring-result x y op) (power-result x false distance op)))
+          (need
+            (== expected (arithmetic-result (u32 x) (u32 rhs) (u32 op)))
+            "masked dividend or signed shift")
+          (let offset (% (+ distance (* 5 lane) op) 16))
+          (let slot (% (+ offset 4 lane) 16))
+          (let n (select (< slot 3) slot (+ 3 (& slot 1))))
+          (let pos (select (== (& op 1) 0) (+ 32768 offset) (- 131056 offset)))
+          (let trap
+            (arithmetic-case s node (u32 x) (u32 rhs) (u32 op) (u32 pos) (u32 n)))
+          (need (== trap (< n 3)) "masked frame bounds")
+          (set! short (+ short (u64 trap)))
+          (when (and (not trap) (>= expected 2147483648))
+            (set! negative (+ negative 1)))
+          (when (or (== pos 32768) (== pos 131056)) (set! endpoints (+ endpoints 1)))
+          (set! count (+ count 1)))
+
+        (let overflow (== lane 4))
+        (let op (select overflow (u64 1) (select (< lane 4) lane (- lane 1))))
+        (let left (select overflow (u64 2147483648) x))
+        (let right
+          (select overflow
+            (u64 4294967295)
+            (select (< lane 4) (u64 0) (+ 32 distance))))
+        (let pos (u32 (+ 32768 distance (* 32 lane))))
+        (let n (u32 (+ 3 (& lane 1))))
+        (need
+          (arithmetic-case s node (u32 left) (u32 right) (u32 op) pos n)
+          "arithmetic trap with complete frame")
+        (set! count (+ count 1))))
+
+    (need (and (== count 2048) (== short 336) (== endpoints 112)) "masked windows")
+    (need (== negative 462) "signed results in complete frames")
+    count)
+
   (fn arithmetic-windows ((s (ref Launch)) (node (slice u8))) u64
     (uses linux (write s) (read node))
     (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
@@ -1046,7 +1100,8 @@
         (power-boundaries s node)
         (restoring-windows s node)
         (split-windows s node)
-        (wrapped-multiples s node))))
+        (wrapped-multiples s node)
+        (mask-flanks s node))))
 
   (fn portable ((s (ref Launch)) (node (slice u8))) unit
     (uses linux (write s) (read node))
