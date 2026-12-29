@@ -2811,6 +2811,250 @@
 
     (Comparison 0 0))
 
+  (fn range-edits ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut pool) (type (array u64 560)))
+    (let (mut tree) (type BTree (btree-init pool)))
+    (let index (mut-ref tree))
+    (let (mut dense) (type (array u64 32)))
+    (for j 0 16
+      (let key (* j 2))
+      (let value (+ 64 j))
+      (set! (at dense key) value)
+      (when (not (btree-insert index key value)) (return (Comparison 1 0))))
+
+    (let (mut keys) (type (array u64 32)))
+    (let (mut values) (type (array u64 32)))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (u64 (at actions i)))
+      (let k (% b 32))
+      (if (< b 128)
+        (body
+          (let present (!= (at dense k) 0))
+          (let removed (btree-remove index k))
+          (when (!= present removed) (return (Comparison (u64 present) (u64 removed))))
+          (set! (at dense k) 0))
+        (body
+          (let v (+ 256 i b))
+          (when (not (btree-insert index k v)) (return (Comparison 1 0)))
+          (set! (at dense k) v)))
+      (for pass 0 2
+        (let full (== pass 0))
+        (let lo (if full (u64 0) (>> k 1)))
+        (let hi (if full (u64 31) (+ k (% i 5))))
+        (let cap (if full (u64 32) (>> b 5)))
+        (let out-keys (window keys 0 (select (== (% i 2) 0) cap (u64 32))))
+        (let out-values (window values 0 (select (== (% i 2) 0) (u64 32) cap)))
+        (let actual (btree-range index lo hi out-keys out-values))
+        (let (mut count) (type u64 0))
+        (for j 0 32
+          (let v (at dense j))
+          (when (and (>= j lo) (<= j hi) (!= v 0) (< count cap))
+            (when (and (< count actual) (!= j (at keys count)))
+              (return (Comparison j (at keys count))))
+            (when (and (< count actual) (!= v (at values count)))
+              (return (Comparison v (at values count))))
+            (set! count (+ 1 count))))
+
+        (when (!= count actual) (return (Comparison count actual)))
+        (when (and full (!= count (btree-len index)))
+          (return (Comparison count (btree-len index))))))
+
+    (Comparison 0 0))
+
+  (fn bursts ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut queue) (type TimerQueue (timer-init)))
+    (let q (mut-ref queue))
+    (let (mut clock) (type VirtualClock (clock-init)))
+    (let (mut issued) (type (array u64 8)))
+    (let (mut costs) (type (array u64 8)))
+    (let (mut time) (type u64 0))
+    (let (mut occupied) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (u64 (at actions i)))
+      (let delta (% b 8))
+      (let cost (+ 1 (% (>> b 3) 8)))
+      (set! time (+ time delta))
+      (let now (clock-advance (mut-ref clock) delta))
+      (when (!= time now) (return (Comparison time now)))
+      (for j 0 8
+        (let event (pop-expired q now))
+        (when event.has
+          (when (> event.tag occupied) (return (Comparison occupied event.tag)))
+          (set! occupied (- occupied event.tag))))
+
+      (let (mut load) (type u64 0))
+      (let (mut requests) (type u64 0))
+      (for j 0 8
+        (when (and (!= (at costs j) 0) (< (- time (at issued j)) 5))
+          (set! requests (+ requests 1))
+          (set! load (+ load (at costs j)))))
+
+      (when (!= load occupied) (return (Comparison load occupied)))
+      (when (!= requests (timer-len q)) (return (Comparison requests (timer-len q))))
+      (when (<= (+ load cost) 9)
+        (set! (at issued i) time)
+        (set! (at costs i) cost))
+      (when (<= cost (- 9 occupied))
+        (let deadline (clock-after (ref clock) 5))
+        (when (== (schedule q deadline cost) 0) (return (Comparison 1 0)))
+        (set! occupied (+ occupied cost)))
+      (let accepted (+ load (at costs i)))
+      (when (!= accepted occupied) (return (Comparison accepted occupied))))
+
+    (Comparison 0 0))
+
+  (fn escrow ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut keys) (type (array u64 4)))
+    (let (mut values) (type (array u64 4)))
+    (let (mut states) (type (array u64 4)))
+    (let (mut pending) (type Map (map-new keys values states)))
+    (let ledger (mut-ref pending))
+    (let (mut holds) (type (array u64 8)))
+    (let (mut size) (type u64 0))
+    (let (mut balance) (type u64 31))
+    (let (mut settled) (type u64 0))
+    (let (mut paid) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (u64 (at actions i)))
+      (let id (% b 8))
+      (let key (* id 4))
+      (let old (at holds id))
+      (let actual (map-get ledger key))
+      (let amount (+ 1 (% (>> b 3) 16)))
+      (let (mut reserved) (type u64 settled))
+      (for j 0 8
+        (set! reserved (+ reserved (at holds j))))
+
+      (if (< b 128)
+        (body
+          (when (and (== old 0) (< size 4) (<= (+ reserved amount) 31))
+            (set! (at holds id) amount)
+            (set! size (+ size 1)))
+          (when (and (not actual.found) (<= amount balance) (map-put ledger key amount))
+            (set! balance (- balance amount))))
+        (body
+          (let commit (< b 192))
+          (when (!= old 0)
+            (when commit (set! settled (+ settled old)))
+            (set! (at holds id) 0)
+            (set! size (- size 1)))
+          (let removed (map-delete ledger key))
+          (when (!= removed actual.found)
+            (return (Comparison (u64 actual.found) (u64 removed))))
+          (when removed
+            (if commit
+              (body
+                (set! paid (+ paid actual.value)))
+              (body
+                (set! balance (+ balance actual.value)))))))
+      (when (!= settled paid) (return (Comparison settled paid)))
+      (when (!= size (map-count ledger)) (return (Comparison size (map-count ledger))))
+      (let (mut total) (type u64 (+ balance paid)))
+      (for j 0 8
+        (let entry (map-get ledger (* j 4)))
+        (let v (if entry.found entry.value (u64 0)))
+        (when (!= (at holds j) v) (return (Comparison (at holds j) v)))
+        (set! total (+ total v)))
+
+      (when (!= total 31) (return (Comparison 31 total))))
+
+    (Comparison 0 0))
+
+  (fn replicate ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut left-log) (type (array Entry 4)))
+    (let (mut right-log) (type (array Entry 4)))
+    (let (mut left-acks) (type (array u64 3)))
+    (let (mut right-acks) (type (array u64 3)))
+    (let (mut left) (type Replica (raft-init 1 left-log left-acks)))
+    (let (mut right) (type Replica (raft-init 2 right-log right-acks)))
+    (let (mut stamps) (type (array u64 5)))
+    (let (mut values) (type (array u64 5)))
+    (let (mut epoch) (type u64 0))
+    (let (mut proposed) (type u64 0))
+    (let (mut received) (type u64 0))
+    (let (mut confirmed) (type u64 0))
+    (let (mut published) (type u64 0))
+    (let (mut applied) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (u64 (at actions i)))
+      (when (or (== i 0) (== (% b 8) 0))
+        (raft-restart (mut-ref left))
+        (when (not (raft-timeout (mut-ref left))) (return (Comparison 1 0)))
+        (set! epoch (+ epoch 1))
+        (let request (raft-send (ref left) 2))
+        (let grant (raft-receive (mut-ref right) request))
+        (when (!= grant.ok 1) (return (Comparison 1 grant.ok)))
+        (let _ (raft-receive (mut-ref left) grant))
+        (set! confirmed 0))
+      (when (< b 160)
+        (let want (< proposed 4))
+        (let ok (raft-propose (mut-ref left) b))
+        (when (!= ok want) (return (Comparison (u64 want) (u64 ok))))
+        (when want
+          (set! proposed (+ proposed 1))
+          (set! (at stamps proposed) epoch)
+          (set! (at values proposed) b)))
+      (let msg (raft-send (ref left) 2))
+      (when (!= msg.index confirmed) (return (Comparison confirmed msg.index)))
+      (when (!= msg.commit published) (return (Comparison published msg.commit)))
+      (when (!= (% b 4) 1)
+        (let through (+ confirmed (u64 (< confirmed proposed))))
+        (let ack (raft-receive (mut-ref right) msg))
+        (when (!= ack.ok 1) (return (Comparison 1 ack.ok)))
+        (when (!= ack.index through) (return (Comparison through ack.index)))
+        (when (> through received) (set! received through))
+        (let end (select (< published through) published through))
+        (when (> end applied) (set! applied end))
+        (when (!= (% b 4) 2)
+          (let _ (raft-receive (mut-ref left) ack))
+          (set! confirmed through)
+          (when (== (at stamps confirmed) epoch) (set! published confirmed))))
+      (let a (raft-status (ref left)))
+      (let z (raft-status (ref right)))
+      (when (!= a.role Leader) (return (Comparison Leader a.role)))
+      (when (!= z.role Follower) (return (Comparison Follower z.role)))
+      (when (!= a.term epoch) (return (Comparison epoch a.term)))
+      (when (!= z.term epoch) (return (Comparison epoch z.term)))
+      (when (!= a.used proposed) (return (Comparison proposed a.used)))
+      (when (!= z.used received) (return (Comparison received z.used)))
+      (when (!= a.commit published) (return (Comparison published a.commit)))
+      (when (!= z.commit applied) (return (Comparison applied z.commit)))
+      (for j 0 4
+        (when (< j received)
+          (let row (raft-entry (ref right) j))
+          (let stamp (at stamps (+ j 1)))
+          (let value (at values (+ j 1)))
+          (when (!= row.term stamp) (return (Comparison stamp row.term)))
+          (when (!= row.value value) (return (Comparison value row.value))))))
+
+    (Comparison 0 0))
+
+  (fn compare-plan ((model u64) (actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (assert (and (> (len actions) 0) (<= (len actions) 8)))
+    (cond
+      (on (== model 0) (range-edits actions))
+      (on (== model 1) (bursts actions))
+      (on (== model 2) (escrow actions))
+      (replicate actions)))
+
   (fn compare-wrap ((model u64) (actions (slice u8))) Comparison
     (uses (read actions))
 
@@ -2895,6 +3139,7 @@
     (when (and (>= tag 32) (< tag 36)) (return (compare-edge (- tag 32) actions)))
     (when (and (>= tag 40) (< tag 44)) (return (compare-load (- tag 40) actions)))
     (when (and (>= tag 48) (< tag 52)) (return (compare-wrap (- tag 48) actions)))
+    (when (and (>= tag 56) (< tag 60)) (return (compare-plan (- tag 56) actions)))
     (let model (& tag 7))
     (cond
       (on (== model 0) (follower actions))
@@ -2976,12 +3221,13 @@
     (let (mut witness) (type (array u8 9)))
     (let (mut checked) (type u64 0))
     (let (mut failed) (type bool false))
-    (for batch 0 7
+    (for batch 0 8
       (let mask (select (>= batch 4) (u64 3) (u64 7)))
-      (let rounds (u64 (select (== batch 6) (u64 8192) (u64 4096))))
-      (assert (<= rounds 8192))
+      (let rounds
+        (u64 (if (== batch 7) (u64 12288) (if (== batch 6) (u64 8192) (u64 4096)))))
+      (assert (<= rounds 12288))
       (for seed 0 rounds
-        (when (and (not failed) (or (== only 7) (== batch only)))
+        (when (and (not failed) (or (== only 8) (== batch only)))
           (gen-bytes (ref g) trace)
           (set! (at trace 0) (u8 (+ (* batch 8) (& seed mask))))
           (let check (compare trace))
@@ -3008,11 +3254,24 @@
       (let mode (argv 1))
       (let loads (== (at mode 2) 108))
       (let wraps (== (at mode 2) 119))
-      (let expected (select wraps "--wraps" (select loads "--loads" "--edges")))
+      (let plans (== (at mode 2) 112))
+      (let expected
+        (cond
+          (on plans "--plans")
+          (on wraps "--wraps")
+          (on loads "--loads")
+          "--edges"))
       (for i 0 7
         (when (!= (at mode i) (at expected i)) (return 2)))
 
-      (return (sweep 0x654321 (if wraps 6 (if loads 5 4)))))
+      (return
+        (sweep
+          (select plans (u64 0x1234) (u64 0x654321))
+          (cond
+            (on plans 7)
+            (on wraps 6)
+            (on loads 5)
+            4))))
     (let args (replay-args))
     (when (not args.valid) (return 2))
-    (sweep (select args.single args.seed (u64 195)) 7)))
+    (sweep (select args.single args.seed (u64 195)) 8)))
