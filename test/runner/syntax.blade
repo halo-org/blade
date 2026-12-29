@@ -1,5 +1,6 @@
 (module SyntaxCases
-  (export syntax-vectors unpack wrapper body-fn input-check formatter-checks)
+  (export syntax-vectors unpack wrapper body-fn input-check formatter-checks header-name
+    header-source)
   (import Process NativeTest BootFiles LibraryCases Lex Parse)
 
   (fn unpack ((text (slice u8))) (slice u8)
@@ -268,6 +269,79 @@
     (set! stats.rejected (+ stats.rejected (- 65536 good)))
     (return unit))
 
+  (fn reserved-pairs ((stats (ref LiteralStats)) (role u64) (head bool)) unit
+    (uses linux (write stats))
+    (bounds (stack 49152) (heap 1048576) (steps 18446744073709551615))
+
+    (let word
+      (select
+        (< role 2)
+        (select (== role 0) "nil" "true")
+        (select (== role 2) "false" "checked-slices")))
+    (let atom (join "X" (rest word 1)))
+    (let expression (select head (join "(" (join atom " 0)")) atom))
+    (let text (body-fn (join "(return " (join expression ")"))))
+    (let start (find text atom))
+    (let last (- (len atom) 1))
+    (let (mut input) (type (array u8 256)))
+    (for i 0 (len text)
+      (set! (at input i) (at text i)))
+
+    (let (mut tokens) (type (array Token 128)))
+    (let (mut tree) (type (array Node 128)))
+    (let table (make-predictor))
+    (let total (lex text tokens))
+    (let nodes (parse-with (ref table) (window tokens 0 total) tree))
+    (let (mut index) (type u64 total))
+    (for i 0 total
+      (when (== (u64 (at tokens i start)) start) (set! index i)))
+
+    (need (and (> nodes 0) (< index total)) "reserved word template")
+    (let (mut good) (type u64 0))
+    (let (mut bad) (type u64 0))
+    (for a 0 256
+      (set! (at input start) (u8 a))
+      (let initial (and (name-byte a) (or (< a 48) (> a 57))))
+      (for b 0 256
+        (when (and (atom-byte a) (atom-byte b))
+          (set! (at input (+ start last)) (u8 b))
+          (let count (lex (window input 0 (len text)) (window tokens 0 total)))
+          (let exact (and (== a (at word 0)) (== b (at word last))))
+          (let quoted (and (not head) (== a 34) (== b 34)))
+          (let reserved (and exact (or (== role 0) (and head (< role 3)))))
+          (let valid (or quoted (and initial (name-byte b) (not reserved))))
+          (when (!= valid (> count 0))
+            (need false (args word (args (number a) (number b)))))
+          (let annotation (and exact head (== role 3)))
+          (when valid
+            (let plain (select head Tok.Head Tok.Name))
+            (let literal (select (== role 1) Tok.True Tok.False))
+            (let kind
+              (select annotation Tok.CheckedSlices
+                (select quoted Tok.Bytes
+                  (select (and exact (< role 3)) literal plain))))
+            (need
+              (and
+                (== count total)
+                (== (at tokens index kind) kind)
+                (== (u64 (at tokens index start)) start)
+                (== (u64 (at tokens index size)) (len word))) "reserved token")
+            (let n
+              (parse-with (ref table) (window tokens 0 count) (window tree 0 nodes)))
+            (need
+              (== n (select annotation (u64 0) nodes)) "reserved word in expression"))
+          (if (and valid (not annotation))
+            (body
+              (set! good (+ good 1)))
+            (body
+              (set! bad (+ bad 1)))))))
+
+    (let expected (select head 3338 (select (== role 0) 3339 3340)))
+    (need (and (== good expected) (== (+ good bad) 62500)) "reserved spelling pairs")
+    (set! stats.accepted (+ stats.accepted good))
+    (set! stats.rejected (+ stats.rejected bad))
+    (return unit))
+
   (fn space-byte ((c u64)) bool
     (bounds (stack 64) (steps 64))
 
@@ -361,6 +435,10 @@
       (string-pairs (ref stats) true (== mode 1))
       (name-pairs (ref stats) false (== mode 1))
       (name-pairs (ref stats) true (== mode 1)))
+
+    (for role 0 4
+      (reserved-pairs (ref stats) role false)
+      (reserved-pairs (ref stats) role true))
 
     (separator-pairs (ref stats) 2)
     (separator-pairs (ref stats) 9)
@@ -588,6 +666,43 @@
     (need (== pairs 36) "group diagnostic controls")
     (return (count-field "group_diagnostics=" pairs)))
 
+  (fn header-name ((size u64)) (slice u8)
+    (bounds (stack 512) (steps 4096))
+
+    (let letters
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    (return (window letters 0 size)))
+
+  (fn header-source ((name (slice u8)) (body-text (slice u8))) (slice u8)
+    (uses linux (read name body-text))
+    (bounds (stack 8192) (heap 1048576) (steps 1152921504606846976))
+
+    (let module-text "(module Header (export main) (import) (fn")
+    (let signature
+      "((count u64)) u64 (bounds (stack 64) (steps 4096)) (spec (ensures (== result count)))")
+    (let caller (join "(fn main () u64 (return (" (join name " 77))))")))
+    (let first (args (args module-text name) signature))
+    (return (args first (args (join body-text ")") caller))))
+
+  (fn long-headers ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 335544320) (steps 18446744073709551615))
+
+    (let (mut sizes) (Cursor "64 65 66 68 69 70 82 83 84"))
+    (let (mut checks) (type u64 0))
+    (let file (path s "@/wide"))
+    (for i 0 9
+      (let name (header-name (decimal (next-item (ref sizes)))))
+      (let body-text "(let text \"(spec (ensures false))\") (return count)")
+      (save file (header-source name body-text))
+      (execute s "build/blade_rel fmt @/wide" 0)
+      (save file s.output)
+      (let n (format-program s file "@/input" 77))
+      (set! checks (+ checks n)))
+
+    (need (== checks (* 9 (+ 1 (* 2 layouts)))) "long header layouts")
+    (return checks))
+
   (fn formatter-checks ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 262144) (heap 335544320) (steps 18446744073709551615))
@@ -596,8 +711,9 @@
     (let b
       (format-program s "test/blade/stdlib/std_seq.blade"
         "@/input src/std/collections/seq.blade" 0))
-    (count-field "format_layouts=" (* 2 layouts))
-    (count-field "format_images=" (+ a b))
+    (let wide (long-headers s))
+    (count-field "format_layouts=" (* 11 layouts))
+    (count-field "format_images=" (+ a b wide))
     (let (mut cases)
       (type Cursor (Cursor (load "test/runner/fixtures/formatter.cases"))))
     (let (mut rejected) (type u64 0))
