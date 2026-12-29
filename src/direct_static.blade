@@ -1,6 +1,6 @@
 (module DirectStatic
   (export binding-at static-actual stage-operations OperationType operation-type
-    inline-operations)
+    inline-operations node-tag)
   (import Check DirectContext Diag Lex Parse X64)
 
   (const Operation u32 0x02000000)
@@ -13,11 +13,33 @@
     (first u32)
     (result u32))
 
+  (fn empty-site () Site
+    (bounds (stack 48) (steps 32))
+    (spec
+      (ensures
+        (== result.target 0)
+        (== result.stop 0)
+        (== result.binder 0)
+        (== result.type-id 0)
+        (== result.first 0)
+        (== result.result 0)))
+
+    (let (mut x) (type Site))
+    (return x))
+
   (fn at-node ((cursor u64) (node u64)) bool
     (bounds (stack 16) (steps 9))
 
     (assert (<= cursor node))
     (== cursor node))
+
+  (fn node-tag ((c (ref Driver)) (id u64) (tag u32)) bool
+    (uses (read c))
+    (bounds (stack 24) (steps 9))
+    (spec
+      (ensures (== result (== (at c.nodes id kind) tag))))
+
+    (return (== (at c.nodes id kind) tag)))
 
   (fn following ((id u64)) u64
     (bounds (stack 16) (steps 6))
@@ -42,23 +64,21 @@
 
   (fn append ((c (ref Driver)) (id u64) (tag u64) (end u64)) u64
     (uses linux (write c))
-    (bounds (stack 840) (steps 4294967296))
+    (bounds (stack 824) (steps 4294967296))
 
     (let pos c.count)
     (when (>= pos (len c.nodes)) (reject c id "specialization exceeds node capacity"))
-    (let plan (sites c))
-    (let (mut blank) (type Site))
-    (set! (at plan pos) blank)
+    (set! (at (sites c) pos) (empty-site))
     (copy-token c pos id id end)
     (set! (at c.nodes pos kind) tag)
-    (set! c.count (+ pos 1))
+    (set! c.count (following pos))
     (return pos))
 
   (fn atom ((c (ref Driver)) (id u64) (tag u64)) u64
     (uses linux (write c))
-    (bounds (stack 888) (steps 8589934592))
+    (bounds (stack 872) (steps 8589934592))
 
-    (return (append c id tag (+ c.count 1))))
+    (return (append c id tag (following c.count))))
 
   (fn binding-at ((c (ref Driver)) (d u64) (site u64) (name u64)) u64
     (uses (read c))
@@ -154,7 +174,7 @@
 
   (fn projected-type ((c (ref Driver)) (last u64) (ty u64)) u64
     (uses linux (write c))
-    (bounds (stack 952) (steps 1125899906842624))
+    (bounds (stack 944) (steps 1125899906842624))
 
     (assert (<= last 262144))
     (for offset 0 last
@@ -163,8 +183,9 @@
       (when (!= (kind c projection) Tok.Field) (return ty))
       (let decl (find-decl c (element-type c ty)))
       (when (!= (kind c decl) Tok.Struct) (return 0))
-      (let key (next c (following projection)))
-      (set! ty (+ (project-field c projection (+ decl 256) key) 1)))
+      (set! ty
+        (following
+          (project-field c projection (+ decl 256) (next c (following projection))))))
 
     (return ty))
 
@@ -214,18 +235,18 @@
             (let dot (selector (word c i)))
             (when (!= dot 0)
               (set! name (split-name c i 0 dot))
-              (set! field (split-name c i (+ dot 1) (len (word c i)))))
+              (set! field (split-name c i (following dot) (len (word c i)))))
             (let b (binding-at c d i name))
             (when (== b 0)
               (let global (find-decl c name))
-              (when (== (kind c global) Tok.Const) (set! ty (+ global 2))))
+              (when (node-tag c global Tok.Const) (set! ty (+ global 2))))
             (when (!= b 0)
               (cond
                 (on (typed-binding (kind c b) (kind c (- b 1)))
                   (body
                     (set! ty (following b))))
-                (on (== (kind c (- b 1)) Tok.Let) (body (set! i (following b))))
-                (on (== (kind c (- b 1)) Tok.For)
+                (on (node-tag c (- b 1) Tok.Let) (body (set! i (following b))))
+                (on (node-tag c (- b 1) Tok.For)
                   (body
                     (set! ty (scalar-name c i "u64"))))
                 (body
@@ -236,8 +257,8 @@
             (when (!= (primitive-scalar c i ValueType.I64) 0) (return i))
             (let target (find-decl c i))
             (cond
-              (on (== (kind c target) Tok.Fn) (body (set! ty (after-second c target))))
-              (on (== (kind c target) Tok.Struct) (body (set! ty (following target))))
+              (on (node-tag c target Tok.Fn) (body (set! ty (after-second c target))))
+              (on (node-tag c target Tok.Struct) (body (set! ty (following target))))
               (on (equal (word c i) "window") (body (set! i (following i))))
               (body
                 (return 0)))))
@@ -266,7 +287,7 @@
           (when (!= field 0)
             (let decl (find-decl c (element-type c ty)))
             (when (!= (kind c decl) Tok.Struct) (return 0))
-            (return (+ (field-id c decl field) 1)))
+            (return (following (field-id c decl field))))
           (when indexed (return (element-type c ty))))
         (return (projected-type c projection ty))))
 
@@ -345,9 +366,9 @@
           "remove 'mut' or capture an immutable copy"))
       (when (== definition.kind Tok.Let)
         (when (literal-capture (kind c ty)) (return ty))
-        (when (== (kind c ty) Tok.Ref) (reject-capture c use binder))
+        (when (node-tag c ty Tok.Ref) (reject-capture c use binder))
         (set! ty (value-type c d ty))))
-    (when (or (== (kind c ty) Tok.Ref) (not (permitted-type c ty)))
+    (when (or (node-tag c ty Tok.Ref) (not (permitted-type c ty)))
       (reject-capture c use binder))
     (return ty))
 
@@ -419,7 +440,7 @@
     (bounds (stack 280) (steps 17592186044416))
 
     (let (mut block) (type u64 (next c (after-second c fn-id))))
-    (when (== (kind c block) Tok.Bounds) (set! block (next c block)))
+    (when (node-tag c block Tok.Bounds) (set! block (next c block)))
     (when
       (or
         (not (return-block (kind c block) block (next c block)))
@@ -467,7 +488,7 @@
     (let dot (selector (word c i)))
     (when (!= dot 0)
       (set! name (split-name c i 0 dot))
-      (set! slot.target (split-name c i (+ dot 1) (len (word c i)))))
+      (set! slot.target (split-name c i (following dot) (len (word c i)))))
     (let inner (binding-in c expr i name))
     (when (!= inner 0)
       (set! slot.binder inner)
@@ -479,7 +500,7 @@
     (let (mut b) (binding-at c d op name))
     (when (== b 0)
       (let global (find-decl c name))
-      (when (== (kind c global) Tok.Enum) (return unit))
+      (when (node-tag c global Tok.Enum) (return unit))
       (when (!= (kind c global) Tok.Const)
         (reject c i "unbound capture in static operation"))
       (set! b (following global)))
@@ -509,7 +530,7 @@
             (unit-name c p)
             (!= (selector (word c p)) 0))
           (reject c p "expected unique, simple parameter names"))
-        (when (and (== (kind c p) Tok.Head) (not (permitted-type c (following p))))
+        (when (and (node-tag c p Tok.Head) (not (permitted-type c (following p))))
           (reject c
             (following p)
             "expected a scalar, record, slice or shared reference parameter"))
@@ -642,28 +663,26 @@
 
   (fn operation-type ((c (ref Driver)) (id u64)) OperationType
     (uses (write c))
-    (bounds (stack 184) (steps 2048))
+    (bounds (stack 168) (steps 2048))
     (spec
       (ensures
         (implies (!= result.group 0) (== (kind c result.group) Tok.Group))
         (== (== result.group 0) (== result.result 0))))
 
-    (when (== (kind c (group-of c (static-actual c id))) Tok.Group)
-      (let plan (sites c))
-      (let entry (at plan (at c.symbol id)))
+    (when (node-tag c (group-of c (static-actual c id)) Tok.Group)
+      (let entry (at (sites c) (at c.symbol id)))
       (return (OperationType entry.type-id entry.result)))
     (return (OperationType 0 0)))
 
   (fn argument-type ((c (ref Driver)) (t u64) (r u64) (formal u64)) u64
     (uses linux (write c))
-    (bounds (stack 1624) (steps 4503599627370496))
+    (bounds (stack 1608) (steps 4503599627370496))
 
-    (let plan (sites c))
-    (let call-site (at plan r))
+    (let call-site (at (sites c) r))
     (let params-id (after-second c t))
     (let first (u64 (following params-id)))
     (let (mut p) first)
-    (let (mut arg) (+ call-site.target 1))
+    (let (mut arg) (following call-site.target))
     (let end (u64 (next c params-id)))
     (assert (<= end 262144))
     (for cursor first end
@@ -679,7 +698,7 @@
 
   (fn static-type ((c (ref Driver)) (t u64) (r u64) (id u64) (base u64)) u64
     (uses linux (write c))
-    (bounds (stack 1712) (steps 9007199254740992))
+    (bounds (stack 1696) (steps 9007199254740992))
 
     (let first (+ t 3))
     (let end (u64 (first-operation c first (after-second c t))))
@@ -688,7 +707,7 @@
       (invariant (>= i first))
       (when (same c id i)
         (let dest (+ r (- i t)))
-        (when (== (kind c dest) Tok.Generic)
+        (when (node-tag c dest Tok.Generic)
           (when (== base 0) (set! base (argument-type c t r i)))
           (when (== base 0)
             (reject c id
@@ -701,7 +720,7 @@
 
   (fn copy-type ((c (ref Driver)) (shape u64) (base u64)) unit
     (uses linux (write c))
-    (bounds (stack 928) (steps 34359738368))
+    (bounds (stack 912) (steps 34359738368))
 
     (when (!= (element-type c shape) shape)
       (let _ (append c shape (kind c shape) (+ c.count 2))))
@@ -723,7 +742,7 @@
     (uses linux (write c))
     (bounds (stack 1984) (steps 36028797018963968))
 
-    (when (== (kind c arg) Tok.Fn)
+    (when (node-tag c arg Tok.Fn)
       (when (!= (kind c (following arg)) Tok.Group)
         (reject c arg "expected an anonymous function here"))
       (validate-local c d arg)
@@ -763,7 +782,7 @@
     (let (mut signature) group)
     (let limit (u64 (next c formal)))
     (assert (<= limit 262144))
-    (when (and (< a end) (== (kind c a) Tok.Name))
+    (when (and (< a end) (node-tag c a Tok.Name))
       (for cursor b limit
         (when (at-node cursor b)
           (set!
@@ -799,13 +818,13 @@
     (when (!= a end) (reject c arg "operation has too many parameters"))
     (when (!= signature group) (finish-form c signature))
     (let result (static-type c t r b 0))
-    (when (== (kind c group) Tok.Params)
+    (when (node-tag c group Tok.Params)
       (checked-parameter c result a)
       (when (== (simple-function c op) 0) (return unit)))
     (when (== (primitive-scalar c result ValueType.I64) 0)
       (reject c result "expected scalar operation result"))
     (set! (at c.nodes actual flat) (| Operation (u32 op)))
-    (when (== (kind c group) Tok.Group)
+    (when (node-tag c group Tok.Group)
       (set! (at c.symbol actual) actual)
       (set! (at plan actual type-id) signature)
       (set! (at plan actual result) result)))
@@ -852,7 +871,7 @@
     (let name (atom c id Tok.Name))
     (set! (at c.symbol name) name)
     (let _ (atom c id Tok.Name))
-    (let arguments (u64 c.count))
+    (let arguments c.count)
     (let (mut slot) (+ r (- f t)))
     (let (mut g) first-name)
     (for cursor g params-id
@@ -874,7 +893,7 @@
             "expected a function or lambda" "generic function declared here"
             "supply the required operations or call an explicit instance"))
         (request-operation c d t r f arg slot)
-        (set! slot (+ slot 1))
+        (set! slot (following slot))
         (set! f (next c f))
         (set! arg (next c arg))))
 
@@ -882,7 +901,7 @@
     (let stop (u64 (next c r)))
     (assert (<= stop 262144))
     (for j arguments stop
-      (when (== (kind c j) Tok.Generic)
+      (when (node-tag c j Tok.Generic)
         (let _ (static-type c t r (+ t (- j r)) 0))))
 
     (when (>= c.globals (len c.decl)) (reject c id "too many specializations"))
@@ -917,7 +936,7 @@
 
   (fn captures ((c (ref Driver)) (d u64) (request u64) (site u64)) unit
     (uses linux (write c))
-    (bounds (stack 1112) (steps 562949953421312))
+    (bounds (stack 1096) (steps 562949953421312))
 
     (let plan (sites c))
     (let first (+ request 3))
@@ -926,7 +945,7 @@
     (for arg first end
       (invariant (>= arg first))
       (let op (static-actual c arg))
-      (when (== (kind c (group-of c op)) Tok.Group)
+      (when (node-tag c (group-of c op) Tok.Group)
         (let begin (last-child c op))
         (let stop (u64 (next c op)))
         (assert (<= stop 262144))
@@ -959,7 +978,7 @@
 
   (fn clone-value ((c (ref Driver)) (id u64)) unit
     (uses linux (write c))
-    (bounds (stack 944) (steps 17592186044416))
+    (bounds (stack 928) (steps 17592186044416))
 
     (let plan (sites c))
     (let end (u64 (next c id)))
@@ -974,7 +993,7 @@
     (uses (read c))
     (bounds (stack 280) (steps 17179869184))
 
-    (let indexed (== (kind c id) Tok.At))
+    (let indexed (node-tag c id Tok.At))
     (let (mut name) id)
     (when indexed
       (when (or (!= (next c id) (+ id 3)) (!= (kind c (+ id 2)) Tok.Name))
@@ -984,7 +1003,7 @@
     (let b (binding-at c d id name))
     (when (== b 0) (return false))
     (let binder (- b 1))
-    (when (== (kind c binder) Tok.For)
+    (when (node-tag c binder Tok.For)
       (return
         (and
           (not indexed)
@@ -1006,7 +1025,7 @@
     (uses (write c))
     (bounds (stack 176) (steps 4294967296))
 
-    (when (== (kind c group) Tok.Params) (return (find-parameter c group i)))
+    (when (node-tag c group Tok.Params) (return (find-parameter c group i)))
     (let plan (sites c))
     (let entry (at plan i))
     (when (not (parameter-candidate entry.first entry.binder i)) (return 0))
@@ -1035,7 +1054,7 @@
       (direct bool)
       (local-call bool)) unit
     (uses linux (write c))
-    (bounds (stack 1064) (steps 70368744177664))
+    (bounds (stack 1048) (steps 70368744177664))
 
     (let plan (sites c))
     (let item (at plan i))
@@ -1104,7 +1123,7 @@
 
     (let plan (sites c))
     (let (mut expected) (following group))
-    (when (and (< expected (next c group)) (== (kind c expected) Tok.Name))
+    (when (and (< expected (next c group)) (node-tag c expected Tok.Name))
       (return false))
     (assert (<= end 262144))
     (for i expr end
@@ -1221,10 +1240,10 @@
     ((c (ref Driver)) (d u64) (site u64) (end u64) (op u64) (result u64) (group u64))
     unit
     (uses linux (write c))
-    (bounds (stack 1344) (steps 4503599627370496))
+    (bounds (stack 1328) (steps 4503599627370496))
 
     (let (mut expr) (next c (group-of c op)))
-    (when (== (kind c group) Tok.Params) (set! expr (simple-function c op)))
+    (when (node-tag c group Tok.Params) (set! expr (simple-function c op)))
     (let plan (sites c))
     (bind-arguments c group site end)
     (let direct (direct-values c d group expr (next c expr)))
@@ -1250,7 +1269,7 @@
           (let local-id (atom c param Tok.Name))
           (set! (at c.symbol local-id) local-id)
           (set! (at plan param binder) local-id)
-          (if (== (kind c param) Tok.Name)
+          (if (node-tag c param Tok.Name)
             (body
               (set! (at c.nodes binding kind) Tok.Let))
             (body
@@ -1301,7 +1320,7 @@
   (fn close-forms ((c (ref Driver)) (d u64) (r u64) (output u64) (i u64) (depth u64))
     u64
     (uses linux (write c))
-    (bounds (stack 1216) (steps 1125899906842624))
+    (bounds (stack 1200) (steps 1125899906842624))
     (spec
       (ensures (<= result depth)))
 
@@ -1316,7 +1335,7 @@
         (let tag (kind c open))
         (when (call-form tag)
           (let key (at c.symbol (+ open (u64 (== tag Tok.Call)))))
-          (when (and (!= key 0) (== (kind c (- key 1)) Tok.Instance))
+          (when (and (!= key 0) (node-tag c (- key 1) Tok.Instance))
             (let helper (- key 1))
             (captures c d helper helper))))
       (finish-form c open))
@@ -1345,7 +1364,7 @@
 
   (fn transform ((c (ref Driver)) (d u64) (r u64)) u64
     (uses linux (write c))
-    (bounds (stack 1632) (steps 18014398509481984))
+    (bounds (stack 1616) (steps 18014398509481984))
 
     (let plan (sites c))
     (let output (u64 c.count))
@@ -1371,27 +1390,27 @@
               (let op (static-actual c i))
               (let (mut group) (group-of c op))
               (let (mut result) (after-second c op))
-              (when (== (kind c group) Tok.Group)
+              (when (node-tag c group Tok.Group)
                 (let signature (operation-type c i))
                 (set! group signature.group)
                 (set! result signature.result))
               (inline-expression c d i (next c i) op result group)
               (set! follow (next c i))))
-          (on (and local (== k Tok.Head) (== (kind c item.target) Tok.Fn))
+          (on (and local (== k Tok.Head) (node-tag c item.target Tok.Fn))
             (body
               (inline-expression c d i
                 (next c i) item.target 0
                 (group-of c item.target))
               (set! follow (next c i))))
           (body
-            (let (mut end) (+ c.count 1))
+            (let (mut end) (following c.count))
             (when (is-head (u32 k)) (set! end (next c i)))
             (let dest (append c i k end))
             (when rewrite (set! (at c.symbol dest) item.target))
             (when (is-head (u32 k))
               (when (>= depth 256) (reject c i "specialization exceeds depth limit"))
               (set! (at c.scratch depth) dest)
-              (set! depth (+ depth 1)))))
+              (set! depth (following depth)))))
         (set! i follow)
         (set! depth (close-forms c d r output i depth))))
 
@@ -1404,7 +1423,7 @@
       (when (is-head (u32 (kind c j)))
         (when (>= depth 256) (reject c j "expanded function exceeds depth limit"))
         (set! (at c.scratch depth) (next c j))
-        (set! depth (+ depth 1))))
+        (set! depth (following depth))))
 
     (when (== c.entry d) (set! c.entry output))
     (instance-size c d (- c.count output))
@@ -1420,7 +1439,7 @@
 
   (fn local-declaration ((c (ref Driver)) (d u64) (id u64)) unit
     (uses linux (write c))
-    (bounds (stack 2056) (steps 36028797018963968))
+    (bounds (stack 2040) (steps 36028797018963968))
 
     (let first (last-child c d))
     (let (mut parent) (type u64))
@@ -1438,8 +1457,7 @@
         (!= (primitive (word c name)) 0))
       (reject c name "duplicate or shadowing local function name"))
     (validate-local c d id)
-    (let plan (sites c))
-    (set! (at plan id stop) (next c id)))
+    (set! (at (sites c) id stop) (next c id)))
 
   (fn generic-function ((k u64) (flat u64)) bool
     (bounds (stack 16) (steps 16))
@@ -1477,7 +1495,7 @@
               (let id (+ i (u64 (== k Tok.Call))))
               (let (mut b) (type u64))
               (when locals (set! b (binding-at c d i id)))
-              (if (and (!= b 0) (== (kind c (- b 1)) Tok.Fn))
+              (if (and (!= b 0) (node-tag c (- b 1) Tok.Fn))
                 (body
                   (when (== k Tok.Call)
                     (reject c i "cannot discard the result of a local function"))
@@ -1506,18 +1524,17 @@
 
     (let n (u64 c.globals))
     (let plan (sites c))
-    (let (mut blank) (type Site))
     (let nodes (u64 c.count))
     (assert (<= nodes 262144))
     (for i 0 nodes
       (invariant (<= i nodes))
-      (set! (at plan i) blank))
+      (set! (at plan i) (empty-site)))
 
     (assert (<= n 4096))
     (for j 0 n
       (invariant (<= j n))
       (let d (at c.decl j))
-      (when (== (kind c d) Tok.Fn)
+      (when (node-tag c d Tok.Fn)
         (let concrete (stage-function c d))
         (set! (at plan concrete first) d)
         (set! (at c.decl j) concrete)))
@@ -1530,7 +1547,7 @@
 
   (fn inline-operations ((c (ref Driver)) (d u64) (r u64)) u64
     (uses linux (write c))
-    (bounds (stack 1704) (steps 36028797018963968))
+    (bounds (stack 1688) (steps 36028797018963968))
     (spec
       (ensures (or (== result d) (== result (old c.count))) (< result c.count)))
 
