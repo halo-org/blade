@@ -2,8 +2,8 @@
   (export proving library Source source spelling filename compile-mode check-sources
     build-image reject lower edit-source no-capabilities empty-heap metric calls
     function-id verify-both compact-cut replace-function-body verify-witness audit-pair
-    Boundary BoundaryTiers exercise-boundary exercise-client AuditTotals AuditKeys
-    UnprovedExports check-view add-summary)
+    Boundary BoundaryTiers exercise-boundary exercise-client exercise-import AuditTotals
+    AuditKeys UnprovedExports check-view add-summary)
   (import Process NativeTest Lex Parse Io Fixtures RunnerTree)
 
   (struct Suite
@@ -855,6 +855,17 @@
     (need (== edges (* BoundaryTiers 3)) "exact caller stack controls")
     (return (+ controls edges)))
 
+  (fn exercise-import ((s (ref Launch)) (modules (slice u8)) (test Boundary)) u64
+    (uses linux (write s) (read modules test))
+    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
+
+    (let file (path s "@/integration.blade"))
+    (let header (join "(module Integration (export main) (import " (join modules ")")))
+    (save file
+      (args header
+        "(fn main () u64 (bounds (stack 32768) (steps 1000000000000000000)) (return 0)))"))
+    (return (exercise-boundary s "--std" (source file) test)))
+
   (fn wire-case ((name (slice u8))) Boundary
     (uses linux (read name))
     (bounds (stack 8192) (heap 131072) (steps 1152921504606846976))
@@ -1484,6 +1495,93 @@
           "[[,]]\" JsonKind.Invalid" "[[,]]\" JsonKind.Done")))
     (return (Boundary "" "" "" "" "" "")))
 
+  (const MuxTransfers u64 8064)
+
+  (fn mux-sweep () Boundary
+    (uses linux)
+    (bounds (stack 8192) (heap 131072) (steps 1152921504606846976))
+
+    (let (mut probe)
+      "(let (mut client) (type Multiplexer (mux-new true))) (let (mut server) (type Multiplexer (mux-new false)))")
+    (set! probe
+      (args probe
+        "(let a (ref client)) (let b (ref server)) (let (mut sent) (type u64 0))"))
+    (set! probe
+      (args probe
+        "(for i 1 17 (if (== (& i 1) 1) (body (send a b Syn (u8 i) 0 0)) (body (send b a Syn (u8 i) 0 0))))"))
+    (set! probe
+      (args probe
+        "(for i 0 2016 (let id (u8 (+ 1 (& (* 7 i) 15)))) (let n (u8 (+ 1 (% i 63)))) (let k (u8 (- 64 n)))"))
+    (set! probe
+      (args probe
+        "(let cuts (select (< i 1008) (u64 0) (+ (<< i 32) i))) (send a b Data id n cuts) (send b a Data id k cuts)"))
+    (set! probe
+      (args probe
+        "(let half (mux-stream a id)) (assert (and (== half.tx k) (== half.rx n)))"))
+    (set! probe
+      (args probe
+        "(send a b Data id k cuts) (send b a Data id n cuts) (refuse a Data id 1 MuxStatus.Blocked)"))
+    (set! probe
+      (args probe
+        "(send b a WindowUpdate id n cuts) (send a b WindowUpdate id k cuts)"))
+    (set! probe
+      (args probe
+        "(let left (mux-stream a id)) (let right (mux-stream b id)) (assert (and (== left.tx n) (== right.rx n) (== left.rx k) (== right.tx k)))"))
+    (set! probe
+      (args probe
+        "(send a b WindowUpdate id n cuts) (send b a WindowUpdate id k cuts) (set! sent (+ sent 4)))"))
+    (let (mut digits) (type (array u8 20)))
+    (set! probe
+      (args probe
+        (join "(assert (== sent "
+          (join (window digits 0 (u64-to-dec digits MuxTransfers)) "))"))))
+    (Boundary "main" probe "MuxStatus.Blocked" "MuxStatus.Rejected" "left.tx n"
+      "left.tx k"))
+
+  (const TracePositions u64 3201)
+
+  (fn trace-sweep () Boundary
+    (uses linux)
+    (bounds (stack 8192) (heap 131072) (steps 1152921504606846976))
+
+    (let (mut probe)
+      "(let (mut data) (type (array u8 99))) (let (mut payload) (type (array u8 32))) (let (mut count) (type u64 0))")
+    (set! probe
+      (args probe "(set! (at data 0) 0x92) (set! (at data 98) 0x57) (for size 0 33"))
+    (set! probe
+      (args probe
+        "(let (mut ring) (type TraceRing (trace-init (window data 1 97) false))) (let r (mut-ref ring)) (let (mut event) (type TraceEvent))"))
+    (set! probe
+      (args probe
+        "(for turn 0 97 (for j 0 32 (set! (at payload j) (u8 (+ (* j 67) turn size))))"))
+    (set! probe
+      (args probe
+        "(let before (trace-status r)) (assert (and (== before.head (% (* turn 96) 97)) (== before.used 0)))"))
+    (set! probe
+      (args probe
+        "(assert (trace-record r 1 7 turn (window payload 0 size))) (assert (trace-record r 2 8 turn (window payload size (- 32 size))))"))
+    (set! probe
+      (args probe
+        "(assert (not (trace-record r 3 9 turn \"\"))) (let full (trace-status r)) (assert (and (== full.used 96) (== full.next (* 2 (+ turn 1)))))"))
+    (set! probe
+      (args probe
+        "(for part 0 2 (assert (trace-pop r (mut-ref event))) (let start (* part size)) (let n (select (== part 0) size (- 32 size)))"))
+    (set! probe
+      (args probe
+        "(assert (and (== event.seq (+ (* 2 turn) part)) (== event.virtual-time turn) (== event.kind (+ 1 part)) (== event.actor-id (+ 7 part)) (== event.size n)))"))
+    (set! probe
+      (args probe
+        "(for j 0 32 (if (< j n) (body (assert (== (at event.payload j) (at payload (+ start j))))) (body (assert (== (at event.payload j) 0))))))"))
+    (set! probe
+      (args probe
+        "(assert (and (== (at data 0) 0x92) (== (at data 98) 0x57))) (set! count (+ count 1))))"))
+    (let (mut digits) (type (array u8 20)))
+    (set! probe
+      (args probe
+        (join "(assert (== count "
+          (join (window digits 0 (u64-to-dec digits TracePositions)) "))"))))
+    (Boundary "main" probe "full.used 96" "full.used 97" "(+ 7 part)" "(+ 8 part)"))
+
   (fn totals ((plan (ref Suite)) (vectors Source) (extra u64)) unit
     (uses linux (read plan vectors))
     (bounds (stack 8192) (steps 1152921504606846976))
@@ -1567,12 +1665,12 @@
           (metric " ws_controls=" controls)))
       (on (same name "mux")
         (body
-          (metric "mux_splits=2272 mux_transfers=4096 mux_bad_frames=18 mux_audits="
-            plan.audits)
+          (metric "mux_splits=2272 mux_transfers=" (+ 4096 MuxTransfers))
+          (metric " mux_bad_frames=18 mux_audits=" plan.audits)
           (metric " mux_controls=" controls)))
       (on (same name "trace")
         (body
-          (metric "trace_positions=" (* 67 33))
+          (metric "trace_positions=" (+ (* 67 33) TracePositions))
           (metric " trace_bit_flips=512 trace_truncations=64 trace_controls="
             controls)))
       (on (or (same name "compress") (same name "collections"))
@@ -1742,6 +1840,10 @@
       (let checked
         (exercise-boundary session (args plan.deps plan.lib) vectors recovery))
       (set! extra (+ extra checked)))
+    (when (same name "mux")
+      (set! extra (+ extra (exercise-boundary session plan.lib vectors (mux-sweep)))))
+    (when (same name "trace")
+      (set! extra (+ extra (exercise-boundary session plan.lib vectors (trace-sweep)))))
     (totals plan vectors extra)
     (return unit))
 
