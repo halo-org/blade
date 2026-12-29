@@ -81,7 +81,7 @@
     (when (either sh 4 5)
       (diag-write " ")
       (write-u64 (>> ty 24)))
-    (when (and (> sh 0) (<= sh 5)) (diag-write ")")))
+    (when (between sh 1 5) (diag-write ")")))
 
   (fn die-slice ((c (ref Driver)) (id u64) (found u64)) unit
     (uses linux (read c))
@@ -191,8 +191,7 @@
       (let o c.out)
       (le16 o 0x6850)
       (le32 o id)
-      (le o 0x2bfe68948 8)
-      (le o 0x10ba 5)
+      (fixed o "4889e6 bf02000000 ba10000000")
       (syscall o 1)
       (le32 o 0x10f88348)
       (trap-edge c 0x850f)
@@ -613,19 +612,13 @@
     (uses (write o))
     (bounds (stack 80) (steps 1024))
 
-    (if (or (< pos 128) (>= pos 0xffffff80))
-      (body
-        (let i o.used)
-        (when (<= (+ i 2) (len o.data))
-          (set! (at o.data i) (+ base 0x40))
-          (set! (at o.data (+ i 1)) pos)
-          (set! o.used (+ i 2))
-          (return unit))
-        (byte o (+ base 0x40))
-        (byte o pos))
-      (body
-        (byte o (+ base 0x80))
-        (le32 o pos))))
+    (when (or (< pos 128) (>= pos 0xffffff80))
+      (let modrm (& (+ base 0x40) 255))
+      (when (<= (+ o.used 2) (len o.data)) (return (le16 o (| modrm (<< pos 8)))))
+      (byte o modrm)
+      (return (byte o pos)))
+    (byte o (+ base 0x80))
+    (le32 o pos))
 
   (fn frame-op ((o (ref Buffer)) (op u64) (base u64) (pos u64)) unit
     (uses (write o))
@@ -755,11 +748,8 @@
     (when (== n 8)
       (when (nonzero pos) (return (frame-op o 0x8948 5 pos)))
       (le16 o 0x8948))
-    (if (is-zero pos)
-      (body
-        (byte o 7))
-      (body
-        (offset o 5 pos))))
+    (when (is-zero pos) (return (byte o 7)))
+    (offset o 5 pos))
 
   (fn stash ((c (ref Driver)) (t u64)) u64
     (uses (write c))
@@ -803,7 +793,6 @@
       (body
         (when
           (and
-            (not push)
             (not o.error)
             (== (>> c.fresh 32) id)
             (== (>> c.held-word 32) o.used)
@@ -813,23 +802,16 @@
           (set! c.frame (- c.frame 16))
           (set! c.fresh 0)
           (set! c.held-word 0)
+          (when push (le16 o 0x5052))
           (return (elem t)))
-        (if push
-          (body
-            (le o 0x30ff0870ff 5))
-          (body
-            (le o 0x008b4808508b48 7))))
+        (le o (select-word push 0x30ff0870ff 0x008b4808508b48) (select-word push 5 7)))
       (body
         (when (neither (shape t) 4 5) (die-slice c id t))
         (let n (>> t 24))
         (if (and push (< n 2147483648))
           (body
-            (if (< n 128)
-              (body
-                (byte-pair o 0x6a n))
-              (body
-                (byte o 0x68)
-                (le32 o n)))
+            (byte o (select-word (< n 128) 0x6a 0x68))
+            (le o n (select-word (< n 128) 1 4))
             (byte o 0x50))
           (body
             (byte o 0xba)
@@ -941,10 +923,8 @@
     (uses (write c))
     (bounds (stack 1352) (steps 140737488355328))
 
-    (let (mut r) (type u64))
-    (when c.tuned
-      (set! r (home c id))
-      (when (is-zero r) (set! r (inherit-home c id))))
+    (let (mut r) (home c id))
+    (when (and c.tuned (is-zero r)) (set! r (inherit-home c id)))
     (let o c.out)
     (let (mut pos) (type u64))
     (when (or (is-zero r) (aggregate-value t))
@@ -1074,12 +1054,8 @@
 
     (when (and value (not (aggregate-value ft)))
       (load-op o ft)
-      (if (is-zero off)
-        (body
-          (byte o 0))
-        (body
-          (offset o 0 off)))
-      (return unit))
+      (when (is-zero off) (return (byte o 0)))
+      (return (offset o 0 off)))
     (when (nonzero off)
       (le16 o 0x8d48)
       (offset o 0 off)))
@@ -1198,7 +1174,11 @@
     (when
       (and
         (>= (kind c idx) Tok.And)
-        (not (and c.tuned (either (kind c idx) Tok.At Tok.Field))))
+        (not
+          (and c.tuned
+            (or
+              (either (kind c idx) Tok.At Tok.Field)
+              (and (unmarked c) (nonzero (local-projection c idx)))))))
       (return false))
     (if c.tuned
       (body
@@ -1770,7 +1750,7 @@
       (and c.tuned fast
         (not fresh)
         (unmarked c)
-        (or (descriptor ty) (and (== (shape ty) 4) (< (>> ty 24) 0x80000000))))
+        (or (descriptor ty) (and (either (shape ty) 4 5) (< (>> ty 24) 0x80000000))))
       (cond
         (on (descriptor ty) (body (descriptor-guard c id)))
         (on (< (>> ty 24) 128) (body (small-guard c id (>> ty 24))))
@@ -1781,9 +1761,9 @@
       (scaled-address c (elem ty) reading)
       (return (elem ty)))
     (when (not (or short fresh))
-      (let _ (unpack c base ty (not c.tuned))))
+      (let _ (unpack c base ty (not (and c.tuned fast)))))
     (when (not fast)
-      (when c.tuned (le16 o 0x5052))
+      (when fresh (le16 o 0x5052))
       (prefix-push c 2)
       (when (>= (expression c idx) 256) (die c idx 27))
       (prefix-pop c 2))
@@ -1965,8 +1945,7 @@
       (return false))
     (load-rax c (second-slot id))
     (when (not c.tuned)
-      (le o 0xc031c18948 5)
-      (le32 o 0x40f98348)
+      (fixed o "4889c1 31c0 4883f940")
       (let high (jump c 0x830f))
       (literal c mask)
       (le o 0x1e08348e8d348 7)
@@ -1975,8 +1954,7 @@
       (return true))
     (le16 o 0xb948)
     (le o mask 8)
-    (le o 0xc2920fc1a30f48 7)
-    (le o 0xd020c0920f403c 7)
+    (fixed o "480fa3c1 0f92c2 3c40 0f92c0 20d0")
     (when outside (le16 o 0x134))
     (le24 o 0xc0b60f)
     (return true))
@@ -1994,14 +1972,12 @@
         (le o 0x7fffffffc1f7 6)
         (trap-edge c 0x840f)
         (set! op 0x5e))
-      (le o 0xc96e0f66c06e0f66 8)
-      (le16 o 0x0ff3)
+      (fixed o "660f6ec0 660f6ec9 f30f")
       (byte o op)
       (le o 0xc07e0f66c1 5)
       (return t))
     (when (== k 6) (die c id 28))
-    (le o 0x1048100f00100f 7)
-    (le o 0x1059100f11100f 7)
+    (fixed o "0f1000 0f104810 0f1011 0f105910")
     (le24 o (+ 0xc2000f (<< op 8)))
     (le24 o (+ 0xcb000f (<< op 8)))
     (address o (reserve c 32))
@@ -2024,11 +2000,8 @@
     (uses (write c))
     (bounds (stack 72) (steps 2048))
 
-    (if (or c.tuned c.frame-ops)
-      (body
-        (le16 c.out 0xc085))
-      (body
-        (le24 c.out 0xc08548))))
+    (when (or c.tuned c.frame-ops) (return (le16 c.out 0xc085)))
+    (le24 c.out 0xc08548))
 
   (fn reuse-cc ((o (ref Buffer)) (k u64) (suffix u64)) u64
     (uses (write o))
@@ -2635,7 +2608,11 @@
       (return true))
     (for count 0 64
       (when (== (>> n count) 1)
-        (le24-byte c.out (+ 0xe8c148 (<< r 16)) count)
+        (if (and (== t ValueType.U32) (is-zero r) (== count 1))
+          (body
+            (le16 c.out 0xe8d1))
+          (body
+            (le24-byte c.out (+ 0xe8c148 (<< r 16)) count)))
         (return true)))
 
     (return false))
@@ -2706,9 +2683,9 @@
         (or (== k 3) (nonzero alu))
         (tagged c b Tok.Name)
         (or c.tuned (not (unit-name c b))))
-      (when (and c.tuned (== t ValueType.U32) (== k Tok.Add) (unmarked c))
+      (when (and c.tuned (== t ValueType.U32) (either k Tok.Add Tok.Sub) (unmarked c))
         (let r (scalar-home c b t))
-        (when (nonzero r)
+        (when (and (nonzero r) (or (== k Tok.Add) (< r 8)))
           (when (>= r 8) (byte o 0x44))
           (byte-pair o alu (+ 192 (* 8 (& r 7))))
           (return t)))
@@ -2839,12 +2816,9 @@
 
     (when (other-tag c id Tok.Integer) (return false))
     (let n (number c id))
-    (when (or (>= n 0x80000000) (and c.tuned (>= n 128))) (return false))
-    (if (< n 128)
-      (body
-        (le16 c.out (| 0x6a (<< n 8))))
-      (body
-        (le c.out (| 0x68 (<< n 8)) 5)))
+    (when (>= n 0x80000000) (return false))
+    (byte c.out (select-word (< n 128) 0x6a 0x68))
+    (le c.out n (select-word (< n 128) 1 4))
     (return true))
 
   (fn argument ((c (ref Driver)) (id u64) (t u64)) unit
@@ -2854,7 +2828,7 @@
     (let o c.out)
     (let scalar (numeric (u32 t)))
     (let (mut k) (kind c id))
-    (when (and (== k Tok.Name) (not (unit-name c id)))
+    (when (value-name c id)
       (let index (find-slot c id))
       (when (and (is-zero index) scalar)
         (set! id (constant-rhs c id t))
@@ -2862,12 +2836,7 @@
       (when (nonzero index)
         (let slot (local-at c index))
         (let pos slot.pos)
-        (when
-          (and c.tuned
-            (== slot.ty t)
-            (>= (>> pos 32) 8)
-            (< (>> pos 32) 12)
-            (unmarked c))
+        (when (and c.tuned (== slot.ty t) (between (>> pos 32) 8 11) (unmarked c))
           (return (le16 o (+ 0x5041 (<< (& (>> pos 32) 7) 8)))))
         (when
           (and
@@ -3179,12 +3148,9 @@
     (bounds (stack 80) (steps 32768))
 
     (let o c.out)
-    (if (== limit SliceEnd)
-      (body
-        (le24 o 0xd13948))
-      (body
-        (le16 o 0xf981)
-        (le32 o limit))))
+    (when (== limit SliceEnd) (return (le24 o 0xd13948)))
+    (le16 o 0xf981)
+    (le32 o limit))
 
   (fn scan-guard ((c (ref Driver)) (limit u64)) unit
     (uses (write c))
@@ -4158,8 +4124,8 @@
       (let base (expression c a))
       (when (and c.tuned (unmarked c) (literal-offset c id base b false 0 0))
         (return (view-type c a base (pack c id (elem base)))))
-      (let item (unpack c a base false))
-      (le16 o 0x5052)
+      (let item (unpack c a base c.tuned))
+      (when (not c.tuned) (le16 o 0x5052))
       (prefix-push c 2)
       (when (not (push-integer c (constant-rhs c b ValueType.U64)))
         (let _ (expression c b))
@@ -4242,10 +4208,11 @@
       (prefix-push c 1)
       (let buf (expression c b))
       (prefix-pop c 1)
-      (reject-if c b 43 (or (== (shape buf) 2) (!= (unpack c b buf false) 5)))
-      (checked-access c 1)
-      (le32 o 0x02fa8348)
-      (trap-edge c 0x820f)
+      (when (not (and c.tuned (== (& buf 0xffffff) 0x400005) (>= (>> buf 24) 2)))
+        (reject-if c b 43 (or (== (shape buf) 2) (!= (unpack c b buf false) 5)))
+        (checked-access c 1)
+        (le32 o 0x02fa8348)
+        (trap-edge c 0x820f))
       (le32 o 0x5fc68948)
       (syscall o 228)
       (return 9))
@@ -4578,15 +4545,13 @@
 
   (fn field-store ((c (ref Driver)) (a u64) (v u64)) bool
     (uses (write c))
-    (bounds (stack 1400) (steps 4503599627370496))
+    (bounds (stack 1392) (steps 4503599627370496))
 
     (let member (local-projection c a))
     (when (is-zero member) (return false))
-    (let ix (find-slot c (& member 0xffffffff)))
-    (when (is-zero ix) (return false))
-    (let slot (local-at c ix))
-    (let ty slot.ty)
-    (let r (>> slot.pos 32))
+    (let name (u32 member))
+    (let ty (local-type c name))
+    (let r (scalar-home c name ty))
     (when
       (or
         (is-zero r)
@@ -5154,18 +5119,13 @@
     (let o c.out)
     (let (mut slow) (type (array u64 7)))
     (when c.tuned
-      (le o 0x5ba20fc03153 6)
-      (le24 o 0x07f883)
+      (fixed o "53 31c0 0fa2 5b 83f807")
       (set! (at slow 2) (jump c 0x820f))
-      (le o 0xa20f00000001b853 8)
-      (le o 0x18000000e181 6)
-      (le o 0x5b18000000f981 7)
+      (fixed o "53 b801000000 0fa2 81e100000018 81f900000018 5b")
       (set! (at slow 3) (jump c 0x850f))
-      (le o 0xd0010fc931 5)
-      (le32 o 0x063c0624)
+      (fixed o "31c9 0f01d0 2406 3c06")
       (set! (at slow 4) (jump c 0x850f))
-      (le o 0xc93100000007b853 8)
-      (le o 0x5b20c3f6a20f 6)
+      (fixed o "53 b807000000 31c9 0fa2 f6c320 5b")
       (set! (at slow 5) (jump c 0x840f)))
     (for i 0 2
       (invariant (<= i 2))
@@ -5258,8 +5218,7 @@
         (set! wrap (jump c 0x820f))))
     (le32 o 0x08783b48)
     (let short (jump c 0x870f))
-    (le24 o 0x080348)
-    (le o 0xc62948ce8948 6)
+    (fixed o "480308 4889ce 4829c6")
     (le24-byte o 0xc68348 (- n 1))
     (le24-byte o 0xfe8348 (+ n 15))
     (let aliases (jump c 0x820f))
@@ -5657,28 +5616,28 @@
 
   (fn prefix-word ((c (ref Driver)) (n u64)) unit
     (uses (write c))
-    (bounds (stack 216) (steps 134217728))
+    (bounds (stack 184) (steps 134217728))
 
     (let o c.out)
     (when (== n 1) (return (le32 o 0x083cb60f)))
     (le16 o 0xf983)
     (byte o (- 256 n))
-    (let fast (jump c 0x860f))
+    (let fast (short-exit o 0x76))
     (le32 o 0x083cb60f)
     (for j 1 n
       (le o 0xe6c10834b60fc1ff 8)
       (byte o (* j 8))
       (le16 o 0xf709))
 
-    (let done (jump c 0xe9))
-    (bind o fast)
+    (let done (short-exit o 0xeb))
+    (bind-short o fast)
     (if (== n 4)
       (body
         (le24 o 0x083c8b))
       (body
         (le32 o 0x083cb70f)
         (when (== n 3) (fixed o "83c102 0fb63408 c1e610 09f7"))))
-    (return (bind o done)))
+    (return (bind-short o done)))
 
   (fn prefix-failure ((c (ref Driver)) (id u64) (chain u64)) u64
     (uses (write c))
@@ -5797,11 +5756,10 @@
     (le24 o 0xd13948)
     (trap-edge c 0x830f)
     (checked-access c 1)
-    (le o 0xef81083cb60f 6)
-    (le32 o low)
-    (le16 o 0xff81)
-    (le32 o (- high low))
-    (let done (jump c 0x870f))
+    (le32 o 0x083cb60f)
+    (assert (narrow-imm o Tok.Sub low 7))
+    (compare-immediate o 7 (- high low))
+    (let done (short-exit o 0x77))
     (reg-op o 0x6b acc acc)
     (byte o radix)
     (reg-op o 1 acc 7)
@@ -5809,7 +5767,7 @@
     (trap-edge c 0x870f)
     (le16 o 0xc1ff)
     (back-edge c top 0xe9)
-    (bind o done)
+    (bind-short o done)
     (mov o index 1)
     (return true))
 
@@ -5974,11 +5932,8 @@
 
     (let o c.out)
     (when (nonzero saves) (preserve o saves true))
-    (if (is-zero c.cleanup)
-      (body
-        (le16 o 0xc3c9))
-      (body
-        (le32 o (| 0xc2c9 (<< c.cleanup 16))))))
+    (when (is-zero c.cleanup) (return (le16 o 0xc3c9)))
+    (le32 o (| 0xc2c9 (<< c.cleanup 16))))
 
   (fn statement ((c (ref Driver)) (id u64)) unit
     (uses (write c))
@@ -6037,6 +5992,19 @@
           (not (shared-source c a))))
       (return unit))
     (when (== k Tok.Put)
+      (when
+        (and c.tuned
+          (value-name c a)
+          (tagged c b Tok.Integer)
+          (tagged c (child b) Tok.Integer)
+          (unmarked c)
+          (== (& (local-type c a) 0xffffff) 0x400002)
+          (< (number c b) 128)
+          (< (number c b) (>> (local-type c a) 24)))
+        (load-rax c a)
+        (prove-prefix c id (+ (number c b) 1) (>> (local-type c a) 24))
+        (assert (leaf-store c 2 (child b) 0 (number c b)))
+        (return (writable-place c a false)))
       (let t (place c id false))
       (writable-place c a false)
       (let value (next c b))
@@ -6580,11 +6548,8 @@
       (plan-regs c d body-id)
       (let keep (at c.pc (second-slot d)))
       (let inner (nonzero keep))
-      (if inner
-        (body
-          (preserve o keep false))
-        (body
-          (when (nonzero c.saves) (preserve o c.saves false))))
+      (when (or inner (nonzero c.saves))
+        (preserve o (select-word inner keep c.saves) false))
       (for i 0 c.top
         (invariant (<= i c.top))
         (let slot (ref (at c.locals i)))
@@ -6848,10 +6813,7 @@
     (when (not c.tuned) (le o 0xc80148ceaf0f48 7))
     (le o 0xc357 2)
     (when (not c.tuned)
-      (le o 0x830f08483b48 6)
-      (le32 o 0xffffffd4)
-      (le o 0xcaaf0f48d2b60f 7)
-      (le o 0xc39148080348 6))
+      (fixed o "483b4808 0f83d4ffffff 0fb6d2 480fafca 480308 4891 c3"))
     (let first o.used)
     (when (or (pool-strings c) (pool-types c))
       (reset-pool (window c.values 1 (<< 1 StringPoolBits)) (pool-types c)))

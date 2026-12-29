@@ -268,6 +268,76 @@
 
     (return checks))
 
+  (fn index-operands ((s (ref Launch)) (modes (slice u8))) u64
+    (uses linux (write s) (read modes))
+    (bounds (stack 131072) (heap 33554432) (steps 18446744073709551615))
+
+    (let file "test/blade/codegen/index_operands.blade")
+    (canonical s file)
+    (let libs "bench/blade/lib/matches.blade bench/blade/lib/bits32.blade")
+    (let src (source file))
+    (save (path s "@/vector") (edit-source src "lanes" "(array f32 8)" "(vec f32 8)"))
+    (save (path s "@/immutable") (edit-source src "fixed" "(mut bytes)" "bytes"))
+    (save
+      (path s "@/one-past")
+      (edit-source src "fixed" "set! (at bytes 127)" "set! (at bytes 129)"))
+    (let (mut tiers) (Cursor modes))
+    (let (mut checks) (type u64 0))
+    (while (> (len tiers.data) 0)
+      (decreases (len tiers.data))
+      (let tier (next-item (ref tiers)))
+      (let cc (args release tier))
+      (reject s
+        (args cc (args "@/immutable" libs)) 24 "cannot write to an immutable local")
+      (reject s (args cc (args "@/one-past" libs)) 6 "slice index fixed: set!")
+      (build-image s (args cc (args "@/vector" libs)) "@/operands")
+      (verify-both s "@/operands" 0)
+      (when (or (same tier "build") (same tier "--internal-release"))
+        (let code (load (path s "@/operands")))
+        (need (has code (hex-bytes "c600aa4c89c8c6407f55")) "byte stores at 0 and 127")
+        (need
+          (has code (hex-bytes "488d8080000000448800"))
+          "128-byte displacement fallback")
+        (need (has code (hex-bytes "488d407e66448900")) "halfword from register")
+        (need (has code (hex-bytes "488d407cc700efcdab89")) "word immediate")
+        (need (has code (hex-bytes "488d40784c8900")) "doubleword from register")
+        (need (has code (hex-bytes "4883f9080f83")) "vector lane limit")
+        (need (has code (hex-bytes "ff7008ff30")) "push descriptor words")
+        (need (has code (hex-bytes "688000000050")) "push long array length")
+        (need (has code (hex-bytes "4801c852506a01")) "nested window register pair")
+        (need (has code (hex-bytes "83f9fe7611")) "two-byte wrap branch")
+        (need (has code (hex-bytes "83f9fd761c")) "three-byte wrap branch")
+        (need (has code (hex-bytes "83f9fc7627")) "four-byte wrap branch")
+        (need
+          (has code (hex-bytes "488b004889c14c89e0483b4808"))
+          "projected index before descriptor")
+        (need
+          (has code (hex-bytes "81ef800000004883ff097714"))
+          "radix base 128 and short range exit")
+        (need
+          (has code (hex-bytes "29d8d1e8"))
+          "word subtraction and power-of-two quotient")
+        (need
+          (has code (hex-bytes "688000000068ffffff7f")) "signed immediate endpoints")
+        (need
+          (has code (hex-bytes "68ffffff7fb80000008050"))
+          "high bit requires zero extension")
+        (need (has code (hex-bytes "4883fa020f82")) "short or dynamic timestamp guard")
+        (need
+          (has code (hex-bytes "6a014c89c04889c65fb8e4000000"))
+          "fixed timestamp without descriptor length")
+        (set! checks (+ checks 19)))
+      (execute s "@/operands" 0)
+      (let (mut command) (type (slice u8) "@/operands"))
+      (for i 0 18
+        (set! command (args command "x"))
+        (execute s command 255)
+        (require s (same s.output "") "index trap must precede store value"))
+
+      (set! checks (+ checks 21)))
+
+    (return checks))
+
   (fn view-controls ((s (ref Launch)) (cmd (slice u8))) u64
     (uses linux (write s) (read cmd))
     (bounds (stack 65536) (heap 8388608) (steps 1152921504606846976))
@@ -404,7 +474,9 @@
         (when (or (same tier "build") (same tier "--internal-release"))
           (let code (load (path s "@/homes")))
           (need
-            (has code (hex-bytes "5250b80000008050"))
+            (has code
+              (hex-bytes
+                (select (== profile 0) "ff7008ff30b80000008050" "5250b80000008050")))
             "unsigned offset above signed push range")
           (need (has code (hex-bytes "4889c259585e4829ce0f82")) "variable offset guard")
           (set! checks (+ checks 2))
@@ -894,6 +966,7 @@
             (+
               (edges s row.data)
               (compact-indices s row.data)
+              (index-operands s row.data)
               (counted-loops s row.data)))
           (set! label "opt_edge_checks=")))
       (on (same name "fast")
