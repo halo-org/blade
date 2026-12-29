@@ -1,5 +1,6 @@
 #include "x86.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* Little-endian x86-64 target. All scalar arithmetic is unsigned, modulo 2^w.
@@ -30,6 +31,19 @@ static U sx(U v, unsigned w) { return (v ^ top(w)) - top(w); }
 static Arg imm(U v) { return (Arg){IMM, v}; }
 static Arg reg(unsigned r) { return (Arg){REG, r}; }
 
+/* Operand reads have four possible sizes. Constant copies also handle
+   unaligned bytes without a host alignment assumption. */
+static U little(const uint8_t *p, unsigned bytes)
+{
+    switch (bytes) {
+    case 1: return *p;
+    case 2: { uint16_t v; memcpy(&v, p, sizeof v); return v; }
+    case 4: { uint32_t v; memcpy(&v, p, sizeof v); return v; }
+    case 8: { uint64_t v; memcpy(&v, p, sizeof v); return v; }
+    default: abort();
+    }
+}
+
 static U take(Decode *d, unsigned count)
 {
     if (d->fault) return 0;
@@ -39,12 +53,15 @@ static U take(Decode *d, unsigned count)
                      : !d->x ? NULL : x86_ptr(d->x, d->x->cpu.rip + d->length, count, EXEC);
     if (!p) { d->fault = PAGE_FAULT; return 0; }
     d->length += count;
-    U value = 0;
-    memcpy(&value, p, count);
-    return value;
+    return little(p, count);
 }
 
-static unsigned byte(Decode *d) { return take(d, 1); }
+static unsigned byte(Decode *d)
+{
+    if (d->length < 15 && d->length < d->available && !d->fault)
+        return d->fetch[d->length++];
+    return take(d, 1);
+}
 static U take_signed(Decode *d, unsigned n) { return sx(take(d, n), 8 * n); }
 static U literal(Decode *d, unsigned w)
 {
@@ -523,7 +540,7 @@ static U load(X86 *x, Arg a, unsigned w)
     switch (a.kind) {
     case REG: v = x->cpu.gpr[a.value]; break;
     case HIGH: v = x->cpu.gpr[a.value] >> 8; break;
-    case MEM: memcpy(&v, x->memory + (a.value - x->base), w / 8); break;
+    case MEM: return little(x->memory + (a.value - x->base), w / 8);
     default: v = a.value; break;
     }
     return v & mask(w);
