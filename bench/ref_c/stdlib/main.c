@@ -305,5 +305,7 @@ int main(void) {
     bench_schedslots();
     bench_beacons();
     bench_medians();
+    bench_frontkeys();
+    bench_deltapack();
     return fflush(stdout) != 0;
 }
