@@ -38,6 +38,8 @@
 #include "respin.h"
 #include "vacancies.h"
 #include "rangefills.h"
+#include "renewals.h"
+#include "pointers.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -950,6 +952,21 @@ static void rangefills_cases(void) {
     check(rangefills_sample(1, 0, 7, 0) == fold(1, 0), "empty range buffer");
 }
 
+static void renewals_cases(void) {
+    uint64_t h = 1;
+    for (unsigned tag = 1; tag <= 64; ++tag) h = fold(fold(h, 0), tag);
+    check(renewals_sample(1, 0, 1, 1) == h, "replaced timer goes last on a tie");
+}
+
+static void pointers_cases(void) {
+    uint64_t root = fold(fold(fold(fold(1, 4), 1), 'A'), 0);
+    check(pointers_sample(1, 0, 1, 1) == root, "one label and pointer to root");
+    uint64_t three = pointers_sample(1, 0, 63, 3);
+    check(pointers_sample(1, 0, 63, 4) == fold(three, 0), "DNS size limit");
+    uint64_t sixteen = pointers_sample(1, 0, 1, 16);
+    check(pointers_sample(1, 0, 1, 17) == fold(sixteen, 0), "DNS pointer limit");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1005,4 +1022,6 @@ void test_kernels(void) {
     respin_cases();
     vacancies_cases();
     rangefills_cases();
+    renewals_cases();
+    pointers_cases();
 }

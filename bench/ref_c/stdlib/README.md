@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 753 workloads in both Blade Dev and Release,
+The first command checks 785 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -99,6 +99,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [respin](respin.blade) | RESP3 pipelines, nested aggregates, nullable values, signed limits and malformed prefixes |
 | [vacancies](vacancies.blade) | Slab release strides, duplicate frees, occupancy masks and lowest-free reallocation |
 | [rangefills](rangefills.blade) | B-tree deletion, partial refill with shifted keys and asymmetric output limits on inclusive ranges |
+| [renewals](renewals.blade) | Full timer queues, stale handles after replacement, early polls and insertion order on deadline ties |
+| [pointers](pointers.blade) | DNS suffix expansion across the offset high byte, 16-hop limit and 255-byte name ceiling |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
