@@ -204,8 +204,16 @@ sanitize: $(BUILD)/san $(FIXTURES) $(BUILD)/peak $(BUILD)/tuned-san tuned-images
 	$(BUILD)/tuned-san $(IMAGES) $(BUILD)/san.cases
 	python3 $(TEST) $(BUILD)/san $(BUILD)
 
-check: $(BUILD)/gcc $(BUILD)/clang $(BUILD)/tuned-gcc $(BUILD)/tuned-clang sanitize
+# Every reference pass has private fixtures and consumes the same read-only
+# compiler. Let parallel builds overlap the three CLI passes with replay.
+.PHONY: reference-gcc reference-clang native-replay
+reference-gcc reference-clang: reference-%: $(BUILD)/% $(FIXTURES) $(BUILD)/peak tuned-images
+	python3 $(TEST) $(BUILD)/$* $(BUILD)
+
+native-replay: tuned-images
 	$(MAKE) native-check COMPILER=$(BUILD)/compiler
+
+check: sanitize native-replay reference-gcc reference-clang $(BUILD)/tuned-gcc $(BUILD)/tuned-clang
 	$(BUILD)/tuned-gcc $(IMAGES) $(BUILD)/gcc.cases
 	$(BUILD)/tuned-clang $(IMAGES) $(BUILD)/clang.cases
 	cmp $(BUILD)/gcc.cases $(BUILD)/clang.cases
@@ -215,8 +223,6 @@ check: $(BUILD)/gcc $(BUILD)/clang $(BUILD)/tuned-gcc $(BUILD)/tuned-clang sanit
 	$(BUILD)/replay-dev <$(BUILD)/gcc.cases
 	$(BUILD)/replay-release <$(BUILD)/clang.cases
 	@echo tuned_replay=2
-	python3 $(TEST) $(BUILD)/gcc $(BUILD)
-	python3 $(TEST) $(BUILD)/clang $(BUILD)
 
 test: check
 

@@ -1,4 +1,5 @@
 """Native stack witnesses and an independent ELF and manifest reader."""
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from itertools import combinations, permutations, product
 from pathlib import Path
@@ -936,6 +937,75 @@ def streamed_manifest(tmp):
     return mismatches
 
 
+def native_pairs(tmp, sources, compiler, mode):
+    # The canonical single segment, bootstrap entry and frame directory
+    # are checked independently of the code. Toggle neighbouring bits in
+    # every byte, including the high/low pair across the byte boundary.
+    path = tmp/'subject'
+    checked(compiler, mode, '--nonfunc', *sources, '-o', path)
+    original = read_exe(path)
+    frames, magic = struct.unpack_from('<Q8s', original, len(original)-16)
+    table = len(original)-16*(frames+1)
+    assert frames and magic == b'BLADETV1' and table-28 >= 152
+    for verifier in ('blade1', 'blade_rel'):
+        checked(BUILD/'compiler'/verifier, 'verify', path)
+    line, = audit(path, '--native')
+    assert line.startswith(f'accepted native structural-only frames={frames} ')
+    assert checked(AUDIT, '/dev/stdin', '--native', data=original).stdout == (line+'\n').encode()
+    image = bytearray(original)
+    rejected = 0
+    for block in (range(152), range(table-28, table), range(len(image)-16, len(image))):
+        for offset in block:
+            for shift in range(8):
+                mask = (1 << shift) | (1 << ((shift+1) % 8))
+                image[offset] ^= mask
+                refusal = checked(AUDIT, '/dev/stdin', '--native', data=image, status=1)
+                if offset < 120:
+                    assert refusal.stdout in (b'rejected elf\n', b'offset=0 rejected native-structure\n')
+                else:
+                    assert refusal.stdout == b'offset=0 rejected native-structure\n'
+                rejected += 1
+                image[offset] ^= mask
+    assert image == original and audit(path, '--native') == [line]
+    return rejected
+
+
+def independent_controls(tmp):
+    # Keep subprocess-heavy cases independent, especially when every
+    # CLI invocation starts the sanitizer runtime. A private directory
+    # per family prevents simultaneous manifest writers from colliding.
+    cases = [(striped_policies, 90*89), (dense_labels, 105*2*13),
+             (rotating_labels, 14*15*14), (register_manifest, 15+15*14+15*14*13//2),
+             (streamed_manifest, 3*517), (shuffled_manifest, 8*24*6),
+             (paired_policies, 7*8*4*3), (region_manifest, 16*3+15+16*16),
+             (partition_manifest, 8*46*2), (range_manifest, 9*8*2),
+             (coverage_manifest, 6*6*15)]
+    codegen = ROOT/'test/blade/codegen'
+    samples = [sorted((ROOT/'examples/meter').glob('*.blade')),
+               [ROOT/'test/runner/fixtures/specialize.blade'],
+               [codegen/'index_guards.blade'], [codegen/'counted_loops.blade']]
+    profiles = [('blade1', '--internal-dev'), ('blade_rel', 'build')]
+    products = list(product(samples, profiles))
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        checks = []
+        for run, expected in cases:
+            directory = tmp/run.__name__
+            directory.mkdir()
+            checks.append((pool.submit(run, directory), expected))
+        for i, (sources, (compiler, mode)) in enumerate(products):
+            directory = tmp/f'native-pairs-{i}'
+            directory.mkdir()
+            result = pool.submit(native_pairs, directory, sources, BUILD/'compiler'/compiler, mode)
+            checks.append((result, (152+28+16)*8))
+        attempts = rejected = 0
+        for result, expected in checks:
+            attempts += expected
+            rejected += result.result()
+            assert attempts == rejected
+    print(f'native_pair_images={len(products)} pair_rejections={len(products)*196*8}')
+    return attempts, rejected
+
+
 def integrity(tmp, seed_rejections):
     data = multi_rx()
     path, manifest = tmp/'multi', tmp/'trusted.bin'
@@ -1046,40 +1116,10 @@ def integrity(tmp, seed_rejections):
     attempts = sum(size for _, _, size, _ in executable(data)) + 7 + len(trusted) + 3 + 6
     attempts += len(variants) + len(policies) + 4
     assert attempts == rejected
-    # Three changes per region, adjacent swaps and every encoded byte.
-    attempts += 16*3 + 15 + 16*16
-    rejected += region_manifest(tmp)
-    assert attempts == rejected
-    attempts += 15 + 15*14 + 15*14*13//2
-    rejected += register_manifest(tmp)
-    assert attempts == rejected
-    attempts += 105*2*13
-    rejected += dense_labels(tmp)
-    assert attempts == rejected
-    attempts += 14*15*14
-    rejected += rotating_labels(tmp)
-    assert attempts == rejected
-    attempts += 90*89
-    rejected += striped_policies(tmp)
-    assert attempts == rejected
-    attempts += 9*8*2
-    rejected += range_manifest(tmp)
-    assert attempts == rejected
-    attempts += 6*6*15
-    rejected += coverage_manifest(tmp)
-    assert attempts == rejected
-    attempts += 8*46*2
-    rejected += partition_manifest(tmp)
-    assert attempts == rejected
-    attempts += 8*24*6
-    rejected += shuffled_manifest(tmp)
-    assert attempts == rejected
-    attempts += 7*8*4*3
-    rejected += paired_policies(tmp)
-    assert attempts == rejected
-    attempts += 3*517
-    rejected += streamed_manifest(tmp)
-    assert attempts == rejected
+    total, changed = independent_controls(tmp)
+    attempts += total
+    rejected += changed
+    assert attempts == rejected and rejected >= 30000
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 
 
