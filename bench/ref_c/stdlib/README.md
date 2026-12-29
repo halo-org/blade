@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,201 workloads in both Blade Dev and Release,
+The first command checks 1,233 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -127,6 +127,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [linkports](linkports.blade) | HTML anchors at host and port limits with short writes and escaped queries |
 | [debits](debits.blade) | HTTP/2 padded DATA, connection and stream debits and recovery after a stream error |
 | [muxfaults](muxfaults.blade) | Mux receive credit, split DATA headers, persistent failures and reinitialization |
+| [encpads](encpads.blade) | Base64 and hex output windows one byte short, one byte long and exactly sized |
+| [widekeys](widekeys.blade) | Unsigned 64-bit sort and first-match searches near zero and the largest key |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -461,6 +463,16 @@ another stream tests whether the reader can continue after the debit.
 Each Mux peer sends two DATA frames against one 64-byte grant. If the
 second frame exceeds the remaining grant, the receiver must stop after
 its header and ignore a ping. The same ping must work after reset.
+
+The encoding cases leave a guard on either side of most output windows.
+Both drivers check all 120 bytes after each write attempt. Base64 uses
+all three padding widths. The C reference reads six bits at a time and
+uses the original bytes as the expected result of decoding both formats.
+
+The unsigned sort cases place duplicate keys at opposite ends of the
+64-bit range. The C reference counts each key and visits the counts in
+numeric order. The checksum covers every sorted value and the result of
+32 searches, each followed by a search for a missing neighbor.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
