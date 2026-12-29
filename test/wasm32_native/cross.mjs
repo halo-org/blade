@@ -603,7 +603,7 @@ console.log(JSON.stringify({weaveCases, weaveTraps, weaveRejections}));
 // Three private callees, including a loop with early exits and two mutable
 // parameters passed the same local. ARM64 keeps calls; compact Wasm inlines.
 const splices = portable(fixture('splices.blade'), 'splices', false, true);
-assert(splices.bytes <= 227, 'spliced helpers grew');
+assert(splices.bytes <= 223, 'spliced helpers grew');
 const raw = Buffer.from(splices.memory.buffer);
 let spliceCases = 0;
 for (const start of [1, 1024, 65533]) {
@@ -722,7 +722,7 @@ console.log(JSON.stringify({choiceCases, choiceRejects}));
 // consumes that fact. Store the answers separately so errors cannot cancel.
 const predicateFile = fixture('predicates.blade');
 const predicates = portable(predicateFile, 'predicates', false, true);
-assert(predicates.bytes <= 194, 'predicate fixture grew');
+assert(predicates.bytes <= 192, 'predicate fixture grew');
 const arena = Buffer.from(predicates.memory.buffer);
 let predicateCases = 0, predicateTraps = 0, predicateRejects = 0;
 const spans = [[1, 1], [1023, 1027], [65531, 65535], [131060, 131056], [511, 4096]];
@@ -1206,3 +1206,71 @@ for (const [op, reversed, test] of [
 }
 assert.deepEqual([orderCases, orderTraps, orderFaults, orderRejections], [3094, 1002, 24, 24]);
 console.log(JSON.stringify({orderCases, orderTraps, orderFaults, orderRejections}));
+
+// Inlining exposes a closed expression before the store. Its single use
+// needs neither a reload nor a tee, even when the result is a right operand.
+const scheduleSource = readFileSync(fixture('schedules.blade'), 'utf8');
+let scheduled = 0, scheduleTraps = 0, scheduleFaults = 0, scheduleRejects = 0;
+for (const [name, op, evaluate] of [
+    ['sub', '-', (x, k) => x - k],
+    ['left', '<<', (x, k) => x << k],
+    ['right', '>>', (x, k) => x >>> k],
+    ['rotate', 'rotr32', (x, k) => (x >>> k) | (x << -k)],
+    ['quotient', '/', (x, k) => k ? Math.floor(x / k) : undefined],
+    ['remainder', '%', (x, k) => k ? x % k : undefined],
+    ['product', '*', Math.imul],
+    ['less', '<', (x, k) => Number(x < k)],
+]) {
+    const stem = 'schedule-' + name;
+    const file = join(dir, stem + '.blade');
+    writeFileSync(file, scheduleSource.replace('(- (load32', '(' + op + ' (load32'));
+    const {host, memory, run, bytes} = portable(file, stem, false, true);
+    assert(bytes <= 72, stem + ': stale local after inlining');
+    const mem = Buffer.from(memory.buffer);
+    for (const [p, out] of [[5, 101], [17, 17], [31, 33], [130, 129], [131068, 131064]]) {
+        for (const word of edges) for (const key of edges) {
+            const n = ((p ^ key) - 17) >>> 0;
+            const input = wire(p, n, out, 4, out, 4, word);
+            mem.fill(0xa5);
+            mem.writeUInt32LE(word, p);
+            const expected = Buffer.from(mem);
+            expected.writeUInt32LE(n, out);
+            const result = evaluate(expected.readUInt32LE(p), key);
+            if (result === undefined) {
+                compare(host, input, Buffer.alloc(0), 65);
+                assert.throws(() => run(p, n, out), WebAssembly.RuntimeError);
+                ++scheduleTraps;
+            } else {
+                compare(host, input, wire(result, n));
+                assert.equal(run(p, n, out) >>> 0, result >>> 0, stem);
+                ++scheduled;
+            }
+            assert.deepEqual(mem, expected, stem + ': memory after store');
+        }
+    }
+    for (const [p, out] of [[mem.length - 3, 7], [7, mem.length - 3]]) {
+        mem.fill(0x5a);
+        const expected = Buffer.from(mem);
+        if (out === 7) expected.writeUInt32LE(11, out);
+        assert.throws(() => run(p, 11, out), WebAssembly.RuntimeError);
+        assert.deepEqual(mem, expected, stem + ': partial write on fault');
+        ++scheduleFaults;
+    }
+    const path = join(dir, stem + '.wasm');
+    execFileSync(validator, [path]);
+    const hex = readFileSync(path).toString('hex');
+    for (const [before, after] of [
+        ['2002200136', '2003200136'], // reuse a removed local as the store address
+        ['41116a73', '41116a92'], // wrong operand types after the add
+        ['2000280000', '2100280000'], // consume the address instead of loading it
+    ]) {
+        assert.equal(hex.split(before).length, 2, stem);
+        const blob = Buffer.from(hex.replace(before, after), 'hex');
+        assert.equal(WebAssembly.validate(blob), false, stem);
+        writeFileSync(moduleFile, blob);
+        assert.equal(spawnSync(validator, [moduleFile]).status, 1, stem);
+        ++scheduleRejects;
+    }
+}
+assert.deepEqual([scheduled, scheduleTraps, scheduleFaults, scheduleRejects], [2480, 80, 16, 24]);
+console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRejects}));

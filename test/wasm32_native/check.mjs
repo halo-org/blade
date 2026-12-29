@@ -681,3 +681,51 @@ for (const [name, offset, store] of [['words', 4, false], ['alias', 2, false], [
 }
 assert.equal(compareRuns, 75);
 console.log('forwarded_comparisons=75 second_load_faults=3');
+
+// A caller and its inlined callee can together cross the 64-bit read mask.
+// A collision may retain an extra tee but must not discard a live one.
+const bindings = n => Array.from({length: n}, (_, i) => '(let v' + i + ' 1)').join(' ');
+for (const count of [30, 31, 32, 60]) {
+    const source = '(module Wide (export run) (import) (linear-memory) ' +
+        '(fn inner ((p u32)) u32 ' + prefix + ' ' + bindings(31) +
+        ' (let x (load32 p 0)) (store32 p 0 13) (return (+ (+ x p) x))) ' +
+        '(fn run ((p u32)) u32 ' + prefix + ' ' + bindings(count) + ' (return (inner p))))';
+    const {run, memory} = example('live-' + count, source);
+    const data = Buffer.from(memory.buffer);
+    for (const x of [0, 1, 13, 0x7fffffff, 0x80000000, 0xffffffff]) {
+        data.writeUInt32LE(x, 5);
+        assert.equal(run(5), (2*x + 5) | 0);
+        assert.equal(data.readUInt32LE(5), 13);
+    }
+}
+console.log('wide_live_tees=24');
+
+// These calls are inlineable, not movable. The load still sees the old
+// word, and a fault in the helper must leave the later store invisible.
+let lateBarriers = 0;
+for (const [name, expr, value] of [
+    ['alias', '(load32 x 0)', (old, n) => old],
+    ['division', '(/ x y)', (old, n) => n ? Math.floor(13 / n) : undefined],
+    ['remainder', '(% x y)', (old, n) => n ? 13 % n : undefined],
+]) {
+    const source = '(module Inline (export run) (import) (linear-memory) ' +
+        '(fn mix ((x u32) (y u32)) u32 ' + prefix + ' (return ' + expr + ')) ' +
+        '(fn run ((p u32) (n u32)) u32 ' + prefix + ' (let key (mix p n)) ' +
+        '(store32 p 0 n) (return (- (load32 p 0) key))))';
+    const {run, memory} = example('late-' + name, source);
+    const data = Buffer.from(memory.buffer);
+    for (const old of [0, 0x80000000, 0xffffffff]) for (const n of [0, 1, 7, 0xffffffff]) {
+        data.writeUInt32LE(old, 13);
+        const key = value(old, n);
+        if (key === undefined) {
+            assert.throws(() => run(13, n), WebAssembly.RuntimeError);
+            assert.equal(data.readUInt32LE(13), old);
+        } else {
+            assert.equal(run(13, n), (n - key) | 0);
+            assert.equal(data.readUInt32LE(13), n);
+        }
+        ++lateBarriers;
+    }
+}
+assert.equal(lateBarriers, 36);
+console.log('late_barriers=36');
