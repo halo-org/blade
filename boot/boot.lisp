@@ -130,13 +130,13 @@
 ; update its end PC when a preceding branch shrinks. Do not cross
 ; an open jump that could still shrink between the two sites.
 (define bounds-site #f)
-(define nearby (lambda (site)
-  ; Count the new short branch (2 bytes) and the old JAE (6 bytes)
-  ; in the 128-byte backward reach.
-  (if (if site (<= (- pc (car site)) 120) #f)
+(define nearby (lambda (site reach)
+  ; Subtract the old JAE (6 bytes) and the new short JAE (2 bytes)
+  ; from the 128-byte backward reach. A fused CMP costs three more.
+  (if (if site (<= (- pc (car site)) reach) #f)
     (if (null? pending) #t (< (car pending) (car site))) #f)))
 (define guard (lambda (cc)
-  (if (if (= cc 0x83) (nearby bounds-site) #f)
+  (if (if (= cc 0x83) (nearby bounds-site 120) #f)
     (le (+ 0x73 (* 256 (- (car bounds-site) (+ pc 8)))) 2)
     (begin (le (+ 15 (* cc 256)) 6)
       (set! calls (cons pc (cons trap-target calls)))
@@ -686,7 +686,13 @@
           (begin (unpack t) (le 0xc18948 3)))) ; mov rcx,rax
       (typed 'u64 operand))
     (begin (push-sequence t) (spilled-as 'u64 i) (le 0x5a59 2))) ; pop rcx; pop rdx
-  (le 0xd03948 3) (guard 0x83) (car (cdr t)))) ; cmp index,count
+  ; cmp rax,rdx and jae. The old JAE starts six bytes before its
+  ; recorded end. The short form ends five bytes past the current PC.
+  (if (nearby bounds-site 117)
+    (le (+ 0x73d03948 (* (- (car bounds-site) (+ pc 11)) 0x100000000)) 5)
+    (begin (code "\x48\x39\xd0\x0f\x83\x00\x00\x00\x00")
+      (set! calls (cons pc (cons trap-target calls))) (set! bounds-site calls)))
+  (car (cdr t))))
 ; A scalar read can use [rcx+rax*width] after the bounds check. Keep
 ; address-taking, field selection and aggregate reads on the general path.
 (define indexed-loads '((u8 0x0104b60f 4) (bool 0x0104b60f 4) (u16 0x4104b70f 4)
@@ -1012,9 +1018,18 @@
 (define short-circuit (lambda (x yes skip)
   (if (null? (cdr (cdr (cdr x)))) nil (check-depth (cdr (cdr (cdr x))) 255))
   (branch-list (branch-on (car (cdr x)) skip) (cdr (cdr x)) yes skip)))
-; Branch directly without materializing the SETcc value.
-(define jcc (lambda (yes cc)
-  (jump (if yes (car (cdr cc)) (car (cdr (cdr cc)))) 6)))
+; Emit TEST and the reserved Jcc together for an ordinary value. Match
+; the register width in test. Keep the end PC for branch relaxation.
+(define branch-test (lambda (yes t)
+  (if (assq t load-ops)
+    (code (if yes "\x85\xc0\x0f\x85\x00\x00\x00\x00" "\x85\xc0\x0f\x84\x00\x00\x00\x00"))
+    (code (if yes "\x48\x85\xc0\x0f\x85\x00\x00\x00\x00" "\x48\x85\xc0\x0f\x84\x00\x00\x00\x00")))
+  (set! pending (cons pc pending))))
+(define jcc (lambda (yes x cc)
+  (if cc
+    (begin (set! cc (condition x cc))
+      (jump (if yes (car (cdr cc)) (car (cdr (cdr cc)))) 6))
+    (branch-test yes (dispatch x (vector-ref ops (symbol-slot (car x))))))))
 ; Compare frame scalars in place. The sign-extended imm8 has the
 ; same value for either signedness, so the left type still selects CC.
 (define frame-condition (lambda (op t off b)
@@ -1035,30 +1050,27 @@
         (cmp op (untag (slot #t (car entry) (cdr entry))) b)))
     (cmp op (untag (expr a)) b))))
 (define condition (lambda (x op)
-  (if op
-    (if (null? (cdr (cdr (cdr x))))
-      (begin (set! x (cdr x))
-        (if (symbol? (car x))
-          (local-condition op (car x) (car (cdr x)) (assq (car x) env))
-          (cmp op (untag (expr (car x))) (car (cdr x)))))
-      (fail "bad comparison arity" x))
-    (begin (test (dispatch x (vector-ref ops (symbol-slot (car x))))) '(0x95 0x850f 0x840f)))))
+  (if (null? (cdr (cdr (cdr x))))
+    (begin (set! x (cdr x))
+      (if (symbol? (car x))
+        (local-condition op (car x) (car (cdr x)) (assq (car x) env))
+        (cmp op (untag (expr (car x))) (car (cdr x)))))
+    (fail "bad comparison arity" x))))
 ; A bool occupies one byte even when its frame slot is a full word.
 ; Compare that byte with zero, not one. Loads may see any nonzero value.
-(define test-name (lambda (x binding)
+(define test-name (lambda (x binding yes)
   (if (if binding
         (if (= (car (cdr binding)) 'bool) (if builtin-local (not (assq x builtins)) #t) #f) #f)
-    (if (if (= pc held) (= held-offset (cdr (cdr binding))) #f) (le 0xc085 2)
-      (begin (offset2 0x7d80 (cdr (cdr binding))) (byte 0)))
-    (test (expr x)))))
+    (if (if (= pc held) (= held-offset (cdr (cdr binding))) #f) (branch-test yes 'bool)
+      (begin (offset2 0x7d80 (cdr (cdr binding))) (byte 0) (jump (if yes 0x850f 0x840f) 6)))
+    (branch-test yes (identifier x #f binding)))))
 (define branch-on (lambda (x yes)
   (if (pair? x)
     (if (= (car x) 'not)
       (if (null? (cdr (cdr x))) (branch-on (car (cdr x)) (not yes)) (fail "bad not arity" x))
       (if (assq (car x) '((and) (or))) (short-circuit x yes (= (car x) 'or))
-        (jcc yes (condition x (assq (car x) comparisons)))))
-    (begin (if (symbol? x) (test-name x (assq x env)) (test (expr x)))
-      (jump (if yes 0x850f 0x840f) 6)))))
+        (jcc yes x (assq (car x) comparisons))))
+    (if (symbol? x) (test-name x (assq x env) yes) (branch-test yes (expr x))))))
 ; In value position materialize only the selected result. The short
 ; circuit skips the RHS entirely, including any side effects.
 (define logical (lambda (x skip end)
