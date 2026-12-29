@@ -598,3 +598,24 @@ The keys, nonces and low iteration counts are public test fixtures only.
 Independent Python references reproduce all 80 checksums. They use
 libsodium for ChaCha20 and ChaCha20-Poly1305. Neither Python nor
 libsodium is required to run the benchmarks.
+
+## Staged data conversions
+
+Each module times eight cases. The operation count measures complete
+conversions, including the checks on the result.
+
+- `xstage_attest` signs a SHA-384 document digest with Ed25519. The
+  receiver decodes the Base64 envelope and verifies the signature on
+  the received digest. The keys are public test fixtures.
+- `xstage_buckets` counts batches of 128 observations. Each update writes
+  the new count to a hash map and a B-tree. A range scan returns up to
+  nine consecutive bins and checks their counts against the map.
+- `xstage_commands` percent-encodes a binary command and quotes it as an
+  S-expression string. The reader joins two input fragments and decodes
+  the command. The checksum covers the wire CRC-32, the split position
+  and the recovered bytes.
+- `xstage_delegates` writes a DNS SRV record and reads back the target
+  host and port. It constructs an HTTPS URL and checks that the URI
+  parser recovers both fields.
+- `xstage_exports` reads UTF-8 text that mixes scalar values of all four
+  encoded widths. Each export is a JSON array of decimal code points.
