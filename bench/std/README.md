@@ -197,6 +197,9 @@ Each `workset_` program checks eight workloads. Timings include assertions
 and the `mix` checksum described above. Each throughput figure counts the
 cases described below.
 
+- `workset_frames` tests every header byte and varies where a frame
+  splits across input buffers. Cases count headers or frames, including
+  resets, timeouts, partial writes, early EOF and overlong write counts.
 - `workset_maps` runs batches of 64 map inserts with distinct or colliding
   starting slots. It checks replacement at capacity and reuse of deleted
   slots. The bitmap cases count removals and check the first free bit and
@@ -211,7 +214,18 @@ cases described below.
   symbols. Hex and Base64 round trips cover lengths 0 to 1,024. Failed
   decodes must clear the output. The Base64 cases include noncanonical
   padding bits.
+- `workset_sequences` sorts every prefix of 256 keys in both integer
+  widths. Each case checks the untouched suffix and the order of both
+  results. The rank cases also check the first occurrence of each of 64
+  search keys or the end position on a miss.
+- `workset_unicode` compares scalar decoding with whole-string validation.
+  Cases count byte combinations, decoded scalars or prefixes and suffixes
+  of a string with characters of all four UTF-8 widths.
+- `workset_uris` checks percent escapes with exact and short buffers,
+  normalization of encoded dot segments and parsing of query fields.
+  Cases count byte strings, candidate escapes, paths or URI references.
 
 Independent Python calculations reproduced the reference rows using
-integer conversions, byte strings, dictionaries, sets and `base64`. The
-benchmarks do not need Python at run time.
+integer conversions, byte strings, dictionaries, sets, `base64`,
+`bisect`, the UTF-8 codec, `urllib.parse` and expected frame transitions.
+The benchmarks do not need Python at run time.
