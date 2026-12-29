@@ -88,6 +88,8 @@
 #include "bagvalues.h"
 #include "rectcover.h"
 #include "skyline.h"
+#include "minkeys.h"
+#include "borders.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1358,6 +1360,20 @@ static void skyline_cases(void) {
           "level roof");
 }
 
+static void minkeys_cases(void) {
+    check(minkeys_sample(1, 0, 9, 2) == UINT64_C(0x18a5210383502249),
+          "tied starts");
+    check(minkeys_sample(1, 51, 11, 256) == UINT64_C(0xdddcb11b9138a827),
+          "unsigned byte order");
+}
+
+static void borders_cases(void) {
+    check(borders_sample(1, 0, 96, 1) == UINT64_C(0x59e0555f10afab6c),
+          "all proper prefixes");
+    check(borders_sample(1, 15, 5, 13) == UINT64_C(0x00000100000001b3),
+          "no proper border");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1463,4 +1479,6 @@ void test_kernels(void) {
     bagvalues_cases();
     rectcover_cases();
     skyline_cases();
+    minkeys_cases();
+    borders_cases();
 }

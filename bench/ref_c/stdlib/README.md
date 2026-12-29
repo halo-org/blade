@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 2,033 workloads in both Blade Dev and Release,
+The first command checks 2,065 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -179,6 +179,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [bagvalues](bagvalues.blade) | Single-use items, capacity limits and ties in the best attainable value |
 | [rectcover](rectcover.blade) | Area and perimeter of overlapping rectangles clipped to a grid |
 | [skyline](skyline.blade) | Largest rectangle under a skyline with equal bars and tied maxima |
+| [minkeys](minkeys.blade) | Least cyclic rotations of binary keys with repeated prefixes |
+| [borders](borders.blade) | Matching prefixes and suffixes in periodic and damaged byte strings |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -769,6 +771,17 @@ shortest bar in its span. C maintains a stack of increasing heights
 and closes rectangles when a shorter bar arrives. The checksum covers
 the bar heights, the maximum area and a bitmap of all left edges that
 attain it.
+
+Blade places two copies of each key side by side and compares windows
+of the original length as unsigned bytes. C compares two candidate
+starts at a time and skips starts ruled out by a mismatch. Both choose
+the earliest start on a tie and record its index and the rotated key.
+
+A border is a nonempty proper prefix that also ends the string. The
+input repeats a short pattern. Two of every three seeds flip one high
+bit. Blade compares overlapping prefix and suffix windows directly.
+C follows links from each prefix to its longest border. Both record
+all border lengths in descending order and their count.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

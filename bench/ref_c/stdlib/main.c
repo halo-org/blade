@@ -313,5 +313,7 @@ int main(void) {
     bench_bagvalues();
     bench_rectcover();
     bench_skyline();
+    bench_minkeys();
+    bench_borders();
     return fflush(stdout) != 0;
 }
