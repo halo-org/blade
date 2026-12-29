@@ -378,7 +378,7 @@ def load_triples(tmp):
     # when the mapped bytes themselves are disjoint. Try all PH orders.
     page = 4096
     path = tmp/'load-triples'
-    accepted = rejected = padding = 0
+    accepted = rejected = padding = truncated = 0
     for offset in (0, 1, 17, 2048, 4094, 4095):
         tail = page-offset
         for extra in range(4):
@@ -406,6 +406,17 @@ def load_triples(tmp):
                 report = audit(path)
                 check_report(data, report, 16)
                 accepted += 1
+                # The last data byte may precede the executable load in
+                # header order. EOF at the exact extent is legal. One
+                # missing file-backed byte is not implicit zero fill.
+                extent = max(pos+size for _, pos, size, _ in loads)
+                path.write_bytes(data[:extent])
+                check_report(data[:extent], audit(path), 16)
+                for cut in (extent-1, rx+length-1, 4*page+offset):
+                    path.write_bytes(data[:cut])
+                    audit(path, error='elf')
+                    truncated += 1
+                path.write_bytes(data)
                 if order != tuple(headers):
                     continue
                 witness = tmp/f'triple-{offset}.bin'
@@ -425,6 +436,8 @@ def load_triples(tmp):
                 path.write_bytes(data)
                 audit(path, '--manifest='+str(witness))
     assert (accepted, rejected, padding) == (36, 108, 29)
+    assert truncated == 108
+    print(f'triple_truncations={truncated}')
     print(f'load_triples={accepted} triple_rejections={rejected} padding_mismatches={padding}')
 
 
@@ -665,6 +678,42 @@ def rotating_labels(tmp):
     assert changed == 2940
     print(f'rotated_label_mismatches={changed}')
     return changed
+
+
+def striped_policies(tmp):
+    # Skip four registers at a fixed stride, wrapping around the stack
+    # pointer hole. Compare every label set under two region partitions.
+    # Both partitions cover exactly the same bytes but move one boundary.
+    path = tmp/'striped'
+    data = multi_rx()
+    path.write_bytes(data)
+    n = len(LABEL_BITS)
+    policies = {}
+    for stride, start, shift in product((2, 4, 7), range(n), range(2)):
+        omitted = {LABEL_BITS[(start+stride*i) % n] for i in range(4)}
+        bits = [i for i in LABEL_BITS if i not in omitted]
+        mask = sum(1 << i for i in bits)
+        names = [REGISTERS[i] for i in bits]
+        boundary = 2**32 + shift
+        regions = [(2**32-8, boundary), (boundary, 2**32+8)]
+        memory = [f'--memory={lo}:{hi-lo}' for lo, hi in regions]
+        witness = tmp/f'striped-{mask}-{shift}.bin'
+        report = audit(path, '--secrets='+','.join(names), *memory, '--emit='+str(witness))
+        check_report(data, report, 16, witness, mask, regions)
+        flags = ['--secrets='+name for name in reversed(names)] + memory
+        policies[mask, shift] = flags, '--manifest='+str(witness)
+    assert len(policies) == 90
+    failures = 0
+    for key, (flags, _) in policies.items():
+        for other, (_, manifest) in policies.items():
+            if key == other:
+                assert 'trust=matched' in audit(path, *flags, manifest)[0]
+            else:
+                audit(path, *flags, manifest, error='manifest-mismatch')
+                failures += 1
+    assert failures == 90*89
+    print(f'striped_policy_mismatches={failures}')
+    return failures
 
 
 def range_manifest(tmp):
@@ -1009,6 +1058,9 @@ def integrity(tmp, seed_rejections):
     assert attempts == rejected
     attempts += 14*15*14
     rejected += rotating_labels(tmp)
+    assert attempts == rejected
+    attempts += 90*89
+    rejected += striped_policies(tmp)
     assert attempts == rejected
     attempts += 9*8*2
     rejected += range_manifest(tmp)
