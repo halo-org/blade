@@ -756,3 +756,23 @@ converted record or batch.
 - `xwork_escapes` counts configuration labels. The parser first runs out
   of string storage, then retries with the exact capacity. The label
   must survive a round trip through URI percent encoding.
+- `xwork_flights` counts batches of 64 jobs. A fake host clock supplies
+  arrival times. A virtual clock tracks the server's next free time.
+  The summary includes total waiting time and the first longest wait.
+- `xwork_groups` counts batches of jobs with one slab page per job. A
+  B-tree orders the jobs by priority, then by arrival. Each completion
+  releases its page and records the remaining allocation bitmap.
+- `xwork_headers` counts length-prefixed frames containing CBOR byte
+  strings. The reader takes two chunks, decodes the string and checks
+  the payload before acknowledging the frame.
+- `xwork_intervals` counts batches of intervals. Starts and stops use even
+  keys. The same odd query markers appear in both sorted lists, just
+  after events at the same tick. The difference between a marker's two
+  ranks counts active intervals. A table of counts checks all 16 queries.
+- `xwork_labels` counts excerpts from UTF-8 labels. An offset table maps
+  scalar positions to byte ranges. The reader checks both the bytes
+  and the scalar count after a Base64 round trip.
+
+Independent Python references reproduce all 80 checksums. They compare
+SHA-512 output with libsodium. The benchmarks do not require Python or
+libsodium.
