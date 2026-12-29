@@ -58,6 +58,8 @@
 #include "clocksteps.h"
 #include "fusedmaps.h"
 #include "hexfields.h"
+#include "utfstrides.h"
+#include "configout.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1118,6 +1120,20 @@ static void hexfields_cases(void) {
           "invalid field after valid prefixes");
 }
 
+static void utfstrides_cases(void) {
+    check(utfstrides_sample(1, 0, 7, 1) == UINT64_C(0x2e87e4bc86604c5c),
+          "seven-byte ASCII runs");
+    check(utfstrides_sample(1, 47, 31, 4) == UINT64_C(0x1c9da38cc4ae235b),
+          "four-byte tail cuts");
+}
+
+static void configout_cases(void) {
+    check(configout_sample(1, 0, 1, 0) == UINT64_C(0xfa747d0b66defa01),
+          "empty configuration string");
+    check(configout_sample(1, 63, 64, 15) == UINT64_C(0x7c51185179bd5f19),
+          "maximum section name");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1193,4 +1209,6 @@ void test_kernels(void) {
     clocksteps_cases();
     fusedmaps_cases();
     hexfields_cases();
+    utfstrides_cases();
+    configout_cases();
 }
