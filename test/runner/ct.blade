@@ -452,7 +452,7 @@
     (bounds (stack 2048) (steps 36028797018963968))
 
     (need (not (and (same left right) (same left stripe) (same left ramp))) name)
-    (need (< t.route-count 1760) name)
+    (need (< t.route-count 2480) name)
     (let size (* 4 19))
     (let start (* size t.route-count))
     (let second (append t.routes start left))
@@ -479,11 +479,11 @@
       (let mark (join (path s target) ":7:7"))
       (require s
         (and
-          (has s.errors mark)
+          (exact-line s.errors (join "  --> " mark))
           (has s.errors "operation in function #0 (")
-          (has s.errors
+          (exact-line s.errors
             " 7 |   (fn consume ((value u64) (limit u64) (data (slice u8))) u64")
-          (has s.errors
+          (exact-line s.errors
             "   |       ^^^^^^^ native verification failed for this function")) name))
     (metric "" t.verified)
     (metric " " t.rejected)
@@ -727,31 +727,41 @@
     (need (== count (select dual 13 11)) "CT handler count")
     (return pairs))
 
-  (fn carrier-matrix ((s (ref Launch)) (t (ref Totals)) (frames bool)) u64
+  (const Simple u64 0)
+
+  (const Frame u64 1)
+
+  (const Panel u64 2)
+
+  (fn carrier-matrix ((s (ref Launch)) (t (ref Totals)) (kind u64)) u64
     (uses linux (write s t))
     (bounds (stack 393216) (heap 1073741824) (steps 18446744073709551615))
 
-    (fixtures s
-      (select frames "test/blade/ct/frames.sources" "test/blade/ct/carriers.sources"))
+    (let frames (== kind Frame))
+    (let panels (== kind Panel))
+    (let stem (select frames "frames" (select panels "panels" "carriers")))
+    (let prefix (join "test/blade/ct/" stem))
+    (fixtures s (join prefix ".sources"))
     (let source-file
-      (select frames "@/ct_verify_frames.blade" "@/ct_verify_carrier.blade"))
+      (select frames "@/ct_verify_frames.blade"
+        (select panels "@/ct_verify_panels.blade" "@/ct_verify_carrier.blade")))
     (canonical s source-file)
-    (when frames (canonical s "@/ct_verify_feed.blade"))
+    (when (!= kind Simple) (canonical s "@/ct_verify_feed.blade"))
+    (when panels (canonical s "@/ct_verify_mux.blade"))
     (let template (load (path s source-file)))
     (let gate (load "test/blade/ct/ct_verify_gate.blade"))
     (let routes (load "test/blade/ct/routes.cases"))
     (let channels (load "test/blade/ct/channels.cases"))
-    (let cases
-      (load
-        (select frames "test/blade/ct/frames.cases" "test/blade/ct/carriers.cases")))
+    (let cases (load (join prefix ".cases")))
     (let transports
       (load
-        (select frames "test/blade/ct/frame_transports.cases"
-          "test/blade/ct/transports.cases")))
+        (select panels "test/blade/ct/panel_transports.cases"
+          (select frames "test/blade/ct/frame_transports.cases"
+            "test/blade/ct/transports.cases"))))
     (let (mut rows) (Cursor cases))
     (need (== (len (split (ref rows) 64)) 0) "expected @carrier")
     (let (mut pairs) (type u64 0))
-    (for i 0 (select frames 7 6)
+    (for i 0 (select panels 9 (select frames 7 6))
       (let (mut row) (Cursor (split (ref rows) 64)))
       (let carrier (split (ref row) 10))
       (need (== (exact-count cases (join "@" carrier)) 1) carrier)
@@ -772,9 +782,12 @@
           (substitute program "(consume value width data)"
             "(consume width value data)"))
         (canonical s control)
-        (let modules "src/std/core/ct.blade @/ct_verify_feed.blade")
-        (let positive (select frames (args modules file) file))
-        (let negative (select frames (args modules control) control))
+        (let modules
+          (select panels
+            "src/std/core/ct.blade @/ct_verify_mux.blade @/ct_verify_feed.blade"
+            "src/std/core/ct.blade @/ct_verify_feed.blade"))
+        (let positive (select (== kind Simple) file (args modules file)))
+        (let negative (select (== kind Simple) control (args modules control)))
         (for k 0 2
           (let table (select (== k 0) channels routes))
           (let n
@@ -826,30 +839,28 @@
 
     (return count))
 
-  (fn context-answers ((answers (slice u8))) unit
-    (uses linux (read answers))
+  (fn replay-answers ((answers (slice u8)) (file (slice u8))) unit
+    (uses linux (read answers file))
     (bounds (stack 32768) (heap 268435456) (steps 18446744073709551615))
 
-    (let (mut rows) (Cursor (load "test/blade/ct/contexts.cases")))
+    (let (mut rows) (Cursor (load file)))
     (let sizes "0 1 11 12 13 15 16 17 31 32 33 55 56 63 64 65 111 112 127 128 129")
     (let (mut labels) (Cursor sizes))
     (let (mut cursor) (type u64 0))
     (for i 0 21
       (let (mut row) (Cursor (split (ref rows) 10)))
       (let label (next-item (ref labels)))
-      (need (same (next-item (ref row)) label) "CT context length")
+      (need (same (next-item (ref row)) label) "CT replay length")
       (for j 0 (select (== i 0) 2 5)
         (let expected (hex-bytes (next-item (ref row))))
-        (need
-          (same expected (window answers cursor 32))
-          (args "CT context answer" label))
+        (need (same expected (window answers cursor 32)) (args file label))
         (set! cursor (+ cursor 32)))
 
       (need (== (len row.data) 0) label))
 
     (need
       (and (== (len rows.data) 0) (== (len labels.data) 0) (== cursor (len answers)))
-      "CT context transcript")
+      "CT replay transcript")
     (return unit))
 
   (fn crypto-replays ((s (ref Launch)) (t (ref Totals)) (source (slice u8))) u64
@@ -872,7 +883,10 @@
       (let answers (mmap (* count 32)))
       (let n (replay-traces s image identity answers))
       (need (== n (select identity 1 81)) "crypto replay pairs per tier")
-      (when (same source "@/ct_verify_context_trace.blade") (context-answers answers))
+      (when (same source "@/ct_verify_context_trace.blade")
+        (replay-answers answers "test/blade/ct/contexts.cases"))
+      (when (same source "@/ct_verify_stream_trace.blade")
+        (replay-answers answers "test/blade/ct/streams.cases"))
       (when (> i 0)
         (need (same instrumented traced) "crypto trace compiler parity")
         (need (same prior answers) "crypto output tier parity"))
@@ -951,7 +965,7 @@
         (== t.rejected 1368)
         (== t.refused 1322)
         (== folded 22800)) "CT folded projection coverage")
-    (set! t.routes (mmap (* 1760 4 19)))
+    (set! t.routes (mmap (* 2480 4 19)))
     (let bundled (projection-matrix s t "bundles.cases" 24))
     (need
       (and
@@ -975,7 +989,7 @@
         (== t.verified 5568)
         (== t.rejected 2808)
         (== t.refused 2762)) "CT record coverage")
-    (let transported (carrier-matrix s t false))
+    (let transported (carrier-matrix s t Simple))
     (need
       (and
         (== t.verified 7488)
@@ -989,7 +1003,7 @@
     (need
       (and (== records-traced 162) (== identities-traced 2) (== t.verified 7496))
       "CT crypto replays")
-    (let framed (carrier-matrix s t true))
+    (let framed (carrier-matrix s t Frame))
     (need
       (and
         (== t.verified 9736)
@@ -999,6 +1013,16 @@
         (== framed 63840)) "CT frame coverage")
     (let contexts-traced (crypto-replays s t "@/ct_verify_context_trace.blade"))
     (need (and (== contexts-traced 162) (== t.verified 9740)) "CT context replays")
+    (let panels (carrier-matrix s t Panel))
+    (need
+      (and
+        (== t.verified 12620)
+        (== t.rejected 6328)
+        (== t.refused 6282)
+        (== t.route-count 2480)
+        (== panels 82080)) "CT panel coverage")
+    (let streams-traced (crypto-replays s t "@/ct_verify_stream_trace.blade"))
+    (need (and (== streams-traced 162) (== t.verified 12624)) "CT stream replays")
     (metric "ct_verified_images=" t.verified)
     (metric " ct_rejected_images=" t.rejected)
     (metric " crypto_modules=" t.modules)
@@ -1006,9 +1030,9 @@
     (metric " ct_total=" (+ t.verified t.rejected t.refused))
     (metric " ct_record_vectors=" records)
     (metric " ct_crypto_trace_pairs="
-      (+ records-traced identities-traced contexts-traced))
+      (+ records-traced identities-traced contexts-traced streams-traced))
     (metric " ct_label_trace_pairs="
-      (+ pairs extra projected handled paired folded bundled cascaded transported
-        framed))
+      (+ pairs extra projected handled paired folded bundled cascaded transported framed
+        panels))
     (let _ (write 1 "\n"))
     (return unit)))

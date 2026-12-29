@@ -1,0 +1,99 @@
+::ct_verify_mux.blade
+(module PanelMux
+  (export mix Band)
+  (import Ct)
+
+  (struct Band (open-record)
+    (front u64)
+    (back u64))
+
+  (fn mix ((payload u64) (length u64)) u64
+    (ct)
+    (bounds (stack 512) (steps 2048))
+
+    (let bit (& (>> payload 1) 1))
+    (return (ct_select_u64 bit (^ (* 5 payload) 147) (+ (* 7 payload) length 11)))))
+::ct_verify_panels.blade
+(module PanelCarrier
+  (export route)
+  (import PanelMux LabelGate Ct)
+
+  (fn extract ((data (slice u8)) (samples (slice Band))) u64
+    (ct)
+    (uses (read data samples))
+    (bounds (stack 4096) (steps 1000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64) (!= (len samples) 8)) (return 0))
+    (let mid (>> n 1))
+    (return (u64 (at data mid))))
+
+  (fn route ((data (slice u8)) (samples (slice Band))) u64
+    (ct)
+    (uses (read data samples))
+    (bounds (stack 8192) (steps 2500000))
+
+    (let width (len data))
+    (when (== width 0) (return 0))
+    (let raw (+ (extract data samples) (u64 (at data (>> width 1)))))
+    (let value raw)
+    (return (consume value width data))))
+::ct_verify_feed.blade
+(module PanelFeed
+  (export main)
+  (import PanelMux PanelCarrier)
+
+  (struct Panel
+    (first Band)
+    (second Band))
+
+  (fn sum ((data (slice u8))) u64
+    (ct)
+    (uses (read data))
+    (bounds (stack 256) (steps 4096))
+
+    (let n (len data))
+    (when (> n 64) (return 0))
+    (let (mut total) (type u64 0))
+    (for i 0 n
+      (set! total (+ total (u64 (at data i)))))
+
+    (return total))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 32768) (steps 4000000))
+
+    (when (!= (argc) 2) (return 0))
+    (let data (argv 1))
+    (let n (len data))
+    (when (== n 0) (return 1))
+    (when (> n 64) (return 1))
+    (let (mut result) (type (array u8 2)))
+    (set! (at result 0) (u8 (sum data)))
+    (let (mut source) (type (array Band 2)))
+    (set! (at source 0) (Band (at data 0) (at data (- n 1))))
+    (set! (at source 1) (Band (at data (/ n 3)) (at data (/ (* 2 n) 3))))
+    (let (mut panel) (type Panel))
+    (let start 2)
+    (if (< n 16)
+      (body
+        (set! panel.first (at source 0))
+        (set! panel.second (at source 1)))
+      (body
+        (set! panel.first (at source 1))
+        (set! panel.second (at source 0))))
+    (let (mut rows) (type (array Band 12)))
+    (let middle (at data (>> n 1)))
+    (set! (at rows start) panel.first)
+    (set! (at rows (+ start 1)) panel.second)
+    (set! (at rows (+ start 2)) (Band middle (at data 0)))
+    (set! (at rows (+ start 3)) (Band (at data (- n 1)) middle))
+    (set! (at rows (+ start 4)) (Band panel.first.back panel.first.front))
+    (set! (at rows (+ start 5)) (Band panel.second.back panel.second.front))
+    (set! (at rows (+ start 6)) (Band (at data 0) middle))
+    (set! (at rows (+ start 7)) (Band middle (at data (- n 1))))
+    (let layer (window rows 1 10))
+    (let samples (window layer 1 8))
+    (set! (at result 1) (u8 (route data samples)))
+    (return (u64 (!= (write 1 result) 2)))))
