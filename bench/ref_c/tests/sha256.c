@@ -202,5 +202,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < 9 * 64; ++i) input[i] = line[i % 64];
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 448; n < 512; ++n) message(input + offset, n);
+    /* Pass a buffer of NUL-separated characters at every alignment.
+       Include odd lengths so the last character can lack a terminator. */
+    for (unsigned i = 0; i < 10 * 64; ++i) input[i] = i % 2 ? 0 : ' ' + (i / 2) % 95;
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 512; n < 576; ++n) message(input + offset, n);
     finish_cases();
 }

@@ -255,5 +255,15 @@ int main(int argc, char **argv) {
         b[7] = b[middle + 7] = 0.5f;
         exercise(sign * 0x1p103f);
     }
+    /* Round subnormal products on either side of two units. Both
+       halfway cases must select the same even significand. */
+    a[7] = a[middle + 7] = 0;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        a[12] = sign * FLT_MIN;
+        b[12] = 0x1.8p-23f;
+        exercise(sign * 2 * FLT_TRUE_MIN);
+        b[12] = 0x1.4p-22f;
+        exercise(sign * 2 * FLT_TRUE_MIN);
+    }
     finish_cases();
 }

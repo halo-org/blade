@@ -393,5 +393,24 @@ int main(int argc, char **argv) {
                   "empty right sibling");
         }
     }
+    /* Hide a close and a quote inside a comment after each nested
+       list. The following string is a sibling, not part of the list. */
+    const char quoted[] = ";)\"(\n\"(\")";
+    for (unsigned depth = 1; depth <= 16; ++depth) {
+        memset(source + size - 1024, '\n', 1024);
+        size_t start = size - depth - 2 - (depth - 1) * (sizeof quoted - 1);
+        memset(source + start, '(', depth);
+        memcpy(source + start + depth, "v)", 2);
+        for (unsigned i = 1; i < depth; ++i)
+            memcpy(source + size - i * (sizeof quoted - 1), quoted, sizeof quoted - 1);
+        exercise(1024);
+        check(used == 2 * depth && ast[1].end == size, "commented siblings");
+        for (unsigned i = 1; i < depth; ++i) {
+            unsigned right = used + 1 - i;
+            check(ast[i].first == i + 1 && ast[i + 1].next == right, "sibling after comment");
+            check(ast[right].start == ast[i + 1].end + 5 && ast[right].end + 1 == ast[i].end,
+                  "string after comment");
+        }
+    }
     finish_cases();
 }
