@@ -151,7 +151,7 @@
   (unspill bounds-site (begin (set! bounds-site #f) (typed t x)))))
 (define literal (lambda (n)
   (if (= n 0) (le 0xc031 2)
-    (if (if (< n 256) (> n 0) #f) (le (+ 0xb0c031 (* n 0x1000000)) 4) ; xor eax,eax; mov al,n
+    (if (if (< n 0) #f (< n 256)) (le (+ 0xb0c031 (* n 0x1000000)) 4) ; xor eax,eax; mov al,n
       (if (< n 4294967296) (le (+ 0xb8 (* n 256)) 5) (begin (le 0xb848 2) (le n 8))))) 'literal))
 (define wide-value (lambda (s)
   (if (= (bytes-ref s 2) 120) (wide-words s 3 16 0 0) (wide-words s 1 10 0 0))))
@@ -943,7 +943,9 @@
 (define small-int (lambda (t x)
   (if (if (number? x) (if (< x 0) #f (< x 128)) #f) (if (= t 'bool) #f (assq t widths)) #f)))
 (define push-small (lambda (n t)
-  (le (+ 0x6a (* n 256)) 2) (if (= held (- pc 2)) (set! held pc) nil) t))
+  (if (> pc limit) (slow-le (+ 0x6a (* n 256)) 2)
+    (set! pc (store-le! image pc (+ 0x6a (* n 256)) 2)))
+  (if (= held (- pc 2)) (set! held pc) nil) t))
 (define push-int (lambda (n)
   (le (+ 0x68 (* n 256)) 5) (if (= held (- pc 5)) (set! held pc) nil)))
 ; Cache a unit variant as (value . type) only when it fits the
@@ -1205,7 +1207,12 @@
     (fail "expected constant" (third item)))))
 (define identifier (lambda (x t b)
   (if (if b (if builtin-local (not (assq x builtins)) #t) #f)
-    (slot (if t t #t) (car (cdr b)) (cdr (cdr b)))
+    (if (= (car (cdr b)) 'u64)
+      ; Identifier always requests a value, never the slot address.
+      (begin
+        (if (if (= pc held) (= held-offset (cdr (cdr b))) #f) nil
+          (offset 0x458b48 (cdr (cdr b)))) 'u64)
+      (slot (if t t #t) (car (cdr b)) (cdr (cdr b))))
     (if (assq x builtins)
       (begin (literal (if (= x 'true) 1 0)) (set! bool-end pc) (if (= x 'unit) 'unit 'bool))
       (named-value x t #f (vector-ref splits (symbol-slot x)))))))
@@ -1253,13 +1260,13 @@
 ; Only a whole word can be read from the frame without extension.
 ; The left operand has already run, so the read observes its effects.
 (define frame-math (lambda (op t b entry binding)
-  (if (if binding (if (assq b builtins) #f (word? (car (cdr binding)))) #f)
+  (if (if binding (if (if builtin-local (assq b builtins) #f) #f (word? (car (cdr binding)))) #f)
     (begin
       (set! binding (cdr binding))
       (if (= op '*) (load-at 5 (cdr binding) '(* 0xaf0f48 4 0x1000000))
         (offset (fourth entry) (cdr binding)))
-      (cast (if (= t 'literal) (car binding) t)))
-    (arithmetic op (rhs t b (simple-operand b literal-rhs) op) entry))))
+      (if (= t 'u64) t (cast (if (= t 'literal) (car binding) t))))
+    (arithmetic op (rhs t b (named-operand b binding literal-rhs) op) entry))))
 (define math (lambda (op t b entry)
   ; Use the same range as immediate-int? before looking up the opcode.
   (if (if (number? b)
