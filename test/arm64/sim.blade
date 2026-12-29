@@ -9,7 +9,8 @@
     (image (slice u32))
     (failed bool)
     (process bool)
-    (slices bool))
+    (slices bool)
+    (pool u32))
 
   (fn emit ((c (ref Code)) (word u64) (n u64)) unit
     (uses (write c))
@@ -232,7 +233,7 @@
 
   (fn branch ((c (ref Code)) (i u64) (w u64) (d u64)) bool
     (uses (write c))
-    (bounds (stack 208) (steps 6278))
+    (bounds (stack 208) (steps 5711))
 
     (when (== w 0xd65f03c0)
       (emit c 0xc3 1)
@@ -406,7 +407,7 @@
 
   (fn immediate ((c (ref Code)) (w u64) (d u64) (n u64)) bool
     (uses (write c))
-    (bounds (stack 256) (steps 6143))
+    (bounds (stack 256) (steps 5968))
 
     (when (and (== (& w 0x9fe08000) 0x12000000) (< w 0x72000000))
       (when (or (== d 31) (== n 31) (== (& w 0x7c00) 0x7c00)) (return false))
@@ -575,6 +576,42 @@
     (write-reg c d)
     (return true))
 
+  (const PostLoadQuad u64 0x3cc10580)
+
+  (const PostStoreQuad u64 0x3c8105a0)
+
+  (fn table-site ((ops (slice u32))) u64
+    (uses (read ops))
+    (bounds (stack 80) (steps 80))
+
+    (when (== (len ops) 0) (return 0))
+    (let head (at ops 0))
+    (let site (select (== head 0x52800000) 15 1))
+    (when (>= site (len ops)) (return 0))
+    (when (and (== site 15) (!= (at ops 14) 0xaa0003ef)) (return 0))
+    (when (and (== site 1) (!= head 0xaa0303ef) (!= head 0xaa0403ef)) (return 0))
+    (when (!= (& (at ops site) 0xff80001f) 0x1000000c) (return 0))
+    (return site))
+
+  (fn table-limit ((ops (slice u32)) (site u64)) u64
+    (uses (read ops))
+    (bounds (stack 96) (steps 106))
+
+    (let tail (+ site (& (>> (at ops site) 5) 524287)))
+    (when (or (<= tail (+ site 7)) (>= tail (len ops))) (return 0))
+    (let n (- (len ops) tail))
+    (when (or (< n 24) (> n 16384) (!= (& n 3) 0)) (return 0))
+    (when
+      (or
+        (!= (at ops (+ site 1)) 0xaa0f03ed)
+        (!= (at ops (+ site 2)) (+ 0x52800008 (<< n 3)))
+        (!= (at ops (+ site 3)) PostLoadQuad)
+        (!= (at ops (+ site 4)) PostStoreQuad)
+        (!= (at ops (+ site 5)) 0x71000508)
+        (!= (at ops (+ site 6)) 0x54ffffa1))
+      (return 0))
+    (return tail))
+
   (fn code-limit ((ops (slice u32))) u64
     (uses (read ops))
     (bounds (stack 80) (steps 2490396))
@@ -608,6 +645,7 @@
   (fn pair-mode ((w u64) (n u64)) u64
     (bounds (stack 40) (steps 75))
 
+    (when (or (== w 0xad400420) (== w 0xad000400)) (return Pair.Table))
     (when (!= n 31)
       (return
         (select
@@ -652,15 +690,47 @@
     (when (== key 0xb8004400) (return 4))
     (return 0))
 
+  (fn load-table ((c (ref Code)) (start u64) (n u64)) bool
+    (uses (write c))
+    (bounds (stack 296) (steps 3593))
+
+    (read-reg c 12 true false)
+    (emit c 0x2d48 2)
+    (emit c (+ 0x400078 start) 4)
+    (emit c 0x3d48 2)
+    (emit c (- n 16) 4)
+    (jump c 0x870f 122)
+    (emit c 0x806f0ff3 4)
+    (emit c (+ 0x400000 c.pool) 4)
+    (vector c 0 true)
+    (adjust-base c 12 16)
+    (return true))
+
+  (fn table-word ((c (ref Code)) (index u64)) bool
+    (uses (write c))
+    (bounds (stack 360) (steps 11608))
+
+    (let start (* 4 (len c.pc)))
+    (when (== index 0)
+      (emit c 0xb8 1)
+      (emit c (+ 0x400078 start) 4)
+      (write-reg c 12)
+      (return true))
+    (when (== index 3) (return (load-table c start (- (* 4 (len c.image)) start))))
+    (when (!= index 4) (return false))
+    (memory c 0x3d800000 0 13 16)
+    (adjust-base c 13 16)
+    (return true))
+
   (fn instruction ((c (ref Code)) (i u64) (w u64)) bool
     (uses (write c))
-    (bounds (stack 408) (steps 68724))
+    (bounds (stack 408) (steps 68212))
 
     (let d (& w 31))
     (let n (& (>> w 5) 31))
     (let m (& (>> w 16) 31))
     (when (== (>> w 24) 0x9c)
-      (when (>= d 16) (return false))
+      (when (or (>= d 16) (!= (table-site c.image) 0)) (return false))
       (let at-word (+ i (& (>> w 5) 524287)))
       (for j 0 4
         (invariant (<= j 4))
@@ -739,6 +809,64 @@
 
     (return true))
 
+  (fn table-prefix ((c (ref Code)) (count bool)) u64
+    (uses (write c))
+    (bounds (stack 560) (steps 2097152))
+
+    (let site (table-site c.image))
+    (when (== site 0) (return 0))
+    (let n (u64 (+ site 7)))
+    (assert (<= n 22))
+    (for i 0 n
+      (set! (at c.pc i) c.pos)
+      (when count (emit c 0x016d8d4d 4))
+      (if (or (== i site) (== i (+ site 3)) (== i (+ site 4)))
+        (body
+          (when (not (table-word c (- i site))) (set! c.failed true)))
+        (body
+          (when (not (instruction c i (at c.image i))) (set! c.failed true)))))
+
+    (return n))
+
+  (fn append-table ((c (ref Code))) bool
+    (uses (write c))
+    (bounds (stack 200) (steps 786432))
+
+    (when (== (table-site c.image) 0) (return true))
+    (let start (len c.pc))
+    (let words (u64 (- (len c.image) start)))
+    (when (> words 16384) (return false))
+    (let n (* words 4))
+    (when (> (+ c.pos n) (len c.buf)) (return false))
+    (let raw (view-as u32 (window c.buf c.pos n)))
+    (for j 0 words
+      (set! (at raw j) (at c.image (+ start j))))
+
+    (set! c.pos (+ c.pos n))
+    (return true))
+
+  (fn image-limit ((ops (slice u32))) u64
+    (uses (read ops))
+    (bounds (stack 224) (steps 2490650))
+
+    (let site (table-site ops))
+    (when (!= site 0) (return (table-limit ops site)))
+    (return (code-limit ops)))
+
+  (fn save-image ((c (ref Code))) u64
+    (uses linux (write c))
+    (bounds (stack 240) (steps 256))
+
+    (let out (view-as u64 c.buf))
+    (set! (at out 12) c.pos)
+    (set! (at out 13) c.pos)
+    (let f (openat 4294967196 (argv 2) 131649 493))
+    (when (< f 0) (return 6))
+    (let total (write f (window c.buf 0 c.pos)))
+    (let _ (close f))
+    (when (!= (u64 total) c.pos) (return 7))
+    (return 0))
+
   (fn main () u64
     (uses linux)
     (bounds (stack 872) (heap 2359296) (steps 2261862419))
@@ -747,9 +875,11 @@
       (ensures (<= result 9)))
 
     (let count (and (== (argc) 4) (same (argv 3) "--count")))
-    (let process (and (== (argc) 4) (same (argv 3) "--linux")))
-    (let slices (and (== (argc) 4) (same (argv 3) "--slices")))
-    (when (and (!= (argc) 3) (not (or slices (or count process)))) (return 1))
+    (let (mut code) (type Code))
+    (let c (ref code))
+    (set! c.process (and (== (argc) 4) (same (argv 3) "--linux")))
+    (set! c.slices (and (== (argc) 4) (same (argv 3) "--slices")))
+    (when (and (!= (argc) 3) (not (or c.slices (or count c.process)))) (return 1))
     (let fd (openat 4294967196 (argv 1) 0 0))
     (when (< fd 0) (return 2))
     (let raw (mmap 131072))
@@ -767,20 +897,16 @@
     (when (or (!= (at h 12) n) (!= (at h 13) n)) (return 4))
     (when (!= (% n 4) 0) (return 4))
     (let ops (view-as u32 (window raw 120 (- n 120))))
-    (let limit (u64 (code-limit ops)))
+    (let limit (u64 (image-limit ops)))
     (when (== limit 0) (return 5))
     (when (> limit 16384) (return 5))
-    (let (mut code) (type Code))
-    (let c (ref code))
-    (set! c.process process)
-    (set! c.slices slices)
     (set! c.image ops)
     (set! c.pc (view-as u64 (mmap 131072)))
     (set! c.pc (window c.pc 0 limit))
     (set! c.buf (mmap 2097152))
     (start c)
     (guard-callee-saves c)
-    (when slices
+    (when c.slices
       (emit c 0x218858b 6)
       (write-reg c 3))
     (when count (counter c))
@@ -788,25 +914,23 @@
     (for pass 0 2
       (invariant (<= pass 2))
       (set! c.pos entry)
+      (let start (table-prefix c count))
       (for i 0 limit
         (invariant (<= i limit))
-        (set! (at c.pc i) c.pos)
-        (when count (emit c 0x016d8d4d 4))
-        (when (or (not (instruction c i (at ops i))) c.failed)
-          (let _ (write 2 "unsupported AArch64 word\n"))
-          (return 5)))
+        (when (>= i start)
+          (set! (at c.pc i) c.pos)
+          (when count (emit c 0x016d8d4d 4))
+          (when (or (not (instruction c i (at ops i))) c.failed)
+            (let _ (write 2 "unsupported AArch64 word\n"))
+            (return 5))))
 
-      (jump c 0xe9 122))
+      (jump c 0xe9 122)
+      (set! c.pool (u32 c.pos)))
 
-    (when c.failed (return 5))
-    (let out (view-as u64 c.buf))
-    (set! (at out 12) c.pos)
-    (set! (at out 13) c.pos)
-    (let f (openat 4294967196 (argv 2) 131649 493))
-    (when (< f 0) (return 6))
-    (let total (write f (window c.buf 0 c.pos)))
-    (let _ (close f))
-    (when (!= (u64 total) c.pos) (return 7))
+    (when (or c.failed (not (append-table c))) (return 5))
+    (let status (save-image c))
+    (when (== status 6) (return 6))
+    (when (!= status 0) (return 7))
     (decimal n)
     (when count
       (let _ (write 1 " "))

@@ -650,20 +650,22 @@
       count-mode)
     (let image (load (path s arm-image)))
     (need
-      (same (window image 148 16) (hex-bytes "2000c03d2104c03d0000803d0104803d"))
+      (same (window image 148 8) (hex-bytes "200440ad000400ad"))
       "read both vectors before writing")
-    (need (same (window image 200 4) (hex-bytes "1f4400b8")) "word zero fill")
+    (need (same (window image 192 4) (hex-bytes "1f4400b8")) "word zero fill")
     (let bytes "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!?")
     (let expected
       (join "ijklabcdefghijklmnopqrstuvwxyzABCDEFdefghijklmnopqrs" (wire "0 0")))
     (output s (join (wire "64 0 65 64 65 56") bytes) expected)
-    (require s (same s.errors "31") "inline copy and fill count")
+    (require s (same s.errors "29") "inline copy and fill count")
     (output s (join (wire "65 0 64 64 64 56") bytes) expected)
     (output s (join (wire "64 0 64 64 64 56") bytes) expected)
     (output s (wire "1073741792 0 64 0 64 8") (wire "0 0 0"))
     (trap s r 65 (wire "1073741793 0 64 0 0 0"))
     (trap s r 65 (wire "64 0 1073741772 0 0 0"))
-    (reject-words s r 200 "3f4400b8 1f4440b8 1f8400b8 1f4c00b8")
+    (reject-words s r 148 "000440ad 200840ad 210440ad 200441ad 2004c0ad")
+    (reject-words s r 152 "200400ad 000800ad 010400ad 000401ad 000480ad")
+    (reject-words s r 192 "3f4400b8 1f4440b8 1f8400b8 1f4c00b8")
     (return unit))
 
   (fn word-writeback ((s (ref Launch)) (r (ref Score))) unit
@@ -700,6 +702,126 @@
     (reject-words s r 272 "214440b8 ed4740b8 3f4440b8 2d2440b8 2d4c40b8 004400b8")
     (return unit))
 
+  (fn masked-select ((s (ref Launch)) (r (ref Score))) unit
+    (uses linux (write s r))
+    (bounds (stack 229376) (heap 268435456) (steps 18446744073709551615))
+
+    (guest s
+      "(module MaskLive (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (let clear (== (& n 7) 0)) (set! n (+ n out)) (return (select n out (| (<= (- p 9) 4) clear)))))\n"
+      count-mode)
+    (let image (load (path s arm-image)))
+    (need
+      (same (window image 140 4) (hex-bytes "0a01010a"))
+      "keep the raw AND through the source update")
+    (need
+      (same (window image 156 8) (hex-bytes "4689407a0001891a"))
+      "CCMP #0,#6,HI / CSEL EQ")
+    (output s (wire "8 8 6 0 0 0") (wire "14"))
+    (require s (same s.errors "12") "single mask use")
+    (output s (wire "8 9 6 0 0 0") (wire "6"))
+    (output s (wire "9 9 6 0 0 0") (wire "15"))
+    (output s (wire "13 7 6 0 0 0") (wire "13"))
+    (output s (wire "14 7 6 0 0 0") (wire "6"))
+    (output s (wire "15 4294967288 8 0 0 0") (wire "0"))
+    (reject-words s r 156 "4089407a 4f89407a 4669407a e68b407a")
+    (guest s
+      "(module MaskAgain (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (let clear (== (& n 7) 0)) (store32 out 0 clear) (return (select 77 11 (| (<= (- p 9) 4) clear)))))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 140 8) (hex-bytes "5f01026ae8179f1a"))
+      "TST and CSET for a shared predicate")
+    (output s (wire "13 7 64 0 64 4") (wire "77 0"))
+    (output s (wire "14 8 64 0 64 4") (wire "77 1"))
+    (output s (wire "14 9 64 0 64 4") (wire "11 0"))
+    (guest s
+      "(module MaskBranch (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (let clear (== (& n 7) 0)) (when (== p 0) (return 19)) (return (select 77 11 (| (<= (- p 9) 4) clear)))))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 136 8) (hex-bytes "5f01016ae9179f1a"))
+      "materialize before branching")
+    (output s (wire "0 8 0 0 0 0") (wire "19"))
+    (output s (wire "14 8 0 0 0 0") (wire "77"))
+    (output s (wire "14 7 0 0 0 0") (wire "11"))
+    (return unit))
+
+  (fn field-slots ((s (ref Launch)) (r (ref Score))) unit
+    (uses linux (write s r))
+    (bounds (stack 229376) (heap 268435456) (steps 18446744073709551615))
+
+    (guest s
+      "(module WideFields (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (store32 p 1852 77) (store32 n 1852 34) (return (+ (load32 p 1852) (load32 n 1852)))))\n"
+      count-mode)
+    (let image (load (path s arm-image)))
+    (need (same (window image 124 4) (hex-bytes "eef11c91")) "last aligned bias slot")
+    (output s (wire "0 4 0 0 1852 8") (wire "111 77 34"))
+    (require s (same s.errors "12") "wide field count")
+    (output s (wire "1 1 0 0 1853 4") (wire "68 34"))
+    (output s (wire "0 1073739968 0 0 1852 4") (wire "111 77"))
+    (trap s r 65 (wire "0 1073739969 0 0 0 0"))
+    (trap s r 65 (wire "0 4294965444 0 0 0 0"))
+    (guest s
+      "(module WideLimit (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (store32 p 1856 77) (store32 n 1856 34) (return (+ (load32 p 1856) (load32 n 1856)))))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 132 4) (hex-bytes "ec01088b"))
+      "outside aligned histogram")
+    (output s (wire "0 4 0 0 1856 8") (wire "111 77 34"))
+    (guest s
+      "(module OddTiny (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (store32 p 63 77) (store32 n 63 34) (return (+ (load32 p 63) (load32 n 63)))))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 124 4) (hex-bytes "eefd0091"))
+      "last byte bias slot")
+    (output s (wire "1 5 0 0 64 8") (wire "111 77 34"))
+    (guest s
+      "(module OddFields (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (store32 p 65 77) (store32 n 65 34) (return (+ (load32 p 65) (load32 n 65)))))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 136 4) (hex-bytes "8c050191"))
+      "odd offset is not a word slot")
+    (output s (wire "0 4 0 0 65 8") (wire "111 77 34"))
+    (return unit))
+
+  (fn table-loops ((s (ref Launch)) (r (ref Score))) unit
+    (uses linux (write s r))
+    (bounds (stack 229376) (heap 268435456) (steps 18446744073709551615))
+
+    (guest s
+      "(module Loop27 (export run) (import) (linear-memory) (const Keys (array u32 27) (values 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27)) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (return (at Keys 26))))\n"
+      count-mode)
+    (let image (load (path s arm-image)))
+    (need
+      (same (window image 124 12) (hex-bytes "2c020010ed030faac8008052"))
+      "ADR pool / MOV destination / six vectors")
+    (need
+      (same (window image 136 16) (hex-bytes "8005c13ca005813c08050071a1ffff54"))
+      "post-indexed vector table loop")
+    (output s
+      (wire "0 0 0 0 0 108")
+      (wire
+        "27 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27"))
+    (require s (same s.errors "38") "loop iterations plus three scalar stores")
+    (reject-words s r 120 "ee0303aa")
+    (reject-words s r 124
+      "2d020010 0c020010 ac020010 8c000010 0c080010 2c028010 2c020030 2c020090")
+    (reject-words s r 128 "ed030eaa ec030faa")
+    (reject-words s r 132 "a8008052 e8008052 c9008052")
+    (reject-words s r 136 "8105c13c a005c13c 8085c03c 800dc13c")
+    (reject-words s r 140 "a105813c 8005813c a085803c a00d813c")
+    (reject-words s r 144 "09050071 08090071 08050051")
+    (reject-words s r 148 "a0ffff54 81ffff54 c1ffff54")
+    (reject-words s r 152 "0a000014 4001009c 4c010010 8005c13c a005813c")
+    (guest s
+      "(module Loop24 (export run) (import) (linear-memory) (arm64-linux) (const Keys (array u32 24) (values 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24)) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (store8 out 0 (+ 41 (at Keys 23))) (return 1)))\n"
+      linux-filter)
+    (output s "x" "A")
+    (output s "" "")
+    (patch s 176 "ee0300aa")
+    (bad-image s r "@/patched" linux-filter)
+    (patch s 180 "ec050010")
+    (bad-image s r "@/patched" linux-filter)
+    (return unit))
+
   (fn simulator ((s (ref Launch)) (r (ref Score))) unit
     (uses linux (write s r))
     (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
@@ -725,6 +847,9 @@
     (negative-comparisons s r)
     (field-offsets s r)
     (table-pairs s r)
+    (masked-select s r)
+    (field-slots s r)
+    (table-loops s r)
     (inline-bulk s r)
     (word-writeback s r)
     (guest s
@@ -1027,7 +1152,7 @@
     (simulator s (ref rejected))
     (filters s (ref rejected))
     (checked s (ref rejected))
-    (need (== rejected.checks 193) "ARM64 negative controls")
+    (need (== rejected.checks 244) "ARM64 negative controls")
     (metric "arm64_checksums=" (workloads s))
     (metric " arm64_rejections=" rejected.checks)
     (let _ (write 1 "\n"))
