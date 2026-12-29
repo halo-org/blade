@@ -197,5 +197,6 @@ int main(void) {
     bench_buffers();
     bench_fields();
     bench_paths();
+    bench_indices();
     return fflush(stdout) != 0;
 }

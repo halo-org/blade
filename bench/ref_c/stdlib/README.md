@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 243 workloads once without pinning or printing
+The first command checks 256 workloads once without pinning or printing
 times. The second also measures performance on CPU 5 using `taskset`. Set
 `CPU` to another allowed CPU number if needed. Pinning must succeed.
 
@@ -61,6 +61,7 @@ on fixed inputs from collapsing into one operation.
 | [buffers](buffers.blade) | Input refills, delimiter stops, partial output, retained bytes and decimal resumption |
 | [fields](fields.blade) | CSV field sizing, quoting, short writes, split reads and malformed fields |
 | [paths](paths.blade) | Query spans, percent encoding and decoding, dot segments and path normalization |
+| [indices](indices.blade) | Bitmap edits, sorting, first equal keys and inclusive B+ tree ranges with short outputs |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -125,6 +126,9 @@ writes and reads one field per operation.
 
 The C path normalizer handles the absolute test paths, which use only
 unreserved percent escapes.
+
+The B+ tree range rows limit output by the shorter of the key and value
+buffers.
 
 The [rate limiter](../../../examples/rate_limiter/quota.blade) handles
 two tenants at 125 ms intervals. The C reference tracks each tenant's
