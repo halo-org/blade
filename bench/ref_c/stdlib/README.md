@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,233 workloads in both Blade Dev and Release,
+The first command checks 1,265 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -129,6 +129,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [muxfaults](muxfaults.blade) | Mux receive credit, split DATA headers, persistent failures and reinitialization |
 | [encpads](encpads.blade) | Base64 and hex output windows one byte short, one byte long and exactly sized |
 | [widekeys](widekeys.blade) | Unsigned 64-bit sort and first-match searches near zero and the largest key |
+| [treeupdates](treeupdates.blade) | B+ tree overwrites, gap searches and new maximum keys at capacity |
+| [deadlines](deadlines.blade) | Clock saturation, backward advances and timer ordering at the last tick |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -473,6 +475,16 @@ The unsigned sort cases place duplicate keys at opposite ends of the
 64-bit range. The C reference counts each key and visits the counts in
 numeric order. The checksum covers every sorted value and the result of
 32 searches, each followed by a search for a missing neighbor.
+
+Updates replace existing values without changing the number of keys.
+The C reference stores one value for each multiple of three and uses the
+next slot for a lookup between keys. A final insertion of the largest
+64-bit key must fail only when the tree already contains 128 entries.
+
+Timers start close to the largest clock value. The first poll follows a
+backward clock request, the second stops one tick short of the limit and
+the last advances beyond it. The C model counts ticks down to zero and
+visits simultaneous events in insertion order.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
