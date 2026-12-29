@@ -202,5 +202,10 @@ int main(void) {
     bench_subnets();
     bench_queues();
     bench_records();
+    bench_lzblocks();
+    bench_respout();
+    bench_h2out();
+    bench_socketout();
+    bench_journals();
     return fflush(stdout) != 0;
 }
