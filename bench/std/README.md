@@ -988,3 +988,35 @@ Independent Python references reproduce all 40 checksums. They compute
 completion times directly, derive symbol ranks from last occurrences
 and check SHA-512 against both hashlib and libsodium. The benchmarks do
 not require Python or libsodium.
+
+## Block transforms and optimal plans
+
+Each row measures 64 operations. One operation processes a whole block,
+matrix chain, set of jobs or string. The final two numbers in the label
+specify the input length and the case parameter.
+
+- `ypack_blocks` applies the Burrows-Wheeler transform to a block of
+  bytes. Rotations with equal contents sort by starting offset. The
+  decoder uses the last column and the original block's row number to
+  recover the block. Cases range from a one-symbol alphabet to 256
+  possible byte values.
+- `ypack_chains` minimizes the number of scalar multiplications for a
+  chain of matrices with a given dimension limit. The checksum includes
+  the minimum cost, dimensions and first optimal split of each subchain
+  of two or more matrices.
+- `ypack_choices` schedules jobs with a given duration limit to maximize
+  total value. Jobs may touch but cannot overlap. On a tie the planner
+  skips the later job. A backward pass selects the jobs and checks their
+  combined value against the optimum.
+- `ypack_columns` writes a block in rows of the given width and reads it
+  in columns. The decoder accounts for short columns when the last row
+  is incomplete. It checks the recovered block before the benchmark
+  hashes the column order with SHA-512.
+- `ypack_echoes` finds the longest palindrome centered at each byte and
+  each gap between bytes. The checksum includes all lengths, the maximum
+  and the number of centers that attain it. Cases vary the alphabet size.
+
+Independent Python references reproduce all 40 checksums. They include a
+recursive matrix-chain solver and a palindrome search that compares each
+substring with its reverse. Both hashlib and libsodium check the SHA-512
+digests. The benchmarks do not require Python or libsodium.
