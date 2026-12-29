@@ -62,11 +62,9 @@
     db 0x48 db 0x8b db 0x3f  # mov rdi, [rdi]
     call read_path
     db 0x31 db 0xc0  # xor eax, eax
-    db 0x85 db 0xc9  # test ecx, ecx
-    db 0x74 db 8  # rel8 je Linit_table
+    db 0x3c db 1  # cmp al,1 (clear ZF for an empty file)
     db 0xf2 db 0xae  # repne scasb  # source cannot contain embedded NULs
     je syntax
-:Linit_table
 # Intern builtins with immutable primitive or special form tags.
 # These two arena pointers occupy fresh zeroed words.
     db 0x41 db 0xc6 db 0x42 db 0xd2 db 0x90  # mov byte [r10-46],0x90 (symbols)
@@ -136,12 +134,8 @@
 :Lrun
     # The next byte in the zeroed code arena is already OP_end.
     mov [r10-24], rbx  # arena_top
-    mov rax, 0x2800000  # heap follows the input scratch
-    mov [r10-72], rax  # active
-    mov r12, rax
-    add rax, [r10-16]  # semispace size
-    mov [r10-64], rax  # spare
-    mov [r10-56], rax  # limit
+    mov r12, 0x2800000  # heap follows the input scratch
+    call start_heap
     mov r14, 0x2100000  # values
     db 0x41 db 0xc6 db 6 db 1  # NIL in the zeroed first slot
     db 0x4d db 0x8d db 0x6e db 8  # lea r13,[r14+8]
@@ -418,6 +412,26 @@
     pop rcx
     ret
 
+# Keep this cold handler between readers so the shorter prefix path
+# leaves the hot VM dispatches and numeric helpers at the same offsets.
+:do_beq
+    sub r13, 8
+    mov rax, [r13]
+    call byte_args
+    db 0x39 db 0xca  # cmp edx,ecx
+    db 0x75 db 16  # rel8 jne bytes_result
+# For fewer than eight bytes SHR sets ZF and CMPSQ does not change it.
+    shr rcx, 3
+    db 0xf3 db 0x48 db 0xa7  # repe cmpsq
+    db 0x75 db 7  # rel8 jne bytes_result
+# Matched words leave RCX zero. Compare only the remaining bytes, not
+# uninitialized padding after the NUL. For an empty tail AND sets ZF.
+    db 0x88 db 0xd1  # mov cl,dl
+    db 0x80 db 0xe1 db 7  # and cl,7
+    db 0xf3 db 0xa6  # repe cmpsb
+:bytes_result
+    jmp eq_result
+
 :Latom
     db 0x8d db 0x7e db 0xff  # lea edi,[rsi-1]
 # Bits for bytes <= space, '(', ')' and ';'. Larger bytes are always
@@ -436,48 +450,43 @@
     db 0x3c db 110  # cmp al,'n'
     db 0x74 db 30  # rel8 je Lnil
     db 0x3c db 57  # cmp al,'9'
-    db 0x77 db 98  # rel8 ja atom_name
+    db 0x77 db 75  # rel8 ja atom_name
     db 0x3c db 35  # cmp al,'#'
     db 0x75 db 38  # rel8 jne Lnumber
     db 0x83 db 0xf9 db 2  # cmp ecx, 2
-    db 0x75 db 89  # rel8 jne atom_name
+    db 0x75 db 66  # rel8 jne atom_name
     db 0x80 db 0x7f db 1 db 102  # cmp byte [rdi+1],'f'
     db 0xb0 db 3  # mov al,FALSE
     db 0x74 db 8  # rel8 je Lreturn_bool
     db 0x80 db 0x7f db 1 db 116  # cmp byte [rdi+1],'t'
-    db 0x75 db 75  # rel8 jne atom_name
+    db 0x75 db 52  # rel8 jne atom_name
     db 0xb0 db 5  # mov al,TRUE
 :Lreturn_bool
     ret
 :Lnil
     db 0x83 db 0xf9 db 3  # cmp ecx, 3
-    db 0x75 db 67  # rel8 jne atom_name
+    db 0x75 db 44  # rel8 jne atom_name
     db 0x66 db 0x81 db 0x7f db 1 db 105 db 108  # cmp word [rdi+1], 'il'
-    db 0x75 db 59  # rel8 jne atom_name
+    db 0x75 db 36  # rel8 jne atom_name
     db 0xb0 db 1  # mov al,NIL
     ret
 
 :Lnumber
 # read-s1: preserve digit-led tokens of at least 16 bytes as @symbols,
 # matching the bootstrap compiler's u64 protection pass. Strings never
-# enter this path. Nothing collects mid-parse, so the inactive semispace
-# can hold the prefixed token without overwriting the input. A static
-# string can exceed a test semispace; then file scratch is always idle.
+# enter this path. No collection runs mid-parse. Even the largest
+# bytevector leaves space for its header and NUL in a 16 MiB arena,
+# so the token plus one byte always fits in the inactive arena.
+# Intern checks the smaller symbol arena before storing a new name.
     db 0x83 db 0xf9 db 0x10  # cmp ecx, 16
-    db 0x72 db 56  # rel8 jb ordinary_number
+    db 0x72 db 33  # rel8 jb ordinary_number
     db 0x41 db 0x80 db 0x7a db 0xf8 db 59  # cmp byte [r10-8],read-s1
-    db 0x75 db 49  # rel8 jne ordinary_number
+    db 0x75 db 26  # rel8 jne ordinary_number
     db 0x3c db 48  # cmp al,'0' (already <= '9')
-    db 0x72 db 45  # rel8 jb ordinary_number
-    db 0x81 db 0xf9 dd 0x400000  # cmp ecx, 0x400000
-    jae full
+    db 0x72 db 22  # rel8 jb ordinary_number
     push rcx
     db 0x89 db 0xfe  # mov esi,edi (rep movsb restores the scan cursor)
     mov rdi, [r10-64]  # spare
-    cmp rcx, [r10-16]
-    db 0x72 db 5  # rel8 jb prefix_token
-    mov rdi, 0x2300000  # input
-:prefix_token
     push rdi
     db 0xb0 db 64  # mov al, '@'
     db 0xaa  # stosb
@@ -994,7 +1003,8 @@
 # directly on the stack instead of allocating a permanent AST pair.
     push rbp
     push rax
-    mov rbp, rsp
+    push rsp
+    pop rbp
 # Walk the formal list with the same checked pair extraction as let.
 :count_params
     push rsi
@@ -1005,10 +1015,10 @@
     db 0x74 db 32  # rel8 je Lcounted
     call binding
     call is_symbol
-    db 0x75 db 203  # rel8 jne bad_formals
+    db 0x75 db 204  # rel8 jne bad_formals
     mov r9, rsi
     call find_formal
-    db 0x73 db 193  # rel8 jae bad_formals
+    db 0x73 db 194  # rel8 jae bad_formals
     db 0x80 db 0xc2 db 1  # add dl,1 (reject the 256th parameter)
     db 0x75 db 224  # rel8 jne Lparam
     jmp arity_error
@@ -1102,38 +1112,42 @@
 # The fixed arena ends below either semispace. When we reach its exact
 # end, continue at the start of to-space. Follow the moving frontier in
 # r12 so newly forwarded objects are included in the same scan.
-    mov rbx, 0xd00000
+    mov rbp, 0xd00000  # start static scan at the first object
+:skip_payload
+    db 0x89 db 0xeb  # mov ebx,ebp
 :scan_objects
     cmp rbx, [r10-24]  # static limit
     db 0x75 db 4  # rel8 jne scan_next
     mov rbx, [r10-64]  # spare
 :scan_next
     cmp rbx, r12
-    db 0x73 db 33  # rel8 jae Lflip
+    db 0x73 db 29  # rel8 jae Lflip
     db 0x48 db 0x8b db 3  # mov rax, [rbx]
     call words
     db 0x8d db 0x2c db 0xcb  # lea ebp,[rbx+rcx*8]
     db 0x3c db 6  # cmp al, BYTES
-    db 0x74 db 14  # rel8 je skip_payload
+    db 0x74 db 224  # rel8 je skip_payload
     db 0x83 db 0xc3 db 0x08  # add ebx, 8
 :fields
     db 0x39 db 0xeb  # cmp ebx,ebp
     db 0x73 db 219  # rel8 jae scan_objects
     call forward
     db 0xeb db 245  # rel8 jmp fields
-:skip_payload
-    db 0x89 db 0xeb  # mov ebx, ebp
-    db 0xeb db 208  # rel8 jmp scan_objects
 :Lflip
-    mov rax, [r10-72]  # active
-    mov rcx, [r10-64]  # spare
-    mov [r10-72], rcx  # active
-    mov [r10-64], rax  # spare
-    add rcx, [r10-16]  # semispace size
-    mov [r10-56], rcx  # limit
     pop rbp
     pop rbx
     pop rcx
+    db 0xeb db 4  # rel8 jmp flip_spaces
+:start_heap
+    mov [r10-64], r12  # first arena to activate
+:flip_spaces
+# The two 16 MiB arenas have fixed bases that differ only in bit 24.
+# A smaller test heap changes the allocation limit, not the bases.
+    mov rax, [r10-64]  # spare
+    mov [r10-72], rax  # active
+    db 0x41 db 0x80 db 0x72 db 0xc3 db 1  # xor byte [r10-61],1 (spare)
+    add rax, [r10-16]  # semispace size
+    mov [r10-56], rax  # limit
     ret
 
 :forward
@@ -1873,9 +1887,9 @@
     db 0x48 db 0xd1 db 0xea  # shr rdx, 1
     db 0x72 db 55  # rel8 jb bad_operand
     cmp rdx, rcx
-    db 0x77 db 117  # rel8 ja bad_index
+    db 0x77 db 114  # rel8 ja bad_index
     sub rdx, rsi
-    db 0x72 db 112  # rel8 jb bad_index
+    db 0x72 db 109  # rel8 jb bad_index
     push rsi
     db 0x89 db 0xd1  # mov ecx, edx
     call alloc_bytes
@@ -1890,7 +1904,7 @@
     db 0xd1 db 0xea  # shr edx,1
     db 0x72 db 18  # rel8 jb bad_operand
     db 0x48 db 0x3d dd 510  # cmp rax,510 (tagged 255)
-    db 0x77 db 77  # rel8 ja bad_index
+    db 0x77 db 74  # rel8 ja bad_index
     ret
 
 # Only NIL terminates assq. Share the type error with the other
@@ -1914,25 +1928,24 @@
 # Check the full untagged offset before using the destination address.
     add rax, rcx
     cmp rax, rdx
-    db 0x77 db 30  # rel8 ja bad_index
+    db 0x77 db 27  # rel8 ja bad_index
     db 0xf3 db 0xa4  # rep movsb
-    db 0x91  # xchg eax,ecx (end offset)
-    db 0xeb db 20  # rel8 jmp tagged_length
+    db 0xeb db 19  # rel8 jmp tagged_length
 
 # Only bytes and vectors have kinds in 6..8. Bit 1 in the opcode
 # selects a range of 0 (bytes-len, 49) or 2 (length, 35) above BYTES.
 :do_blen
 :do_length
-    db 0x92  # xchg eax,edx (opcode)
-    db 0x83 db 0xe2 db 2  # and edx,2
+    db 0x24 db 2  # and al,2 (permitted kind range)
+    db 0x92  # xchg eax,edx
     call top_kind
     db 0x41 db 0x83 db 0xeb db 6  # sub r11d,BYTES
     db 0x41 db 0x38 db 0xd3  # cmp r11b,dl
-    db 0x77 db 196  # rel8 ja bad_operand
-    db 0x8b db 0x08  # mov ecx,[rax]
+    db 0x77 db 198  # rel8 ja bad_operand
+    db 0x8b db 0  # mov eax,[rax]
 :tagged_length
-    db 0x8d db 0x04 db 0x09  # lea eax,[rcx+rcx]
-    db 0xeb db 72  # rel8 jmp sequence_result
+    db 0x01 db 0xc0  # add eax,eax
+    db 0xeb db 71  # rel8 jmp sequence_result
 
 :bad_index
     jmp bounds
@@ -1949,19 +1962,18 @@
     db 0x76 db 2  # rel8 jbe index
     db 0xb2 db 6  # mov dl,BYTES
 :index
-    push rax  # preserve the opcode across the type and length checks
+    db 0x97  # xchg eax,edi (preserve the opcode across top_kind)
     sub r13, 8
     call top_kind
     db 0x41 db 0x38 db 0xd3  # cmp r11b,dl
-    db 0x75 db 157  # rel8 jne bad_operand
+    db 0x75 db 160  # rel8 jne bad_operand
     db 0x8b db 0x08  # mov ecx,[rax]
-    db 0x97  # xchg eax,edi (save the object pointer)
-    pop rax
+    db 0x97  # xchg eax,edi (save the object pointer and recover the opcode)
     mov rsi, [r13]
     db 0x48 db 0xd1 db 0xee  # shr rsi, 1
-    db 0x72 db 144  # rel8 jb bad_operand
+    db 0x72 db 148  # rel8 jb bad_operand
     cmp rsi, rcx
-    db 0x73 db 206  # rel8 jae bad_index
+    db 0x73 db 207  # rel8 jae bad_index
     db 0x3c db 0x1f  # cmp al,31 (vector-set!)
     db 0x74 db 9  # rel8 je store_vector
     db 0x77 db 21  # rel8 ja byte_index
@@ -1971,38 +1983,18 @@
     mov rax, [r13+8]
     db 0x48 db 0x89 db 0x44 db 0xf7 db 7  # mov [rdi+rsi*8+7], rax
 :sequence_result
-    jmp replace
+    jmp return_or_replace
 :byte_index
     db 0x01 db 0xfe  # add esi, edi
     db 0x3c db 0x22  # cmp al,34 (bytes-set!)
-    db 0x74 db 8  # rel8 je store_byte
+    db 0x74 db 6  # rel8 je store_byte
     db 0x0f db 0xb6 db 0x46 db 7  # movzx eax,byte [rsi+7]
-    db 0x01 db 0xc0  # add eax, eax
-    db 0xeb db 237  # rel8 jmp sequence_result
+    db 0xeb db 164  # rel8 jmp tagged_length
 :store_byte
     mov rax, [r13+8]
     call checked_byte
-    movb [rsi+7], rdx
-    db 0xeb db 222  # rel8 jmp sequence_result
-
-:do_beq
-    sub r13, 8
-    mov rax, [r13]
-    call byte_args
-    db 0x39 db 0xca  # cmp edx,ecx
-    db 0x75 db 16  # rel8 jne bytes_result
-# For fewer than eight bytes SHR sets ZF and CMPSQ does not change it.
-    shr rcx, 3
-    db 0xf3 db 0x48 db 0xa7  # repe cmpsq
-    db 0x75 db 7  # rel8 jne bytes_result
-# Matched words leave RCX zero. Compare only the remaining bytes, not
-# uninitialized padding after the NUL. For an empty tail AND sets ZF.
-    db 0x88 db 0xd1  # mov cl,dl
-    db 0x80 db 0xe1 db 7  # and cl,7
-    db 0xf3 db 0xa6  # repe cmpsb
-:bytes_result
-    jmp eq_result
-
+    db 0x88 db 0x56 db 7  # mov [rsi+7],dl
+    db 0xeb db 225  # rel8 jmp sequence_result
 
 # Linux x86-64 only. Paths supplied by Lisp are bytevectors with a
 # guaranteed trailing NUL. Reject empty paths and embedded terminators.
@@ -2021,26 +2013,27 @@
     call fatal
     "file error" db 10 db 0
 
+:close_fd
+    db 0x6a db 3  # push SYS_close
+    db 0xeb db 2  # rel8 jmp fd_syscall
 :open_path
     db 0x6a db 2  # push SYS_open (path RDI, flags RSI, mode RDX)
-    pop rax
 :fd_syscall
+    pop rax
     syscall
 :check_fd
 # File descriptors are ints. Reads and writes are arena-bounded, so
 # their byte counts and negative syscall errors also fit signed EAX.
     db 0x85 db 0xc0  # test eax,eax
-    db 0x7c db 230  # rel8 jl io_error
+    db 0x7c db 226  # rel8 jl io_error
     db 0x97  # xchg eax,edi (file descriptor or zero after close)
     ret
-:close_fd
-    db 0x6a db 3  # push 3
-    pop rax
-    db 0xeb db 243  # rel8 jmp fd_syscall
 
 # Share the short-transfer loop for input and output. R8D is the
 # syscall number (0 read, 1 write). Advance RSI at full width since
-# single-character writes can point into the native stack.
+# single-character writes can point into the native stack. Successful
+# writes return EDX=0, including for empty payloads. The display paths
+# use that zero to clear cycle marks after the final child or delimiter.
 :write_all
     db 0x85 db 0xd2  # test edx,edx
     db 0x74 db 34  # rel8 je transfer_done
@@ -2062,7 +2055,7 @@
     ret
 :exhausted
     db 0x44 db 0x09 db 0xc0  # or eax,r8d (only EOF on read succeeds)
-    db 0x75 db 179  # rel8 jne io_error
+    db 0x75 db 180  # rel8 jne io_error
     ret
 
 # Return the input base in rdi and the number of bytes in rcx.
@@ -2104,7 +2097,7 @@
 :copy_payload
     db 0x8d db 0x78 db 0x07  # lea edi,[rax+7]
     db 0xf3 db 0xa4  # rep movsb
-    db 0xc6 db 7 db 0  # mov byte [rdi],0
+    db 0x88 db 0x0f  # mov [rdi],cl (NUL after rep movsb)
     jmp replace
 
 :do_write
@@ -2173,7 +2166,7 @@
     db 0x72 db 25  # rel8 jb Lprocedure
     db 0x8a db 0x48 db 0xff  # mov cl,[rax-1] (kind)
     db 0x80 db 0xf9 db 2  # cmp cl,PAIR
-    db 0x74 db 107  # rel8 je Lprint_pair
+    db 0x74 db 106  # rel8 je Lprint_pair
     db 0x8b db 0x10  # mov edx,[rax] (count, without the cycle mark)
     db 0x8d db 0x70 db 0x07  # lea esi,[rax+7]
     db 0x80 db 0xf9 db 6  # cmp cl,BYTES
@@ -2197,7 +2190,7 @@
 :Lprint_vector
 # Display cannot allocate. Mark and restore the header around recursion.
     db 0x48 db 0x0f db 0xba db 0x68 db 0xff db 0x3f  # bts qword ptr [rax-1], 63
-    db 0x72 db 51  # rel8 jb show_cycle
+    db 0x72 db 50  # rel8 jb show_cycle
     push rbx
     push rax
     push rbp
@@ -2218,22 +2211,23 @@
 :Lvec_done
     pop rbp
     pop rax
-    db 0xc6 db 0x40 db 6 db 0  # mov byte [rax+6],0
-    db 0xeb db 112  # rel8 jmp Lclose
+    db 0x88 db 0x50 db 6  # clear vector mark (DL zero after write_all)
+    db 0xeb db 109  # rel8 jmp Lclose
 :show_cycle
     db 0x8d db 0x77 db 18  # lea esi,[rdi+18] (cycle_text)
     db 0x6a db 8  # push 8
     pop rdx
-    db 0xeb db 181  # rel8 jmp stdout
+    db 0xeb db 182  # rel8 jmp stdout
 :space
     db 0xb0 db 32  # mov al, character
-    db 0xeb db 103  # rel8 jmp char
+    db 0xeb db 100  # rel8 jmp char
 :Lprint_pair
     db 0x80 db 0x78 db 6 db 0  # cmp byte [rax+6],0 (header sign)
     db 0x7c db 238  # rel8 jl show_cycle
     push rbx
     push rbp
-    mov rbp, rsp
+    push rsp
+    pop rbp
     db 0x93  # xchg eax,ebx (pair pointer)
     db 0xb0 db 40  # mov al, character
     call char
@@ -2247,7 +2241,7 @@
     call display
     mov rbx, [rbx+15]
     db 0x83 db 0xfb db 1  # cmp ebx,NIL
-    db 0x74 db 37  # rel8 je unmark_pairs
+    db 0x74 db 36  # rel8 je unmark_pairs
     call space
     db 0x89 db 0xd8  # mov eax,ebx (only testing the pair tag)
     call kind
@@ -2257,13 +2251,14 @@
 :Ldotted
     db 0x66 db 0xb8 db 46 db 32  # mov ax,'. '
     call chars
-    mov rax, rbx
+    push rbx
+    pop rax
     call display
 :unmark_pairs
     pop rbx
-    db 0xc6 db 0x43 db 6 db 0  # mov byte [rbx+6],0
+    db 0x88 db 0x53 db 6  # clear pair mark (DL zero after write_all)
     cmp rsp, rbp
-    db 0x72 db 246  # rel8 jb unmark_pairs
+    db 0x72 db 247  # rel8 jb unmark_pairs
     pop rbp
 :Lclose
     pop rbx
@@ -2276,7 +2271,8 @@
 :char_count
     pop rdx
     push rax
-    mov rsi, rsp
+    push rsp
+    pop rsi
     call stdout
     pop rax
     ret
@@ -2358,78 +2354,78 @@
 # using ordinary near jumps and checks all 73 distances independently.
 # Run python3 test/reference/test_lisp0.py to report replacement rows.
 :handler_table
-    db 0x50 db 0x13  # back16 do_end  0 end
-    db 0x89 db 0x0a  # back16 do_const  1 const
-    db 0xf2 db 0x0a  # back16 do_get  2 get
-    db 0xdf db 0x08  # back16 do_put  3 put
-    db 0x86 db 0x0a  # back16 do_local  4 local
-    db 0x2d db 0x0b  # back16 do_outer  5 outer
-    db 0x88 db 0x08  # back16 do_lambda  6 lambda
-    db 0x09 db 0x0b  # back16 do_pop  7 pop
-    db 0x28 db 0x0b  # back16 do_jmp  8 jmp
-    db 0x1e db 0x0b  # back16 do_jf  9 jf
-    db 0x21 db 0x08  # back16 do_call  10 call
-    db 0x23 db 0x08  # back16 do_tail  11 tail
-    db 0x79 db 0x07  # back16 do_ret  12 ret
-    db 0x3e db 0x07  # back16 do_add  13 +
-    db 0x2b db 0x07  # back16 do_sub  14 -
-    db 0x21 db 0x07  # back16 do_mul  15 *
-    db 0xfc db 0x06  # back16 do_div  16 /
-    db 0xfe db 0x06  # back16 do_mod  17 %
-    db 0xde db 0x06  # back16 do_lt  18 <
-    db 0xc1 db 0x06  # back16 do_equal  19 =
-    db 0x75 db 0x06  # back16 do_cons  20 cons
-    db 0x57 db 0x06  # back16 do_car  21 car
-    db 0x59 db 0x06  # back16 do_cdr  22 cdr
-    db 0xd0 db 0x06  # back16 do_null  23 null?
-    db 0xb9 db 0x06  # back16 do_pair  24 pair?
-    db 0xbf db 0x06  # back16 do_number  25 number?
-    db 0xbb db 0x06  # back16 do_symbol  26 symbol?
-    db 0xbd db 0x06  # back16 do_is_bytes  27 bytes?
-    db 0xbf db 0x06  # back16 do_is_vector  28 vector?
-    db 0x48 db 0x06  # back16 do_vector  29 vector
-    db 0x77 db 0x04  # back16 do_vref  30 vector-ref
-    db 0x7d db 0x04  # back16 do_vset  31 vector-set!
-    db 0x4a db 0x06  # back16 do_bytes  32 make-bytes
-    db 0x7d db 0x04  # back16 do_bref  33 bytes-ref
-    db 0x83 db 0x04  # back16 do_bset  34 bytes-set!
-    db 0xa3 db 0x04  # back16 do_length  35 length
-    db 0x76 db 0x03  # back16 do_read  36 read-file
-    db 0x3a db 0x03  # back16 do_write  37 write-file
-    db 0x5e db 0x09  # back16 do_argv  38 argv
-    db 0x3f db 0x09  # back16 do_print  39 print
-    db 0x3a db 0x10  # back16 do_parse  40 read
-    db 0x0e db 0x03  # back16 do_emit  41 emit-byte
-    db 0xf9 db 0x09  # back16 do_gc  42 gc
-    db 0x10 db 0x07  # back16 do_gt  43 >
-    db 0x12 db 0x07  # back16 do_le  44 <=
-    db 0x14 db 0x07  # back16 do_ge  45 >=
-    db 0xfe db 0x06  # back16 do_not  46 not
-    db 0x7e db 0x06  # back16 do_setcar  47 set-car!
-    db 0x80 db 0x06  # back16 do_setcdr  48 set-cdr!
-    db 0xbf db 0x04  # back16 do_blen  49 bytes-len
-    db 0x3d db 0x05  # back16 do_slice  50 bytes-slice
-    db 0x40 db 0x04  # back16 do_beq  51 bytes-eq?
-    db 0x52 db 0x10  # back16 do_all  52 read-all-from-bytes
-    db 0x3a db 0x0a  # back16 do_error  53 error
-    db 0x24 db 0x06  # back16 do_symbytes  54 symbol->bytes
-    db 0xf0 db 0x04  # back16 do_copy  55 bytes-copy!
-    db 0x39 db 0x06  # back16 do_slot  56 symbol-slot
-    db 0xc8 db 0x05  # back16 do_store_le  57 store-le!
-    db 0x81 db 0x05  # back16 do_assq  58 assq
-    db 0x60 db 0x10  # back16 do_all  59 read-s1
+    db 0x2b db 0x13  # back16 do_end  0 end
+    db 0x55 db 0x0a  # back16 do_const  1 const
+    db 0xbe db 0x0a  # back16 do_get  2 get
+    db 0xab db 0x08  # back16 do_put  3 put
+    db 0x52 db 0x0a  # back16 do_local  4 local
+    db 0xf9 db 0x0a  # back16 do_outer  5 outer
+    db 0x54 db 0x08  # back16 do_lambda  6 lambda
+    db 0xd5 db 0x0a  # back16 do_pop  7 pop
+    db 0xf4 db 0x0a  # back16 do_jmp  8 jmp
+    db 0xea db 0x0a  # back16 do_jf  9 jf
+    db 0xed db 0x07  # back16 do_call  10 call
+    db 0xef db 0x07  # back16 do_tail  11 tail
+    db 0x45 db 0x07  # back16 do_ret  12 ret
+    db 0x0a db 0x07  # back16 do_add  13 +
+    db 0xf7 db 0x06  # back16 do_sub  14 -
+    db 0xed db 0x06  # back16 do_mul  15 *
+    db 0xc8 db 0x06  # back16 do_div  16 /
+    db 0xca db 0x06  # back16 do_mod  17 %
+    db 0xaa db 0x06  # back16 do_lt  18 <
+    db 0x8d db 0x06  # back16 do_equal  19 =
+    db 0x41 db 0x06  # back16 do_cons  20 cons
+    db 0x23 db 0x06  # back16 do_car  21 car
+    db 0x25 db 0x06  # back16 do_cdr  22 cdr
+    db 0x9c db 0x06  # back16 do_null  23 null?
+    db 0x85 db 0x06  # back16 do_pair  24 pair?
+    db 0x8b db 0x06  # back16 do_number  25 number?
+    db 0x87 db 0x06  # back16 do_symbol  26 symbol?
+    db 0x89 db 0x06  # back16 do_is_bytes  27 bytes?
+    db 0x8b db 0x06  # back16 do_is_vector  28 vector?
+    db 0x14 db 0x06  # back16 do_vector  29 vector
+    db 0x46 db 0x04  # back16 do_vref  30 vector-ref
+    db 0x4c db 0x04  # back16 do_vset  31 vector-set!
+    db 0x16 db 0x06  # back16 do_bytes  32 make-bytes
+    db 0x4c db 0x04  # back16 do_bref  33 bytes-ref
+    db 0x52 db 0x04  # back16 do_bset  34 bytes-set!
+    db 0x70 db 0x04  # back16 do_length  35 length
+    db 0x70 db 0x03  # back16 do_read  36 read-file
+    db 0x35 db 0x03  # back16 do_write  37 write-file
+    db 0x2a db 0x09  # back16 do_argv  38 argv
+    db 0x0b db 0x09  # back16 do_print  39 print
+    db 0x06 db 0x10  # back16 do_parse  40 read
+    db 0x09 db 0x03  # back16 do_emit  41 emit-byte
+    db 0xc5 db 0x09  # back16 do_gc  42 gc
+    db 0xdc db 0x06  # back16 do_gt  43 >
+    db 0xde db 0x06  # back16 do_le  44 <=
+    db 0xe0 db 0x06  # back16 do_ge  45 >=
+    db 0xca db 0x06  # back16 do_not  46 not
+    db 0x4a db 0x06  # back16 do_setcar  47 set-car!
+    db 0x4c db 0x06  # back16 do_setcdr  48 set-cdr!
+    db 0x8c db 0x04  # back16 do_blen  49 bytes-len
+    db 0x09 db 0x05  # back16 do_slice  50 bytes-slice
+    db 0x4c db 0x11  # back16 do_beq  51 bytes-eq?
+    db 0x1e db 0x10  # back16 do_all  52 read-all-from-bytes
+    db 0x06 db 0x0a  # back16 do_error  53 error
+    db 0xf0 db 0x05  # back16 do_symbytes  54 symbol->bytes
+    db 0xbc db 0x04  # back16 do_copy  55 bytes-copy!
+    db 0x05 db 0x06  # back16 do_slot  56 symbol-slot
+    db 0x94 db 0x05  # back16 do_store_le  57 store-le!
+    db 0x4d db 0x05  # back16 do_assq  58 assq
+    db 0x2c db 0x10  # back16 do_all  59 read-s1
 # Fused local operations use the primitive opcode plus 47. Slots for
 # unfused operations also hold assignment, capture and the LT guard.
-    db 0x00 db 0x0a  # back16 local_math  60 +
-    db 0x02 db 0x0a  # back16 local_math  61 -
-    db 0x4b db 0x09  # back16 do_assign  62 lexical assignment
-    db 0xa9 db 0x0a  # back16 captured_local  63 possibly boxed local
-    db 0x41 db 0x12  # back16 syntax  64 unused
-    db 0x0a db 0x0a  # back16 local_lt  65 <
-    db 0xa5 db 0x0a  # back16 local_equal  66 =
-    db 0x0e db 0x0a  # back16 local_lt  67 guarded <
-    db 0xe9 db 0x0a  # back16 local_car  68 car
-    db 0xeb db 0x0a  # back16 local_cdr  69 cdr
-    db 0xad db 0x0a  # back16 local_predicate  70 null?
-    db 0xaf db 0x0a  # back16 local_predicate  71 pair?
-    db 0xb1 db 0x0a  # back16 local_predicate  72 number?
+    db 0xcc db 0x09  # back16 local_math  60 +
+    db 0xce db 0x09  # back16 local_math  61 -
+    db 0x17 db 0x09  # back16 do_assign  62 lexical assignment
+    db 0x75 db 0x0a  # back16 captured_local  63 possibly boxed local
+    db 0x1c db 0x12  # back16 syntax  64 unused
+    db 0xd6 db 0x09  # back16 local_lt  65 <
+    db 0x71 db 0x0a  # back16 local_equal  66 =
+    db 0xda db 0x09  # back16 local_lt  67 guarded <
+    db 0xb5 db 0x0a  # back16 local_car  68 car
+    db 0xb7 db 0x0a  # back16 local_cdr  69 cdr
+    db 0x79 db 0x0a  # back16 local_predicate  70 null?
+    db 0x7b db 0x0a  # back16 local_predicate  71 pair?
+    db 0x7d db 0x0a  # back16 local_predicate  72 number?
