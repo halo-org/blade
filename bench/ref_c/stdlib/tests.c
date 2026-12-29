@@ -36,6 +36,8 @@
 #include "prefaces.h"
 #include "csvrows.h"
 #include "respin.h"
+#include "vacancies.h"
+#include "rangefills.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -935,6 +937,19 @@ static void respin_cases(void) {
           "RESP overflow stops at last digit");
 }
 
+static void vacancies_cases(void) {
+    uint64_t occupied = UINT64_MAX ^ (UINT64_C(1) << 63);
+    uint64_t h = fold(fold(fold(fold(1, 63), 1), 63), 0);
+    check(vacancies_sample(1, 63, 2, 64) == fold(fold(h, occupied), 63),
+          "duplicate release at page 63");
+}
+
+static void rangefills_cases(void) {
+    check(rangefills_sample(1, 0, 128, 1) == fold(fold(fold(1, 1), 1024), 1),
+          "first replacement on a fully drained tree");
+    check(rangefills_sample(1, 0, 7, 0) == fold(1, 0), "empty range buffer");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -988,4 +1003,6 @@ void test_kernels(void) {
     prefaces_cases();
     csvrows_cases();
     respin_cases();
+    vacancies_cases();
+    rangefills_cases();
 }
