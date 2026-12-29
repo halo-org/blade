@@ -824,6 +824,23 @@ static void settings_cases(void) {
           "exact option pool");
 }
 
+static void derivations_cases(void) {
+    static const uint8_t expected[33] = {
+        0xe5, 0x60, 0xc9, 0x13, 0x5a, 0x19, 0x0c, 0x0c, 0xd8, 0x8d, 0x16,
+        0xd5, 0x64, 0x2a, 0x37, 0x17, 0xc2, 0x84, 0x29, 0xa1, 0xf9, 0x52,
+        0x0a, 0xa3, 0x78, 0x6a, 0x2b, 0x6d, 0x1e, 0xe6, 0xe3, 0xb5, 0x21
+    };
+    uint8_t salt[32], key[32], info[12], out[34];
+    for (unsigned i = 0; i < 32; ++i) {
+        salt[i] = 255-i;
+        key[i] = i ? 17+i : 0;
+    }
+    for (unsigned i = 0; i < 12; ++i) info[i] = 13*i;
+    out[33] = 165;
+    extract_expand(salt, key, 32, info, 12, out, 33);
+    check(out[33] == 165 && !memcmp(out, expected, 33), "partial second HKDF block");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -868,4 +885,5 @@ void test_kernels(void) {
     pages_cases();
     atoms_cases();
     settings_cases();
+    derivations_cases();
 }
