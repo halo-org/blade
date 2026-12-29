@@ -475,6 +475,99 @@ for (const args of [[131072, 1, 65536], [131073, 0, 65536], [-1, 0, 65536],
     checkGrant(65533, [2, 255, 0], 65536);
 }
 
+// A ticket books the low nibble, then cancels the high nibble. The
+// guest inherits the venue's booking cap but cannot issue refunds.
+// Venue escapes retain sales. Only a root failure restores all counters.
+const seats = instantiate(load('seats'));
+const arena = new Uint8Array(seats.memory.buffer);
+function sales(g = 0, a = 0, b = 0, c = 0) {
+    const opening = g >>> 4, limit = g & 15;
+    let active = opening, sold = 0, refunds = 0;
+    const bookedFault = Symbol(), cancelFault = Symbol();
+    function book(cap, item) {
+        const quantity = item & 15;
+        if (quantity > cap) return 201;
+        active += quantity;
+        sold += quantity;
+        if (item === 242) throw bookedFault;
+        return active;
+    }
+    function cancel(n) {
+        if (n === 13) throw cancelFault;
+        if (n > active) return 202;
+        active -= n;
+        refunds += n;
+        return active;
+    }
+    function ticket(item) {
+        return (5 * book(limit, item) + cancel(item >>> 4)) & 255;
+    }
+    function venue() {
+        let guest = 17;
+        if (b === 255) return 23;
+        if (b) {
+            const receipt = book(Math.min(limit, 3), b);
+            if (b === 246) return 27;
+            guest = b === 241 ? 19 : b >>> 4 === 1 ? 21 : (5 * (receipt ^ 96) + 29) & 255;
+        }
+        if (c === 255) return 23;
+        const receipt = book(Math.min(limit, 7), c);
+        if (c === 246) return 27;
+        if (c >= 128) return 31;
+        const returned = cancel(c >= 16 ? 1 : 0);
+        return guest ^ ((5 * (receipt ^ 64) + (returned ^ 16)) & 255);
+    }
+    try {
+        const code = ticket(a) ^ (7 * (venue() ^ 11)) ^ (13 * ticket(a ^ b ^ c));
+        return [code & 255, active, sold, refunds];
+    } catch (fault) {
+        if (fault !== bookedFault && fault !== cancelFault) throw fault;
+        return [fault === bookedFault ? 65 : 66, opening, 0, 0];
+    }
+}
+function checkSeats(src, packet, dst) {
+    arena.set(packet, src);
+    const output = new Uint32Array(arena.buffer, dst, 3);
+    output.fill(0xfefefefe);
+    const left = arena[dst - 1], right = arena[dst + 12];
+    const result = seats.run(src, packet.length, dst);
+    assert.deepEqual([result, ...output], sales(...packet));
+    assert.equal(arena[dst - 1], left);
+    assert.equal(arena[dst + 12], right);
+    assert.deepEqual([...arena.subarray(src, src + packet.length)], packet);
+    ++runs;
+}
+arena.fill(0x5a);
+const salesStart = runs;
+const pivots = [0, 17, 241, 242, 246, 255, 242, 241, 0, 255, 1, 241, 242, 17, 246, 255];
+for (let x = 0; x < 256; ++x) {
+    const peer = (29 * x + 11) & 255;
+    for (const [j, pivot] of pivots.entries()) {
+        const row = j < 8 ? [x, pivot, peer] : [peer, x, pivot];
+        checkSeats(65532, [17 * j, ...row], 65536);
+    }
+    for (let length = 1; length <= 3; ++length) {
+        checkSeats(arena.length - length, [x, peer, x ^ 129].slice(0, length), 65536);
+    }
+    for (let y = 0; y < 256; ++y) {
+        checkSeats(65548, [255, 1, x, y], 65536);
+        checkSeats(65532, [x, y, 241, 246], 65536);
+        checkSeats(16384 + (y & 15), [x, 7, y, 242], 65536 + (x & 60));
+        checkSeats(32768, [y, 0, x, x ^ 208], arena.length - 12);
+    }
+}
+checkSeats(arena.length, [], 65536);
+assert.equal(runs - salesStart, 4 * 65536 + 4865);
+for (const args of [[131069, 4, 65536], [131073, 0, 65536], [-1, 4, 65536],
+                    [32768, -1, 65536], [32768, 0, -12], [32768, 4, 131061]]) {
+    unchangedOnTrap(seats, ...args);
+    checkSeats(65532, [255, 7, 241, 242], 65536);
+    checkSeats(65532, [255, 7, 241, 246], 65536);
+    checkSeats(65532, [255, 7, 208, 7], 65536);
+    checkSeats(65532, [255, 7, 0, 33], 65536);
+}
+assert.equal(runs - salesStart, 267033);
+
 const raw = new Uint8Array(linear.memory.buffer);
 for (const address of [0, 65534, raw.length - 5]) {
     raw.fill(0x5a);
