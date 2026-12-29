@@ -18,10 +18,11 @@
 (define head (lambda (x) (if (pair? x) (car x) x)))
 (define references '((ref) (mut-ref)))
 (define qualify (lambda (mod name)
-  (let ((a (symbol->bytes mod)) (b (symbol->bytes name)))
-    (let ((out (make-bytes (+ 1 (+ (length a) (length b))))))
-      (bytes-copy! out 0 a) (bytes-set! out (length a) 46)
-      (bytes-copy! out (+ 1 (length a)) b) (read out)))))
+  (set! mod (symbol->bytes mod)) (set! name (symbol->bytes name))
+  (join-name mod name (make-bytes (+ 1 (+ (length mod) (length name)))))))
+(define join-name (lambda (a b out)
+  (bytes-copy! out 0 a) (bytes-set! out (length a) 46)
+  (bytes-copy! out (+ 1 (length a)) b) (read out)))
 
 ; Long unsigned literals come from read-s1 as @<digits>.
 (define digit (lambda (d) (- d (if (< d 58) 48 (if (< d 97) 55 87)))))
@@ -165,11 +166,15 @@
 (define owners nil) (define functions nil) (define entry #f)
 (define calls nil)
 (define exports (lambda (m) (cdr (car (cdr (cdr m))))))
-; Fill export bindings at registration and index names across modules.
-(define index-exports (lambda (xs)
-  (if (null? xs) nil
-    (begin (insert exported (car xs) #t)
-      (set-car! xs (cons (car xs) #f)) (index-exports (cdr xs))))))
+; Each exported name has a short list of (module-name . item) bindings.
+; The header reserves a binding. Only an actual declaration fills it.
+(define index-export (lambda (key name bucket)
+  (if bucket (set-cdr! bucket (bind name #f (cdr bucket)))
+    (insert exported key (bind name #f nil)))))
+(define index-exports (lambda (xs name)
+  (if (pair? xs)
+    (begin (index-export (car xs) name (fetch exported (car xs)))
+      (index-exports (cdr xs) name)) nil)))
 ; Erase only the optional, empty marker in the module header. Boot does
 ; not establish purity. The native compiler checks the resolved closure.
 (define module-header (lambda (m)
@@ -205,33 +210,41 @@
   (if (= (head (fourth m)) 'import) nil (error "expected import"))
   (if (= (car m) 'module) nil (error "expected module"))
   (each prepare-decl (rest2 (rest2 m)))))
-(define expose (lambda (m key item p)
-  (if p (begin (set-cdr! p item) (insert public (qualify (car (cdr m)) key) item)) nil)))
+(define expose (lambda (name key item bucket)
+  (if (if bucket (set! bucket (assq name (cdr bucket))) #f)
+    (begin (set-cdr! bucket item) (insert public (qualify name key) item)) nil)))
+; Use the same bucket for the duplicate check and insertion.
+(define bind-item (lambda (table key item i b)
+  (if (pair? b) (if (assq key b) (fail "duplicate declaration" key) nil) (set! b nil))
+  (vector-set! table i (cons (cons key item) b))))
 (define register-item (lambda (m d key item slot)
-  (if (assq key (chain (vector-ref (car m) slot))) (fail "duplicate declaration" key) nil)
-  (insert-at (car m) key item slot)
+  (bind-item (car m) key item slot (vector-ref (car m) slot))
   (if (assq (car d) '((struct) (enum))) (set! owners (bind d m owners)) nil)
-  (expose m key item (assq key (exports m)))
+  (expose (second m) key item (fetch exported key))
   (if (= (car d) 'fn)
     (begin (set! functions (cons item functions))
       (if (= key 'main) (if entry (error "duplicate main") (set! entry item)) nil)) nil)))
 (define register-module (lambda (m)
   (if (fetch modules (second m)) (fail "duplicate module" (second m)) nil)
-  (index-exports (exports m))
+  (index-exports (exports m) (second m))
   ; Keep private names on the module, and only exports in the import index.
   (set-car! m (vector private-slots))
   (each (lambda (d)
     (if (assq (car d) '((fn) (const) (struct) (enum) (type)))
       (register-item m d (car (cdr d)) (cons m d) (% (symbol-slot (car (cdr d))) private-slots))
       nil)) (rest2 (rest2 m)))
-  (insert modules (second m) (exports m))))
-(define imported (lambda (key imports)
-  (if (null? imports) (begin (set! checked-imports active) #f)
-    (try-import key imports (vector-ref modules (symbol-slot (car imports)))))))
-(define try-import (lambda (key imports bucket)
-  (if (if (pair? bucket) (set! bucket (assq (car imports) bucket)) #f)
-    (set! bucket (assq key (cdr bucket))) (fail "unbound name" (car imports)))
-  (if (if bucket (cdr bucket) #f) (cdr bucket) (imported key (cdr imports)))))
+  (insert modules (second m) #t)))
+; Search providers in import order, not registration order. Until a full
+; traversal succeeds, check each module before consulting its binding.
+; An earlier match must still hide a later missing import.
+(define imported (lambda (bindings names p)
+  (if (pair? names)
+    (begin
+      (if (if (= active checked-imports) #t (fetch modules (car names))) nil
+        (fail "unbound name" (car names)))
+      (if (if (set! p (assq (car names) bindings)) (cdr p) #f) (cdr p)
+        (imported bindings (cdr names) #f)))
+    (begin (set! checked-imports active) #f))))
 ; Payload constructors follow declarations in lookup order. Only the
 ; enclosing enum must be exported for an imported variant to be visible.
 (define unions nil)
@@ -240,15 +253,16 @@
     (let ((t (car (car ts))))
       (let ((v (assq key (rest3 t))) (m (lookup t owners)))
         (if (if v (if (= m active) #t
-              (if (member (second m) (cdr (fourth active))) (assq (second t) (exports m)) #f)) #f)
+              (if (member (second m) (cdr (fourth active)))
+                (member (second t) (exports m)) #f)) #f)
           (if found (fail "ambiguous variant" key) (set! found (cons t (cdr v)))) nil)
         (constructor key (cdr ts) found))))))
 ; A complete miss visits every imported module. Only then is it safe
 ; to skip that walk without suppressing an unbound module diagnostic.
 (define find-import (lambda (key p)
   (if p (cdr p)
-    (if (if (= active checked-imports) (fetch exported key) #t)
-      (imported key (cdr (fourth active))) #f))))
+    (if (set! p (fetch exported key)) (imported (cdr p) (cdr (fourth active)) #f)
+      (if (= active checked-imports) #f (imported nil (cdr (fourth active)) #f))))))
 ; Keep imported items alongside private declarations. Projection slots
 ; record the exact misses, so only cache successful bindings here.
 (define cached-name (lambda (key b)
