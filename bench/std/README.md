@@ -1052,3 +1052,34 @@ Independent Python references reproduce all 40 checksums. They include
 an exhaustive scan of circular waits, a shortest-path search and a
 priority queue for building Huffman codes. The benchmarks do not
 require Python.
+
+## Sample layouts and binary records
+
+Each row times 64 complete round trips. The last two numbers in the
+label specify the input size and a layout or data parameter.
+
+- `yrelay_braids` assigns samples to tracks by moving back and forth
+  between the first and last track. A counting pass reserves a range
+  for each track. The reader advances a cursor for each track to rebuild
+  the stream. The benchmark hashes the packed tracks with SHA-512.
+- `yrelay_cobs` frames a byte string using consistent overhead byte
+  stuffing. The stride sets the spacing of zero bytes. A stride of zero
+  produces none. The encoder starts a new block after 254 nonzero bytes
+  and always writes a final code byte before the zero delimiter.
+- `yrelay_decimal` packs integers starting near the given base. Each
+  record starts with its digit count. Digit pairs share one byte, with
+  the first digit in the high half. A final unpaired digit has a low
+  half of 15. The reader checks this padding and parses the digits.
+- `yrelay_diffs` encodes changes between samples drawn from the given
+  number of levels. The initial value is zero. Zigzag coding maps each
+  signed change to an unsigned number that fits in one or two base-128
+  bytes. The decoder checks the length and range of each change.
+- `yrelay_morton` packs an image of the given height and width in Morton
+  order. The encoder interleaves the coordinate bits and skips cells
+  outside the image. The reader separates these bits to restore the
+  pixels. The benchmark hashes the packed image with SHA-512.
+
+Independent Python references reproduce all 40 checksums. They sort
+samples by track, split frames at zero bytes, and visit image quadrants
+recursively. Both hashlib and libsodium check the SHA-512 digests. The
+benchmarks do not require Python or libsodium.
