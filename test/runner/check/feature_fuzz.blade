@@ -677,18 +677,141 @@
 
     unit)
 
-  (fn conveyor-modules ((s (ref Launch)) (src (slice u8)) (exports (slice u8))) unit
+  (fn ratchet-model ((data (mut-slice u32)) (mode u64) (result (mut-slice u32)))
+    (slice u8)
+    (uses (write data result))
+    (bounds (stack 4096) (steps 1048576))
+
+    (when (> (at data 4) 3) (return "bounds"))
+    (let shift (% (at data 2) 32))
+    (let (mut low) (type u32 (at data 1)))
+    (let (mut high) (type u32 (^ low 0x80000000)))
+    (let (mut prior) (type u32 0))
+    (let (mut last) (type u32 0))
+    (for i 0 (<< (u64 1) mode)
+      (let x (at data (+ 5 i)))
+      (let key (at data (+ 13 i)))
+      (let kind (% key 4))
+      (let (mut change) (type u32 high))
+      (when (== kind 3) (set! change (- x high)))
+      (when (== kind 1)
+        (set! change (+ x high))
+        (when (< (i32 x) (i32 high))
+          (set! change (- high x))
+          (when (== prior 1) (set! change (+ last x)))
+          (when (== prior 3) (set! change (^ last x)))))
+      (let signed (u32 (>> (i64 (i32 x)) shift)))
+      (let (mut base) (type u32 (^ low signed)))
+      (when (== (at data 3) i)
+        (when (!= kind 1) (return "tag"))
+        (set! base (+ base x)))
+      (let amount (+ base change))
+      (let (mut bill) (type u32 (- amount 19)))
+      (when (== (& key 4) 0)
+        (set! (at data 0) (+ (at data 0) 1))
+        (let balance (^ (+ (at data 1) amount) key))
+        (set! (at data 1) balance)
+        (when (!= (& key 8) 0)
+          (set! (at result 0) (+ (- key balance) (at data 0)))
+          (return "ok"))
+        (set! bill (^ (+ balance 5) 0x80000003)))
+      (let mask (<< (u32 1) (lane-shift mode)))
+      (let p (select (and (!= (& x mask) 0) (>= (- x high) 17)) signed (>> x shift)))
+      (let q
+        (select (and (< x high) (< (i32 x) (i32 low))) (<< high shift) (+ x change)))
+      (let next (^ (+ high bill) p low key))
+      (set! high (+ (^ low bill) q base high))
+      (set! low next)
+      (set! (at data (+ 5 i)) (^ low high))
+      (set! prior kind)
+      (set! last x))
+
+    (set! (at result 0) (+ (- low high) (at data 0)))
+    "ok")
+
+  (fn ratchet-input ((data (mut-slice u32)) (mode u64) (seed u64) (trial u64)) unit
+    (uses (write data))
+    (bounds (stack 4096) (steps 1048576))
+
+    (let slot (% seed (<< (u64 1) mode)))
+    (set! (at data 2) (| (& (at data 2) 0xffffffe0) (u32 seed)))
+    (set! (at data 3) 8)
+    (set! (at data 4) 3)
+    (for i 0 8
+      (let kind (- (at "01311031" (% (+ i seed) 8)) 48))
+      (let k (+ i 13))
+      (set! (at data k) (| (& (at data k) 0xfffffff0) (u32 kind))))
+
+    (let index (+ 13 slot))
+    (when (or (== trial 1) (== trial 7))
+      (let kind (select (== trial 1) (u32 1) (select (< seed 16) (u32 0) (u32 3))))
+      (set! (at data 3) slot)
+      (set! (at data index) (| (& (at data index) 0xfffffffc) kind)))
+    (when (and (>= trial 2) (<= trial 4))
+      (set! (at data index) (| (at data index) (u32 (* 4 (- trial 1))))))
+    (when (== trial 5)
+      (set! (at data 0) 0xffffffff)
+      (set! (at data 1) 0x80000000)
+      (set! (at data 5) 0x80000000)
+      (set! (at data 6) 0x7fffffff)
+      (set! (at data 7) 0xffffffff)
+      (set! (at data 8) 0))
+    (when (== trial 6)
+      (set! (at data 3) 1)
+      (set! (at data 13) (| (at data 13) 8))
+      (set! (at data 14) 0))
+    (when (>= trial 8) (set! (at data 4) (select (== trial 8) 4 0xffffffff)))
+    unit)
+
+  (fn ratchet-requests
+    ((s (ref Launch)) (totals (ref Totals)) (backend u64) (cmd (slice u8)) (mode u64))
+    unit
+    (uses linux (write s totals) (read cmd))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+
+    (let (mut header) (type (array u32 6)))
+    (set! (at header 0) 32768)
+    (set! (at header 1) 32776)
+    (set! (at header 2) 19)
+    (set! (at header 3) 84)
+    (set! (at header 4) 32768)
+    (set! (at header 5) 84)
+    (for i 0 320
+      (let trial (% i 10))
+      (let (mut data) (type (array u32 21)))
+      (fill (view-as u8 data) (+ i (* 65537 mode)))
+      (ratchet-input data mode (/ i 10) trial)
+      (let packet (join (view-as u8 header) (view-as u8 data)))
+      (let (mut result) (type (array u32 1)))
+      (let outcome (ratchet-model data mode result))
+      (let ok (< trial 7))
+      (need
+        (same outcome (select ok "ok" (select (== trial 7) "tag" "bounds")))
+        "ratchet oracle")
+      (let expected (if ok (join (view-as u8 result) (view-as u8 data)) ""))
+      (run-request s totals backend cmd packet expected (== trial 7)))
+
+    unit)
+
+  (fn forwarding-modules ((s (ref Launch)) (src (slice u8)) (exports (slice u8))) unit
     (uses linux (write s) (read src exports))
     (bounds (stack 131072) (heap 8388608) (steps 1152921504606846976))
 
     (let start (find src "  (effect Ticket"))
     (let end (find src "  (struct Meter"))
-    (need (and (< start end) (< end (len src))) "conveyor effect provider")
+    (need (and (< start end) (< end (len src))) "ticket provider")
     (let provider (window src start (- end start)))
     (let decl "(module Sender (export Ticket charge) (import) (checked-slices) ")
     (save (path s "@/sender") (join decl (join provider ")\n")))
     (let client (join (window src 0 start) (rest src end)))
-    (let consumer (replacement client "(import)" "(import Sender)"))
+    (let (mut consumer) (replacement client "(import)" "(import Sender)"))
+    (when (same exports "(export run Meter)")
+      (set! consumer
+        (replacement consumer "(< (^ a 0x80000000) (^ b 0x80000000))"
+          "(< (i32 a) (i32 b))"))
+      (set! consumer
+        (replacement consumer "(^ pad (>> (^ n pad) count))"
+          "(u32 (>> (i32 n) count))")))
     (save (path s "@/native") (replacement consumer "(export run)" exports)))
 
   (fn kernel-requests
@@ -701,6 +824,7 @@
     (uses linux (write s totals) (read cmd name))
     (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
 
+    (when (same name "ratchet") (return (ratchet-requests s totals backend cmd mode)))
     (when (same name "conveyor") (return (conveyor-requests s totals backend cmd mode)))
     (when (same name "lattice") (return (lattice-requests s totals backend cmd mode)))
     (when (same name "cascade") (return (cascade-requests s totals backend cmd mode)))
@@ -767,7 +891,9 @@
     (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
 
     (let root
-      (select (same k.name "conveyor") "test/blade/fuzz/" "test/blade/negative/"))
+      (select
+        (or (same k.name "conveyor") (same k.name "ratchet")) "test/blade/fuzz/"
+        "test/blade/negative/"))
     (let file (join root (join k.name ".cases")))
     (let (mut cases) (type Cursor (Cursor (load file))))
     (for i 0 k.controls
@@ -799,8 +925,9 @@
     (bounds (stack 393216) (heap 536870912) (steps 18446744073709551615))
 
     (let suffix (join k.name ".blade"))
-    (let split (same k.name "conveyor"))
-    (let kernel (join "test/blade/fuzz/" (select split "conveyor.fixture" suffix)))
+    (let split (or (same k.name "conveyor") (same k.name "ratchet")))
+    (let kernel
+      (join "test/blade/fuzz/" (select split (join k.name ".fixture") suffix)))
     (let driver (join "test/blade/fuzz/run_" suffix))
     (canonical s kernel)
     (when split
@@ -818,7 +945,12 @@
         (let shift (join (number (lane-shift mode)) ")"))
         (set! src (replacement src "(<< n 1)" (join "(<< n " shift)))
         (set! src (replacement src "(>> n 1)" (join "(>> n " shift))))
-      (when split
+      (when (same k.name "ratchet")
+        (let limit (number (<< (u64 1) mode)))
+        (let mask (number (<< (u64 1) (lane-shift mode))))
+        (set! src (replacement src "(& i 8)" (join "(& i " (join limit ")"))))
+        (set! src (replacement src "(& x 16)" (join "(& x " (join mask ")")))))
+      (when (same k.name "conveyor")
         (let shift (join (number (lane-shift mode)) ")"))
         (set! src (replacement src "(<< value 1)" (join "(<< value " shift)))
         (when (>= mode 2)
@@ -841,7 +973,7 @@
       (save (path s "@/kernel") src)
       (if split
         (body
-          (conveyor-modules s src k.exports))
+          (forwarding-modules s src k.exports))
         (body
           (save (path s "@/native") (replacement src "(export run)" k.exports))))
       (for kind 0 4
@@ -906,6 +1038,14 @@
         (== totals.verified 290)
         (== totals.rejected 908)
         (== totals.traps (select with-v8 2160 1800))) "forwarded ticket handlers")
+    (kernel-checks s (ref totals) node (Kernel "ratchet" "(export run Meter)" 4 24))
+    (need
+      (and
+        (== totals.runs (select with-v8 8680 7244))
+        (== totals.verified 330)
+        (== totals.rejected 1052)
+        (== totals.traps (select with-v8 4464 3720)))
+      "masked backedges and pair returns")
     (count-field "feature_samples=" totals.samples)
     (count-field "feature_runs=" totals.runs)
     (count-field "feature_verified=" totals.verified)
