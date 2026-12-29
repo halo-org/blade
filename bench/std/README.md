@@ -1020,3 +1020,35 @@ Independent Python references reproduce all 40 checksums. They include a
 recursive matrix-chain solver and a palindrome search that compares each
 substring with its reverse. Both hashlib and libsodium check the SHA-512
 digests. The benchmarks do not require Python or libsodium.
+
+## Row filters, paths and codes
+
+Each row measures 64 operations. The final two numbers in the label
+specify the input length and the case parameter.
+
+- `ypack_filters` encodes an image of the given height and width. Each
+  row uses the left or upper neighbor as a predictor, choosing the
+  smaller sum of absolute errors. Missing neighbors count as zero.
+  Each row starts with a predictor tag followed by byte differences
+  modulo 256. The decoder checks every pixel.
+- `ypack_gaps` finds the wait for a strictly higher reading at every
+  point in a repeating series. A second pass resolves waits across the
+  end of the series. Zero marks readings that never see a higher value.
+  Cases vary the number of possible levels.
+- `ypack_hops` finds a minimum-cost route through eight columns, visiting
+  one cell per row. The reach limits the sideways movement per step.
+  On ties the planner prefers the leftmost predecessor and the leftmost
+  final cell. It retraces the route to check each step and the total cost.
+- `ypack_prefixes` builds a Huffman tree for a set of symbols with a
+  given frequency limit. Ties favor the earlier node. The sum of merge
+  weights must equal the total number of bits implied by the code
+  lengths. A single symbol needs no bits.
+- `ypack_towers` finds a longest strictly increasing subsequence of
+  heights drawn from the given number of levels. For each length it
+  keeps the lowest final height and retains the earlier index on ties.
+  The checksum includes the chosen indices and heights.
+
+Independent Python references reproduce all 40 checksums. They include
+an exhaustive scan of circular waits, a shortest-path search and a
+priority queue for building Huffman codes. The benchmarks do not
+require Python.
