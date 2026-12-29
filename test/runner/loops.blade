@@ -208,15 +208,66 @@
     (let stop (- (+ base width) (u64 reversed)))
     (return (args (digits-of base) (digits-of stop))))
 
-  (fn volumes ((s (ref Launch)) (cc (slice u8)) (counts (ref Counts)) (shifted bool))
-    unit
+  (fn axis ((name (slice u8)) (base u64) (width u64) (guarded bool)) (slice u8)
+    (uses linux (read name))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (when (not guarded) (return (endpoints base width)))
+    (let fields
+      (join name
+        (join "|" (join (digits-of base) (join "|" (digits-of (+ base width)))))))
+    (return (formatted "$2 $3 (invariant (>= $1 $2) (<= $1 $3))" fields)))
+
+  (fn volume-guards
+    ((s (ref Launch)) (cc (slice u8)) (counts (ref Counts)) (source (slice u8))) unit
+    (uses linux (write s counts) (read cc source))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (execute s (args cc "audit --strict --nonfunc @/volume") 0)
+    (require s
+      (== (prefix-lines s.output "  invariant [proved] ") 6) "volume invariants")
+    (require s
+      (exact-line s.output
+        "proved_clauses=7 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=6 unproved_bounds=0")
+      "volume summary")
+    (set! counts.checks (+ counts.checks 2))
+    (let (mut vars) (Cursor "i j k k"))
+    (for edit 0 4
+      (let var (next-item (ref vars)))
+      (let entry (< edit 3))
+      (let before (args (select entry ">=" "<=") var))
+      (let after (args (select entry ">" "<") var))
+      (store s "@/broken" (changed source before after))
+      (let reason
+        (select entry "Unproved VC: invariant entry total: >"
+          "Unproved VC: invariant step total: <"))
+      (execute s (args cc "audit --strict --nonfunc @/broken") 6)
+      (let report (snapshot s.errors))
+      (require s (exact-line report reason) var)
+      (reject s (args cc "build --invariants --nonfunc @/broken") 6 reason)
+      (require s (same report s.errors) "volume guard diagnostics")
+      (set! counts.controls (+ counts.controls 2)))
+
+    (return unit))
+
+  (fn volumes
+    ((s (ref Launch))
+      (cc (slice u8))
+      (counts (ref Counts))
+      (shifted bool)
+      (guarded bool)) unit
     (uses linux (write s counts) (read cc))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (let template (load "test/runner/fixtures/volume.in"))
+    (let (mut template) (load "test/runner/fixtures/volume.in"))
     (let (mut cases)
       (Cursor
         "0|3|4 3|0|4 3|4|0 1|1|1 1|2|3 2|3|1 3|1|2 8|8|8 7|8|9 9|7|8 16|3|5 21|19|17"))
+    (when guarded
+      (set! template
+        (changed template "(steps $6))" "(steps $6)) (spec (ensures (== result 0)))"))
+      (set! cases.data
+        "1|1|1 2|1|2 1|3|4 2|3|1 3|2|7 7|8|9 8|9|7 9|7|8 17|5|4 9|13|17 31|32|2 65|4|3"))
     (let a (select shifted 127 0))
     (let b (select shifted 32767 0))
     (let c (select shifted 4294967294 0))
@@ -233,12 +284,15 @@
       (let y (decimal (split (ref axes) 124)))
       (let z (decimal axes.data))
       (let cells (* x y z))
-      (let total (+ 12 (* 10 x) (* 10 x y) (* 24 cells)))
+      (let total
+        (select guarded
+          (+ 19 (* 24 x) (* 24 x y) (* 31 cells))
+          (+ 12 (* 10 x) (* 10 x y) (* 24 cells))))
       (let main (+ total 7))
       (let ranges
         (join
-          (endpoints a x)
-          (join "|" (join (endpoints b y) (join "|" (endpoints c z))))))
+          (axis "i" a x guarded)
+          (join "|" (join (axis "j" b y guarded) (join "|" (axis "k" c z guarded))))))
       (let centered (/ (* cells (- (+ x (* 2 y) (* 3 z)) 6)) 2))
       (let value (+ centered (* offset cells)))
       (for edit 0 4
@@ -282,6 +336,7 @@
             (when (> cells 0)
               (require s
                 (has s.output (join via (join (digits-of cells) ")"))) dimensions))
+            (when guarded (volume-guards s cc counts source))
             (assemble s build)
             (verify-both s "@/app" 0)
             (execute s "@/app" 0)
@@ -302,7 +357,8 @@
             (require s (same error s.errors) "nested loop diagnostic parity")
             (set! counts.controls (+ counts.controls 2))))))
 
-    (need (== (- counts.controls start) 72) "volume budget controls"))
+    (need
+      (== (- counts.controls start) (select guarded 168 72)) "volume budget controls"))
 
   (fn lifts ((s (ref Launch)) (cc (slice u8)) (counts (ref Counts))) unit
     (uses linux (write s counts) (read cc))
@@ -435,8 +491,10 @@
       (cached-bound s tool (ref counts))
       (ranks s tool (ref counts))
       (grids s tool (ref counts))
-      (volumes s tool (ref counts) false)
-      (volumes s tool (ref counts) true)
+      (volumes s tool (ref counts) false false)
+      (volumes s tool (ref counts) true false)
+      (volumes s tool (ref counts) false true)
+      (volumes s tool (ref counts) true true)
       (lifts s tool (ref counts)))
 
     (projections s (ref counts))
