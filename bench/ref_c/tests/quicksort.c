@@ -295,5 +295,21 @@ int main(int argc, char **argv) {
         }
         compare_range(40);
     }
+    /* Force the minimum as both medians. Exactly 19 nonzero keys
+       remain after excluding the zero run, between the two insertion
+       cutoffs. Place one nonzero in each of 17 mirrored pairs. */
+    for (unsigned word = 0; word < 131072; ++word) {
+        unsigned bits = word;
+        data[1] = data[11] = data[21] = data[31] = data[41] = 0;
+        data[2] = data[40] = UINT64_MAX;
+        for (unsigned i = 3; i <= 20; ++i) {
+            if (i == 11) continue;
+            uint64_t key = i % 2 ? pivot - i : pivot + i;
+            data[i] = bits & 1 ? key : 0;
+            data[42 - i] = bits & 1 ? 0 : key;
+            bits >>= 1;
+        }
+        compare_range(41);
+    }
     finish_cases();
 }

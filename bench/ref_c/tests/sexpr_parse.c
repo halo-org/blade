@@ -474,5 +474,27 @@ int main(int argc, char **argv) {
                   string.next == (i + 1 == n ? 0 : id + 2), "escaped sibling");
         }
     }
+    /* A newline ends the comment after a child list, but the next
+       newline belongs to a quoted sibling. No space separates the
+       end of that string and the beginning of the next list. */
+    const char multiline[] = "(x);\"\r\n\"a\nb\"";
+    for (unsigned n = 1; n <= 16; ++n) {
+        size_t width = sizeof multiline - 1, start = size - n * width - 2;
+        memset(source + size - 1024, '\n', 1024);
+        source[start] = '(';
+        for (unsigned i = 0; i < n; ++i)
+            memcpy(source + start + 1 + i * width, multiline, width);
+        source[size - 1] = ')';
+        exercise(1024);
+        check(used == 1 + 3 * n && ast[1].first == 2, "multiline siblings");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned id = 3 * i + 2;
+            node list = ast[id], string = ast[id + 2];
+            check(list.start == start + 1 + i * width && list.end == list.start + 3 &&
+                  list.first == id + 1 && list.next == id + 2, "list before CRLF");
+            check(string.start == list.end + 4 && string.end == list.start + width &&
+                  string.next == (i + 1 == n ? 0 : id + 3), "multiline quote");
+        }
+    }
     finish_cases();
 }

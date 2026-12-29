@@ -298,6 +298,20 @@ int main(int argc, char **argv) {
         p[11] = 'A';
         p[20] = ']';
     }
+    /* Each four-lane mask is followed by a different delimiter.
+       The five-byte stride puts each delimiter at a different phase
+       relative to both the mask and the machine word. */
+    enum { chunks = stagger + patterns * 32 };
+    _Static_assert(chunks + 4095 + patterns * 32 <= size - block, "chunk masks");
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + chunks + w * 32 + w % 8;
+        p[0] = '{';
+        for (unsigned j = 0; j < 16; ++j) {
+            p[1 + j + j / 4] = (w >> j) & 1 ? hits[j] : misses[j];
+            if (j % 4 == 3) p[2 + j + j / 4] = hits[j];
+        }
+        p[21] = '}';
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -394,6 +408,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {w % 8, 19};
         feed(range, sizeof range);
         verify(align + stagger + w * 32 + range[0], 21);
+    }
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 8, 20};
+        feed(range, sizeof range);
+        verify(align + chunks + w * 32 + range[0], 22);
     }
     finish_cases();
 }

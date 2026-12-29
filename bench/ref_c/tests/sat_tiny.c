@@ -541,6 +541,36 @@ static void edge_rows(clause *f) {
     }
 }
 
+/* Overlap two rows on the middle pair of variables. A third row
+   bridges the two unshared endpoints and fixes the last variable. */
+static void bridge(clause *f) {
+    for (int word = 0; word < 512; ++word) {
+        int a = word & 7, b = (word >> 3) & 7, c = word >> 6;
+        int n = 0;
+        for (int mask = 0; mask < 8; ++mask) {
+            if (mask != a) f[n++] = forbid(mask, 2);
+            if (mask != b) {
+                clause right = forbid(mask, 3);
+                right.lit[0] += 2;
+                right.lit[1] += 2;
+                f[n++] = right;
+            }
+            if (mask != c) {
+                clause ends = forbid(mask, variables - 1);
+                ends.lit[1] += 4;
+                f[n++] = ends;
+            }
+        }
+        int possible = a / 2 == b % 4 && c % 4 == a % 2 + 2 * (b / 4);
+        exercise(f, n, possible);
+        if (possible) {
+            const int *v = states[0].value;
+            check(v[0] + 2 * v[1] + 4 * v[2] == a && v[3] == b / 4 &&
+                  v[variables - 1] == c / 4, "bridged rows");
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -598,5 +628,6 @@ int main(int argc, char **argv) {
     corners(f);
     spokes(f);
     edge_rows(f);
+    bridge(f);
     finish_cases();
 }

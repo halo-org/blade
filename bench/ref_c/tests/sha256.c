@@ -236,5 +236,16 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 704; n < 768; ++n) message(input + offset, n);
+    /* Fragment seven-byte ASCII records at every starting offset
+       and every final block length, including partial numeric fields. */
+    for (unsigned i = 0; i < 128; ++i) {
+        uint8_t *p = input + i * 7;
+        memcpy(p, "id:000;", 7);
+        p[3] += i / 100;
+        p[4] += i / 10 % 10;
+        p[5] += i % 10;
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 768; n < 832; ++n) message(input + offset, n);
     finish_cases();
 }

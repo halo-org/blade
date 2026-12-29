@@ -307,5 +307,19 @@ int main(int argc, char **argv) {
             a[i] = a[middle + i] = a[count - lanes + i] = a[other] = 0;
         }
     }
+    /* The spacing immediately below 1 is half the spacing above.
+       Subtract either a half or a full step, then cancel the unit.
+       A neighboring lane makes even the tie case nonzero. */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        int i = lanes / 2 - 1;
+        b[i] = b[middle + i] = b[count - lanes + i] = b[i + 1] = 1;
+        a[i] = (float)sign;
+        a[count - lanes + i] = -a[i];
+        a[i + 1] = sign * 0x1p-23f;
+        a[middle + i] = -sign * 0x1p-25f;
+        exercise(sign * 0x1p-23f);
+        a[middle + i] = -sign * 0x1p-24f;
+        exercise(sign * 0x1p-24f);
+    }
     finish_cases();
 }
