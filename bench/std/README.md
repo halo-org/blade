@@ -642,3 +642,26 @@ conversions, including the checks on the result.
 Independent Python references reproduce all 80 checksums. They use
 libsodium for Ed25519 and X25519. Neither Python nor libsodium is needed
 to run the benchmarks.
+
+## Record handoffs
+
+Each module times eight cases. An operation includes the checks at the
+receiving end. All keys and messages are public test fixtures.
+
+- `xtrail_badges` counts signed badges. CBOR encodes a role number and
+  a byte string, including cases where their headers change width. The
+  receiver verifies the Ed25519 signature, reads both fields and checks
+  for the end of the document.
+- `xtrail_chunks` counts HTTP/2 DATA frames. After exchanging SETTINGS,
+  the sender fills a byte ring with a frame that wraps at the end of the
+  ring. The receiver reads the frame in two parts, settles the flow
+  control credit and checks the stream number and payload.
+- `xtrail_directory` counts reverse DNS lookups without network I/O. It
+  formats and parses an IPv4 address, writes an in-addr.arpa PTR question
+  and reconstructs the address from the four decimal labels.
+- `xtrail_events` counts CSV rows. A single field holds three log lines
+  whose tags can contain commas and quotes. The reader fills a short
+  output window, resumes and compares all three lines with the log.
+- `xtrail_flags` counts batches of changes to a 128-slot bitmap. Base64
+  carries two little-endian words. The receiver checks each bit, the
+  population count and the first available slot.
