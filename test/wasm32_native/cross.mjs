@@ -1420,4 +1420,111 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     }
     assert.deepEqual([returned, early, late], [384, 256, 384]);
     console.log(JSON.stringify({step_returns: returned, step_early_traps: early, step_late_traps: late}));
+
+    // Exercise both affine update forms and near misses against the same
+    // three targets. Iterate in JS instead of using the compiler's formula.
+    // The last two cases must keep a loop: a self-dependent source and a
+    // store that reads a different word are not invariant increments.
+    const reductions = [
+        ['add', 179, 0, 3, 'n', n => n],
+        ['index', 171, 0, 1, '(u32 i)', (n, i) => i],
+        ['decreasing', 185, 2, 11, '(- n (u32 i))', (n, i) => n - i],
+        ['signed', 193, 0x7ffffffd, 0x80000004, '(+ n (u32 i))', (n, i) => n + i],
+        ['wrap', 171, 0xfffffff8, 0xffffffff, '(u32 i)', (n, i) => i],
+        ['empty', 233, 7, 7, 'n', n => n],
+        ['dependent', 199, 3, 9, 'value', (n, i, v) => v],
+        ['offset', 195, 2, 9, 'n', n => n],
+    ];
+    let returns = 0, divides = 0, remainders = 0, faults = 0;
+    for (const [suffix, limit, start, stop, term, delta] of reductions) {
+        const name = 'reduce-' + suffix;
+        const file = join(dir, name + '.blade');
+        writeFileSync(file, `(module Steps
+  (export run)
+  (import)
+  (linear-memory)
+  (fn accept ((word u32) (key u32)) bool
+    (bounds (stack 256) (steps 512))
+    (when (< word 0x80000000) (return false))
+    (when (== key 0) (return false))
+    (return true))
+  (fn roundtrip ((word u32) (key u32)) u32
+    (bounds (stack 256) (steps 512))
+    (let saved (+ word key))
+    (return (- (+ key saved) saved)))
+  (fn run ((src (slice u32)) (n u32) (dst (mut-slice u32))) u32
+    (uses (read src) (write dst))
+    (bounds (stack 1024) (steps 8192))
+    (let (mut zero) (type u32))
+    (let key (+ n zero))
+    (let word (at src 0))
+    (let choice (at src 1))
+    (let unused (+ (/ word n) (* (+ n 1) 7)))
+    (let pure (+ n (* n 31)))
+    (let (mut value) (type u32 (- (+ word key) choice)))
+    (for i START STOP
+      (set! value (- value TERM)))
+    (set! (at dst 0) value)
+    (set! (at dst 1) (roundtrip word choice))
+    (for i START STOP
+      (set! (at dst 1) (+ (at dst OFFSET) TERM)))
+    (let late (% value (at src 2)))
+    (when (accept word choice)
+      (set! (at dst 0) (+ value 1)))
+    (return (^ (at dst 0) (at dst 1)))))`.replaceAll('START', start)
+            .replaceAll('STOP', stop).replaceAll('TERM', term)
+            .replace('OFFSET', suffix === 'offset' ? 0 : 1));
+        const native = join(dir, name + '-x64');
+        emit(compiler, ['build', '--nonfunc', file, driver], native);
+        execFileSync(compiler, ['verify', native]);
+        const {host, run, memory, bytes} = portable(file, name, false, true);
+        execFileSync(validator, [join(dir, name + '.wasm')]);
+        assert(bytes <= limit, name + ': loop or unused arithmetic survived');
+        const mem = Buffer.from(memory.buffer);
+        const p = 5, out = mem.length - 8;
+        for (const word of edges) for (const choice of [0, 1, 0x80000000, 0xffffffff]) {
+            for (const n of [0, 1, 0x7fffffff, 0xffffffff]) for (const divisor of [0, 31]) {
+                const data = wire(word, choice, divisor);
+                mem.fill(0xa5);
+                data.copy(mem, p);
+                const expected = Buffer.from(mem);
+                let value = (word + n - choice) >>> 0;
+                for (let i = start; i < stop; ++i) value = (value - delta(n, i, value)) >>> 0;
+                let sum = choice;
+                for (let i = start; i < stop; ++i) {
+                    const base = suffix === 'offset' ? value : sum;
+                    sum = (base + delta(n, i, value)) >>> 0;
+                }
+                if (divisor && word >= 0x80000000 && choice) value = (value + 1) >>> 0;
+                if (n) wire(value, sum).copy(expected, out);
+                const trap = !n || !divisor;
+                const response = trap ? Buffer.alloc(0) : wire(value ^ sum, value, sum);
+                compare(native, wire(word, choice, divisor, n), response, trap ? 255 : 0);
+                compare(host, Buffer.concat([wire(p, n, out, data.length, out, 8), data]),
+                    response, trap ? 65 : 0);
+                if (trap) {
+                    assert.throws(() => run(p, n, out), WebAssembly.RuntimeError);
+                    if (n) ++remainders; else ++divides;
+                } else {
+                    assert.equal(run(p, n, out) >>> 0, (value ^ sum) >>> 0);
+                    ++returns;
+                }
+                assert.deepEqual(mem, expected, name + ': writes around a reduced loop');
+            }
+        }
+        // The second store faults before the second loop can start.
+        // The first stored value must survive exactly as it was reduced.
+        mem.fill(0xa5);
+        wire(0xffffffff, 0, 1).copy(mem, p);
+        const expected = Buffer.from(mem);
+        let value = 0;
+        for (let i = start; i < stop; ++i) value = (value - delta(1, i, value)) >>> 0;
+        expected.writeUInt32LE(value, out + 4);
+        assert.throws(() => run(p, 1, out + 4), WebAssembly.RuntimeError);
+        assert.deepEqual(mem, expected, name + ': partial destination');
+        ++faults;
+    }
+    assert.deepEqual([returns, divides, remainders, faults], [768, 512, 768, 8]);
+    console.log(JSON.stringify({reduce_returns: returns, reduce_early_traps: divides,
+        reduce_late_traps: remainders, reduce_faults: faults}));
 }
