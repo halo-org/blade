@@ -1027,6 +1027,87 @@
       (and (== (- t.controls start) 48) (== (- t.checks successes) 336))
       "cache endpoint coverage"))
 
+  (fn call-span ((s (ref Launch)) (base u64) (width u64)) unit
+    (uses linux (read s))
+    (bounds (stack 65536) (heap 33554432) (steps 1152921504606846976))
+
+    (let values (args (number base) (number width)))
+    (return
+      (simple s "@/caller" "Caller" "main" "Span" (join "(finish " (join values ")")))))
+
+  (fn spans ((s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (let template (load "test/blade/cache/span.in"))
+    (let start t.controls)
+    (let successes t.checks)
+    (directory (path s "@/spans"))
+    (for width 0 12
+      (let base (+ 15 (* 12 width)))
+      (let bound (+ base width))
+      (let contract
+        (replacement
+          (replacement template "$capacity" (number width)) "$bound"
+          (number bound)))
+      (let swapped (replacement contract "end (+ base width)" "end (+ width base)"))
+      (write-file s "@/span" contract)
+      (call-span s base width)
+      (let caller (read-file s "@/caller"))
+      (let forward (== (& width 1) 0))
+      (let order (select forward "@/span @/caller" "@/caller @/span"))
+      (let cold (args (select forward dev release) (args "build" order)))
+      (let warm
+        (args (select forward release dev) (args "build --cache=@/spans" order)))
+      (build-image s cold "@/fresh")
+      (build s t warm 2 0)
+      (compare s t "@/fresh")
+      (run s t bound)
+      (let iface (read-file s "@/spans/Span.biface"))
+      (let original (read-file s "@/spans/Span.bproof"))
+      (write-file s "@/span" swapped)
+      (build-image s cold "@/fresh")
+      (build s t warm 1 1)
+      (require s
+        (exact-line s.errors (path s "cache hit: @/caller")) "private span edit")
+      (compare s t "@/fresh")
+      (run s t bound)
+      (equal t iface (read-file s "@/spans/Span.biface") "private span interface")
+      (let cert (read-file s "@/spans/Span.bproof"))
+      (need (not (same original cert)) "private span source digest unchanged")
+      (let client (read-file s "@/spans/Caller.bproof"))
+      (for edit 0 5
+        (cond
+          (on (== edit 0) (body (call-span s width base)))
+          (on (== edit 1) (body (call-span s (+ base 1) width)))
+          (on (== edit 2) (body (call-span s base 18446744073709551615)))
+          (on (== edit 3) (body (call-span s 18446744073709551615 width)))
+          (body
+            (write-file s "@/span" (replacement swapped "<= base" "< base"))))
+        (let reason
+          (select
+            (== edit 4) "Unproved VC: requires main: <"
+            "Unproved VC: requires main: <="))
+        (reject s cold 6 reason)
+        (let report (join s.errors ""))
+        (reject s warm 6 reason)
+        (require s
+          (and (exact-line s.errors reason) (same report s.errors))
+          "span diagnostic parity")
+        (set! t.controls (+ t.controls 1))
+        (equal t iface (read-file s "@/spans/Span.biface") "failed span interface")
+        (equal t cert (read-file s "@/spans/Span.bproof") "failed span proof")
+        (equal t client (read-file s "@/spans/Caller.bproof") "failed caller proof")
+        (write-file s "@/span" swapped)
+        (write-file s "@/caller" caller)
+        (build s t warm 0 2)
+        (compare s t "@/fresh")
+        (run s t bound)))
+
+    (need
+      (and (== (- t.controls start) 60) (== (- t.checks successes) 528))
+      "cache span coverage"))
+
   (fn cache-suite ((s (ref Launch)) (timed bool)) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -1055,6 +1136,7 @@
       (and (== t.controls 195) (== t.checks (select timed (u64 1405) (u64 545))))
       "proof cache coverage")
     (endpoints s t)
+    (spans s t)
     (metric "cache_checks=" t.checks)
     (metric " cache_controls=" t.controls)
     (let _ (write 1 "\n"))
