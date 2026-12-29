@@ -432,6 +432,7 @@
           (or
             (starts file "examples/config_vault/")
             (starts file "examples/signed_pkg/")
+            (starts file "examples/lease_lock/")
             (starts file "examples/merkle_log/")
             (starts file "examples/mux_broker/")
             (starts file "examples/job_scheduler/")
@@ -1008,6 +1009,126 @@
         "(window wire 81 64)")
       (replay-fault s cc memory service "granted" "(at target 2) 1" "(at target 2) 2")
       (set! count (+ count 23)))
+
+    (+ count 5))
+
+  (fn lease-inputs
+    ((s (ref Launch))
+      (cmd (slice u8))
+      (setup (slice u8))
+      (wire (slice u8))
+      (snapshot (slice u8))
+      (consumed (slice u8))) u64
+    (uses linux (write s) (read cmd setup wire snapshot consumed))
+    (bounds (stack 524288) (heap 268435456) (steps 18446744073709551615))
+
+    (let anchor "@/anchor")
+    (for cut 0 (len setup)
+      (store s anchor (window setup 0 cut))
+      (denied-frame s cmd wire))
+
+    (store s anchor (join setup "x"))
+    (denied-frame s cmd wire)
+    (store s anchor setup)
+    (for cut 0 (len wire)
+      (denied-frame s cmd (window wire 0 cut)))
+
+    (denied-frame s cmd (join wire "x"))
+    (let (mut positions)
+      (Cursor "0 3 4 5 6 7 8 11 12 15 16 19 20 23 24 55 56 57 58 121 122 185"))
+    (let copy (mmap (len wire)))
+    (let _ (append copy 0 wire))
+    (for i 0 22
+      (let pos (decimal (next-item (ref positions))))
+      (set! (at copy pos) (^ (at wire pos) 1))
+      (denied-frame s cmd copy)
+      (set! (at copy pos) (at wire pos)))
+
+    (end-fields positions.data)
+    (compare-fed s cmd 0 wire snapshot)
+    (closed-stream s cmd wire)
+    (let keys (window setup 0 96))
+    (let next (join keys snapshot))
+    (store s anchor (join next (window setup 267 6)))
+    (denied-frame s cmd wire)
+    (store s anchor (join next (hex-bytes "6c0000000701")))
+    (denied-frame s cmd wire)
+    (store s anchor (join next (hex-bytes "650000000801")))
+    (denied-frame s cmd wire)
+    (store s anchor (join next (hex-bytes "650000000702")))
+    (denied-frame s cmd wire)
+    (let suffix (hex-bytes "650000000701"))
+    (store s anchor (join next suffix))
+    (compare-fed s cmd 0 wire consumed)
+    (store s anchor (join (join keys consumed) suffix))
+    (denied-frame s cmd wire)
+    (store s anchor setup)
+    (+ (len setup) (len wire) 32))
+
+  (fn lease-lock ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/lease_lock/linux.blade")
+    (let core "examples/lease_lock/logic.blade")
+    (let service "examples/lease_lock/service.blade")
+    (let replay "examples/lease_lock/replay.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups replay))
+    (app-audit s native "Lease" "" 37)
+    (app-audit s memory "Lease"
+      "Lease.propose Lease.vote Lease.holds Lease.approved Lease.writable Lease.transact LeaseService.serve LeaseReplay.matrix LeaseReplay.exclusion LeaseReplay.journal LeaseReplay.play LeaseReplay.split Sha256.digest Ed25519.ed25519-sign Ed25519.ed25519-verify Ct.ct_eq_bytes MemHost.mem-in MemHost.mem-out"
+      37)
+    (let (mut count) (app-budgets s "examples/lease_lock" entry native memory))
+    (set! count (+ count (tuned-steps s "examples/lease_lock" entry native memory)))
+    (need (== count 285) "Lease budget controls")
+    (let build "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+    (reject s (args build (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (store s "@/bad.blade"
+      (changed (load core) "(let (mut value)" "(let _ (argc)) (let (mut value)"))
+    (reject s
+      (args build (changed memory core "@/bad.blade")) 56 "pure: Lease.number: argc")
+    (let data (load replay))
+    (let setup (app-vector data "setup-vector"))
+    (let wire (app-vector data "request-vector"))
+    (let snapshot (app-vector data "response-vector"))
+    (let consumed (app-vector data "consumed-vector"))
+    (need
+      (and
+        (== (len setup) 273)
+        (== (len wire) 186)
+        (== (len snapshot) 171)
+        (== (len consumed) 171)) "Lease vectors")
+    (store s "@/lease-run" "exec \"$1\" 3<\"$2\"\n")
+    (let cmd "/bin/sh @/lease-run @/lease @/anchor")
+    (let blocked "/bin/sh @/lease-run @/blocked @/anchor")
+    (let (mut modes) (Cursor "dev build tuned"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/lease")
+      (set! count (+ count (lease-inputs s cmd setup wire snapshot consumed)))
+      (blocked-adapter s cc native entry "(read 3 buf)" blocked wire "" "")
+      (blocked-adapter s cc native entry "(read 0 buf)" blocked wire "" "")
+      (blocked-adapter s cc native entry "(write 1 msg)" blocked wire "" "")
+      (validated s cc memory "@/lease-replay")
+      (quiet s "@/lease-replay" 0)
+      (replay-fault s cc memory core "permitted" "(>= now expiry)" "(> now expiry)")
+      (replay-fault s cc memory core "vote" "(fresh last token)" "(fresh 0 token)")
+      (replay-fault s cc memory core "writable"
+        "(fresh (number (window state 12 4)) token)" "(fresh 0 token)")
+      (replay-fault s cc memory core "approved" "(window record 122 64)"
+        "(window record 121 64)")
+      (replay-fault s cc memory core "commit-record" "(window out 16 32)"
+        "(window out 15 32)")
+      (replay-fault s cc memory core "matches" "(ct_eq_bytes expected message)"
+        "(ct_eq_bytes message message)")
+      (replay-fault s cc memory core "clear" "(at out i) 0" "(at out i) 1")
+      (replay-fault s cc memory service "receive" "(== room 1)" "(== room 0)")
+      (set! count (+ count 12)))
 
     (+ count 5))
 
@@ -2298,6 +2419,8 @@
       "74-byte reply|512 schedules|Replay exits silently with status 0|HMAC-SHA256")
     (prepare-guide s "signed_pkg" 3
       "72-byte receipt|960 schedules|Replay exits silently with status 0|Ed25519|SHA-512")
+    (prepare-guide s "lease_lock" 3
+      "171-byte reply|640 schedules|Replay exits silently with status 0|Ed25519|SHA-256")
     (prepare-guide s "merkle_log" 3
       "109-byte reply|512 schedules|Replay exits silently with status 0|Ed25519|SHA-256")
     (prepare-guide s "job_scheduler" 3
@@ -2345,6 +2468,7 @@
       " 08 03 42 42 42 42 42 42 42 42 42 42 42 42 42 42\n 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42\n 42 42 10 00 00 00 01 00 00 00 97 20 05 f0 a2 e7\n 00 e9 40 9c 59 01 c2 13 78 b3 27 f5 71 8f bb 39\n fe ae 5f 99 dd 10 2d 49 89 f2\n")
     (run-guide s "signed_pkg"
       " 00 00 01 00 07 02 10 00 31 57 7e 2e 85 bb 42 b8\n 8b 97 38 43 75 27 d8 2b e8 86 00 bc 23 37 2a 64\n c1 da e8 79 c5 6e 2c b3 94 8c 83 ef 08 34 3f f0\n 12 29 76 9c 1b c2 29 b7 82 57 6b 86 8f aa 42 f7\n ba 5d 60 1d bd f7 1d f1\n")
+    (run-guide s "lease_lock" " 01 00 00 00 65 00 00 00 01 00 00 00 01 00 00 00\n")
     (run-guide s "merkle_log" " 4d 4c 47 31 07 00 01 00 00 00 00 00 00\n")
     (run-guide s "job_scheduler"
       " 04 02 02 05 22 00 01 01 11 00 02 02 33 01 04 02\n 44 02 05 00\n")
@@ -2365,7 +2489,7 @@
     (run-guide s "webhook_relay" "ffffffff:2:deploy01\n00010000:1:status42\n")
     (run-guide s "cap_gateway"
       " 00 00 00 04 00 00 00 00 00 00 00 00 04 01 00 00\n 00 00 00 00 01 01 04 00 00 00 01 88 00 00 03 00\n 01 00 00 00 01 6f 6b 0a\n")
-    55)
+    58)
 
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
@@ -2397,6 +2521,7 @@
     (set! checks (+ checks (mux-broker s)))
     (set! checks (+ checks (config-vault s)))
     (set! checks (+ checks (signed-package s)))
+    (set! checks (+ checks (lease-lock s)))
     (set! checks (+ checks (merkle-log s)))
     (set! checks (+ checks (job-scheduler s)))
     (set! checks (+ checks (policy-router s)))
