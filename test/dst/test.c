@@ -2230,6 +2230,90 @@ static void staggered_repairs(void)
            cases, events, stops[0], stops[1], stops[2], stops[3]);
 }
 
+/* Strand three different snapshots in backoff, then place a competing
+   append before or between the retries. A second sweep submits the new
+   tail on all disks, but only one can finish before the crash. Recovery
+   compacts the journal to the durable prefix; the next epoch overwrites
+   any discarded suffix with different records. */
+static bool resume_flights(Journal *j, unsigned epoch, const unsigned *submit,
+                           const unsigned *heal, const unsigned *renew, unsigned last,
+                           unsigned late, unsigned drops, unsigned turns, bool bug)
+{
+    unsigned base = j->end, tag = ((epoch+1) << 24) | (base << 8);
+    unsigned disk[3], saved[3] = {0}, heard[3] = {0};
+    for (unsigned k = 0; k < 3; ++k) {
+        disk[k] = SYNC_A + submit[(k+epoch)%3];
+        j->tail[++j->end] = tag+k+1;
+        record(j, WRITER, 1, 0, tag+k+1, APPEND);
+        /* The first disk turn reports the repaired quorum. */
+        j->ack = base;
+        record(j, disk[k], 1, 0, 0, SYNC_START);
+        record(j, disk[k], 1, IO_ERROR, 0, IO_FAILED);
+        record(j, disk[k], 1, DROP, 0, BACKOFF);
+    }
+    for (unsigned i = 0; i < turns; ++i) {
+        if (i == late) {
+            j->tail[++j->end] = tag+4;
+            record(j, WRITER, 1, 0, tag+4, APPEND);
+        }
+        if (i >= 3 && i < 6) {
+            record(j, disk[renew[i-3]], 1, 0, 0, SYNC_START);
+            continue;
+        }
+        unsigned k = i < 3 ? heal[i] : last;
+        bool lost = i < 3 && (drops & (1u << k));
+        saved[k] = i < 3 ? k+1 : 4;
+        if (!lost) heard[k] = bug && i < 3 ? j->end-base : saved[k];
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[k], 1, lost ? DROP : 0, 0, lost ? DROPPED : SYNCED);
+    }
+    j->end = j->durable;
+    record(j, REBOOT, 1, 0, 0, RECOVER);
+    return j->ack <= j->durable;
+}
+
+static void interrupted_renewals(void)
+{
+    _Static_assert(3*21 <= STEPS, "three interrupted renewals");
+    unsigned cases = 0, events = 0, stops[4] = {0};
+    for (unsigned submit = 0; submit < 6; ++submit)
+    for (unsigned heal = 0; heal < 6; ++heal)
+    for (unsigned renew = 0; renew < 6; ++renew)
+    for (unsigned last = 0; last < 3; ++last)
+    for (unsigned late = 0; late <= 2; late+=2)
+    for (unsigned mask = 0; mask < 64; ++mask)
+    for (unsigned cut = 1; cut <= 7; ++cut) {
+        Journal plans[2] = {0};
+        for (unsigned bug = 0; bug < 2; ++bug) {
+            Journal *j = &plans[bug];
+            unsigned stop = 0;
+            for (unsigned i = 0; i < 3; ++i) {
+                unsigned drops = (mask >> (3*i)) & 7;
+                if (!resume_flights(j, i, permutations[submit], permutations[heal],
+                                    permutations[renew], last, i == 1 ? 2-late : late,
+                                    drops, i == 2 ? cut : 7, bug)) {
+                    stop = i+1;
+                    break;
+                }
+            }
+            CHECK(bug || !stop);
+            if (bug) ++stops[stop];
+            Trace t;
+            CHECK(run(WAL, bug, &plans[0].s, &t) == (stop ? LOST_PREFIX : HOLDS));
+            CHECK(t.count == j->s.count);
+            CHECK(t.count == (stop && stop < 3 ? 21*stop : 55+cut+(cut > late)));
+            check_repairs(j, &t, bug);
+            events += t.count;
+        }
+        ++cases;
+    }
+    CHECK(cases == 580608 && events == 53055936 && stops[0] == 13248);
+    CHECK(stops[1] == 354816 && stops[2] == 149184 && stops[3] == 63360);
+    printf("interrupted_renewals=%u events=%u surviving=%u losses=%u,%u,%u\n",
+           cases, events, stops[0], stops[1], stops[2], stops[3]);
+}
+
 /* Certificates and cache outcomes after source reads 0 and 2. */
 static void parent_inputs(CachePlan *p, bool bug, unsigned reads, bool *hit, unsigned *cost)
 {
@@ -2489,6 +2573,7 @@ int main(void)
     TEST(cascading_handoffs());
     TEST(partition_healing());
     TEST(staggered_repairs());
+    TEST(interrupted_renewals());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
