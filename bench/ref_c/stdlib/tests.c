@@ -773,6 +773,20 @@ static void markup_cases(void) {
           "reset keeps open tag and text quotes");
 }
 
+static void pages_cases(void) {
+    struct word_ring q = {0};
+    for (unsigned i = 0; i < 64; ++i) check(word_push(&q, i), "fill page queue");
+    for (unsigned i = 0; i < 41; ++i) {
+        uint64_t ticket;
+        check(word_pop(&q, &ticket) && ticket == i, "oldest page");
+        check(word_push(&q, UINT64_MAX-i), "replace page");
+    }
+    check(!word_push(&q, 0), "page queue overflow");
+    check(word_at(&q, 0) == 41 && word_at(&q, 22) == 63 &&
+          word_at(&q, 23) == UINT64_MAX && word_at(&q, 63) == UINT64_MAX-40,
+          "logical page index across wrap");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -814,4 +828,5 @@ void test_kernels(void) {
     addresses_cases();
     prefixes_cases();
     markup_cases();
+    pages_cases();
 }

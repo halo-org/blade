@@ -213,5 +213,6 @@ int main(void) {
     bench_addresses();
     bench_prefixes();
     bench_markup();
+    bench_pages();
     return fflush(stdout) != 0;
 }
