@@ -261,5 +261,7 @@ int main(void) {
     bench_linkports();
     bench_debits();
     bench_muxfaults();
+    bench_encpads();
+    bench_widekeys();
     return fflush(stdout) != 0;
 }
