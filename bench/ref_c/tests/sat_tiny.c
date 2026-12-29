@@ -351,6 +351,36 @@ static void compose(clause *f) {
     }
 }
 
+/* Close the loop between two Boolean functions. For a fixed control
+   bit, the second output must reproduce the first input. Enumerate both
+   possible starting bits separately from the clause construction. */
+static void feedback(clause *f) {
+    for (int a = 0; a < 16; ++a) {
+        for (int b = 0; b < 16; ++b) {
+            for (int control = 0; control < 2; ++control) {
+                int n = 0, possible = 0;
+                for (int pair = 0; pair < 4; ++pair) {
+                    f[n++] = forbid(pair + 4 * (1 - ((a >> pair) & 1)), 2);
+                    /* Input order for b is x2, x1. Its output is x0. */
+                    f[n++] = (clause){{5 - (pair & 1), 3 - (pair >> 1), (b >> pair) & 1}};
+                    f[n++] = forbid((pair & 1) + 2 * (1 - control) + 4 * (pair >> 1), 2);
+                }
+                for (int x = 0; x < 2; ++x) {
+                    int y = (a >> (x + 2 * control)) & 1;
+                    if (((b >> (y + 2 * control)) & 1) == x) possible = 1;
+                }
+                exercise(f, n, possible);
+                if (possible) {
+                    const int *v = states[0].value;
+                    check(v[1] == control, "feedback control");
+                    check(v[2] == ((a >> (v[0] + 2 * control)) & 1), "feedback forward");
+                    check(v[0] == ((b >> (v[2] + 2 * control)) & 1), "feedback return");
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -401,5 +431,6 @@ int main(int argc, char **argv) {
     ring(f);
     tables(f);
     compose(f);
+    feedback(f);
     finish_cases();
 }

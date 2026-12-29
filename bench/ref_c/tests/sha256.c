@@ -175,5 +175,18 @@ int main(int argc, char **argv) {
             message(msg, end - 1 + j);
         }
     }
+    /* Exercise every final byte position in the second block, with
+       independently varying input alignment. The last byte alternates
+       between binary zero and 0x80, both ordinary message data. */
+    for (unsigned offset = 0; offset < 64; ++offset) {
+        uint8_t *msg = input + offset;
+        for (unsigned i = 0; i < 128; ++i) msg[i] = (uint8_t)(offset + 23 * i);
+        for (unsigned n = 65; n <= 128; ++n) {
+            uint8_t last = msg[n - 1];
+            msg[n - 1] = (n & 1) ? 0 : 128;
+            message(msg, n);
+            msg[n - 1] = last;
+        }
+    }
     finish_cases();
 }

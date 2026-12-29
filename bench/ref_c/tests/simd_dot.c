@@ -219,5 +219,17 @@ int main(int argc, char **argv) {
         a[middle + 16] = -sign * 0.75f;
         exercise((float)-sign);
     }
+    /* Start from an odd mantissa. A tie on either side must move one
+       ulp to its even neighbor. Subtract the original in the last window. */
+    a[16] = a[middle + 16] = a[count - lanes + 16] = 0;
+    b[31] = b[middle + 31] = b[count - 1] = 1;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        a[31] = sign * (1 + 0x1p-23f);
+        a[count - 1] = -a[31];
+        for (int delta = -1; delta <= 1; delta += 2) {
+            a[middle + 31] = delta * 0x1p-24f;
+            exercise(delta * 0x1p-23f);
+        }
+    }
     finish_cases();
 }

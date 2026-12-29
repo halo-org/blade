@@ -328,5 +328,32 @@ int main(int argc, char **argv) {
                   "adjacent string");
         }
     }
+    /* Each inner close returns to a sibling atom. Hide an extra close in
+       a comment after either an atom or a quoted list at the deepest level. */
+    const char leaves[][9] = {"item ;)\n", "\"()\" ;)\n"};
+    for (unsigned depth = 1; depth <= 16; ++depth) {
+        for (unsigned kind = 0; kind < 2; ++kind) {
+            size_t len = strlen(leaves[kind]);
+            memset(source + size - 1024, '\n', 1024);
+            size_t pos = size - (3 * depth - 1 + len);
+            for (unsigned i = 0; i < depth; ++i) source[pos++] = '(';
+            memcpy(source + pos, leaves[kind], len);
+            pos += len;
+            for (unsigned i = 1; i < depth; ++i) {
+                source[pos++] = ')';
+                source[pos++] = 'a';
+            }
+            source[pos++] = ')';
+            check(pos == size, "unwind fixture extent");
+            exercise(1024);
+            check(used == 2 * depth && ast[1].end == size, "unwind nodes");
+            for (unsigned i = 0; i + 1 < depth; ++i) {
+                node list = ast[depth - i];
+                unsigned sibling = depth + 2 + i;
+                check(list.next == sibling && list.end == ast[sibling].start, "unwind link");
+                check(!ast[sibling].next && ast[sibling].end == list.end + 1, "unwind atom");
+            }
+        }
+    }
     finish_cases();
 }
