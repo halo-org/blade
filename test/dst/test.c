@@ -1840,6 +1840,113 @@ static void renewed_quorums(void)
     printf("renewed_quorums=%u events=%u injected_losses=%u\n", cases, events, cases-stops[0]);
 }
 
+/* Reuse a dirty output buffer. A partial replay must agree up to the cut,
+   including an early finding, without carrying that result into the next run. */
+static void split_replay(enum Workload w, bool bug, const Schedule *s, unsigned cut,
+                         const Trace *full, enum Finding finding)
+{
+    Schedule prefix = *s;
+    Trace t;
+    CHECK(cut <= s->count);
+    prefix.count = cut;
+    unsigned n = cut < full->count ? cut : full->count;
+    memset(&t, 0xff, sizeof t);
+    CHECK(run(w, bug, &prefix, &t) == (cut < full->count ? HOLDS : finding));
+    CHECK(t.count == n && !memcmp(t.events, full->events, n * sizeof(Event)));
+    CHECK(run(w, bug, s, &t) == finding);
+    CHECK(t.count == full->count && !memcmp(t.events, full->events, t.count * sizeof(Event)));
+}
+
+/* Six successive recoveries reuse the uncommitted suffix. The first
+   replica always starts before the second write, the last starts after
+   it, and the middle replica can belong to either quorum. A retry can
+   therefore lose data only when a report outruns the durable majority. */
+static void handoff(Journal *j, unsigned epoch, const unsigned *submit, const unsigned *finish,
+                    bool late, bool retry, unsigned reports, bool bug)
+{
+    unsigned base = j->end, actor[3], saved[3] = {0}, heard[3] = {0};
+    unsigned cutoff[] = {1, late ? 2u : 1u, 2};
+    for (unsigned k = 0; k < 3; ++k) actor[k] = SYNC_A + submit[(k+epoch)%3];
+    for (unsigned n = 1; n <= 2; ++n) {
+        unsigned value = ((epoch+1) << 24) | (base << 8) | n;
+        j->tail[++j->end] = value;
+        record(j, WRITER, 1, 0, value, APPEND);
+        /* Only the first sync observes the repaired reports. */
+        j->ack = base;
+        for (unsigned k = 0; k < 3; ++k) {
+            if (cutoff[k] != n) continue;
+            record(j, actor[k], 1, 0, 0, SYNC_START);
+            if (k) continue;
+            if (retry) record(j, actor[k], 1, IO_ERROR | DROP, 0, IO_FAILED);
+            else record(j, WRITER, 1, OOM, ~value, NO_MEMORY);
+        }
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = finish[(i+epoch)%3], mode = reports % 3;
+        reports /= 3;
+        if (mode != 2) saved[k] = cutoff[k];
+        if (!mode) heard[k] = !k && retry && bug ? 2 : cutoff[k];
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, actor[k], i+1, mode == 2 ? IO_ERROR : mode ? DROP : 0, 0,
+               mode == 2 ? IO_FAILED : mode ? DROPPED : SYNCED);
+    }
+    j->end = j->durable;
+    record(j, REBOOT, 1, 0, 0, RECOVER);
+}
+
+static void cascading_handoffs(void)
+{
+    _Static_assert(STEPS == 6*10+4, "six handoffs and final repair");
+    unsigned cases = 0, events = 0, stops[7] = {0};
+    for (unsigned submit = 0; submit < 6; ++submit)
+    for (unsigned finish = 0; finish < 6; ++finish)
+    for (unsigned a = 0; a < 27; ++a)
+    for (unsigned b = 0; b < 27; ++b)
+    for (unsigned retry = 0; retry < 8; ++retry)
+    for (unsigned timing = 0; timing < 4; ++timing) {
+        unsigned reports[] = {a, b, (a+b)%27};
+        Journal plans[2] = {0};
+        for (unsigned bug = 0; bug < 2; ++bug) {
+            Journal *j = &plans[bug];
+            unsigned stop = 0;
+            for (unsigned e = 0; e < 6; ++e) {
+                /* In the second pass exchange successes with errors,
+                   keeping dropped replies and reversing retry choices. */
+                unsigned mode = reports[e%3];
+                bool delayed = (timing >> (e%2)) & 1;
+                bool failed = (retry >> (e%3)) & 1;
+                handoff(j, e, permutations[submit], permutations[finish], delayed,
+                        failed != (e >= 3), e < 3 ? mode : 26-mode, bug);
+                if (j->ack > j->durable) { stop = e+1; break; }
+            }
+            CHECK(bug || !stop);
+            if (bug) ++stops[stop];
+            if (!stop) {
+                j->ack = j->durable;
+                for (unsigned k = SYNC_A; k <= SYNC_C; ++k) record(j, k, 1, IO_ERROR, 0, IDLE);
+                record(j, REBOOT, 1, 0, 0, RECOVER);
+            }
+            enum Finding expected = stop ? LOST_PREFIX : HOLDS;
+            Trace t;
+            CHECK(run(WAL, bug, &plans[0].s, &t) == expected);
+            CHECK(t.count == (stop ? 10*stop : STEPS) && t.count == j->s.count);
+            for (unsigned i = 0; i < t.count; ++i)
+                CHECK(!memcmp(t.events+i, j->expected+i, sizeof(Event)));
+            /* Replay both sides of the final crash, even if loss stopped
+               the mutant several epochs before that input boundary. */
+            split_replay(WAL, bug, &plans[0].s, 59+(cases&1), &t, expected);
+            events += t.count;
+        }
+        ++cases;
+    }
+    CHECK(cases == 839808 && events == 101120544 && stops[0] == 627828);
+    CHECK(stops[1] == 38880 && stops[2] == 37080 && stops[3] == 35316);
+    CHECK(stops[4] == 35274 && stops[5] == 33480 && stops[6] == 31950);
+    printf("cascading_handoffs=%u events=%u surviving=%u losses=%u,%u,%u,%u,%u,%u\n",
+           cases, events, stops[0], stops[1], stops[2], stops[3], stops[4], stops[5], stops[6]);
+}
+
 /* Certificates and cache outcomes after source reads 0 and 2. */
 static void parent_inputs(CachePlan *p, bool bug, unsigned reads, bool *hit, unsigned *cost)
 {
@@ -1960,6 +2067,8 @@ static void concurrent_publish(void)
                 after_lookup(p, 4+j, hit[j], cost[j], fail ? IO_ERROR : DROP,
                              fail ? IO_FAILED : DROPPED);
             }
+            /* Cut at each side of a publication and its root probe. */
+            unsigned cut = p->s.count + (reads+probes)%7;
             unsigned first = permutations[finish][0];
             bool delayed = first == permutations[issue][2] && !hit[first] && (writes & (1u << first));
             bool retried = false;
@@ -1986,6 +2095,7 @@ static void concurrent_publish(void)
             CHECK(t.count == p->s.count && p->done == 255);
             for (unsigned i = 0; i < t.count; ++i)
                 CHECK(!memcmp(t.events+i, p->expected+i, sizeof(Event)));
+            split_replay(CACHE, bug, &p->s, cut, &t, root == 76 ? HOLDS : STALE_PROOF);
             events += t.count;
             if (bug) {
                 ++deficit[76-root];
@@ -2091,6 +2201,7 @@ int main(void)
     TEST(last_turn_recovery());
     TEST(crash_windows());
     TEST(renewed_quorums());
+    TEST(cascading_handoffs());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
