@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,137 workloads in both Blade Dev and Release,
+The first command checks 1,169 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -123,6 +123,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [wraptrace](wraptrace.blade) | Trace replay after wraparound, malformed lengths and sequence mismatches |
 | [turns](turns.blade) | Full ring rotations, rejected pushes, reverse scans and FIFO order |
 | [streamio](streamio.blade) | Memory host read, write and diagnostic faults followed by retries |
+| [labelcase](labelcase.blade) | DNS letter case, punctuation, high bytes and truncated question classes |
+| [linkports](linkports.blade) | HTML anchors at host and port limits with short writes and escaped queries |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -439,6 +441,15 @@ The memory host starts each channel at the same offset. One or more
 channels fail on the first transfer. Both rounds check positions, return
 values and whole buffers, including bytes beyond the transfer limits of
 16 for reads and 65 for writes.
+
+Each DNS reply changes bit 5 in one label byte. Only ASCII letters can
+still match the query after that change. The reply must keep the modified
+byte when written back, even when both spellings match.
+
+The anchor cases vary host label lengths through 64 bytes and try ports
+0, 1, 65535 and 65536. When the writer rejects a URL or runs out of space,
+the next attempt uses a valid URL and a full buffer. The C model formats
+the escaped tag directly and checks the output after each attempt.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
