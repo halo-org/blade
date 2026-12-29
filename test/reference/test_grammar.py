@@ -719,13 +719,36 @@ def branch_forms():
     yield from continuations(sites, layers, leaves)
 
 
+def operand_forms():
+    # After a binary operand, resume at the required second argument or
+    # the close. Quoted parentheses in a leaf must not move the opener
+    # reported for a missing close, even across nested comparisons.
+    binary = '- / % << >> == != < <= > >='.split()
+    sites = tuple(function(f'(return ({op} {args}))') for op in binary
+                  for args in ('FOCUS n', 'n FOCUS'))
+    layers = ('(>> FOCUS 1)', '(<= n FOCUS)', '(if FOCUS n 0)')
+    leaves = ('(len "(value))"~)', '(at (fetch n) 0 field~)')
+    yield from continuations(sites, layers, leaves)
+
+    # Variadic forms require two expressions and then admit more. Check
+    # both mandatory positions, an interior repeat and the last operand.
+    variadic = '+ * & | ^ and or'.split()
+    args = ('FOCUS n', 'n FOCUS', 'n 1 FOCUS 0', 'n 1 0 FOCUS')
+    sites = tuple(function(f'(let x ({op} {values})) x')
+                  for op in variadic for values in args)
+    layers = ('(^ n FOCUS 1)', '(and true FOCUS)', '(or false true FOCUS)')
+    leaves = ('(not (empty ") (" n)~)', '(% (len (items n)) 0xff~)')
+    yield from continuations(sites, layers, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
     seen = set()
     accepted = refused = 0
     for left, child, suffix in chain(resumed_forms(), contextual_forms(),
-                                     place_forms(), step_forms(), branch_forms()):
+                                     place_forms(), step_forms(), branch_forms(),
+                                     operand_forms()):
         prefix = left + child
         opener = len(tokens(left))
         resume = len(tokens(prefix))
@@ -771,7 +794,8 @@ def recovery_boundaries(cli, grammars):
                 refused += 1
             else:
                 accepted += 1
-    assert accepted == 384 + 256 + 32 + 256 + 256 + 64 + 256 + 128 + 320 + 256 + 384 + 320
+    assert accepted == (384 + 256 + 32 + 256 + 256 + 64 + 256 + 128 + 320 + 256
+                        + 384 + 320 + 352 + 448)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
