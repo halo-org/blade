@@ -50,6 +50,8 @@
 #include "nestcuts.h"
 #include "dnsheads.h"
 #include "dotquads.h"
+#include "slidemoves.h"
+#include "fileviews.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1054,6 +1056,20 @@ static void dotquads_cases(void) {
           "oversized last octet and exact host route");
 }
 
+static void slidemoves_cases(void) {
+    check(slidemoves_sample(1, 0, 4096, 1) == UINT64_C(0xc8baed3607cce817),
+          "move a whole snapshot by one byte");
+    check(slidemoves_sample(1, 9, 4097, 127) == UINT64_C(0x78755bd601cfbe2b),
+          "reject an oversized snapshot before a shorter reverse move");
+}
+
+static void fileviews_cases(void) {
+    check(fileviews_sample(1, 0, 4095, 31) == UINT64_C(0x1be45b3d9aab120b),
+          "clip the file after the longest valid path");
+    check(fileviews_sample(1, 31, 4096, 65) == UINT64_C(0x7e0e0379be7170a),
+          "retry an oversized path without its last byte");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1121,4 +1137,6 @@ void test_kernels(void) {
     nestcuts_cases();
     dnsheads_cases();
     dotquads_cases();
+    slidemoves_cases();
+    fileviews_cases();
 }

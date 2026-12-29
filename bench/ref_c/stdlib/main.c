@@ -275,5 +275,7 @@ int main(void) {
     bench_nestcuts();
     bench_dnsheads();
     bench_dotquads();
+    bench_slidemoves();
+    bench_fileviews();
     return fflush(stdout) != 0;
 }
