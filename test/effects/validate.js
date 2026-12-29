@@ -270,6 +270,62 @@ for (const args of [[131071, 2, 65536], [131073, 0, 65536], [-1, 0, 65536],
     checkPrism(ink.length - 3, 3, 65536);
 }
 
+const yard = instantiate(load('switchyard'));
+const rails = new Uint8Array(yard.memory.buffer);
+function switching(x = 0, y = 0, z = 0) {
+    const state = [13, 0, 0];
+    const abort = Symbol(), bypass = Symbol();
+    function store(v) {
+        state[0] = (5 * state[0] + v) & 255;
+        ++state[1];
+        state[2] = v;
+        if (v === 125) throw abort;
+        return state[0];
+    }
+    function apply(v) {
+        if (!v) return 21;
+        if (v === 128) throw bypass;
+        if (!(v & 1)) return 34 ^ 91;
+        const forwarded = store(v ^ 128);
+        return v === 255 ? 43 : forwarded ^ 3 ^ 91;
+    }
+    let value;
+    try {
+        const first = store(x) ^ 91;
+        const middle = 3 * apply(y) ^ 5 * apply(z);
+        value = (first ^ middle ^ store(x ^ z) ^ 91 ^ 15) & 255;
+    } catch (escape) {
+        assert(escape === abort || escape === bypass);
+        value = escape === abort ? 183 : 99 ^ 15;
+    }
+    return [value, ...state];
+}
+function checkSwitch(src, bytes, dst) {
+    rails.set(bytes, src);
+    const state = new Uint32Array(rails.buffer, dst, 3);
+    state.fill(0xdecafbad);
+    const guard = [rails[dst - 1], rails[dst + 12]];
+    const result = yard.run(src, bytes.length, dst);
+    assert.deepEqual([result, ...state], switching(...bytes));
+    assert.deepEqual([rails[dst - 1], rails[dst + 12]], guard);
+    assert.deepEqual([...rails.subarray(src, src + bytes.length)], bytes);
+    ++runs;
+}
+rails.fill(0xa5);
+for (let pair = 0; pair < 65536; ++pair) {
+    const x = pair >>> 8, y = pair & 255;
+    checkSwitch(32768 + (x & 15), [x, y], 65536 + (y & 28));
+    checkSwitch(65533, [x, y, x ^ y], 65536);
+}
+for (const args of [[131071, 2, 65536], [-1, 0, 65536], [32768, -1, 65536],
+                    [32768, 3, 131061], [32768, 0, -1], [131073, 0, 65536]]) {
+    unchangedOnTrap(yard, ...args);
+    checkSwitch(rails.length - 3, [12, 253, 128], 65536);
+    checkSwitch(32768, [255, 128, 253], rails.length - 12);
+    checkSwitch(rails.length, [], 65536);
+    checkSwitch(65548, [125], 65536);
+}
+
 const raw = new Uint8Array(linear.memory.buffer);
 for (const address of [0, 65534, raw.length - 5]) {
     raw.fill(0x5a);
