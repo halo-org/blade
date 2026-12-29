@@ -513,28 +513,37 @@
 
   (const braided (slice u8) "--manifest @/braid-plan --row host")
 
-  (fn braid-order ((k u64)) (slice u8)
+  (fn woven-order ((k u64) (expanded bool)) (slice u8)
     (uses linux)
     (bounds (stack 32768) (heap 4194304) (steps 288230376151711744))
 
-    (let (mut stems)
-      (type Cursor
-        (Cursor
-          "root sum east west blend red blue bridge lower upper join left right leaf pipeline token")))
-    (let (mut paths) (type (array Block 16)))
-    (for i 0 16
+    (let core
+      "root sum east west blend red blue bridge lower upper join left right leaf pipeline token")
+    (let extra
+      "north south fork rise fall mirror weight gate ribbon first second double forward back merge finish")
+    (let (mut stems) (Cursor (select expanded (args extra core) core)))
+    (let count (select expanded (u64 32) (u64 16)))
+    (let (mut paths) (type (array Block 32)))
+    (for i 0 count
       (let name (next-item (ref stems)))
       (set! (at paths i text) (join "@/woven/" (join name ".blade"))))
 
+    (end-fields stems.data)
     (let (mut order) (type (slice u8) ""))
     (let (mut seen) (type u64 0))
-    (for j 0 16
-      (let i (% (+ k (* j (+ 1 (* 2 k)))) 16))
+    (for j 0 count
+      (let i (% (+ k (* j (+ 1 (* 2 k)))) count))
       (set! seen (| seen (<< (u64 1) i)))
       (set! order (args order (at paths i text))))
 
-    (need (== seen 65535) "all generic and opaque providers")
+    (need (== seen (- (<< (u64 1) count) 1)) "all generic and opaque providers")
     (return order))
+
+  (fn braid-order ((k u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 65536) (heap 4194304) (steps 288230376151711744))
+
+    (return (woven-order k false)))
 
   (fn braid-proof ((m (ref Matrix)) (order (slice u8))) unit
     (uses linux (write m) (read order))
@@ -944,6 +953,71 @@
       (and (== m.checks 18157) (== m.controls 472170) (== m.flips 1241696))
       "ribbon replay matrix"))
 
+  (fn cascade ((m (ref Matrix))) unit
+    (uses linux (write m))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let s m.s)
+    (fixtures s "test/multimodule/cascade.sources")
+    (directory (path s "@/cascade-pairs"))
+    (let first "  (source Ribbon")
+    (let nodes (fetch s "@/cascade-nodes"))
+    (save
+      (path s "@/cascade-plan")
+      (replacement (fetch s "@/ribbon-plan") first (join nodes first)))
+    (let plan "--manifest @/cascade-plan --row host")
+    (let base-order (woven-order 0 true))
+    (let build "build --nonfunc --invariants")
+    (let cached (args build "--cache=@/cascade-pairs"))
+    (let (mut audit) (type (slice u8) ""))
+    (for tier 0 2
+      (set! m.cc (select (== tier 0) dev release))
+      (execute s (args m.cc (args "audit --status" plan)) 0)
+      (if (== tier 0)
+        (body
+          (set! audit (snapshot s.output)))
+        (body
+          (require s (same audit s.output) "cascade audit parity")
+          (set! m.checks (+ m.checks 1))))
+      (require s (== (prefix-lines s.output "source ") 32) "cascade source graph")
+      (require s (exact-line s.output "private fn North.adjust") "north helper")
+      (require s (exact-line s.output "private fn South.adjust") "south helper")
+      (require s
+        (== (lines s.output "ensures [proved] (<= result 3318)") 4) "forwarded bounds")
+      (require s
+        (exact-line s.output
+          "proved_clauses=34 unproved_clauses=14 unproved_export_clauses=2 unproved_bounds=106")
+        "cascade proofs")
+      (reject-composition m "test/multimodule/cascade.cases" plan)
+      (build-image s (args m.cc (args build base-order)) "@/direct")
+      (build-image s (args m.cc (args cached plan)) "@/cascade")
+      (cache-log s (path s base-order) (select (== tier 0) "cache miss:" "cache hit:"))
+      (same-file s "@/direct" "@/cascade")
+      (verify-both s "@/cascade" 0)
+      (execute s "@/cascade" 71)
+      (set! m.checks (+ m.checks 10)))
+
+    (for k 0 32
+      (let order (woven-order k true))
+      (let cc (select (== (% k 2) 0) dev release))
+      (build-image s (args cc (args cached order)) "@/direct")
+      (cache-log s (path s order) (select (== k 0) "cache miss:" "cache hit:"))
+      (verify-both s "@/direct" 0)
+      (execute s "@/direct" 71)
+      (set! m.checks (+ m.checks 4)))
+
+    (for tier 0 2
+      (let cc (select (== tier 0) release dev))
+      (build-image s (args cc (args cached plan)) "@/recovered")
+      (cache-log s (path s base-order) (select (== tier 0) "cache miss:" "cache hit:"))
+      (same-file s "@/cascade" "@/recovered")
+      (execute s "@/recovered" 71)
+      (set! m.checks (+ m.checks 3)))
+
+    (need
+      (and (== m.checks 18312) (== m.controls 472446) (== m.flips 1241696))
+      "cascade replay matrix"))
+
   (fn multimodule ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -992,6 +1066,7 @@
       "braided proof matrix")
     (extended m)
     (ribbon m)
+    (cascade m)
     (count-field "checks=" m.checks)
     (count-field "controls=" m.controls)
     (return (count-field "cert_flips=" m.flips))))
