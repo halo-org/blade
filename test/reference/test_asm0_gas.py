@@ -411,6 +411,17 @@ def signed_words():
                 yield f'{immediate} {reg},{word}', f'{immediate} {reg},{word:#x}'
 
 
+def immediate_operands(value):
+    for i, reg in enumerate(REGS):
+        target = DWORD[i] if value >= 0 else reg
+        yield f'mov {reg},{value:#x}', f'mov {target},{value}'
+        yield f'test {reg},{value:#x}', f'test {reg},{value}'
+        if i == 0 and not -128 <= value < 128:
+            continue  # GAS uses the accumulator-only opcode.
+        for op in ALU:
+            yield f'{op} {reg},{value:#x}', f'{op} {reg},{value}'
+
+
 def immediate_bytes():
     # Repeat each low byte with different upper bytes in the same word.
     # Only the true signed byte can use the short Group 1 encoding. Use
@@ -421,14 +432,20 @@ def immediate_bytes():
             value = base + low
             if value in covered:
                 continue
-            for i, reg in enumerate(REGS):
-                target = DWORD[i] if value >= 0 else reg
-                yield f'mov {reg},{value:#x}', f'mov {target},{value}'
-                yield f'test {reg},{value:#x}', f'test {reg},{value}'
-                if i == 0 and base != 0:
-                    continue  # GAS uses the accumulator-only opcode.
-                for op in ALU:
-                    yield f'{op} {reg},{value:#x}', f'{op} {reg},{value}'
+            yield from immediate_operands(value)
+
+
+def immediate_carries():
+    # Sweep through carries across the low word and into the top byte
+    # of a signed imm32. All 256 low bytes occur on either side, but
+    # none may select an imm8. Positive MOVs must zero extend, negative
+    # MOVs must sign extend. The other seven operations use the same
+    # low four bytes for both signs.
+    for high in (0x61, -0x61):
+        for byte in (0, 1, 0x80, 0xff):
+            pivot = (high << 24) + (byte << 16)
+            for delta in range(-1024, 1024):
+                yield from immediate_operands(pivot + delta)
 
 
 def interleaved():
@@ -840,6 +857,26 @@ def word_boundary_links():
                 yield 'ret', 'ret'
 
 
+def alias_links():
+    # Two labels share an address but have separate forward fixup
+    # chains. Pair opposite register banks across the short/long
+    # displacement boundary. Both chains also have backward users.
+    for band, disp in enumerate((-129, -128, 127, 128)):
+        for i, reg in enumerate(REGS):
+            for j, base in enumerate(REGS):
+                n = band * 256 + i * 16 + j
+                other = n ^ 0x188
+                load = f'mov {reg},[{base}{disp:+}]'
+                yield f':left_{n} :right_{n} {load}', f'left_{n}: right_{n}: {load}'
+                yield f'lea {reg},left_{other}', f'lea {reg},[rip+left_{other}]'
+                yield f'lea {base},right_{other}', f'lea {base},[rip+right_{other}]'
+                call = f'call left_{other}'
+                yield call, call
+                jump = f'je right_{other}'
+                yield jump, '{disp32} ' + jump
+                yield 'ret', 'ret'
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -985,6 +1022,8 @@ def outside_seed():
                 yield f'cmovs {reg},{mem}'
                 yield f'shrd {mem},{narrow},{(j + k) % 16}'
                 yield f'bt {mem},{reg}'
+                yield f'bts {mem},{reg}'
+                yield f'xchg {mem},{narrow}'
                 yield f'rol {size} ptr {mem},cl'
                 yield f'cmovg {reg},{mem}'
                 yield f'rcr {size} ptr {mem},cl'
@@ -1068,7 +1107,10 @@ def rejected(asm):
                  f'cmovg {reg},[rip+{reg}*4]', f'rol dword ptr [{reg}+rsp*2],cl',
                  f'rcr {reg},dl', f'rcr qword ptr [{reg}],{reg}',
                  f'rcr byte ptr [{reg}+rsp*4],cl', f'setbe {reg},al',
-                 f'setbe word ptr [{reg}+127]', f'setbe byte ptr [{reg}+r9*3]']
+                 f'setbe word ptr [{reg}+127]', f'setbe byte ptr [{reg}+r9*3]',
+                 f'bts byte ptr [{reg}+127],r9b', f'bts {reg},word ptr [r12]',
+                 f'bts [rip+{reg}*8],r10', f'xchg word ptr [{reg}-129],r10d',
+                 f'xchg {reg},7', f'xchg [{reg}+rsp*4],r10']
         for value in (-2**31 - 1, 2**31):
             cases.extend([f'mov r9,[{reg}{value:+}]', f'mov [{reg}{value:+}],r9'])
             cases.extend(f'{op} {reg},{value}' for op in (*ALU, 'test'))
@@ -1133,6 +1175,8 @@ def differential(asm):
     assert words == 49152, words
     immediates = cross_independent(asm, immediate_bytes())
     assert immediates == 125580, immediates
+    widened = cross_independent(asm, immediate_carries())
+    assert widened == 1998848, widened
     fixups = cross_check(asm, branches()) + cross_check(asm, interleaved())
     assert fixups == 2899, fixups
     chains = cross_check(asm, crossing_chains())
@@ -1169,14 +1213,17 @@ def differential(asm):
     assert accesses == 7168, accesses
     boundaries = cross_check(asm, word_boundary_links())
     assert boundaries == 7168, boundaries
+    aliases = cross_check(asm, alias_links())
+    assert aliases == 6144, aliases
     relative = fixups + chains + nested + strided + shifts + arithmetic
     relative += variable + products + quotients + links + comparisons + widths
-    relative += directions + constants + stacks + payloads + accesses + boundaries
+    relative += directions + constants + stacks + payloads + accesses + boundaries + aliases
     unsupported, malformed = rejected(asm)
-    assert (unsupported, malformed) == (43344, 833)
+    assert (unsupported, malformed) == (45264, 875)
     total = len(batch) + 6 + extra + edges + disp8 + sib
     total += alu + extreme + carries + interior + seams + signs + ends + adjacent
-    total += alternating + mirrored + nibbles + rotated + gray + lanes + words + immediates
+    total += alternating + mirrored + nibbles + rotated + gray
+    total += lanes + words + immediates + widened
     print(f'GNU as: exact seed match, {total} instructions, '
           f'{relative} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
