@@ -1,0 +1,85 @@
+::ct_verify_mux.blade
+(module ClusterMux
+  (export Sample distance balance)
+  (import Ct)
+
+  (struct Sample (open-record)
+    (cost u64)
+    (radius u64))
+
+  (fn distance ((x u64) (y u64)) u64
+    (ct)
+    (bounds (stack 256) (steps 512))
+
+    (let low (ct_min_u64 x y))
+    (return (- (^ x y low) low)))
+
+  (fn balance ((a u64) (b u64) (tag u64)) u64
+    (ct)
+    (bounds (stack 512) (steps 2048))
+
+    (let edge (ct_select_u64 (& (>> tag 1) 1) a b))
+    (return (& 65535 (^ (+ (* 9 edge) tag) (* 23 (distance a b)))))))
+::ct_verify_clusters.blade
+(module ClusterCarrier
+  (export route)
+  (import ClusterMux LabelGate Ct)
+
+  (fn extract ((data (slice u8)) (points (slice Sample))) u64
+    (ct)
+    (uses (read data points))
+    (bounds (stack 4096) (steps 1000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64) (!= (len points) 16)) (return 0))
+    (let mid (>> n 1))
+    (return (u64 (at data mid))))
+
+  (fn route ((data (slice u8)) (rows (slice Sample))) u64
+    (ct)
+    (uses (read data rows))
+    (bounds (stack 8192) (steps 2500000))
+
+    (let width (len data))
+    (when (or (== width 0) (!= (len rows) 18)) (return 0))
+    (let points (window rows 1 16))
+    (let raw (+ (extract data points) (* 37 (u64 (at data (/ width 4))))))
+    (let value raw)
+    (return (consume value width data))))
+::ct_verify_feed.blade
+(module LabelFeed
+  (export feed)
+  (import ClusterMux ClusterCarrier Ct)
+
+  (fn feed ((data (slice u8))) u64
+    (uses (read data))
+    (bounds (stack 32768) (steps 4000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64)) (return 1))
+    (let (mut coords) (type (array u64 8)))
+    (for i 0 8
+      (let pos (% (+ (>> n 1) (* i 5)) n))
+      (let offset (+ (* n 7) (* i 91)))
+      (set! (at coords i) (& 255 (^ offset (u64 (at data pos))))))
+
+    (let (mut lanes) (type (array Sample 8)))
+    (for i 0 8
+      (for j 0 8
+        (when (< i j)
+          (let d (distance (at coords i) (at coords j)))
+          (let a (at lanes i))
+          (let b (at lanes j))
+          (set! (at lanes i) (Sample (+ a.cost d) (ct_max_u64 a.radius d)))
+          (set! (at lanes j) (Sample (+ b.cost d) (ct_max_u64 b.radius d))))))
+
+    (let (mut rows) (type (array Sample 24)))
+    (let start (+ 3 (& n 3)))
+    (for i 0 8
+      (let item (at lanes i))
+      (set! (at rows (+ start i)) item)
+      (set! (at rows (+ start (- 15 i))) (Sample item.radius item.cost)))
+
+    (let outer (window rows 2 22))
+    (let view (window outer (- start 3) 18))
+    (return (route data view))))
