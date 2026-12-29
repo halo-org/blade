@@ -352,6 +352,18 @@ def nibble_displacements():
                 yield from lane_operands(disp, lane)
 
 
+def rotated_displacements():
+    # Move the sign bit of the third byte into bit zero and invert
+    # alternating bits of the second byte. Both signs of disp32 see
+    # every byte in each of the three low positions.
+    for high in (0x3c, -0x3c):
+        for lane in range(256):
+            low = ((lane << 1) & 255) | (lane >> 7)
+            for mask in (0x55, 0xaa):
+                disp = (high << 24) | (lane << 16) | ((lane ^ mask) << 8) | low
+                yield from lane_operands(disp, lane)
+
+
 def move_lanes():
     # Walk a changed byte through every lane of two nonuniform constants.
     # A write to a 32-bit register zeroes its high half. Every 64-bit
@@ -763,6 +775,33 @@ def payload_links():
                 yield 'ret', 'ret'
 
 
+def byte_access_links():
+    # Fix up both sides of a byte load and store. Across the link,
+    # change the base register bank and cross a displacement boundary.
+    # One LEA points at the load and the other just past its store.
+    edges = (-129, -128, 127, 128)
+    jumps = 'jo jb jae je jne jbe ja js jns jl jge jle jg'.split()
+    for band, disp in enumerate(edges):
+        for i, reg in enumerate(REGS):
+            for j, base in enumerate(REGS):
+                n = 256 * band + 16 * i + j
+                other = n ^ 0x108
+                src = f'[{base}{disp:+}]'
+                dst = f'[{base}{edges[band ^ 1]:+}]'
+                rex = 'rex ' if i < 4 and j < 8 else ''
+                yield f':get_{n} movb {reg},{src}', f'get_{n}: movzx {reg},byte ptr {src}'
+                yield f'movb {dst},{reg}', f'{rex}mov {dst},{LOW[i]}'
+                lea = f'lea {reg},get_{other}'
+                gas = f'lea {reg},[rip+get_{other}]'
+                yield f':past_{n} {lea}', f'past_{n}: {gas}'
+                yield f'lea {base},past_{other}', f'lea {base},[rip+past_{other}]'
+                jump = f'{jumps[n % len(jumps)]} get_{other}'
+                yield jump, '{disp32} ' + jump
+                call = f'call past_{other}'
+                yield call, call
+                yield 'ret', 'ret'
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -908,6 +947,8 @@ def outside_seed():
                 yield f'cmovs {reg},{mem}'
                 yield f'shrd {mem},{narrow},{(j + k) % 16}'
                 yield f'bt {mem},{reg}'
+                yield f'rol {size} ptr {mem},cl'
+                yield f'cmovg {reg},{mem}'
                 yield f'xadd {mem},{reg}'
                 yield f'cmpxchg {mem},{narrow}'
                 yield f'bsf {reg},{mem}'
@@ -981,7 +1022,10 @@ def rejected(asm):
                  f'bsf qword ptr [{reg}-128],r10', f'bsr {reg},byte ptr [{reg}+128]',
                  f'xadd byte ptr [{reg}-129],r11', f'cmpxchg r12d,{reg}',
                  f'cmpxchg qword ptr [{reg}+rsp*8],r9', f'xadd [rip+{reg}*4],r11',
-                 f'xadd {reg},qword ptr [r12+127]', f'cmpxchg {reg},[r13-128]']
+                 f'xadd {reg},qword ptr [r12+127]', f'cmpxchg {reg},[r13-128]',
+                 f'rol qword ptr [{reg}-128],dl', f'rol {reg},[r13+128]',
+                 f'cmovg byte ptr [{reg}],r9b', f'cmovg {reg},word ptr [r12+127]',
+                 f'cmovg {reg},[rip+{reg}*4]', f'rol dword ptr [{reg}+rsp*2],cl']
         for value in (-2**31 - 1, 2**31):
             cases.extend([f'mov r9,[{reg}{value:+}]', f'mov [{reg}{value:+}],r9'])
             cases.extend(f'{op} {reg},{value}' for op in (*ALU, 'test'))
@@ -1036,6 +1080,8 @@ def differential(asm):
     assert mirrored == 1310720, mirrored
     nibbles = cross_independent(asm, nibble_displacements())
     assert nibbles == 1310720, nibbles
+    rotated = cross_independent(asm, rotated_displacements())
+    assert rotated == 1310720, rotated
     lanes = cross_independent(asm, move_lanes())
     assert lanes == 48960, lanes
     words = cross_independent(asm, signed_words())
@@ -1074,14 +1120,16 @@ def differential(asm):
     assert stacks == 8192, stacks
     payloads = cross_check(asm, payload_links())
     assert payloads == 5376, payloads
+    accesses = cross_check(asm, byte_access_links())
+    assert accesses == 7168, accesses
     relative = fixups + chains + nested + strided + shifts + arithmetic
     relative += variable + products + quotients + links + comparisons + widths
-    relative += directions + constants + stacks + payloads
+    relative += directions + constants + stacks + payloads + accesses
     unsupported, malformed = rejected(asm)
-    assert (unsupported, malformed) == (39504, 749)
+    assert (unsupported, malformed) == (41424, 791)
     total = len(batch) + 6 + extra + edges + disp8 + sib
     total += alu + extreme + carries + interior + seams + signs + ends + adjacent
-    total += alternating + mirrored + nibbles + lanes + words + immediates
+    total += alternating + mirrored + nibbles + rotated + lanes + words + immediates
     print(f'GNU as: exact seed match, {total} instructions, '
           f'{relative} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
