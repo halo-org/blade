@@ -37,6 +37,7 @@ int slab_free(uint64_t *mask, unsigned page);
 
 struct word_ring { uint64_t data[64]; unsigned head, size; };
 int word_push(struct word_ring *q, uint64_t value);
+uint64_t word_at(const struct word_ring *q, unsigned index);
 int word_pop(struct word_ring *q, uint64_t *value);
 
 struct word_map { uint64_t keys[4096], values[4096], state[4096]; };

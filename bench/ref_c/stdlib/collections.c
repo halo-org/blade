@@ -242,6 +242,11 @@ int word_push(struct word_ring *q, uint64_t value) {
     return 1;
 }
 
+uint64_t word_at(const struct word_ring *q, unsigned index) {
+    check(index < q->size, "queue index");
+    return q->data[(q->head + index) % 64];
+}
+
 int word_pop(struct word_ring *q, uint64_t *value) {
     if (!q->size) return 0;
     *value = q->data[q->head];
