@@ -372,6 +372,40 @@ def string_buckets(vm, directory):
         assert run(image) == ''.join(strings[i] for i in order).encode(), n
 
 
+def escaped_literals(vm, directory):
+    # The source spelling is too long for a short jump in every case.
+    # Choose the jump by decoded length and share only identical payloads.
+    source, image = directory / 'escaped.blade', directory / 'escaped'
+    count = 0
+    for n in (109, 110, 111, 112):
+        for pos in (1, n // 2, n - 2):
+            data = ('Z"\n\\' * (1 + n // 4))[:n]
+            literals = [data[:pos] + ch + data[pos+1:] for ch in ('"', '\n', '\\')]
+            # Repeat each pair before retiring its first member.
+            order = (0, 1, 0, 1, 2, 1, 2)
+            writes = []
+            for i in order:
+                text = literals[i].replace('\\', r'\\').replace('"', r'\"').replace('\n', r'\n')
+                assert len(text) > 127
+                writes.append(f'(let _ (write 1 "{text}"))')
+            source.write_text(f"""(module Escaped (export main) (import)
+                (fn main () u64 (uses stdout) (bounds (stack 512) (steps 4096))
+                  {' '.join(writes)} (return 0)))""")
+            compile_program(vm, [source], image)
+            code = image.read_bytes()
+            assert run(image) == ''.join(literals[i] for i in order).encode()
+            skip = n + 17
+            jump = struct.pack('<Bb', 0xeb, skip) if skip < 128 else struct.pack('<Bi', 0xe9, skip)
+            for text in literals:
+                payload = text.encode() + b'\0'
+                assert code.count(payload) == 1
+                start = code.index(payload)
+                assert code[:start].endswith(jump + struct.pack('<QQ', 0x400000 + start, n))
+                count += 1
+    assert count == 36
+    print(f'boot_escaped_descriptors={count}')
+
+
 def literal_boundaries(vm, directory):
     source, image = directory / 'pages.blade', directory / 'pages'
     lengths = set()
@@ -514,6 +548,7 @@ def main(directory):
     shared_returns(vm, directory)
     crossing_branches(vm, directory)
     string_buckets(vm, directory)
+    escaped_literals(vm, directory)
     literal_boundaries(vm, directory)
     descriptor_splits(vm, directory)
     primitive_names(vm, directory)

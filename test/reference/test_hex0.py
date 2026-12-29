@@ -300,6 +300,28 @@ def verify(exe):
                         timeout=5, status=int(limit < count))
             assert path.read_bytes() == data[:limit], (count, limit)
 
+    # Start inside an existing file. A short write may change exactly the
+    # allowed prefix, never the bytes before it or beyond the clipped end.
+    # Carry the middle byte across two reads in a comment.
+    count = BLOCK + 1
+    data = bytes(range(256)) * (BLOCK // 256) + b'\x97'
+    digits = data.hex().encode()
+    text = digits[:BLOCK-1] + b';' + b'Z' * (BLOCK - 1) + b'\r' + digits[BLOCK-1:]
+    cases = 0
+    for origin in (1, 127, 4095):
+        sentinel = b'\xcc' * (origin + count + 17)
+        for allowed in (0, 1, BLOCK // 2 - 1, BLOCK // 2, BLOCK // 2 + 1, BLOCK, count):
+            limit = origin + allowed
+            path.write_bytes(sentinel)
+            with path.open('r+b') as out:
+                out.seek(origin)
+                checked(exe, data=text, stdout=out, preexec_fn=clip_write,
+                        timeout=5, status=int(allowed < count))
+                assert out.tell() == limit
+            assert path.read_bytes() == sentinel[:origin] + data[:allowed] + sentinel[limit:]
+            cases += 1
+    print(f'hex_clipped_overwrites={cases}')
+
 
 def benchmark(exe, baseline=None):
     expected = bytes(range(256)) * 512
