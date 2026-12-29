@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 438 workloads in both Blade Dev and Release,
+The first command checks 451 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -78,6 +78,7 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [names](names.blade) | DNS name expansion and writing, invalid pointers, short buffers and response matching |
 | [addresses](addresses.blade) | URI references, IP literals, empty components, invalid authorities, query values and path normalization |
 | [prefixes](prefixes.blade) | CIDR syntax and masks, full 256-entry host tables, default routes and longest-prefix matches |
+| [markup](markup.blade) | HTML text and attribute escaping, writer errors, retries, nesting and measurement |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -191,7 +192,7 @@ Each operation builds a fresh index. The checksums cover the insertion
 results, sizes, extremes and a final ordered scan, including zero values
 and keys at both ends of the unsigned range.
 
-The alarm rows schedule 96 timers while moving a virtual clock. Each
+The alarm rows attempt to schedule 96 timers while moving a virtual clock. Each
 step polls one timer and the final drain checks the remaining deadlines
 and tags. Time crosses the 32-bit boundary but saturates at the 64-bit
 limit. The C clock uses the same sorted queue as the queue rows.
@@ -212,6 +213,12 @@ scenario attempts 258 inserts from text, then makes 64 lookups. The C
 reference stores parsed networks in separate IPv4 and IPv6 binary tries
 with a shared 256-route limit. Its node pool fits the shared prefixes
 in these fixtures, not arbitrary sets of 256 routes.
+
+The markup rows compare the status, used and required sizes, nesting depth
+and output bytes. The C writer supports the fixture tags (`span`, `div` and
+`br`) and attributes (`title` and `class`). It stages each write before changing
+the buffer. A failed write can be retried with more space. Measuring uses
+the same validation without writing bytes.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

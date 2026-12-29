@@ -212,5 +212,6 @@ int main(void) {
     bench_names();
     bench_addresses();
     bench_prefixes();
+    bench_markup();
     return fflush(stdout) != 0;
 }
