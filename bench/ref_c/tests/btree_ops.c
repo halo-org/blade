@@ -249,6 +249,26 @@ static void holes(unsigned n, int reverse, unsigned width) {
     finish_trace();
 }
 
+/* Delete every other key, then refill the gaps in descending order.
+   Check all keys at half occupancy and again after rebuilding. */
+static void alternating(unsigned n, unsigned parity) {
+    words = used = 0;
+    root = alloc_node();
+    for (unsigned i = 0; i < n; ++i) command(add, edge(i), 0);
+    for (unsigned i = parity; i < n; i += 2) command(drop, edge(i), edge(i));
+    int height = 0;
+    check(validate(root, 0, UINT64_C(1) << 32, 1, &height) == (n + parity) / 2,
+          "alternating deletes");
+    for (unsigned i = 0; i < n; ++i) command(probe, edge(i), i % 2 == parity ? 0 : edge(i));
+    for (unsigned i = n; i; --i)
+        if ((i - 1) % 2 == parity) command(add, edge(i - 1), 0);
+    height = 0;
+    check(validate(root, 0, UINT64_C(1) << 32, 1, &height) == n, "alternating inserts");
+    for (unsigned i = 0; i < n; ++i) command(probe, edge(i), edge(i));
+    for (unsigned i = 0; i < n; ++i) command(drop, edge(i), edge(i));
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -293,6 +313,10 @@ int main(int argc, char **argv) {
             holes(n, 0, width);
             holes(n, 1, width);
         }
+    }
+    for (unsigned n = max; n <= 2 * max + 1; ++n) {
+        alternating(n, 0);
+        alternating(n, 1);
     }
     finish_cases();
 }

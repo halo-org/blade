@@ -132,6 +132,21 @@ int main(int argc, char **argv) {
             p[6 - j] = p[j + 1] | 128;
         }
     }
+    /* Cross every pair with a separator between the two bytes. Repeat
+       around a different separator with both high bits toggled. */
+    enum { spaced = groups + triples * 16 };
+    _Static_assert(spaced + 4095 + pairs * 16 <= size - block, "spaced pairs");
+    for (unsigned w = 0; w < pairs; ++w) {
+        unsigned char *p = source + align + spaced + w * 16 + w % 8;
+        p[0] = '[';
+        p[1] = w >> 8;
+        p[2] = '\r';
+        p[3] = w & 255;
+        p[4] = p[1] ^ 128;
+        p[5] = '"';
+        p[6] = p[3] ^ 128;
+        p[7] = ']';
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -173,6 +188,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {w % 8, 6};
         feed(range, sizeof range);
         verify(align + groups + w * 16 + range[0], 8);
+    }
+    for (unsigned w = 0; w < pairs; ++w) {
+        uint32_t range[] = {w % 8, 6};
+        feed(range, sizeof range);
+        verify(align + spaced + w * 16 + range[0], 8);
     }
     finish_cases();
 }

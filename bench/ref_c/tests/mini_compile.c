@@ -273,6 +273,25 @@ static void swapped_pair(uint32_t x, uint32_t y) {
     returns((difference ^ product) + product, lines / 10);
 }
 
+/* Give a product two independent consumers before joining the results.
+   Rotate through every ordered pair of distinct non-return registers. */
+static void fork_join(uint32_t x, uint32_t y, uint32_t z) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 10; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 1 + i / 7 % 6) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmov r%u %u\nmul r%u r0\nadd r0 r%u\n"
+                         "xor r%u r%u\nsub r%u r0\nmul r0 r%u\nadd r0 r%u\nret\n",
+                         x, a, y, b, z, a, b, b, a, a, b, a);
+        check(n > 0 && (size_t)n < sizeof source - pos, "fork IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + 2 * 4 + 4 * 3 + 1;
+    }
+    exercise(want);
+    uint64_t product = (uint64_t)x * y, sum = (uint64_t)x + z;
+    returns(sum * (z ^ product) + (product - sum), lines / 10);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -361,5 +380,9 @@ int main(int argc, char **argv) {
     swapped_pair(UINT32_MAX, 1);
     swapped_pair(INT32_MAX, UINT32_C(1) << 31);
     swapped_pair(UINT32_C(1) << 31, INT32_MAX);
+    fork_join(1, 0, UINT32_MAX);
+    fork_join(0, UINT32_MAX, 1);
+    fork_join(UINT32_MAX, UINT32_MAX, UINT32_MAX);
+    fork_join(UINT32_C(1) << 31, INT32_MAX, 65537);
     finish_cases();
 }

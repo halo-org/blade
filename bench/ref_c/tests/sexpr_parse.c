@@ -253,5 +253,21 @@ int main(int argc, char **argv) {
             check(ast[last].end + 1 == ast[empty - 1].end, "string before close");
         }
     }
+    /* Fill the whole suffix with exactly 512 lists. As the enclosing
+       depth changes, old sibling slots become parent links and vice versa. */
+    for (unsigned depth = 0; depth < 16; ++depth) {
+        size_t start = size - 1024;
+        memset(source + start, '(', depth);
+        for (size_t p = start + depth; p < size - depth; p += 2) memcpy(source + p, "()", 2);
+        memset(source + size - depth, ')', depth);
+        exercise(1024);
+        check(used == 512 && ast[depth].first == depth + 1, "dense list count");
+        for (unsigned i = depth + 1; i <= used; ++i) {
+            node n = ast[i];
+            check(!n.first && n.next == (i == used ? 0 : i + 1), "dense siblings");
+            check(n.start == start + depth + 2 * (i - depth - 1) && n.end == n.start + 2,
+                  "empty list spans");
+        }
+    }
     finish_cases();
 }
