@@ -144,5 +144,16 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof starts / sizeof *starts; ++i)
         for (unsigned j = 0; j < sizeof long_lengths / sizeof *long_lengths; ++j)
             message(input + starts[i], long_lengths[j]);
+    /* Cover every start and end alignment for three full blocks and
+       a tail. Keep block boundaries visible even for all-zero tails. */
+    for (unsigned offset = 0; offset < 64; ++offset) {
+        uint8_t *msg = input + offset;
+        memset(msg, 0, 255);
+        for (unsigned b = 0; b < 3; ++b) {
+            msg[64 * b] = (uint8_t)(offset + b + 1);
+            msg[64 * b + 63] = (uint8_t)(255 - b);
+        }
+        for (unsigned tail = 0; tail < 64; ++tail) message(msg, 192 + tail);
+    }
     finish_cases();
 }

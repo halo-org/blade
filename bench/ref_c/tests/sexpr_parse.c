@@ -269,5 +269,24 @@ int main(int argc, char **argv) {
                   "empty list spans");
         }
     }
+    /* After a full-depth descent, pop one level at a time and open
+       a new list with an atom and a string. Reuse each freed slot. */
+    for (unsigned depth = 1; depth <= 16; ++depth) {
+        const char branch[] = ")(a\";\")";
+        size_t start = size - depth * sizeof branch;
+        memset(source + size - 1024, '\n', 1024);
+        memset(source + start, '(', depth);
+        for (unsigned i = 0; i < depth; ++i)
+            memcpy(source + start + depth + i * (sizeof branch - 1), branch, sizeof branch - 1);
+        exercise(1024);
+        check(used == 4 * depth && ast[depth].first == 0, "empty leaf");
+        for (unsigned i = 0; i < depth; ++i) {
+            unsigned list = depth + 1 + 3 * i;
+            check(ast[depth - i].next == list && !ast[list].next, "reopened list");
+            check(ast[list].first == list + 1 && ast[list + 1].next == list + 2 &&
+                  !ast[list + 2].next, "reopened children");
+            check(ast[list + 2].end + 1 == ast[list].end, "reopened string extent");
+        }
+    }
     finish_cases();
 }

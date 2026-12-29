@@ -160,5 +160,12 @@ int main(int argc, char **argv) {
             data[i + 1] = (uint64_t)UINT32_MAX + ((word >> i) & 1);
         compare_range(16);
     }
+    /* At the next, odd partition width vary the center, endpoints and
+       both flanks independently across the unsigned sign boundary. */
+    for (unsigned word = 0; word < 131072; ++word) {
+        for (unsigned i = 0; i < 17; ++i)
+            data[i + 1] = (uint64_t)INT64_MAX + ((word >> i) & 1);
+        compare_range(17);
+    }
     finish_cases();
 }

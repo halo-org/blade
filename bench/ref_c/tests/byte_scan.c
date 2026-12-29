@@ -147,6 +147,19 @@ int main(int argc, char **argv) {
         p[6] = p[3] ^ 128;
         p[7] = ']';
     }
+    /* Pair all four-delimiter runs with their high-bit twins in the
+       opposite order. Center the transition on a 16-byte boundary. */
+    enum { runs4 = spaced + pairs * 16, quads = 16 * 16 * 16 * 16 };
+    _Static_assert(runs4 + 4095 + quads * 32 <= size - block, "four-delimiter runs");
+    for (unsigned w = 0; w < quads; ++w) {
+        unsigned char *p = source + align + runs4 + w * 32 + 11;
+        p[0] = 255;
+        p[9] = 0;
+        for (unsigned j = 0; j < 4; ++j) {
+            p[j + 1] = hits[(w >> (4 * j)) & 15];
+            p[8 - j] = p[j + 1] | 128;
+        }
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -193,6 +206,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {w % 8, 6};
         feed(range, sizeof range);
         verify(align + spaced + w * 16 + range[0], 8);
+    }
+    for (unsigned w = 0; w < quads; ++w) {
+        uint32_t range[] = {11, 8};
+        feed(range, sizeof range);
+        verify(align + runs4 + w * 32 + 11, 10);
     }
     finish_cases();
 }

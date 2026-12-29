@@ -257,6 +257,39 @@ static void triangle(clause *f) {
     }
 }
 
+/* Close a four-variable ring. Each edge can enforce equality,
+   inequality, or an implication in either direction. Encode each
+   forbidden pair twice with opposite guards on the last variable. */
+static void ring(clause *f) {
+    for (int word = 0; word < 256; ++word) {
+        int n = 0;
+        unsigned models = 0;
+        for (int i = 0; i < 4; ++i) {
+            int j = (i + 1) % 4, relation = (word >> (2 * i)) & 3;
+            for (int pair = 0; pair < 4; ++pair) {
+                int a = pair % 2, b = pair / 2;
+                int allowed[] = {a == b, a != b, a <= b, a >= b};
+                if (allowed[relation]) continue;
+                for (int guard = 0; guard < 2; ++guard)
+                    f[n++] = (clause){{2 * i + 1 - a, 2 * j + 1 - b, 2 * (variables - 1) + guard}};
+            }
+        }
+        const unsigned masks[] = {9, 6, 13, 11};
+        for (unsigned m = 0; m < 16; ++m) {
+            int valid = 1;
+            unsigned wrapped = m | ((m & 1) << 4);
+            for (int i = 0; i < 4; ++i)
+                if (!(masks[(word >> (2 * i)) & 3] & (1u << ((wrapped >> i) & 3)))) valid = 0;
+            if (valid) models |= 1u << m;
+        }
+        exercise(f, n, models != 0);
+        if (models) {
+            const int *v = states[0].value;
+            check(models & (1u << (v[0] + 2 * v[1] + 4 * v[2] + 8 * v[3])), "ring witness");
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -304,5 +337,6 @@ int main(int argc, char **argv) {
     intersections(f);
     shared_bit(f);
     triangle(f);
+    ring(f);
     finish_cases();
 }

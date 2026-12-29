@@ -180,5 +180,17 @@ int main(int argc, char **argv) {
         a[middle + 31] = 1 + 3 * 0x1p-23f;
         exercise(sign * (1.5f + 0x1p-21f));
     }
+    /* Half a subnormal ulp rounds to zero. Three halves round up to
+       two ulps, while five halves round down to the same even result. */
+    a[middle + 31] = 0;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        b[count - lanes] = sign * 0.5f;
+        a[count - lanes] = FLT_TRUE_MIN;
+        exercise(0);
+        a[count - lanes] = 3 * FLT_TRUE_MIN;
+        exercise(sign * (2 * FLT_TRUE_MIN));
+        a[count - lanes] = 5 * FLT_TRUE_MIN;
+        exercise(sign * (2 * FLT_TRUE_MIN));
+    }
     finish_cases();
 }
