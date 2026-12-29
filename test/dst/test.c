@@ -2072,6 +2072,21 @@ static bool reconnect(Journal *j, unsigned epoch, const unsigned submit[3],
     return true;
 }
 
+static void check_repairs(const Journal *j, const Trace *t, bool bug)
+{
+    for (unsigned i = 0; i < t->count; ++i) {
+        const Event *got = t->events+i, *want = j->expected+i;
+        CHECK(got->now == want->now);
+        CHECK(got->outcome == want->outcome);
+        CHECK(got->state[0] == want->state[0]);
+        CHECK(got->state[1] == want->state[1]);
+        CHECK(got->state[2] == want->state[2]);
+        CHECK(got->state[3] == want->state[3]);
+        if (i) CHECK(got->state[1] >= t->events[i-1].state[1]);
+        if (!bug) CHECK(got->state[2] <= got->state[1] && got->state[1] <= got->state[0]);
+    }
+}
+
 static void partition_healing(void)
 {
     _Static_assert(STEPS == 4*16, "four rejoin epochs");
@@ -2098,16 +2113,7 @@ static void partition_healing(void)
             Trace t;
             CHECK(run(WAL, bug, &plans[0].s, &t) == (stop ? LOST_PREFIX : HOLDS));
             CHECK(t.count == j->s.count && t.count == (stop ? 16*stop-2 : STEPS));
-            for (unsigned i = 0; i < t.count; ++i) {
-                const Event *got = t.events+i, *want = j->expected+i;
-                CHECK(got->now == want->now);
-                CHECK(got->outcome == want->outcome);
-                CHECK(got->state[0] == want->state[0]);
-                CHECK(got->state[1] == want->state[1]);
-                CHECK(got->state[2] == want->state[2]);
-                CHECK(got->state[3] == want->state[3]);
-                if (!bug) CHECK(got->state[2] <= got->state[1] && got->state[1] <= got->state[0]);
-            }
+            check_repairs(j, &t, bug);
             events += t.count;
         }
         ++cases;
@@ -2117,6 +2123,111 @@ static void partition_healing(void)
     CHECK(stops[3] == 21168 && stops[4] == 25920);
     printf("partition_healing=%u events=%u surviving=%u losses=%u,%u,%u,%u\n",
            cases, events, stops[0], stops[1], stops[2], stops[3], stops[4]);
+}
+
+/* Three different snapshots precede the partition. After a fourth append,
+   only the failed disks still have flights to complete. The rest start a
+   new snapshot. Append again between the two sweeps: pending retries can
+   now start a fifth snapshot but cannot finish it before the crash. */
+static bool repair_sweeps(Journal *j, unsigned epoch, const unsigned *submit,
+                          const unsigned *finish, const unsigned *heal,
+                          unsigned outcomes, unsigned drops, unsigned turns, bool bug)
+{
+    unsigned base = j->end, tag = ((epoch+1) << 28) | (base << 12);
+    unsigned disk[3], saved[3] = {0}, heard[3] = {0}, mode[3];
+    for (unsigned k = 0; k < 3; ++k) {
+        disk[k] = SYNC_A + submit[(k+epoch)%3];
+        mode[k] = outcomes%3;
+        outcomes /= 3;
+        j->tail[++j->end] = tag+k+1;
+        record(j, WRITER, 1, 0, tag+k+1, APPEND);
+        record(j, disk[k], 1, 0, 0, SYNC_START);
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = finish[(i+epoch)%3];
+        if (mode[k] != 2) saved[k] = k+1;
+        if (!mode[k]) heard[k] = k+1;
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[k], 1, mode[k] == 2 ? IO_ERROR : mode[k] ? DROP : 0, 0,
+               mode[k] == 2 ? IO_FAILED : mode[k] ? DROPPED : SYNCED);
+    }
+    j->tail[++j->end] = tag+4;
+    record(j, WRITER, 1, 0, tag+4, APPEND);
+    for (unsigned i = 0; i < turns; ++i) {
+        if (i == 3) {
+            j->tail[++j->end] = tag+5;
+            record(j, WRITER, 1, 0, tag+5, APPEND);
+            continue;
+        }
+        /* Reverse the repair order after the fifth append. At least two
+           ticks have passed since any error, even on the first turn. */
+        unsigned k = heal[i < 3 ? i : 6-i];
+        bool retry = mode[k] == 2;
+        if (retry != (i < 3)) {
+            record(j, disk[k], 1, 0, 0, SYNC_START);
+            continue;
+        }
+        bool lost = drops & (1u << k);
+        saved[k] = retry ? k+1 : 4;
+        if (!lost) heard[k] = retry && bug ? 4 : saved[k];
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[k], 1, lost ? DROP : 0, 0, lost ? DROPPED : SYNCED);
+    }
+    j->end = j->durable;
+    record(j, REBOOT, 1, 0, 0, RECOVER);
+    if (j->ack > j->durable) return false;
+    /* No old completion, timer or unreported write survives repair. */
+    j->ack = j->durable;
+    for (unsigned i = 0; i < 3; ++i)
+        record(j, disk[heal[i]], 1, IO_ERROR | DROP, 0, IDLE);
+    return true;
+}
+
+static void staggered_repairs(void)
+{
+    _Static_assert(3*21 <= STEPS, "three repair cycles");
+    unsigned cases = 0, events = 0, stops[4] = {0};
+    for (unsigned submit = 0; submit < 6; ++submit)
+    for (unsigned finish = 0; finish < 6; ++finish)
+    for (unsigned heal = 0; heal < 6; ++heal)
+    for (unsigned a = 0; a < 27; ++a)
+    for (unsigned b = 0; b < 27; ++b) {
+        /* Require a pending retry in each of the first two epochs. */
+        if ((a%3 != 2 && a/3%3 != 2 && a/9 != 2) ||
+            (b%3 != 2 && b/3%3 != 2 && b/9 != 2)) continue;
+        for (unsigned mask = 0; mask < 8; ++mask) {
+            unsigned failures[] = {a,b,26}, drops[] = {mask,7-mask,0};
+            unsigned cut = (a+2*b+mask)%8;
+            Journal plans[2] = {0};
+            for (unsigned bug = 0; bug < 2; ++bug) {
+                Journal *j = &plans[bug];
+                unsigned stop = 0;
+                for (unsigned i = 0; i < 3; ++i) {
+                    if (!repair_sweeps(j, i, permutations[submit], permutations[finish],
+                                       permutations[heal], failures[i], drops[i],
+                                       i == 2 ? cut : 7, bug)) {
+                        stop = i+1;
+                        break;
+                    }
+                }
+                CHECK(bug || !stop);
+                if (bug) ++stops[stop];
+                Trace t;
+                CHECK(run(WAL, bug, &plans[0].s, &t) == (stop ? LOST_PREFIX : HOLDS));
+                CHECK(t.count == j->s.count);
+                CHECK(t.count == (stop && stop < 3 ? stop*21-3 : 56+cut-(stop ? 3 : 0)));
+                check_repairs(j, &t, bug);
+                events += t.count;
+            }
+            ++cases;
+        }
+    }
+    CHECK(cases == 623808 && events == 65855160 && stops[0] == 95256);
+    CHECK(stops[1] == 123120 && stops[2] == 117072 && stops[3] == 288360);
+    printf("staggered_repairs=%u events=%u surviving=%u losses=%u,%u,%u\n",
+           cases, events, stops[0], stops[1], stops[2], stops[3]);
 }
 
 /* Certificates and cache outcomes after source reads 0 and 2. */
@@ -2377,6 +2488,7 @@ int main(void)
     TEST(renewed_quorums());
     TEST(cascading_handoffs());
     TEST(partition_healing());
+    TEST(staggered_repairs());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
