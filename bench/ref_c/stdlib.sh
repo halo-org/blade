@@ -120,6 +120,8 @@ if ! "$compiler" "$@" -std=c11 -pedantic -Wall -Wextra -Werror -O3 -ffunction-se
     "$src/bench_splitcrc.c" "$src/splitcrc.c" \
     "$src/bench_segments.c" "$src/segments.c" \
     "$src/bench_intersect.c" "$src/intersect.c" \
+    "$src/bench_overlays.c" "$src/overlays.c" \
+    "$src/bench_ballots.c" "$src/ballots.c" \
     "$src/tests.c" -lcrypto -o "$d/gcc"; then
     die 'C reference build failed. Check the C compiler and the OpenSSL development headers and libcrypto.'
 fi
@@ -137,6 +139,7 @@ edges="$edges scalarwalk recode ranks refills duplex requests"
 edges="$edges mapkeys resends"
 edges="$edges drains splitcrc"
 edges="$edges segments intersect"
+edges="$edges overlays ballots"
 
 build_suites() {
     target=$1; shift

@@ -92,6 +92,8 @@ void bench_drains(void);
 void bench_splitcrc(void);
 void bench_segments(void);
 void bench_intersect(void);
+void bench_overlays(void);
+void bench_ballots(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,
