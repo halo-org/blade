@@ -1485,30 +1485,30 @@
     (if (= (head t) 'enum) nil (error "expected enum"))
     (bind-value '$match t)
     (cases (rest3 t) (rest2 x) nil) (set! env saved))))
-; Only an unrecognized statement can be a final expression. Ignore erased
-; forms when testing for a final return.
-(define other-statement (lambda (x prev tail k)
-  (if (assq k erased-statements) prev
-    (if tail (begin (return-value x) 'return)
-      (if (if k (assq (dispatch x (assq k (vector-ref ops (symbol-slot k)))) '((unit) (never))) (= x 'unit))
-        'unit (fail "unused call result" k))))))
-; The four frequent forms account for most statements. Branch on a
-; local symbol before searching the list of remaining handlers.
-(define statement (lambda (x prev tail k)
-  (if (= k 'let) (begin (let-value (car (cdr x)) (car (cdr (cdr x)))) k)
-    (if (= k 'when) (begin (when-arm x pending (branch-on (car (cdr x)) #f)) k)
-      (if (= k 'return) (begin (return-value (car (cdr x))) k)
+; Only an unrecognized statement can be a final expression. Erased
+; forms preserve the return marker of the previous statement.
+(define slow-statement (lambda (x prev tail k handler)
+  (if handler (begin ((cdr handler) x) k)
+    (if (assq k erased-statements) prev
+      (if tail (begin (return-value x) 'return)
+        (if (if k (assq (dispatch x (assq k (vector-ref ops (symbol-slot k)))) '((unit) (never))) (= x 'unit))
+          'unit (fail "unused call result" k)))))))
+; Pass the current form and its head alongside the remaining body.
+; Frequent forms leave k unchanged. Only the final form of the outer
+; body may return implicitly.
+(define statement (lambda (x k xs prev outer)
+  (if (= k 'let) (let-value (car (cdr x)) (car (cdr (cdr x))))
+    (if (= k 'when) (when-arm x pending (branch-on (car (cdr x)) #f))
+      (if (= k 'return) (return-value (car (cdr x)))
         (if (= k 'set!)
           (begin (set! x (cdr x))
-            (assign (car x) (car (cdr x)) (if (symbol? (car x)) (assq (car x) env) #f)) k)
-          (slow-statement x prev tail k (assq k statements))))))))
-(define slow-statement (lambda (x prev tail k handler)
-  (if handler (begin ((cdr handler) x) k) (other-statement x prev tail k))))
+            (assign (car x) (car (cdr x)) (if (symbol? (car x)) (assq (car x) env) #f)))
+          (set! k (slow-statement x prev (if outer (null? xs) #f) k (assq k statements)))))))
+  (if (null? xs) (= k 'return)
+    (statement (car xs) (if (pair? (car xs)) (car (car xs)) #f) (cdr xs) k outer))))
 ; Only block accepts an empty body.
 (define body (lambda (xs prev outer)
-  (if (null? (cdr xs))
-    (= (statement (car xs) prev outer (if (pair? (car xs)) (car (car xs)) #f)) 'return)
-    (body (cdr xs) (statement (car xs) prev #f (if (pair? (car xs)) (car (car xs)) #f)) outer))))
+  (statement (car xs) (if (pair? (car xs)) (car (car xs)) #f) (cdr xs) prev outer)))
 (define restore-env (lambda (saved result) (set! env saved) result))
 (define sequence (lambda (xs)
   (if (null? xs) (error "missing statement")
