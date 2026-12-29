@@ -4,8 +4,9 @@
 #include <stdint.h>
 
 /* Specialize ModRM/SIB and immediate paths for constant operand forms.
-   Clang's normal -O3 inliner leaves the generic encoder in the hot loop. */
-#if defined(__clang__) && defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__)
+   With EVEX forms, both GCC and Clang can leave the generic encoder
+   in the hot loop even at -O3. */
+#if defined(__GNUC__) && defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__)
 #define X_ENCODE static inline __attribute__((always_inline))
 #else
 #define X_ENCODE static inline
@@ -88,8 +89,8 @@ static inline int x_reg(int r, int w) { return (unsigned)r < (w == 8 ? 20u : 16u
 
 /* Opcode descriptor: pp:map:opcode, with VEX pp and m-mmmm values. v=-1
    selects legacy prefixes. A zero register width denotes an opcode extension. */
-X_ENCODE void x_form(XCode *c, unsigned op, int rw, int r, int mw, XRM m,
-                          int v, uint64_t imm, int bytes) {
+X_ENCODE void x_encode(XCode *c, unsigned op, int rw, int r, int mw, XRM m,
+                       int v, uint64_t imm, int bytes, int tuple, int mask) {
     int b = m.base, i = m.index, mem = m.scale != 0, w = rw ? rw : mw;
     if (c->error) return;
     if (!x_reg(r, rw) || (!mem && !x_reg(b, mw)) ||
@@ -104,7 +105,14 @@ X_ENCODE void x_form(XCode *c, unsigned op, int rw, int r, int mw, XRM m,
     if (b >= X_AH) b -= 12;
     unsigned rex = (w == 64) * 8 + (r >= 8) * 4 + (i >= 8) * 2 + (b >= 8);
     unsigned pp = w == 16 ? 1 : (op >> 10) & 3, map = (op >> 8) & 3;
-    if (v < 0) {
+    if (tuple) {
+        /* EVEX.512.W1 subset, registers 0..15. The disp8 unit depends on
+           the memory operand, not on the destination vector length. */
+        x_put(c, 0x62, 1);
+        x_put(c, ((~rex & 7) << 5) | 0x10 | map, 1);
+        x_put(c, 0x84 | ((15 - v) << 3) | pp, 1);
+        x_put(c, 0x48 | mask, 1);
+    } else if (v < 0) {
         if (high && (rex || bare)) { c->error = X_BAD; return; }
         if (pp) x_put(c, pp == 1 ? 0x66 : pp == 2 ? 0xf3 : 0xf2, 1);
         if (rex || bare) x_put(c, 0x40 | rex, 1);
@@ -127,15 +135,23 @@ X_ENCODE void x_form(XCode *c, unsigned op, int rw, int r, int mw, XRM m,
         else x_put(c, m.disp, 4);
     } else {
         int sib = b == X_NONE || (b & 7) == 4 || i != X_NONE;
-        int mod = b == X_NONE || (!m.disp && (b & 7) != 5) ? 0 : x_i8(m.disp) ? 1 : 2;
+        int unit = tuple ? tuple : 1;
+        int small = !(m.disp % unit) && x_i8(m.disp / unit);
+        int mod = b == X_NONE || (!m.disp && (b & 7) != 5) ? 0 : small ? 1 : 2;
         x_put(c, mod * 64 | mid | (sib ? 4 : b & 7), 1);
         if (sib) {
             int ss = m.scale == 8 ? 3 : m.scale == 4 ? 2 : m.scale == 2;
             x_put(c, ss * 64 | (i < 0 ? 4 : i & 7) * 8 | (b < 0 ? 5 : b & 7), 1);
         }
-        if (mod || b == X_NONE) x_put(c, m.disp, mod == 1 ? 1 : 4);
+        if (mod == 1) x_put(c, m.disp / unit, 1);
+        else if (mod || b == X_NONE) x_put(c, m.disp, 4);
     }
     x_put(c, imm, bytes);
+}
+
+X_ENCODE void x_form(XCode *c, unsigned op, int rw, int r, int mw, XRM m,
+                     int v, uint64_t imm, int bytes) {
+    x_encode(c, op, rw, r, mw, m, v, imm, bytes, 0, 0);
 }
 
 enum XAlu { X_ADD, X_OR, X_ADC, X_SBB, X_AND, X_SUB, X_XOR, X_CMP, X_MOV, X_TEST, X_XCHG };
@@ -177,6 +193,13 @@ X_ENCODE void x_shift(XCode *c, int op, int w, XRM m, int count) {
     }
     int base = count == X_CL ? 0xd2 : count == 1 ? 0xd0 : 0xc0;
     x_form(c, base + (w != 8), 0, op, w, m, -1, count, base == 0xc0);
+}
+/* BMI2 shifts use VEX.vvvv for the count register and leave flags alone. */
+X_ENCODE void x_bmi_shift(XCode *c, enum XShift op, int w, int dst, XRM src, int count) {
+    if ((w != 32 && w != 64) || !x_reg(count, w) ||
+        (op != X_SHL && op != X_SHR && op != X_SAR)) { c->error = X_BAD; return; }
+    x_form(c, op == X_SHL ? 0x6f7 : op == X_SHR ? 0xef7 : 0xaf7,
+           w, dst, w, src, count, 0, 0);
 }
 X_ENCODE void x_extend(XCode *c, int sign, int w, int r, int from, XRM m) {
     if (!x_bits(w) || !x_bits(from) || from >= w || (!sign && from == 32)) {
@@ -235,7 +258,8 @@ static inline void x_pushi(XCode *c, int32_t v) {
     x_put(c, v, x_i8(v) ? 1 : 4);
 }
 enum XSimple { X_RET = 0xc3, X_LEAVE = 0xc9, X_SYSCALL = 0x050f, X_NOP = 0x90,
-    X_UD2 = 0x0b0f, X_CLC = 0xf8, X_STC = 0xf9, X_CBW = 0x9866, X_CWDE = 0x98,
+    X_MOVSB = 0xa4f3, X_STOSB = 0xaaf3, X_UD2 = 0x0b0f, X_CLC = 0xf8, X_STC = 0xf9,
+    X_CBW = 0x9866, X_CWDE = 0x98,
     X_CDQE = 0x9848, X_CWD = 0x9966, X_CDQ = 0x99, X_CQO = 0x9948, X_VZEROUPPER = 0x77f8c5 };
 static inline void x_simple(XCode *c, enum XSimple op) {
     x_put(c, op, op > 65535 ? 3 : op > 255 ? 2 : 1);

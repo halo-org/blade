@@ -21,6 +21,17 @@ run_native:
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         vmovdqu initial+144+32*\n(%rip), %ymm\n
     .endr
+    /* Compare the extra state only on AVX512F hosts. Test the gate
+       before restoring guest flags, and after saving them below. */
+    cmpb $0, extended_state(%rip)
+    je 1f
+    .irp n,0,1,2,3,4,5,6,7
+        kmovw initial+660+2*\n(%rip), %k\n
+    .endr
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        vinserti64x4 $1, initial+680+32*\n(%rip), %zmm\n, %zmm\n
+    .endr
+1:
     pushq initial+136(%rip)
     popfq
     .set offset, 0
@@ -52,6 +63,15 @@ snapshot:
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         vmovdqu %ymm\n, actual+144+32*\n(%rip)
     .endr
+    cmpb $0, extended_state(%rip)
+    je 2f
+    .irp n,0,1,2,3,4,5,6,7
+        kmovw %k\n, actual+660+2*\n(%rip)
+    .endr
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        vextracti64x4 $1, %zmm\n, actual+680+32*\n(%rip)
+    .endr
+2:
     stmxcsr actual+656(%rip)
     ldmxcsr host_mxcsr(%rip)
     vzeroupper

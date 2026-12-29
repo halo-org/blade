@@ -36,7 +36,7 @@ enum XVec {
     XV_VPSLLVD = 0x4647, XV_VPSRLVD = 0x4645, XV_VPSRAVD = 0x4646, XV_VPALIGNR = 0x670f,
     XV_VPBROADCASTB = 0x5678, XV_VPBROADCASTW = 0x5679, XV_VPBROADCASTD = 0x5658,
     XV_VPBROADCASTQ = 0x5659, XV_VPERMD = 0x14636, XV_VPERM2I128 = 0x16746,
-    XV_VEXTRACTI128 = 0x17739, XV_VINSERTI128 = 0x16738
+    XV_VEXTRACTI128 = 0x17739, XV_VINSERTI128 = 0x16738, XV_VBROADCASTI128 = 0x1565a
 };
 static inline int x_vl(int vl) { return vl == 0 || vl == 128 || vl == 256; }
 X_ENCODE void x_vec(XCode *c, enum XVec op, int vl, int r, int left, XRM m, unsigned imm) {
@@ -44,6 +44,7 @@ X_ENCODE void x_vec(XCode *c, enum XVec op, int vl, int r, int left, XRM m, unsi
     if (!x_vl(vl) || ((op & XV_VEX) && !vl) || ((op & XV_128) && vl == 256) ||
         ((op & XV_256) && vl != 256) || !x_reg(left, 128) || (two && left) ||
         (!two && !vl && left != r) || imm > ((op & XV_IMM) ? 255u : 0u) ||
+        (op == XV_VBROADCASTI128 && !m.scale) ||
         (m.scale && (op == XV_PMOVMSKB || op == XV_MOVMSKPS || op == XV_MOVMSKPD))) {
         c->error = X_BAD; return;
     }
@@ -61,5 +62,27 @@ X_ENCODE void x_vshift(XCode *c, enum XVec op, int vl, int dst, int src, unsigne
 X_ENCODE void x_movd(XCode *c, int vex, int w, int xmm, XRM gp, int store) {
     if (w != 32 && w != 64) { c->error = X_BAD; return; }
     x_form(c, store ? 0x57e : 0x56e, w, xmm, w, gp, vex ? 0 : -1, 0, 0);
+}
+
+/* The partition loop uses only unmasked loads, unsigned comparisons and
+   masked memory compression. No register destinations above ZMM15. */
+enum XPartition { X_BROADCASTQ = 0x659, X_LOADQ = 0x96f, X_COMPRESSQ = 0x68b };
+X_ENCODE void x_zmem(XCode *c, enum XPartition op, int z, int mask, XRM mem) {
+    if (!mem.scale || (unsigned)mask > 7 || (op != X_COMPRESSQ &&
+        (mask || (op != X_LOADQ && op != X_BROADCASTQ)))) { c->error = X_BAD; return; }
+    x_encode(c, op, 512, z, 512, mem, 0, 0, 0, op == X_LOADQ ? 64 : 8, mask);
+}
+X_ENCODE void x_cmplt_uq(XCode *c, int dst, int mask, int a, int b) {
+    if ((unsigned)dst > 7 || (unsigned)mask > 7 || !x_reg(a, 512)) { c->error = X_BAD; return; }
+    x_encode(c, 0x71e, 512, dst, 512, xr(b), a, 1, 1, 8, mask);
+}
+enum XMask { X_KNOTW = 0x144, X_KXORW = 0x147, X_TO_K = 0x192, X_FROM_K = 0x193 };
+X_ENCODE void x_kword(XCode *c, enum XMask op, int dst, int left, int src) {
+    if ((op != X_KNOTW && op != X_KXORW && op != X_TO_K && op != X_FROM_K) ||
+        (unsigned)left > 7 || (op != X_KXORW && left) ||
+        (op != X_FROM_K && (unsigned)dst > 7) || (op != X_TO_K && (unsigned)src > 7)) {
+        c->error = X_BAD; return;
+    }
+    x_form(c, op, op == X_KXORW ? 256 : 128, dst, 128, xr(src), left, 0, 0);
 }
 #endif

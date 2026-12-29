@@ -57,6 +57,9 @@ static int sample(XCode *c) {
     XLabel l = {0};
     x_imm(c, X_ADD, 64, xs(13, 9, 8, INT32_MIN), INT32_MIN);
     x_vec(c, XV_VPALIGNR, 256, 15, 14, xip(&l, 3), 17);
+    x_zmem(c, X_LOADQ, 15, 0, xs(X_R13, X_R12, 4, -64));
+    x_cmplt_uq(c, 1, 3, 15, 0);
+    x_zmem(c, X_COMPRESSQ, 15, 1, xm(X_R8, 7));
     x_simple(c, X_RET);
     x_bind(c, &l);
     x_bytes(c, "hello", 5);
@@ -96,6 +99,9 @@ static void invalid(void) {
     REJECT(X_RANGE, x_imm(&c, X_MOV, 64, xm(3, 0), INT64_MAX));
     REJECT(X_RANGE, x_imm(&c, X_MOV, 8, xr(3), 256));
     REJECT(X_BAD, x_shift(&c, X_ROR, 32, xr(1), 256));
+    REJECT(X_BAD, x_bmi_shift(&c, X_ROL, 64, 1, xr(2), 0));
+    REJECT(X_BAD, x_bmi_shift(&c, X_SHR, 16, 1, xr(2), 0));
+    REJECT(X_BAD, x_bmi_shift(&c, X_SAR, 32, 1, xr(2), 16));
     REJECT(X_BAD, x_branch(&c, X_CALL, NULL, 1));
     REJECT(X_BAD, x_vec(&c, XV_VPERMD, 128, 1, 2, xr(3), 0));
     REJECT(X_BAD, x_vec(&c, XV_PADDQ, 0, 1, 2, xr(3), 0));
@@ -104,6 +110,19 @@ static void invalid(void) {
     REJECT(X_BAD, x_vec(&c, XV_VPMULLD, 0, 1, 1, xr(2), 0));
     REJECT(X_BAD, x_vshift(&c, XV_PSRLQ, 0, 1, 2, 1));
     REJECT(X_BAD, x_vshift(&c, XV_VPMULLD, 256, 1, 2, 0));
+    REJECT(X_BAD, x_vec(&c, XV_VBROADCASTI128, 256, 1, 0, xr(2), 0));
+    REJECT(X_BAD, x_vec(&c, XV_VBROADCASTI128, 128, 1, 0, xm(1, 0), 0));
+    REJECT(X_BAD, x_kword(&c, X_TO_K, 8, 0, X_R15));
+    REJECT(X_BAD, x_kword(&c, X_FROM_K, X_R15, 0, 8));
+    REJECT(X_BAD, x_kword(&c, X_KNOTW, 1, 1, 0));
+    REJECT(X_BAD, x_kword(&c, X_KXORW, 1, 8, 0));
+    REJECT(X_BAD, x_zmem(&c, X_LOADQ, 1, 1, xm(0, 0)));
+    REJECT(X_BAD, x_zmem(&c, X_COMPRESSQ, 1, 8, xm(0, 0)));
+    REJECT(X_BAD, x_zmem(&c, X_BROADCASTQ, 16, 0, xm(0, 0)));
+    REJECT(X_BAD, x_zmem(&c, X_BROADCASTQ, 1, 0, xr(0)));
+    REJECT(X_BAD, x_cmplt_uq(&c, 1, 8, 0, 1));
+    REJECT(X_BAD, x_cmplt_uq(&c, 1, 2, 16, 1));
+    REJECT(X_BAD, x_cmplt_uq(&c, 8, 1, 0, 1));
 #undef REJECT
 }
 int main(void) {

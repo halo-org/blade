@@ -195,6 +195,89 @@ static void test_extensions(void)
     assert(v[2].d[0] == 3 && !v[2].q[2] && !v[2].q[3]);
 }
 
+static void test_copy_restart(void)
+{
+    reset();
+    r[RDI] = DATA + PAGE - 2;
+    r[RSI] = DATA;
+    r[RCX] = 3;
+    memcpy(data, "abc", 3);
+    CODE(0xf3, 0xa4);
+    assert(x86_step(&x, NULL) == PAGE_FAULT && x.cpu.rip == BASE);
+    assert(r[RCX] == 1 && r[RDI] == DATA + PAGE && r[RSI] == DATA + 2);
+    assert(!memcmp(data + PAGE - 2, "ab", 2));
+    perm[2] = WRITE;
+    assert(x86_step(&x, NULL) == STEP && x.cpu.rip == BASE + 2);
+    assert(!r[RCX] && !memcmp(data + PAGE - 2, "abc", 3));
+    x.cpu.rflags |= 1 << 10;
+    r[RDI] = DATA;
+    r[RCX] = 2;
+    r[RAX] = 0x1fe;
+    CODE(0xf3, 0xaa);
+    assert(x86_step(&x, NULL) == PAGE_FAULT && x.cpu.rip == BASE);
+    assert(r[RCX] == 1 && r[RDI] == DATA - 1 && *data == 0xfe);
+    fault(PAGE_FAULT);
+    r[RCX] = 0;
+    RUN(0xf3, 0xaa);
+    RUN(0xf3, 0xa4);
+    assert(r[RDI] == DATA - 1 && (x.cpu.rflags & (1 << 10)));
+}
+
+static void test_vector_edges(void)
+{
+    reset();
+    Vector *v = x.cpu.ymm;
+    memset(v, 0x5a, sizeof x.cpu.ymm);
+    memset(x.cpu.upper, 0x77, sizeof x.cpu.upper);
+    memset(data + PAGE - 64, 0xab, 64);
+    r[RDI] = DATA + PAGE - 4;
+    RUN(0x66,0x0f,0x6e,0x07); /* Legacy MOVD clears bits 127:32 only. */
+    assert(v[0].d[0] == 0xabababab && !v[0].d[1] && !v[0].q[1] && v[0].b[16] == 0x5a);
+    RUN(0xc5,0xf9,0x6e,0x07);
+    assert(v[0].d[0] == 0xabababab && !v[0].q[2] && !x.cpu.upper[0].q[0]);
+    ++r[RDI];
+    FAULT(PAGE_FAULT, 0x66,0x0f,0x6e,0x07);
+    r[RDI] = DATA + PAGE - 16;
+    RUN(0xc4,0xe2,0x7d,0x5a,0x07);
+    assert(v[0].b[31] == 0xab);
+    ++r[RDI];
+    FAULT(PAGE_FAULT, 0xc4,0xe2,0x7d,0x5a,0x07);
+    r[RDI] = DATA + PAGE - 8;
+    RUN(0x62,0xf2,0xfd,0x48,0x59,0x07);
+    assert(x.cpu.upper[0].b[31] == 0xab);
+    ++r[RDI];
+    FAULT(PAGE_FAULT, 0x62,0xf2,0xfd,0x48,0x59,0x07);
+    r[RDI] = DATA + PAGE - 63;
+    FAULT(PAGE_FAULT, 0x62,0xf1,0xfe,0x48,0x6f,0x0f);
+    r[RDI] = DATA + PAGE;
+    x.cpu.k[1] = 0xff00;
+    RUN(0x62,0xf2,0xfd,0x49,0x8b,0x0f); /* No active lanes. */
+    r[RDI] -= 16;
+    x.cpu.k[1] = 0x81;
+    RUN(0x62,0xf2,0xfd,0x49,0x8b,0x0f);
+    assert(data[PAGE - 16] == 0x5a && data[PAGE - 1] == 0x77);
+    x.cpu.k[1] = 0x83;
+    FAULT(PAGE_FAULT, 0x62,0xf2,0xfd,0x49,0x8b,0x0f);
+
+    /* Shuffle indices never cross a 128-bit lane. Bit 7 zeros a byte,
+       bits 6:4 are ignored. Packed shifts saturate rather than wrapping. */
+    for (unsigned i = 0; i < 32; ++i) v[1].b[i] = 1 + i;
+    for (unsigned count = 0; count < 256; ++count) {
+        memset(&v[2], count, sizeof v[2]);
+        RUN(0xc4,0xe2,0x75,0x00,0xfa);
+        assert(v[7].b[0] == (count < 128 ? 1 + count % 16 : 0));
+        assert(v[7].b[31] == (count < 128 ? 17 + count % 16 : 0));
+        RUN(0xc5,0xcd,0x71,0xd1,count);
+        assert(v[6].w[0] == (count >= 16 ? 0 : 0x201 >> count));
+        v[2].d[0] = UINT32_MAX;
+        RUN(0x66,0x0f,0x72,0xd2,count);
+        assert(v[2].d[0] == (count >= 32 ? 0 : UINT32_MAX >> count));
+    }
+    r[RAX] = 0;
+    RUN(0x0f,0xbc,0xc0);
+    assert(x.defined == ZF && (x.cpu.rflags & ZF));
+}
+
 static int64_t syscall6(uint64_t no, uint64_t a, uint64_t b, uint64_t c,
                         uint64_t d, uint64_t e, uint64_t f)
 {
@@ -275,6 +358,8 @@ int main(void)
     test_faults();
     test_scalar();
     test_extensions();
+    test_copy_restart();
+    test_vector_edges();
     exhaustive_byte_flags();
     test_files();
     test_mapping();
