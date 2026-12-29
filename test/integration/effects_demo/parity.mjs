@@ -1,5 +1,5 @@
 // The stripped gate runs fixed native and simulator vectors. With Node,
-// exercise every byte in every digit position against a separate oracle.
+// exercise every byte in every line position against a separate oracle.
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
@@ -30,18 +30,21 @@ let v8 = 0, parity = 0;
 function check(input, all) {
     const line = Buffer.from(reference(input));
     const code = Number(line[0] === 33);
+    bytes.fill(v8 % 2 ? 0xff : 0x30, p, p + 10);
     input.copy(bytes, p);
+    const before = Buffer.from(bytes.subarray(p, p + 10));
     bytes.fill(0xa5, out - 1, out + 9);
     assert.equal(run(p, input.length, out), code);
     assert.deepEqual(bytes.subarray(out, out + 8), line);
     assert.equal(bytes[out - 1], 0xa5);
     assert.equal(bytes[out + 8], 0xa5);
-    assert.deepEqual(bytes.subarray(p, p + input.length), input);
+    assert.deepEqual(bytes.subarray(p, p + 10), before);
     v8++;
     if (!all) return;
     for (const tier of ['--internal-dev', 'build']) {
         const r = spawnSync(dir + '/cli.' + tier, [], {input});
         assert.equal(r.status, code);
+        assert.equal(r.stderr.length, 0);
         assert.deepEqual(r.stdout, line);
     }
     const n = input.length;
@@ -49,6 +52,7 @@ function check(input, all) {
     [p, n, out, n, out, 8].forEach((v, i) => header.writeUInt32LE(v, 4 * i));
     const r = spawnSync(dir + '/arm', [], {input: Buffer.concat([header, input])});
     assert.equal(r.status, 0);
+    assert.equal(r.stderr.length, 0);
     assert.equal(r.stdout.readUInt32LE(0), code);
     assert.deepEqual(r.stdout.subarray(4), line);
     parity++;
@@ -58,12 +62,21 @@ for (const s of ['', '#0f9', '#abC\n', '#A9b0Fc', '#ffffff\n', '#11223344',
                  '0123', '#zZz', '#a\0b', '#FF0xzz', '#12345g\n', '#fff\r\n']) {
     check(Buffer.from(s), true);
 }
-for (const sample of ['#a0F', '#F0a394']) {
-    for (let i = 1; i < sample.length; i++) {
+for (let n = 0; n <= 9; n++) check(Buffer.from('#fa03c9\n!').subarray(0, n), true);
+for (const sample of ['#a0F', '#F0a394', '#a0F\n', '#F0a394\n']) {
+    for (let i = 0; i < sample.length; i++) {
         for (let b = 0; b < 256; b++) {
             const input = Buffer.from(sample);
             input[i] = b;
             check(input, [0,10,35,47,48,57,58,64,65,70,71,96,97,102,103,255].includes(b));
+        }
+        // A bad terminator takes precedence over decoding. Otherwise the
+        // first bad byte must escape before the second one is observed.
+        for (let j = i + 1; j < sample.length; j++) {
+            const pair = Buffer.from(sample);
+            pair[i] = 0xff;
+            pair[j] = 0;
+            check(pair, true);
         }
     }
 }
@@ -71,12 +84,14 @@ for (const sample of ['#a0F', '#F0a394']) {
 // instance must still accept a line ending exactly at the memory boundary.
 let traps = 0;
 for (const args of [[p, 98305, out], [p, 0, bytes.length - 7], [p, 7, -1],
-                    [p, -1, out], [-1, 1, out], [bytes.length + 1, 0, out]]) {
+                    [p, -1, out], [-1, 1, out], [bytes.length + 1, 0, out],
+                    [bytes.length - 3, 4, out], [bytes.length - 7, 8, out],
+                    [p, 4, bytes.length - 7], [-8, 8, out], [p, 8, -8]]) {
     const before = Buffer.from(bytes);
     assert.throws(() => run(...args), WebAssembly.RuntimeError);
     assert.deepEqual(bytes, before);
     traps++;
-    for (const text of ['#1dF', '#12*', '#aaBBcc', '']) {
+    for (const text of ['#1dF', '#12*', '#aaBBcc', '', '#12f\n', '#aabBcD\n', '*#fF']) {
         const input = Buffer.from(text);
         const line = Buffer.from(reference(input));
         for (const [src, dst] of [[bytes.length - input.length, out], [p, bytes.length - 8]]) {
