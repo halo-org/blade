@@ -431,6 +431,7 @@
         (if
           (or
             (starts file "examples/config_vault/")
+            (starts file "examples/signed_pkg/")
             (starts file "examples/mux_broker/")
             (starts file "examples/job_scheduler/")
             (starts file "examples/policy_router/"))
@@ -910,6 +911,104 @@
 
     (feed s command wire 1)
     (require s (and (== (len s.output) 0) (== (len s.errors) 0)) "vault refusal"))
+
+  (fn pkg-vector ((src (slice u8)) (name (slice u8))) (slice u8)
+    (uses linux (read src name))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let start (find src (args "(fn" name)))
+    (need (< start (len src)) name)
+    (let (mut tail) (Cursor (rest src start)))
+    (let _ (split (ref tail) 34))
+    (hex-bytes (split (ref tail) 34)))
+
+  (fn pkg-denied ((s (ref Launch)) (cmd (slice u8)) (wire (slice u8))) unit
+    (uses linux (write s) (read cmd wire))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (feed s cmd wire 1)
+    (require s (and (== (len s.output) 0) (== (len s.errors) 0)) "package refusal"))
+
+  (fn signed-package ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/signed_pkg/linux.blade")
+    (let core "examples/signed_pkg/logic.blade")
+    (let service "examples/signed_pkg/service.blade")
+    (let replay "examples/signed_pkg/replay.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups replay))
+    (app-audit s native "Pkg" "" 32)
+    (app-audit s memory "Pkg"
+      "Pkg.configure Pkg.newer Pkg.accepts Pkg.commit Utf8.validate-utf8 PkgService.serve PkgService.verify-update PkgReplay.matrix PkgReplay.chain Ed25519.ed25519-sign Ed25519.ed25519-verify Sha512.sha512 Capability.token-issue Capability.token-verify Ct.ct_eq_bytes Trace.trace-record Trace.trace-pop MemHost.mem-in MemHost.mem-out MemHost.mem-ns"
+      32)
+    (let (mut count) (app-budgets s "examples/signed_pkg" entry native memory))
+    (set! count (+ count (tuned-steps s "examples/signed_pkg" entry native memory)))
+    (need (== count 190) "package budget controls")
+    (let build "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+    (reject s (args build (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (store s "@/bad.blade"
+      (changed (load core) "(let (mut value)" "(let _ (argc)) (let (mut value)"))
+    (reject s
+      (args build (changed memory core "@/bad.blade")) 56 "pure: Pkg.version: argc")
+    (let data (load replay))
+    (let setup (pkg-vector data "setup-vector"))
+    (let wire (pkg-vector data "request-vector"))
+    (let receipt (pkg-vector data "response-vector"))
+    (need
+      (and (== (len wire) 692) (== (len setup) 72) (== (len receipt) 72))
+      "package vectors")
+    (let advanced
+      (join (window setup 0 64) (join (window receipt 0 4) (rest setup 68))))
+    (let signature (join (window wire 0 143) (join "!" (rest wire 144))))
+    (let payload (join (window wire 0 144) (join "!" (rest wire 145))))
+    (let token (join (window wire 0 691) "B"))
+    (store s "@/pkg-run" "exec \"$1\" 3<\"$2\"\n")
+    (let cmd "/bin/sh @/pkg-run @/pkg @/policy")
+    (let blocked "/bin/sh @/pkg-run @/blocked @/policy")
+    (let (mut modes) (Cursor "dev build tuned"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/pkg")
+      (store s "@/policy" (window setup 0 71))
+      (pkg-denied s cmd wire)
+      (store s "@/policy" (join setup "x"))
+      (pkg-denied s cmd wire)
+      (store s "@/policy" (join (window setup 32 32) (rest setup 32)))
+      (pkg-denied s cmd wire)
+      (store s "@/policy" setup)
+      (expect s cmd wire receipt)
+      (require s (== (len s.errors) 0) "package stderr")
+      (pkg-denied s cmd "")
+      (pkg-denied s cmd (window wire 0 691))
+      (pkg-denied s cmd (join wire "x"))
+      (pkg-denied s cmd signature)
+      (pkg-denied s cmd payload)
+      (pkg-denied s cmd token)
+      (closed-stream s cmd wire)
+      (blocked-adapter s cc native entry "(read 3 buf)" blocked wire "" "")
+      (blocked-adapter s cc native entry "(read 0 buf)" blocked wire "" "")
+      (blocked-adapter s cc native entry "(write 1 msg)" blocked wire "" "")
+      (store s "@/policy" advanced)
+      (pkg-denied s cmd wire)
+      (validated s cc memory "@/pkg-replay")
+      (quiet s "@/pkg-replay" 0)
+      (replay-fault s cc memory core "commit" "(select ok 1 2)" "(select ok 2 1)")
+      (replay-fault s cc memory core "commit" "(set! policy.floor next)"
+        "(set! policy.floor 65535)")
+      (replay-fault s cc memory service "intact" "(ct_eq_bytes actual digest)"
+        "(ct_eq_bytes digest digest)")
+      (replay-fault s cc memory service "approved" "(window wire 80 64)"
+        "(window wire 81 64)")
+      (replay-fault s cc memory service "granted" "(at target 2) 1" "(at target 2) 2")
+      (set! count (+ count 23)))
+
+    (+ count 5))
 
   (fn config-vault ((s (ref Launch))) u64
     (uses linux (write s))
@@ -2094,6 +2193,8 @@
       "`A`, `DENY`, `B` and `DENY`|last three decisions to standard error|Replay exits silently with status 0")
     (prepare-guide s "config_vault" 3
       "74-byte reply|512 schedules|Replay exits silently with status 0|HMAC-SHA256")
+    (prepare-guide s "signed_pkg" 3
+      "72-byte receipt|960 schedules|Replay exits silently with status 0|Ed25519|SHA-512")
     (prepare-guide s "job_scheduler" 3
       "768 schedules|Replay exits silently with status 0|20-byte report")
     (prepare-guide s "policy_router" 3
@@ -2137,6 +2238,8 @@
       "DNS guide trace")
     (run-guide s "config_vault"
       " 08 03 42 42 42 42 42 42 42 42 42 42 42 42 42 42\n 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42\n 42 42 10 00 00 00 01 00 00 00 97 20 05 f0 a2 e7\n 00 e9 40 9c 59 01 c2 13 78 b3 27 f5 71 8f bb 39\n fe ae 5f 99 dd 10 2d 49 89 f2\n")
+    (run-guide s "signed_pkg"
+      " 00 00 01 00 07 02 10 00 31 57 7e 2e 85 bb 42 b8\n 8b 97 38 43 75 27 d8 2b e8 86 00 bc 23 37 2a 64\n c1 da e8 79 c5 6e 2c b3 94 8c 83 ef 08 34 3f f0\n 12 29 76 9c 1b c2 29 b7 82 57 6b 86 8f aa 42 f7\n ba 5d 60 1d bd f7 1d f1\n")
     (run-guide s "job_scheduler"
       " 04 02 02 05 22 00 01 01 11 00 02 02 33 01 04 02\n 44 02 05 00\n")
     (run-guide s "policy_router"
@@ -2156,7 +2259,7 @@
     (run-guide s "webhook_relay" "ffffffff:2:deploy01\n00010000:1:status42\n")
     (run-guide s "cap_gateway"
       " 00 00 00 04 00 00 00 00 00 00 00 00 04 01 00 00\n 00 00 00 00 01 01 04 00 00 00 01 88 00 00 03 00\n 01 00 00 00 01 6f 6b 0a\n")
-    49)
+    52)
 
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
@@ -2187,6 +2290,7 @@
     (set! checks (+ checks (webhook-relay s)))
     (set! checks (+ checks (mux-broker s)))
     (set! checks (+ checks (config-vault s)))
+    (set! checks (+ checks (signed-package s)))
     (set! checks (+ checks (job-scheduler s)))
     (set! checks (+ checks (policy-router s)))
     (set! checks (+ checks (teaching s) (kv s) (relay s) (dns-filter s)))
