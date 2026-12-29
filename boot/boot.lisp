@@ -992,8 +992,20 @@
 ; AND shares false exits, OR true exits. Pair shared fixups for rel;
 ; patch other short-circuit exits just past the RHS.
 (define merge-exits (lambda (a b shared) (if shared (cons a b) (begin (rel a) b))))
+; Walk each chain in source order. Collect the exits in the same
+; left-associated pairs as a binary fold, without allocating syntax per
+; operand. Check the fold limit before lowering even the first operand.
+(define check-depth (lambda (xs fuel)
+  (if (null? xs) nil
+    (if (= fuel 0) (error "fold too deep") (check-depth (cdr xs) (- fuel 1))))))
+(define branch-list (lambda (exits xs yes skip)
+  (if (null? (cdr xs))
+    (if (= yes 'value) (logical (car xs) skip exits)
+      (merge-exits exits (branch-on (car xs) yes) (= yes skip)))
+    (branch-list (cons exits (branch-on (car xs) skip)) (cdr xs) yes skip))))
 (define short-circuit (lambda (x yes skip)
-  (merge-exits (branch-on (car (cdr x)) skip) (branch-on (car (cdr (cdr x))) yes) (= yes skip))))
+  (if (null? (cdr (cdr (cdr x)))) nil (check-depth (cdr (cdr (cdr x))) 255))
+  (branch-list (branch-on (car (cdr x)) skip) (cdr (cdr x)) yes skip)))
 ; Branch directly without materializing the SETcc value.
 (define jcc (lambda (yes cc)
   (jump (if yes (car (cdr cc)) (car (cdr (cdr cc)))) 6)))
@@ -1037,18 +1049,17 @@
   (if (pair? x)
     (if (= (car x) 'not)
       (if (null? (cdr (cdr x))) (branch-on (car (cdr x)) (not yes)) (fail "bad not arity" x))
-      (if (assq (car x) '((and) (or))) (short-circuit (fold-form x) yes (= (car x) 'or))
+      (if (assq (car x) '((and) (or))) (short-circuit x yes (= (car x) 'or))
         (jcc yes (condition x (assq (car x) comparisons)))))
     (begin (if (symbol? x) (test-name x (assq x env)) (test (expr x)))
       (jump (if yes 0x850f 0x840f) 6)))))
 ; In value position materialize only the selected result. The short
 ; circuit skips the RHS entirely, including any side effects.
 (define logical (lambda (x skip end)
-  (expr (car (cdr (cdr x)))) (cast 'bool)
+  (expr x) (cast 'bool)
   (le (if skip 0x04eb 0x02eb) 2) ; skip xor eax,eax and optional mov al,1
   (rel end) (literal (if skip 1 0)) (set! bool-end pc) 'bool))
-(define logic (lambda (x skip) (logical x skip (branch-on (car (cdr x)) skip))))
-(install '(and or) (lambda (x) (logic (fold-form x) (= (car x) 'or))))
+(install '(and or) (lambda (x) (short-circuit x 'value (= (car x) 'or))))
 
 ; Stack ABI: source-order pushes; aggregate results use a final hidden
 ; caller-owned destination. Callees may recurse or reference later modules.
