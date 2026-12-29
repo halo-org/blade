@@ -423,6 +423,16 @@
     (let command (args "build/blade_rel build --nonfunc" inputs))
     (execute s (args "build/blade_rel cost" files) 0)
     (let peaks (snapshot s.output))
+    (let ca-logic (same file "examples/cert_authority/logic.blade"))
+    (let ca-service (same file "examples/cert_authority/service.blade"))
+    (let (mut native-inputs) inputs)
+    (let (mut native-peaks) peaks)
+    (when (or ca-logic ca-service)
+      (let native
+        (lookup "test/runner/project.groups" "examples/cert_authority/linux.blade"))
+      (set! native-inputs (changed native file "@/short.blade"))
+      (execute s (args "build/blade_rel cost" native) 0)
+      (set! native-peaks (snapshot s.output)))
     (let (mut cuts) (type u64 0))
     (for i 0 (len src.nodes)
       (when (== (at src.nodes i kind) Tok.Fn)
@@ -430,6 +440,7 @@
         (price s src i inputs "steps" true)
         (if
           (or
+            (starts file "examples/cert_authority/")
             (starts file "examples/config_vault/")
             (starts file "examples/signed_pkg/")
             (starts file "examples/escrow_ledger/")
@@ -439,7 +450,11 @@
             (starts file "examples/job_scheduler/")
             (starts file "examples/policy_router/"))
           (body
-            (profile-stack s src i inputs peaks))
+            (let native-stack
+              (or ca-logic (and ca-service (same (spelling src (+ i 1)) "serve"))))
+            (profile-stack s src i
+              (select native-stack native-inputs inputs)
+              (select native-stack native-peaks peaks)))
           (body
             (price s src i inputs "stack" false)
             (compact-cut s peaks src i command)
@@ -1140,6 +1155,106 @@
       (replay-fault s cc memory core "clear" "(at out i) 0" "(at out i) 1")
       (replay-fault s cc memory service "receive" "(== room 1)" "(== room 0)")
       (set! count (+ count 12)))
+
+    (+ count 5))
+
+  (fn cert-inputs
+    ((s (ref Launch))
+      (cmd (slice u8))
+      (policy (slice u8))
+      (wire (slice u8))
+      (receipt (slice u8))) u64
+    (uses linux (write s) (read cmd policy wire receipt))
+    (bounds (stack 524288) (heap 268435456) (steps 18446744073709551615))
+
+    (let anchor "@/anchor")
+    (let setup (mmap (len policy)))
+    (let _ (append setup 0 policy))
+    (for i 0 (len policy)
+      (store s anchor (window policy 0 i))
+      (denied-frame s cmd wire)
+      (set! (at setup i) (^ (at policy i) 128))
+      (store s anchor setup)
+      (denied-frame s cmd wire)
+      (set! (at setup i) (at policy i)))
+
+    (store s anchor (join policy "x"))
+    (denied-frame s cmd wire)
+    (store s anchor policy)
+    (let copy (mmap (len wire)))
+    (let _ (append copy 0 wire))
+    (for j 0 (len wire)
+      (denied-frame s cmd (window wire 0 j))
+      (set! (at copy j) (^ (at wire j) 1))
+      (denied-frame s cmd copy)
+      (set! (at copy j) (at wire j)))
+
+    (denied-frame s cmd (join wire "x"))
+    (compare-fed s cmd 0 wire receipt)
+    (closed-stream s cmd wire)
+    (+ 4 (* 2 (+ (len policy) (len wire)))))
+
+  (fn certificate-authority ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/cert_authority/linux.blade")
+    (let core "examples/cert_authority/logic.blade")
+    (let service "examples/cert_authority/service.blade")
+    (let replay "examples/cert_authority/replay.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups replay))
+    (app-audit s native "Authority" "" 41)
+    (app-audit s memory "Authority"
+      "Authority.issue Authority.issue-list Authority.verify-path Authority.signed-path Authority.path-policy AuthorityService.serve AuthorityReplay.matrix AuthorityReplay.transcript AuthorityReplay.signed-denials AuthorityReplay.refusal Sha256.digest Ed25519.ed25519-sign Ed25519.ed25519-verify Ct.ct_eq_bytes MemHost.mem-in MemHost.mem-out"
+      43)
+    (let (mut count) (app-budgets s "examples/cert_authority" entry native memory))
+    (set! count (+ count (tuned-steps s "examples/cert_authority" entry native memory)))
+    (need (== count 335) "Authority budget controls")
+    (let build "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+    (reject s (args build (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (store s "@/bad.blade"
+      (changed (load core) "(let (mut zero)" "(let _ (argc)) (let (mut zero)"))
+    (reject s
+      (args build (changed memory core "@/bad.blade")) 56
+      "pure: Authority.key-present: argc")
+    (let data (load replay))
+    (let policy (app-vector data "policy-vector"))
+    (let wire (app-vector data "chain-vector"))
+    (let receipt (app-vector data "receipt-vector"))
+    (need
+      (and (== (len policy) 84) (== (len wire) 392) (== (len receipt) 64))
+      "Authority vectors")
+    (store s "@/cert-run" "exec \"$1\" 3<\"$2\"\n")
+    (let cmd "/bin/sh @/cert-run @/cert @/anchor")
+    (let blocked "/bin/sh @/cert-run @/blocked @/anchor")
+    (let (mut modes) (Cursor "dev build tuned"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/cert")
+      (set! count (+ count (cert-inputs s cmd policy wire receipt)))
+      (blocked-adapter s cc native entry "(read 3 buf)" blocked wire "" "")
+      (blocked-adapter s cc native entry "(read 0 buf)" blocked wire "" "")
+      (blocked-adapter s cc native entry "(write 1 msg)" blocked wire "" "")
+      (validated s cc memory "@/cert-replay")
+      (quiet s "@/cert-replay" 0)
+      (replay-fault s cc memory core "delegated" "(< (read-word child 24)"
+        "(<= (read-word child 24)")
+      (replay-fault s cc memory core "valid-list" "(>= (read-word list 12) floor)"
+        "(> (read-word list 12) floor)")
+      (replay-fault s cc memory core "revoked" "(== serial" "(!= serial")
+      (replay-fault s cc memory core "within" "(<= (read-word child 20)"
+        "(>= (read-word child 20)")
+      (replay-fault s cc memory core "authentic" "(window record 64 64)"
+        "(window record 63 64)")
+      (replay-fault s cc memory core "receipt" "CAP1" "CAP2")
+      (replay-fault s cc memory service "serve" "(receive setup true)"
+        "(receive setup false)")
+      (set! count (+ count 11)))
 
     (+ count 5))
 
@@ -2552,6 +2667,8 @@
       "72-byte receipt|960 schedules|Replay exits silently with status 0|Ed25519|SHA-512")
     (prepare-guide s "escrow_ledger" 3
       "104-byte reply|640 schedules|Replay exits silently with status 0|Ed25519|SHA-256")
+    (prepare-guide s "cert_authority" 3
+      "64-byte receipt|512 schedules|Replay exits silently with status 0|Ed25519|SHA-256")
     (prepare-guide s "lease_lock" 3
       "171-byte reply|640 schedules|Replay exits silently with status 0|Ed25519|SHA-256")
     (prepare-guide s "merkle_log" 3
@@ -2602,6 +2719,7 @@
     (run-guide s "signed_pkg"
       " 00 00 01 00 07 02 10 00 31 57 7e 2e 85 bb 42 b8\n 8b 97 38 43 75 27 d8 2b e8 86 00 bc 23 37 2a 64\n c1 da e8 79 c5 6e 2c b3 94 8c 83 ef 08 34 3f f0\n 12 29 76 9c 1b c2 29 b7 82 57 6b 86 8f aa 42 f7\n ba 5d 60 1d bd f7 1d f1\n")
     (run-guide s "escrow_ledger" " 32 00 00 00 50 00 00 00 02 00 00 00\n")
+    (run-guide s "cert_authority" " 43 41 50 31 28 00 00 00 68 00 00 00 01 00 00 00\n")
     (run-guide s "lease_lock" " 01 00 00 00 65 00 00 00 01 00 00 00 01 00 00 00\n")
     (run-guide s "merkle_log" " 4d 4c 47 31 07 00 01 00 00 00 00 00 00\n")
     (run-guide s "job_scheduler"
@@ -2623,7 +2741,7 @@
     (run-guide s "webhook_relay" "ffffffff:2:deploy01\n00010000:1:status42\n")
     (run-guide s "cap_gateway"
       " 00 00 00 04 00 00 00 00 00 00 00 00 04 01 00 00\n 00 00 00 00 01 01 04 00 00 00 01 88 00 00 03 00\n 01 00 00 00 01 6f 6b 0a\n")
-    61)
+    64)
 
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
@@ -2656,6 +2774,7 @@
     (set! checks (+ checks (config-vault s)))
     (set! checks (+ checks (signed-package s)))
     (set! checks (+ checks (escrow-ledger s)))
+    (set! checks (+ checks (certificate-authority s)))
     (set! checks (+ checks (lease-lock s)))
     (set! checks (+ checks (merkle-log s)))
     (set! checks (+ checks (job-scheduler s)))
