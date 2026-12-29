@@ -299,8 +299,8 @@ console.log(JSON.stringify({payloadCases, payloadTraps, payloadRejections,
     boxBytes: box.bytes, packetBytes: packet.bytes}));
 
 let windowCases = 0, windowTraps = 0, windowRejections = 0;
-function probeWindows(name, limit, exe) {
-    const {host, run, memory, bytes} = portable(fixture(name + '.blade'), name, true);
+function probeWindows(name, limit, exe, source = fixture(name + '.blade')) {
+    const {host, run, memory, bytes} = portable(source, name, true);
     assert(bytes <= limit, name + ' grew');
     const heap = Buffer.from(memory.buffer);
     return (input, n, capacity, output, answer, status = 67) => {
@@ -1527,4 +1527,173 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     assert.deepEqual([returns, divides, remainders, faults], [768, 512, 768, 8]);
     console.log(JSON.stringify({reduce_returns: returns, reduce_early_traps: divides,
         reduce_late_traps: remainders, reduce_faults: faults}));
+
+    // Check the store that seeds a reduction as well as its final value.
+    // Vary the operand, address or bound, and check cancellation of a
+    // shared XOR against short signed immediates and a wide literal.
+    const seeded = [
+        ['plus', 195, 0, 3, '+', 'seed', 0],
+        ['minus', 195, 0, 4, '-', 'seed', 0],
+        ['one', 195, 0, 1, '-', 'seed', 0],
+        ['long', 197, 0, 130, '+', 'seed', 0],
+        ['wrap', 209, 0xfffffffb, 0xffffffff, '-', 'seed', 0],
+        ['empty', 234, 1, 1, '+', 'seed', 0],
+        ['operand', 209, 0, 3, '+', 'choice', 0],
+        ['address', 209, 0, 3, '-', 'seed', 1],
+        ['dynamic', 225, 0, 3, '+', 'seed', 0],
+        ['mutate', 200, 0, 3, '+', 'seed', 0],
+        ['backedge', 220, 0, 3, '+', 'seed', 0],
+        ['wide', 201, 0, 3, '+', 'seed', 0],
+    ];
+    let checks = 0, before = 0, after = 0;
+    for (const [suffix, limit, first, end, op, term, slot] of seeded) {
+        const name = 'seeded-' + suffix;
+        const file = join(dir, name + '.blade');
+        const bits = suffix === 'wide' ? 0x80000001 : suffix === 'minus' ? 0xffffffc0 : 63;
+        const init = suffix === 'dynamic'
+            ? `(let index (& choice 1))
+    (set! (at dst 0) choice)
+    (set! (at dst index) seed)`
+            : '(set! (at dst 0) seed)';
+        // A loop-carried write follows the XOR in source order but can
+        // still change its left operand on the next iteration.
+        const use = suffix === 'backedge'
+            ? `(let (mut value) (type u32))
+    (for i 0 2
+      (set! value (^ seed mask))
+      (set! seed (+ seed n)))`
+            : (suffix === 'mutate' ? '(set! seed (+ seed n))\n    ' : '') + '(let value (^ seed mask))';
+        writeFileSync(file, `(module Steps
+  (export run)
+  (import)
+  (linear-memory)
+  (fn biased ((x u32)) u32
+    (bounds (stack 128) (steps 256))
+    (return (^ x 0x80000000)))
+  (fn pick ((x u32) (y u32)) u32
+    (bounds (stack 256) (steps 1024))
+    (when (< (biased x) (biased y)) (return (- x y)))
+    (return (+ x y)))
+  (fn run ((src (slice u32)) (n u32) (dst (mut-slice u32))) u32
+    (uses (read src) (write dst))
+    (bounds (stack 1024) (steps 8192))
+    (let choice (at src 1))
+    (let (mut seed) (type u32 (pick (/ (at src 0) n) choice)))
+    (let mask (^ seed ${bits}))
+    (set! (at dst 1) choice)
+    ${init}
+    (for i ${first} ${end}
+      (set! (at dst ${slot}) (${op} (at dst ${slot}) ${term})))
+    (let (mut sum) (type u32 (+ (at dst 0) n)))
+    (for i 0 3
+      (set! sum (- sum (+ choice (u32 i)))))
+    (set! (at dst 1) (+ (+ sum mask) (at dst 1)))
+    ${use}
+    (return (% (^ value (^ (at dst 0) (at dst 1))) (at src 2)))))`);
+        const exe = join(dir, name + '-x64');
+        emit(compiler, ['build', '--nonfunc', file, driver], exe);
+        execFileSync(compiler, ['verify', exe]);
+        const {host, run, memory, bytes} = portable(file, name, false, true);
+        execFileSync(validator, [join(dir, name + '.wasm')]);
+        assert(bytes <= limit, name + ': reduction or redundant local survived');
+        const heap = Buffer.from(memory.buffer);
+        const p = 13, out = heap.length - 8;
+        for (const word of edges) for (const choice of [0, 1, 0x80000000, 0xffffffff]) {
+            for (const n of [0, 1, 0x7fffffff, 0xffffffff]) for (const d of [0, 31]) {
+                const input = wire(word, choice, d);
+                heap.fill(0xa5);
+                input.copy(heap, p);
+                const snapshot = Buffer.from(heap);
+                const x = n ? Math.floor(word / n) : 0;
+                const seed = ((x | 0) < (choice | 0) ? x - choice : x + choice) >>> 0;
+                const result = [choice, choice];
+                result[suffix === 'dynamic' ? choice & 1 : 0] = seed;
+                const increment = term === 'seed' ? seed : choice;
+                for (let i = first; i < end; ++i) {
+                    result[slot] = (result[slot] + (op === '+' ? increment : -increment)) >>> 0;
+                }
+                let sum = (result[0] + n) >>> 0;
+                for (let i = 0; i < 3; ++i) sum = (sum - choice - i) >>> 0;
+                const mask = seed ^ bits;
+                const changed = suffix === 'mutate' || suffix === 'backedge';
+                const value = (changed ? seed + n : seed) ^ mask;
+                result[1] = (result[1] + sum + mask) >>> 0;
+                if (n) wire(...result).copy(snapshot, out);
+                const trap = !n || !d;
+                const answer = trap ? undefined : ((value ^ result[0] ^ result[1]) >>> 0) % d;
+                const expected = trap ? Buffer.alloc(0) : wire(answer, ...result);
+                compare(exe, wire(word, choice, d, n), expected, trap ? 255 : 0);
+                compare(host, Buffer.concat([wire(p, n, out, input.length, out, 8), input]),
+                    expected, trap ? 65 : 0);
+                if (trap) {
+                    assert.throws(() => run(p, n, out), WebAssembly.RuntimeError);
+                    if (n) ++after; else ++before;
+                } else {
+                    assert.equal(run(p, n, out) >>> 0, answer);
+                    ++checks;
+                }
+                assert.deepEqual(heap, snapshot, name + ': reduction side effects');
+            }
+        }
+    }
+    assert.deepEqual([checks, before, after], [1152, 768, 1152]);
+    console.log(JSON.stringify({seeded_returns: checks, seeded_early: before, seeded_late: after}));
+}
+
+// Nested returned views must preserve their narrowed bounds. A bad input
+// span precedes both stores, while a bad output index follows the first.
+{
+    const prior = windowCases, traps = windowTraps;
+    for (const [op, offset, combine] of [
+        ['+', 0, (x, y) => x + y], ['-', 3, (x, y) => x - y],
+        ['^', 7, (x, y) => x ^ y], ['*', 14, Math.imul],
+    ]) {
+        const name = 'nested-span-' + offset;
+        const file = join(dir, name + '.blade');
+        writeFileSync(file, `(module ReturnedWindows
+  (export run)
+  (import)
+  (checked-slices)
+  (fn pair ((src (slice u32)) (pos u32)) (slice u32)
+    (uses (read src))
+    (bounds (stack 256) (steps 1024))
+    (return (window src pos 2)))
+  (fn target ((dst (mut-slice u32))) (mut-slice u32)
+    (uses (write dst))
+    (bounds (stack 256) (steps 1024))
+    (return (window dst 0 2)))
+  (fn run ((src (slice u32)) (dst (mut-slice u32))) u32
+    (uses (read src) (write dst))
+    (bounds (stack 2048) (steps 65536))
+    (let left (pair (window src 4 16) (at src 0)))
+    (let right (target (window dst ${offset} ${16 - offset})))
+    (let x (at left 0))
+    (let y (at left 1))
+    (set! (at right 0) (${op} x y))
+    (set! (at right (at src 1)) (${op} y x))
+    (return (+ (at right 0) (at right 1)))))`);
+        const exe = join(dir, name + '-x64');
+        emit(compiler, ['build', '--nonfunc', file, fixture('native/returned_windows_main.blade')], exe);
+        execFileSync(compiler, ['verify', exe]);
+        const probe = probeWindows(name, 512, exe, file);
+        execFileSync(validator, [join(dir, name + '.wasm')]);
+        for (const x of edges) for (const y of [0, 1, 0x80000000, 0xffffffff]) {
+            for (const start of [0, 1, 14, 0xffffffff]) for (const index of [1, 2]) {
+                const input = wire(start, index, 0, 0, ...lanes);
+                const output = Buffer.alloc(64);
+                let answer;
+                if (start <= 14) {
+                    wire(x, y).copy(input, 16 + 4 * start);
+                    wire(combine(x, y)).copy(output, 4 * offset);
+                    if (index === 1) {
+                        wire(combine(y, x)).copy(output, 4 * (offset + 1));
+                        answer = (combine(x, y) + combine(y, x)) >>> 0;
+                    }
+                }
+                probe(input, 20, 16, output, answer);
+            }
+        }
+    }
+    assert.deepEqual([windowCases - prior, windowTraps - traps], [384, 640]);
+    console.log(JSON.stringify({span_returns: windowCases - prior, span_faults: windowTraps - traps}));
 }
