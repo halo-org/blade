@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,809 workloads in both Blade Dev and Release,
+The first command checks 1,841 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -165,6 +165,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [lineitems](lineitems.blade) | Tab-separated quantities and signed prices, credits and invoice totals beyond 32 bits |
 | [sweepends](sweepends.blade) | Peak interval overlap, time at the peak, covered ticks and contiguous busy periods |
 | [livekeys](livekeys.blade) | Sliding key frequencies, final-copy eviction and peak distinct counts |
+| [bytestuff](bytestuff.blade) | Zero-free framing with adjacent zero bytes, trailing empty blocks and 253-byte runs |
+| [pathstack](pathstack.blade) | Path normalization with mixed literal and escaped parents, current directories and unreserved bytes |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -673,6 +675,18 @@ uses a ring for arrival order and deletes a map entry only when the
 last copy leaves. C indexes a frequency array by key. Each of the 96
 updates contributes the new key, its multiplicity and the number of
 distinct keys to the checksum.
+
+The binary frame replaces each zero with the length of the next run
+plus one. An initial length byte describes the first run. A run fits
+in one code because the input has at most 253 bytes. Blade copies
+whole runs. C decodes with a countdown. Both check the recovered
+buffer and fold the encoded and decoded bytes into the checksum.
+
+The path starts at `/root` and ends with `/end`. Each new letter is followed
+by a parent, a current directory or an escaped tilde. A parent can be
+literal or partially escaped. Blade normalizes the whole path. C stores
+output offsets on a stack and restores the last one on a parent. The
+checksum covers both the original path and the normalized path.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

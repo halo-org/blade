@@ -299,5 +299,7 @@ int main(void) {
     bench_lineitems();
     bench_sweepends();
     bench_livekeys();
+    bench_bytestuff();
+    bench_pathstack();
     return fflush(stdout) != 0;
 }

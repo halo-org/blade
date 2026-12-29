@@ -74,6 +74,8 @@
 #include "lineitems.h"
 #include "sweepends.h"
 #include "livekeys.h"
+#include "bytestuff.h"
+#include "pathstack.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1246,6 +1248,20 @@ static void livekeys_cases(void) {
           "repeated keys survive a window shift");
 }
 
+static void bytestuff_cases(void) {
+    check(bytestuff_sample(1, 0, 15, 1) == UINT64_C(0xcee96a88880a8041),
+          "adjacent delimiters produce unit codes");
+    check(bytestuff_sample(1, 1, 253, 256) == UINT64_C(0xd1f93f978a46803b),
+          "longest block without a zero");
+}
+
+static void pathstack_cases(void) {
+    check(pathstack_sample(1, 0, 3, 1) == UINT64_C(0x398bfc61d3af3de9),
+          "each new name cancels with a parent");
+    check(pathstack_sample(1, 63, 29, 11) == UINT64_C(0xe1d70f9d73832a0f),
+          "retained names and escapes between parents");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1337,4 +1353,6 @@ void test_kernels(void) {
     lineitems_cases();
     sweepends_cases();
     livekeys_cases();
+    bytestuff_cases();
+    pathstack_cases();
 }
