@@ -263,5 +263,7 @@ int main(void) {
     bench_muxfaults();
     bench_encpads();
     bench_widekeys();
+    bench_treeupdates();
+    bench_deadlines();
     return fflush(stdout) != 0;
 }
