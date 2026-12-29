@@ -573,6 +573,53 @@ static void encoded(const char *path, size_t table) {
 #undef DAMAGE
 #undef EDGE
 
+/* The root's declared budget covers the earlier bootstrap profile too.
+   Tighten only the test image to the observed peak, then try one byte
+   less. The other rows have a lower bound from the prologue alone. */
+static unsigned profiles, measured_rows, shortened_rows;
+static void profile_contracts(const char *path, size_t table, const Native *out, int compiler) {
+    const char *base = strrchr(path,'/');
+    base = base ? base+1 : path;
+    if (!compiler && strncmp(base,"tier-",5) && strncmp(base,"opt-",4) &&
+        strncmp(base,"bench-",6)) return;
+    ++profiles;
+    size_t root = table+16*out->entry;
+    uint64_t limit = le(file+root+8,8);
+    check(out->peak <= limit,base);
+    if (compiler) check(out->peak <= 266136 && limit <= 300168,"compiler stack");
+    replace(NULL,root+8,8,out->peak);
+    char name[96];
+    unsigned before = rejected;
+    for (unsigned i = 0; i < out->frames; ++i) {
+        if (compiler && i != out->entry) continue;
+        size_t row = table+16*i, start = le(file+row,4);
+        uint64_t required = i == out->entry ? out->peak : frame_minimum(table,start,base);
+        check(required >= 16 && required <= le(file+row+8,8),base);
+        snprintf(name,sizeof name,"%s-short-row-%u",base,i);
+        replace(name,row+8,8,required-1);
+        ++measured_rows;
+        if (compiler || i == 0) continue;
+        /* Shrink this frame from both ends without changing the total
+           extent or breaking the ordering of the frame starts. The last
+           row ends at the fixed entry shim and has no movable successor. */
+        if (i+1 == out->frames) continue;
+        size_t next = le(file+row+16,4);
+        check(start+2 < next,base);
+        uint8_t saved[20];
+        memcpy(saved,file+row,sizeof saved);
+        for (unsigned b = 0; b < 4; ++b) {
+            file[row+b] = (start+1) >> (8*b);
+            file[row+16+b] = (next-1) >> (8*b);
+        }
+        snprintf(name,sizeof name,"%s-shrink-row-%u",base,i);
+        control(name);
+        memcpy(file+row,saved,sizeof saved);
+        ++shortened_rows;
+    }
+    check(rejected-before == (compiler ? 1 : 2*out->frames-2),base);
+    control(NULL);
+}
+
 static void compiler(size_t table) {
     /* The E9 displacement ends exactly where the first frame row begins. */
     replace("shim-middle",table-4,4,le(file+table-4,4)+1);
@@ -831,6 +878,7 @@ int main(int argc, char **argv) {
         check(out.frames && out.compact && out.peak,argv[i]);
         if (i <= 3) check(out.frames > 1000 && out.instructions > 100000,"full compiler");
         size_t table = n-16-16*out.frames;
+        profile_contracts(argv[i],table,&out,i <= 3);
         if (i == 2) compiler(table);
         if (i == 4) compact(table,out.peak);
         encoded(argv[i],table);
@@ -847,7 +895,9 @@ int main(int argc, char **argv) {
     check(exercised == 16,"missing native instruction controls");
     check(rejected >= 3000+incomplete,"native structural coverage");
     check(incomplete >= 1000 && rejected >= 4500,"native short reads");
-    check(tier_images == 6 && tier_prefixes >= 6*120,"tiered short reads");
+    check(tier_images == 15 && tier_prefixes >= 15*120,"tiered short reads");
+    check(profiles == 33 && measured_rows >= 500 && shortened_rows >= 440,"profile coverage");
+    printf("stack_profiles=%u stack_rows=%u frame_pairs=%u%c",profiles,measured_rows,shortened_rows,10);
     printf("tier_images=%u tier_prefixes=%u\n",tier_images,tier_prefixes);
     printf("native_short_reads=%u\n",incomplete);
     printf("native_images=%d native_frames=%u native_ops=%u native_compact=%u native_rejected=%u%c",

@@ -1661,6 +1661,166 @@ static void early_cache_reads(void)
            cases, events, cases-deficit[0], masked);
 }
 
+/* Four crashes, each after a partial fan-out of the same four offsets.
+   Change the payload on every reuse. A post-repair poll must see no
+   pending retry, even for a disk that failed immediately before reboot. */
+static void overwrite_epoch(Journal *j, unsigned epoch, const unsigned *disk,
+                            const unsigned *order, unsigned mode, unsigned retry, bool bug)
+{
+    const unsigned failures[] = {OOM, IO_ERROR, DROP | OOM | IO_ERROR};
+    const enum Outcome refused[] = {NO_MEMORY, IO_FAILED, DROPPED};
+    unsigned base = j->end, saved[3] = {0}, heard[3] = {0};
+    unsigned actor[3];
+    for (unsigned i = 0; i < 3; ++i) actor[i] = SYNC_A + disk[(i+epoch)%3];
+    j->ack = base;
+    record(j, actor[0], 1, IO_ERROR, 0, IDLE);
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned value = (epoch << 30) | (base << 8) | (i+1);
+        j->tail[++j->end] = value;
+        record(j, WRITER, 1, 0, value, APPEND);
+        if (i == 3) break;
+        record(j, actor[i], 1, 0, 0, SYNC_START);
+        if (retry & (1u << i)) record(j, actor[i], 1, IO_ERROR | DROP, 0, IO_FAILED);
+        else record(j, WRITER, 1, failures[i], ~value, refused[i]);
+        if (i == 2) {
+            if (retry & 4) record(j, actor[i], 1, DROP, 0, BACKOFF);
+            else record(j, WRITER, 1, OOM | IO_ERROR, ~value, NO_MEMORY);
+        }
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = order[(i+epoch)%3], fault = mode%3;
+        mode /= 3;
+        if (fault != 2) saved[k] = k+1;
+        if (!fault) heard[k] = bug && (retry & (1u << k)) ? 4 : k+1;
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, actor[k], i+1, fault == 2 ? IO_ERROR : fault ? DROP : 0, 0,
+               fault == 2 ? IO_FAILED : fault ? DROPPED : SYNCED);
+    }
+    j->end = j->durable;
+    record(j, REBOOT, 1, 0, 0, RECOVER);
+}
+
+static void crash_windows(void)
+{
+    _Static_assert(STEPS == 4*16, "four crash windows");
+    unsigned cases = 0, events = 0, stops[5] = {0};
+    for (unsigned submit = 0; submit < 6; ++submit)
+    for (unsigned finish = 0; finish < 6; ++finish)
+    for (unsigned a = 0; a < 27; ++a)
+    for (unsigned b = 0; b < 27; ++b)
+    for (unsigned mask = 0; mask < 8; ++mask) {
+        /* Reflect each completion from success to failure or vice versa
+           two crashes later. A dropped notification stays dropped. */
+        unsigned modes[] = {a, b, 26-a, 26-b};
+        unsigned swap = ((mask << 1) | (mask >> 2)) & 7;
+        unsigned retries[] = {mask, swap, mask^7, swap^7};
+        Journal plans[2] = {0};
+        for (unsigned bug = 0; bug < 2; ++bug) {
+            Journal *j = &plans[bug];
+            unsigned stop = 0;
+            for (unsigned e = 0; e < 4; ++e) {
+                overwrite_epoch(j, e, permutations[submit], permutations[finish],
+                                modes[e], retries[e], bug);
+                if (j->ack > j->durable) { stop = e+1; break; }
+            }
+            CHECK(bug || !stop);
+            if (bug) ++stops[stop];
+            Trace t;
+            /* Run the full input in both modes. Loss stops the event
+               stream at the first offending recovery, not one turn later. */
+            CHECK(run(WAL, bug, &plans[0].s, &t) == (stop ? LOST_PREFIX : HOLDS));
+            CHECK(t.count == (stop ? 16*stop : STEPS) && t.count == j->s.count);
+            for (unsigned i = 0; i < t.count; ++i)
+                CHECK(!memcmp(t.events+i, j->expected+i, sizeof(Event)));
+            events += t.count;
+        }
+        ++cases;
+    }
+    /* Count first loss by comparing the second longest reported and
+       saved suffixes. The disk names do not affect the outcome. */
+    CHECK(cases == 209952 && events == 24444288 && stops[0] == 115200);
+    CHECK(stops[1] == 27216 && stops[2] == 22824 && stops[3] == 24552 && stops[4] == 20160);
+    printf("crash_windows=%u events=%u surviving=%u losses=%u,%u,%u,%u\n",
+           cases, events, stops[0], stops[1], stops[2], stops[3], stops[4]);
+}
+
+/* After a parent tries to publish, probe the root while the write is
+   either complete or still waiting to retry. A failed write keeps the
+   verified cost private. A stale hit bypasses the write entirely, so
+   exactly the same probe can start the linker's backoff in that run. */
+static void link_during_write(void)
+{
+    _Static_assert(STEPS >= 2+2*6+3*5+3*5+6, "link/write races");
+    unsigned cases = 0, masked = 0, events = 0, deficit[4] = {0};
+    for (unsigned lookup = 0; lookup < 6; ++lookup)
+    for (unsigned publish = 0; publish < 6; ++publish)
+    for (unsigned reads = 0; reads < 32; ++reads)
+    for (unsigned writes = 0; writes < 8; ++writes)
+    for (unsigned probes = 0; probes < 8; ++probes) {
+        CachePlan plans[2] = {0};
+        for (unsigned bug = 0; bug < 2; ++bug) {
+            CachePlan *p = &plans[bug];
+            bool a = bug && (reads & 1), b = bug && (reads & 2);
+            cache_step(p, 1, 0, CACHE_HIT, 7, 0);
+            cache_step(p, 3, 0, CACHE_HIT, 13, 0);
+            lookup_publish(p, 0, reads & 1, a, 3-a, false, true);
+            lookup_publish(p, 2, reads & 2, b, 11-b, false, true);
+            bool hit[] = {bug && (reads & 4), !b || (reads & 8), bug && (reads & 16)};
+            unsigned cost[] = {15-(a || hit[0]), 23+hit[1], 28-(b || hit[2])};
+            unsigned visible = 0;
+            for (unsigned i = 0; i < 3; ++i) {
+                unsigned j = permutations[lookup][i], id = j+4;
+                bool retry = reads & (4u << j);
+                cache_step(p, id, retry ? IO_ERROR : DROP, retry ? IO_FAILED : DROPPED, 0, 0);
+                cache_step(p, id, DROP, retry ? BACKOFF : DROPPED, 0, 0);
+                cache_step(p, id, 0, hit[j] ? CACHE_HIT : CACHE_MISS, hit[j] ? cost[j] : 0, 0);
+                after_lookup(p, id, hit[j], cost[j], OOM, NO_MEMORY);
+                after_lookup(p, id, hit[j], cost[j], 0, VERIFY);
+                visible += hit[j];
+            }
+            bool retried = false;
+            for (unsigned i = 0; i < 3; ++i) {
+                unsigned j = permutations[publish][i], id = j+4, bit = 1u << j;
+                bool failed = (writes & bit) && !hit[j];
+                after_lookup(p, id, hit[j], cost[j], writes & bit ? IO_ERROR | DROP : 0,
+                             failed ? IO_FAILED : PUBLISH);
+                if (!failed && !hit[j]) ++visible;
+                unsigned cert = failed ? 0 : cost[j], pending = hit[j] ? 0 : cost[j];
+                cache_step(p, id, 0, failed ? BACKOFF : IDLE, cert, pending);
+                bool ready = start_lookup(p, 7, probes & bit ? 128 : 0);
+                CHECK(ready == (visible == 3));
+                if (ready && (probes & bit)) retried = true;
+                cache_step(p, id, DROP, failed ? DROPPED : IDLE, cert, pending);
+                cache_step(p, id, 0, failed ? PUBLISH : IDLE, cost[j], pending);
+                visible += failed;
+            }
+            unsigned fresh = 9+cost[0]+cost[1]+cost[2];
+            bool reuse = fresh == 76 || (bug && retried);
+            unsigned root = reuse ? 76 : fresh;
+            lookup_publish(p, 7, false, reuse, root, true, true);
+            CHECK(root >= 73 && root <= 76 && (bug || root == 76));
+            Trace t;
+            CHECK(run(CACHE, bug, &p->s, &t) == (root == 76 ? HOLDS : STALE_PROOF));
+            CHECK(t.count == p->s.count && p->done == 255);
+            for (unsigned i = 0; i < t.count; ++i)
+                CHECK(!memcmp(t.events+i, p->expected+i, sizeof(Event)));
+            events += t.count;
+            if (bug) ++deficit[76-root];
+            masked += reuse && fresh != 76;
+        }
+        CHECK(!memcmp(&plans[0].s, &plans[1].s, sizeof(Schedule)));
+        ++cases;
+    }
+    /* A probe can mask a bad link iff its read fails at or after the
+       last publication required by the three parent lookups. */
+    CHECK(cases == 73728 && events == 7225344 && masked == 38304);
+    CHECK(deficit[0] == 42912 && deficit[1] == 11376);
+    CHECK(deficit[2] == 11376 && deficit[3] == 8064);
+    printf("write_races=%u events=%u masked=%u deficits=%u,%u,%u,%u\n",
+           cases, events, masked, deficit[0], deficit[1], deficit[2], deficit[3]);
+}
+
 static void regression(enum Workload w)
 {
     Schedule s;
@@ -1747,6 +1907,7 @@ int main(void)
     TEST(abandoned_pair());
     TEST(split_reports());
     TEST(last_turn_recovery());
+    TEST(crash_windows());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
@@ -1754,6 +1915,7 @@ int main(void)
     TEST(retry_fanout());
     TEST(independent_sources());
     TEST(early_cache_reads());
+    TEST(link_during_write());
     TEST(regression(WAL));
     TEST(regression(CACHE));
     TEST(corpus());
