@@ -214,5 +214,6 @@ int main(void) {
     bench_prefixes();
     bench_markup();
     bench_pages();
+    bench_atoms();
     return fflush(stdout) != 0;
 }

@@ -26,6 +26,7 @@
 #include "addresses.h"
 #include "prefixes.h"
 #include "markup.h"
+#include "atoms.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -787,6 +788,24 @@ static void pages_cases(void) {
           "logical page index across wrap");
 }
 
+static void atoms_cases(void) {
+    const char *text = "(;x\nword)";
+    struct node_span span;
+    size_t p = 0, depth = 0;
+    check(read_node(text, 9, 1, &p, &depth, &span) == node_open &&
+          span.depth == 0 && depth == 1, "open list");
+    check(read_node(text, 9, 1, &p, &depth, &span) == node_word &&
+          span.depth == 1 && span.begin == 4 && span.end == 8, "word after comment");
+    check(read_node(text, 9, 1, &p, &depth, &span) == node_close &&
+          span.depth == 0 && !depth, "close list");
+    p = 0;
+    check(read_node("(", 1, 0, &p, &depth, &span) == node_limit && !p, "depth cap");
+    check(read_node(")", 1, 1, &p, &depth, &span) == node_extra && !p, "extra close");
+    const char escaped[] = {34, 92, 'v'};
+    check(read_node(escaped, 3, 1, &p, &depth, &span) == node_escape && p == 2,
+          "invalid escape position");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -829,4 +848,5 @@ void test_kernels(void) {
     prefixes_cases();
     markup_cases();
     pages_cases();
+    atoms_cases();
 }
