@@ -571,6 +571,34 @@ static void bridge(clause *f) {
     }
 }
 
+/* Two lookup tables share the same two input bits. Constrain their
+   conjunction with opposite guards on input zero, so all clauses
+   stay ternary. The intersection of the tables is a direct oracle. */
+static void conjunction(clause *f) {
+    for (int a = 0; a < 16; ++a) {
+        for (int b = 0; b < 16; ++b) {
+            for (int want = 0; want < 2; ++want) {
+                int n = 0;
+                for (int pair = 0; pair < 4; ++pair) {
+                    f[n++] = forbid(pair + 4 * (1 - ((a >> pair) & 1)), 2);
+                    f[n++] = forbid(pair + 4 * (1 - ((b >> pair) & 1)), 3);
+                    if ((pair == 3) == want) continue;
+                    for (int guard = 0; guard < 2; ++guard)
+                        f[n++] = (clause){{5 - (pair & 1), 7 - (pair >> 1), guard}};
+                }
+                int possible = want ? (a & b) != 0 : (a & b) != 15;
+                exercise(f, n, possible);
+                if (possible) {
+                    const int *v = states[0].value;
+                    int pair = v[0] + 2 * v[1];
+                    check(v[2] == ((a >> pair) & 1) && v[3] == ((b >> pair) & 1) &&
+                          (v[2] & v[3]) == want, "table conjunction");
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -629,5 +657,6 @@ int main(int argc, char **argv) {
     spokes(f);
     edge_rows(f);
     bridge(f);
+    conjunction(f);
     finish_cases();
 }

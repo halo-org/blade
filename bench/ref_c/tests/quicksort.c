@@ -311,5 +311,21 @@ int main(int argc, char **argv) {
         }
         compare_range(41);
     }
+    /* C samples the two endpoints and the middle, so its pivot is
+       fixed. The Blade quarter samples are a mirrored pair. Choose
+       zero, one or two high keys per pair, giving every ternary word
+       a different multiset and varying the pivot on either side. */
+    for (unsigned word = 0; word < 177147; ++word) {
+        unsigned digits = word;
+        data[1] = 0;
+        data[13] = pivot;
+        data[25] = UINT64_MAX;
+        for (unsigned i = 2; i <= 12; ++i, digits /= 3) {
+            unsigned high_count = digits % 3;
+            data[i] = high_count ? pivot + i : pivot - i;
+            data[26 - i] = high_count == 2 ? pivot + i : pivot - i;
+        }
+        compare_range(25);
+    }
     finish_cases();
 }

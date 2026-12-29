@@ -321,5 +321,21 @@ int main(int argc, char **argv) {
         a[middle + i] = -sign * 0x1p-24f;
         exercise(sign * 0x1p-24f);
     }
+    /* The last three lanes perform a half-ulp addition followed by
+       cancellation. An odd mantissa rounds up; an even one rounds
+       down. Keep the small residual in lane zero until the fold. */
+    memset(a, 0, prefix * sizeof *a);
+    memset(a + middle, 0, 128 * sizeof *a);
+    memset(a + count - suffix, 0, suffix * sizeof *a);
+    b[0] = b[lanes - 3] = b[middle + lanes - 2] = b[count - 1] = 1;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        a[0] = sign * 4.0f;
+        a[middle + lanes - 2] = (float)sign;
+        for (int odd = 0; odd < 2; ++odd) {
+            a[lanes - 3] = sign * (0x1p24f + 2 * odd);
+            a[count - 1] = -a[lanes - 3];
+            exercise(sign * (4.0f + 2 * odd));
+        }
+    }
     finish_cases();
 }
