@@ -259,5 +259,7 @@ int main(void) {
     bench_streamio();
     bench_labelcase();
     bench_linkports();
+    bench_debits();
+    bench_muxfaults();
     return fflush(stdout) != 0;
 }
