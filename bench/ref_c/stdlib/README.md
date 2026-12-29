@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 535 workloads in both Blade Dev and Release,
+The first command checks 566 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -85,6 +85,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [derivations](derivations.blade) | HKDF-SHA256 extract and expand across padding, block, context and output limits |
 | [emission](emission.blade) | JSON array writes, fractional and exponent forms, invalid numbers, escaping and short buffer retries |
 | [ports](ports.blade) | Local Mux sends, short frames, exhausted credit, ping, pong, half-close and reset |
+| [hostdata](hostdata.blade) | Path terminators, clipped prefix copies, all-or-nothing argument copies and log formatting |
+| [cborout](cborout.blade) | Preferred integer widths, byte strings, ASCII text and output retries after short writes |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
