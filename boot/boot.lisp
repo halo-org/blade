@@ -174,7 +174,7 @@
 (define chain (lambda (b) (if (pair? b) b nil)))
 (define fetch (lambda (table key)
   (set! table (vector-ref table (symbol-slot key)))
-  (if (pair? table) (assq key table) #f)))
+  (if (= table 0) #f (assq key table))))
 (define insert-at (lambda (table key value i)
   (vector-set! table i (cons (cons key value) (chain (vector-ref table i))))))
 (define insert (lambda (table key value) (insert-at table key value (symbol-slot key))))
@@ -293,7 +293,7 @@
 ; Keep imported items alongside private declarations. Projection slots
 ; record the exact misses, so only cache successful bindings here.
 (define cached-name (lambda (key b)
-  (if (if (pair? b) (set! b (assq key b)) #f) (cdr b)
+  (if (if (= b 0) #f (set! b (assq key b))) (cdr b)
     (begin (set! b (find-import key (fetch public key)))
       (if b (insert-at (car active) key b (% (symbol-slot key) private-slots)) nil) b))))
 (define find-name (lambda (key)
@@ -642,7 +642,12 @@
     (local-field value off (checked-field t (lookup (car (cdr (cdr x))) (fields t)) x))
     (field-at x value (slot #t t off) (third x)))))
 
+; Unlike private indexes, the single operator table can start with
+; empty lists. Each dispatch can probe the bucket directly with assq.
 (define ops (vector 1024))
+(define clear-ops-table (lambda (i)
+  (if (< i 0) nil (begin (vector-set! ops i nil) (clear-ops-table (- i 1))))))
+(clear-ops-table 1023)
 (define install (lambda (keys f) (each (lambda (key) (insert ops key f)) keys)))
 ; A sequence is unpacked into RAX=base and RDX=element count.
 (define unpack (lambda (t)
@@ -714,7 +719,7 @@
 (define indexed-place (lambda (x value)
   (select-indexed x value (index-from-place (car (cdr x)) (car (cdr (cdr x)))
     (index-operand (car (cdr (cdr x))))))))
-; Each slot records (symbol module tag base member . field).
+; Each split slot holds zero or (symbol module tag base member . field).
 ; Tag is initially unknown (#f), then field, enum or a small immediate.
 ; Field holds at most one (record-type field-type . offset).
 ; The module marks an exact miss, not merely a spelling match. Address
@@ -736,7 +741,7 @@
 ; so probe only the base in that case. Still match the full spelling
 ; and look up the base anew in the current scope.
 (define field-address (lambda (x p)
-  (if (if (pair? p) (= x (car p)) #f)
+  (if (if (= p 0) #f (= x (car p)))
     (begin (set! p (cdr (cdr p))) (member-address p (assq (car (cdr p)) env)))
     (local-address x (assq x env)))))
 (define local-address (lambda (x b)
@@ -822,14 +827,14 @@
   ; A word target needs only enum extraction, never a narrowing cast.
   (if (= t 'u64)
     (begin
-      (set! x (if (pair? x) (dispatch x (vector-ref ops (symbol-slot (car x))))
+      (set! x (if (pair? x) (dispatch x (assq (car x) (vector-ref ops (symbol-slot (car x)))))
         (if (symbol? x) (identifier x t (assq x env))
           (if (number? x) (literal x) (string-value x)))))
       (if (if (pair? x) (= (car x) 'enum) #f) (load (third x)) nil) t)
     (if (if (if (pair? t) (= (car t) 'array) #f)
           (assq (head x) '((array) (values) (zeros) (zeros32))) #f)
       (array-init t x (cleared (width t)))
-      (if (pair? x) (convert t (dispatch x (vector-ref ops (symbol-slot (car x)))))
+      (if (pair? x) (convert t (dispatch x (assq (car x) (vector-ref ops (symbol-slot (car x))))))
         (if (symbol? x) (convert t (identifier x t (assq x env)))
           (if (if (number? x) (small-int t x) #f) (begin (literal x) t) (convert t (expr x)))))))))
 ; Keep the array temporary out of the common typed expression path.
@@ -962,7 +967,7 @@
   (if (if emit #f (= (bytes-ref s 0) 64)) (wide (wide-value s))
     (resolve-projection x t emit s (find-name x)))))
 (define named-value (lambda (x t emit p)
-  (if (if (pair? p) (= (car p) x) #f)
+  (if (if (= p 0) #f (= (car p) x))
     (if (= active (car (cdr p)))
       (begin (set! p (cdr (cdr p))) (projection p t emit (assq (car (cdr p)) env)))
       (resolve-projection x t emit p (find-name x)))
@@ -1034,7 +1039,7 @@
   (if cc
     (begin (set! cc (condition x cc))
       (jump (if yes (car (cdr cc)) (car (cdr (cdr cc)))) 6))
-    (branch-test yes (dispatch x (vector-ref ops (symbol-slot (car x))))))))
+    (branch-test yes (dispatch x (assq (car x) (vector-ref ops (symbol-slot (car x)))))))))
 ; Compare frame scalars in place. The sign-extended imm8 has the
 ; same value for either signedness, so the left type still selects CC.
 (define frame-condition (lambda (op t off b)
@@ -1276,16 +1281,16 @@
 (install '(ror32 rol32) (lambda (x)
   (expr (second x)) (byte 0x50) (spilled (third x)) (le 0xd358c189 4)
   (byte (if (= (car x) 'ror32) 0xc8 0xc0)) 'u32))
-; Check primitive handlers before private names. Most other applications
+; The caller passes the exact primitive binding. Most other applications
 ; hit a known signature. Resolve them here and reserve the import walk
 ; for misses. The name must match even when the bucket is occupied.
 (define dispatch (lambda (x p)
-  (if (if (pair? p) (set! p (assq (car x) p)) #f) ((cdr p) x)
+  (if p ((cdr p) x)
     (begin
       (set! p (vector-ref (car active)
         (if compact-tables (% (symbol-slot (car x)) private-slots) (symbol-slot (car x)))))
       (set! p (if (if (pair? p) (set! p (assq (car x) p)) #f) (cdr p)
-        (cached-name (car x) #f)))
+        (cached-name (car x) 0)))
       (if (if p (number? (car (cdr p))) #f)
         (begin
           (push-args (car (cdr (cdr (cdr p)))) (cdr x) #f)
@@ -1299,7 +1304,7 @@
           (if (= x 'bool) (set! bool-end pc) nil) x)
         (construct-value x p))))))
 (define expr (lambda (x)
-  (if (pair? x) (dispatch x (vector-ref ops (symbol-slot (car x))))
+  (if (pair? x) (dispatch x (assq (car x) (vector-ref ops (symbol-slot (car x)))))
     (if (symbol? x) (identifier x #f (assq x env))
       (if (number? x) (literal x) (string-value x))))))
 
@@ -1328,7 +1333,7 @@
       (canonical (car (cdr v))) (cdr (cdr v)))
     (if (= key '_) (expr v)
       (bind-value (if (= (if (pair? key) (car key) key) 'mut) (car (cdr key)) key)
-        (if (pair? v) (dispatch v (vector-ref ops (symbol-slot (car v)))) (expr v)))))))
+        (if (pair? v) (dispatch v (assq (car v) (vector-ref ops (symbol-slot (car v))))) (expr v)))))))
 (install '(handle) no-effects) (stmt 'escape no-effects)
 (define increment? (lambda (k x)
   ; A longer sum must still evaluate the remaining operands.
@@ -1482,7 +1487,7 @@
 (define other-statement (lambda (x prev tail k)
   (if (assq k erased-statements) prev
     (if tail (begin (return-value x) 'return)
-      (if (if k (assq (dispatch x (vector-ref ops (symbol-slot k))) '((unit) (never))) (= x 'unit))
+      (if (if k (assq (dispatch x (assq k (vector-ref ops (symbol-slot k)))) '((unit) (never))) (= x 'unit))
         'unit (fail "unused call result" k))))))
 ; The four frequent forms account for most statements. Branch on a
 ; local symbol before searching the list of remaining handlers.
