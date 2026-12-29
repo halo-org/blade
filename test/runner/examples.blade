@@ -443,6 +443,7 @@
             (starts file "examples/cert_authority/")
             (starts file "examples/time_authority/")
             (starts file "examples/secret_keeper/")
+            (starts file "examples/chunk_sync/")
             (starts file "examples/quorum_sign/")
             (starts file "examples/config_vault/")
             (starts file "examples/signed_pkg/")
@@ -1442,6 +1443,76 @@
       (replay-fault s cc memory service "self-check" "(chacha20-xor key 1"
         "(chacha20-xor key 2")
       (set! count (+ count 30)))
+
+    (+ count 6))
+
+  (fn chunk-sync ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/chunk_sync/linux.blade")
+    (let core "examples/chunk_sync/logic.blade")
+    (let replay "examples/chunk_sync/replay.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups replay))
+    (app-audit s native "ChunkSync" "" 27)
+    (app-audit s memory "ChunkSync"
+      "ChunkSync.manifest ChunkSync.frame ChunkSync.advances ChunkSync.expand ChunkSync.assemble ChunkSync.resume ChunkSyncService.serve ChunkSyncReplay.limits ChunkSyncReplay.session ChunkSyncReplay.schedule ChunkSyncReplay.tamper Ed25519.ed25519-verify Sha256.digest Compress.compress-block Compress.decompress-block MemHost.mem-in MemHost.mem-out"
+      27)
+    (let (mut count) (app-budgets s "examples/chunk_sync" entry native memory))
+    (set! count (+ count (tuned-steps s "examples/chunk_sync" entry native memory)))
+    (need (== count 180) "ChunkSync budget controls")
+    (need
+      (== (prefix-lines (load "test/runner/guards.cases") "examples/chunk_sync/") 43)
+      "ChunkSync proof controls")
+    (let build "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+    (reject s (args build (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (store s "@/bad.blade"
+      (changed (load core) "(let (mut plain)" "(let _ (argc)) (let (mut plain)"))
+    (reject s
+      (args build (changed memory core "@/bad.blade")) 56
+      "pure: ChunkSync.expand: argc")
+    (let data (load replay))
+    (let anchor (app-vector data "anchor-vector"))
+    (let resume-policy
+      (join (window anchor 0 104) (join (hex-bytes "01") (rest anchor 105))))
+    (let full (app-vector data "full-vector"))
+    (let receipt (app-vector data "receipt-vector"))
+    (let partial (app-vector data "partial-vector"))
+    (let checkpoint (app-vector data "checkpoint-vector"))
+    (let resume (app-vector data "resume-vector"))
+    (need
+      (and
+        (== (len anchor) 131)
+        (== (len full) 333)
+        (== (len receipt) 81)
+        (== (len partial) 294)
+        (== (len checkpoint) 47)
+        (== (len resume) 364)) "ChunkSync vectors")
+    (store s "@/chunk-run" "exec \"$1\" 3<\"$2\"\n")
+    (let cmd "/bin/sh @/chunk-run @/chunks @/anchor")
+    (let blocked "/bin/sh @/chunk-run @/blocked @/anchor")
+    (let (mut modes) (Cursor "dev build tuned"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/chunks")
+      (set! count (+ count (anchored-inputs s cmd anchor full receipt)))
+      (set! count (+ count (anchored-inputs s cmd anchor partial checkpoint)))
+      (set! count (+ count (anchored-inputs s cmd resume-policy resume receipt)))
+      (denied-frame s cmd partial)
+      (blocked-adapter s cc native entry "(read 3 buf)" blocked resume "" "")
+      (blocked-adapter s cc native entry "(read 0 buf)" blocked resume "" "")
+      (blocked-adapter s cc native entry "(write 1 msg)" blocked resume "" "")
+      (validated s cc memory "@/chunks-replay")
+      (quiet s "@/chunks-replay" 0)
+      (replay-fault s cc memory core "manifest" "(return Signature)" "(return Format)")
+      (replay-fault s cc memory core "frame" "(return Order)" "(return Format)")
+      (replay-fault s cc memory core "assemble" "(return Root)" "(return Binding)")
+      (set! count (+ count 8)))
 
     (+ count 6))
 
@@ -2939,6 +3010,8 @@
       "128-byte receipt|512 schedules|Replay exits silently with status 0|Ed25519|SHA-256")
     (prepare-guide s "secret_keeper" 3
       "160-byte receipt|768 schedules|Replay exits silently with status 0|HKDF-SHA256|ChaCha20-Poly1305")
+    (prepare-guide s "chunk_sync" 3
+      "81-byte receipt|512 schedules|Replay exits silently with status 0|Ed25519|SHA-256|LZ77")
     (prepare-guide s "quorum_sign" 3
       "80-byte receipt|512 schedules|Replay exits silently with status 0|Ed25519|SHA-256|7,552")
     (prepare-guide s "lease_lock" 3
@@ -2994,6 +3067,8 @@
     (run-guide s "cert_authority" " 43 41 50 31 28 00 00 00 68 00 00 00 01 00 00 00\n")
     (run-guide s "time_authority" " 54 53 52 31 44 33 22 11 02 00 00 00 01 00 00 00\n")
     (run-guide s "secret_keeper" " 53 4b 45 31 44 33 22 11 88 77 66 55 20 00 00 00\n")
+    (run-guide s "chunk_sync"
+      " 43 53 50 31 00 00 00 2b 01\n 43 53 4f 31 00 00 00 2b 0f\n")
     (run-guide s "quorum_sign" " 51 4f 4b 31 02 00 00 00\n 51 45 56 31 02 00 00 00\n")
     (run-guide s "lease_lock" " 01 00 00 00 65 00 00 00 01 00 00 00 01 00 00 00\n")
     (run-guide s "merkle_log" " 4d 4c 47 31 07 00 01 00 00 00 00 00 00\n")
@@ -3016,7 +3091,7 @@
     (run-guide s "webhook_relay" "ffffffff:2:deploy01\n00010000:1:status42\n")
     (run-guide s "cap_gateway"
       " 00 00 00 04 00 00 00 00 00 00 00 00 04 01 00 00\n 00 00 00 00 01 01 04 00 00 00 01 88 00 00 03 00\n 01 00 00 00 01 6f 6b 0a\n")
-    73)
+    76)
 
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
@@ -3052,6 +3127,7 @@
     (set! checks (+ checks (certificate-authority s)))
     (set! checks (+ checks (time-authority s)))
     (set! checks (+ checks (secret-keeper s)))
+    (set! checks (+ checks (chunk-sync s)))
     (set! checks (+ checks (quorum-sign s)))
     (set! checks (+ checks (lease-lock s)))
     (set! checks (+ checks (merkle-log s)))
