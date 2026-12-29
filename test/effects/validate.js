@@ -568,6 +568,116 @@ for (const args of [[131069, 4, 65536], [131073, 0, 65536], [-1, 4, 65536],
 }
 assert.equal(runs - salesStart, 267033);
 
+// The same stamp is specialized for four different Press stacks. A
+// post-forward escape keeps the seek or print, but an uncaught fault
+// must restore all three fields, even on the last stamp of a job.
+const spooler = instantiate(load('spooler'));
+const paper = new Uint8Array(spooler.memory.buffer);
+function printJob(seed = 0, t = 0, x = 0, y = 0, z = 0) {
+    let ink = seed, dial = seed % 8, hits = 0;
+    const seekFault = Symbol(), putFault = Symbol();
+    const press = {
+        seek(delta) {
+            const old = dial;
+            dial = (dial + delta) % 8;
+            if (delta === 15) throw seekFault;
+            return old;
+        },
+        put(glyph) {
+            ink ^= glyph ^ (23 * dial + 1);
+            dial = (dial + 1) % 8;
+            ++hits;
+            if (glyph === 220) throw putFault;
+            return ink;
+        }
+    };
+    function stamp(value) {
+        return (13 * press.seek(value >>> 4) + press.put(value)) & 255;
+    }
+    function strip() {
+        let pair;
+        const delta = (x >>> 4) ^ 3;
+        if (delta === 6) {
+            press.seek(7);
+            pair = 45;
+        } else if (x === 137) {
+            press.seek((delta + 1) % 16);
+            pair = 47;
+        } else {
+            let overlay = 41;
+            if (x >= 16) {
+                const old = press.seek((delta + 1) % 16);
+                const result = press.put(x ^ 3);
+                if (x === 152) return 49;
+                overlay = x === 67 ? 43 : (13 * (old + 56) + (result ^ 112)) & 255;
+            }
+            const old = press.seek(((y >>> 4) + 1) % 16);
+            if ((y >>> 4) === 6) pair = 45;
+            else if (y === 136) pair = 47;
+            else {
+                const result = press.put(y ^ 2);
+                if (y === 153) return 49;
+                pair = 3 * overlay + 13 * (old + 48) + (result ^ 96);
+            }
+        }
+        const old = press.seek(z >>> 4);
+        const result = press.put(z ^ 2);
+        return z === 153 ? 49 : ((5 * pair) ^ (13 * (old + 32) + (result ^ 64))) & 255;
+    }
+    try {
+        const code = stamp(t) ^ (7 * strip()) ^ (11 * stamp(t ^ x ^ y ^ z));
+        return [code & 255, ink, dial, hits];
+    } catch (err) {
+        if (err !== seekFault && err !== putFault) throw err;
+        return [err === seekFault ? 65 : 66, seed, seed % 8, 0];
+    }
+}
+function checkPrint(src, bytes, dst) {
+    paper.set(bytes, src);
+    const output = new Uint32Array(paper.buffer, dst, 3);
+    output.fill(0xaaaaaaaa);
+    const left = paper[dst - 1], right = paper[dst + 12];
+    const status = spooler.run(src, bytes.length, dst);
+    assert.deepEqual([status, ...output], printJob(...bytes));
+    assert.equal(paper[dst - 1], left);
+    assert.equal(paper[dst + 12], right);
+    assert.deepEqual([...paper.subarray(src, src + bytes.length)], bytes);
+    ++runs;
+}
+paper.fill(0x39);
+const printStart = runs;
+const anchors = [0, 96, 136, 153, 222, 224, 239, 240, 255, 1,
+                 0, 67, 80, 137, 152, 208, 223, 240, 255, 31];
+for (let x = 0; x < 256; ++x) {
+    const peer = (47 * x + 7) & 255;
+    for (const [j, fixed] of anchors.entries()) {
+        const pair = j < 10 ? [x, fixed] : [fixed, x];
+        checkPrint(65531, [13 * j, peer ^ 61, ...pair, peer], 65536);
+    }
+    for (let n = 1; n <= 4; ++n) {
+        checkPrint(paper.length - n, [x, peer, x ^ 67, peer ^ 153].slice(0, n), 65536);
+    }
+    for (let y = 0; y < 256; ++y) {
+        checkPrint(65548, [255, 7, x, y, 153], 65536);
+        checkPrint(65531, [x, 33, 67, y, y ^ 12], 65536);
+        checkPrint(32768, [y, x, 137, 153, 222], paper.length - 12);
+        checkPrint(40960 + (x % 8), [19, y, x, 136, x ^ y ^ 84], 65536 + (y & 60));
+        checkPrint(paper.length - 5, [0, 1, 152, x, y], 65536);
+    }
+}
+checkPrint(paper.length, [], 65536);
+assert.equal(runs - printStart, 5 * 65536 + 6145);
+for (const args of [[131068, 5, 65536], [131073, 0, 65536], [-1, 1, 65536],
+                    [65531, -1, 65536], [65531, 5, -12], [65531, 0, 131061]]) {
+    unchangedOnTrap(spooler, ...args);
+    checkPrint(65531, [7, 19, 223, 136, 222], 65536);
+    checkPrint(65531, [7, 19, 67, 96, 240], 65536);
+    checkPrint(65531, [7, 19, 152, 222, 240], 65536);
+    checkPrint(65531, [7, 19, 67, 136, 153], 65536);
+    checkPrint(65531, [7, 19, 33, 44, 55], 65536);
+}
+assert.equal(runs - printStart, 333855);
+
 const raw = new Uint8Array(linear.memory.buffer);
 for (const address of [0, 65534, raw.length - 5]) {
     raw.fill(0x5a);
