@@ -55,10 +55,9 @@
 (define dword (lambda (n) (if (> pc limit) (slow-le n 4) (set! pc (store-le! image pc n 4)))))
 (define hole (lambda () (dword 0) (- pc 4)))
 (define patch (lambda (pos n) (store-le! image pos n 4)))
-; Open forward jumps form a stack, newest first. Each slot holds the
-; position of the rel32 or, once its target is known, (target . position).
-; Delay crossing jumps until the intervening branches are resolved so
-; their final displacements can be shortened from the inside out.
+; A pending jump holds its rel32 position, or (target . position) when
+; resolved out of order. Settle from the inside out so intervening
+; branches reach their final size before computing the displacement.
 (define pending nil) (define frozen 0) (define targets nil)
 ; A return can target a nearby epilogue in the same function. Zero
 ; returns can also share the preceding XOR. Both sites move with the
@@ -76,7 +75,8 @@
   (if (pair? targets) (begin (flush pending) (set! targets nil)) nil)
   (set! pending nil) (set! frozen pc)))
 (define jump (lambda (op n)
-  (le op (+ n 4)) (set! pending (cons (- pc 4) pending)) pending))
+  (if (> pc limit) (slow-le op (+ n 4)) (set! pc (store-le! image pc op (+ n 4))))
+  (set! pending (cons (- pc 4) pending))))
 ; The open jumps themselves precede the one shrinking. Their resolved
 ; targets and the call sites are both newest first, so only visit the
 ; entries inside the moved suffix. A settled target is never read again.
@@ -103,12 +103,11 @@
     (if (null? pending) (set! targets nil)
       (if (pair? (car pending))
         (settle (cdr (car pending)) (- (car (car pending)) (+ (cdr (car pending)) 4))) nil)) nil)))
-(define fix (lambda (p site)
-  (if (= site pending) (settle p (- pc (+ p 4)))
-    (if (< p frozen) (begin (patch p (- pc (+ p 4))) (freeze))
-      (begin (set-car! site (cons pc p)) (set! targets (cons (car site) targets)))))))
-(define rel (lambda (p)
-  (if (pair? (car p)) (begin (rel (cdr p)) (rel (car p))) (fix (car p) p))))
+(define rel (lambda (site)
+  (if (= site pending) (settle (car site) (- pc (+ (car site) 4)))
+    (if (pair? (car site)) (begin (rel (cdr site)) (rel (car site)))
+      (if (< (car site) frozen) (begin (patch (car site) (- pc (+ (car site) 4))) (freeze))
+        (begin (set-car! site (cons pc (car site))) (set! targets (cons (car site) targets))))))))
 (define back (lambda (top)
   (if (< (- pc top) 127) (le (+ 0xeb (* 256 (- top (+ pc 2)))) 2)
     (le (+ 0xe9 (* 256 (- top (+ pc 5)))) 5)) (freeze)))
@@ -151,27 +150,26 @@
   (emit '(64 0 56 0 1 0 0 0 0 0 0 0)) (dword 1) (dword 5) (le 0 8)
   (le 0x400000 8) (le 0x400000 8) (le 0 8) (le 0 8) (le 4096 8)))
 
-; Module-private declarations shadow imports. Exported names may also be
-; referred to as Module.name. Index all definitions before lowering any body.
+; Private names shadow imports. Exports also support Module.name.
+(define private-slots 128)
 (define modules (vector 1024)) (define active #f) (define public (vector 1024))
 ; Keep all colliding symbols. An untouched vector slot is zero, not nil.
 (define chain (lambda (b) (if (pair? b) b nil)))
 (define fetch (lambda (table key)
-  (set! table (vector-ref table (symbol-slot key)))
+  (set! table (vector-ref table (% (symbol-slot key) (length table))))
   (if (pair? table) (assq key table) #f)))
 (define insert (lambda (table key value)
-  (vector-set! table (symbol-slot key)
-    (bind key value (chain (vector-ref table (symbol-slot key)))))))
+  (vector-set! table (% (symbol-slot key) (length table))
+    (bind key value (chain (vector-ref table (% (symbol-slot key) (length table))))))))
 (define exported (vector 1024)) (define checked-imports #f)
 (define owners nil) (define functions nil) (define entry #f)
-(define addresses nil) (define calls nil)
+(define calls nil)
 (define exports (lambda (m) (cdr (car (cdr (cdr m))))))
-; Turn each module's export list into an assq set. Also index export names
-; across all modules so projections need not scan every import.
+; Fill export bindings at registration and index names across modules.
 (define index-exports (lambda (xs)
   (if (null? xs) nil
     (begin (insert exported (car xs) #t)
-      (set-car! xs (cons (car xs) nil)) (index-exports (cdr xs))))))
+      (set-car! xs (cons (car xs) #f)) (index-exports (cdr xs))))))
 ; Erase only the optional, empty marker in the module header. Boot does
 ; not establish purity. The native compiler checks the resolved closure.
 (define module-header (lambda (m)
@@ -206,31 +204,30 @@
   (if (= (head (fourth m)) 'import) nil (error "expected import"))
   (if (= (car m) 'module) nil (error "expected module"))
   (each prepare-decl (rest2 (rest2 m)))))
-(define register-item (lambda (m names d key item)
-  (if (fetch names key) (fail "duplicate declaration" key) nil)
-  (insert names key item)
+(define expose (lambda (m key item p)
+  (if p (begin (set-cdr! p item) (insert public (qualify (car (cdr m)) key) item)) nil)))
+(define register-item (lambda (m d key item)
+  (if (fetch (car m) key) (fail "duplicate declaration" key) nil)
+  (insert (car m) key item)
   (if (assq (car d) '((struct) (enum))) (set! owners (bind d m owners)) nil)
-  (if (assq key (exports m)) (insert public (qualify (car (cdr m)) key) item) nil)
+  (expose m key item (assq key (exports m)))
   (if (= (car d) 'fn)
     (begin (set! functions (cons item functions))
       (if (= key 'main) (if entry (error "duplicate main") (set! entry item)) nil)) nil)))
 (define register-module (lambda (m)
   (if (fetch modules (second m)) (fail "duplicate module" (second m)) nil)
   (index-exports (exports m))
-  (let ((names (vector 1024)))
-    (each (lambda (d)
-      (if (assq (car d) '((fn) (const) (struct) (enum) (type)))
-        (register-item m names d (car (cdr d)) (cons m d)) nil)) (rest2 (rest2 m)))
-    (insert modules (second m) names))))
-; Lisp0 lowers let to a call that boxes the enclosing frame. Pass temporary
-; results to named helpers instead on hot lookup and lowering paths.
-(define declarations (lambda (m) (required m (fetch modules m))))
+  ; Keep private names on the module, and only exports in the import index.
+  (set-car! m (vector private-slots))
+  (each (lambda (d)
+    (if (assq (car d) '((fn) (const) (struct) (enum) (type)))
+      (register-item m d (car (cdr d)) (cons m d)) nil)) (rest2 (rest2 m)))
+  (insert modules (second m) (exports m))))
 (define try-import (lambda (key imports binding)
-  (if (if binding (assq key (exports (second binding))) #f)
-    binding (imported key (cdr imports)))))
+  (if (if binding (cdr binding) #f) (cdr binding) (imported key (cdr imports)))))
 (define imported (lambda (key imports)
   (if (null? imports) (begin (set! checked-imports active) #f)
-    (try-import key imports (fetch (declarations (car imports)) key)))))
+    (try-import key imports (assq key (required (car imports) (fetch modules (car imports))))))))
 ; Payload constructors follow declarations in lookup order. Only the
 ; enclosing enum must be exported for an imported variant to be visible.
 (define unions nil)
@@ -242,43 +239,37 @@
               (if (member (second m) (cdr (fourth active))) (assq (second t) (exports m)) #f)) #f)
           (if found (fail "ambiguous variant" key) (set! found (cons t (cdr v)))) nil)
         (constructor key (cdr ts) found))))))
-; Cache misses too: dotted field references also need exact lookup first.
-(define resolutions (vector 1024))
 ; A complete miss visits every imported module. Only then is it safe
 ; to skip that walk without suppressing an unbound module diagnostic.
 (define find-import (lambda (key p)
-  (if p p
+  (if p (cdr p)
     (if (if (= active checked-imports) (fetch exported key) #t)
       (imported key (cdr (fourth active))) #f))))
-(define find (lambda (key p)
-  (if p p (find-import key (fetch public key)))))
-(define cache-resolution (lambda (key binding)
-  (vector-set! resolutions (symbol-slot key) (cons active (cons key binding))) binding))
-(define resolve-slot (lambda (key cached)
-  (if (if (pair? cached) (if (= active (car cached)) (= key (car (cdr cached))) #f) #f)
-    (cdr (cdr cached))
-    (cache-resolution key (find key (fetch (declarations (car (cdr active))) key))))))
-(define find-name (lambda (key) (resolve-slot key (vector-ref resolutions (symbol-slot key)))))
+; Cache external items and exact misses in the private table too.
+(define cache-name (lambda (key item) (insert (car active) key item) item))
+(define cached-name (lambda (key b)
+  (if (if (pair? b) (set! b (assq key b)) #f) (cdr b)
+    (cache-name key (find-import key (fetch public key))))))
+(define find-name (lambda (key)
+  (cached-name key (vector-ref (car active) (% (symbol-slot key) private-slots)))))
 (define restore-module (lambda (saved value) (set! active saved) value))
 (define in-module (lambda (m f) (restore-module active (begin (set! active m) (f)))))
-(define ref-call (lambda (item)
-  (le 0xe8 5) (set! calls (cons (cons (- pc 4) item) calls))))
 
 ; Scalars travel in RAX. Aggregate expressions yield an address. Array and
 ; record storage is inline, slices are {address, count}.
 (define widths '((u64 8) (u8 1) (bool 1) (u32 4) (i64 8) (i8 1)
                  (i32 4) (f32 4) (u16 2) (i16 2) (unit 8) (literal 8) (linux 8)))
-(define slice? (lambda (t) (if (pair? t) (assq (car t) '((slice) (mut-slice))) #f)))
-; A local pair? followed by a branch is one VM operation. Hot scalar
-; paths can therefore skip this call altogether for non-pairs.
-(define aggregate (lambda (t)
-  (if (pair? t) (assq (car t) '((slice) (mut-slice) (array) (struct) (enum))) #f)))
+(define slices '((slice) (mut-slice)))
+(define slice? (lambda (t) (if (pair? t) (assq (car t) slices) #f)))
+; Lisp0 can branch on a local pair? and skip the table for scalars.
+(define aggregates '((slice) (mut-slice) (array) (struct) (enum)))
+(define aggregate (lambda (t) (if (pair? t) (assq (car t) aggregates) #f)))
 (define signed (lambda (t) (assq t '((i8) (i16) (i32) (i64)))))
 (define canonical-item (lambda (item)
   (if (= (car (cdr item)) 'type)
     (in-module (car item) (lambda () (canonical (third (cdr item))))) (cdr item))))
 (define named-type (lambda (key binding)
-  (if binding (canonical-item (cdr binding)) (fail "unknown declaration" key))))
+  (if binding (canonical-item binding) (fail "unknown declaration" key))))
 (define canonical (lambda (t)
   (if (= t 'bytes) '(slice u8)
     (if (assq t widths) t
@@ -290,7 +281,7 @@
   (if (assq ft widths) ft (in-module (lookup t owners) (lambda () (canonical ft))))))
 (define larger (lambda (a b) (if (> a b) a b)))
 (define has-payload (lambda (vs)
-  (if (null? vs) #f (if (null? (rest2 (car vs))) (has-payload (cdr vs)) #t))))
+  (if (null? vs) #f (if (null? (cdr (cdr (car vs)))) (has-payload (cdr vs)) #t))))
 (define payload-align (lambda (ty)
   (let ((t (if (= (head ty) 'array) (second ty) ty)))
     (if (= (head ty) 'array)
@@ -317,8 +308,8 @@
       (if (= (head (third t)) 'inv) (set! fs (cdr fs)) nil)
       (each (lambda (f)
         (if (null? (rest2 f)) nil (fail "unexpected field offset" f))
-        (if (member (car f) names) (fail "duplicate field" f) nil)
-        (set! names (cons (car f) names))
+        (if (assq (car f) names) (fail "duplicate field" f) nil)
+        (set! names (cons f names))
         (let ((ty (member-type t (second f))))
           (let ((a (record-align ty)) (w (width ty)))
             (set! align (larger a align))
@@ -337,8 +328,8 @@
           (limit (car (lookup (third t) '((u8 255) (u16 65535) (u32 4294967295))))))
       (each (lambda (v)
         (if (> (second v) limit) (fail "enum tag out of range" v) nil)
-        (if (if (member (car v) names) #t (member (second v) codes)) (fail "duplicate variant" v) nil)
-        (set! codes (cons (second v) codes)) (set! names (cons (car v) names))
+        (if (if (assq (car v) names) #t (member (second v) codes)) (fail "duplicate variant" v) nil)
+        (set! codes (cons (second v) codes)) (set! names (cons v names))
         (if (null? (rest2 v)) nil
           (let ((ty (member-type t (third v))))
             (set! a (larger a (payload-align ty))) (set! n (larger n (width ty)))))) (rest3 t))
@@ -346,7 +337,7 @@
       (set! unions (bind t (pair (* a (+ 1 (/ (+ n (- a 1)) a))) a) unions))) nil)))
 (define width (lambda (t)
   (if (= t 'u64) 8 (if (symbol? t) (car (lookup t widths))
-    (if (assq (car t) references) 8 (if (slice? t) 16
+    (if (assq (car t) references) 8 (if (assq (car t) slices) 16
       (if (= (car t) 'array) (* (width (second t)) (third t))
         (if (= (car t) 'struct) (begin (arrange t) (second (car (cdr (cdr t)))))
           (if (= (car t) 'enum) (let ((p (begin (layout-enum t) (assq t unions))))
@@ -404,19 +395,17 @@
   (if (if (< n -128) #f (< n 128))
     (le (+ short (* n 0x1000000)) 4)
     (if (< full 65536) (le (+ full (* n 65536)) 6) (le (+ full (* n 0x1000000)) 7)))))
-; Frame and field loads dominate emission. Pack the displacement once;
-; changing ModRM from mod=01 to mod=10 selects disp32 instead of disp8.
-; Use two local < tests so Lisp0 can fuse each comparison and branch.
+; ModRM mod=10 selects disp32 instead of disp8.
 (define offset (lambda (op n)
-  (set! op (+ op (* n 0x1000000)))
   (if (if (< n -128) #f (< n 128))
-    (if (> pc limit) (slow-le op 4) (set! pc (store-le! image pc op 4)))
-    (le (+ op 0x400000) 7))))
+    (if (> pc limit) (slow-le (+ op (* n 0x1000000)) 4)
+      (set! pc (store-le! image pc (+ op (* n 0x1000000)) 4)))
+    (le (+ (+ op 0x400000) (* n 0x1000000)) 7))))
 (define offset2 (lambda (op n)
-  (set! op (+ op (* n 65536)))
   (if (if (< n -128) #f (< n 128))
-    (if (> pc limit) (slow-le op 3) (set! pc (store-le! image pc op 3)))
-    (le (+ op 0x4000) 6))))
+    (if (> pc limit) (slow-le (+ op (* n 65536)) 3)
+      (set! pc (store-le! image pc (+ op (* n 65536)) 3)))
+    (le (+ (+ op 0x4000) (* n 65536)) 6))))
 (define frame (lambda (n) (offset 0x458d48 n)))
 ; Zero short blocks directly. For 12 bytes, clear a word and its
 ; four-byte tail. A 16-byte block needs only the first vector store.
@@ -435,16 +424,16 @@
 ; A fresh scalar binding leaves its value in RAX. Code motion and loop
 ; entry invalidate the marker. Direct argument pushes preserve RAX.
 (define held #f) (define held-offset 0)
-; A local is always a simple name. Cache only checked symbols, not slots.
+; Cache checked names, not slots.
 (define simple-names (vector 1024))
 (define simple-name (lambda (s i)
   (if (= i (length s)) nil
     (if (= (bytes-ref s i) 46) (fail "dotted local binding" s) (simple-name s (+ i 1))))))
-(define local (lambda (name t off)
-  (if (= name (vector-ref simple-names (symbol-slot name))) nil
-    (begin (simple-name (symbol->bytes name) 0)
-      (vector-set! simple-names (symbol-slot name) name)))
-  (set! env (cons (cons name (cons t off)) env))))
+(define local (lambda (entry)
+  (if (= (car entry) (vector-ref simple-names (symbol-slot (car entry)))) nil
+    (begin (simple-name (symbol->bytes (car entry)) 0)
+      (vector-set! simple-names (symbol-slot (car entry)) (car entry))))
+  (set! env (cons entry env))))
 ; Displaced scalar loads use RBP for a frame slot or RAX for a field.
 (define load-at (lambda (base off op)
   (if op
@@ -464,8 +453,8 @@
 ; For 'len, return the same marker if RAX already has the count instead
 ; of an address. A slice parameter still needs a pointer load first.
 (define slot (lambda (value t off)
-  (if (if (pair? t) (aggregate t) #f)
-    (if (if (= value 'len) (= (head t) 'array) #f)
+  (if (if (pair? t) (assq (car t) aggregates) #f)
+    (if (if (= value 'len) (= (car t) 'array) #f)
       (begin (literal (third t)) (set! t 'len))
       (if (if (< off 0) (if (assq value '((index) (len))) (slice? t) #f) #f)
         (if (= value 'index) (set! t (capture t 0x4d8b48 0x558b48 off))
@@ -488,8 +477,8 @@
     (if (null? (rest3 (third t))) nil (fail "bad layout" t))
     (if (if (> size 0) (if (<= size 65536) (= (% size a) 0) #f) #f) nil (fail "bad size" t))
     (each (lambda (f)
-      (if (member (car f) names) (fail "duplicate field" f) nil)
-      (set! names (cons (car f) names))
+      (if (assq (car f) names) (fail "duplicate field" f) nil)
+      (set! names (cons f names))
       (if (null? (rest3 f)) nil (fail "bad offset" f))
       (let ((ty (member-type t (second f))) (lo (third f)))
         (let ((b (record-align ty)) (hi (+ lo (width ty))))
@@ -499,7 +488,8 @@
           (if (if (>= lo 0) (<= hi size) #f) nil (fail "field outside layout" f))
           (each (lambda (p)
             (if (if (< (car p) hi) (< lo (cdr p)) #f) (fail "overlapping fields" f) nil)) ranges)
-          (set! ranges (cons (cons lo hi) ranges))))) (fields t)))))
+          (set! ranges (cons (cons lo hi) ranges))
+          (set-cdr! (cdr f) lo)))) (fields t)))))
 (define read-field (lambda (value ft off)
   (if (if value (if (pair? ft) (not (aggregate ft)) #t) #f)
     (if (= off 0) (load ft)
@@ -508,28 +498,26 @@
       (set! ft (capture ft 0x488b48 0x508b48 off))
       (if (if (= value 'len) (slice? ft) #f)
         (begin (offset 0x408b48 (+ off 8)) (set! ft 'len)) (add-offset off)))) ft))
-; Both reads and constructors operate on the finalized (layout size align).
-(define checked-field (lambda (t ft off x)
-  (set! t (car (cdr (cdr t))))
-  (if (> (+ off (width ft)) (car (cdr t))) (fail "field beyond layout" x) ft)))
-(define field-slot (lambda (x value t f)
-  (read-field value (checked-field t (car f) (car (cdr f)) x) (car (cdr f)))))
+; Only validated fields have a numeric tail. Inline types still have
+; proper lists from read-s1 and must pass the bounds check here.
+(define checked-field (lambda (t f x)
+  (if (number? (cdr f)) f
+    (if (> (+ (second f) (width (car f))) (second (third t))) (fail "field beyond layout" x)
+      (cons (car f) (second f))))))
+(define field-slot (lambda (value f) (read-field value (car f) (cdr f))))
 (define field-at (lambda (x value t name)
-  (if (if (pair? t) (= (car t) 'struct) #f) (field-slot x value t (lookup name (fields t)))
-    (fail "field of non-struct" x))))
-; Inline record locals already have a known frame displacement. Fold the
-; field offset into the slot, without materializing a base address first.
-(define local-field (lambda (x value t off f)
-  (slot value (checked-field t (car f) (car (cdr f)) x) (+ off (car (cdr f))))))
-(define field-value (lambda (x value name entry)
+  (if (if (pair? t) (= (car t) 'struct) #f)
+    (field-slot value (checked-field t (lookup name (fields t)) x)) (fail "field of non-struct" x))))
+; Fold an inline record's field displacement into its frame slot.
+(define local-field (lambda (value off f) (slot value (car f) (+ off (cdr f)))))
+(define field (lambda (x value entry)
   (if (if entry (not (assq (car (cdr x)) builtins)) #f)
     (begin (set! entry (cdr entry))
       (if (if (< (cdr entry) 0) (= (head (car entry)) 'struct) #f)
-        (local-field x value (car entry) (cdr entry) (lookup name (fields (car entry))))
-        (field-at x value (effective (slot #t (car entry) (cdr entry))) name)))
-    (field-at x value (effective (expr (car (cdr x)))) name))))
-(define field (lambda (x value)
-  (field-value x value (car (cdr (cdr x))) (assq (car (cdr x)) env))))
+        (local-field value (cdr entry)
+          (checked-field (car entry) (lookup (third x) (fields (car entry))) x))
+        (field-at x value (effective (slot #t (car entry) (cdr entry))) (car (cdr (cdr x))))))
+    (field-at x value (effective (expr (car (cdr x)))) (third x)))))
 
 (define ops (vector 1024))
 (define install (lambda (keys f) (each (lambda (key) (insert ops key f)) keys)))
@@ -594,11 +582,11 @@
   (index-from-place x i (index-operand i))))
 (define index-from-place (lambda (x i operand)
   (index-from
-    (effective (if (if operand (symbol? x) #f) (identifier x 'index) (expr x))) i operand)))
+    (effective (if (if operand (symbol? x) #f) (identifier x 'index (assq x env)) (expr x))) i operand)))
 (define indexed-place (lambda (x value)
   (select-indexed x value (index-base (car (cdr x)) (car (cdr (cdr x)))))))
-; Cache a dotted name as the common field form. Recheck the base in
-; the current scope each time: it can also denote an enum.
+; Reuse a dotted spelling without copying its bytes. Its base can still
+; be a local in one scope and an enum in another.
 (define splits (vector 1024))
 (define split-member (lambda (s i)
   (if (= i 0) (fail "unknown declaration" s)
@@ -606,19 +594,19 @@
       (pair (read (bytes-slice s 0 i)) (read (bytes-slice s (+ i 1) (length s))))
       (split-member s (- i 1))))))
 (define classify-member (lambda (form item)
-  (if (if item (= (car (cdr (cdr item))) 'enum) #f) (cons 'tag (cdr form)) form)))
-(define resolve-member (lambda (x s cached)
-  (if (if (pair? cached) (= (car cached) x) #f) nil
-    (begin (set! cached (cons x (cons 'field (split-member s (- (length s) 1)))))
-      (vector-set! splits (symbol-slot x) cached)))
-  (set! cached (cdr cached))
-  (if (assq (car (cdr cached)) env) cached
-    (classify-member cached (find-name (car (cdr cached)))))))
-(define member-form (lambda (x s) (resolve-member x s (vector-ref splits (symbol-slot x)))))
+  (if (if item (= (car (cdr item)) 'enum) #f) (cons 'tag (cdr form)) form)))
+(define spelling (lambda (x cached)
+  (if (if (pair? cached) (= x (car cached)) #f) (cdr cached) (symbol->bytes x))))
+(define member-form (lambda (x s)
+  (if (pair? s) nil
+    (begin (set! s (cons 'field (split-member s (- (length s) 1))))
+      (vector-set! splits (symbol-slot x) (cons x s))))
+  (if (assq (car (cdr s)) env) s (classify-member s (find-name (car (cdr s)))))))
 (define member-address (lambda (form)
-  (if (= (car form) 'field) (field form #f) (fail "not assignable" form))))
+  (if (= (car form) 'field) (field form #f (assq (car (cdr form)) env)) (fail "not assignable" form))))
 (define local-address (lambda (x b)
-  (if b (slot #f (second b) (rest2 b)) (member-address (member-form x (symbol->bytes x))))))
+  (if b (slot #f (car (cdr b)) (cdr (cdr b)))
+    (member-address (member-form x (spelling x (vector-ref splits (symbol-slot x))))))))
 (define address (lambda (x)
   (if (symbol? x) (local-address x (assq x env))
     (if (= (car x) 'at) (indexed-place x #f) (fail "not assignable" x)))))
@@ -657,8 +645,9 @@
 ; need normalization even when its declared type is bool.
 (define convert (lambda (t from)
   (if (= t from) (if (= t 'bool) (cast t) t)
-    (if (if (pair? t) (aggregate t) #f)
-      (convert-block t from) (begin (untag from) (cast t))))))
+    (if (if (pair? t) (assq (car t) aggregates) #f)
+      (convert-block t from)
+      (begin (if (pair? from) (untag from) nil) (if (= t 'u64) t (cast t)))))))
 ; Remember two strings per bucket so colliding literals can share code
 ; without an unbounded chain. Always compare the full byte sequence.
 (define strings (vector 8192))
@@ -692,8 +681,10 @@
     (let ((off (cleared (width t))))
       (if (assq (car x) '((array) (values))) (fill-array (cdr x) (second t) off (third t)) nil)
       (frame off) t)
-    (if (symbol? x) (convert t (identifier x t))
-      (if (if (number? x) (small-int t x) #f) (begin (literal x) t) (convert t (expr x)))))))
+    (if (symbol? x) (convert t (identifier x t (assq x env)))
+      (if (number? x)
+        (if (small-int t x) (begin (literal x) t) (convert t (literal x)))
+        (convert t (expr x)))))))
 (define fits-literal (lambda (t x)
   (if (= t 'u64) #t
     (if (number? x)
@@ -787,9 +778,10 @@
 (define emit-constant (lambda (d emit)
   (if (= (car d) 'const) (emit-int (fourth d) (third d) emit) #f)))
 (define emit-dotted (lambda (x s emit)
-  (if (= (bytes-ref s 0) 64) #f (emit-tag (member-form x s) emit))))
+  (if (if (pair? s) #f (= (bytes-ref s 0) 64)) #f (emit-tag (member-form x s) emit))))
 (define emit-name (lambda (x p emit)
-  (if p (emit-constant (rest2 p) emit) (emit-dotted x (symbol->bytes x) emit))))
+  (if p (emit-constant (cdr p) emit)
+    (emit-dotted x (spelling x (vector-ref splits (symbol-slot x))) emit))))
 ; Consume word locals in place for comparisons or as RCX operands.
 ; Every other right operand goes through normal expression lowering.
 (define named-operand (lambda (x b emit)
@@ -903,53 +895,57 @@
 (define arg-slot (lambda (t from off)
   (if (if (= t from)
         (if (pair? t) (if (> off 0) #t (assq (car t) references)) (not (= t 'bool)))
-        (if (word? t) (word? from)
+        (if (if (pair? t) (assq (car t) references) (word? t))
+          (if (pair? from) (assq (car from) references) (word? from))
           (if (> off 0) (if (slice? t) (slice? from) #f) #f)))
     (if (= held pc)
       (begin (if (= off held-offset) (byte 0x50) (offset2 0x75ff off)) (set! held pc))
       (offset2 0x75ff off))
-    (begin (convert t (slot #t from off)) (byte 0x50))) #t))
-(define name-arg (lambda (t x b)
-  (if (assq x builtins) (if (assq t widths) (push-small (if (= x 'true) 1 0) t) #f)
-    (if b (arg-slot t (car (cdr b)) (cdr (cdr b)))
-      (if (if (word? t) #t (assq t '((u8) (u16) (u32) (i8) (i16) (i32))))
-        (emit-name x (find-name x) push-small) #f)))))
-(define push-arg (lambda (t x)
-  (if (if (symbol? x) (name-arg t x (assq x env))
+    (begin (convert t (slot #t from off)) (byte 0x50)))))
+(define other-arg (lambda (t x)
+  (if (if (symbol? x)
+        (if (assq x builtins) (if (assq t widths) (push-small (if (= x 'true) 1 0) t) #f)
+          (if (if (word? t) #t (assq t '((u8) (u16) (u32) (i8) (i16) (i32))))
+            (emit-name x (find-name x) push-small) #f))
         (if (number? x)
           (if (small-int t x) (push-small x t)
             (if (if (immediate-int? x) (fits-literal t x) #f) (begin (push-int x) #t) #f))
           (if (if (bytes? x) (slice? t) #f) (begin (push-int (string-address x)) #t) #f)))
     nil (begin (spilled-as t x) (byte 0x50)))))
+(define push-arg (lambda (t x b)
+  (if (if b (not (assq x builtins)) #f)
+    (arg-slot t (car (cdr b)) (cdr (cdr b))) (other-arg t x))))
 (define push-args (lambda (params xs n)
   (if (null? params) (if (null? xs) n (error "too many arguments"))
     (begin (if (null? xs) (error "missing argument") nil)
-      (push-arg (car (cdr (car params))) (car xs))
+      (push-arg (car (cdr (car params))) (car xs) (if (symbol? (car xs)) (assq (car xs) env) #f))
       (push-args (cdr params) (cdr xs) (+ 8 n))))))
-(define init-field (lambda (t f x base)
-  (frame (+ base (third f))) (write-value (checked-field t (car (cdr f)) (third f) f) x)))
+(define init-field (lambda (f x base) (frame (+ base (cdr f))) (write-value (car f) x)))
 (define init-fields (lambda (t fields xs base)
   (if (null? fields) (if (null? xs) nil (error "too many fields"))
     (begin
       (if (null? xs) (error "missing field") nil)
-      (init-field t (car fields) (car xs) base)
+      (init-field (checked-field t (cdr (car fields)) (car fields)) (car xs) base)
       (init-fields t (cdr fields) (cdr xs) base)))))
 (define construct-at (lambda (t xs off) (init-fields t (fields t) xs off) (frame off) t))
 (define construct (lambda (t xs) (construct-at t xs (cleared (width t)))))
 (define invoke (lambda (item t n)
-  (if (if (pair? t) (aggregate t) #f)
+  (if (if (pair? t) (assq (car t) aggregates) #f)
     (begin (frame (reserve (width t))) (byte 0x50) (set! n (+ n 8))) nil)
-  (ref-call item)
+  (if (> pc limit) (slow-le 0xe8 5) (set! pc (store-le! image pc 0xe8 5)))
+  (set! calls (cons (cons (- pc 4) item) calls))
   ; RET imm16 discards the arguments unless their total exceeds 16 bits.
   (if (> n 65535) (immediate 0xc48348 0xc48148 n) nil)
   (if (= t 'bool) (set! bool-end pc) nil) t))
-(define application (lambda (x item d)
-  (if (= (car d) 'fn)
-    (begin (set! d (cdr (cdr d)))
-      (invoke item (car (cdr d)) (push-args (car d) (cdr x) 0)))
-    (if (= (car d) 'struct) (construct d (cdr x))
-      (if (= (car d) 'enum) (tag-value (cons 'tag (cons d x)))
-        (fail "expected function" (second d)))))))
+(define application (lambda (x item)
+  (if item
+    (if (= (car (cdr item)) 'fn)
+      (invoke item (car (cdr (cdr (cdr (cdr item)))))
+        (push-args (car (cdr (cdr (cdr item)))) (cdr x) 0))
+      (if (= (car (cdr item)) 'struct) (construct (cdr item) (cdr x))
+        (if (= (car (cdr item)) 'enum) (tag-value (cons 'tag (cons (cdr item) x)))
+          (fail "expected function" (third item)))))
+    (begin (set! item (constructor (car x) unions #f)) (make-variant (car item) (cdr item) (cdr x))))))
 (define constant (lambda (item)
   (let ((d (cdr item)) (saved env))
     (if (not (= (car d) 'const)) (fail "expected constant" (second d)) nil)
@@ -957,22 +953,19 @@
     (let ((t (in-module (car item) (lambda () (typed (canonical (third d)) (fourth d))))))
       (set! env saved) t))))
 (define tag-literal (lambda (n t) (literal n) t))
+(define tag-result (lambda (m v) (if v v (tag-value m))))
 (define member-value (lambda (m t)
-  (if (= (car m) 'field) (field m (if t t #t))
-    (let ((v (if (if t (not (aggregate t)) #f) (emit-tag m tag-literal) #f)))
-      (if v v (tag-value m))))))
+  (if (= (car m) 'field) (field m (if t t #t) (assq (car (cdr m)) env))
+    (tag-result m (if (if t (not (aggregate t)) #f) (emit-tag m tag-literal) #f)))))
 (define global-value (lambda (x t s item)
-  (if item (constant (cdr item)) (member-value (member-form x s) t))))
+  (if item (constant item) (member-value (member-form x s) t))))
 (define named-value (lambda (x t s)
-  (if (= (bytes-ref s 0) 64) (wide (wide-value s)) (global-value x t s (find-name x)))))
-; For a local, consume the type/offset pair directly in the VM.
-(define name-value (lambda (x b t)
-  (if b (begin (set! b (cdr b)) (slot (if t t #t) (car b) (cdr b)))
-    (named-value x t (symbol->bytes x)))))
-(define identifier (lambda (x t)
+  (if (if (pair? s) #f (= (bytes-ref s 0) 64)) (wide (wide-value s)) (global-value x t s (find-name x)))))
+(define identifier (lambda (x t b)
   (if (assq x builtins)
     (begin (literal (if (= x 'true) 1 0)) (set! bool-end pc) (if (= x 'unit) 'unit 'bool))
-    (name-value x (assq x env) t))))
+    (if b (slot (if t t #t) (car (cdr b)) (cdr (cdr b)))
+      (named-value x t (spelling x (vector-ref splits (symbol-slot x))))))))
 
 ; Raw syscall convention: pop operands into rdi,rsi,rdx,r10,r8,r9.
 ; The two-argument I/O forms take their byte count from a slice or array.
@@ -1052,7 +1045,7 @@
   (if (slice? t) (le 0x08408b48 4)
     (if (= (head t) 'array) (literal (third t)) (fail "not an array or slice" t))) 'u64))
 (define length-value (lambda (x)
-  (set! x (if (symbol? x) (identifier x 'len) (expr x)))
+  (set! x (if (symbol? x) (identifier x 'len (assq x env)) (expr x)))
   (if (= x 'len) 'u64 (emit-length x))))
 (install '(len) (lambda (x) (length-value (car (cdr x)))))
 (install '(data ptr) (lambda (x) (pointer (expr (second x)))))
@@ -1072,35 +1065,33 @@
   (expr (second x)) (byte 0x50) (spilled (third x)) (le 0xd358c189 4)
   (byte (if (= (car x) 'ror32) 0xc8 0xc0)) 'u32))
 ; Avoid let closures and boxes on the hot expression dispatch path.
-(define named-call (lambda (x p)
-  (if p (application x (cdr p) (cdr (cdr p)))
-    (let ((v (constructor (car x) unions #f))) (make-variant (car v) (cdr v) (cdr x))))))
 (define dispatch (lambda (x p)
-  (set! p (if (pair? p) (assq (car x) p) #f))
-  (if p ((cdr p) x) (named-call x (find-name (car x))))))
+  (if (if (pair? p) (set! p (assq (car x) p)) #f) ((cdr p) x)
+    (application x (find-name (car x))))))
 (define expr (lambda (x)
   (if (pair? x) (dispatch x (vector-ref ops (symbol-slot (car x))))
-    (if (symbol? x) (identifier x #f)
+    (if (symbol? x) (identifier x #f (assq x env))
       (if (number? x) (literal x) (string-value x))))))
 
 ; Ghosts cannot affect frames, labels, lookup or the constant pool.
 ; All initializers leave their result in RAX. Each local owns at least a
 ; word, so scalar bindings can store it directly without a stack spill.
 (define save-at (lambda (t off)
-  (if (if (pair? t) (aggregate t) #f)
+  (if (if (pair? t) (assq (car t) aggregates) #f)
     (if (if (= pc descriptor-end) (slice? t) #f)
       (begin (set! pc descriptor-start) (set! descriptor-end #f) (store-descriptor off))
       (begin (offset 0x7d8d48 off) (copy-bytes (width t))))
     (offset 0x458948 off)) off))
 (define save (lambda (t) (save-at t (reserve (width t)))))
 (define bind-value (lambda (key t)
-  (set! held-offset (save t)) (local key t held-offset)
+  (set! held-offset (save t)) (local (cons key (cons t held-offset)))
   ; An aggregate leaves its address, not its first field, in RAX.
-  (set! held (if (if (pair? t) (aggregate t) #f) #f pc))))
+  (set! held (if (if (pair? t) (assq (car t) aggregates) #f) #f pc))))
 (define statements nil)
 (define stmt (lambda (k f) (set! statements (bind k f statements))))
 (define typed-local (lambda (key t init)
-  (if (null? init) (local key t (cleared (width t))) (bind-value key (typed t (car init))))))
+  (if (null? init) (local (cons key (cons t (cleared (width t)))))
+    (bind-value key (typed t (car init))))))
 (define let-value (lambda (key v)
   (if (= (head v) 'type)
     (typed-local (if (= (head key) 'mut) (car (cdr key)) key)
@@ -1196,7 +1187,7 @@
 (define for-body (lambda (xs idx top end)
   (sequence xs) (offset 0x45ff48 idx) (loop-end top end)))
 (define for-test (lambda (x idx limit top)
-  (local (car x) 'u64 idx)
+  (local (cons (car x) (cons 'u64 idx)))
   (if (>= limit 0)
     (if (small limit) (begin (offset 0x7d8348 idx) (byte limit))
       (begin (offset 0x458b48 idx) (compare-int limit 'u64)))
@@ -1262,10 +1253,11 @@
           (slow-statement x prev tail k (assq k statements))))))))
 (define slow-statement (lambda (x prev tail k handler)
   (if handler (begin ((cdr handler) x) k) (other-statement x prev tail k))))
+; Only block accepts an empty body.
 (define body (lambda (xs prev outer)
-  (if (null? xs) (= prev 'return)
-    (body (cdr xs) (statement (car xs) prev (if outer (null? (cdr xs)) #f)
-      (if (pair? (car xs)) (car (car xs)) #f)) outer))))
+  (if (null? (cdr xs))
+    (= (statement (car xs) prev outer (if (pair? (car xs)) (car (car xs)) #f)) 'return)
+    (body (cdr xs) (statement (car xs) prev #f (if (pair? (car xs)) (car (car xs)) #f)) outer))))
 (define restore-env (lambda (saved result) (set! env saved) result))
 (define sequence (lambda (xs)
   (if (null? xs) (error "missing statement")
@@ -1273,11 +1265,12 @@
       (restore-env env (body xs #f #f))))))
 (define block (lambda (x)
   (if (not (= (car x) 'body)) (error "expected body") nil)
-  (restore-env env (body (cdr x) #f #f))))
+  (if (null? (cdr x)) #f (restore-env env (body (cdr x) #f #f)))))
+; Reuse (name type) as (name type . offset). Calls only read the type.
 (define params (lambda (xs base)
   (if (null? xs) base
     (begin (set! base (params (cdr xs) base))
-      (local (car (car xs)) (second (car xs)) base) (+ 8 base)))))
+      (set-cdr! (cdr (car xs)) base) (local (car xs)) (+ 8 base)))))
 (define emit-body (lambda (result size)
   (if (body (cdr result) #f #t) nil (return-zero))
   (patch size frame-size)
@@ -1287,7 +1280,8 @@
 (define emit-function (lambda (item d)
   (set! active (car item)) (set! env nil) (set! frame-size 0) (set! bounds-site #f)
   (set! ret-pc 0) (set! zero-pc 0)
-  (set! addresses (bind item pc addresses))
+  ; Imports use the export index, so calls can share this address slot.
+  (set-car! item pc)
   (set! d (cdr (cdr d))) ; skip the function head and name
   (set! result-type (car (cdr d)))
   (cleanup (- (params (car d) (if (aggregate result-type) 24 16)) 16))
@@ -1300,7 +1294,7 @@
     (if (> arity 2) (error "main arity") nil)
     (if (= arity 1) (le 0x50c8ff48078b49 7) nil) ; argc - 1
     (if (= arity 2) (emit '(0x41 255 0x37 0x49 0x8d 0x47 8 0x50)) nil))
-  (ref-call entry) (le 0xc789 2) (sys 231)
+  (le 0xe8 5) (set! calls (cons (cons (- pc 4) entry) calls)) (le 0xc789 2) (sys 231)
   (set! trap pc) (set! trap-target (cons pc nil))
   (byte 0xbf) (dword 255) (sys 231)))
 (define command (lambda (i) (let ((arg (argv i)))
@@ -1328,9 +1322,6 @@
 (startup)
 (each signature functions)
 (each function functions)
-; All bodies have been lowered. Replace each function item's module with
-; its final address so forward and backward calls patch in constant time.
-(each (lambda (a) (set-car! (car a) (cdr a))) addresses)
 (each (lambda (p) (store-le! image (car p) (- (car (cdr p)) (+ 4 (car p))) 4)) calls)
 (patch 96 pc) (patch 104 pc)
 (write-file output (bytes-slice image 0 pc))
