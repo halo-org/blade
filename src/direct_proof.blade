@@ -1274,24 +1274,6 @@
     (when (tagged c stop Tok.Name) (return (same c stop rhs)))
     (return (== (number c stop) (number c rhs))))
 
-  (fn result-clause ((c (ref Driver)) (i u64)) bool
-    (uses (read c))
-    (bounds (stack 1176) (steps 4398046511104))
-
-    (when
-      (not
-        (and
-          (either (kind c i) Tok.Le Tok.Ge)
-          (exact-size c i 3)
-          (result-name c (next-index i))
-          (tagged c (second-index i) Tok.Integer)))
-      (return false))
-    (let x (at c.values 0))
-    (when (or (zero-word x.ty) (> x.ty 5)) (return false))
-    (let n (number c (second-index i)))
-    (when (tagged c i Tok.Le) (return (<= x.hi n)))
-    (return (>= x.lo n)))
-
   (fn length-relation ((c (ref Driver)) (i u64)) u64
     (uses (read c))
     (bounds (stack 56) (steps 1024))
@@ -1436,13 +1418,6 @@
     (discharge c i 11 1)
     (return true))
 
-  (fn audit-operand ((c (ref Driver)) (id u64) (post bool)) ProofSpan
-    (uses (read c))
-    (bounds (stack 1360) (steps 8796093022208))
-
-    (when (and post (result-name c id)) (return (at c.values 0)))
-    (return (post-operand c id)))
-
   (fn interval-clause ((c (ref Driver)) (i u64) (goal u64)) bool
     (uses (write c))
     (bounds (stack 1584) (steps 4503599627370496))
@@ -1452,8 +1427,8 @@
         (comparison (kind c i))
         (replay-interval c goal
           (proof-op c i)
-          (audit-operand c (next-index i) (== goal 35))
-          (audit-operand c (after-first c i) (== goal 35))))))
+          (post-operand c (next-index i) (== goal 35))
+          (post-operand c (after-first c i) (== goal 35))))))
 
   (fn replay-interval ((c (ref Driver)) (goal u64) (op u64) (x ProofSpan) (y ProofSpan))
     bool
@@ -2390,22 +2365,30 @@
     (when (> tag (span-max ty)) (return (unknown-span)))
     (return (point-span tag ty)))
 
-  (fn enum-clause ((c (ref Driver)) (i u64)) bool
+  (fn scalar-result ((c (ref Driver)) (i u64) (symbolic bool)) bool
     (uses (write c))
     (bounds (stack 1744) (steps 4503599627370496))
 
     (when
       (not
-        (and
-          (comparison (kind c i))
-          (exact-size c i 3)
-          (result-name c (next-index i))
-          (value-name c (second-index i))))
+        (and (comparison (kind c i)) (exact-size c i 3) (result-name c (next-index i))))
       (return false))
     (let x (at c.values 0))
-    (when (not (unsigned-word x.ty)) (return false))
-    (let y (enum-span c (second-index i) x.ty))
-    (return (and (nonzero-word y.ty) (replay-interval c 35 (proof-op c i) x y))))
+    (let rhs (second-index i))
+    (when symbolic
+      (when (not (and (value-name c rhs) (unsigned-word x.ty))) (return false))
+      (let y (enum-span c rhs x.ty))
+      (return (and (nonzero-word y.ty) (replay-interval c 35 (proof-op c i) x y))))
+    (when
+      (or
+        (not (either (kind c i) Tok.Le Tok.Ge))
+        (wrong-tag c rhs Tok.Integer)
+        (zero-word x.ty)
+        (> x.ty 5))
+      (return false))
+    (let n (number c rhs))
+    (when (tagged c i Tok.Le) (return (<= x.hi n)))
+    (return (>= x.lo n)))
 
   (fn replay-field ((c (ref Driver)) (f u64) (arg u64) (rhs u64)) bool
     (uses (write c))
@@ -3146,7 +3129,7 @@
         (and
           (wrong-tag c i Tok.And)
           (not (and (== goal 33) (index-premise c i)))
-          (or strict (ground-clause c i goal) (and post (result-clause c i)))))
+          (or strict (ground-clause c i goal) (and post (scalar-result c i false)))))
       (let replayed
         (or
           (and (== goal 34) tracked (== (at c.evidence i) 1) (head-name c i "disjoint"))
@@ -3154,7 +3137,7 @@
           (and post
             (or
               (getter-clause c witness i)
-              (enum-clause c i)
+              (scalar-result c i true)
               (and checkable (initialized-field c witness i))
               (and (or checkable tracked) (asserted-upper c witness i))
               (window-clause c witness i)))
@@ -3293,10 +3276,11 @@
           (set! x (next c x))))
       (set! p (next c p))))
 
-  (fn post-operand ((c (ref Driver)) (id u64)) ProofSpan
+  (fn post-operand ((c (ref Driver)) (id u64) (allow-result bool)) ProofSpan
     (uses (read c))
     (bounds (stack 1288) (steps 4398046511104))
 
+    (when (and allow-result (result-name c id)) (return (at c.values 0)))
     (when (tagged c id Tok.Integer) (return (point-span (number c id) 11)))
     (let length (tagged c id Tok.Len))
     (let name (+ id (u64 length)))
@@ -3336,7 +3320,7 @@
       (when (not (result-name c b)) (return false))
       (set! op (reverse-relation op))
       (set! b (next-index i)))
-    (let y (post-operand c b))
+    (let y (post-operand c b false))
     (let p (parameter-root c y))
     (let arg (+ b (u64 (tagged c b Tok.Len))))
     (return
@@ -3435,13 +3419,14 @@
       (when (relational-op op)
         (if (result-name c (next-index i))
           (body
-            (set! x (intersect-result c i op x (post-operand c (after-first c i)))))
+            (set! x
+              (intersect-result c i op x (post-operand c (after-first c i) false))))
           (body
             (when (result-name c (after-first c i))
               (set! x
                 (intersect-result c i
                   (reverse-relation op) x
-                  (post-operand c (next-index i))))))))
+                  (post-operand c (next-index i) false)))))))
       (set! i (next-conjunct c i)))
 
     (return x))
@@ -4128,7 +4113,7 @@
     (let slot (find-slot c a))
     (when (not (or (value-name c (next-index a)) (child-tagged c a Tok.Len)))
       (return 0))
-    (let y (post-operand c (next-index a)))
+    (let y (post-operand c (next-index a) false))
     (let root (parameter-root c y))
     (when (or (zero-word slot) (zero-word root) (!= y.ty 5)) (return 0))
     (let (mut mark) UpperRoot)
