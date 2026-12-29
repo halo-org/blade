@@ -342,6 +342,20 @@ int main(int argc, char **argv) {
         }
         p[33] = ' ';
     }
+    /* Put each possible high-bit mask on the odd lanes. The even
+       lanes classify as quotes only where neighboring masks differ.
+       A 31-byte interior forces the final lane into the tail. */
+    enum { odd = toggles + patterns * 64 };
+    _Static_assert(odd + 4095 + patterns * 64 <= size - block, "odd lane masks");
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + odd + w * 64 + w % 16;
+        p[0] = '[';
+        for (unsigned j = 0; j < 16; ++j) {
+            p[2 * j + 1] = hits[j] | (((w >> j) & 1) << 7);
+            if (j) p[2 * j] = ((w ^ (w >> 1)) >> (j - 1)) & 1 ? '"' : 0;
+        }
+        p[32] = ']';
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -453,6 +467,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {w % 16, 32};
         feed(range, sizeof range);
         verify(align + toggles + w * 64 + range[0], 34);
+    }
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 16, 31};
+        feed(range, sizeof range);
+        verify(align + odd + w * 64 + range[0], 33);
     }
     finish_cases();
 }

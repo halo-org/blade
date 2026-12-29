@@ -530,6 +530,26 @@ static void double_square(uint32_t x, uint32_t y) {
     returns((((uint64_t)x - y) * twice ^ square) + twice, lines / 10);
 }
 
+/* Read the same value into two different registers, then diverge.
+   The product needs the old operand, but the self-multiply needs
+   the difference. Exercise every ordered pair of non-result registers. */
+static void split_operands(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 10; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 1 + i / 7 % 6) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmov r%u %u\nmul r%u r%u\nsub r%u r0\n"
+                         "xor r0 r%u\nmul r%u r%u\nsub r0 r%u\nxor r0 r%u\nret\n",
+                         x, a, y, b, y, a, b, b, a, b, b, b, b);
+        check(n > 0 && (size_t)n < sizeof source - pos, "split operands IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + 4 * 3 + 2 * 4 + 1;
+    }
+    exercise(want);
+    uint64_t delta = (uint64_t)y - x, square = delta * delta;
+    returns(((x ^ ((uint64_t)y * y)) - square) ^ square, lines / 10);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -674,5 +694,9 @@ int main(int argc, char **argv) {
     double_square(UINT32_MAX, UINT32_MAX);
     double_square(UINT32_C(1) << 31, 65537);
     double_square(INT32_MAX, UINT32_C(2147483649));
+    split_operands(0, UINT32_MAX);
+    split_operands(UINT32_MAX, 0);
+    split_operands(UINT32_C(1) << 31, UINT32_MAX);
+    split_operands(65537, 65535);
     finish_cases();
 }

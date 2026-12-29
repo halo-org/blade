@@ -343,5 +343,27 @@ int main(int argc, char **argv) {
         }
         compare_range(27);
     }
+    /* Put the two medians on opposite sides of the sign bit. The C
+       endpoint samples select split + 1, while Blade's inner samples
+       select split - 1. Vary each pair between the partitions and
+       equal runs at both pivots, with reversed pairs in the latter. */
+    const uint64_t split = UINT64_C(1) << 63;
+    for (unsigned word = 0; word < 177147; ++word) {
+        data[1] = split + 1;
+        data[8] = split - 2;
+        data[14] = split;
+        data[20] = split - 1;
+        data[27] = split + 2;
+        unsigned digits = word;
+        for (unsigned j = 2; j < 14; ++j) {
+            if (j == 8) continue;
+            unsigned side = digits % 3;
+            uint64_t low = split - j - 1, high = split + j + 1;
+            data[j] = side == 0 ? low : side == 1 ? split + 1 : high;
+            data[28 - j] = side == 1 ? split - 1 : data[j];
+            digits /= 3;
+        }
+        compare_range(27);
+    }
     finish_cases();
 }

@@ -603,6 +603,27 @@ static void slide_one(unsigned n, int reverse) {
     finish_trace();
 }
 
+/* Exchange the lower and upper halves of the key space, moving
+   from the outside in or the inside out. Insert before deleting so a
+   full node can split even when the final occupancy is unchanged. */
+static void mirror_keys(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    for (unsigned i = 1; i <= n; ++i) command(add, 3 * i, 0);
+    for (unsigned i = 1; i <= n; ++i) {
+        uint32_t key = 3 * (reverse ? n + 1 - i : i);
+        uint32_t mirror = UINT32_MAX - key;
+        command(add, mirror, 0);
+        command(drop, key, key);
+        command(probe, key, 0);
+        command(add, mirror, mirror);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "mirrored tree");
+    for (unsigned i = 1; i <= n; ++i) command(drop, UINT32_MAX - 3 * i, UINT32_MAX - 3 * i);
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -699,6 +720,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         slide_one(domains[i], 0);
         slide_one(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        mirror_keys(domains[i], 0);
+        mirror_keys(domains[i], 1);
     }
     finish_cases();
 }
