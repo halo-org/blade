@@ -602,7 +602,7 @@ console.log('copy_barriers=80');
 // using both a base and a mutable index.
 for (const op of ['/', '%']) {
     const {run, memory} = example('unsafe-divisor', linearProgram(
-        '(let x (' + op + ' p (- p 3))) (store32 0 0 19) (return (- (load32 0 0) x))'));
+        '(let x (' + op + ' p (- p 3))) (store32 0 0 19) (return (- (load32 0 0) x))'), 74);
     const data = new Uint32Array(memory.buffer);
     data[0] = 42;
     assert.throws(() => run(3), WebAssembly.RuntimeError);
@@ -685,12 +685,12 @@ console.log('forwarded_comparisons=75 second_load_faults=3');
 // A caller and its inlined callee can together cross the 64-bit read mask.
 // A collision may retain an extra tee but must not discard a live one.
 const bindings = n => Array.from({length: n}, (_, i) => '(let v' + i + ' 1)').join(' ');
-for (const count of [30, 31, 32, 60]) {
+for (const [count, limit] of [[30, 256], [31, 259], [32, 264], [60, 348]]) {
     const source = '(module Wide (export run) (import) (linear-memory) ' +
         '(fn inner ((p u32)) u32 ' + prefix + ' ' + bindings(31) +
         ' (let x (load32 p 0)) (store32 p 0 13) (return (+ (+ x p) x))) ' +
         '(fn run ((p u32)) u32 ' + prefix + ' ' + bindings(count) + ' (return (inner p))))';
-    const {run, memory} = example('live-' + count, source);
+    const {run, memory} = example('live-' + count, source, limit);
     const data = Buffer.from(memory.buffer);
     for (const x of [0, 1, 13, 0x7fffffff, 0x80000000, 0xffffffff]) {
         data.writeUInt32LE(x, 5);
@@ -729,3 +729,36 @@ for (const [name, expr, value] of [
 }
 assert.equal(lateBarriers, 36);
 console.log('late_barriers=36');
+
+// A parameter cannot be loaned to a local before an unconditional first
+// write. A later read, write, or back edge can also keep the old slot live.
+{
+    const inputs = [0, 1, 3, 26, 27, 0x7fffffff, 0x80000000, 0xffffffff];
+    for (const [name, body, answer] of [
+        ['initial-zero', '(let (mut x) (type u32)) (return (- p x))', p => p],
+        ['skipped-set', '(let (mut x) (type u32)) (when (== p 3) (set! x 5)) (return (+ x x))',
+            p => p === 3 ? 10 : 0],
+        ['later-read', '(let x (+ p 5)) (when (< x 32) (return (^ p x))) (return (^ x 17))',
+            p => (p + 5) ^ (((p + 5) >>> 0) < 32 ? p : 17)],
+        ['later-write', '(let x (+ p 5)) (set! p 17) (return (- p x))', p => 12 - p],
+        ['loop-input', '(while (< (load32 0 0) 3) (let key (+ p 5)) ' +
+            '(store32 0 0 (+ (load32 0 0) 1)) (store32 4 0 (^ key (+ key 11)))) (return (load32 4 0))',
+            p => (p + 5) ^ (p + 16)],
+    ]) {
+        const {run, memory} = example('slots-' + name, linearProgram(body));
+        for (const p of inputs) {
+            new Uint32Array(memory.buffer, 0, 2).fill(0);
+            assert.equal(run(p), answer(p) | 0, name);
+        }
+    }
+    // Moving the first local to p must leave space for a distinct y.
+    const {run, memory} = example('slots-shift', linearProgram(
+        '(let x (+ p 7)) (let y (* x 3)) (let ignored (load32 0 0)) ' +
+        '(store32 4 0 (- y x)) (return (^ x y))'), 82);
+    for (const p of inputs) {
+        const x = p + 7, y = Math.imul(x, 3);
+        assert.equal(run(p), x ^ y);
+        assert.equal(new Int32Array(memory.buffer)[1], (y - x) | 0);
+    }
+}
+console.log('parameter_lifetimes=48');
