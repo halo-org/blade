@@ -102,6 +102,72 @@ static void invalid(void)
     CHECK(run(WAL, true, &s, &t) == HOLDS && !t.count);
 }
 
+/* Exhaust the choice envelope before executing a single turn. Even a
+   malformed last choice must invalidate a prefix with an early finding.
+   With at most 64 ticks of size four, a clock wrap is never admissible. */
+static void invalid_choices(void)
+{
+    unsigned rejected = 0;
+    for (unsigned w = WAL; w <= CACHE; ++w) {
+        Schedule s;
+        Trace t;
+        generate(w, w == WAL ? 32 : 4, &s);
+        CHECK(run(w, false, &s, &t) == HOLDS && t.count == STEPS);
+        for (unsigned i = 0; i < STEPS; ++i) {
+            Choice good = s.steps[i];
+            Choice bad[] = {{w == WAL ? REBOOT+1 : MODULES, good.ticks, good.faults, good.value},
+                            {good.actor, 0, good.faults, good.value},
+                            {good.actor, 5, good.faults, good.value},
+                            {good.actor, UINT32_MAX-i, good.faults, good.value},
+                            {good.actor, good.ticks, good.faults | (1u << (3+i%29)), good.value}};
+            for (unsigned j = 0; j < sizeof bad / sizeof *bad; ++j) {
+                s.steps[i] = bad[j];
+                for (unsigned bug = 0; bug < 2; ++bug) {
+                    t.count = STEPS;
+                    CHECK(run(w, bug, &s, &t) == INVALID && t.count == 0);
+                    ++rejected;
+                }
+            }
+            s.steps[i] = good;
+        }
+    }
+    CHECK(rejected == 4*5*STEPS);
+    printf("invalid_choices=%u\n", rejected);
+}
+
+/* Fill both FIFOs in turn. The second receiver must see exactly the
+   tokens from the first, even though they return in a different order. */
+static void round_trip_tokens(void)
+{
+    Protocol p = {.actors=3, .channels=2, .links={{0,1},{1,2}},
+                  .owns={UINT32_MAX}, .count=4*TOKENS};
+    unsigned rejected = 0;
+    for (unsigned stride = 1; stride < TOKENS; stride += 2)
+    for (unsigned offset = 0; offset < TOKENS; ++offset) {
+        for (unsigned i = 0; i < TOKENS; ++i) {
+            unsigned a = (i*stride+offset)%TOKENS, b = TOKENS-1-a;
+            p.code[i] = (Action){SEND, 0, 0, a};
+            p.code[TOKENS+i] = (Action){RECEIVE, 1, 0, a};
+            p.code[2*TOKENS+i] = (Action){SEND, 1, 1, b};
+            p.code[3*TOKENS+i] = (Action){RECEIVE, 2, 1, b};
+        }
+        CHECK(linear(&p));
+        for (unsigned i = 0; i < p.count; ++i) {
+            Action original = p.code[i];
+            p.code[i].token ^= 1;
+            CHECK(!linear(&p));
+            p.code[i] = original;
+            p.code[i].channel ^= 1;
+            CHECK(!linear(&p));
+            p.code[i] = original;
+            rejected += 2;
+        }
+        CHECK(linear(&p));
+    }
+    CHECK(rejected == 131072);
+    printf("fifo_rejected=%u\n", rejected);
+}
+
 static void replication(void)
 {
     Schedule s = {9, {
@@ -1947,6 +2013,112 @@ static void cascading_handoffs(void)
            cases, events, stops[0], stops[1], stops[2], stops[3], stops[4], stops[5], stops[6]);
 }
 
+/* A partition strands an outstanding sync on one replica. Its retry
+   overlaps a second write and two more submissions. After a third write,
+   reconnect one of the three replicas for two turns. A pending completion
+   persists its OLD cutoff, whereas a dropped notification leaves the
+   replica free to submit and persist the NEW suffix. */
+static bool reconnect(Journal *j, unsigned epoch, const unsigned submit[3],
+                      const unsigned finish[3], unsigned reports, unsigned heal,
+                      unsigned delay, bool inject)
+{
+    unsigned base = j->end, marker = ((epoch+1) << 24) | (base << 8);
+    unsigned actor[3], saved[3] = {0}, heard[3] = {0}, mode[3];
+    const unsigned cutoff[] = {1, 2, 2};
+    for (unsigned i = 0; i < 3; ++i) {
+        actor[i] = SYNC_A + submit[(epoch+i)%3];
+        mode[i] = reports % 3;
+        reports /= 3;
+    }
+    j->tail[++j->end] = marker+1;
+    record(j, WRITER, 1, 0, marker+1, APPEND);
+    record(j, actor[0], 1, 0, 0, SYNC_START);
+    record(j, actor[0], 1, IO_ERROR, 0, IO_FAILED);
+    record(j, actor[0], delay, IO_ERROR, 0, delay == 1 ? BACKOFF : IO_FAILED);
+    j->tail[++j->end] = marker+2;
+    record(j, WRITER, 1, 0, marker+2, APPEND);
+    record(j, actor[1], 1, 0, 0, SYNC_START);
+    record(j, actor[2], 1, 0, 0, SYNC_START);
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = finish[(i+epoch)%3];
+        if (mode[k] != 2) saved[k] = cutoff[k];
+        if (!mode[k]) heard[k] = !k && inject ? 2 : cutoff[k];
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, actor[k], 1, mode[k] == 2 ? IO_ERROR : mode[k] ? DROP : 0, 0,
+               mode[k] == 2 ? IO_FAILED : mode[k] ? DROPPED : SYNCED);
+    }
+    j->tail[++j->end] = marker+3;
+    record(j, WRITER, 1, 0, marker+3, APPEND);
+    unsigned k = (heal+epoch)%3;
+    bool pending = mode[k] == 2;
+    for (unsigned turn = 0; turn < 2; ++turn) {
+        if (turn == (unsigned)pending) {
+            record(j, actor[k], 1, 0, 0, SYNC_START);
+            continue;
+        }
+        saved[k] = pending ? cutoff[k] : 3;
+        heard[k] = inject ? 3 : saved[k];
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, actor[k], 1, 0, 0, SYNCED);
+    }
+    j->end = j->durable;
+    record(j, REBOOT, 1, 0, 0, RECOVER);
+    if (j->ack > j->durable) return false;
+    j->ack = j->durable;
+    for (unsigned i = 1; i <= 2; ++i)
+        record(j, actor[(k+i)%3], 1, IO_ERROR | DROP, 0, IDLE);
+    return true;
+}
+
+static void partition_healing(void)
+{
+    _Static_assert(STEPS == 4*16, "four rejoin epochs");
+    unsigned cases = 0, events = 0, stops[5] = {0};
+    for (unsigned submit = 0; submit < 6; ++submit)
+    for (unsigned finish = 0; finish < 6; ++finish)
+    for (unsigned a = 0; a < 27; ++a)
+    for (unsigned b = 0; b < 27; ++b)
+    for (unsigned heal = 0; heal < 3; ++heal)
+    for (unsigned delay = 1; delay <= 4; ++delay) {
+        unsigned reports[] = {a, b, 26-b, 26-a};
+        Journal plans[2] = {0};
+        for (unsigned bug = 0; bug < 2; ++bug) {
+            Journal *j = &plans[bug];
+            unsigned stop = 0;
+            for (unsigned i = 0; i < 4; ++i)
+                if (!reconnect(j, i, permutations[submit], permutations[finish],
+                               reports[i], heal, delay, bug)) {
+                    stop = i+1;
+                    break;
+                }
+            CHECK(bug || !stop);
+            if (bug) ++stops[stop];
+            Trace t;
+            CHECK(run(WAL, bug, &plans[0].s, &t) == (stop ? LOST_PREFIX : HOLDS));
+            CHECK(t.count == j->s.count && t.count == (stop ? 16*stop-2 : STEPS));
+            for (unsigned i = 0; i < t.count; ++i) {
+                const Event *got = t.events+i, *want = j->expected+i;
+                CHECK(got->now == want->now);
+                CHECK(got->outcome == want->outcome);
+                CHECK(got->state[0] == want->state[0]);
+                CHECK(got->state[1] == want->state[1]);
+                CHECK(got->state[2] == want->state[2]);
+                CHECK(got->state[3] == want->state[3]);
+                if (!bug) CHECK(got->state[2] <= got->state[1] && got->state[1] <= got->state[0]);
+            }
+            events += t.count;
+        }
+        ++cases;
+    }
+    CHECK(cases == 314928 && events == 37368000);
+    CHECK(stops[0] == 208656 && stops[1] == 31104 && stops[2] == 28080);
+    CHECK(stops[3] == 21168 && stops[4] == 25920);
+    printf("partition_healing=%u events=%u surviving=%u losses=%u,%u,%u,%u\n",
+           cases, events, stops[0], stops[1], stops[2], stops[3], stops[4]);
+}
+
 /* Certificates and cache outcomes after source reads 0 and 2. */
 static void parent_inputs(CachePlan *p, bool bug, unsigned reads, bool *hit, unsigned *cost)
 {
@@ -2185,6 +2357,8 @@ int main(void)
     TEST(ownership_cuts());
     TEST(trust());
     TEST(invalid());
+    TEST(invalid_choices());
+    TEST(round_trip_tokens());
     TEST(replication());
     TEST(retry_quorum());
     TEST(parallel_cache());
@@ -2202,6 +2376,7 @@ int main(void)
     TEST(crash_windows());
     TEST(renewed_quorums());
     TEST(cascading_handoffs());
+    TEST(partition_healing());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
