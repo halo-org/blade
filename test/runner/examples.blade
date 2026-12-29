@@ -430,6 +430,7 @@
         (price s src i inputs "steps" true)
         (if
           (or
+            (starts file "examples/config_vault/")
             (starts file "examples/mux_broker/")
             (starts file "examples/job_scheduler/")
             (starts file "examples/policy_router/"))
@@ -902,6 +903,104 @@
 
     (feed s "/bin/sh @/job-run @/scheduler @/job-key" input 1)
     (require s (and (== (len s.output) 0) (== (len s.errors) 0)) "rejected job batch"))
+
+  (fn vault-denied ((s (ref Launch)) (command (slice u8)) (wire (slice u8))) unit
+    (uses linux (write s) (read command wire))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (feed s command wire 1)
+    (require s (and (== (len s.output) 0) (== (len s.errors) 0)) "vault refusal"))
+
+  (fn config-vault ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/config_vault/linux.blade")
+    (let core "examples/config_vault/logic.blade")
+    (let service "examples/config_vault/service.blade")
+    (let replay "examples/config_vault/replay.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups replay))
+    (app-audit s native "Vault" "" 27)
+    (app-audit s memory "Vault" "" 28)
+    (let view (audit-pair s (args "audit" memory)))
+    (need (not (has view "linux")) "ambient vault replay I/O")
+    (let (mut rows) (Cursor (rest view (find view "pure Vault "))))
+    (let closure (split (ref rows) 10))
+    (let (mut names)
+      (Cursor
+        "Vault.plan Vault.commit Config.config-parse Hmac.hmac-verify Hkdf.hkdf-sha256 AeadStream.stream-init Trace.trace-record"))
+    (while (> (len names.data) 0)
+      (decreases (len names.data))
+      (let name (next-item (ref names)))
+      (need (has closure name) name))
+
+    (let (mut count) (app-budgets s "examples/config_vault" entry native memory))
+    (set! count (+ count (tuned-steps s "examples/config_vault" entry native memory)))
+    (need (== count 165) "vault budget controls")
+    (let build "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+    (reject s (args build (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (store s "@/bad.blade"
+      (changed (load core) "(let (mut entries)" "(let _ (argc)) (let (mut entries)"))
+    (reject s
+      (args build (changed memory core "@/bad.blade")) 56
+      "pure: Vault.destination: argc")
+    (let data (load replay))
+    (let setup (chat-bytes data "Setup"))
+    (let request (chat-bytes data "Request"))
+    (let expected (chat-bytes data "Response"))
+    (let stale (chat-bytes data "Rollback"))
+    (let changed-tag (join (window request 0 143) "!"))
+    (let next (join (window setup 0 32) (join (hex-bytes "0804") (repeat-text "C" 32))))
+    (let script "/bin/sh @/vault-run")
+    (store s "@/vault-run" "exec \"$1\" 3<\"$2\"\n")
+    (let cmd (args script "@/vault @/vault-key"))
+    (let blocked (args script "@/blocked @/vault-key"))
+    (let (mut modes) (Cursor "dev build tuned"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/vault")
+      (store s "@/vault-key" (window setup 0 65))
+      (vault-denied s cmd request)
+      (store s "@/vault-key" (join setup "x"))
+      (vault-denied s cmd request)
+      (store s "@/vault-key" (join (repeat-text "0" 32) (rest setup 32)))
+      (vault-denied s cmd request)
+      (store s "@/vault-key" next)
+      (vault-denied s cmd request)
+      (expect s cmd (chat-bytes data "Following") (chat-bytes data "Rotated"))
+      (require s (== (len s.errors) 0) "vault stderr")
+      (store s "@/vault-key" setup)
+      (expect s cmd request expected)
+      (require s (== (len s.errors) 0) "vault stderr")
+      (vault-denied s cmd "")
+      (vault-denied s cmd stale)
+      (vault-denied s cmd changed-tag)
+      (vault-denied s cmd (window request 0 143))
+      (vault-denied s cmd (join request "x"))
+      (closed-stream s cmd request)
+      (blocked-adapter s cc native entry "(read 3 buf)" blocked request "" "")
+      (blocked-adapter s cc native entry "(read 0 buf)" blocked request "" "")
+      (blocked-adapter s cc native entry "(write 1 msg)" blocked request "" "")
+      (validated s cc memory "@/vault-replay")
+      (quiet s "@/vault-replay" 0)
+      (replay-fault s cc memory core "frame-key" "config-vault/frame/v1"
+        "config-vault/grant/v1")
+      (replay-fault s cc memory core "commit" "(trace-record journal 1"
+        "(trace-record journal 2")
+      (replay-fault s cc memory core "plan" "(at work.candidate.data 1)"
+        "(at work.candidate.data 2)")
+      (replay-fault s cc memory service "exchange" "(sub64 now start)"
+        "(sub64 now now)")
+      (replay-fault s cc memory core "plan" "(at work.candidate.data 1) slot"
+        "(at work.candidate.data 1) 3")
+      (set! count (+ count 23)))
+
+    (+ count 12))
 
   (fn job-scheduler ((s (ref Launch))) u64
     (uses linux (write s))
@@ -1993,6 +2092,8 @@
       "`81 02 48 69`|`82 03 61 62 63`|Replay exits silently on success")
     (prepare-guide s "dns_filter" 2
       "`A`, `DENY`, `B` and `DENY`|last three decisions to standard error|Replay exits silently with status 0")
+    (prepare-guide s "config_vault" 3
+      "74-byte reply|512 schedules|Replay exits silently with status 0|HMAC-SHA256")
     (prepare-guide s "job_scheduler" 3
       "768 schedules|Replay exits silently with status 0|20-byte report")
     (prepare-guide s "policy_router" 3
@@ -2034,6 +2135,8 @@
     (need
       (same (fetch s "@/run-dns_filter/build/dns-log") "DENY\nB\nDENY\n")
       "DNS guide trace")
+    (run-guide s "config_vault"
+      " 08 03 42 42 42 42 42 42 42 42 42 42 42 42 42 42\n 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42\n 42 42 10 00 00 00 01 00 00 00 97 20 05 f0 a2 e7\n 00 e9 40 9c 59 01 c2 13 78 b3 27 f5 71 8f bb 39\n fe ae 5f 99 dd 10 2d 49 89 f2\n")
     (run-guide s "job_scheduler"
       " 04 02 02 05 22 00 01 01 11 00 02 02 33 01 04 02\n 44 02 05 00\n")
     (run-guide s "policy_router"
@@ -2053,7 +2156,7 @@
     (run-guide s "webhook_relay" "ffffffff:2:deploy01\n00010000:1:status42\n")
     (run-guide s "cap_gateway"
       " 00 00 00 04 00 00 00 00 00 00 00 00 04 01 00 00\n 00 00 00 00 01 01 04 00 00 00 01 88 00 00 03 00\n 01 00 00 00 01 6f 6b 0a\n")
-    46)
+    49)
 
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
@@ -2083,6 +2186,7 @@
     (set! checks (+ checks (cap-gateway s)))
     (set! checks (+ checks (webhook-relay s)))
     (set! checks (+ checks (mux-broker s)))
+    (set! checks (+ checks (config-vault s)))
     (set! checks (+ checks (job-scheduler s)))
     (set! checks (+ checks (policy-router s)))
     (set! checks (+ checks (teaching s) (kv s) (relay s) (dns-filter s)))
