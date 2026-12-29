@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,617 workloads in both Blade Dev and Release,
+The first command checks 1,649 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -153,6 +153,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [configout](configout.blade) | Configuration rewrites with scoped booleans, padded numbers and quoted strings in short and exact output windows |
 | [byteorder](byteorder.blade) | Exact binary differences, embedded zero bytes and prefix and suffix matches after moving a single changed byte |
 | [signedcuts](signedcuts.blade) | Signed decimal prefixes at the 19-digit limit, negative zero, invalid signs and short formatting windows |
+| [ringrelay](ringrelay.blade) | Two byte rings with different capacities, clipped transfers, partial drains and queued suffixes |
+| [sxoffsets](sxoffsets.blade) | S-expression events near the maximum absolute byte offset, including split delimiters and terminal state reuse |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -599,6 +601,17 @@ The last digit varies to cover both sides of the signed 64-bit limits.
 Each accepted value is printed with one byte too little and then with
 exactly enough room. The checksum includes the entire destination and
 both guards after each attempt.
+
+The relay peeks at up to 17 queued bytes and skips only the bytes that
+the second ring accepts. The C reference keeps two linear queues. Both
+implementations check the front and size of each queue after every
+transfer, then drain all remaining bytes into the checksum.
+
+Each S-expression contains one bare or quoted atom. The initial offset
+leaves enough space to reach a different boundary in each workload.
+A closing parenthesis ends the atom without consuming the delimiter.
+The reader sees that byte again before the final space. A further call
+checks that completion or overflow is permanent.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

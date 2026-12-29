@@ -287,5 +287,7 @@ int main(void) {
     bench_configout();
     bench_byteorder();
     bench_signedcuts();
+    bench_ringrelay();
+    bench_sxoffsets();
     return fflush(stdout) != 0;
 }
