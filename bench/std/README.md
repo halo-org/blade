@@ -197,6 +197,10 @@ Each `workset_` program checks eight workloads. Timings include assertions
 and the `mix` checksum described above. Each throughput figure counts the
 cases described below.
 
+- `workset_buffers` reads prefixes of 128 bytes with and without a
+  delimiter. It compares peeking with consuming bytes and checks the
+  stop reason for each read. The write cases forward the same prefixes
+  in chunks of 1, 7 or 16 bytes. Each prefix counts as one case.
 - `workset_frames` tests every header byte and varies where a frame
   splits across input buffers. Cases count headers or frames, including
   resets, timeouts, partial writes, early EOF and overlong write counts.
@@ -210,6 +214,9 @@ cases described below.
 - `workset_paths` checks path lengths, embedded NULs, prefix copies,
   argument copies and formatted log lines without making file system
   calls. The units are paths, copies or attempted log lines.
+- `workset_queues` runs generated actions on a 64-slot FIFO. It checks
+  overflow, underflow, rotations of up to a full turn and delivery in
+  sorted order. Cases count actions, rotations or delivered tickets.
 - `workset_radix` counts input lengths, damaged positions or candidate
   symbols. Hex and Base64 round trips cover lengths 0 to 1,024. Failed
   decodes must clear the output. The Base64 cases include noncanonical
@@ -228,4 +235,5 @@ cases described below.
 Independent Python calculations reproduced the reference rows using
 integer conversions, byte strings, dictionaries, sets, `base64`,
 `bisect`, the UTF-8 codec, `urllib.parse` and expected frame transitions.
+The queue reference uses SplitMix64 samples and a `collections.deque`.
 The benchmarks do not need Python at run time.
