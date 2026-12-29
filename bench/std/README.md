@@ -574,3 +574,27 @@ batches where the benchmark processes several records at once.
 - `xpipe_letters` counts CSV rows. Each field contains an HTML span whose
   text is a JSON string. Reading the field must recover the exact markup,
   including escaped entities and embedded quotes.
+- `xpipe_notes` counts encrypted notes. HKDF-SHA256 derives the key and
+  nonce from a header and a public test secret. Base64 transports the
+  ChaCha20-Poly1305 ciphertext and tag. Opening the envelope must restore
+  the original note.
+- `xpipe_notices` counts RESP bulk strings. A server sends each string
+  in a binary WebSocket frame through a byte ring. The receiver joins
+  two reads and checks the payload. Frames include both sides of the
+  126-byte length transition.
+- `xpipe_receipts` counts hex receipts. PBKDF2-HMAC-SHA256 takes the
+  SHA-512 digest of a record as its salt. The first derived key tags the
+  record with BLAKE2s. The second tags that result. Both tags must survive
+  a hex round trip.
+- `xpipe_routes` counts IPv6 lookups. The longest matching prefix chooses
+  a Mux stream. The receiver extracts the percent-encoded IP address from
+  a URI query and compares it with the original text.
+- `xpipe_windows` counts batches of 96 observations. Every eight samples,
+  the reader sorts a copy of the current window and reports its size,
+  minimum, lower median and maximum in a CBOR array with an Adler-32
+  checksum.
+
+The keys, nonces and low iteration counts are public test fixtures only.
+Independent Python references reproduce all 80 checksums. They use
+libsodium for ChaCha20 and ChaCha20-Poly1305. Neither Python nor
+libsodium is required to run the benchmarks.
