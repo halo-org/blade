@@ -587,9 +587,10 @@
     (report-counts "session_matches" state.matches false)
     (return (report-counts "session_errors" state.failures false)))
 
-  (fn overlap-image ((s (ref Launch)) (run (ref Run)) (value u64) (misses (slice u8)))
+  (fn overlap-image
+    ((s (ref Launch)) (run (ref Run)) (value u64) (misses (slice u8)) (deps (slice u8)))
     unit
-    (uses linux (write s run) (read misses))
+    (uses linux (write s run) (read misses deps))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
     (image s run value misses)
@@ -597,7 +598,7 @@
     (inspect-record s "SeedB" run.profile "")
     (inspect-record s "West" run.profile "SeedA")
     (inspect-record s "East" run.profile "SeedB")
-    (inspect-record s "Common" run.profile "SeedA SeedB")
+    (inspect-record s "Common" run.profile deps)
     (inspect-record s "Near" run.profile "West Common")
     (inspect-record s "Far" run.profile "East Common")
     (inspect-record s "Tower" run.profile "Near Far")
@@ -637,7 +638,7 @@
         (let seed-b (formatted right (digits-of b)))
         (store s "@/SeedA" seed-a)
         (store s "@/SeedB" seed-b)
-        (overlap-image s run status misses)
+        (overlap-image s run status misses "SeedA SeedB")
         (let api (fetch s "@/Tower.biface"))
         (let proof (fetch s "@/Tower.bproof"))
         (let file (select first "@/SeedA" "@/SeedB"))
@@ -651,12 +652,75 @@
         (store s file (select first seed-a seed-b))
         (set! run.dev-driver (not first))
         (ordered run (select first reverse forward))
-        (overlap-image s run status "")
+        (overlap-image s run status "" "SeedA SeedB")
         (set! previous mask)))
 
     (need
       (and (== (- run.matches start) 64) (== (- run.rejected errors) 32))
       "overlapping diamond coverage"))
+
+  (fn routed-misses ((route u64) (step u64) (left bool) (right bool)) (slice u8)
+    (bounds (stack 1024) (steps 128))
+
+    (when (== step 0)
+      (when (== route 0) (return "Tower Near Far West Common East SeedA SeedB"))
+      (return "Tower Near Far Common"))
+    (when (== (& step 1) 1)
+      (return (select left "Tower Near Far West Common SeedA" "Tower Near West SeedA")))
+    (return (select right "Tower Near Far Common East SeedB" "Tower Far East SeedB")))
+
+  (fn reroute ((s (ref Launch)) (run (ref Run))) unit
+    (uses linux (write s run))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let template (fetch s "@/Common.route"))
+    (let seed-a (fetch s "@/SeedA.in"))
+    (let seed-b (fetch s "@/SeedB.in"))
+    (let forward "Tower Near Far West Common East SeedA SeedB")
+    (let reverse "SeedB SeedA East Common West Far Near Tower")
+    (let start run.matches)
+    (let errors run.rejected)
+    (for profile 0 4
+      (set! run.profile profile)
+      (let (mut routes) (Cursor "|SeedA|SeedB|SeedA SeedB|SeedB SeedA"))
+      (for route 0 5
+        (let deps (split (ref routes) 124))
+        (let left (has deps "SeedA"))
+        (let right (has deps "SeedB"))
+        (let x (select left "|(a)" "|1"))
+        (let y (select right "|(b)" "|3"))
+        (let common (formatted template (join deps (join x y))))
+        (store s "@/Common" common)
+        (let (mut masks) (Cursor "3 2 0 1 3"))
+        (for step 0 5
+          (let mask (decimal (next-item (ref masks))))
+          (let a (+ 1 (& mask 1)))
+          (let b (+ 3 (& mask 2)))
+          (let sum (+ (select left a (u64 1)) (select right b (u64 3))))
+          (let status (+ (* 2 a) (* 4 b) (* 2 sum)))
+          (let first (== (& (+ step route) 1) 0))
+          (set! run.dev-driver first)
+          (ordered run (select first forward reverse))
+          (store s "@/SeedA" (formatted seed-a (digits-of a)))
+          (store s "@/SeedB" (formatted seed-b (digits-of b)))
+          (overlap-image s run status (routed-misses route step left right) deps)
+          (let api (fetch s "@/Common.biface"))
+          (let proof (fetch s "@/Common.bproof"))
+          (store s "@/Common" (changed common "< x 8" (args "< x" (digits-of sum))))
+          (invalid s run "requires common")
+          (need
+            (and
+              (same api (fetch s "@/Common.biface"))
+              (same proof (fetch s "@/Common.bproof")))
+            "rejected reroute changed cache")
+          (store s "@/Common" common)
+          (set! run.dev-driver (not first))
+          (ordered run (select first reverse forward))
+          (overlap-image s run status "" deps))))
+
+    (need
+      (and (== (- run.matches start) 200) (== (- run.rejected errors) 100))
+      "rerouted fan coverage"))
 
   (fn run-cache_dag ((s (ref Launch))) unit
     (uses linux (write s))
@@ -675,6 +739,7 @@
       (and (== state.matches 107) (== state.rejected 25) (== state.flips 308))
       "incomplete cache DAG")
     (overlapping s (ref state))
+    (reroute s (ref state))
     (stress-session s)
     (report-counts "dag_matches" state.matches false)
     (report-counts "dag_vc_controls" state.rejected false)
