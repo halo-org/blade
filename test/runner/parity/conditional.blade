@@ -690,8 +690,12 @@
 
     (return unit))
 
-  (fn product ((c (ref Fixture)) (round u64) (prefix (slice u8)) (suffix (slice u8)))
-    unit
+  (fn product
+    ((c (ref Fixture))
+      (nested bool)
+      (round u64)
+      (prefix (slice u8))
+      (suffix (slice u8))) unit
     (uses linux (write c) (read prefix suffix))
     (bounds (stack 393216) (heap 536870912) (steps 18446744073709551615))
 
@@ -704,18 +708,23 @@
       (let tune (decimal (split (ref row) 124)))
       (let cpu (split (ref row) 124))
       (let mode (% (+ i round) 3))
-      (let opts (% (+ i (/ round 3)) 4))
+      (let index (+ i (/ round 3)))
+      (let mask (select nested (% index 8) (+ 1 (% index 4))))
+      (let opts (select nested (select (< mask 4) mask (- 7 mask)) (- mask 1)))
       (let host (< i 4))
       (let tier
         (select host mode
           (select (< i 6) (u64 3) (select (== mode 1) (u64 1) (u64 4)))))
       (let name (join "r" (number i)))
       (let head (args name (args machine (option "dev|trace|release" mode))))
-      (let flags
-        (option "(flag neon)|(flag simd128)|(flag neon) (flag simd128)|(flag avx2)"
-          opts))
-      (let feature-text
-        (option "flag neon|flag simd128|flag neon flag simd128|flag avx2" opts))
+      (let (mut flags) (type (slice u8) ""))
+      (let (mut feature-text) (type (slice u8) ""))
+      (for bit 0 3
+        (when (!= (& mask (<< 1 bit)) 0)
+          (let feature (option "flag neon|flag simd128|flag avx2" bit))
+          (set! flags (args flags (join "(" (join feature ")"))))
+          (set! feature-text (args feature-text feature))))
+
       (let entry (args head (args cpu flags)))
       (set! rows (args rows (join "(row " (join entry ")"))))
       (let header (args head (args row.data feature-text)))
@@ -760,6 +769,51 @@
 
     (end-fields selectors.data))
 
+  (fn inactive ((c (ref Fixture))) unit
+    (uses linux (write c))
+    (bounds (stack 393216) (heap 536870912) (steps 18446744073709551615))
+
+    (let s c.s)
+    (let matrix (load (file c "matrix")))
+    (let faults (load "test/conditional/inactive.cases"))
+    (let (mut rows) (Cursor matrix))
+    (for i 0 8
+      (let row (split (ref rows) 10))
+      (let selected (option row 4))
+      (let selector (args "--row" (window row 0 (find row " "))))
+      (let query (quoted (args "audit --status" (args manifest selector))))
+      (execute s (args dev query) 0)
+      (let clean (join s.output ""))
+      (let (mut names) (Cursor choices))
+      (for j 0 4
+        (let name (next-item (ref names)))
+        (let provider (file c (join name ".blade")))
+        (let source (load provider))
+        (let before (join "(return " (join (number (* j 64)) ")")))
+        (let (mut edits) (Cursor faults))
+        (while (> (len edits.data) 0)
+          (decreases (len edits.data))
+          (let (mut edit) (Cursor (split (ref edits) 10)))
+          (let status (decimal (split (ref edit) 124)))
+          (let reason (split (ref edit) 124))
+          (save provider (replacement source before edit.data))
+          (if (same name selected)
+            (body
+              (rejected-plan c query status reason)
+              (require s (has s.errors provider) provider))
+            (body
+              (for tier 0 2
+                (execute s (args (select (== tier 0) dev release) query) 0)
+                (confirm c
+                  (and (== (len s.errors) 0) (same s.output clean)) provider))))
+          (when (== i 0)
+            (rejected-plan c
+              (quoted (args "check" (args manifest "--all-rows"))) status reason)))
+
+        (save provider source)))
+
+    (end-fields rows.data))
+
   (fn products ((c (ref Fixture))) unit
     (uses linux (write c))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -776,9 +830,16 @@
       (replacement independent "\"record.blade\" (mode trace))"
         "\"record.blade\" (and (mode trace) (not (target arm64-linux))))"))
     (for round 0 12
-      (product c round prefix tracing))
+      (product c false round prefix tracing))
 
     (selector-controls c)
+    (need (and (== c.checks 5777) (== c.controls 1840)) "target selector product")
+    (let core (window tracing 0 (find tracing "(source Options")))
+    (let selectors (join core (load "test/conditional/deep.options")))
+    (for round 0 24
+      (product c true round prefix selectors))
+
+    (inactive c)
     (save file-name original)
     (save matrix rows))
 
@@ -810,6 +871,6 @@
     (need (and (== c.checks 1589) (== c.controls 432)) "target and feature matrix")
     (set! c.dir (join dir "/"))
     (products c)
-    (need (and (== c.checks 5777) (== c.controls 1840)) "target selector product")
+    (need (and (== c.checks 14441) (== c.controls 4416)) "nested selector product")
     (count-field "manifest_checks=" c.checks)
     (return (count-field "manifest_controls=" c.controls))))
