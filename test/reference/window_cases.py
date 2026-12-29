@@ -164,6 +164,67 @@ def byte_views(image, width):
     return valid, trapped
 
 
+CROSS_SOURCE = '''(module Cross (export main) (import) (checked-slices)
+  (fn amount ((n u64)) u64 (bounds (stack 128) (steps 128))
+    (when (== n 255) (return 0xffffffffffffffff))
+    (when (== n 254) (return 0x8000000000000000)) n)
+  (fn main () u64 (uses linux) (bounds (stack 4096) (steps 65536))
+    (let (mut data) (type (array {word} 19)))
+    (for i 0 19 (set! (at data i) ({word} (+ 0x1020304050607080 i))))
+    (let base (len (argv 1)))
+    (let n (len (argv 2)))
+    (let pos (amount (len (argv 3))))
+    (let count (amount (len (argv 4))))
+    (let parent (window data base n))
+    (let items (view-as {target} parent))
+    (let child (window items pos count))
+    (when (> count 0)
+      (set! (at child 0) ({target} 0xf1e2d3c4b5a69788))
+      (set! (at parent (- n 1)) ({word} 0x1122334455667788))
+      (set! (at items (- (+ pos count) 1)) ({target} 0x9876543210abcdef)))
+    (let _ (write 1 (view-as u8 child)))
+    (let _ (write 1 (view-as u8 items)))
+    (let _ (write 1 (view-as u8 data)))
+    (len items)))'''
+
+
+def cross_views(image, width, target):
+    # Widening drops a partial final element. Observe that tail and the
+    # canaries around the parent, including unaligned views and singleton
+    # children where the three stores may overwrite one another.
+    original = b''.join((0x1020304050607080 + i).to_bytes(8, 'little')[:width]
+                        for i in range(19))
+    valid = trapped = 0
+    for base in range(max(2, target // width)):
+        for n in sorted({0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 19 - base}):
+            end = n * width // target
+            pairs = {(0, 0), (0, end), (0, end + 1), (end, 0), (end, 1), (end + 1, 0),
+                     (255, 1), (1, 255), (254, 254), (254, 0), (0, 254)}
+            for pos in (0, 1, end // 2, max(0, end - 1)):
+                if pos < end:
+                    pairs.update(((pos, 1), (pos, end - pos), (pos, end - pos + 1)))
+            for pos, count in sorted(pairs):
+                cmd = [image, *('x' * x for x in (base, n, pos, count))]
+                # Encodings 254 and 255 denote 2^63 and 2^64-1. Both are
+                # larger than any byte or element count in this array.
+                if base + n > 19 or pos + count > end:
+                    assert not checked(*cmd, status=255).stdout, (image, base, n, pos, count)
+                    trapped += 1
+                    continue
+                data = bytearray(original)
+                parent = memoryview(data)[base * width:(base + n) * width]
+                items = parent[:end * target]
+                child = items[pos * target:(pos + count) * target]
+                if count:
+                    child[:target] = bytes.fromhex('8897a6b5c4d3e2f1')[:target]
+                    parent[-width:] = bytes.fromhex('8877665544332211')[:width]
+                    child[-target:] = bytes.fromhex('efcdab1032547698')[:target]
+                expected = bytes(child) + bytes(items) + data
+                assert checked(*cmd, status=end).stdout == expected, (image, base, n, pos, count)
+                valid += 1
+    return valid, trapped
+
+
 def compare_tiers(cli):
     work = cli.exe.parent
     source = work / 'windows.blade'
@@ -186,6 +247,20 @@ def compare_tiers(cli):
             print(f'window_image={image.name} window_valid={valid} window_trapped={trapped}')
             valid, trapped = byte_views(image, width)
             print(f'byte_view={image.name} valid={valid} trapped={trapped}')
+
+    valid = trapped = 0
+    for width, target in product((1, 2, 4, 8), (2, 4, 8)):
+        if width == target:
+            continue
+        source.write_text(CROSS_SOURCE.format(word=f'u{8 * width}', target=f'u{8 * target}'))
+        for name, exe, mode in compilers:
+            image = work / f'views-{width}-{target}-{name}'
+            checked(exe, mode, source, '-o', image)
+            ok, bad = cross_views(image, width, target)
+            valid += ok
+            trapped += bad
+    assert (valid, trapped) == (5820, 11168), (valid, trapped)
+    print(f'cross_views_valid={valid} cross_views_trapped={trapped}')
 
 
 if __name__ == '__main__':
