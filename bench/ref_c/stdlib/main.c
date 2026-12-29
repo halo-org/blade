@@ -219,5 +219,7 @@ int main(void) {
     bench_derivations();
     bench_emission();
     bench_ports();
+    bench_hostdata();
+    bench_cborout();
     return fflush(stdout) != 0;
 }
