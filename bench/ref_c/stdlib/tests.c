@@ -48,6 +48,8 @@
 #include "srvwindows.h"
 #include "pageorder.h"
 #include "nestcuts.h"
+#include "dnsheads.h"
+#include "dotquads.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1038,6 +1040,20 @@ static void nestcuts_cases(void) {
           "JSON child beyond depth limit");
 }
 
+static void dnsheads_cases(void) {
+    check(dnsheads_sample(1, 0, 11, 12) == UINT64_C(0x20db1dd7106b147),
+          "rewrite from preserved fields after a short header");
+    check(dnsheads_sample(1, 255, 65535, 65536) == UINT64_C(0xb3c9448da933ec64),
+          "rotate counts without writing an oversized packet");
+}
+
+static void dotquads_cases(void) {
+    check(dotquads_sample(1, 0, 0, 0) == UINT64_C(0x346b7ceeae2d7b37),
+          "leading zero and the default route");
+    check(dotquads_sample(1, 1, 3, 32) == UINT64_C(0x5ec81900d014fd53),
+          "oversized last octet and exact host route");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1103,4 +1119,6 @@ void test_kernels(void) {
     srvwindows_cases();
     pageorder_cases();
     nestcuts_cases();
+    dnsheads_cases();
+    dotquads_cases();
 }

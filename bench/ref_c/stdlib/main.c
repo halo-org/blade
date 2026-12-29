@@ -273,5 +273,7 @@ int main(void) {
     bench_srvwindows();
     bench_pageorder();
     bench_nestcuts();
+    bench_dnsheads();
+    bench_dotquads();
     return fflush(stdout) != 0;
 }
