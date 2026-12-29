@@ -52,6 +52,8 @@
 #include "dotquads.h"
 #include "slidemoves.h"
 #include "fileviews.h"
+#include "zipweights.h"
+#include "objectkeys.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1070,6 +1072,20 @@ static void fileviews_cases(void) {
           "retry an oversized path without its last byte");
 }
 
+static void zipweights_cases(void) {
+    check(zipweights_sample(1, 0, 1, 1) == UINT64_C(0x9806689cb5c56d9f),
+          "empty prefix with maximum unsigned weight");
+    check(zipweights_sample(1, 129, 129, 31) == UINT64_C(0xf3f97294feb0e2e),
+          "empty suffix after the longest staggered product");
+}
+
+static void objectkeys_cases(void) {
+    check(objectkeys_sample(1, 0, 1, 0) == UINT64_C(0x1dbed8666bef0284),
+          "single zero key needs a Unicode escape");
+    check(objectkeys_sample(1, 61, 31, 92) == UINT64_C(0xabe87eea555b67a3),
+          "quote a final backslash before the key delimiter");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1139,4 +1155,6 @@ void test_kernels(void) {
     dotquads_cases();
     slidemoves_cases();
     fileviews_cases();
+    zipweights_cases();
+    objectkeys_cases();
 }

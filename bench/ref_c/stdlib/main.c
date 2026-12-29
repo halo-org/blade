@@ -277,5 +277,7 @@ int main(void) {
     bench_dotquads();
     bench_slidemoves();
     bench_fileviews();
+    bench_zipweights();
+    bench_objectkeys();
     return fflush(stdout) != 0;
 }

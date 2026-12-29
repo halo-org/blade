@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,457 workloads in both Blade Dev and Release,
+The first command checks 1,489 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -143,6 +143,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [dotquads](dotquads.blade) | Invalid three-byte decimal octets, IPv4 CIDR masking and membership after single-bit edits |
 | [slidemoves](slidemoves.blade) | Overlapping byte copies in both directions with short destinations and a 4 KiB snapshot limit |
 | [fileviews](fileviews.blade) | Memory file lookups with a final-byte mismatch, a shared zero byte and clipped reads at the path limit |
+| [zipweights](zipweights.blade) | Mixed-width dot products on staggered byte windows, split at every prefix and resumed with wrapping sums |
+| [objectkeys](objectkeys.blade) | Escaped JSON member names, missing comma and colon capacity, premature object closes and exact retries |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -567,6 +569,17 @@ sets the last byte of both names to zero. Neither lookup should touch
 the destination. The driver restores the original name and retries the
 read at full length and one byte shorter. The shorter path fits even
 when the original path exceeds the 4,095-byte limit.
+
+The two dot products pair 64-bit weights with different windows of the
+same bytes. A third calculation splits the shifted window at every
+possible position, including empty prefixes and suffixes. Blade resumes
+from the prefix sum. C adds both partial sums modulo 2^64.
+
+Each JSON object has two members. The second key includes a zero byte,
+another control byte, a quote or a backslash. The first attempts to
+write the key and value allow space for the token but not its separator.
+The checksum covers the whole output after these attempts and after the
+object closes. A close between the key and its value must fail.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
