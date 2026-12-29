@@ -8,6 +8,7 @@
    and objdump each see exactly the same instruction encodings. */
 enum { INDEXED_OPERANDS = 8 * 4 * 4 * 8 * 8 * 16, BRANCH_CASES = 2 * INDEXED_OPERANDS,
        CARRY_CASES = 2 * INDEXED_OPERANDS, PARTIAL_CASES = 2 * INDEXED_OPERANDS,
+       SELECT_CASES = 3 * INDEXED_OPERANDS,
        FLAG_SLOT = 1024, FALLTHROUGH = 0x13572468 };
 typedef struct {
     uint8_t code[32];
@@ -81,6 +82,23 @@ static void encode_partial(IndexedCase *b, unsigned n)
     x_imm(&c, X_CMP, b->width, slot, b->imm);
     b->next = c.n;
     x_unary(&c, n & 1 ? X_DEC : X_INC, b->width, slot);
+    b->move = c.n;
+    x_set(&c, b->cc, xs(b->reg, b->index, b->scale, b->disp + FLAG_SLOT));
+    if (!x_link(&c)) abort();
+    b->size = c.n;
+}
+
+/* Two update operations and two destinations for each non-byte width.
+   Each group of 1024 operands shares a width, scale and register pair. */
+static void encode_select(IndexedCase *b, unsigned n)
+{
+    unsigned row = n / 4, group = 16 * 8 * 8;
+    indexed_operands(b, row + group * (1 + row / (3 * group)));
+    XCode c = x_init(b->code, sizeof b->code, NULL, 0);
+    XRM slot = xs(b->reg, b->index, b->scale, b->disp);
+    x_imm(&c, n & 1 ? X_SUB : X_ADD, b->width, slot, b->imm);
+    b->next = c.n;
+    x_cmov(&c, b->cc, b->width, n & 2 ? X_R15 : X_DX, slot);
     b->move = c.n;
     x_set(&c, b->cc, xs(b->reg, b->index, b->scale, b->disp + FLAG_SLOT));
     if (!x_link(&c)) abort();
