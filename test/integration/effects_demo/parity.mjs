@@ -83,6 +83,24 @@ for (const sample of ['#a0F', '#F0a394', '#a0F\n', '#F0a394\n']) {
         }
     }
 }
+// Reparse each short color's expansion in the other slot. This catches
+// handlers that emit a line the next invocation cannot consume unchanged.
+for (let n = 0; n < 4096; ++n) {
+    const digits = n.toString(16).padStart(3, '0');
+    const input = Buffer.from('#' + digits[0] + digits[1].toUpperCase() + digits[2]);
+    const line = Buffer.from(reference(input));
+    input.copy(bytes, p);
+    assert.equal(run(p, input.length, out), 0);
+    assert.deepEqual(bytes.subarray(out, out + 8), line);
+    assert.equal(run(out, 8, p), 0);
+    assert.deepEqual(bytes.subarray(p, p + 8), line);
+    assert.deepEqual(bytes.subarray(out, out + 8), line);
+    v8 += 2;
+    if (n % 65 === 0) {
+        simulate(input, p, out, line, 0);
+        simulate(line, out, p, line, 0);
+    }
+}
 // Put the result directly next to the input in both directions. Check
 // the entire data area, including the part of a previous line that is
 // outside this request. Replay the exact address pairs on the simulator.

@@ -105,6 +105,21 @@ for (const hex of ['00c2807f', '41e0a08042', '41ed9fbf42', '41eda08042',
     }
 }
 
+// Keep the continuation bytes resident across two short reads. Changing
+// the length alone must suffice to invalidate and restore a scalar.
+for (const tail of ['c2bf', 'df80', 'e0a080', 'ed9fbf', 'f0908080', 'f48fbfbf']) {
+    const input = Buffer.concat([Buffer.from('prefix'), Buffer.from(tail, 'hex')]);
+    const at = end - input.length, out = at - width;
+    const data = Buffer.from(edge.memory.buffer);
+    input.copy(data, at);
+    for (const n of [input.length, 7, input.length - 1, 6, 0, input.length]) {
+        const expected = Buffer.from(data.subarray(src));
+        reference(input.subarray(0, n)).copy(expected, out - src);
+        assert.equal(edge.run(at, n, out), width);
+        assert.deepEqual(data.subarray(src), expected);
+    }
+}
+
 const input = Buffer.alloc(dst - src);
 for (;;) {
     const n = readSync(process.stdin.fd, input, 0, input.length);
