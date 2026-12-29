@@ -1,14 +1,15 @@
 # Blade
 
-Blade is a statically typed systems Lisp for x86-64 Linux. Its compiler is
-written in Blade and builds standalone executables without a C toolchain,
-external linker or garbage collector. You can check contracts and resource
-limits at build time and repeat the machine-code checks without the source.
+Blade is a statically typed systems Lisp. Its compiler is written in Blade
+and emits standalone x86-64 Linux executables without a C toolchain,
+external linker or garbage collector. You can check source contracts and
+resource limits at build time, then check the executable without the source.
 
 ## Build a word counter
 
-Start at the root of a trusted checkout on a filesystem that allows execution.
-The bootstrap needs only POSIX `/bin/sh`, `mkdir` and `chmod`.
+Use a trusted checkout on x86-64 Linux and a filesystem that allows
+execution. Run the commands from the repository root. The bootstrap needs
+only a POSIX `/bin/sh`, `mkdir` and `chmod`.
 
 ```sh
 ./bootstrap.sh build
@@ -17,35 +18,60 @@ printf 'red green\n' | build/wc
 build/blade_rel verify build/wc
 ```
 
-The bootstrap builds the Release compiler, `blade_rel`. The next command
-uses it to build [wc.blade](examples/wc.blade) with resource checks enabled.
-The counter prints `1 2 10` for one newline, two words and ten bytes.
-`verify` checks the executable and exits silently on success. It does not
-check the word count.
+The bootstrap produces the Release compiler, `blade_rel`. The next command
+builds [wc.blade](examples/wc.blade) with resource checks enabled. The
+counter prints `1 2 10` for one newline, two words and ten bytes. `verify`
+checks the executable and exits silently on success. It does not check the
+word count.
 
-## Choose an example
+## Documentation
 
-Start with the [meter](examples/meter/README.md) to try shared and exclusive
-loans without I/O. For a larger program, choose one of these nine services.
-Each separates protocol logic from I/O (Sans-I/O). Run it over Linux pipes,
-then replay the same logic with an in-memory console and clock. None of the
-examples needs a network connection.
-
-| Guide | Try it |
+| Guide | Task |
 | --- | --- |
-| [HTTP status board](examples/status_app/README.md) | Post a message, then read it as JSON and HTML. |
-| [RESP key-value service](examples/resp_kv/README.md) | Set and read a key in one stream. |
-| [WebSocket relay](examples/ws_relay/README.md) | Echo a message and send a copy to a subscriber. |
-| [DNS filter](examples/dns_filter/README.md) | Route the same question differently by client address. |
-| [Encrypted echo](examples/noise_chat/README.md) | Exchange four messages and change stream keys halfway through. |
-| [Signed audit log](examples/audit_log/README.md) | Reject a whole batch of signed CBOR records on a duplicate. |
-| [Replicated key-value store](examples/raft_kv/README.md) | Isolate a Raft leader and replace an uncommitted write. |
-| [HTTP audit proxy](examples/http_proxy/README.md) | Check a client address and forward a signed HTTP request. |
-| [Rate limiter](examples/rate_limiter/README.md) | Set tenant quotas and replay bursts, clock faults and short writes. |
+| [Tutorial](docs/tutorials.md) | Build a zero-heap RESP service and reproduce a failing replay. |
+| [Sans-I/O](docs/sans-io.md) | Trace an HTTP request and replace Linux I/O with memory buffers. |
+| [Verification](docs/verification.md) | Read proof results, replay evidence and check a native image. |
+| [Verification cookbook](docs/cookbook.md) | Tighten a budget and test a proof by changing the function body. |
+| [Trust model](docs/trust-model.md) | Identify the assumptions behind each check and what it leaves open. |
+| [Architecture](docs/architecture.md) | Follow the bootstrap from the seed bytes to a self-hosted compiler. |
+| [Backends](docs/backends.md) | Compare x86-64 Linux with the ARM64 Linux and Wasm32 subsets. |
 
-The [full test suite](test.sh) (`--full`) runs the
-[commands in all ten guides](test/runner/example.commands) and checks
-the output and exit status.
+## Replay a Sans-I/O service
+
+Each service separates protocol logic from I/O. Run a batch over Linux
+pipes, then run the same logic with an in-memory console and a controlled
+clock. No network connection is needed. The [replay guide](docs/sans-io.md)
+shows how to build, verify and run all four replays. The example keys are
+public test data.
+
+| Service | Replay checks | Replay stack limit (bytes) |
+| --- | --- | ---: |
+| [HTTP status board](examples/status_app/README.md) | Short writes preserve JSON and HTML. A backward clock fails. | [10,624](examples/status_app/replay.blade) |
+| [Capability gateway](examples/cap_gateway/README.md) | A valid signature cannot authorize an out-of-range destination. | [8,568](examples/cap_gateway/replay.blade) |
+| [Webhook relay](examples/webhook_relay/README.md) | Duplicate event IDs fail. Accepted events stay in input order. | [63,960](examples/webhook_relay/replay.blade) |
+| [Multiplexing broker](examples/mux_broker/README.md) | A full ring succeeds. One more publication rejects the batch. | [5,248](examples/mux_broker/replay.blade) |
+
+Each replay's `main` declares a zero-byte heap budget. `build --nonfunc`
+checks that budget and the stack and step limits. The table shows stack
+limits for the replays, not the Linux adapters or measured memory use.
+
+A checked executable can still have `[unproved]` source clauses. For example,
+the [status board](examples/status_app/status.blade) uses `status-transcript`
+in a postcondition. The prover treats this term as opaque. Replay tests the
+response bytes for specific inputs. It does not prove the postcondition.
+
+### Other examples
+
+- Learn shared and exclusive loans without I/O in the [meter](examples/meter/README.md).
+- Compare a [RESP key-value service](examples/resp_kv/README.md) with a
+  [replicated store](examples/raft_kv/README.md) that can lose a leader.
+- Route messages with the [WebSocket relay](examples/ws_relay/README.md),
+  [DNS filter](examples/dns_filter/README.md) or [HTTP audit proxy](examples/http_proxy/README.md).
+- Try the [encrypted echo](examples/noise_chat/README.md),
+  [signed audit log](examples/audit_log/README.md) or [rate limiter](examples/rate_limiter/README.md).
+
+The [full test suite](test.sh) runs the [guide commands](test/runner/example.commands)
+for the meter and the services above. It checks output and exit status.
 
 ## Read a Blade program
 
@@ -134,31 +160,28 @@ emit no runtime code.
 ### Buffer a stream
 
 [Buffered](src/std/io/buffered.blade) moves bytes without allocating or
-calling the host. Create a `BufferedReader` with `(reader (len input))` or a
-`BufferedWriter` with `(writer (len output))`. Use 1 to 4096 bytes per buffer.
-Each cursor records the capacity, not the storage. Pass the same buffer on
-every call and use `mut-ref` to advance the cursor.
+calling the host. A cursor records the capacity, not the storage. Supply a
+buffer of 1 to 4096 bytes. Pass the same buffer on each call and use
+`mut-ref` to advance the cursor.
 
-When `buffered-count` is zero, fill the input buffer and pass the byte count
-to `commit-input`. With `Console`, `refill` from `BufferedInput` returns a positive
-count, zero at EOF or a negative error. Both `read-byte` and `peek-buffered`
-return `NoByte` (256) when the requested byte is unavailable. A peek uses an
-offset from the next unread byte and does not advance the cursor.
-
-`read-until` copies through the delimiter into a separate destination.
-`read-line` uses LF. Check `count` for the number copied and `stop` for the
-reason. `ReadStop.Delimiter` includes the delimiter. Otherwise `ReadStop.Full`
-means the destination filled and `ReadStop.Empty` means to refill the input.
-
-`write-byte` returns false when full. `write-slice` returns the count accepted.
-For `write-u64-dec`, start at offset zero. If `complete` is false, make room
-and retry the same value at offset `next`.
-
-With `Console`, pass only `(window output 0 (pending-count (ref w)))` to
-`flush` from `BufferedOutput`. It returns the count accepted, stopping on an
-error or lack of progress. Pass this count and the whole output buffer to
-`consume-output` even on a short write. This keeps just the unsent suffix for
-retry. See the [in-memory stream tests](test/property/buffered.blade).
+- Start a reader with `(reader (len input))`. When `buffered-count` is zero,
+  fill the buffer and pass the byte count to `commit-input`. With `Console`,
+  `refill` from `BufferedInput` returns a positive count, zero at EOF or a
+  negative error.
+- Use `read-byte` to consume a byte or `peek-buffered` to look ahead from
+  the next unread byte. Both return `NoByte` (256) for an unavailable byte.
+  `read-until` copies through the delimiter into a separate buffer.
+  `read-line` uses LF. Check `count` for the bytes copied and `stop` for
+  `ReadStop.Delimiter`, `ReadStop.Full` (destination full) or `ReadStop.Empty`
+  (refill needed).
+- Start a writer with `(writer (len output))`. `write-byte` returns false
+  when full. `write-slice` returns the count accepted. For `write-u64-dec`,
+  start at offset zero. If `complete` is false, make room and retry the same
+  value at offset `next`.
+- Pass only `(window output 0 (pending-count (ref w)))` to `flush` from
+  `BufferedOutput`. Pass the count it returns and the whole buffer to
+  `consume-output`, even on a short write. This keeps the unsent suffix for
+  retry. See the [in-memory stream tests](test/property/buffered.blade).
 
 ### Choose a value
 
@@ -360,12 +383,19 @@ A `spec` states what callers must supply (`requires`) and what the function
 promises (`ensures`). For `App.app`, `ensures [proved] (<= result 1)` limits
 the return value to zero or one. It says nothing about the printed counts.
 
-`audit` lists public contracts and assumptions. `--status` shows proof results
-but assumes well-typed bodies and allows missing imports. `--strict` requires
-all imports, checks concrete function bodies and exits 6 for unproved
-exported contracts or struct invariants. Private claims can remain unproved.
-A proof hint alone does not prove a contract. The standard library marks
-assumptions about Linux system calls with `trust`.
+`audit` lists public contracts and assumptions. Choose the check you need:
+
+- `--status` reports proof results. It assumes well-typed bodies and allows
+  missing imports. `[unproved]` means the check established no proof, not
+  that it found a counterexample.
+- `--strict` requires all imports and checks concrete function bodies. It
+  exits 6 for unproved exported contracts or struct invariants. Private
+  clauses can remain unproved.
+
+The [proof kernel](src/kernel.blade) checks evidence for the conditions the
+compiler generates. A proof hint alone does not prove a contract. The
+standard library uses `trust` to declare assumptions about Linux system calls.
+See the [trust model](docs/trust-model.md) for the limits of these checks.
 
 ### Resources
 
@@ -393,15 +423,17 @@ body instead. The check uses `charged` to compute the remaining `spare`.
 
 ### Machine code
 
-A normal native `build` checks control flow, calls and stack use. `verify`
-repeats those checks without source. For `(ct)` functions, it looks for
-branches and addresses that depend on secrets. It does not measure timing
-or prove that the executable matches its source.
+An ordinary x86-64 Linux `build` checks control flow, call targets and stack
+use against the limits in the executable. `verify` repeats those checks
+without source. For `(ct)` functions it also checks for secret-dependent
+branches and addresses in the supported instructions. It does not measure
+timing or prove that the executable implements the source.
 
-Use `--certificate=PATH` to build a single module in the supported subset.
-This writes an executable and a separate translation certificate. `verify`
-does not accept this output format. Certificates and the ARM64 and Wasm32
-targets require explicit bounds. Use `trace` only for diagnostics.
+Use `--certificate=PATH` for a single module in the supported subset. This
+[separate build path](docs/verification.md) writes an executable and a
+translation certificate. `verify` does not accept this format. Certificates
+and the ARM64 and Wasm32 targets require explicit bounds. Use `trace` only
+for diagnostics.
 
 ```sh
 build/blade_rel build --certificate=build/probe.btv test/blade/nonfunc/entry.blade -o build/probe
@@ -593,10 +625,11 @@ prints the report. The second checks it and prints only test counts.
 ./bench/check_report.sh --check build
 ```
 
-The [report driver](bench/report_driver.blade) checks that both compilers
-reproduce themselves byte for byte. With `--check` it also compares Dev and
-Release builds of the [reporter](bench/report.blade), independently recounts
-the rows and tests invalid inputs. Expect `report_rows=15 report_controls=16`.
+The [report driver](bench/report_driver.blade) checks that Dev and Release
+each reproduce themselves byte for byte. With `--check` it also compares
+Dev and Release builds of the [reporter](bench/report.blade), independently
+recounts the rows and tests invalid inputs. Expect
+`report_rows=15 report_controls=16`.
 
 ### Read the audit rows
 
@@ -627,8 +660,8 @@ is the largest declaration, not a measured stack peak.
 ## Measure performance
 
 Run `bench/scoreboard.sh --paired --samples 3` for a cold bootstrap, compiler
-timings and [native workloads](bench/blade/checksums.txt). This command
-needs GCC, `taskset` and 800 MB of memory.
+timings and [native workloads](bench/blade/checksums.txt). The paired run
+needs GCC and `taskset`. Allow 800 MB for the dot product input.
 
 - `bootstrap` times one build from the seeds. The self-compilation and
   verification rows show medians of three runs. The word counter row
@@ -657,8 +690,10 @@ steps per second. It reports the median of seven runs after a warmup.
 
 [bootstrap.sh](bootstrap.sh) builds the compiler from [seed/](seed/),
 [lisp/](lisp/) and [boot/](boot/). The first pass ignores proofs and purity.
-Dev and Release must each reproduce themselves byte for byte. This checks
-reproducibility, not correctness.
+The [fixed-point check](boot/fixed.lisp) compares each compiler with its own
+rebuild, not Dev with Release. Matching bytes establish reproducibility for
+these builds, not compiler correctness. The sizes below count executable
+bytes, not everything you must trust.
 
 Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 6,741 bytes.
 
