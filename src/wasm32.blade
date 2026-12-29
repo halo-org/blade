@@ -470,10 +470,11 @@
 
   (fn only-pushes ((c (ref Wasm)) (bytes (slice u8)) (start u64)) bool
     (uses (read c bytes))
-    (bounds (stack 104) (steps 268435456))
+    (bounds (stack 88) (steps 268435456))
 
     (let (mut immediate) false)
     (for p 0 (len bytes)
+      (invariant (<= p (len bytes)))
       (let opcode (at bytes p))
       (if immediate
         (body
@@ -483,9 +484,8 @@
           (when (and get (> (at c.slots (at bytes (+ p 1)) pending) start))
             (return false))
           (set! immediate (or get (== opcode WOp.Const32)))
-          (let compare (< (- opcode WOp.EqZero) 11))
-          (let integer (or (< (- opcode WOp.Add) 3) (< (- opcode WOp.And) 8)))
-          (when (not (or immediate compare integer)) (return false)))))
+          (when (not (or immediate (== opcode WOp.EqZero) (word-binary opcode)))
+            (return false)))))
 
     (not immediate))
 
@@ -1072,6 +1072,7 @@
       (local-get output tag)
       (byte output WOp.EqZero))
     (for j 0 32
+      (invariant (<= j 32))
       (when (!= (& mask (<< (u64 1) j)) 0)
         (tag-equal output tag (+ j 1))
         (when any (byte output WOp.Or))
@@ -1100,6 +1101,7 @@
       (local-get o tag)
       (le o WSeq.ReturnEnd 2))
     (for j 0 32
+      (invariant (<= j 32))
       (when (!= (& (^ mask propagate) (u32 (<< (u64 1) j))) 0)
         (let level (at c.labels j))
         (require-portable c f.node (and (!= level 0) (<= level c.level)))
@@ -2162,6 +2164,7 @@
             (when (== limit 0)
               (emit-immediate o WOp.Branch depth)
               (for d 0 depth
+                (invariant (<= d depth))
                 (byte o WOp.End)))
             (byte o WOp.End)
             (when
@@ -2484,9 +2487,10 @@
     (let stores (read-loop b body base))
     (let end (+ stores (* n UpdateWord)))
     (when (or (== stores 0) (> end (len b))) (return 0))
-    (for j 0 n
-      (let i (+ stores (* j UpdateWord)))
-      (let off (at b (+ start (* j LoadBinding) 4)))
+    (for store 0 n
+      (invariant (<= store n))
+      (let i (+ stores (* store UpdateWord)))
+      (let off (at b (+ start (* store LoadBinding) 4)))
       (let op (at b (+ i 9)))
       (when
         (or
@@ -2498,21 +2502,23 @@
           (!= (at b (+ i 5)) 0)
           (!= (at b (+ i 6)) off)
           (!= (at b (+ i 7)) WOp.LocalGet)
-          (and (>= (- op WOp.Add) 3) (>= (- op WOp.And) 8))
+          (not (word-binary op))
           (!= (at b (+ i 10)) WOp.Store32)
           (!= (at b (+ i 11)) 0)
           (!= (at b (+ i 12)) off))
         (return 0)))
 
-    (for j 0 n
-      (let p (+ start (* j LoadBinding)))
+    (for load 0 n
+      (invariant (<= load n))
+      (let p (+ start (* load LoadBinding)))
       (local-get o base)
       (emit-bytes o (window b p 5))
       (emit-immediate o WOp.LocalTee (at b (+ p 6))))
 
     (emit-bytes o (window b body (- stores body)))
-    (for j 0 n
-      (let p (- end (* j UpdateWord)))
+    (for lane 0 n
+      (invariant (<= lane n))
+      (let p (- end (* lane UpdateWord)))
       (emit-bytes o (window b (- p 6) 6)))
 
     end)
@@ -2802,7 +2808,6 @@
     (when
       (or
         (> (+ i SpanHeader) (len b))
-        (!= (at b (+ i 2)) WOp.LocalGet)
         (!= (at b (+ i 4)) WOp.Add)
         (!= (at b (+ i 5)) WOp.LocalSet)
         (!= (at b (+ i 7)) WOp.Loop)
@@ -2991,7 +2996,6 @@
     (when
       (and
         (<= (+ i 6) (len b))
-        (== (at b (+ i 2)) WOp.LocalSet)
         (== (at b (+ i 4)) WOp.LocalGet)
         (or (== (at b (+ i 5)) (at b (+ i 1))) (== (at b (+ i 5)) (at b (+ i 3)))))
       (local-get o (at b (+ i 1)))
@@ -3003,37 +3007,32 @@
     (uses (write c))
     (bounds (stack 568) (steps 281474976710656))
 
-    (let o c.out)
-    (let size (- o.used start))
+    (let size (- c.out.used start))
     (when (> size 16384) (return unit))
     (let b (window (view-as u8 c.strings) 0 size))
     (for j 0 size
-      (set! (at b j) (at o.data (+ start j))))
+      (set! (at b j) (at c.out.data (+ start j))))
 
-    (set! o.used start)
+    (set! c.out.used start)
     (let (mut i) (type u64))
     (while (< i size)
       (decreases (- size i))
-      (let load
-        (and
-          (<= (+ i LoadBinding) size)
-          (== (at b i) WOp.LocalGet)
-          (or (== (at b (+ i 2)) WOp.Load32) (== (at b (+ i 2)) WOp.Load8))))
+      (let op (at b i))
       (let (mut end) (type u64))
-      (when (and (not load) (== (at b i) WOp.LocalGet))
-        (set! end (compact-local o b i))
-        (when (== end 0) (set! end (compact-reverse o b i)))
-        (when (== end 0) (set! end (span-loops o b i))))
-      (when (== (at b i) WOp.Loop) (set! end (guarded-loop o b i)))
-      (when (== (at b i) WOp.If) (set! end (tail-guard o b i)))
-      (when (< (- (at b i) WOp.EqZero) 11) (set! end (conditional-step o b i)))
-      (when (and (== (at b i) WOp.LocalSet) (retain-value b i)) (set! end (+ i 2)))
-      (when load (set! end (forward-loads o b i)))
-      (when (and (== end 0) (== (at b i) WOp.LocalGet) (delay-value b i))
-        (set! end (+ i 2)))
+      (when (and (== op WOp.LocalGet) (< (+ i 2) size))
+        (let next (at b (+ i 2)))
+        (when (== next WOp.LocalSet) (set! end (compact-local c.out b i)))
+        (when (== next WOp.Const32) (set! end (compact-reverse c.out b i)))
+        (when (== next WOp.LocalGet) (set! end (span-loops c.out b i)))
+        (when (== next WOp.Load32) (set! end (forward-loads c.out b i)))
+        (when (and (== end 0) (delay-value b i)) (set! end (+ i 2))))
+      (when (== op WOp.Loop) (set! end (guarded-loop c.out b i)))
+      (when (== op WOp.If) (set! end (tail-guard c.out b i)))
+      (when (< (- op WOp.EqZero) 11) (set! end (conditional-step c.out b i)))
+      (when (and (== op WOp.LocalSet) (retain-value b i)) (set! end (+ i 2)))
       (when (== end 0)
         (set! end (next-op b i))
-        (emit-bytes o (window b i (- end i))))
+        (emit-bytes c.out (window b i (- end i))))
       (set! i end)))
 
   (struct WLink
