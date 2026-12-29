@@ -2144,6 +2144,84 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     assert.deepEqual([ready - beforeScalar, scalarEarly, scalarLate], [3744, 64, 32]);
     console.log(JSON.stringify({scalar_returns: ready - beforeScalar, scalar_early: scalarEarly,
         scalar_after: scalarLate, guarded_pairs: kept, guarded_traps: rejected}));
+
+    // Keep the repeated local live on both sides of a scaled difference.
+    // Include cancellation, a negative bias and a two-byte coefficient.
+    const beforeTerms = ready;
+    let termEarly = 0, termLate = 0;
+    for (const [tag, outer, inner, count, bias, limit] of [
+        ['cancel', '+', '-', 3, 4, 62], ['negative', '-', '+', 2, 63, 65],
+        ['wide', '-', '-', 63, 7, 66], ['unit', '+', '+', 1, 17, 65],
+    ]) {
+        exerciseTail('term-' + tag, limit,
+            `(let v (${outer} (+ (at src 0) 7) (${inner} n 3)))
+    (return (- v (+ (* n ${count}) ${bias})))`, (word, n) => {
+                const rhs = inner === '+' ? n + 3 : n - 3;
+                const v = word + 7 + (outer === '+' ? rhs : -rhs);
+                return v - Math.imul(n, count) - bias;
+            });
+    }
+
+    // Neither the comparison's bit nor the input local needs a spill.
+    // A subtraction detects an accidental swap of the two stack operands.
+    for (const op of ['-', '^']) {
+        exerciseTail('bit-' + (op === '-' ? 'minus' : 'xor'), 62,
+            `(let v (u32 (>= (at src 0) n)))
+    (when (< v 7) (return (${op} n v)))
+    (return (+ v 31))`, (word, n) => {
+                const v = Number(word >= n);
+                return op === '-' ? n - v : n ^ v;
+            });
+    }
+
+    // The value of a discarded dividend is irrelevant. Its load and
+    // the divisor are not: a late fault keeps both completed stores.
+    for (const op of ['/', '%']) for (const late of [false, true]) {
+        const name = (op === '/' ? 'div' : 'rem') + (late ? '-late' : '-early');
+        const {run, heap} = exerciseTail('unused-' + name, late ? 103 : 72,
+            `${late ? '(for i 0 2 (set! (at dst i) (+ n (u32 i))))' : ''}
+    (let ignored (${op} (^ (at src 0) 7) ${late ? '(- n 1)' : 'n'}))
+    (set! (at dst 1) 23)
+    (return (at src 1))`, (word, n, d, dest) => {
+                if (late) wire(n, n + 1).copy(dest);
+                if (n === Number(late)) {
+                    if (late) ++termLate; else ++termEarly;
+                    return null;
+                }
+                dest.writeUInt32LE(23, 4);
+                return d;
+            });
+        heap.fill(0x5a);
+        const after = Buffer.from(heap);
+        if (late) wire(3, 4).copy(after, 11);
+        assert.throws(() => run(heap.length - 3, 3, 11), WebAssembly.RuntimeError);
+        assert.deepEqual(heap, after, name + ': missing dividend load');
+    }
+
+    // Remainders cannot reach all ones. Sums and differences can, so
+    // adding one to a folded offset must preserve the wrapping divisor.
+    for (const [tag, expr, value] of [
+        ['rem', '(% (at src 0) n)', (x, n) => n ? x % n : null],
+        ['masked', '(& (% (at src 0) n) 31)', (x, n) => n ? (x % n) & 31 : null],
+        ['sum', '(+ (at src 0) (- n 1))', (x, n) => x + n - 1],
+        ['diff', '(- (at src 0) (+ n 1))', (x, n) => x - n - 1],
+    ]) {
+        const {run, heap} = exerciseTail('quotient-' + tag, tag === 'rem' || tag === 'masked' ? 68 : 71,
+            `(let v ${expr})
+    (let ignored (at dst 1))
+    (return (/ v (+ v 1)))`, (word, n) => {
+                const v = value(word, n);
+                if (v !== null && (v >>> 0) !== 0xffffffff) return 0;
+                ++termEarly;
+                return null;
+            });
+        heap.fill(0);
+        assert.throws(() => run(7, 3, heap.length - 7), WebAssembly.RuntimeError);
+        assert.deepEqual(heap, Buffer.alloc(heap.length));
+    }
+    assert.deepEqual([ready - beforeTerms, termEarly, termLate], [3144, 312, 128]);
+    console.log(JSON.stringify({term_returns: ready - beforeTerms, term_early: termEarly,
+        term_after: termLate}));
 }
 
 // Use checked slices to force the same out-of-range access on all three
@@ -2322,4 +2400,50 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     }
     assert.deepEqual([windowCases - prior, windowTraps - traps], [96, 64]);
     console.log(JSON.stringify({successor_bounds_returns: 96, successor_bounds_faults: 64}));
+}
+
+// A scaled difference can wrap before a checked source or destination
+// index. Distinguish a fault before the loop from one after its stores.
+{
+    const prior = windowCases, traps = windowTraps;
+    const name = 'term-bounds';
+    const file = join(dir, name + '.blade');
+    writeFileSync(file, `(module ReturnedWindows
+  (export run)
+  (import)
+  (checked-slices)
+  (fn run ((src (slice u32)) (dst (mut-slice u32))) u32
+    (uses (read src) (write dst))
+    (bounds (stack 1024) (steps 8192))
+    (let n (at src 0))
+    (let k (at src 1))
+    (let v (at src (- (+ 10 n) (+ (* n 3) 2))))
+    (for i 0 2 (set! (at dst i) (^ v (u32 i))))
+    (set! (at dst (- (+ 14 k) (+ (* k 2) 1))) v)
+    (return v)))`);
+    const exe = join(dir, name + '-x64');
+    emit(compiler, ['build', '--nonfunc', file, fixture('native/returned_windows_main.blade')], exe);
+    execFileSync(compiler, ['verify', exe]);
+    const probe = probeWindows(name, 258, exe, file);
+    execFileSync(validator, [join(dir, name + '.wasm')]);
+    for (const word of edges) for (const n of [0, 1, 4, 5, 0x80000000, 0xffffffff]) {
+        for (const k of [0, 1, 12, 13, 14, 0xfffffffd]) {
+            const input = wire(n, k, 0, 0, ...lanes);
+            input.writeUInt32LE(word, 32);
+            const output = Buffer.alloc(64);
+            const index = (8 - 2 * n) >>> 0, slot = (13 - k) >>> 0;
+            let answer;
+            if (index < 20) {
+                const v = input.readUInt32LE(index * 4);
+                wire(v, v ^ 1).copy(output);
+                if (slot < 16) {
+                    output.writeUInt32LE(v, slot * 4);
+                    answer = v;
+                }
+            }
+            probe(input, 20, 16, output, answer);
+        }
+    }
+    assert.deepEqual([windowCases - prior, windowTraps - traps], [160, 128]);
+    console.log(JSON.stringify({term_bounds_returns: 160, term_bounds_faults: 128}));
 }
