@@ -6,7 +6,7 @@ case $0 in */*) . "${0%/*}/metrics.sh" ;; *) . ./metrics.sh ;; esac
 bench_root
 bin=build label_dir=build elf=
 case ${1:-} in
-    -h|--help) help_page profile_size ;;
+    -h|--help) help_only profile_size "$#" ;;
     ''|--all) ;;
     -*) help_page profile_size 1 >&2 ;;
     *)

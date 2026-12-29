@@ -13,18 +13,24 @@ help_page() {
     exit "${2:-0}"
 }
 
+help_only() {
+    [ "$2" -eq 1 ] || help_page "$1" 1 >&2
+    help_page "$1"
+}
+
 die() { printf '%s: %s\n' "$tool" "$*" >&2; exit 1; }
 
 bench_options() {
     bench_root
     tool=$1 cpu=${CPU:-auto} wasm=no; shift
+    argc=$#
     while [ "$#" -gt 0 ]; do
         case $1 in
             --cpu)
                 [ "$#" -ge 2 ] || die 'missing CPU number'
                 cpu=$2; shift ;;
             --wasm32) wasm=yes ;;
-            -h|--help) help_page "${tool#run_}" ;;
+            -h|--help) help_only "${tool#run_}" "$argc" ;;
         esac
         shift
     done
