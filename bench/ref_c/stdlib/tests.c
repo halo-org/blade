@@ -34,6 +34,8 @@
 #include "pumps.h"
 #include "replies.h"
 #include "prefaces.h"
+#include "csvrows.h"
+#include "respin.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -916,6 +918,23 @@ static void prefaces_cases(void) {
           "initial window overflow after SETTINGS retry");
 }
 
+static void csvrows_cases(void) {
+    const uint64_t progress[] = {1, 2, 0, 3, 2, 1};
+    uint64_t h = fold(transcript(progress, 6), '"');
+    for (unsigned i = 1; i < 64; ++i) h = fold(h, 165);
+    h = fold(fold(fold(h, 4), 0), 0);
+    for (unsigned i = 0; i < 64; ++i) h = fold(h, 165);
+    check(csv_prefix(1, "\"\"\"\"", 4, 0) == h, "retry doubled CSV quote");
+}
+
+static void respin_cases(void) {
+    const uint64_t expected[] = {'*', 4, 1, 4, 1, 0, ':', 8, 0, 0, 0, 0, 1, 8};
+    check(resp_prefix(1, "*1\r\n:0\r\n", 8) == transcript(expected, 14),
+          "last RESP item closes the frame");
+    check(resp_prefix(1, ":9223372036854775808\r\n", 22) == fold(fold(1, 2), 20),
+          "RESP overflow stops at last digit");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -967,4 +986,6 @@ void test_kernels(void) {
     pumps_cases();
     replies_cases();
     prefaces_cases();
+    csvrows_cases();
+    respin_cases();
 }
