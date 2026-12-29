@@ -1145,3 +1145,34 @@ Independent Python checks use matrix rotation for the spiral, timestamps
 for the alphabet order and one integer for the packed bit stream. Both
 hashlib and libsodium verify the digests. Neither is needed to run the
 benchmarks.
+
+## Sample transforms and segmentation
+
+Each row times 64 complete series. The label ends with the input length
+and a case parameter. The checksum folds the SHA-512 digest of each
+result.
+
+- `ysignal_rankcuts` builds a cumulative histogram over the given number
+  of input levels. It maps the lowest observed level to zero and the
+  highest to 255. A constant series maps to zero.
+- `ysignal_segments` finds the smallest representation using blocks up to
+  the given length. A three-byte header stores the length, minimum and
+  bit width of the offsets from the minimum. Each block rounds the offset
+  stream up to a byte boundary. Ties favor the shorter final block. The
+  reader walks the plan backwards, checks that each offset fits and hashes
+  the headers in that order.
+- `ysignal_stairs` records the longest strictly alternating subsequence
+  length for every prefix. The input parameter gives the number of
+  levels. A continuing rise or fall replaces the latest endpoint, while
+  a reversal adds one. Equal neighbors do neither.
+- `ysignal_stencils` updates a binary ring for the given number of steps.
+  Each new bit is its left neighbor XOR the OR of itself and its right
+  neighbor. The result includes all population counts and the final ring.
+- `ysignal_votes` chooses the most frequent symbol in a window of the
+  given radius, clipped to the series. The smallest symbol wins a tie.
+  A fresh count checks the winning frequency in the sliding histogram.
+
+Independent Python references use direct rank counts, a recursive block
+planner, a subsequence table, individual ring cells and a fresh histogram
+per window. Both hashlib and libsodium check the digests. Running the
+benchmarks does not require these tools.
