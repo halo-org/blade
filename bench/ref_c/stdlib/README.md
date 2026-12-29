@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,329 workloads in both Blade Dev and Release,
+The first command checks 1,361 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -135,6 +135,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [querybytes](querybytes.blade) | Percent-encoded query values, empty keys, split escapes and short destination retries |
 | [adlercuts](adlercuts.blade) | Adler-32 checkpoints, empty updates and resumption across word and half-buffer boundaries |
 | [keyblocks](keyblocks.blade) | PBKDF2-HMAC-SHA256 with binary inputs, salt padding transitions and partial output blocks |
+| [logtails](logtails.blade) | Atomic log appends with used prefixes, invalid tags, short buffers and exact fits |
+| [srvwindows](srvwindows.blade) | DNS SRV owner expansion, truncated records, full-width fields and output window retries |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -512,6 +514,18 @@ zero. The salt plus its four-byte block counter can cross the SHA-256
 padding boundary. Output lengths include one byte of the fourth block.
 The three iterations keep this a short test of public fixtures, not a
 recommendation for password storage.
+
+The log buffer starts with up to 31 bytes in use. Each attempt checks
+both the cursor and all 65 backing bytes. A bad tag and a one-byte
+shortfall must leave the log unchanged. The next line fits exactly,
+and the final attempt has no room. C uses snprintf and excludes its
+terminating zero from the stored line.
+
+The SRV record points to a previous owner name at byte 12. Its target
+is an uncompressed label. The C reference copies the name and record
+body separately. The checksum includes both the compressed read length
+and the expanded write length, the numeric fields and every output
+byte before and after a retry with exact capacity.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

@@ -269,5 +269,7 @@ int main(void) {
     bench_querybytes();
     bench_adlercuts();
     bench_keyblocks();
+    bench_logtails();
+    bench_srvwindows();
     return fflush(stdout) != 0;
 }
