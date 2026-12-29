@@ -1230,6 +1230,46 @@ def return_forms():
             yield from marked_forms(site, leaves)
 
 
+def snapshot_forms():
+    # OLD takes one expression even where its parent accepts a list
+    # of predicates or proof arguments. Resume before another argument,
+    # a different proof step, or the start of a function body.
+    slots = ('(spec (ensures FOCUS))', '(spec (ensures stable FOCUS ready))',
+             '(spec (requires FOCUS ok) (ensures done))',
+             '(spec (requires active) (ensures ok FOCUS))',
+             '(proof (by step FOCUS n) (show ok))', '(proof (by init n FOCUS))',
+             '(proof (assert FOCUS) (by advance n))', '(proof (show FOCUS))')
+    sites = tuple(function(slots=slot) for slot in slots)
+    sites += tuple(function(f'(let f (fn ((v T)) {slot} v)) (f n)') for slot in slots)
+    for expr in nested_forms('(valid ptr)', ('(and live FOCUS)', '(not FOCUS)')):
+        leaves = (f'(old {expr}~)', f'(old (if ok {expr} false)~)',
+                  f'(old (at entries {expr} flag)~)',
+                  f'(old (body (let guard {expr}) guard)~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
+def comptime_forms():
+    # A constant declaration ends after its initializer. Unlike CONST,
+    # a call or a variadic operator can continue after the COMPTIME
+    # closes. Check the same nested operand in each position.
+    sites = (module('(const Max u64 FOCUS)'), module('(const Limit u64 FOCUS) (type Key T)'),
+             module('(const Max u64 (+ 1 (comptime FOCUS)))'),
+             module('(const Table T (type T FOCUS))'))
+    sites += tuple(function(site) for site in (
+        '(let width FOCUS) (return width)', '(let count (type u64 FOCUS)) count',
+        '(return FOCUS)', '(call-limit n FOCUS)', '(call-limit FOCUS n)',
+        '(+ n FOCUS 1)', '(* FOCUS 2)', '(if ok FOCUS n)',
+        '(at table FOCUS key)', '(for i 0 FOCUS (use i)) n',
+        '(match v (case A FOCUS) (case B 0))', '(fn limit (x) FOCUS) n'))
+    for value in nested_forms('(size T)', ('(+ FOCUS 1)', '(>> FOCUS 2)')):
+        leaves = (f'(comptime {value}~)', f'(comptime (type u64 {value})~)',
+                  f'(comptime (comptime {value})~)',
+                  f'(comptime (cond (on small 1) {value})~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1245,7 +1285,8 @@ def recovery_boundaries(cli, grammars):
                                      lambda_result_forms(), mutable_forms(), fallback_forms(),
                                      update_forms(), initializer_forms(), assertion_forms(),
                                      conditional_forms(), show_forms(),
-                                     length_forms(), return_forms()):
+                                     length_forms(), return_forms(),
+                                     snapshot_forms(), comptime_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1300,7 +1341,7 @@ def recovery_boundaries(cli, grammars):
                         + 384 + 320 + 352 + 448 + 432 + 432 + 384 + 384 + 512 + 384
                         + 384 + 256 + 320 + 256 + 256 + 384 + 256 + 256 + 384
                         + 256 + 384 + 256 + 320 + 640 + 512 + 512
-                        + 512 + 560 + 512 + 512)
+                        + 512 + 560 + 512 + 512 + 512 + 512)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
