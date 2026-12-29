@@ -1,0 +1,156 @@
+(module GatewayBench
+  (export main)
+  (import NativeHost Host FdIo Bytes Dns NetAddr Http1 H2Frame WebSocket)
+
+  (const Answer
+    (array u8 49)
+    (items 0 42 129 128 0 1 0 1 0 0 0 0 3 97 112 105 7 101 120 97 109 112 108 101 3 111
+      114 103 0 0 1 0 1 192 12 0 1 0 1 0 0 0 60 0 4 192 0 2 0))
+
+  (fn absorb ((hash u64) (bytes (slice u8))) u64
+    (uses (read bytes))
+    (bounds (stack 56) (heap 0) (steps 7188))
+
+    (let (mut h) (type u64 hash))
+    (let n (len bytes))
+    (assert (<= n 512))
+    (for i 0 n
+      (set! h (* (^ h (at bytes i)) 1099511628211)))
+
+    h)
+
+  (fn http ((msg (slice u8)) (hash u64) (chunked bool)) u64
+    (uses (read msg))
+    (bounds (stack 3912) (heap 0) (steps 89268913))
+
+    (let (mut wire) (type (array u8 384)))
+    (let n (http-request wire "POST" "/batch" "api.example.org" msg chunked))
+    (assert (> n (len msg)))
+    (let (mut rx) (type HttpReader (http-init)))
+    (let (mut pos) (type u64 0))
+    (let (mut complete) (type bool false))
+    (for j 0 16
+      (let rest (window wire pos (- n pos)))
+      (let e (http-read (mut-ref rx) rest true))
+      (assert (and (!= e.kind HttpKind.More) (!= e.kind HttpKind.Bad)))
+      (when (== j 0) (assert (== e.kind HttpKind.Request)))
+      (when (== e.kind HttpKind.Data)
+        (assert (equal-bytes (window rest 0 e.consumed) msg))
+        (set! complete true))
+      (when (== e.kind HttpKind.Done)
+        (assert (and complete (== (+ pos e.consumed) n)))
+        (assert (http-next (mut-ref rx)))
+        (return (absorb hash (window wire 0 n))))
+      (set! pos (+ pos e.consumed)))
+
+    (assert false)
+    0)
+
+  (fn h2 ((msg (slice u8)) (hash u64) (i u64)) u64
+    (uses (read msg))
+    (bounds (stack 1224) (heap 0) (steps 2072135806))
+
+    (let (mut tx) (type H2State (h2-new true)))
+    (let (mut rx) (type H2State (h2-new true)))
+    (let (mut wire) (type (array u8 144)))
+    (let (mut out) (type (array u8 128)))
+    (assert (== (h2-write (ref tx) wire 4 0 0 "" 65535 65535) 33))
+    (assert (== (h2-read (ref rx) (window wire 0 33) out) 33))
+    (assert (== (h2-status (ref rx)) H2Status.Ok))
+    (let preface (absorb hash (window wire 0 33)))
+    (let n (h2-write (ref tx) wire 0 1 1 msg 65535 65535))
+    (assert (== n (+ 9 (len msg))))
+    (let cut (+ 1 (% i (- n 1))))
+    (assert (== (h2-read (ref rx) (window wire 0 cut) out) cut))
+    (assert (== (h2-status (ref rx)) H2Status.More))
+    (let left (- n cut))
+    (assert (== (h2-read (ref rx) (window wire cut left) out) left))
+    (assert (== (h2-status (ref rx)) H2Status.Credit))
+    (assert (== (h2-credit (ref rx) 65535 65535) H2Status.Ok))
+    (let e (h2-event (ref rx)))
+    (assert (and (== e.kind 0) (== e.stream 1) (== e.count (len msg))))
+    (assert (equal-bytes msg (window out 0 e.count)))
+    (assert (== (h2-end (ref rx)) H2Status.Ok))
+    (absorb preface (window wire 0 n)))
+
+  (fn ws ((msg (slice u8)) (hash u64) (i u64)) u64
+    (uses (read msg))
+    (bounds (stack 1608) (heap 0) (steps 63003011))
+
+    (let (mut tx) (type Ws (ws-open false)))
+    (let (mut rx) (type Ws (ws-open true)))
+    (let (mut wire) (type (array u8 136)))
+    (let (mut out) (type (array u8 128)))
+    (assert (ws-start (mut-ref tx) 2 true msg (u32 (+ 0xa5010203 i))))
+    (let n (ws-write (mut-ref tx) msg wire))
+    (assert (== n (+ (len msg) (select (< (len msg) 126) 6 8))))
+    (let cut (+ 1 (% i (- n 1))))
+    (let a (ws-read (mut-ref rx) (window wire 0 cut) out))
+    (assert (and (== a.kind WsKind.More) (== a.consumed cut)))
+    (let b (ws-read (mut-ref rx) (window wire cut (- n cut)) out))
+    (assert (and (== b.kind WsKind.Binary) (== b.consumed (- n cut))))
+    (assert (equal-bytes msg (window out 0 b.size)))
+    (absorb hash (window wire 0 n)))
+
+  (fn run () u64
+    (bounds (stack 5112) (heap 0) (steps 18263482494961))
+
+    (let (mut routes) (type (array Route 3)))
+    (let (mut table) (type RouteTable (routes-init routes)))
+    (let (mut wide) (type Address (parse-cidr "192.0.2.0/24")))
+    (let (mut half) (type Address (parse-cidr "192.0.2.128/25")))
+    (let (mut last) (type Address (parse-cidr "192.0.2.192/26")))
+    (assert (route-put (ref table) (ref half) 2))
+    (assert (route-put (ref table) (ref wide) 1))
+    (assert (route-put (ref table) (ref last) 3))
+    (let (mut wire) (type (array u8 49)))
+    (for i 0 49
+      (set! (at wire i) (at Answer i)))
+
+    (let (mut rec) (type DnsRecord))
+    (let (mut body) (type (array u8 128)))
+    (for j 0 128
+      (set! (at body j) (u8 (* j 37))))
+
+    (let (mut hash) (type u64 1))
+    (for i 0 8192
+      (let id (& (* i 173) 255))
+      (set! (at wire 48) (u8 id))
+      (assert (== (dns-read-record wire 33 (ref rec)) 16))
+      (assert
+        (equal-bytes (window rec.owner.labels 0 rec.owner.size) (window Answer 12 17)))
+      (assert (and (== rec.kind 1) (== (len rec.data) 4)))
+      (let (mut ip)
+        (type Address (Address 4 32 0 (+ 0xc0000200 (u64 (at rec.data 3))))))
+      (let r (route-lookup (ref table) (ref ip)))
+      (assert (== r.value (select (< id 128) 1 (select (< id 192) 2 3))))
+      (set! (at body 0) (at rec.data 3))
+      (let msg (window body 0 (+ 1 (& (+ i (>> i 8)) 127))))
+      (cond
+        (on (== r.value 1) (body (set! hash (http msg hash (== (& i 1) 0)))))
+        (on (== r.value 2) (body (set! hash (h2 msg hash i))))
+        (body
+          (set! hash (ws msg hash i)))))
+
+    hash)
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 5176) (heap 0) (steps 19268507727523))
+    (spec
+      (ensures (<= result 1)))
+
+    (let check (and (== (argc) 2) (equal-bytes (argv 1) "--check")))
+    (when (and (not check) (!= (argc) 1)) (return 1))
+    (let start (linux-ns))
+    (let hash (run))
+    (let stop (linux-ns))
+    (assert (== hash 0xc74fa317aebf0ecb))
+    (assert (write-str 1 "routed-packets checksum=0x"))
+    (assert (write-hex 1 hash))
+    (when (not check)
+      (assert (and (!= stop ClockFailed) (> stop start)))
+      (assert (write-str 1 " ns="))
+      (assert (write-u64 1 (- stop start))))
+    (assert (write-line 1 ""))
+    0))

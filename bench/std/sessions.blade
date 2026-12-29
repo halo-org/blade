@@ -1,0 +1,115 @@
+(module SessionBench
+  (export main)
+  (import NativeHost Host FdIo Bytes Hkdf Noise X25519 Ed25519 ChaCha20)
+
+  (const Client (slice u8) "test-client-00000000000000000000")
+
+  (const Server (slice u8) "test-server-00000000000000000000")
+
+  (const Issuer (slice u8) "test-issuer-00000000000000000000")
+
+  (fn absorb ((hash u64) (bytes (slice u8))) u64
+    (uses (read bytes))
+    (bounds (stack 56) (heap 0) (steps 7188))
+
+    (let (mut h) (type u64 hash))
+    (let n (len bytes))
+    (assert (<= n 512))
+    (for i 0 n
+      (set! h (* (^ h (at bytes i)) 1099511628211)))
+
+    h)
+
+  (fn connect ((client (array u8 193)) (server (array u8 193)) (round u64) (hash u64))
+    u64
+    (uses (write client server))
+    (bounds (stack 5104) (heap 0) (steps 295357415206663))
+
+    (let (mut a) (type (array u8 32)))
+    (let (mut b) (type (array u8 32)))
+    (let (mut ctx) (type (array u8 32)))
+    (let (mut pk) (type (array u8 32)))
+    (let (mut sig) (type (array u8 64)))
+    (set! (at ctx 0) (u8 round))
+    (x25519-base Client a)
+    (x25519-base Server b)
+    (assert (ed25519-public-key Issuer pk))
+    (assert (ed25519-sign Issuer b sig))
+    (assert (ed25519-verify pk b sig))
+    (let (mut ae) (type (array u8 32)))
+    (let (mut be) (type (array u8 32)))
+    (assert (hkdf-sha256 ctx Client "bench-only client ephemeral" ae))
+    (assert (hkdf-sha256 ctx Server "bench-only server ephemeral" be))
+    (assert (noise-init client true Client b ae ctx))
+    (assert (noise-init server false Server a be ctx))
+    (let (mut flight) (type (array u8 48)))
+    (assert (noise-first client flight))
+    (assert (noise-accept server flight))
+    (let sent (absorb (absorb hash sig) flight))
+    (assert (noise-reply server flight))
+    (assert (noise-complete client flight))
+    (absorb sent flight))
+
+  (fn transfer
+    ((sender (array u8 193)) (receiver (array u8 193)) (msg (slice u8)) (hash u64)) u64
+    (uses (write sender receiver) (read msg))
+    (bounds (stack 1544) (heap 0) (steps 144834903419213))
+
+    (let (mut frame) (type (array u8 272)))
+    (let (mut copy) (type (array u8 256)))
+    (let wire (window frame 0 (+ (len msg) 16)))
+    (let plain (window copy 0 (len msg)))
+    (assert (noise-seal sender msg wire))
+    (assert (noise-open receiver wire plain))
+    (assert (equal-bytes plain msg))
+    (absorb hash wire))
+
+  (fn fill ((data (mut-slice u8))) bool
+    (ct)
+    (uses (write data))
+    (bounds (stack 960) (heap 0) (steps 36339718291543))
+
+    (let (mut zeros) (type (array u8 256)))
+    (return
+      (chacha20-xor "sample-payload-generator-0000000" 1 "fixture-0001" zeros data)))
+
+  (fn run () u64
+    (bounds (stack 5880) (heap 0) (steps 298998330817968197))
+
+    (let (mut client) (type (array u8 193)))
+    (let (mut server) (type (array u8 193)))
+    (let (mut data) (type (array u8 256)))
+    (let (mut hash) (type u64 1))
+    (assert (fill data))
+    (for round 0 4
+      (set! hash (connect client server round hash))
+      (for n 0 257
+        (set! (at data 0) (u8 (+ n round)))
+        (set! hash (transfer client server (window data 0 n) hash))
+        (set! hash (transfer server client (window data n (- 256 n)) hash)))
+
+      (noise-close client)
+      (noise-close server))
+
+    hash)
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 5944) (heap 0) (steps 298999335843200759))
+    (spec
+      (ensures (<= result 1)))
+
+    (let check (and (== (argc) 2) (equal-bytes (argv 1) "--check")))
+    (when (and (not check) (!= (argc) 1)) (return 1))
+    (let start (linux-ns))
+    (let hash (run))
+    (let stop (linux-ns))
+    (assert (== hash 0xabb92d5efb59723f))
+    (assert (write-str 1 "noise-sessions checksum=0x"))
+    (assert (write-hex 1 hash))
+    (when (not check)
+      (assert (and (!= stop ClockFailed) (> stop start)))
+      (assert (write-str 1 " ns="))
+      (assert (write-u64 1 (- stop start))))
+    (assert (write-line 1 ""))
+    0))
