@@ -322,6 +322,34 @@ def fixups(asm):
     print(f'asm0_forward_fixups={len(holes)}')
 
 
+def mixed_fixups(asm):
+    # Two forward users straddle a variable-length store. A backward jump
+    # crosses all prior records, so a wrong local length also changes its PC.
+    source, code = [':origin'], bytearray()
+    count = 0
+    for i, reg in enumerate(REGS):
+        for j, base in enumerate(REGS):
+            for disp in (-0x7fffff80, -129, -128, 127, 128, 0x7fffff7f):
+                name = f'end{count}'
+                source.extend((f'call {name}', f'movb [{base}{disp:+#x}],{reg}',
+                               f'lea {reg},{name}', f':{name} jne origin'))
+                short = -128 <= disp <= 127
+                rex = 0x40 | (i >> 3) << 2 | (j >> 3)
+                mode = (0x40 if short else 0x80) | (i & 7) << 3 | (j & 7)
+                sib = b'\x24' if (j & 7) == 4 else b''
+                store = bytes([rex, 0x88, mode]) + sib + pack('b' if short else '<i', disp)
+                code.extend(b'\xe8' + pack('<i', len(store) + 7) + store)
+                code.extend(bytes([0x48 | (i >> 3) << 2, 0x8d, 5 | (i & 7) << 3]) + bytes(4))
+                code.extend(b'\x0f\x85' + pack('<i', -len(code) - 6))
+                count += 1
+    text = '\n'.join(source).encode()
+    assert count == 1536 and run(asm, text) == elf(code)
+    for bad in (text.replace(b':end0 ', b':End0 '), text + b' :origin',
+                text + b' lea r15,missing', text + b' call end1536'):
+        assert run(asm, bad, 1) == b''
+    print(f'asm0_mixed_fixups={3 * count}')
+
+
 def symbol_limit(asm):
     # Fill the symbol table with outstanding references. Resolve them in
     # reverse order, with two labels at each RET and exactly 1 MiB of input.
@@ -354,6 +382,11 @@ def malformed_operands(asm):
         for op in ('add', 'or', 'and', 'sub', 'xor', 'cmp', 'test'):
             for value in ('-2147483649', '2147483648'):
                 cases.append(f'{op} {reg},{value}')
+        # A low byte in the short range must not hide high bits outside
+        # the signed displacement or immediate field.
+        for value in (-0x100000080, -0xffffff81, 0xffffff80, 0x10000007f):
+            cases.extend([f'movb [{reg}{value:+#x}],r15', f'cmp r8,[{reg}{value:+}]',
+                          f'test {reg},{value:#x}', f'xor {reg},{value}'])
         for op in ('shl', 'shr', 'sar'):
             for count in ('64', '-1', '0x100'):
                 cases.append(f'{op} {reg},{count}')
@@ -464,6 +497,7 @@ if __name__ == '__main__':
         wide_moves(assembler)
         data_fields(assembler)
         fixups(assembler)
+        mixed_fixups(assembler)
         symbol_limit(assembler)
         malformed_operands(assembler)
         boundaries(assembler)
