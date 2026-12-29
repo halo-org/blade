@@ -90,6 +90,44 @@ assert.equal(shifted.run(32768, 3, 65536), 137);
 ++runs;
 for (const n of [1, 2]) unchangedOnTrap(shifted, 32768, n, 65536);
 
+// A zero or denied byte escapes the inner handler; 255 escapes the
+// enclosing policy and skips the final, unmasked Meter.bump entirely.
+const mux = instantiate(load('multiplex'));
+const data = new Uint8Array(mux.memory.buffer);
+function checkMux(start, n, dest) {
+    const x = n ? data[start] : 0, y = n > 1 ? data[start + 1] : 0;
+    const state = new Uint32Array(data.buffer, dest, 3);
+    const first = x ^ 17;
+    const stop = y === 255, forwarded = !stop && (y & 1) === 1;
+    const guarded = forwarded ? first ^ (y - 1) : y ? 13 : 11;
+    const last = stop ? x : y;
+    const sum = stop ? first : forwarded ? first ^ 1 : first ^ y;
+    const result = stop ? 299 : 200 + first + 2 * (guarded + 7) + 3 * sum;
+    const before = data[dest - 1], after = data[dest + 12];
+    assert.equal(mux.run(start, n, dest), result & 255);
+    assert.deepEqual([...state], [sum, stop ? 1 : forwarded ? 3 : 2, last]);
+    assert.equal(data[dest - 1], before);
+    assert.equal(data[dest + 12], after);
+    if (n) assert.equal(data[start], x);
+    if (n > 1) assert.equal(data[start + 1], y);
+    ++runs;
+}
+data.fill(0xa5);
+for (let i = 0; i < 65536; i++) {
+    data[32768] = i >> 8;
+    data[32769] = i & 255;
+    checkMux(32768, 2, 65536);
+}
+for (const args of [[131071, 2, 65536], [131073, 0, 65536], [-1, 0, 65536],
+                    [32768, -1, 65536], [32768, 2, 131061], [32768, 2, -1]]) {
+    unchangedOnTrap(mux, ...args);
+}
+for (let n = 0; n <= 3; n++) {
+    data.set([234, 79, 255].slice(0, n), data.length - n);
+    checkMux(data.length - n, n, 65536);
+    checkMux(32768, n, data.length - 12);
+}
+
 const raw = new Uint8Array(linear.memory.buffer);
 for (const address of [0, 65534, raw.length - 5]) {
     raw.fill(0x5a);

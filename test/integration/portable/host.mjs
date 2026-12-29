@@ -1,14 +1,37 @@
+import assert from 'node:assert/strict';
 import {readFileSync, readSync, writeSync} from 'node:fs';
 
-const wasm = new WebAssembly.Module(readFileSync(process.argv[2]));
+const image = readFileSync(process.argv[2]);
+assert(WebAssembly.validate(image));
+const wasm = new WebAssembly.Module(image);
+assert.deepEqual(WebAssembly.Module.imports(wasm), []);
+assert.deepEqual(WebAssembly.Module.exports(wasm), [
+    {name: 'memory', kind: 'memory'}, {name: 'run', kind: 'function'}
+]);
 const {memory, run} = new WebAssembly.Instance(wasm).exports;
 const bytes = new Uint8Array(memory.buffer);
+assert.equal(bytes.length, 131072);
+assert.equal(run.length, 3);
 
-// Each successful read supplies one independent block to the filter.
+// Replay each block in a fresh instance with a different input tail and
+// output fill. Only the reported prefix may change, even for a short read.
+const src = 32768, dst = 65536;
 for (;;) {
-    const n = readSync(process.stdin.fd, bytes, 32768, 32768);
+    bytes.fill(0xa5, src);
+    const n = readSync(process.stdin.fd, bytes, src, dst - src);
     if (!n) break;
-    const used = run(32768, n, 65536);
+    const input = bytes.slice(src, dst);
+    const fresh = new WebAssembly.Instance(wasm).exports;
+    const other = new Uint8Array(fresh.memory.buffer);
+    other.fill(0x5a, src);
+    other.set(input.subarray(0, n), src);
+    const used = run(src, n, dst);
     if (used < 0 || used > 65536) throw new Error('invalid result length');
-    if (writeSync(process.stdout.fd, bytes, 65536, used) !== used) throw new Error('short write');
+    assert.equal(fresh.run(src, n, dst), used);
+    assert.deepEqual(bytes.subarray(src, dst), input);
+    assert.deepEqual(other.subarray(src, src + n), input.subarray(0, n));
+    assert.deepEqual(bytes.subarray(dst, dst + used), other.subarray(dst, dst + used));
+    assert(bytes.subarray(dst + used).every(b => b === 0xa5));
+    assert(other.subarray(dst + used).every(b => b === 0x5a));
+    if (writeSync(process.stdout.fd, bytes, dst, used) !== used) throw new Error('short write');
 }

@@ -67,6 +67,27 @@ for (const sample of ['#a0F', '#F0a394']) {
         }
     }
 }
-assert.throws(() => run(p, 98305, out), WebAssembly.RuntimeError);
-assert.throws(() => run(p, 0, bytes.length - 7), WebAssembly.RuntimeError);
-console.log('effects_demo_v8=' + v8 + ' effects_demo_parity=' + parity + ' effects_demo_traps=2');
+// Invalid ranges must trap before touching either input or output. The same
+// instance must still accept a line ending exactly at the memory boundary.
+let traps = 0;
+for (const args of [[p, 98305, out], [p, 0, bytes.length - 7], [p, 7, -1],
+                    [p, -1, out], [-1, 1, out], [bytes.length + 1, 0, out]]) {
+    const before = Buffer.from(bytes);
+    assert.throws(() => run(...args), WebAssembly.RuntimeError);
+    assert.deepEqual(bytes, before);
+    traps++;
+    for (const text of ['#1dF', '#12*', '#aaBBcc', '']) {
+        const input = Buffer.from(text);
+        const line = Buffer.from(reference(input));
+        for (const [src, dst] of [[bytes.length - input.length, out], [p, bytes.length - 8]]) {
+            bytes.fill(0xa5, p);
+            input.copy(bytes, src);
+            const expected = Buffer.from(bytes);
+            line.copy(expected, dst);
+            assert.equal(run(src, input.length, dst), Number(line[0] === 33));
+            assert.deepEqual(bytes.subarray(p), expected.subarray(p));
+            v8++;
+        }
+    }
+}
+console.log('effects_demo_v8=' + v8 + ' effects_demo_parity=' + parity + ' effects_demo_traps=' + traps);
