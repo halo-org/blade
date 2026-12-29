@@ -266,33 +266,50 @@ static int address(Instruction d, const char *line)
     return end != p && *end == ']' && disp == d.displacement;
 }
 
+static void indexed_instruction(IndexedCase *b, unsigned start, unsigned end,
+                                enum X86Op op)
+{
+    const uint8_t *p = b->code + start;
+    Instruction d;
+    assert(x86_decode(p, b->size - start, &d) == STEP);
+    assert(d.op == op && d.length == end - start);
+    if (op == JCC) {
+        assert(d.cc == b->cc && d.relative && d.displacement == b->size - b->move);
+    } else if (op == SETCC) {
+        assert(d.cc == b->cc && d.bits == 8 && d.sib);
+        assert(d.displacement == (uint64_t)(b->disp + FLAG_SLOT));
+    } else if (op != MOV) {
+        assert(d.bits == b->width && d.sib && d.displacement == (uint64_t)b->disp);
+    }
+    for (unsigned k = 0; k < d.length; ++k) {
+        Instruction partial;
+        assert(x86_decode(p, k, &partial) == PAGE_FAULT);
+        ++cuts;
+    }
+    count(p, d);
+}
+
 static void indexed_stream(FILE *out)
 {
-    for (unsigned i = 0; i < BRANCH_CASES + CARRY_CASES; ++i) {
-        IndexedCase b;
-        int carry = i >= BRANCH_CASES;
-        if (carry) encode_carry(&b, i - BRANCH_CASES);
-        else encode_branch(&b, i);
-        unsigned start[] = {0, b.next, carry ? b.size : b.move, b.size};
-        enum X86Op op[] = {carry ? (i & 1 ? SBB : ADC) : CMP, carry ? SETCC : JCC, MOV};
-        for (unsigned j = 0; j < (carry ? 2u : 3u); ++j) {
-            const uint8_t *p = b.code + start[j];
-            Instruction d;
-            assert(x86_decode(p, b.size - start[j], &d) == STEP);
-            assert(d.op == op[j] && d.length == start[j + 1] - start[j]);
-            if (!j) assert(d.bits == b.width && d.sib && d.displacement == (uint64_t)b.disp);
-            if (j == 1) {
-                assert(d.cc == b.cc);
-                if (carry) assert(d.bits == 8 && d.sib && d.displacement == (uint64_t)(b.disp + FLAG_SLOT));
-                else assert(d.relative && d.displacement == b.size - b.move);
-            }
-            for (unsigned k = 0; k < d.length; ++k) {
-                Instruction partial;
-                assert(x86_decode(p, k, &partial) == PAGE_FAULT);
-                ++cuts;
-            }
-            count(p, d);
-        }
+    IndexedCase b;
+    for (unsigned i = 0; i < BRANCH_CASES; ++i) {
+        encode_branch(&b, i);
+        indexed_instruction(&b, 0, b.next, CMP);
+        indexed_instruction(&b, b.next, b.move, JCC);
+        indexed_instruction(&b, b.move, b.size, MOV);
+        assert(fwrite(b.code, 1, b.size, out) == b.size);
+    }
+    for (unsigned i = 0; i < CARRY_CASES; ++i) {
+        encode_carry(&b, i);
+        indexed_instruction(&b, 0, b.next, i & 1 ? SBB : ADC);
+        indexed_instruction(&b, b.next, b.size, SETCC);
+        assert(fwrite(b.code, 1, b.size, out) == b.size);
+    }
+    for (unsigned i = 0; i < PARTIAL_CASES; ++i) {
+        encode_partial(&b, i);
+        indexed_instruction(&b, 0, b.next, CMP);
+        indexed_instruction(&b, b.next, b.move, i & 1 ? DEC : INC);
+        indexed_instruction(&b, b.move, b.size, SETCC);
         assert(fwrite(b.code, 1, b.size, out) == b.size);
     }
 }
@@ -384,12 +401,13 @@ int main(int argc, char **argv)
     assert(span127 && span128);
     unsigned original = instructions;
     indexed_stream(out);
-    assert(instructions == original + 3 * BRANCH_CASES + 2 * CARRY_CASES);
+    assert(instructions == original + 3 * BRANCH_CASES + 2 * CARRY_CASES + 3 * PARTIAL_CASES);
     assert(!fclose(out));
     unsigned families = 0, rex = 0, longest = 0;
     for (unsigned i = 0; i < OP_COUNT; ++i) families += !!hits[i];
     for (unsigned i = 0x40; i <= 0x4f; ++i) rex += prefixes[i];
     for (unsigned i = 1; i < 16; ++i) if (width[i]) longest = i;
+    printf("partial_flag_templates=%u\n", PARTIAL_CASES);
     printf("carry_templates=%u\n", CARRY_CASES);
     printf("image_instructions=%u branch_templates=%u\n", original, BRANCH_CASES);
     printf("lea_disp127=%u lea_disp128=%u\n", span127, span128);

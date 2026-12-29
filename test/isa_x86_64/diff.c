@@ -1179,6 +1179,51 @@ static unsigned indexed_carries(uint64_t base)
     return tested;
 }
 
+/* Compare the signed and unsigned conditions after a partial flag write.
+   For each encoding use both a boundary word and its bitwise complement. */
+static unsigned partial_flags(uint64_t base)
+{
+    uint8_t data[PAGE], want[PAGE];
+    memset(data, 0x5a, PAGE);
+    unsigned tested = 0, taken[16] = {0};
+    for (unsigned i = 0; i < PARTIAL_CASES; ++i) {
+        IndexedCase b;
+        encode_partial(&b, i);
+        unsigned dec = i & 1;
+        Sequence seq = {.n = b.size};
+        memcpy(seq.code, b.code, b.size);
+        seq.expected[0] = CMP + 1;
+        seq.expected[b.next] = (dec ? DEC : INC) + 1;
+        seq.expected[b.move] = SETCC + 1;
+        initial.gpr[b.reg] = base + 512;
+        initial.gpr[b.index] = 23;
+        unsigned off = 512 + 23 * b.scale + b.disp;
+        uint64_t sign = UINT64_C(1) << (b.width - 1), mask = sign + (sign - 1);
+        uint64_t edges[] = {0, 1, 15, 16, 127, 255, sign - 1, sign + 1};
+        for (unsigned inverse = 0; inverse < 2; ++inverse) {
+            initial.rflags = 0x202 | (inverse ? STATUS : 0);
+            uint64_t a = edges[b.edge] ^ (inverse ? mask : 0);
+            uint64_t z = (dec ? a - 1 : a + 1) & mask;
+            unsigned cf = a < ((uint64_t)b.imm & mask);
+            unsigned of = a == (dec ? sign : sign - 1);
+            unsigned sf = !!(z & sign), zf = !z, even = 1;
+            for (unsigned bit = 0; bit < 8; ++bit) even ^= (z >> bit) & 1;
+            unsigned cond[] = {of,cf,zf,cf | zf,sf,even,sf ^ of,(sf ^ of) | zf};
+            memcpy(data + off, &a, b.width / 8);
+            memcpy(want, data, PAGE);
+            memcpy(want + off, &z, b.width / 8);
+            want[off + FLAG_SLOT] = cond[b.cc / 2] ^ (b.cc & 1);
+            if (!check(0, &seq, data) || memcmp(arena, want, PAGE))
+                fail(tested, &seq, "indexed partial flags");
+            taken[b.cc] += want[off + FLAG_SLOT];
+            ++tested;
+        }
+    }
+    for (unsigned cc = 0; cc < LENGTH(taken); ++cc)
+        if (!taken[cc] || taken[cc] == tested / 16) abort();
+    return tested;
+}
+
 static void differential(unsigned count)
 {
     uint64_t base = (uintptr_t)arena;
@@ -1227,7 +1272,10 @@ static void differential(unsigned count)
     if (branches != 2 * BRANCH_CASES) abort();
     unsigned updates = indexed_carries(base);
     if (updates != 2 * CARRY_CASES) abort();
-    extended += updates;
+    unsigned partial = partial_flags(base);
+    if (partial != 2 * PARTIAL_CASES) abort();
+    extended += updates + partial;
+    printf("partial_flag_sequences=%u\n", partial);
     printf("indexed_carries=%u\n", updates);
     printf("indexed_branches=%u extended_sequences=%u total_sequences=%u\n",
            branches, extended + branches, passed + extended + branches);
