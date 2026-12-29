@@ -100,6 +100,172 @@
     (need (>= controls 46) "linked contract controls")
     controls)
 
+  (fn trust-view ((view (slice u8))) unit
+    (uses linux (read view))
+    (bounds (stack 32768) (heap 16777216) (steps 18446744073709551615))
+
+    (let (mut records) (Cursor view))
+    (let (mut count) (type u64 0))
+    (while (> (len records.data) 0)
+      (decreases (len records.data))
+      (let row (split (ref records) 10))
+      (when (== (find row "module ") 0)
+        (let name (rest row 7))
+        (let prefix (args "trust" name))
+        (let expected
+          (cond
+            (on (or (same name "Direct") (same name "Main"))
+              (args prefix "Arena.mmap Session.linux-io"))
+            (on (or (same name "Arena") (same name "ARM64") (same name "Wasm32"))
+              (args prefix "Arena.mmap"))
+            (on (or (same name "Session") (== (find name "Direct") 0))
+              (args prefix "Session.linux-io"))
+            prefix))
+        (need
+          (and (== (exact-count view row) 1) (== (exact-count view expected) 1))
+          expected)
+        (set! count (+ count 1))))
+
+    (return
+      (need
+        (and (>= count 44) (== count (prefix-lines view "trust ")))
+        "compiler trust closure")))
+
+  (fn grid-report ((s (ref Launch)) (files (slice u8)) (ranked bool)) unit
+    (uses linux (write s) (read files))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (let public (args "audit" files))
+    (execute s (args release public) 0)
+    (let view (join s.output ""))
+    (let n (select ranked (u64 2) (u64 4)))
+    (let (mut names)
+      (Cursor (select ranked "Cells Ranked" "Cells Rows Columns GridChecks")))
+    (for i 0 n
+      (let name (next-item (ref names)))
+      (require s
+        (and
+          (== (exact-count view (args "module" name)) 1)
+          (== (exact-count view (args "trust" name)) 1)) name))
+
+    (require s
+      (and
+        (== (prefix-lines view "trust ") n)
+        (== (prefix-lines view "(fn ") (select ranked 4 12))
+        (not
+          (or
+            (has view "(fn examine ")
+            (has view "(fn walk ")
+            (has view "(external ")))) files)
+    (execute s (args dev public) 0)
+    (require s (same s.output view) files)
+    (let audit (args "audit --strict --nonfunc" files))
+    (execute s (args release audit) 0)
+    (let status (join s.output ""))
+    (let summary
+      (select ranked
+        "proved_clauses=11 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=27 unproved_bounds=0"
+        "proved_clauses=45 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=39 unproved_bounds=0"))
+    (require s (and (exact-line status summary) (== (len s.errors) 0)) files)
+    (replayed status "export fn Cells.diagonal" "  invariant [proved] (<= sum 1020)")
+    (if ranked
+      (body
+        (replayed status "private fn Ranked.walk" "  bounds [proved] (steps 28327)")
+        (replayed status "export fn Ranked.main" "  bounds [proved] (steps 113585)"))
+      (body
+        (replayed status "export fn Rows.swap-rows"
+          "  invariant [proved] (<= changes i)")
+        (replayed status "export fn Columns.opposite"
+          "  ensures [proved] (<= result 1020)")
+        (replayed status "export fn GridChecks.summary"
+          "  ensures [proved] (== result.diag (old d))")
+        (replayed status "private fn GridChecks.examine"
+          "  ensures [proved] (<= result 4080)")
+        (replayed status "export fn GridChecks.main" "  bounds [proved] (steps 7029)")))
+    (execute s (args dev audit) 0)
+    (require s (and (same status s.output) (== (len s.errors) 0)) files)
+    (for tier 0 2
+      (let cc (select (== tier 0) dev release))
+      (let image (select (== tier 0) "@/grid-dev" "@/grid-rel"))
+      (execute s (args cc (args "build --nonfunc" (args files (args "-o" image)))) 0)
+      (execute s (args cc (args "verify" image)) 0)
+      (execute s image 0)
+      (require s (and (== (len s.output) 0) (== (len s.errors) 0)) image))
+
+    (return
+      (need (same (load (path s "@/grid-dev")) (load (path s "@/grid-rel"))) files)))
+
+  (fn grid-contracts ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 196608) (heap 268435456) (steps 18446744073709551615))
+
+    (let root "test/blade/strict_corpus/")
+    (let cells (join root "cells.blade"))
+    (let rows (join root "rows.blade"))
+    (let columns (join root "columns.blade"))
+    (let grid (join root "grid.blade"))
+    (let ranked "test/blade/nonfunc/ranked.blade")
+    (let files (args cells (args rows (args columns grid))))
+    (for rank 0 24
+      (let (mut order) (type (array u64 4)))
+      (for i 0 4
+        (set! (at order i) i))
+
+      (let (mut code) (type u64 rank))
+      (let (mut inputs) (type (slice u8) ""))
+      (for j 0 4
+        (let n (- 4 j))
+        (let index (% code n))
+        (let id (at order index))
+        (let file
+          (select
+            (== id 0) cells
+            (select (== id 1) rows (select (== id 2) columns grid))))
+        (set! inputs (select (== j 0) file (args inputs file)))
+        (set! (at order index) (at order (- n 1)))
+        (set! code (/ code n)))
+
+      (grid-report s inputs false))
+
+    (grid-report s (args cells ranked) true)
+    (grid-report s (args ranked cells) true)
+    (let (mut cases) (Cursor (load (join root "grid.cases"))))
+    (let (mut controls) (type u64 0))
+    (let image (path s "@/refused-grid"))
+    (remove image)
+    (while (> (len cases.data) 0)
+      (decreases (len cases.data))
+      (let line (split (ref cases) 10))
+      (let (mut edit) (Cursor line))
+      (let stem (split (ref edit) 124))
+      (let rank (same stem "ranked"))
+      (let file (select rank ranked (join root (join stem ".blade"))))
+      (let before (split (ref edit) 124))
+      (let after (split (ref edit) 124))
+      (let status (decimal (split (ref edit) 124)))
+      (need (and (> status 0) (> (len edit.data) 0)) line)
+      (save (path s "@/mutant") (replacement (load file) before after))
+      (let inputs (replacement (select rank (args cells ranked) files) file "@/mutant"))
+      (let flags (select (== status 24) inputs (args "--nonfunc" inputs)))
+      (for mode 0 2
+        (let command
+          (select
+            (== mode 0)
+            (args "audit --strict" flags)
+            (args "build" (args flags "-o @/refused-grid"))))
+        (execute s (args release command) status)
+        (let out (join s.output ""))
+        (let err (join s.errors ""))
+        (require s (exact-line err edit.data) line)
+        (no-output s image)
+        (execute s (args dev command) status)
+        (require s (and (same s.output out) (same s.errors err)) line)
+        (no-output s image)
+        (set! controls (+ controls 2))))
+
+    (need (== controls 228) "grid rejection pairs")
+    (return controls))
+
   (fn contracts ((s (ref Launch)) (listing bool)) unit
     (uses linux (write s))
     (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
@@ -133,6 +299,10 @@
     (require s
       (not (or (has s.output "(external ") (has s.output "(ambiguous ")))
       "open compiler imports")
+    (trust-view s.output)
+    (let compiler-view (join s.output ""))
+    (execute s (args dev (args "audit" files)) 0)
+    (require s (same s.output compiler-view) "compiler trust parity")
     (execute s (args "build/blade_rel audit --status" files) 0)
     (replayed s.output "private fn ARM64.a64-name"
       "  ensures [proved] (<= (len result) (len src))")
@@ -250,4 +420,6 @@
       (probe s "16" (split (ref rejected) 124))
       (execute s "build/blade_rel audit @/probe.blade" 4))
 
-    (return (count-field "contract_negative_controls=" (+ 19 (linked-contracts s))))))
+    (return
+      (count-field "contract_negative_controls="
+        (+ 19 (linked-contracts s) (grid-contracts s))))))
