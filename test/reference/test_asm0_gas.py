@@ -229,6 +229,28 @@ def displacement_carries():
                     yield f'movb {seed},{reg}', f'{rex}mov {gas},{LOW[i]}'
 
 
+def displacement_lanes():
+    # Walk the two interior bytes of disp32. Keep the low byte just
+    # inside or outside the signed range, and a different nonzero high
+    # byte on either side of zero. Spell the seed operands in hex.
+    for shift, pattern in ((8, 0x6780007f), (8, -0x12ff0081),
+                           (16, 0x2300ff80), (16, -0x5600807f)):
+        for lane in range(256):
+            disp = abs(pattern) | (lane << shift)
+            if pattern < 0:
+                disp = -disp
+            for j, base in enumerate(REGS):
+                seed, gas = f'[{base}{disp:+#x}]', f'[{base}{disp:+}]'
+                for i, reg in enumerate(REGS):
+                    op = ALU[(lane + i + j) % len(ALU)]
+                    yield f'{op} {reg},{seed}', f'{op} {reg},{gas}'
+                    yield f'{op} {seed},{reg}', f'{op} {gas},{reg}'
+                    yield f'test {seed},{reg}', f'test {reg},{gas}'
+                    yield f'movb {reg},{seed}', f'movzx {reg},byte ptr {gas}'
+                    rex = 'rex ' if i < 4 and j < 8 else ''
+                    yield f'movb {seed},{reg}', f'{rex}mov {gas},{LOW[i]}'
+
+
 def move_lanes():
     # Walk a changed byte through every lane of two nonuniform constants.
     # A write to a 32-bit register zeroes its high half. Every 64-bit
@@ -431,6 +453,31 @@ def product_links():
             yield f'call {target}', f'call {target}'
 
 
+def quotient_links():
+    # Link six bands of 256 register pairs. The branch skips to the
+    # opposite half, LEA crosses one band, and CALL transposes a pair.
+    # Only compare encodings, since no divisor values are supplied here.
+    jumps = 'jo jb jae je jne jbe ja js jns jl jge jle jg'.split()
+    for band, disp in enumerate((-65537, -129, -128, 127, 128, 65537)):
+        for i, dst in enumerate(REGS):
+            for j, src in enumerate(REGS):
+                k = 256 * band + 16 * i + j
+                pair = f'q_{256 * band + 16 * j + i}'
+                target = f'q_{(k + 256) % 1536}'
+                base = ('rsp', 'rbp', 'r12', 'r13')[(i + j + band) % 4]
+                yield f':q_{k} cqo', f'q_{k}: cqo'
+                yield f'idiv {src}', f'idiv {src}'
+                yield f'lea {dst},{target}', f'lea {dst},[rip+{target}]'
+                count = (16 * i + j + band) % 64
+                op = 'sar' if count == 1 else ('shr', 'shl')[(i + j) % 2]
+                yield f'{op} {src},{count:#x}', f'{op} {src},{count}'
+                yield f'imul {dst},{src}', f'imul {dst},{src}'
+                yield f'cmp [{base}{disp:+#x}],{dst}', f'cmp [{base}{disp:+}],{dst}'
+                jump = f'{jumps[k % len(jumps)]} q_{(k + 768) % 1536}'
+                yield jump, '{disp32} ' + jump
+                yield f'call {pair}', f'call {pair}'
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -567,6 +614,12 @@ def outside_seed():
                 yield f'cmovne {reg},{mem}'
                 yield f'shrd {mem},{reg},cl'
                 yield f'imul {reg},{mem},{disp}'
+                narrow = (WORD, DWORD)[(i + j) % 2][(i + j + k) % 16]
+                cond = ('l', 'ge', 'a', 'be')[k]
+                yield f'cmov{cond} {narrow},{mem}'
+                yield f'shld {mem},{narrow},{(i + j) % 16}'
+                yield f'ror {size} ptr {mem},cl'
+                yield f'imul {narrow},{mem},{disp}'
 
 
 def rejected(asm):
@@ -593,7 +646,11 @@ def rejected(asm):
                  f'lea {reg},[rip+r10*2]', f'mov {reg},[rip+r12]',
                  f'cmovg {reg},word ptr [rip-129]', f'cmovns {reg},[rip+r12*4]',
                  f'imul {reg},[rip+8],cl', f'idiv byte ptr [rip+{reg}]',
-                 f'shld [r12+128],{reg},al', f'shrd {reg},word ptr [rip],7']
+                 f'shld [r12+128],{reg},al', f'shrd {reg},word ptr [rip],7',
+                 f'cmovb {reg},byte ptr [{reg}+r12*4]', f'cmove {reg},[r12+{reg}*3]',
+                 f'mul {reg},word ptr [rip]', f'div dword ptr [{reg}],1',
+                 f'shld [{reg}],r12d,dl', f'ror qword ptr [rip+{reg}],cl',
+                 f'imul {reg},word ptr [rsp-129],128', f'cmpxchg [{reg}],7']
         for value in (-2**31 - 1, 2**31):
             cases.extend([f'mov r9,[{reg}{value:+}]', f'mov [{reg}{value:+}],r9'])
             cases.extend(f'{op} {reg},{value}' for op in (*ALU, 'test'))
@@ -632,6 +689,8 @@ def differential(asm):
     assert extreme == 1040384, extreme
     carries = cross_independent(asm, displacement_carries())
     assert carries == 1024000, carries
+    interior = cross_independent(asm, displacement_lanes())
+    assert interior == 1310720, interior
     lanes = cross_independent(asm, move_lanes())
     assert lanes == 48960, lanes
     words = cross_independent(asm, signed_words())
@@ -654,11 +713,13 @@ def differential(asm):
     assert variable == 10240, variable
     products = cross_check(asm, product_links())
     assert products == 8192, products
-    relative = fixups + chains + nested + strided + shifts + arithmetic + variable + products
+    quotients = cross_check(asm, quotient_links())
+    assert quotients == 12288, quotients
+    relative = fixups + chains + nested + strided + shifts + arithmetic + variable + products + quotients
     unsupported, malformed = rejected(asm)
-    assert (unsupported, malformed) == (16464, 357)
+    assert (unsupported, malformed) == (20304, 413)
     total = len(batch) + 6 + extra + edges + disp8 + sib
-    total += alu + extreme + carries + lanes + words + immediates
+    total += alu + extreme + carries + interior + lanes + words + immediates
     print(f'GNU as: exact seed match, {total} instructions, '
           f'{relative} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
