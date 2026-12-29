@@ -603,6 +603,52 @@ static void tier_headers(const char *base, size_t table) {
     }
 }
 
+/* A frame header is one start, two 16-bit ABI fields and a budget.
+   Check reserved policy bits, the alignment and range of each cleanup,
+   and displaced whole records. Preserve every byte outside the table.
+   Sample reordered frames through both CLI verifiers and check the full
+   matrix independently in all three builds of this test. */
+static unsigned directory_rejected, reordered;
+static void directory_controls(const char *base, size_t table, unsigned frames) {
+    Native out;
+    unsigned before = directory_rejected;
+    for (unsigned i = 0; i < frames; ++i) {
+        uint8_t *row = file+table+16*i;
+        for (unsigned bit = 0; bit < 32; ++bit) {
+            /* Bits 4..15 of policy and 0..2,14..15 of cleanup are zero
+               for both the narrow and the wide ABI. */
+            if (bit < 4 || (bit >= 19 && bit < 30)) continue;
+            uint8_t *field = row+4+bit/8;
+            uint8_t mask = 1u << (bit%8);
+            check(!(*field & mask),base);
+            *field |= mask;
+            check(!audit_native(&image,&out),base);
+            *field ^= mask;
+            ++directory_rejected;
+        }
+        for (unsigned gap = 1; gap <= 3 && i+gap < frames; ++gap) {
+            uint8_t *next = row+16*gap, saved[16];
+            memcpy(saved,row,16);
+            memcpy(row,next,16);
+            memcpy(next,saved,16);
+            check(!audit_native(&image,&out),base);
+            ++directory_rejected;
+            ++reordered;
+            if (i == 1 && gap == 1) {
+                char name[96];
+                snprintf(name,sizeof name,"%s-reordered",base);
+                save_image(name,image.length);
+            }
+            memcpy(next,row,16);
+            memcpy(row,saved,16);
+        }
+    }
+    check(directory_rejected-before == 17*frames + (frames-1) +
+          (frames > 2 ? frames-2 : 0) + (frames > 3 ? frames-3 : 0),base);
+    rejected += directory_rejected-before;
+    control(NULL);
+}
+
 /* Measure the smallest admissible budget of each row, including nested
    calls. Replay the simultaneous tight table and each one-byte deficit
    with both Blade verifiers. Transfer earlier tiers' budgets by source
@@ -616,6 +662,7 @@ static void tier_budgets(const char *base, size_t table, const Native *out, int 
     static unsigned common, entry;
     /* Linux and replay have different closures. Each gets its own set of
        Dev, checked and tuned budgets, without the wide helper variants. */
+    directory_controls(base,table,out->frames);
     unsigned tier = package ? package_images++ % 3 : tier_images++ % TIERS;
     if (!tier) {
         common = out->frames;
@@ -994,14 +1041,16 @@ int main(int argc, char **argv) {
         small += out.compact;
     }
     check(exercised == 16,"missing native instruction controls");
-    check(rejected >= 3000+incomplete,"native structural coverage");
-    check(incomplete >= 1000 && rejected >= 4500,"native short reads");
+    check(rejected >= 3000+incomplete+directory_rejected,"native structural coverage");
+    check(incomplete >= 1000 && rejected >= 4500+directory_rejected,"native short reads");
     check(tier_images == 30 && tier_prefixes >= 30*120,"tiered short reads");
     check(elf_headers && abi_headers && elf_headers+abi_headers == tier_images*960,"tier headers");
     check(tight_rows >= 350 && directory_cuts == (tier_images+tight_rows)*16,"tier directory");
     check(transferred == 75 && underfunded && underfunded < transferred,"tier transfers");
     check(package_images == 6 && package_rows >= 700 && package_transfers == 6,"package tiers");
     check(package_prefixes > 200000,"package short reads");
+    check(rejected >= 30000 && directory_rejected >= 20000 && reordered,"directory fields");
+    printf("directory_rejected=%u reordered_frames=%u\n",directory_rejected,reordered);
     printf("package_images=%u package_rows=%u package_transfers=%u package_prefixes=%u\n",
            package_images,package_rows,package_transfers,package_prefixes);
     printf("elf_headers=%u abi_headers=%u directory_cuts=%u\n",elf_headers,abi_headers,directory_cuts);
