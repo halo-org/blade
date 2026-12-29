@@ -53,6 +53,23 @@
     (let body-text (join "(bounds (stack 64) (steps 64)) (return " (join expr ")))\n")))
     (return (save (path c.s demo-file) (args prefix body-text))))
 
+  (fn denied ((c (ref Trial)) (cmd (slice u8)) (status u64) (name (slice u8))) unit
+    (uses linux (write c) (read cmd name))
+    (bounds (stack 196608) (heap 8388608) (steps 288230376151711744))
+
+    (let s c.s)
+    (failure c cmd status false)
+    (absent s)
+    (let prefix (select (== status 4) "error[E004]:" "error[E006]:"))
+    (require s (and (== (len s.output) 0) (== (find s.errors prefix) 0)) name)
+    (let first (path s (join name (join "-" c.mode))))
+    (if (same c.compiler "@/../blade0")
+      (body
+        (save first s.errors))
+      (body
+        (require s (same s.errors (load first)) name)))
+    (return unit))
+
   (fn verified ((c (ref Trial))) unit
     (uses linux (write c))
     (bounds (stack 196608) (heap 134217728) (steps 1152921504606846976))
@@ -60,6 +77,7 @@
     (let s c.s)
     (let cmd (args c.compiler (certificate-args c.mode c.app image cert)))
     (let (mut input) (type Cursor (Cursor (load (path s "@/verified")))))
+    (let (mut rejected) (type u64 0))
     (let (mut number-ok) (type u64 0))
     (while (> (len input.data) 0)
       (decreases (len input.data))
@@ -85,10 +103,10 @@
               (set! c.t.checks (+ c.t.checks 2))))
           (set! number-ok (+ number-ok 1)))
         (body
-          (failure c cmd status false)
-          (absent s))))
+          (denied c cmd status (join "@/verified-error-" (number rejected)))
+          (set! rejected (+ rejected 1)))))
 
-    (need (== number-ok 12) "verified expression matrix"))
+    (need (and (== number-ok 20) (== rejected 18)) "verified expression matrix"))
 
   (fn compile ((c (ref Trial)) (opts (slice u8)) (status u64)) unit
     (uses linux (write c) (read opts))
@@ -106,6 +124,35 @@
         (failure c cmd status false)
         (absent c.s)))
     (return unit))
+
+  (fn runtime ((c (ref Trial))) unit
+    (uses linux (write c))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+
+    (let s c.s)
+    (let cmd (args c.compiler (certificate-args c.mode c.app image cert)))
+    (let (mut rows) (Cursor (load (path s "@/runtime"))))
+    (for i 0 12
+      (let (mut row) (Cursor (split (ref rows) 10)))
+      (let expr (split (ref row) 124))
+      (demo c expr "" "")
+      (compile c c.app 0)
+      (let first (join "@/runtime-" (join c.mode (number i))))
+      (if (same c.compiler "@/../blade0")
+        (body
+          (save (path s first) (load (path s image))))
+        (body
+          (same-file s first image)
+          (set! c.t.checks (+ c.t.checks 1))))
+      (for j 0 2
+        (let status (decimal (split (ref row) 124)))
+        (silent c (args image (split (ref row) 124)) status))
+
+      (failure c (args image row.data) 255 true)
+      (remove (path s image))
+      (denied c cmd 4 (join "@/effect-error-" (number i))))
+
+    (return (end-fields rows.data)))
 
   (fn modules ((c (ref Trial))) unit
     (uses linux (write c))
@@ -206,6 +253,7 @@
       (for i 0 2
         (set! c.mode (select (== i 0) "dev" "release"))
         (verified c)
+        (runtime c)
         (modules c)))
 
     (save (path s demo-file) (load (path s "@/operands")))
@@ -242,5 +290,5 @@
       (let old (split (ref row) 124))
       (mutants c "direct.blade" (replacement direct old row.data) c.app 8))
 
-    (need (and (== c.t.checks 652) (== c.t.controls 290)) "bootstrap matrix")
+    (need (and (== c.t.checks 1476) (== c.t.controls 620)) "bootstrap matrix")
     (return (parity-totals (ref c.t)))))
