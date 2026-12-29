@@ -236,7 +236,7 @@
 (define register-item (lambda (m d key item slot)
   (bind-item (car m) key item slot (vector-ref (car m) slot))
   (if (assq (car d) '((struct) (enum))) (set! owners (bind d m owners)) nil)
-  (expose (second m) key item (fetch exported key))
+  (expose (car (cdr m)) key item (fetch exported key))
   (if (= (car d) 'fn)
     (begin (set! functions (cons item functions))
       (if (= key 'main) (if entry (error "duplicate main") (set! entry item)) nil)) nil)))
@@ -329,7 +329,7 @@
       (if (if (> (third ty) 0) (<= (third ty) 65536) #f) nil (fail "array size" ty)) nil)
     (if (slice? t) 8
       (if (= (head t) 'struct)
-        (let ((a (begin (arrange t) (third (third t)))))
+        (let ((a (third (arrange t (third t)))))
           (if (assq a '((1) (2) (4) (8))) a (fail "bad struct alignment" t)))
         (if (assq t payload-scalars) (width t) (fail "bad enum payload" t)))))))
 (define visiting nil)
@@ -357,13 +357,13 @@
 (define finish-layout (lambda (t record)
   (if record (begin (payload-align t) (each publish-field (cdr record)))
     (explicit-record t))))
-(define arrange (lambda (t)
-  (if (= (head (car (cdr (cdr t)))) 'layout) nil
+(define arrange (lambda (t layout)
+  (if (= (if (pair? layout) (car layout) layout) 'layout) layout
     (begin
       (if (member t visiting) (fail "recursive struct" t) nil)
       (set! visiting (cons t visiting))
-      (arrange-fields t (if (= (head (third t)) 'inv) (rest3 t) (rest2 t)) 0 1 nil nil)
-      (set! visiting (cdr visiting))))))
+      (arrange-fields t (if (= (head layout) 'inv) (rest3 t) (rest2 t)) 0 1 nil nil)
+      (set! visiting (cdr visiting)) (third t)))))
 (define arrange-fields (lambda (t fs size align names ready)
   (if (not (null? fs))
     (begin
@@ -406,9 +406,9 @@
 (define width (lambda (t)
   (if (= t 'u64) 8 (if (symbol? t)
     (if (= t 'u32) 4 (if (= t 'u8) 1 (if (= t 'bool) 1 (car (lookup t widths)))))
-    (if (assq (car t) slices) 16 (if (assq (car t) references) 8
-      (if (= (car t) 'array) (* (width (second t)) (third t))
-        (if (= (car t) 'struct) (begin (arrange t) (second (car (cdr (cdr t)))))
+    (if (= (car t) 'struct) (car (cdr (arrange t (car (cdr (cdr t))))))
+      (if (assq (car t) slices) 16 (if (assq (car t) references) 8
+        (if (= (car t) 'array) (* (width (second t)) (third t))
           (if (= (car t) 'enum) (let ((p (begin (layout-enum t) (assq t unions))))
             (if p (second p) (width (third t)))) (fail "bad type" t))))))))))
 
@@ -453,11 +453,11 @@
 (define store (lambda (t)
   (if (= t 'u64) (le 0x0789485f 4) ; pop rdi; mov [rdi],rax
     (begin (byte 0x5f) ; pop destination
-      (if (aggregate t) (copy-bytes (width t))
+      (if (if (pair? t) (assq (car t) aggregates) #f) (copy-bytes (width t))
         (packed (lookup (width t) '((1 0x788 2) (2 0x78966 3) (4 0x789 2) (8 0x78948 3)))))))))
 (define env nil) (define frame-size 0) (define result-type 'unit)
 (define reserve (lambda (n)
-  (set! frame-size (+ frame-size (* 8 (/ (+ n 7) 8))))
+  (set! frame-size (+ frame-size (if (= n 8) 8 (* 8 (/ (+ n 7) 8)))))
   (if (> frame-size 2147483647) (error "frame too large") (- 0 frame-size))))
 ; Short displacement and immediate forms sign-extend their last byte.
 (define small (lambda (n) (if (number? n) (if (< n 0) #f (< n 128)) #f)))
@@ -658,7 +658,7 @@
       (begin (unpack t) (le 0x5052 2)))) (car (cdr t))))
 ; RAX=index, RCX=base. Fold legal scales into LEA.
 (define emit-index (lambda (n op)
-  (if op (le (second op) 4) (begin (scale 0xc06b48 n) (le 0xc80148 3)))))
+  (if op (le (car (cdr op)) 4) (begin (scale 0xc06b48 n) (le 0xc80148 3)))))
 (define indexed (lambda (n)
   (emit-index n (assq n '((2 0x41048d48) (4 0x81048d48) (8 0xc1048d48))))))
 ; Locals and small literals (including scalar tags) need only RAX.
@@ -757,8 +757,8 @@
 (define convert-block (lambda (t from)
   (if (assq t unions) (fail "enum mismatch" t) nil)
   ; Both slice kinds already have the same two-word representation.
-  (if (if (slice? t) (slice? from) #f) nil
-    (if (if (slice? t) (= (head from) 'array) #f) (descriptor (unpack from))
+  (if (if (assq (car t) slices) (if (pair? from) (assq (car from) slices) #f) #f) nil
+    (if (if (assq (car t) slices) (= (head from) 'array) #f) (descriptor (unpack from))
       (if (if (aggregate from) (= (width t) (width from)) #f) nil
         (fail "aggregate mismatch" t)))) t))
 ; Identity needs no conversion except for bool: a loaded byte may still
@@ -907,7 +907,7 @@
 (define tag-operand (lambda (m t)
   (if (assq t unions) 'enum
     (begin (set! t (cdr (cdr t))) ; tag type followed by variants
-      (tag-int (car t) (car (lookup (third m) (cdr t))))))))
+      (tag-int (car t) (car (lookup (car (cdr (cdr m))) (cdr t))))))))
 (define classify (lambda (m)
   (if (enum-name (find-name (car (cdr m)))) (tag-operand m (canonical (car (cdr m)))) 'field)))
 (define projection (lambda (m t emit b)
@@ -954,7 +954,7 @@
       (named-value x #f emit (vector-ref splits (symbol-slot x)))))))
 (define simple-operand (lambda (x emit)
   (if (symbol? x) (named-operand x (assq x env) emit)
-    (if (immediate-int? x) (emit x 'literal) #f))))
+    (if (if (number? x) (if (< x 0) #f (< x 2147483648)) #f) (emit x 'literal) #f))))
 ; Complex RHS evaluation can clobber every scratch register. Recover the
 ; saved left in RCX for symmetric arithmetic, or compare RCX against RAX.
 (define literal-rhs (lambda (n t) (le (+ 0xb9 (* n 256)) 5) t)) ; mov ecx,imm32
@@ -1067,7 +1067,7 @@
 ; to 0 or 1. Only parameters hold aggregate pointers; locals are inline.
 (define arg-slot (lambda (t from off)
   (if (if (= t from)
-        (if (pair? t) (if (> off 0) #t (assq (car t) references)) (not (= t 'bool)))
+        (if (pair? t) (if (> off 0) #t (assq (car t) references)) (if (= t 'bool) #f #t))
         (if (if (pair? t) (assq (car t) references) (word? t))
           (if (pair? from) (assq (car from) references) (word? from))
           (if (> off 0) (if (slice? t) (slice? from) #f) #f)))
@@ -1078,12 +1078,15 @@
 (define other-arg (lambda (t x)
   (if (if (symbol? x)
         (if (assq x builtins) (if (assq t widths) (push-small (if (= x 'true) 1 0) t) #f)
-          (if (if (word? t) #t (assq t '((u8) (u16) (u32) (i8) (i16) (i32))))
+          (if (if (pair? t) (assq (car t) references)
+                (assq t '((u64) (u8) (u16) (u32) (i8) (i16) (i32) (i64) (linux) (literal))))
             (named-value x #f push-small (vector-ref splits (symbol-slot x))) #f))
         (if (number? x)
-          (if (small-int t x) (push-small x t)
+          (if (if (if (< x 0) #f (< x 128)) (if (= t 'bool) #f (assq t widths)) #f)
+            (push-small x t)
             (if (if (immediate-int? x) (fits-literal t x) #f) (begin (push-int x) #t) #f))
-          (if (if (bytes? x) (slice? t) #f) (begin (push-int (string-address x)) #t) #f)))
+          (if (if (bytes? x) (if (pair? t) (assq (car t) slices) #f) #f)
+            (begin (push-int (string-address x)) #t) #f)))
     nil (begin (spilled-as t x) (byte 0x50)))))
 ; Use b for the current local binding without allocating a let frame.
 (define push-args (lambda (params xs b)
@@ -1256,13 +1259,12 @@
   (if (if (= pc descriptor-end) (slice? t) #f)
     (begin (set! pc descriptor-start) (set! descriptor-end #f) (store-descriptor off))
     (begin (offset 0x7d8d48 off) (copy-bytes (width t))))))
-(define save-word (lambda (off) (offset 0x458948 off) off))
 (define bind-value (lambda (key t)
-  (set! held-offset (reserve (if (= t 'u64) 8 (width t))))
+  (set! held-offset (reserve (if (if (= t 'u64) #t (assq t widths)) 8 (width t))))
   ; An aggregate leaves its address, not its first field, in RAX.
   (if (if (pair? t) (assq (car t) aggregates) #f)
     (begin (save-block t held-offset) (set! held #f))
-    (begin (save-word held-offset) (set! held pc)))
+    (begin (offset 0x458948 held-offset) (set! held pc)))
   (local key t held-offset)))
 (define statements nil)
 (define stmt (lambda (k f) (set! statements (bind k f statements))))
@@ -1271,10 +1273,10 @@
     (bind-value key (typed t (car init))))))
 (define let-value (lambda (key v)
   (if (if (pair? v) (= (car v) 'type) (= v 'type))
-    (typed-local (if (= (head key) 'mut) (car (cdr key)) key)
+    (typed-local (if (= (if (pair? key) (car key) key) 'mut) (car (cdr key)) key)
       (canonical (car (cdr v))) (cdr (cdr v)))
     (if (= key '_) (expr v)
-      (bind-value (if (= (head key) 'mut) (car (cdr key)) key)
+      (bind-value (if (= (if (pair? key) (car key) key) 'mut) (car (cdr key)) key)
         (if (pair? v) (dispatch v (vector-ref ops (symbol-slot (car v)))) (expr v)))))))
 (install '(handle) no-effects) (stmt 'escape no-effects)
 (define increment? (lambda (k x)
@@ -1359,7 +1361,8 @@
   (sequence (cdr (cdr x))) (loop-end top end)))
 (stmt 'while (lambda (x)
   (set! held #f) (while-body x pc (branch-on (car (cdr x)) #f))))
-(define save-bound (lambda (x) (typed 'u64 x) (save-word (reserve 8))))
+(define save-bound (lambda (x)
+  (typed 'u64 x) (set! x (reserve 8)) (offset 0x458948 x) x))
 ; Keep the original slot reservation even when the limit fits in the
 ; compare. Negative displacements denote bounds evaluated once at entry.
 (define loop-bound (lambda (x)
@@ -1458,7 +1461,7 @@
 (define check-params (lambda (xs)
   (if (null? xs) nil (begin (check-params (cdr xs)) (check-entry (car (car xs)))))))
 (define emit-function (lambda (item d)
-  (set! active (car item)) (set! env (third d)) (set! frame-size 0) (set! bounds-site #f)
+  (set! active (car item)) (set! env (car (cdr (cdr d)))) (set! frame-size 0) (set! bounds-site #f)
   (set! ret-pc 0) (set! zero-pc 0)
   ; Imports use the export index, so calls can share this address slot.
   (set-car! item pc) (check-params env) (cleanup (car d))
@@ -1496,7 +1499,7 @@
 (each (lambda (ms) (each register-module ms)) (read-modules files))
 (define finish-type (lambda (t)
   (if (= (car t) 'enum) (layout-enum t)
-    (begin (arrange t) (finish-layout t (assq t inferred))))))
+    (begin (arrange t (third t)) (finish-layout t (assq t inferred))))))
 (each (lambda (p) (finish-type (car p))) owners)
 (set! inferred nil)
 (set! image (make-bytes (+ limit 8)))
