@@ -415,3 +415,48 @@ Independent Python references reproduce the 80 checksums using byte
 strings, priority queues, standard codecs and hash functions. The
 Ed25519 and ChaCha20-Poly1305 reference operations use libsodium.
 The benchmarks need neither Python nor libsodium at runtime.
+
+## Record writers
+
+Each `writer_` module runs eight cases. Times include reading back or
+checking the results. The keys, nonces, salts and small iteration counts
+are **public test fixtures only**.
+
+- `writer_accounts` counts tagged records. It derives a BLAKE2s key for
+  each record with three iterations of PBKDF2-HMAC-SHA256. Input secrets
+  include lengths just below, at and above the HMAC block size.
+- `writer_batches` counts batches of 64 queued requests. A B-tree orders
+  requests by priority. After the first 32 releases reuse their slab
+  pages for new requests, the writer cancels the original requests in
+  FIFO order and drains the replacements by priority.
+- `writer_catalog` counts quoted CSV rows. It reads back a decimal ID
+  and a field that can contain quotes, commas or line breaks. It writes
+  the pair as a JSON number and string in an array.
+- `writer_channel` counts ChaCha20-Poly1305 records. Both peers compute
+  the same X25519 shared secret. After the first record, HKDF uses the
+  previous tag as its salt to derive the next key and nonce.
+- `writer_commits` counts committed Raft entries. A follower logs each
+  term and value in a trace ring. The reader drains pairs of events and
+  any final odd event, folding sequence numbers and payload CRCs into
+  the checksum.
+- `writer_events` counts CBOR arrays inside RESP bulk strings. It checks
+  both the event ID and the payload across changes in the byte widths
+  of CBOR integers and lengths.
+- `writer_fragments` counts write and read pairs on a byte ring. Short
+  transfers feed rolling CRC-32 and Adler-32 checksums. A final drain
+  must bring the reader's CRC-32 into agreement with the writer's.
+- `writer_frames` counts masked WebSocket frames carried in HTTP/2 DATA
+  frames on one to eight streams. The receiver splits both layers and
+  checks payloads of 125 and 126 bytes on either side of the WebSocket
+  length encoding change.
+- `writer_hosts` counts DNS AAAA records with compressed owner names.
+  The reader selects the longest IPv6 prefix and percent-encodes the
+  printed address for a URI query. Decoding must recover the text.
+- `writer_receipts` counts signed roots of two-leaf SHA-512 trees. The
+  leaves and parent use distinct one-byte prefixes. The reader decodes
+  the Base64 signature and verifies it with Ed25519.
+
+Independent Python references reproduce all 80 checksums using standard
+codecs, byte strings, dictionaries and hash functions. They use libsodium
+for X25519, ChaCha20, ChaCha20-Poly1305 and Ed25519. Neither Python nor
+libsodium is needed to run these benchmarks.
