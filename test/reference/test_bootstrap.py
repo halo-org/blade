@@ -1209,6 +1209,29 @@ def fixed_point_cases(tmp, root, images):
         right.write_bytes(data[:-1] + bytes([data[-1] ^ 128]))
         assert checked(*gate, *args, status=1, error=b'blade1 and blade2 differ\n').stdout == b''
 
+    # A matching final word must not hide a difference across the page
+    # boundary. Place the two variants in each comparison independently,
+    # with the release reference also used by the last comparison.
+    cases = 0
+    for edge in (4096, 16384, 65536):
+        data = bytes(range(256)) * (edge // 256) + bytes(17)
+        left.write_bytes(data)
+        for pos in range(edge - 8, edge + 8):
+            mutant = bytearray(data)
+            mutant[pos] ^= 1 << (pos % 8)
+            right.write_bytes(mutant)
+            for index, message in ((1, b'blade1 and blade2 differ\n'),
+                                   (3, b'blade_rel and blade_rel0 differ\n'),
+                                   (4, b'blade_rel and blade_rel2 differ\n')):
+                args = [left] * 5
+                args[index] = right
+                assert checked(*gate, *args, status=1, error=message).stdout == b''
+                cases += 1
+        right.write_bytes(data)
+        assert checked(*gate, left, right, right, left, right).stdout == b'1\n'
+    assert cases == 144
+    print(f'fixed_point_word_mismatches={cases}')
+
     # Dev and Release must each reproduce themselves, not each other.
     # Try every assignment of two distinct images to the five inputs and
     # check which mismatch is reported first when several disagree.
