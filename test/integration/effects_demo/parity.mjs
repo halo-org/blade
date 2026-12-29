@@ -254,4 +254,28 @@ for (let room = 0; room < 8; ++room) {
         ++v8;
     }
 }
+// Leave a short request at the very end of memory. An invalid span
+// must trap even when the first byte already rules out a color. Fix
+// the source and destination separately, then replay the prefix on ARM.
+for (const text of ['#fa30Bd', '#12!45g', '?0f5bd2', '#bA9']) {
+    const line = Buffer.from(text + '\n');
+    for (let n = 0; n < line.length; ++n) {
+        const input = line.subarray(0, n);
+        const src = bytes.length - n, dst = out - n;
+        input.copy(bytes, src);
+        const expected = Buffer.from(bytes);
+        for (const [size, target] of [[line.length, dst], [n, bytes.length - 7]]) {
+            assert.throws(() => run(src, size, target), WebAssembly.RuntimeError);
+            assert.deepEqual(bytes, expected);
+            ++traps;
+        }
+        const result = Buffer.from(reference(input));
+        const code = Number(result[0] === 33);
+        result.copy(expected, dst);
+        assert.equal(run(src, n, dst), code);
+        assert.deepEqual(bytes.subarray(p), expected.subarray(p));
+        simulate(input, src, dst, result, code);
+        ++v8;
+    }
+}
 console.log('effects_demo_v8=' + v8 + ' effects_demo_parity=' + parity + ' effects_demo_traps=' + traps);

@@ -214,6 +214,27 @@ for (let room = 0; room < width; ++room) {
     assert.deepEqual(bytes.subarray(src), want);
 }
 
+// A scalar cut off at the end of memory can fail in three ways. An
+// overlong span traps on the missing continuation, an invalid output
+// traps on the store, and valid spans must return the prefix result.
+for (const hex of ['c280', 'e0a080', 'ed9fbf', 'f0908080', 'f48fbfbf']) {
+    const scalar = Buffer.from(hex, 'hex');
+    for (let kept = 1; kept < scalar.length; ++kept) {
+        const at = end - kept;
+        const bytes = Buffer.from(edge.memory.buffer);
+        scalar.copy(bytes, at, 0, kept);
+        const want = Buffer.from(bytes.subarray(src));
+        const result = reference(scalar.subarray(0, kept));
+        assert.throws(() => edge.run(at, scalar.length, at - width), WebAssembly.RuntimeError);
+        assert.deepEqual(bytes.subarray(src), want);
+        assert.throws(() => edge.run(at, kept, end), WebAssembly.RuntimeError);
+        assert.deepEqual(bytes.subarray(src), want);
+        result.copy(want, at - width - src);
+        assert.equal(edge.run(at, kept, at - width), width);
+        assert.deepEqual(bytes.subarray(src), want);
+    }
+}
+
 const input = Buffer.alloc(dst - src);
 for (;;) {
     const n = readSync(process.stdin.fd, input, 0, input.length);
