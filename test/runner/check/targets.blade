@@ -563,6 +563,123 @@
         (same s.output "algorithm_cases=55 bounds=3 overflow=2") "V8 algorithms"))
     count)
 
+  (fn arithmetic-result ((x u32) (y u32) (op u32)) u32
+    (bounds (stack 256) (steps 1024))
+
+    (let a (i64 (i32 x)))
+    (let b (i64 (i32 y)))
+    (when (== op 0) (return (u32 (/ (u64 x) (u64 y)))))
+    (when (== op 1) (return (u32 (/ a b))))
+    (when (== op 2) (return (u32 (% (u64 x) (u64 y)))))
+    (when (== op 3) (return (u32 (% a b))))
+    (when (== op 4) (return (u32 (<< (u64 x) (u64 y)))))
+    (when (== op 5) (return (u32 (>> (u64 x) (u64 y)))))
+    (return (u32 (>> a (u64 y)))))
+
+  (fn arithmetic-case
+    ((s (ref Launch)) (node (slice u8)) (x u32) (y u32) (op u32) (pos u32) (n u32)) bool
+    (uses linux (write s) (read node))
+    (bounds (stack 262144) (heap 16777216) (steps 18446744073709551615))
+
+    (let (mut frame) (type (array u32 6)))
+    (set! (at frame 0) pos)
+    (set! (at frame 1) n)
+    (set! (at frame 2) op)
+    (set! (at frame 3) 16)
+    (set! (at frame 4) pos)
+    (set! (at frame 5) 16)
+    (let (mut data) (type (array u32 4)))
+    (set! (at data 0) x)
+    (set! (at data 1) y)
+    (set! (at data 2) 0xdeadbeef)
+    (set! (at data 3) 0x80000001)
+    (let request (join (view-as u8 frame) (view-as u8 data)))
+    (let invalid
+      (or
+        (and (< op 4) (== y 0))
+        (and (== op 1) (== x 2147483648) (== y 4294967295))
+        (and (>= op 4) (>= y 32))))
+    (let trap (or invalid (< n 3)))
+    (let (mut expected) (type (slice u8) ""))
+    (when (not trap)
+      (set! (at data 2) (arithmetic-result x y op))
+      (let payload (view-as u8 data))
+      (set! expected (join (window payload 8 4) payload)))
+    (for tier 0 2
+      (let image (select (== tier 0) "@/math-dev" "@/math-release"))
+      (feed s image request (select trap 255 0))
+      (require s (and (same s.output expected) (== (len s.errors) 0)) image))
+
+    (feed s "@/arm" request (select invalid 65 (select trap 67 0)))
+    (require s (same s.output expected) "ARM arithmetic window")
+    (if trap
+      (body
+        (need (== (len s.errors) 0) "ARM arithmetic trap"))
+      (body
+        (need (> (decimal s.errors) 0) "ARM arithmetic count")))
+    (when (> (len node) 0)
+      (feed s
+        (args node "test/runner/fixtures/targets/target.mjs @/wasm32") request
+        (select trap 67 0))
+      (require s
+        (and (same s.output expected) (== (len s.errors) 0)) "V8 arithmetic window"))
+    (return trap))
+
+  (fn arithmetic-windows ((s (ref Launch)) (node (slice u8))) u64
+    (uses linux (write s) (read node))
+    (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
+
+    (let file "test/blade/nonfunc/window_math.blade")
+    (canonical s file)
+    (let kernel (load file))
+    (let source (replacement kernel "(export run)" "(pure) (export run)"))
+    (save (path s "@/math-pure") source)
+    (let demo
+      "(fn main () u64 (bounds (stack 4096) (heap 0) (steps 262144)) (let (mut a) (type (array u32 3))) (set! (at a 0) 12) (set! (at a 1) 3) (assert (== (run a 0) 4)) (assert (== (run a 4) 96)) (assert (== (at a 2) 96)) 0) (fn run ")
+    (feature-budget s source demo false 4115 192 96)
+    (target-fault s source "(return (/ x y))" "(return (u32 (/ (i32 x) (i32 y))))" 4
+      "rejected by wasm32 backend")
+    (target s "arm64" "@/math-pure")
+    (target s "wasm32" "@/math-pure")
+    (same-file s "@/arm64" "@/tight-arm64")
+    (same-file s "@/wasm32" "@/tight-wasm32")
+    (remove (path s "@/arm"))
+    (execute s "@/sim @/arm64 @/arm --count" 0)
+    (execute s "@/validate @/wasm32" 0)
+    (let entry
+      "(fn main () u64 (uses linux) (bounds (stack 4096) (heap 0) (steps 131072)) (let (mut header) (type (array u32 6))) (let (mut data) (type (array u32 4))) (let (mut prefix) (type (array u32 1))) (assert (== (read 0 header) 24)) (assert (== (read 0 data) 16)) (set! (at prefix 0) (run (window data 0 (at header 1)) (at header 2))) (assert (== (write 1 prefix) 4)) (assert (== (write 1 data) 16)) 0) (fn run ")
+    (let native (replacement kernel "(export run)" "(export main)"))
+    (save (path s "@/math") (replacement native "(fn run " entry))
+    (for tier 0 2
+      (let image (select (== tier 0) "@/math-dev" "@/math-release"))
+      (let cc (compile-mode (select (== tier 0) "dev" "build")))
+      (build-image s (args cc "--nonfunc @/math") image)
+      (verify-both s image 0))
+
+    (let (mut count) (type u64 0))
+    (let (mut traps) (type u64 0))
+    (for op 0 7
+      (let (mut left) (Cursor "0 1 31 2147483647 2147483648 4294967295"))
+      (for i 0 6
+        (let x (u32 (decimal (next-item (ref left)))))
+        (let (mut right) (Cursor "0 1 3 31 32 33 2147483648 4294967295"))
+        (let (mut starts) (Cursor "32768 32769 65534 65535 65536 65537 131055 131056"))
+        (for j 0 8
+          (let y (u32 (decimal (next-item (ref right)))))
+          (let pos (u32 (decimal (next-item (ref starts)))))
+          (let n (u32 (+ 3 (% (+ i j) 2))))
+          (let trap (arithmetic-case s node x y (u32 op) pos n))
+          (set! traps (+ traps (u64 trap)))
+          (set! count (+ count 1))))
+
+      (for n 0 3
+        (need (arithmetic-case s node 13 1 (u32 op) 131056 (u32 n)) "window bounds")
+        (set! traps (+ traps 1))
+        (set! count (+ count 1))))
+
+    (need (and (== count 357) (== traps 118)) "arithmetic window coverage")
+    (return count))
+
   (fn portable ((s (ref Launch)) (node (slice u8))) unit
     (uses linux (write s) (read node))
     (bounds (stack 917504) (heap 1073741824) (steps 18446744073709551615))
@@ -572,6 +689,7 @@
       "build/blade_rel --internal-release test/wasm32_native/validate_wasm.blade"
       "@/validate")
     (let feature-runs (+ (features s node) (words s node) (padded-frames s node)))
+    (let math (arithmetic-windows s node))
     (let vectors (algorithms s node))
     (let (mut cases) (type Cursor (Cursor (load "test/runner/check/portable.cases"))))
     (let zeros (repeat-text "0" 32768))
@@ -604,10 +722,11 @@
 
     (end-fields cases.data)
     (let feature-checks (+ (* 12 22) 6 19 (* 9 3) feature-runs))
-    (count-field "portable_checks=" (+ 16 14 feature-checks 8 (* 4 vectors)))
-    (count-field "portable_runs=" (+ runs 16 8 12 24 feature-runs (* 3 vectors)))
+    (count-field "portable_checks=" (+ 16 14 feature-checks 8 (* 4 vectors) math))
+    (count-field "portable_runs="
+      (+ runs 16 8 12 24 feature-runs (* 3 vectors) (* 3 math)))
     (count-field "portable_v8_runs="
-      (+ v8 (select (> (len node) 0) (+ feature-runs (* 2 vectors)) (u64 0))))
+      (+ v8 (select (> (len node) 0) (+ feature-runs (* 2 vectors) math) (u64 0))))
     (when (== (len node) 0)
       (let _ (write 1 "V8 skipped: node not found\n")))
     (return unit))
