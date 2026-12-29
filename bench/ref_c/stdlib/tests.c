@@ -27,6 +27,7 @@
 #include "prefixes.h"
 #include "markup.h"
 #include "atoms.h"
+#include "settings.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -806,6 +807,23 @@ static void atoms_cases(void) {
           "invalid escape position");
 }
 
+static void settings_cases(void) {
+    struct options t;
+    const char *text = "[net]\nport=42\n[log]\nport=-0";
+    check(!read_options(&t, text, strlen(text), 2, 0) && t.count == 2 &&
+          option_index(&t, "log", "port") == 1 && t.rows[1].kind == 1 &&
+          !t.rows[1].bits && t.rows[0].bits == 42, "scoped typed options");
+    check(read_options(&t, "x=1\nx=2", 7, 2, 0) == 2 && !t.count,
+          "duplicate option clears table");
+    check(read_options(&t, text, strlen(text), 1, 0) == 3 && !t.count,
+          "option slot shortage");
+    const char *pair = "a=\"abc\"\nb=\"d\"";
+    check(read_options(&t, pair, strlen(pair), 2, 3) == 4 && !t.used && !t.count,
+          "option string shortage");
+    check(!read_options(&t, pair, strlen(pair), 2, 4) && t.used == 4,
+          "exact option pool");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -849,4 +867,5 @@ void test_kernels(void) {
     markup_cases();
     pages_cases();
     atoms_cases();
+    settings_cases();
 }

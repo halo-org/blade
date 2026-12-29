@@ -215,5 +215,6 @@ int main(void) {
     bench_markup();
     bench_pages();
     bench_atoms();
+    bench_settings();
     return fflush(stdout) != 0;
 }
