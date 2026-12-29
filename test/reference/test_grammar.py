@@ -741,6 +741,39 @@ def operand_forms():
     yield from continuations(sites, layers, leaves)
 
 
+def reference_forms():
+    # The same reference can appear as either a type or an expression.
+    # Its close must restore the right continuation, not just the right
+    # depth. Check bare names, qualified names and contextual keywords.
+    leaves = tuple(f'({op} {name}~)' for op in ('ref', 'mut-ref')
+                   for name in ('item', 'io.packet', 'state'))
+    types = (
+        module('(type View FOCUS) (const top View 0)'),
+        module('(struct Frame (layout 32 8) (part FOCUS 8) (tail u64 24))'),
+        module('(enum Call u8 (Read 0 FOCUS) (Write 1 u64))'),
+        module('(fn read (generic T (needs open ((v T)) FOCUS)) ((s T)) T s)'),
+        module('(fn read (generic T (needs open ((v FOCUS) (w T)) T)) ((s T)) T s)'),
+        module('(effect Log (op append ((data FOCUS)) unit (uses (read data))))'),
+        function('(let view (type FOCUS (fetch n))) (return n)'),
+        function('(apply (fn ((view FOCUS) (size u64)) size) ptr n)'),
+        function('(handle n (with Log (op peek () FOCUS (return n))))'))
+    layers = ('(slice FOCUS)', '(array FOCUS 0x11)', '(mut-slice FOCUS)')
+    yield from continuations(types, layers, leaves)
+
+    values = (
+        module('(axiom alias FOCUS (attach item)) (fn read () u64 0)'),
+        module('(const defaultView View (comptime FOCUS))'),
+        module('(struct Frame (inv (bound FOCUS) true) (part View))'),
+        module('(effect Log (op peek () View (spec (ensures (aliases FOCUS result)))))'),
+        function('(let view (type View FOCUS)) (return n)'),
+        function('(apply (fn ((view View)) FOCUS) ptr)'),
+        function('(handle (peek) (with Log (op peek () View (escape FOCUS 0))))'),
+        function('(set! (at views n ptr) FOCUS) (return n)'),
+        function(slots='(proof (by substitute n FOCUS) (by done))'))
+    layers = ('(old FOCUS)', '(at (windows n) FOCUS ptr)', '(type View FOCUS)')
+    yield from continuations(values, layers, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -748,7 +781,7 @@ def recovery_boundaries(cli, grammars):
     accepted = refused = 0
     for left, child, suffix in chain(resumed_forms(), contextual_forms(),
                                      place_forms(), step_forms(), branch_forms(),
-                                     operand_forms()):
+                                     operand_forms(), reference_forms()):
         prefix = left + child
         opener = len(tokens(left))
         resume = len(tokens(prefix))
@@ -795,7 +828,7 @@ def recovery_boundaries(cli, grammars):
             else:
                 accepted += 1
     assert accepted == (384 + 256 + 32 + 256 + 256 + 64 + 256 + 128 + 320 + 256
-                        + 384 + 320 + 352 + 448)
+                        + 384 + 320 + 352 + 448 + 432 + 432)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
