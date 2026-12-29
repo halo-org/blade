@@ -2,8 +2,8 @@
   (export proving library Source source spelling filename compile-mode check-sources
     build-image reject lower edit-source no-capabilities empty-heap metric calls
     function-id verify-both compact-cut replace-function-body verify-witness audit-pair
-    Boundary BoundaryTiers exercise-boundary AuditTotals AuditKeys UnprovedExports
-    check-view add-summary)
+    Boundary BoundaryTiers exercise-boundary exercise-client AuditTotals AuditKeys
+    UnprovedExports check-view add-summary)
   (import Process NativeTest Lex Parse Io Fixtures RunnerTree)
 
   (struct Suite
@@ -751,8 +751,58 @@
     (second (slice u8))
     (wrong-second (slice u8)))
 
+  (fn caller-peak ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 196608) (heap 33554432) (steps 18446744073709551615))
+
+    (let image (load (path s "@/probe")))
+    (let size (len image))
+    (let count (at (view-as u64 (window image (- size 16) 8)) 0))
+    (let table (- size (* 16 (+ 1 count))))
+    (let jump (at (view-as u32 (window image (- table 4) 4)) 0))
+    (let target (u32 (+ table jump)))
+    (let (mut slot) (type u64 0))
+    (for i 0 count
+      (let offset (+ table (* i 16)))
+      (when (== target (at (view-as u32 (window image offset 4)) 0))
+        (need (== slot 0) "unique main frame")
+        (set! slot (+ offset 8))))
+
+    (need (> slot table) "main stack slot")
+    (let ceiling (at (view-as u64 (window image slot 8)) 0))
+    (let (mut stack) (type (array u64 1)))
+    (let file (path s "@/height"))
+    (let marker "native CFG peak requires ")
+    (let (mut peak) (type u64 0))
+    (for j 0 3
+      (let size-only (select (== j 0) (u64 8) (select (== j 1) peak (- peak 1))))
+      (set! (at stack 0) size-only)
+      (save file (replace-bytes image slot 8 (view-as u8 stack)))
+      (verify-both s "@/height" (select (== j 1) 0 8))
+      (when (!= j 1)
+        (let pos (find s.errors marker))
+        (require s (< pos (len s.errors)) "caller peak diagnostic")
+        (let (mut text) (Cursor (rest s.errors (+ pos (len marker)))))
+        (let required (decimal (next-item (ref text))))
+        (when (== j 0) (set! peak required))
+        (need
+          (and (> peak 8) (<= peak ceiling) (== peak required)) "stable native peak")))
+
+    (return 3))
+
   (fn exercise-boundary
     ((s (ref Launch)) (files (slice u8)) (vectors Source) (test Boundary)) u64
+    (uses linux (write s) (read files vectors test))
+    (bounds (stack 196608) (heap 33554432) (steps 18446744073709551615))
+
+    (return (exercise-client s files vectors test false)))
+
+  (fn exercise-client
+    ((s (ref Launch))
+      (files (slice u8))
+      (vectors Source)
+      (test Boundary)
+      (inferred bool)) u64
     (uses linux (write s) (read files vectors test))
     (bounds (stack 196608) (heap 33554432) (steps 18446744073709551615))
 
@@ -776,6 +826,7 @@
     (edit-budget s src id "stack" 8)
     (save (path s "@/stack.blade") (load (path s "@/short.blade")))
     (edit-budget s src id "steps" 1)
+    (let (mut edges) (type u64 0))
     (let (mut controls) (type u64 0))
     (for tier 0 BoundaryTiers
       (let cc (compile-mode (select (== tier 0) "dev" "build")))
@@ -786,11 +837,12 @@
         (verify-both s "@/probe" 0)
         (execute s "@/probe" (select (== i 0) 0 255))
         (require s (== (len s.output) 0) "unexpected boundary output")
+        (when (== i 0) (set! edges (+ edges (caller-peak s))))
         (when (!= i 0) (set! controls (+ controls 1))))
 
       (reject s (args command "@/short.blade") 53 "steps budget: main")
       (let short (args command "@/stack.blade"))
-      (if (== tier 0)
+      (if (and (== tier 0) (not inferred))
         (body
           (build-image s short "@/small")
           (verify-both s "@/small" 8)
@@ -800,7 +852,8 @@
       (set! controls (+ controls 2)))
 
     (need (== controls (* BoundaryTiers 4)) "boundary controls")
-    (return controls))
+    (need (== edges (* BoundaryTiers 3)) "exact caller stack controls")
+    (return (+ controls edges)))
 
   (fn wire-case ((name (slice u8))) Boundary
     (uses linux (read name))
