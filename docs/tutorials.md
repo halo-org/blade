@@ -3,21 +3,23 @@
 Run the same key-value service with two hosts. The Linux program reads
 RESP requests from a pipe. The replay program supplies bytes and clock
 readings from memory and checks the replies. Only the entry module
-changes. Run the commands in order from the repository root on x86-64
-Linux.
+changes. Run the blocks in order in one shell from the repository root on
+x86-64 Linux. Later blocks reuse `cc` and `kv`.
 
 ## 1. Choose the boundary
 
 Start with the [store](../examples/resp_kv/store.blade). The pure `Kv`
-module takes a `Session` with four key-value slots and up to three command
-arguments. It has no file descriptor or clock. The
+module takes a `Session` with four key-value slots. A request can contain
+up to three strings of up to 32 bytes each, including the command name.
+The module has no file descriptor or clock. The
 [service](../examples/resp_kv/service.blade) owns the session, parser and
 fixed-size buffers. This is the Sans-I/O boundary. Instead of making
 system calls, `serve` requests the [effects](../src/std/system/host.blade)
 `Console` and `Clock`.
 
-A read need not contain a whole command. The service feeds fragments to
-`resp-read` and keeps unconsumed input. On a complete top-level request
+The service handles up to 512 input bytes per process. A read can split a
+command or include the start of the next one. The service feeds fragments
+to `resp-read` and keeps unconsumed input. On a complete top-level request
 it samples the clock, computes elapsed time since the first request and
 calls `respond`. The `send` loop retries the unwritten suffix of a reply
 on a positive short write. A zero-length write with bytes pending is a
@@ -50,8 +52,10 @@ printf '+OK\r\n$2\r\n42\r\n' | cmp - build/guide-replies
 
 The first reply acknowledges `SET`. The second is a bulk string of two
 bytes. A silent `cmp` checks both replies, including the line endings.
-Now truncate a three-byte value after two bytes. The good reply remains
-visible even though the process exits with status 1.
+
+Now send a complete `PING` followed by a truncated `GET`. The final bulk
+string promises three bytes but supplies only two before EOF. The service
+has already sent `+PONG`. It adds `-ERR protocol` and exits with status 1.
 
 ```sh
 rc=0
@@ -70,7 +74,11 @@ build/guide-replay
 ```
 
 The [replay entry](../examples/resp_kv/replay.blade) exports its own
-`main`. Do not include `linux.blade` in this build. In `exchange`,
+`main`. Do not include `linux.blade` in this build. Use `--std`, not
+`--std=Replay`. The latter adds [a helper](../src/std/entry/host_mem.blade)
+for `App.app`, not an entry point for `KvService.serve`.
+
+In `exchange`,
 `(with Console (state m) ...)` routes reads and writes through a `Memory`
 value. `(with Clock (state clock) ...)` supplies a `FakeClock`. In the
 [memory host](../src/std/system/host_mem.blade), `mem-in` and `mem-out`
@@ -93,6 +101,11 @@ elapsed value is therefore `2 * tick`, not a measurement of host time.
 Each chunk limit runs with tick values from 0 through 15. A second run
 limits the output space and checks the partial reply on failure.
 
+The `signed-limit` test separates clock validity from reply encoding.
+`STATS` can encode an elapsed time of `2^63 - 1` as a RESP integer.
+At `2^63`, only the earlier `PING` reply remains. The test also cuts the
+output buffer at every byte before the end of the 37-byte success case.
+
 ## 4. Check what zero heap means
 
 ```sh
@@ -103,13 +116,16 @@ for host in linux replay; do
     "$kv/$host.blade" >"build/guide-$host.cost"
   grep -E '^\(cost (KvService[.]serve|KvLinux[.]main|KvReplay[.]main) ' "build/guide-$host.cost"
 done
+grep -A4 '^export fn KvService.serve$' build/guide-replay.audit
+grep -A3 '^private op KvReplay.read-in$' build/guide-replay.audit
 ```
 
 Read the `heap` field for `KvService.serve` and each `main`. The bound,
 charged cost and inferred cost are all zero. This covers allocation
 requests in the checked program, not stack use or memory used by Linux.
-In the audit files, `KvService.serve` has a proved heap bound of zero and
-a proved result bound of one. Neither proves the content of a reply.
+The first `grep` after the loop shows `bounds [proved] (heap 0)` and
+`ensures [proved] (<= result 1)` for `KvService.serve`. Neither proves
+what bytes the service sends.
 
 An audit can show unproved clauses even after a successful build. For
 example, the generated `KvReplay.read-in` operation has unproved heap and
@@ -132,6 +148,9 @@ rc=0
 build/guide-wrong || rc=$?
 test "$rc" -eq 255
 ```
+
+The executable passed the machine checks. The assertion failed because
+the changed expectation says `PANG` while the service still sends `PONG`.
 
 The [protocol guide](../examples/resp_kv/README.md) lists the other
 commands and limits. When you change the service, add a `trial` inside

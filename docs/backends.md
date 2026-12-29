@@ -1,9 +1,15 @@
 # Choose a backend
 
 Run these examples from the repository root after the [bootstrap](architecture.md).
-Ordinary `build` produces a checked x86-64 Linux ELF. ARM64 and Wasm32
-accept one input module and require explicit function bounds. They support
-subsets of the language and do not run the x86-64 machine verifier.
+Choose the output by its consumer. Only the default native build runs
+Blade's x86-64 machine verifier. Both cross-targets support subsets of the
+language, accept a single module and require explicit function bounds.
+
+| Build | Output | How to exercise it here |
+| --- | --- | --- |
+| `build` | x86-64 Linux ELF | Run it directly and repeat the machine checks with `verify`. |
+| `build --target=arm64` | ARM64 ELF | Translate the guest program with the repository simulator. |
+| `build --target=wasm32` | WebAssembly module | Instantiate it in Node.js and call an export. |
 
 ## x86-64 Linux
 
@@ -15,11 +21,26 @@ timing the program, run:
 build/blade_rel inspect --why-slow App.app --std=LinuxHost examples/wc.blade
 ```
 
-The [direct backend](../src/direct.blade) emits machine code and packages
-it with a function directory for [verification](verification.md). Checked
-builds can fall back from tuned code to wide code. Raw Release benchmarks
-skip the final audit, so their image and timing need not match checked
-Release. Instrumented `trace` builds are for diagnostics, not verification.
+Read `profile` to identify the selected encoding. `frame-bytes` describes
+local storage, not the total stack requirement. The peak for `App.app`
+includes the call path through `App.count-input`.
+
+The [direct backend](../src/direct.blade) packages the code with a function
+directory for [verification](verification.md#audit-a-native-image). A
+checked build can fall back from tuned to wide code. Raw Release benchmarks
+skip the final audit. Instrumented `trace` builds are for diagnostics.
+
+For an independent check of instruction encodings, use an AVX2-capable
+host with GNU Make, GCC, Clang and sanitizer runtimes:
+
+```sh
+make -C test/isa_x86_64 test
+```
+
+The [differential test](../test/isa_x86_64/diff.c) generates bounded
+sequences and compares the [C model](../test/isa_x86_64/model/x86.c)
+with the processor. Look for `diff_mismatches=0` under GCC, Clang and
+sanitizers. This tests the modeled instructions, not arbitrary ELF files.
 
 ## ARM64 Linux
 
@@ -37,9 +58,11 @@ build/arm-sim build/filter.arm64 build/filter-host --linux >/dev/null
 printf 'Hello, World!\n' | build/filter-host
 ```
 
-Expect `Blade:` on the first line and `HELLO, WORLD!` on the second.
-This exercises the simulator's supported instructions. It does not measure
-ARM64 hardware performance.
+The filter reads a seven-byte prefix from linear memory and converts
+ASCII lowercase letters in the input. Expect `Blade:` on the first line
+and `HELLO, WORLD!` on the second. `--linux` selects the simulator's
+process interface. The final command runs `filter-host`, not the guest
+ELF. Its execution time does not measure ARM64 hardware performance.
 
 ## Wasm32
 
@@ -54,18 +77,21 @@ const mod = new WebAssembly.Module(code)
 console.log(new WebAssembly.Instance(mod).exports.fib(10))'
 ```
 
-Expect `55`. This checks one input, not the
-[general contract](verification.md#read-an-audit).
+Expect `55`. The host supplies the argument. Successful instantiation does
+not establish the [source contract](verification.md#read-an-audit), and
+this call checks only one input.
 
 ## Compare the same workload across compilers
 
-Use a quiet machine. Replace CPU 5 with an allowed CPU in both commands.
-The native comparisons use `taskset` and GCC. The C reference script also
-needs `cc`, Clang and static libc.
+Use a quiet machine. Select the first CPU the shell is allowed to use
+so both runs measure the same processor. The native comparisons need
+`taskset` and GCC. The C reference script also needs `cc`, Clang and
+static libc.
 
 ```sh
-CPU=5 bench/run_native.sh --checked --compare-c --workload mini_compile --trials 3
-CPU=5 bench/ref_c/run.sh mini_compile
+cpu=$(awk '/^Cpus_allowed_list:/ {split($2, ids, /[,-]/); print ids[1]}' /proc/self/status)
+CPU="$cpu" bench/run_native.sh --checked --compare-c --workload mini_compile --trials 3
+CPU="$cpu" bench/ref_c/run.sh mini_compile
 ```
 
 - [run_native.sh](../bench/run_native.sh) compares checked Blade with GCC
@@ -94,4 +120,6 @@ make -C test/wasm32_native compare CASES=mini_compile
 The [V8 harness](../test/wasm32_native/canonical.mjs) compares module sizes
 and warmed execution with [Clang builds](../test/wasm32_native/clang.mjs)
 at `-Oz` and `-O3`. It checks return values, output bytes and the workload
-checksum. These are module call times, not native process or startup times.
+checksum. For `mini_compile`, look for `c8e78958eef6414b` in both the
+native and V8 reports. Compare timings within one harness. A warmed
+module call does not measure process startup.

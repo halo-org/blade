@@ -1,7 +1,9 @@
 # Verification cookbook
 
-Run the examples in order from the repository root on x86-64 Linux. Use a
-trusted checkout. The test recipes compile and run modified programs.
+Run these examples in order from the repository root on x86-64 Linux.
+Use a trusted checkout. The examples create files in `build/` and run
+modified programs. A diagnostic is expected where the recipe tests a
+nonzero exit status.
 
 ## Prove a result bound
 
@@ -21,14 +23,14 @@ cat >build/advance.blade <<'BLADE'
       (requires (<= n 63))
       (ensures (<= result 64)))
 
-    (return (+ n 1)))
+    (+ n 1))
 
   (fn main () u64
     (bounds (stack 256) (heap 0) (steps 256))
     (spec
       (ensures (<= result 64)))
 
-    (return (next 63))))
+    (next 63)))
 BLADE
 build/blade_rel fmt build/advance.blade | cmp - build/advance.blade
 build/blade_rel audit --strict --nonfunc build/advance.blade
@@ -39,11 +41,15 @@ build/advance || rc=$?
 test "$rc" -eq 64
 ```
 
-Check for three proved clauses, six proved bounds and no unproved items.
+The last expression supplies each function's result. The `fmt` comparison
+checks that the file is already in canonical form. Look for `proved_clauses=3`,
+`proved_bounds=6` and zero unproved items in the audit.
+
 At the call, 63 satisfies `requires`. In the body, adding one to any
 admitted input cannot wrap and yields at most 64. The caller can use
 `ensures` to establish its own result bound. This contract would also
-admit `(return n)`. The exit status tests one exact result, not all inputs.
+admit `n` as the entire body of `next`. The exit status of 64 checks one
+exact result, not every input.
 See the [trust model](trust-model.md) for the limits of `verify`.
 
 ## Tighten budgets from callees to callers
@@ -56,16 +62,21 @@ build/blade_rel cost build/tight.blade
 build/blade_rel audit --strict --nonfunc build/tight.blade
 ```
 
-Compare the `bound` with `peak` for stack bytes and `charged` for steps.
-`spare` is the margin. In this build `next` peaks at 16 bytes and costs
-five steps. The new limits of 64 bytes and eight steps leave some margin.
-These are compiler costs, not timing measurements.
+Compare `bound` with `peak` for stack bytes and `charged` for steps.
+`spare` is the margin. These are compiler costs, not timings.
 
-Look at the `via Counter.next` path for `main`. It charges the declared
-step limit of `next` once (`repeat 1`). Reducing that limit from 64 to
-eight reduces the charge to `main` from 68 to 12. Its `inferred` cost
-stays at nine. Do not budget from `inferred` alone. Recheck callers when
-a callee's bounds change, and recheck stack peaks after code changes.
+| Cost | Original | Tightened |
+| --- | ---: | ---: |
+| `next` stack peak | 16 | 16 |
+| `next` charged steps | 5 | 5 |
+| `next` step limit | 64 | 8 |
+| `main` charged steps | 68 | 12 |
+| `main` inferred steps | 9 | 9 |
+
+Follow `via Counter.next` in the `main` row. The call charges the declared
+limit once (`repeat 1`), not the five steps inferred from the body. Changing
+the limit saves 56 charged steps without changing the calculation.
+Budget from `charged`. Recheck callers after changing a callee's bounds.
 
 ## Diagnose a rejection
 
@@ -84,7 +95,7 @@ reject 6 's/(next 63)/(next 64)/'
 reject 6 's/(+ n 1)/(+ n 2)/'
 reject 8 's/(stack 128)/(stack 1)/'
 reject 53 's/(steps 64)/(steps 1)/'
-reject 24 's/(return (+ n 1))/(let x n) (set! x 1) (return x)/'
+reject 24 's/(+ n 1)/(let x n) (set! x 1) x/'
 reject 43 's/(import)/(import) (fn poke ((s (slice u8))) u64 (bounds (stack 64) (steps 64)) (when (> (len s) 0) (set! (at s 0) 1)) (return 0))/'
 ```
 
@@ -105,20 +116,24 @@ successful status report. Compare these two audits of the same source:
 sed 's/(ensures (<= result 64))/(ensures (promised result))/' \
   build/advance.blade >build/opaque.blade
 build/blade_rel audit --status build/opaque.blade
+build/blade_rel inspect --why-unproved Counter.next build/opaque.blade
 rc=0
 build/blade_rel audit --strict build/opaque.blade || rc=$?
 test "$rc" -eq 6
 ```
 
-Both exported postconditions are unproved. The strict audit reports
-`error[E006]`. Replace the opaque promise with a property the kernel can
-check, not a weaker property chosen only to pass the audit.
+Both audits mark the two postconditions `[unproved]`.
+The precondition stays `[proved]`.
+`inspect` reports `(uninterpreted-predicate promised)`. The strict audit
+rejects the exported promise with `error[E006]`. A proof needs a property
+the kernel can check, not a weaker contract chosen only to pass the audit.
 
 ## Add a guard control for Dev and Release
 
-A guard control tests that a proof depends on a specific body check.
+A guard control changes the body, not the contract. It tests whether
+the proof depends on the guard.
 Find this existing row in [guards.cases](../test/runner/guards.cases).
-Do not append it twice.
+Use it as a model rather than appending the same row twice.
 
 ```text
 src/lex.blade##Lex.matches-word#(implies result (== (len text) (len word)))#(!= (len text) count)#(== (len text) count)

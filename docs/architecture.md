@@ -11,8 +11,9 @@ build/blade_rel --help
 
 ## Two fixed points
 
-[bootstrap.sh](../bootstrap.sh) uses each tool to build the next.
-All output names below are relative to `build/`.
+[bootstrap.sh](../bootstrap.sh) uses each tool to build the next. The paths
+below are relative to `build/`. Without the `build` argument the script
+writes to `build/bootstrap/` instead.
 
 1. The shell decodes [hex0.hex](../seed/hex0.hex) into `hex0`.
 2. `hex0` decodes [asm0.hex](../seed/asm0.hex) into the assembler `asm0`.
@@ -22,7 +23,7 @@ All output names below are relative to `build/`.
 5. `blade0` compiles the same sources in Dev and Release modes. The resulting
    compilers rebuild themselves. The Dev compiler also builds Release.
 
-| Mode | Built by `blade0` | Self-rebuild | Release built by `blade1` |
+| Mode | Built by `blade0` | Self-rebuild | Built by `blade1` in Release mode |
 | --- | --- | --- | --- |
 | Dev | `blade1` | `blade2` | |
 | Release | `blade_rel0` | `blade_rel2` | `blade_rel` |
@@ -31,44 +32,51 @@ All output names below are relative to `build/`.
 Dev and Release need not match each other. The script also runs the native
 verifier in `blade1` and `blade_rel0` on their own images.
 
-A fixed point establishes reproducibility, not compiler correctness. The
-script already executes the tools it checks. A consistent error can survive
-every rebuild. The trusted computing base for this bootstrap includes the
-seed chain, sources, build environment and machine. The independent C
-[checkers](verification.md#independent-c-checker) are test tools, not build
-dependencies.
+These comparisons check reproducibility. They cannot detect an error that
+survives every rebuild. The script has already executed the tools it checks.
+See the [trust model](trust-model.md) for the assumptions behind the build
+and the independent checks you can run afterwards.
 
 ## Follow a native build
 
 ```sh
 build/blade_rel check --std=LinuxHost examples/wc.blade
+build/blade_rel inspect --effects App.app --std=LinuxHost examples/wc.blade
 build/blade_rel build --nonfunc --std=LinuxHost examples/wc.blade -o build/count
 build/blade_rel verify build/count
 printf 'one two\n' | build/count
 ```
 
-Expect `1 2 8` for lines, words and bytes. The [word counter](../examples/wc.blade)
-exports `App.app`, not `main`. The [Linux host](../src/std/entry/host_linux.blade)
-supplies the exported no-argument `main` returning `u64` and handles console
-operations. Use `check` for syntax and purity. It does not produce an image.
+The [word counter](../examples/wc.blade) exports `App.app`, not `main`.
+`check` checks syntax and purity without producing an image. Look for
+`(uses Console)` in the `effects` report for `App.app` and `App.count-input`.
+The [Linux host](../src/std/entry/host_linux.blade) supplies a no-argument
+`main` returning `u64` and handles those console operations. `verify` exits
+silently on success. The program prints `1 2 8` for lines, words and bytes.
 
-[Main](../src/main.blade) dispatches an ordinary native `build` to
-`build-core` in [Direct](../src/direct.blade).
+To follow the source, start at `app`. An explicit `(return 0)` exits early
+on success. The final expression `1` supplies the other result. In
+`count-input`, `(let (mut counts) (type Counts))` creates zeroed storage.
+`(mut-ref counts)` lets `count` update the same record across reads.
+The [grammar](../grammar/blade.ebnf) describes the forms. The
+[loan examples](../README.md#borrow-storage) explain the access rules.
 
-- Load one module per input file. With `--std` the
-  [loader](../src/direct_providers.blade) fills missing imports from the
-  [standard library catalog](../src/std/catalog).
-- Bind declarations, check imports and exports and specialize calls for the
-  selected [effect handlers](../src/direct_effects.blade).
-- Select a code generation profile. Check the entry point, types and layouts.
-  Apply [proof rules](../src/direct_proof.blade) while compiling the bodies
-  and emit an x86-64 ELF image in memory. `--nonfunc` adds
-  [resource and invariant checks](sans-io.md#check-the-storage-and-work-budgets).
-- Audit the image before writing it. If the tuned image fails, the compiler
-  tries the wide encoding. That image must pass the same audit. `verify`
-  repeats the machine checks from the file without loading the source.
+[Main](../src/main.blade) sends an ordinary native `build` to `build-core`
+in [Direct](../src/direct.blade). The compiler takes these steps:
+
+1. Loads one module per input file. With `--std` the
+   [loader](../src/direct_providers.blade) fills missing imports from the
+   [standard library catalog](../src/std/catalog).
+2. Binds declarations, checks imports and exports and specializes calls
+   for the selected [effect handlers](../src/direct_effects.blade).
+3. Checks the entry point, types and layouts. It applies
+   [proof rules](../src/direct_proof.blade) while compiling function bodies
+   and emits an x86-64 ELF image in memory. `--nonfunc` adds
+   [resource and invariant checks](sans-io.md#check-the-storage-and-work-budgets).
+4. Audits the image before writing it. If the tuned image fails the audit,
+   the compiler tries the wide encoding. That image must pass the same
+   audit. `verify` repeats the machine checks without loading the source.
 
 The internal bootstrap modes are not the public checked build. The
 [single-module certificate pipeline](verification.md#replay-a-proof) and
-[ARM64 and Wasm32 targets](backends.md) are also separate paths. Choose
-[verification checks](verification.md) according to the claim you need.
+[ARM64 and Wasm32 targets](backends.md) are separate paths.

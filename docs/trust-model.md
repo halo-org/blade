@@ -17,11 +17,10 @@ cmp build/blade_rel build/blade_rel2
 ```
 
 The two handwritten hex seeds decode to **1,525 bytes**. That is 257 for
-[hex0](../seed/hex0.hex) and 1,268 for [asm0](../seed/asm0.hex). It is not
-the size of everything you must trust. The [bootstrap](../bootstrap.sh)
-uses the shell to decode hex0, hex0 to decode asm0 and asm0 to assemble
-[Lisp0](../lisp/lisp0.asm). Lisp0 runs the [bootstrap compiler](../boot/boot.lisp)
-to produce `blade0`. This first pass does not enforce proofs or purity.
+[hex0](../seed/hex0.hex) and 1,268 for [asm0](../seed/asm0.hex). The sum
+excludes [Lisp0](../lisp/lisp0.asm), the [bootstrap compiler](../boot/boot.lisp)
+and the rest of the [build chain](architecture.md#two-fixed-points).
+The first compiler pass does not enforce proofs or purity.
 
 The [fixed-point check](../boot/fixed.lisp) compares Dev with its rebuild
 and compares Release from Dev with Release from `blade0` and its rebuild.
@@ -29,6 +28,31 @@ It does **not** compare Dev bytes with Release bytes. The comparisons above
 are silent on success. They can catch a changing build, not a mistake
 reproduced by every build. You still rely on the inputs, the bootstrap
 programs, the shell and utilities, the host kernel and the processor.
+
+## Can another tool reproduce the seed encodings?
+
+These optional tests need Python 3 with assertions enabled. The first
+also needs GNU `as` and `objcopy`. Neither is a bootstrap dependency.
+
+```sh
+python3 test/reference/test_asm0_gas.py
+python3 test/reference/test_lisp0.py
+python3 test/reference/test_bootstrap.py
+```
+
+The [assembler comparison](../test/reference/test_asm0_gas.py) reassembles
+the annotations in `asm0.hex` and compares instruction and fixup bytes.
+Look for `GNU as: exact seed match`. The
+[interpreter tests](../test/reference/test_lisp0.py) rebuild Lisp0, check its
+dispatch table and exercise the evaluator with normal and reduced memory.
+Look for `all_tests_pass=1`.
+
+The [bootstrap test](../test/reference/test_bootstrap.py) builds in a fresh
+directory with a restricted `PATH`. It compares compiler images in Python
+and checks generated programs against
+[reference models](../test/reference/cross_fuzz.py).
+Look for `fixpoint_dev_exact=1` and `fixpoint_rel_exact=1`. This tests
+specific programs. A shared error in two builds can still go undetected.
 
 ## What does a proved clause depend on?
 
@@ -45,7 +69,8 @@ build/blade_rel audit src/std/system/linux.blade
 build/blade_rel audit --status src/std/system/linux.blade
 ```
 
-The first report shows the public interface and a `trust Linux` line.
+The first report shows the public interface and a line beginning
+`trust Linux`.
 The [audit code](../src/direct_audit.blade) lists declared axioms over the
 module's import closure. This is an inventory, not a list of the assumptions
 used by each proof. In the [Linux module](../src/std/system/linux.blade),
@@ -55,13 +80,10 @@ Audit checks that the names resolve. Blade does not prove that the running
 kernel implements this ABI.
 
 The second report marks the postconditions of `Linux.read` as `[unproved]`
-despite the trust annotation. This means the check established no proof,
-not that a counterexample exists. Status reporting assumes well-typed
-bodies and permits missing imports. Use `audit --strict` on a complete
-program to check concrete bodies and require proofs of exported contracts
-and struct invariants. Private clauses can still be unproved.
-Add `--nonfunc` to check resources. See the [cookbook](cookbook.md) for a
-complete example and an intentionally unproved contract.
+despite the trust annotation. Naming an axiom does not discharge every
+claim in a wrapper. This result is not a counterexample. Compare the
+[audit modes](verification.md#read-an-audit) and try a
+[deliberately unproved contract](cookbook.md#diagnose-a-rejection).
 
 ## What does the independent C kernel check?
 
@@ -87,6 +109,7 @@ make -C test/proof_kernel check
 
 The target compares answers on generated queries with the
 [Blade query driver](../test/proof_kernel/query.blade) built in both tiers.
+Look for `sanitizer_clean=1` and `projection_replay=2`.
 The C count excludes the fixture generators, test harness, compiler and
 host. Agreement on those inputs is not a proof that every source claim was
 translated correctly or that either kernel is sound.
@@ -122,7 +145,9 @@ These checks assume the Linux syscall ABI and that writes do not corrupt
 live control data. They do not establish source equivalence, general
 memory safety or a bound on elapsed time. The
 [independent C audit](../test/elf_audit/native.c) checks a subset.
-It does not infer constant time from a frame policy bit.
+Its `structural-only` result does not certify constant time. The
+[ELF test procedure](verification.md#audit-a-native-image) also exercises
+stack and data-flow fixtures independently of the native image checks.
 
 The second build adds [a marked function](../test/blade/ct/ct_verify_branch.blade)
 that branches on its argument. It fails with `E008` even though the entry
