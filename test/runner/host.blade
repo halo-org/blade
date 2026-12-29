@@ -363,6 +363,91 @@
       (and (== (- totals.replays before) 357) (== (- totals.controls initial) 51))
       "line numbering coverage"))
 
+  (const utf-app
+    (slice u8)
+    "test/integration/portable/utf8.blade test/integration/portable/host.blade")
+
+  (fn boundary ((pos u64)) bool
+    (bounds (stack 64) (steps 128))
+
+    (return (!= (& 0xf19b (<< 1 (% pos 16))) 0)))
+
+  (fn fragmented ((s (ref Launch)) (totals (ref Counts)) (cmd (slice u8))) unit
+    (uses linux (write s totals) (read cmd))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let files (args utf-app replay))
+    (let data
+      "(let (mut input) (type (array u8 32))) (for i 0 32 (let word (select (< (% i 16) 8) (u64 0x43ac82e242a2c261) (u64 0x65007f44a9929ff0))) (let shift (* 8 (% i 8))) (when (< shift 64) (set! (at input i) (u8 (>> word shift)))))")
+    (let template (args (load "test/runner/host_replay.fixture") data))
+    (let body-text
+      "(let chunk $1) (let n $2) (let (mut out) (type (array u8 32))) (for i 0 32 (set! (at out i) (u8 (& 1 (>> (u64 $3) i)))))")
+    (let calls
+      "(trial input (window out 0 n) 32 chunk 0 n 0) (trial input (window out 0 (- n 1)) 32 chunk 0 (- n 1) 1) (trial input \"\" $1 chunk 0 0 1) (trial input \"\" 0 chunk 1 n 1) (trial input \"\" $1 chunk 2 n 1) (trial input \"\" 0 chunk 3 n 1) (trial input (window out 0 n) 32 chunk 4 n 0) (return 0)))")
+    (let before totals.replays)
+    (for chunk 1 19
+      (let width (select (< chunk 16) chunk (u64 16)))
+      (let n (/ (+ 31 width) width))
+      (let (mut bits) (type u64 0))
+      (for i 0 n
+        (let start (* i width))
+        (when (and (boundary start) (or (== (+ i 1) n) (boundary (+ start width))))
+          (set! bits (| bits (<< 1 i)))))
+
+      (let args-text (join (digits-of chunk) (join "|" (digits-of n))))
+      (let init (formatted body-text (join args-text (join "|" (digits-of bits)))))
+      (let complete (args template (args init (formatted calls (digits-of width)))))
+      (store s "@/trial" complete)
+      (compile s totals cmd files)
+      (execute s "@/app" 0)
+      (set! totals.replays (+ totals.replays 7))
+      (let first "(trial input (window out 0 n) 32 chunk 0")
+      (store s "@/trial"
+        (changed complete first (args "(set! (at out 0) (^ (at out 0) 1))" first)))
+      (compile s totals cmd files)
+      (execute s "@/app" 255)
+      (set! totals.controls (+ totals.controls 1)))
+
+    (need (== (- totals.replays before) 126) "UTF-8 read boundaries"))
+
+  (fn linux-blocks
+    ((s (ref Launch)) (totals (ref Counts)) (cmd (slice u8)) (checked bool)) unit
+    (uses linux (write s totals) (read cmd))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let files (args utf-app (args host linux-entry)))
+    (compile s totals cmd files)
+    (let padding (repeat-text "a" 32768))
+    (let bytes (hex-bytes "61c2a242e282ac43f09f92a9447f0065"))
+    (let pair (join bytes bytes))
+    (for cut 0 17
+      (let prefix (window padding 0 (- 32768 cut)))
+      (let input (join prefix pair))
+      (let value (u8 (boundary cut)))
+      (feed s "@/app" input 0)
+      (require s
+        (and
+          (== (len s.output) 2)
+          (== (at s.output 0) value)
+          (== (at s.output 1) value)
+          (== (len s.errors) 0)) "Linux UTF-8 blocks")
+      (set! totals.replays (+ totals.replays 1))
+      (closed-stream s "@/app" input)
+      (require s (== (+ (len s.output) (len s.errors)) 0) "Linux stream failure")
+      (set! totals.controls (+ totals.controls 2)))
+
+    (let filter "test/integration/portable/utf8.blade")
+    (for i 0 2
+      (let inputs (select (== i 0) files (args utf-app replay)))
+      (check-peak s filter "valid" inputs "steps" checked)
+      (check-peak s filter "run" inputs "steps" checked)
+      (check-peak s
+        (select (== i 0) linux-entry mem-entry)
+        (select (== i 0) "main" "replay") inputs "stack" checked)
+      (set! totals.controls (+ totals.controls 3)))
+
+    (return unit))
+
   (fn run-host ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -386,7 +471,9 @@
       "host coverage")
     (for i 0 2
       (let command (args (compile-mode (select (== i 0) "dev" "build")) "--nonfunc"))
-      (numbered-lines s (ref totals) command))
+      (numbered-lines s (ref totals) command)
+      (fragmented s (ref totals) command)
+      (linux-blocks s (ref totals) command (== i 1)))
 
     (report-counts "host_checks" totals.checks false)
     (report-counts "host_replays" totals.replays false)
