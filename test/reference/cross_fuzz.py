@@ -197,7 +197,8 @@ def cascade_result(words):
 
 def kernel_commands(work, root, sim, name, *native):
     base = ROOT / 'test/blade/fuzz'
-    src = base / ('conveyor.fixture' if name == 'conveyor' else f'{name}.blade')
+    suffix = 'fixture' if name in ('conveyor', 'ratchet') else 'blade'
+    src = base / f'{name}.{suffix}'
     commands = []
     files = native or (src,)
     for compiler, tier in NATIVE:
@@ -396,24 +397,107 @@ def conveyor_result(words):
     return finish(acc)
 
 
-def check_conveyor(work, root, sim):
+def ratchet_rows(shift):
+    words = [n & 0xffffffff for n in islice(splitmix(shift), 21)]
+    words[2:5] = (words[2] & ~31) | shift, 8, 3
+    tags = [0, 1, 3, 1, 1, 0, 3, 1]
+    pivot = shift % 8
+    tags = tags[pivot:] + tags[:pivot]
+    for i, kind in enumerate(tags, 13):
+        words[i] = (words[i] & ~15) | kind
+    yield 'ok', words
+    for tag, outcome in ((1, 'ok'), (0, 'tag'), (3, 'tag')):
+        yield outcome, [*words[:3], tags.index(tag), *words[4:]]
+    for flag in (4, 8, 12):
+        flagged = words.copy()
+        flagged[13 + pivot] |= flag
+        yield 'ok', flagged
+    # Both the signed comparison and arithmetic shift cross the sign bit.
+    edges = [0, 1, 0x7fffffff, 0x80000000, 0x80000001, 0xffffffef, 0xffffffff, 16]
+    yield 'ok', [*words[:5], *edges[pivot:], *edges[:pivot], *words[13:]]
+    halted = words.copy()
+    halted[3] = 1
+    halted[13] |= 8
+    halted[14] &= ~3
+    yield 'ok', halted
+    for offset in (4, 0xffffffff):
+        yield 'bounds', [*words[:4], offset, *words[5:]]
+
+
+def ratchet_result(words):
+    mask = 0xffffffff
+
+    def signed(x):
+        return int.from_bytes(pack('<I', x), 'little', signed=True)
+
+    calls, balance, shift, strict, offset = words[:5]
+    shift %= 32
+    assert offset == 3
+    out = words.copy()
+    low, high = balance, balance ^ 0x80000000
+    prior = last = 0
+    for i, (x, key) in enumerate(zip(words[5:13], words[13:])):
+        kind = key & 3
+        change = high
+        if kind == 3:
+            change = x - high
+        elif kind == 1:
+            change = x + high
+            if signed(x) < signed(high):
+                change = {0: high - x, 1: last + x, 3: last ^ x}[prior]
+        arithmetic = signed(x) >> shift
+        base = arithmetic ^ low
+        if i == strict:
+            assert kind == 1
+            base += x
+        amount = base + change
+        if key & 4:
+            fee = amount - 19
+        else:
+            calls = (calls + 1) & mask
+            balance = ((balance + amount) ^ key) & mask
+            if key & 8:
+                result = key - balance
+                break
+            fee = (balance + 5) ^ 0x80000003
+        p = x >> shift if not (x & 16) or ((x - high) & mask) < 17 else arithmetic
+        q = high << shift if x < high and signed(x) < signed(low) else x + change
+        lo = (high + fee) ^ p ^ low ^ key
+        hi = (low ^ fee) + q + base + high
+        low, high = lo & mask, hi & mask
+        out[5 + i] = low ^ high
+        prior, last = kind, x
+    else:
+        result = low - high
+    out[:2] = calls, balance
+    return pack('<22I', (result + calls) & mask, *out)
+
+
+def check_forwarding(work, root, sim, name, rows, model, width, header, counts):
     # The portable ABI takes one module. Split the same code at the effect
     # declaration for native builds so forwarding crosses an import boundary.
-    src = (ROOT / 'test/blade/fuzz/conveyor.fixture').read_text()
+    src = (ROOT / f'test/blade/fuzz/{name}.fixture').read_text()
     first = src.index('  (effect Ticket')
     end = src.index('  (struct Meter')
     sender, consumer = work / 'sender.blade', work / 'consumer.blade'
     sender.write_text('(module Sender (export Ticket charge) (import) (checked-slices)\n'
                       + src[first:end] + ')\n')
-    consumer.write_text((src[:first] + src[end:]).replace('(import)', '(import Sender)')
-                        .replace('(export run)', '(export run Meter Parcel)'))
-    commands = kernel_commands(work, root, sim, 'conveyor', sender, consumer)
+    client = (src[:first] + src[end:]).replace('(import)', '(import Sender)')
+    exports = '(export run Meter Parcel)'
+    if name == 'ratchet':
+        # Portable Core has only unsigned words. Exercise the actual signed
+        # instructions on native builds, not the portable bias/fill idioms.
+        exports = '(export run Meter)'
+        client = client.replace('(< (^ a 0x80000000) (^ b 0x80000000))', '(< (i32 a) (i32 b))')
+        client = client.replace('(^ pad (>> (^ n pad) count))', '(u32 (>> (i32 n) count))')
+        assert client.count('(i32 ') == 3
+    consumer.write_text(client.replace('(export run)', exports))
+    commands = kernel_commands(work, root, sim, name, sender, consumer)
     runs = traps = 0
     for seed in range(32):
-        for outcome, words in conveyor_rows(seed):
-            data = pack('<33I', *words)
-            header = pack('<6I', 32768, 32780, 10, 132, 32768, 132)
-            expected = conveyor_result(words) if outcome == 'ok' else b''
+        for outcome, words in rows(seed):
+            data = pack(f'<{width}I', *words)
+            expected = model(words) if outcome == 'ok' else b''
             for target, command in commands:
                 packet = data if target == 'native' else header + data
                 status = 0
@@ -421,11 +505,24 @@ def check_conveyor(work, root, sim):
                     status = {'native': 255, 'arm64': 65 if outcome == 'tag' else 67,
                               'wasm32': 67}[target]
                 actual = checked(*command, data=packet, status=status).stdout
-                assert actual == expected, (target, outcome, seed, words, actual.hex())
+                assert actual == expected, (name, target, outcome, seed, words,
+                                            actual.hex(), expected.hex())
                 runs += status == 0
                 traps += status != 0
-    assert (runs, traps) == (224 * len(commands), 96 * len(commands))
-    print(f'conveyor_runs={runs} conveyor_traps={traps}')
+    assert (runs, traps) == tuple(n * len(commands) for n in counts)
+    print(f'{name}_runs={runs} {name}_traps={traps}')
+
+
+def check_conveyor(work, root, sim):
+    header = pack('<6I', 32768, 32780, 10, 132, 32768, 132)
+    check_forwarding(work, root, sim, 'conveyor', conveyor_rows, conveyor_result,
+                     33, header, (224, 96))
+
+
+def check_ratchet(work, root, sim):
+    header = pack('<6I', 32768, 32776, 19, 84, 32768, 84)
+    check_forwarding(work, root, sim, 'ratchet', ratchet_rows, ratchet_result,
+                     21, header, (224, 128))
 
 
 def checkpoint(seed):
@@ -752,6 +849,7 @@ def check_cross_fuzz(tmp, root):
     check_cascade(work, root, sim)
     check_lattice(work, root, sim)
     check_conveyor(work, root, sim)
+    check_ratchet(work, root, sim)
     check_reduction(work, root, 'flow', 1 << 19)
     check_reduction(work, root, 'spin', 1 << 20)
     check_reduction(work, root, 'division', 1 << 21)
