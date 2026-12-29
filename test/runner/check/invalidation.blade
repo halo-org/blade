@@ -8,11 +8,16 @@
 
   (const proof (slice u8) "@/Mid.bproof")
 
-  (fn parity ((s (ref Launch)) (mode (slice u8)) (code u64) (states (slice u8))) unit
-    (uses linux (write s) (read mode states))
+  (fn parity
+    ((s (ref Launch))
+      (compiler (slice u8))
+      (mode (slice u8))
+      (code u64)
+      (states (slice u8))) unit
+    (uses linux (write s) (read compiler mode states))
     (bounds (stack 131072) (heap 16777216) (steps 18446744073709551615))
 
-    (let cmd (args release mode))
+    (let cmd (args compiler mode))
     (build-image s (args cmd files) "@/plain")
     (build-image s (args cmd (args "--cache=@" files)) "@/cached")
     (same-file s "@/plain" "@/cached")
@@ -112,10 +117,105 @@
     (let manifest (fetch s (join name ".biface")))
     (edit s "seal 39" file file)
     (need (not (same original (fetch s file))) file)
-    (parity s mode code states)
+    (parity s release mode code states)
     (need (same original (fetch s file)) file)
     (need (same manifest (fetch s (join name ".biface"))) name)
     (return unit))
+
+  (fn paired ((s (ref Launch)) (mode (slice u8)) (code u64) (states (slice u8))) unit
+    (uses linux (write s) (read mode states))
+    (bounds (stack 655360) (heap 1073741824) (steps 18446744073709551615))
+
+    (parity s dev mode code states)
+    (let image (fetch s "@/cached"))
+    (parity s release mode code "hit hit hit hit")
+    (need (same image (fetch s "@/cached")) mode))
+
+  (fn stream-cuts ((s (ref Launch)) (mode (slice u8))) u64
+    (uses linux (write s) (read mode))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (let original (fetch s proof))
+    (let iface (fetch s api))
+    (let n (len original))
+    (need (and (== (find original "BPROOF02") 0) (>= n 1500) (== (% n 2) 0)) mode)
+    (let payload (- n 104))
+    (let options (args mode (args "--cache=@" files)))
+    (for i 0 (/ payload 2)
+      (let end (+ 104 (* i 2)))
+      (feed s "@/edit seal" (window original 0 end) 0)
+      (let cut (snapshot s.output))
+      (need
+        (and (== (len cut) end) (same (window cut 0 72) (window original 0 72))) mode)
+      (store s proof cut)
+      (let (mut diagnostic) (type (slice u8) ""))
+      (for j 0 2
+        (let cc (select (== j 0) dev release))
+        (no-output s (path s "@/rejected"))
+        (execute s (args (args cc options) "-o @/rejected") 6)
+        (when (== j 0) (set! diagnostic (snapshot s.errors)))
+        (require s
+          (and
+            (== (len s.output) 0)
+            (has s.errors "Unproved VC:")
+            (same s.errors diagnostic)) mode)
+        (no-output s (path s "@/rejected"))
+        (need (same cut (fetch s proof)) proof)))
+
+    (for i 40 72
+      (feed s (args "@/edit seal" (digits-of i)) original 0)
+      (broken-pair s mode "@/mid" proof (snapshot s.output)))
+
+    (need (same iface (fetch s api)) api)
+    (store s proof original)
+    (+ (/ payload 2) 32))
+
+  (fn isolated ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (store s "@/side" (fetch s "@/project"))
+    (store s "@/leaf" (fetch s "@/constant"))
+    (let cold "miss miss miss miss")
+    (let warm "hit hit hit hit")
+    (let (mut modes) (Cursor "--internal-dev --internal-release build trace"))
+    (let (mut count) (type u64 0))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let mode (next-item (ref modes)))
+      (paired s mode 114 cold)
+      (paired s (args mode "--nonfunc") 114 cold)
+      (paired s (args mode "--invariants") 114 cold)
+      (paired s (args mode "--nonfunc --invariants") 114 cold)
+      (paired s (args mode "--invariants --nonfunc") 114 warm)
+      (paired s mode 114 cold)
+      (set! count (+ count 6)))
+
+    (need (== count 24) "cache profile matrix")
+    (* count 13))
+
+  (fn targets ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (let before (fetch s proof))
+    (let header (fetch s api))
+    (for i 0 2
+      (let cc (select (== i 0) dev release))
+      (for j 0 2
+        (let target (select (== j 0) "--target=arm64" "--target=wasm32"))
+        (for k 0 2
+          (let flags
+            (select (== k 0) (args target "--cache=@") (args "--cache=@" target)))
+          (let cmd (args (args cc "build") (args flags files)))
+          (no-output s (path s "@/rejected"))
+          (execute s (args cmd "-o @/rejected") 1)
+          (require s (and (== (len s.output) 0) (has s.errors "error[E001]")) cmd)
+          (no-output s (path s "@/rejected"))
+          (need (and (same before (fetch s proof)) (same header (fetch s api))) cmd))))
+
+    (paired s "trace" 114 "hit hit hit hit")
+    8)
 
   (fn invalidation ((s (ref Launch))) unit
     (uses linux (write s))
@@ -129,7 +229,7 @@
     (let (mut vectors) (type Cursor (Cursor (load "test/runner/check/digest.cases"))))
     (let (mut checks) (type u64 0))
     (let (mut controls) (type u64 0))
-    (for i 0 32
+    (for i 0 48
       (let key (split (ref vectors) 124))
       (feed s "build/hex0" (join (split (ref vectors) 10) "\n") 0)
       (let expected (snapshot s.output))
@@ -138,6 +238,8 @@
       (set! checks (+ checks 1)))
 
     (end-fields vectors.data)
+    (let (mut pairs) (type u64 0))
+    (let (mut cuts) (type u64 0))
     (let (mut cases) (type Cursor (Cursor (load "test/runner/check/cache.cases"))))
     (let (mut mode) (type (slice u8) ""))
     (while (> (len cases.data) 0)
@@ -145,6 +247,18 @@
       (let (mut row) (type Cursor (Cursor (split (ref cases) 10))))
       (let op (next-item (ref row)))
       (cond
+        (on (same op "diamond")
+          (body
+            (store s "@/app" (fetch s "@/joined"))
+            (store s "@/mid" (fetch s "@/expanded"))
+            (store s "@/side" (fetch s "@/branch"))))
+        (on (same op "pair")
+          (body
+            (set! mode (next-item (ref row)))
+            (let code (decimal (next-item (ref row))))
+            (paired s mode code row.data)
+            (set! pairs (+ pairs 1))))
+        (on (same op "cuts") (body (set! cuts (+ cuts (stream-cuts s mode)))))
         (on (same op "damage")
           (body
             (let name (next-item (ref row)))
@@ -207,9 +321,13 @@
         (body
           (set! mode op)
           (let code (decimal (next-item (ref row))))
-          (parity s mode code row.data)
+          (parity s release mode code row.data)
           (set! checks (+ checks 6)))))
 
-    (need (and (== checks 282) (== controls 1128)) "cache case count")
+    (need (and (== checks 298) (== controls 1128)) "cache case count")
+    (need (and (== pairs 14) (>= cuts 1460)) "diamond stream coverage")
+    (set! checks (+ checks (* 13 pairs) (isolated s)))
+    (set! controls (+ controls cuts (targets s)))
+    (set! checks (+ checks 13))
     (count-field "cache_checks=" checks)
     (return (count-field "cache_controls=" controls))))

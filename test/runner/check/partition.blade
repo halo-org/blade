@@ -43,6 +43,99 @@
 
   (const Committed (array u8 8) (items 66 41 67 92 67 93 67 94))
 
+  (const Elections (array u64 5) (items 0 0 1 2 1))
+
+  (const Terms (array u64 5) (items 1 2 3 4 4))
+
+  (const Restarts (array u64 4) (items 0 2 1 0))
+
+  (fn participant ((seed u64) (index u64)) u64
+    (bounds (stack 64) (steps 64))
+
+    (+ 1 (% (+ seed index) 3)))
+
+  (fn history
+    ((trace (slice u8)) (seed u64) (race bool) (reboot bool) (cuts (mut-slice u64)))
+    unit
+    (uses linux (read trace) (write cuts))
+    (bounds (stack 4096) (steps 1099511627776))
+
+    (let (mut terms) (type (array u64 4)))
+    (let (mut commits) (type (array u64 4)))
+    (let (mut leaders) (type u64 0))
+    (let (mut restarts) (type u64 0))
+    (let (mut timeouts) (type u64 0))
+    (let (mut votes) (type u64 0))
+    (let (mut drains) (type u64 0))
+    (let (mut split) (type bool false))
+    (for i 0 (/ (- (len trace) 1) 2)
+      (let pos (+ 1 (* i 2)))
+      (let tag (u64 (at trace pos)))
+      (let value (u64 (at trace (+ pos 1))))
+      (when (and (>= tag 33) (<= tag 35))
+        (let id (- tag 32))
+        (let term (% value 8))
+        (let used (at trace (+ pos 2)))
+        (let commit (u64 (at trace (+ pos 3))))
+        (need
+          (and (>= term (at terms id)) (<= term 4) (> term 0) (<= value 20))
+          "partition term")
+        (need
+          (and (>= commit (at commits id)) (<= commit used) (<= used 4))
+          "partition log progress")
+        (let n (* commit 2))
+        (need
+          (same (window trace (+ pos 4) n) (window Committed 0 n))
+          "partition prefix history")
+        (set! (at terms id) term)
+        (set! (at commits id) commit)
+        (when (>= value 16)
+          (need
+            (and (>= term 2) (== id (participant seed (- term 2))))
+            "partition unique leader")
+          (set! leaders (| leaders (<< 1 term)))))
+      (when (== tag 18)
+        (when (== votes 0)
+          (need
+            (and
+              (== (at trace (- pos 2)) 1)
+              (== (at trace (+ pos 2)) (+ 32 (participant seed 0)))
+              (== (at trace (+ pos 3)) 10)) "partition delayed vote"))
+        (set! votes (+ votes 1)))
+      (when (== tag 80)
+        (need
+          (and
+            (< restarts 4)
+            (== value (participant seed (at Restarts restarts)))
+            (== (at trace (+ pos 2)) (+ 32 value))
+            (== (at trace (+ pos 3)) (at terms value))) "partition restart state")
+        (set! restarts (+ restarts 1)))
+      (when (== tag 81)
+        (need
+          (and
+            (< timeouts 5)
+            (== (at trace (+ pos 2)) (+ 32 (participant seed (at Elections timeouts))))
+            (== (at trace (+ pos 3)) (+ 8 (at Terms timeouts)))) "partition candidate")
+        (set! timeouts (+ timeouts 1)))
+      (when (== tag 86)
+        (need (and split (<= value 16)) "partition heal")
+        (set! drains (+ drains 1)))
+      (when (== tag 87)
+        (need
+          (and (== timeouts 3) (== drains 0) (> value 0) (<= value 3))
+          "partition phase")
+        (let index (% (- (+ value 2) (% seed 3)) 3))
+        (set! (at cuts index) (+ (at cuts index) 1))
+        (set! split true)))
+
+    (need
+      (and
+        (== leaders 28)
+        (== timeouts 5)
+        (== drains 1)
+        (== votes (select race 9 6))
+        (== restarts (select reboot 4 3))) "partition campaign"))
+
   (fn check-ledger ((trace (slice u8)) (seed u64)) unit
     (uses linux (read trace))
     (bounds (stack 4096) (steps 1048576))
@@ -59,6 +152,17 @@
 
     (return unit))
 
+  (fn baseline ((trace (slice u8)) (seed u64)) unit
+    (uses linux (read trace))
+    (bounds (stack 8192) (steps 2199023255552))
+
+    (check-ledger trace seed)
+    (let (mut cuts) (type (array u64 3)))
+    (history trace seed false false cuts)
+    (need
+      (and (> (at cuts 0) 0) (== (at cuts 1) 0) (== (at cuts 2) 0))
+      "partition direction"))
+
   (fn boundary-seeds ((s (ref Launch))) u64
     (uses linux (write s))
     (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
@@ -70,7 +174,7 @@
       (for i 0 256
         (let seed (+ base i))
         (let trace (witness s (digits-of seed) 0))
-        (check-ledger trace seed)
+        (baseline trace seed)
         (set! events (+ events (/ (- (len trace) 1) 2)))
         (set! digest (+ (* digest 65599) (trace-digest trace)))))
 
@@ -78,7 +182,62 @@
     (need (== digest 2160243055031732834) "partition boundary schedules")
     (return 512))
 
-  (fn mutants ((s (ref Launch))) u64
+  (fn scenario ((s (ref Launch)) (index u64)) unit
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (let file "test/blade/simulation/cluster.blade")
+    (let (mut data) (type (slice u8) (load file)))
+    (when (!= index 2)
+      (let first "(and (< i cut) (== m.sender two.id) (== m.target one.id))")
+      (let reverse
+        "(or (and (or (< i cut) (and (>= i 17) (< i 22))) (== m.sender two.id) (== m.target one.id)) (and (>= i 9) (< i 15) (== m.sender one.id) (== m.target two.id)))")
+      (let isolate
+        "(or (and (< i cut) (== m.sender two.id) (== m.target one.id)) (and (>= i 10) (< i 15) (== m.sender three.id) (== m.target two.id)) (and (>= i 16) (< i 21) (== m.sender two.id) (== m.target three.id)))")
+      (set! data (changed data first (select (== index 3) isolate reverse))))
+    (when (>= index 2)
+      (let grant
+        "(let one (raft-status a)) (let held (deliver t a (raft-send c one.id)))")
+      (let retry
+        "(exchange t b a) (let _ (deliver t a delayed)) (let _ (deliver t a late)) (let _ (deliver t c held)) (let _ (deliver t c held))")
+      (let delay (select (== index 4) (args "(restart t a)" retry) retry))
+      (set! data (changed data "(exchange t c a)" (args grant delay))))
+    (store s "@/scenario.blade" data)
+    (compile-pair s (changed sources-cluster file "@/scenario.blade")))
+
+  (fn campaigns ((s (ref Launch)) (cases (ref Cursor))) u64
+    (uses linux (write s cases))
+    (bounds (stack 393216) (heap 536870912) (steps 18446744073709551615))
+
+    (let (mut total) (type u64 0))
+    (for index 0 5
+      (let (mut row) (Cursor (next-case cases)))
+      (let name (split (ref row) 124))
+      (let base (decimal (split (ref row) 124)))
+      (let count (select (== index 0) 1024 256))
+      (let (mut events) (type u64 0))
+      (let (mut digest) (type u64 0))
+      (let (mut cuts) (type (array u64 3)))
+      (when (> index 0) (scenario s index))
+      (for i 0 count
+        (let seed (+ base i))
+        (let trace (witness s (digits-of seed) 0))
+        (check-ledger trace seed)
+        (history trace seed (>= index 2) (== index 4) cuts)
+        (set! events (+ events (/ (- (len trace) 1) 2)))
+        (set! digest (+ (* digest 65599) (trace-digest trace))))
+
+      (need (== events (decimal (split (ref row) 124))) name)
+      (for i 0 3
+        (need (== (at cuts i) (decimal (split (ref row) 124))) name))
+
+      (need (same (digits-of digest) row.data) name)
+      (set! total (+ total count)))
+
+    (need (== total 2048) "partition extended replay census")
+    (return total))
+
+  (fn mutants ((s (ref Launch)) (prior u64)) u64
     (uses linux (write s))
     (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
 
@@ -89,7 +248,7 @@
       (let bytes (decimal (split (ref row) 124)))
       (need (== (decimal seed) (+ 65472 i)) "partition seed range")
       (let trace (witness s seed 0))
-      (check-ledger trace (decimal seed))
+      (baseline trace (decimal seed))
       (require s
         (and
           (== (len trace) bytes)
@@ -97,6 +256,7 @@
           (== (% bytes 2) 1)
           (same (digits-of (trace-digest trace)) row.data)) seed))
 
+    (count-field "partition_seeds=" (+ prior (campaigns s (ref cases))))
     (let (mut count) (type u64 0))
     (while (> (len cases.data) 0)
       (decreases (len cases.data))
@@ -152,7 +312,7 @@
       (decreases (len seeds.data))
       (let seed (next-item (ref seeds)))
       (let trace (witness s seed 0))
-      (check-ledger trace (decimal seed))
+      (baseline trace (decimal seed))
       (require s (and (> (len trace) 1024) (== (at trace 0) 0)) seed))
 
     (for tier 0 2
@@ -168,5 +328,5 @@
       (invalid-arity s image "--replay 32 extra")
       (invalid-arity s image "replay 32"))
 
-    (count-field "partition_seeds=" (+ 512 64 (boundary-seeds s)))
-    (return (count-field "partition_faults=" (mutants s)))))
+    (let prior (+ 512 64 (boundary-seeds s)))
+    (return (count-field "partition_faults=" (mutants s prior)))))
