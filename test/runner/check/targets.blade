@@ -90,6 +90,9 @@
       (args (join "build/blade_rel build --target=" target-name) "@/exact.blade"))
     (save (path s "@/exact.blade") (replacement src bound (limit-text "stack" peak)))
     (build-image s cmd (join "@/tight-" target-name))
+    (let peer (args dev (args (join "build --target=" target-name) "@/exact.blade")))
+    (build-image s peer "@/limit-dev")
+    (same-file s "@/limit-dev" (join "@/tight-" target-name))
     (when (> peak 0)
       (save
         (path s "@/exact.blade")
@@ -98,7 +101,10 @@
       (require s
         (exact-line s.errors
           (args "  = note: target stack peak requires" (args (number peak) "bytes")))
-        target-name))
+        target-name)
+      (let error (join s.errors ""))
+      (reject s peer 8 "portable stack budget exceeded in 'run'")
+      (require s (same s.errors error) target-name))
     unit)
 
   (fn one-past ((s (ref Launch)) (original (slice u8)) (invalid (slice u8))) unit
@@ -217,6 +223,149 @@
         (args node "test/runner/fixtures/targets/target.mjs @/wasm32") request status)
       (require s (same s.output result) "Wasm return value and memory"))
     (return unit))
+
+  (fn native-traps ((s (ref Launch)) (index (slice u8))) unit
+    (uses linux (write s) (read index))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+
+    (let call (join "(run a " (join index ")")))
+    (one-past s "(run a 7)" call)
+    (let native (load (path s "@/native.blade")))
+    (let checked (replacement native "(requires (< index (len data)))" ""))
+    (save (path s "@/trap.blade") (replacement checked "(run a 7)" call))
+    (for i 0 2
+      (let cc (select (== i 0) dev release))
+      (build-image s (args cc "build @/trap.blade") "@/trap")
+      (verify-both s "@/trap" 0)
+      (execute s "@/trap" 255)
+      (require s (== (len s.output) 0) "native checked slice trap"))
+
+    (return unit))
+
+  (fn words ((s (ref Launch)) (node (slice u8))) u64
+    (uses linux (write s) (read node))
+    (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
+
+    (let (mut totals) (type ParityTotals))
+    (let top
+      "(module Width (export run) (import) (checked-slices) (fn run ((data (mut-slice ")
+    (let header
+      ")) (index u32)) u32 (uses (write data)) (bounds (stack 256) (steps 4096)) (spec (requires (< index (len data))) (ensures (== result (u32 (at data index)))))")
+    (let load-value "(let x (u32 (at data index))) (set! (at data index) (")
+    (let store-value " (^ (+ (* x 3) 7) 0xa5a5a5a5))) (u32 (at data index))))")
+    (let main
+      "(fn main () u64 (bounds (stack 4096) (steps 1048576)) (let (mut a) (type (array ")
+    (for size 0 2
+      (let byte (== size 0))
+      (let name (select byte "u8" "u32"))
+      (let width (select byte (u64 1) (u64 4)))
+      (let source
+        (join (join top name) (args header (join load-value (join name store-value)))))
+      (let (mut inputs)
+        (Cursor
+          (select byte "0 1 127 128 254 255 84 85"
+            "0 1 128 255 2147483647 2147483648 4294967295 1431655764")))
+      (let (mut outputs)
+        (Cursor
+          (select byte "162 175 33 34 164 161 166 163"
+            "2779096482 2779096495 2779096098 2779096737 631612833 631612834 2779096481 2779096486")))
+      (let (mut data) (type (slice u8) ""))
+      (let (mut values) (type (array u32 8)))
+      (let (mut init) (join main (join name " 8)))")))
+      (let (mut calls) (type (slice u8) ""))
+      (let (mut end) (type (slice u8) ""))
+      (for i 0 8
+        (let input (next-item (ref inputs)))
+        (let output (next-item (ref outputs)))
+        (let (mut word) (type (array u32 1)))
+        (set! (at word 0) (u32 (decimal input)))
+        (set! data (join data (window (view-as u8 word) 0 width)))
+        (set! (at values i) (u32 (decimal output)))
+        (let slot (join (number i) ")"))
+        (let field (join "(at a " slot))
+        (set! init (args init (join "(set! " (args field (join input ")")))))
+        (let expect (join output "))"))
+        (set! calls (args calls (join "(assert (== (run a " (args slot expect))))
+        (set! end (args end (join "(assert (== " (args field expect)))))
+
+      (let test (args (args init calls) (args end "0) (fn run ")))
+      (feature-budget s source test true 23 0 32)
+      (native-traps s "8")
+      (native-traps s "2147483648")
+      (native-traps s "4294967295")
+      (save (path s "@/width") source)
+      (target s "arm64" "@/width")
+      (target s "wasm32" "@/width")
+      (remove (path s "@/arm"))
+      (execute s "@/sim @/arm64 @/arm --count" 0)
+      (require s (same s.output "276 156") name)
+      (execute s "@/validate @/wasm32" 0)
+      (require s (== (len (load (path s "@/wasm32"))) (select byte 156 164)) name)
+      (let last (u32 (- 131072 (len data))))
+      (for i 0 8
+        (let result (window (view-as u8 values) (* i 4) 4))
+        (let bytes (replace-bytes data (* width i) width (window result 0 width)))
+        (let want (join result bytes))
+        (let (mut pointers) (Cursor "32768 65535 65536"))
+        (for j 0 4
+          (let pos (if (== j 3) last (u32 (decimal (next-item (ref pointers))))))
+          (feature-run s node (ref totals) pos 8 (u32 i) data want "34"))
+
+        (feature-run s node (ref totals) (+ last 1) 8 (u32 i) "" "" ""))
+
+      (let (mut sizes) (Cursor "0 1 7 8"))
+      (for i 0 4
+        (let n (u32 (decimal (next-item (ref sizes)))))
+        (feature-run s node (ref totals) 65535 n n "" "" "")
+        (feature-run s node (ref totals) 65535 n 2147483648 "" "" "")
+        (feature-run s node (ref totals) 65535 n 4294967295 "" "" "")
+        (feature-run s node (ref totals) last (u32 (+ 9 i)) 0 "" "" "")))
+
+    (need (and (== totals.checks 112) (== totals.controls 48)) "portable slice widths")
+    (return totals.checks))
+
+  (fn padded-frames ((s (ref Launch)) (node (slice u8))) u64
+    (uses linux (write s) (read node))
+    (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
+
+    (let borrowed (load "test/runner/fixtures/targets/borrowed.blade"))
+    (let test
+      "(fn main () u64 (bounds (stack 4096) (steps 1048576)) (let (mut s) (type State)) (set! s.flag (u8 4)) (set! s.value 7) (assert (== (run (mut-ref s) 5 3) 38)) (assert (== s.flag 27)) (assert (== s.value 34)) 0) (fn run ")
+    (let (mut sizes) (Cursor "1 4 5 15 16 17"))
+    (let (mut runs) (type ParityTotals))
+    (for i 0 6
+      (let n (decimal (next-item (ref sizes))))
+      (let index (join "(at pad " (join (number (- n 1)) ")")))
+      (let pad (join "(let (mut pad) (type (array u32 " (join (number n) ")))")))
+      (let store (join "(set! " (join index " n)")))
+      (let call (join "(bump r " (join index ")")))
+      (let src (replacement borrowed "(bump r n)" (args pad (args store call))))
+      (feature-budget s src test false 2108 80 (+ 52 (* 4 n)))
+      (save (path s "@/padded") src)
+      (target s "arm64" "@/padded")
+      (target s "wasm32" "@/padded")
+      (same-file s "@/arm64" "@/tight-arm64")
+      (same-file s "@/wasm32" "@/tight-wasm32")
+      (remove (path s "@/arm"))
+      (execute s "@/sim @/arm64 @/arm --count" 0)
+      (require s (same s.output "364 244") "ARM64 scratch slot")
+      (feature-run s node
+        (ref runs) 131064 5 3
+        (hex-bytes "0400000007000000")
+        (hex-bytes "260000001b00000022000000") "58")
+      (feature-run s node
+        (ref runs) 65536 128 0
+        (hex-bytes "8011223300000000")
+        (hex-bytes "800100000011223300010000") "58")
+      (feature-run s node
+        (ref runs) 32768 0 4294967295
+        (hex-bytes "01bbccdd00000000")
+        (hex-bytes "00000000ffbbccddffffffff") "58")
+      (feature-run s node (ref runs) 131065 5 3 "" "" "")
+      (feature-run s node (ref runs) 131072 5 3 "" "" ""))
+
+    (need (and (== runs.checks 30) (== runs.controls 12)) "scratch slot sizes")
+    (return runs.checks))
 
   (fn features ((s (ref Launch)) (node (slice u8))) u64
     (uses linux (write s) (read node))
@@ -422,7 +571,7 @@
     (build-image s
       "build/blade_rel --internal-release test/wasm32_native/validate_wasm.blade"
       "@/validate")
-    (let feature-runs (features s node))
+    (let feature-runs (+ (features s node) (words s node) (padded-frames s node)))
     (let vectors (algorithms s node))
     (let (mut cases) (type Cursor (Cursor (load "test/runner/check/portable.cases"))))
     (let zeros (repeat-text "0" 32768))
@@ -454,9 +603,9 @@
         (set! v8 (+ v8 1))))
 
     (end-fields cases.data)
-    (let feature-checks (+ (* 4 22) 6 5 (* 3 3) feature-runs))
+    (let feature-checks (+ (* 12 22) 6 19 (* 9 3) feature-runs))
     (count-field "portable_checks=" (+ 16 14 feature-checks 8 (* 4 vectors)))
-    (count-field "portable_runs=" (+ runs 16 feature-runs (* 3 vectors)))
+    (count-field "portable_runs=" (+ runs 16 8 12 24 feature-runs (* 3 vectors)))
     (count-field "portable_v8_runs="
       (+ v8 (select (> (len node) 0) (+ feature-runs (* 2 vectors)) (u64 0))))
     (when (== (len node) 0)
