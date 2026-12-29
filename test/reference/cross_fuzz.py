@@ -735,6 +735,58 @@ def hinge(seed):
     return out
 
 
+def shuttle(seed):
+    base, salt = (next(splitmix(seed + i)) for i in range(2))
+    cells = []
+    for i in range(4):
+        cells.append(((base + i) & MASK, salt ^ (257 * i)))
+        cells.append(((base - i) & MASK, (salt + 65535 * i) & MASK))
+    first = seed % 8
+    second = (first + 1 + seed // 8 % 7) % 8
+    lo, hi = salt, base
+    for lap in range(1 + seed // 64 % 8):
+        divisor = (lap + seed // 8 % 257) | 1
+        shift = (seed + lap) % 64
+        for dst, src in ((first, second), (second, first)):
+            a, b = cells[dst]
+            c, d = cells[src]
+            narrow = int.from_bytes(pack('<Q', c)[:2], 'little', signed=True)
+            x, y = a ^ hi, (d + lo) & MASK
+            sx = int.from_bytes(pack('<Q', x), 'little', signed=True)
+            rem = y % divisor
+            left = (((b ^ y) << shift) + rem) & MASK
+            right = ((sx >> shift) ^ (x // divisor)) & MASK
+            cells[dst] = (x ^ narrow) & MASK, left
+            cells[src] = right, (y + rem) & MASK
+            lo = (left + right) & MASK
+            hi = cells[src][1] ^ cells[dst][0]
+    return pack('<18Q', *(word for pair in cells for word in pair), lo, hi)
+
+
+def check_shuttle(case, seed, root):
+    # Only the second call in the loop gets two exclusive loans to one
+    # cell. Its first call still has disjoint, simultaneously live loans.
+    first = seed % 8
+    second = (first + 1 + seed // 8 % 7) % 8
+
+    def loan(i):
+        side = ('left', 'right')[i % 2]
+        return f'(mut-ref (at pairs {i // 2} {side}))'
+
+    source = (case / 'shuttle.blade').read_text()
+    site = f'{loan(second)} {loan(first)}'
+    assert source.count(site) == 1
+    path, image = case / 'exclusive.blade', case / 'exclusive'
+    path.write_text(source.replace(site, f'{loan(second)} {loan(second)}'))
+    region = f'pairs bytes [{16 * second}, {16 * second + 16})'
+    for compiler, tier in NATIVE[:2]:
+        denial = checked(root / compiler, tier, '--nonfunc', path, '-o', image,
+                         status=24, error=None)
+        assert not image.exists() and not denial.stdout
+        assert b'overlapping call loans' in denial.stderr
+        assert f'{region} and {region}'.encode() in denial.stderr, (seed, denial.stderr)
+
+
 def tandem(seed):
     words = [next(splitmix(seed + i)) for i in range(16)]
     cells = [words[i:i + 2] for i in range(0, len(words), 2)]
@@ -904,7 +956,7 @@ def check_reduction(work, root, name, mask):
     else:
         assert not (work / directory / 'issuer.blade').exists()
     phases = {'features', 'flow', 'spin', 'division', 'orbit', 'tandem', 'ribbon',
-              'checkpoint', 'caravan', 'hinge'}
+              'checkpoint', 'caravan', 'hinge', 'shuttle'}
     for other in phases - {name}:
         assert not (work / directory / f'{other}.blade').exists()
 
@@ -918,11 +970,11 @@ def check_cross_fuzz(tmp, root):
             'test/runner/process.blade', 'test/property/cross_fuzz.blade',
             '-o', work / 'cross', cwd=ROOT)
     # Cover every ordered payload pair and all 64 shifts on both sides.
-    seeds = (*range(704), 1 << 63, MASK - 1, MASK)
+    seeds = (*range(1024), 1 << 63, MASK - 1, MASK)
     loans = set()
     for seed in seeds:
         case = work / f'seed-{seed:x}'
-        checked('./cross', case.name, '--trial', f'{seed:x}', 'fffffff', cwd=work)
+        checked('./cross', case.name, '--trial', f'{seed:x}', '1fffffff', cwd=work)
         value, error = TYPES[seed % 9], TYPES[(seed // 9) % 9]
         source = (case / 'features.blade').read_text()
         assert f'(instance Maybe Option {value})' in source
@@ -943,12 +995,14 @@ def check_cross_fuzz(tmp, root):
         assert not checked(case / 'spin', 'trap', status=255).stdout
         for name, model, traps in (('division', division, 4), ('orbit', orbit, 3),
                                    ('ribbon', ribbon, 6), ('checkpoint', checkpoint, 2),
-                                   ('caravan', caravan, 4), ('hinge', hinge, 2)):
+                                   ('caravan', caravan, 4), ('hinge', hinge, 2),
+                                   ('shuttle', shuttle, 3)):
             assert checked(case / name).stdout == model(seed), (name, seed)
             for n in range(1, traps + 1):
                 assert not checked(case / name, *(['trap'] * n), status=255).stdout
         if seed in (0, 1, 8, MASK):
             check_arithmetic_errors(case, root)
+        check_shuttle(case, seed, root)
         check_neighbor(case, seed, root)
         loans.add(check_tandem(case, seed, root))
         if value == error and value not in ('bool', 'u64'):
@@ -975,6 +1029,12 @@ def check_cross_fuzz(tmp, root):
                  'move', 'tandem', 'ribbon', 'issuer', 'checkpoint', 'caravan'):
         file = f'{name}.blade'
         assert (previous / file).read_bytes() == (current / file).read_bytes()
+    checked('./cross', 'pre-shuttle', '--trial', '2a', 'fffffff', cwd=work)
+    old = work / 'pre-shuttle'
+    assert not (old / 'shuttle.blade').exists()
+    for file in old.glob('*.blade'):
+        if file.name != 'formatted.blade':
+            assert file.read_bytes() == (current / file.name).read_bytes(), file.name
     assert len(loans) == 8 * 7 * 2  # Every disjoint pair in both argument orders.
     sim = work / 'sim'
     checked(root / 'blade_rel', '--internal-dev', ROOT / 'test/arm64/sim.blade', '-o', sim)
@@ -993,6 +1053,7 @@ def check_cross_fuzz(tmp, root):
     check_reduction(work, root, 'checkpoint', 1 << 25)
     check_reduction(work, root, 'caravan', 1 << 26)
     check_reduction(work, root, 'hinge', 1 << 27)
+    check_reduction(work, root, 'shuttle', 1 << 28)
     print(f'cross_feature_seeds={len(seeds)}')
 
 
