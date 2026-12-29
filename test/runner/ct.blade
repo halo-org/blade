@@ -1,5 +1,5 @@
 (module CtCases
-  (export ct-suite)
+  (export ct-suite verify-cell)
   (import Process NativeTest Fixtures Workspace LibraryCases CryptoCases CryptoTrace)
 
   (const entry (slice u8) "test/blade/ct/ct_verify_entry.blade")
@@ -223,21 +223,25 @@
 
     (return unit))
 
-  (fn positive-label
+  (fn save-labels
     ((s (ref Launch))
-      (t (ref Totals))
-      (options (slice u8))
       (left (slice u8))
       (right (slice u8))
       (stripe (slice u8))
-      (ramp (slice u8))) u64
-    (uses linux (write s t) (read options left right stripe ramp))
-    (bounds (stack 196608) (heap 1073741824) (steps 18446744073709551615))
+      (ramp (slice u8))) unit
+    (uses linux (read s left right stripe ramp))
+    (bounds (stack 32768) (heap 1048576) (steps 36028797018963968))
 
     (save (path s "@/left") left)
     (save (path s "@/right") right)
     (save (path s "@/stripe") stripe)
     (save (path s "@/ramp") ramp)
+    (return unit))
+
+  (fn positive-label ((s (ref Launch)) (t (ref Totals)) (options (slice u8))) u64
+    (uses linux (write s t) (read options))
+    (bounds (stack 196608) (heap 1073741824) (steps 18446744073709551615))
+
     (let (mut modes) (type Cursor (Cursor "dev release")))
     (let (mut traced) (type (slice u8) ""))
     (let (mut pairs) (type u64 0))
@@ -407,7 +411,8 @@
       (save (path s file) source)
       (canonical s file)
       (let files (select pipeline (args options router) options))
-      (set! pairs (+ pairs (positive-label s t files left right stripe "")))
+      (save-labels s left right stripe "")
+      (set! pairs (+ pairs (positive-label s t files)))
       (if pipeline
         (body
           (negative-label s t (args options control) file))
@@ -461,6 +466,31 @@
     (set! t.route-count (+ t.route-count 1))
     (return unit))
 
+  (fn verify-cell ((s (ref Launch)) (name (slice u8))) unit
+    (uses linux (write s) (read name))
+    (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
+
+    (let (mut counts) (type Totals))
+    (let t (ref counts))
+    (let target (load (path s "@/target")))
+    (let pairs (positive-label s t (load (path s "@/positive"))))
+    (negative-label s t (load (path s "@/negative")) target)
+    (when (has name "carrier-")
+      (let mark (join (path s target) ":7:7"))
+      (require s
+        (and
+          (has s.errors mark)
+          (has s.errors "operation in function #0 (")
+          (has s.errors
+            " 7 |   (fn consume ((value u64) (limit u64) (data (slice u8))) u64")
+          (has s.errors
+            "   |       ^^^^^^^ native verification failed for this function")) name))
+    (metric "" t.verified)
+    (metric " " t.rejected)
+    (metric " " t.refused)
+    (metric " " pairs)
+    (return unit))
+
   (fn channel-row
     ((s (ref Launch))
       (t (ref Totals))
@@ -509,19 +539,28 @@
       (let ramp (projection-vector name channel "RAMP" ramp-picks dual))
       (when (or (has name "bundle-") (has name "cascade-") (has name "carrier-"))
         (record-route t name left right stripe ramp))
-      (set! pairs
-        (+ pairs (positive-label s t (args options program) left right stripe ramp)))
-      (negative-label s t (args options swapped) target)
-      (when (has name "carrier-")
-        (let mark (join (path s target) ":7:7"))
-        (require s
-          (and
-            (has s.errors mark)
-            (has s.errors "operation in function #0 (")
-            (has s.errors
-              " 7 |   (fn consume ((value u64) (limit u64) (data (slice u8))) u64")
-            (has s.errors
-              "   |       ^^^^^^^ native verification failed for this function")) name))
+      (save-labels s left right stripe ramp)
+      (save (path s "@/positive") (args options program))
+      (save (path s "@/negative") (args options swapped))
+      (save (path s "@/target") target)
+      (execute s (args "@/cell-runner @" name) 0)
+      (require s (== (len s.errors) 0) name)
+      (let (mut row) (Cursor s.output))
+      (let verified (decimal (next-item (ref row))))
+      (let rejected (decimal (next-item (ref row))))
+      (let refused (decimal (next-item (ref row))))
+      (let count (decimal (next-item (ref row))))
+      (need
+        (and
+          (== (len row.data) 0)
+          (== verified 4)
+          (== rejected 2)
+          (== refused 2)
+          (== count 114)) name)
+      (set! t.verified (+ t.verified verified))
+      (set! t.rejected (+ t.rejected rejected))
+      (set! t.refused (+ t.refused refused))
+      (set! pairs (+ pairs count))
       (set! cells (+ cells 1)))
 
     (need (== cells 10) name)
@@ -847,6 +886,10 @@
     (build-image s
       "build/blade_rel build src/lex.blade src/parse.blade src/std/encoding/io.blade src/std/system/fd_io.blade test/blade/support.blade test/runner/process.blade test/runner/fixtures.blade test/runner/tree.blade test/runner/library.blade test/runner/crypto_trace.blade @/ct_verify_labels_runner.blade"
       "@/label-runner")
+    (canonical s "@/ct_verify_cell_runner.blade")
+    (build-image s
+      "build/blade_rel build src/lex.blade src/parse.blade src/std/encoding/io.blade src/std/system/fd_io.blade test/blade/support.blade test/runner/process.blade test/runner/fixtures.blade test/runner/tree.blade test/runner/workspace.blade test/runner/library.blade test/runner/crypto_trace.blade test/runner/crypto.blade test/runner/ct.blade @/ct_verify_cell_runner.blade"
+      "@/cell-runner")
     (let pairs (labels s t false))
     (need
       (and (== t.verified 200) (== t.rejected 208) (== t.refused 162) (== pairs 768))
