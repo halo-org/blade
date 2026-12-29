@@ -2418,6 +2418,107 @@ static void paired_renewals(void)
            cases, events, stops[0], stops[1], stops[2], stops[3]);
 }
 
+/* After each failure, a disk retries before, at or after the deadline.
+   Race a write against the next pass. A disk may then finish a delayed
+   retry, start a fresh snapshot, or replay a missing reply. No fresh
+   snapshot can complete before the crash, so rank only the original three. */
+static bool skewed_epoch(Journal *j, unsigned epoch, const unsigned *submit,
+                         const unsigned *finish, const unsigned *heal, unsigned skew,
+                         unsigned drops, unsigned race, unsigned limit, bool bug)
+{
+    unsigned base = j->end, tag = ((epoch+1) << 24) | (base << 8);
+    unsigned disk[3], saved[3] = {0}, heard[3] = {0};
+    for (unsigned k = 0; k < 3; ++k) {
+        disk[k] = SYNC_A + submit[(k+epoch)%3];
+        j->tail[++j->end] = tag+k+1;
+        record(j, WRITER, 1, 0, tag+k+1, APPEND);
+        record(j, disk[k], 1, 0, 0, SYNC_START);
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = finish[(epoch+i)%3];
+        unsigned delay = skew & (1u << k) ? 1 : 2+(k+epoch)%3;
+        bool lost = drops & (1u << k);
+        record(j, disk[k], 1, IO_ERROR, 0, IO_FAILED);
+        if (delay >= 2) {
+            saved[k] = k+1;
+            if (!lost) heard[k] = bug ? 3 : saved[k];
+        }
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[k], delay, lost ? DROP : 0, 0,
+               delay < 2 ? BACKOFF : lost ? DROPPED : SYNCED);
+    }
+    for (unsigned i = 0; i <= limit; ++i) {
+        if (i == race) {
+            j->tail[++j->end] = tag+4;
+            record(j, WRITER, 1, 0, tag+4, APPEND);
+        }
+        if (i == limit) break;
+        unsigned k = heal[(epoch+i)%3];
+        bool lost = !saved[k] && (drops & (1u << k));
+        enum Outcome result;
+        if (!saved[k]) {
+            saved[k] = k+1;
+            if (!lost) heard[k] = bug ? j->end-base : saved[k];
+            result = lost ? DROPPED : SYNCED;
+        } else if (base+saved[k] < j->end) result = SYNC_START;
+        else if (!heard[k]) {
+            heard[k] = saved[k];
+            result = SYNCED;
+        } else result = IDLE;
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[k], 2, lost ? DROP : 0, 0, result);
+    }
+    j->end = j->durable;
+    record(j, REBOOT, 1, 0, 0, RECOVER);
+    if (j->ack > j->end) return false;
+    j->ack = j->end;
+    record(j, disk[heal[(epoch+2)%3]], 1, IO_ERROR | DROP, 0, IDLE);
+    return true;
+}
+
+static void skewed_retries(void)
+{
+    _Static_assert(3*18 <= STEPS, "three retry epochs");
+    unsigned cases = 0, events = 0, stops[4] = {0};
+    for (unsigned submit = 0; submit < 6; ++submit)
+    for (unsigned finish = 0; finish < 6; ++finish)
+    for (unsigned heal = 0; heal < 6; ++heal)
+    for (unsigned skew = 0; skew < 8; ++skew)
+    for (unsigned mask = 0; mask < 64; ++mask)
+    for (unsigned cut = 2; cut <= 3; ++cut)
+    for (unsigned race = 0; race <= cut; ++race) {
+        unsigned drops[] = {mask&7, mask>>3, (mask&7)^(mask>>3)};
+        Journal plans[2] = {0};
+        for (unsigned bug = 0; bug < 2; ++bug) {
+            Journal *j = &plans[bug];
+            unsigned stop = 0;
+            for (unsigned i = 0; i < 3; ++i)
+                if (!skewed_epoch(j, i, permutations[submit], permutations[finish],
+                                  permutations[heal], skew, drops[i], race,
+                                  i == 2 ? cut : 3, bug)) {
+                    stop = i+1;
+                    break;
+                }
+            CHECK(bug || !stop);
+            if (bug) ++stops[stop];
+            Trace t;
+            CHECK(run(WAL, bug, &plans[0].s, &t) == (stop ? LOST_PREFIX : HOLDS));
+            CHECK(t.count == j->s.count);
+            CHECK(t.count == (stop && stop < 3 ? 18*stop-1 : 51+cut-!!stop));
+            check_repairs(j, &t, bug);
+            events += t.count;
+        }
+        ++cases;
+    }
+    CHECK(cases == 774144 && events == 63683568);
+    CHECK(stops[0] == 59760 && stops[1] == 428544);
+    CHECK(stops[2] == 187776 && stops[3] == 98064);
+    printf("skewed_retries=%u events=%u surviving=%u losses=%u,%u,%u\n",
+           cases, events, stops[0], stops[1], stops[2], stops[3]);
+}
+
 /* Certificates and cache outcomes after source reads 0 and 2. */
 static void parent_inputs(CachePlan *p, bool bug, unsigned reads, bool *hit, unsigned *cost)
 {
@@ -2679,6 +2780,7 @@ int main(void)
     TEST(staggered_repairs());
     TEST(interrupted_renewals());
     TEST(paired_renewals());
+    TEST(skewed_retries());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
