@@ -70,6 +70,8 @@
 #include "activetags.h"
 #include "timejoins.h"
 #include "ticketmoves.h"
+#include "runpairs.h"
+#include "lineitems.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1214,6 +1216,20 @@ static void ticketmoves_cases(void) {
           "the last ticket uses the high bit");
 }
 
+static void runpairs_cases(void) {
+    check(runpairs_sample(1, 0, 128, 1) == UINT64_C(0x5f865a9f4c0fff01),
+          "singletons fill a wrapped byte ring");
+    check(runpairs_sample(1, 9, 31, 31) == UINT64_C(0x588d1b9fd339c8fd),
+          "partial runs at both ends");
+}
+
+static void lineitems_cases(void) {
+    check(lineitems_sample(1, 5, 1, 9) == UINT64_C(0x2ebbdb1f2d59bdbb),
+          "negative invoice for a single credit");
+    check(lineitems_sample(1, 63, 32, 99999999) == UINT64_C(0xb40d862b6c85d5c0),
+          "positive total beyond 32 bits");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1301,4 +1317,6 @@ void test_kernels(void) {
     activetags_cases();
     timejoins_cases();
     ticketmoves_cases();
+    runpairs_cases();
+    lineitems_cases();
 }
