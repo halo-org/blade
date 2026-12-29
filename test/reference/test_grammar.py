@@ -909,6 +909,66 @@ def contract_forms():
             yield from marked_forms(site, leaves)
 
 
+def need_forms():
+    # The result type ends a NEEDS clause. The next opener may start
+    # another operation requirement or, after GENERIC closes, the
+    # parameters of the enclosing function.
+    sites = tuple(module(site) for site in (
+        '(fn route (generic T FOCUS) () T x)',
+        '(fn route (generic T U FOCUS (needs stop () U)) ((x T)) U x)',
+        '(fn route (generic T (needs init () T) FOCUS) ((x T)) T x)',
+        '(fn route (generic T U (needs init () U) FOCUS (needs end () T)) () T x)',
+        '(fn route (generic T (needs end () T) FOCUS (needs init () T)) () T x)',
+        '(fn route (generic T (needs step ((s T)) T) FOCUS) ((x T) (rest (slice T))) T x)',
+        '(fn route (generic T U (needs merge ((t T) (u U)) T) FOCUS) ((x T)) T x)',
+        '(fn route (generic T U V FOCUS (needs apply ((u U)) V)) ((x T)) V x)'))
+    operations = ('make ()', 'read ((n u32))', 'join ((x T) (y T))',
+                  'shift (((mut pos) T) (data (mut-slice T)))')
+    for ty in nested_forms('(ref T)', ('(array FOCUS 7)', '(slice FOCUS)')):
+        leaves = tuple(f'(needs {op} {ty}~)' for op in operations)
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
+def operation_forms():
+    # A completed SPEC inside an operation must return to the OP
+    # opener. In particular the next OP belongs to the effect, not to
+    # the operation whose postcondition just ended.
+    sites = tuple(module(f'(effect Source {ops})') for ops in (
+        'FOCUS', '(op size () u64) FOCUS', '(op reset () unit) FOCUS (op end () unit)',
+        '(op start () unit) FOCUS (op end () unit)'))
+    headers = ('get () T', 'take ((n u64)) T (uses)',
+               'read ((p (ref T))) T (uses (read p))',
+               'copy ((p (ref T)) (q (mut-ref T))) unit (uses (read p) (write q))')
+    for expr in nested_forms('(ok (old state))', ('(not FOCUS)', '(and ready FOCUS)')):
+        leaves = tuple(f'(op {header} (spec {pre}(ensures {expr}))~)'
+                       for header in headers for pre in ('', '(requires ready) '))
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
+def proof_forms():
+    # The proof's close restores a declaration body or the single
+    # expression of a local function, even after a nested proof term.
+    sites = (function(slots='FOCUS'), function(bounds='', slots='FOCUS'),
+             function(slots='(spec (ensures true)) FOCUS'),
+             function('(fn helper (x) FOCUS x) n'),
+             function('(fn helper ((v T)) (spec (ensures true)) FOCUS v) n'),
+             function('(map (fn (n) FOCUS (callable n)) xs)'),
+             function('(let f (fn () FOCUS (body n))) (f)'),
+             function('(return (fn ((x T)) FOCUS (pick x)))'),
+             function('(let f (fn local (p) FOCUS p)) (f n)'),
+             function('(invoke (fn local () (spec (ensures true)) FOCUS n))'),
+             function('(if ready (fn (x) FOCUS x) other)'),
+             function('(handle (fn (v) FOCUS v) (with E (op get () T n)))'))
+    for expr in nested_forms('(valid (old x))', ('(or FOCUS ready)', '(not FOCUS)')):
+        leaves = (f'(proof (show {expr})~)', f'(proof (by induction n {expr})~)',
+                  f'(proof (assert {expr}) (by apply x)~)',
+                  f'(proof (decreases n) (show {expr})~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -918,7 +978,8 @@ def recovery_boundaries(cli, grammars):
                                      place_forms(), step_forms(), branch_forms(),
                                      operand_forms(), reference_forms(), optional_forms(),
                                      arm_forms(), member_forms(), layout_forms(),
-                                     parameter_forms(), contract_forms()):
+                                     parameter_forms(), contract_forms(), need_forms(),
+                                     operation_forms(), proof_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -928,6 +989,9 @@ def recovery_boundaries(cli, grammars):
         note = "  = note: expected ')'"
         if child.startswith('(match '):
             note += " or '(case ...)'"
+        elif child.startswith('(proof '):
+            note = ("  = note: expected '(assert ...)', '(by ...)', '(decreases ...)', "
+                    "'(show ...)' or ')'")
         # A second illegal sibling makes it observable if error recovery
         # reports a later token instead of the first bad continuation.
         # The invalid head fuses with '(' across a CRLF. Highlight the
@@ -968,7 +1032,7 @@ def recovery_boundaries(cli, grammars):
                 accepted += 1
     assert accepted == (384 + 256 + 32 + 256 + 256 + 64 + 256 + 128 + 320 + 256
                         + 384 + 320 + 352 + 448 + 432 + 432 + 384 + 384 + 512 + 384
-                        + 384 + 256 + 320)
+                        + 384 + 256 + 320 + 256 + 256 + 384)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
