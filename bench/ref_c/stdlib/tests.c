@@ -10,6 +10,7 @@
 #include "octets.h"
 #include "buffers.h"
 #include "fields.h"
+#include "paths.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -480,6 +481,18 @@ static void fields_cases(void) {
           next_field(&r, wire, 8, dst, 8, 1).kind == 5, "sticky CSV error");
 }
 
+static void paths_cases(void) {
+    struct item p = next_query(TEXT("a&b=&=v"), 0);
+    check(p.key.present && !p.value.present && p.next == 2, "absent query value");
+    p = next_query(TEXT("a&b=&=v"), 2);
+    check(p.value.present && !p.value.size && p.next == 5, "empty query value");
+    uint8_t dst[16] = {73};
+    check(uri_unescape(TEXT("abc%"), dst, 16) == SIZE_MAX && dst[0] == 73, "short escape");
+    check(uri_escape(TEXT("+/?"), dst, 16) == 9 && !memcmp(dst, "%2B%2F%3F", 9), "URI bytes");
+    check(clean_path(TEXT("/a/%7E/../b"), dst, 16, 1) == 4 && !memcmp(dst, "/a/b", 4),
+          "remove decoded segment");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -504,4 +517,5 @@ void test_kernels(void) {
     octets_cases();
     buffers_cases();
     fields_cases();
+    paths_cases();
 }

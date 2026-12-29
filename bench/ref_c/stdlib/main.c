@@ -196,5 +196,6 @@ int main(void) {
     bench_octets();
     bench_buffers();
     bench_fields();
+    bench_paths();
     return fflush(stdout) != 0;
 }
