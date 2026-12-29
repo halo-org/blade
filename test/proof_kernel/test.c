@@ -2519,6 +2519,102 @@ static void check_signed_trees(void) {
            valid,models,negatives-before);
 }
 
+/* Units 0 and 1 seed a DAG in which each subsequent node needs both
+   preceding nodes. Every interior result is shared by two later joins.
+   Permute all 32 atom positions independently of the saved slot order. */
+static void check_shared_windows(void) {
+    size_t before=negatives, valid=0, models=0;
+    for (unsigned stride=1; stride<16; stride+=2)
+    for (uint32_t signs=0; signs<4096; ++signs) {
+        Goal g={.atoms=MAX,.hyps=MAX};
+        uint32_t bit[MAX], suffix=0, model=0;
+        uint8_t p[6+11*(MAX-2)-1];
+        unsigned n=0;
+        for (unsigned i=0; i<MAX; ++i) {
+            unsigned id=(stride*i+signs/128)%MAX;
+            bit[i]=POS(id);
+            g.atom[id].op=PROP;
+            if (signs & POS(i%12)) model|=bit[i];
+            uint32_t deps=i<2 ? 0 : bit[i-1]|bit[i-2];
+            g.hyp[i]=(Clause){(bit[i]&model)|(deps&~model),
+                              (bit[i]&~model)|(deps&model)};
+            if (i<2) {
+                p[n++]=HYP; p[n++]=i;
+            } else {
+                unsigned lit=id | (bit[i]&model ? 0 : NEG);
+                uint8_t join[]={LOAD,i-2,LOAD,i-1,HYP,i,RUP,3,1,lit};
+                memcpy(p+n,join,sizeof join);
+                n+=sizeof join;
+            }
+            if (i+1<MAX) p[n++]=SAVE;
+        }
+        uint32_t last=bit[MAX-1];
+        g.goal=(Clause){last&model,last&~model};
+        CHECK(n==sizeof p && VERIFY(g,p)==153);
+        ++valid;
+        /* Flipping a dependency or the output breaks the first link at
+           i. Invert the whole suffix: each later row has a false input. */
+        for (unsigned i=MAX; i--;) {
+            suffix|=bit[i];
+            if (!i) suffix^=bit[1]; /* Independent second seed. */
+            uint32_t witness=model^suffix;
+            CHECK(!holds(g.goal,witness));
+            Clause row=g.hyp[i];
+            for (uint32_t bits=row.pos|row.neg; bits; bits&=bits-1) {
+                uint32_t change=bits&-bits;
+                g.hyp[i]=(Clause){row.pos^change,row.neg^change};
+                for (unsigned j=0; j<MAX; ++j) CHECK(holds(g.hyp[j],witness));
+                REJECT(g,p);
+                ++models;
+                g.hyp[i]=row;
+            }
+        }
+        /* No circular imports from the current or a future save slot;
+           neither can a join use the preceding implication as its own. */
+        for (unsigned i=2; i<MAX; ++i) {
+            unsigned j=6+11*(i-2);
+            BAD_FIELDS(g,p,EDIT(p[j+1],i),EDIT(p[j+3],i+1),EDIT(p[j+5],i-1));
+        }
+        CHECK(VERIFY(g,p)==153);
+    }
+    CHECK(valid==32768 && models==92*valid && negatives-before==182*valid);
+    printf("window_dags=%zu window_models=%zu window_rejected=%zu\n",
+           valid,models,negatives-before);
+}
+
+/* Weighted difference of a signed and an unsigned 16-bit coordinate.
+   Encode x >= -32768 and y <= 65535 using strict negated inequalities.
+   The corner (-32768,65535) attains the exact bound for every weight. */
+static void check_mixed_corners(void) {
+    size_t before=negatives, valid=0;
+    for (int a=1; a<=255; ++a)
+    for (int b=1; b<=255; ++b) {
+        int c=32768*a+65535*b;
+        Goal g={.atoms=3,.hyps=2,.goal={4,0},
+            .hyp={{0,1},{0,2}},
+            .atom={GE(-32769,-1),GE(-65536,0,1),GE(c,a,-b)}};
+        uint8_t p[]={HYP,0,HYP,1,FARKAS,2,2,a,b};
+        CHECK(VERIFY(g,p)==3);
+        ++valid;
+        BAD_FIELDS(g,p,EDIT(p[1],1),EDIT(p[3],0),EDIT(p[5],NEG|2),
+                   EDIT(p[7],a-1),EDIT(p[8],b-1),EDIT(p[7],a+1),EDIT(p[8],b+1));
+        /* Relax either input by one, or tighten the conclusion by one.
+           The adjacent corner witnesses each failed implication. */
+        for (unsigned i=0; i<3; ++i) {
+            --g.atom[i].linear[0];
+            int x=-32768-(i==0), y=65535+(i==1);
+            CHECK(g.atom[0].linear[0]-x<0 && g.atom[1].linear[0]+y<0);
+            CHECK(g.atom[2].linear[0]+a*x-b*y<0);
+            REJECT(g,p);
+            ++g.atom[i].linear[0];
+        }
+        ++g.atom[2].linear[0];
+        CHECK(VERIFY(g,p)==3);
+    }
+    CHECK(valid==65025 && negatives-before==10*valid);
+    printf("mixed_corners=%zu corner_rejected=%zu\n",valid,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -2599,7 +2695,9 @@ int main(int argc, char **argv) {
     check_instance_splices();
     check_weighted_steps();
     check_signed_trees();
-    CHECK(negatives>=18000000);
+    check_shared_windows();
+    check_mixed_corners();
+    CHECK(negatives>=24000000);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
