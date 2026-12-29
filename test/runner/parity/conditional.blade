@@ -655,6 +655,133 @@
     (save plan-file plans)
     (return (save matrix-file rows)))
 
+  (fn option ((text (slice u8)) (index u64)) (slice u8)
+    (uses linux (read text))
+    (bounds (stack 8192) (steps 9007199254740992))
+
+    (let (mut options) (Cursor text))
+    (for i 0 index
+      (let _ (split (ref options) 124)))
+
+    (return (split (ref options) 124)))
+
+  (const builders (slice u8) "--internal-dev|trace|build|--internal-release")
+
+  (fn conflicts ((c (ref Fixture)) (name (slice u8)) (machine (slice u8)) (mode u64))
+    unit
+    (uses linux (write c) (read name machine))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+
+    (let host (same machine "x86_64-linux"))
+    (for action 0 4
+      (let required (select (== action 3) (u64 2) action))
+      (when (select host (!= required mode) (!= action 2))
+        (let prefix (args (option builders action) manifest))
+        (let selector (args "--row" name))
+        (let cmd (quoted (args prefix (args selector "-o @/failed-plan"))))
+        (let why
+          (select
+            (== action 2) "build requires a release row:" "mode conflicts with row:"))
+        (let diagnostic
+          (select host
+            (args why name)
+            (args "unsupported manifest build target:" machine)))
+        (rejected-plan c cmd 4 diagnostic)))
+
+    (return unit))
+
+  (fn product ((c (ref Fixture)) (round u64) (prefix (slice u8)) (suffix (slice u8)))
+    unit
+    (uses linux (write c) (read prefix suffix))
+    (bounds (stack 393216) (heap 536870912) (steps 18446744073709551615))
+
+    (let (mut cases) (Cursor (load "test/conditional/product.cases")))
+    (let (mut rows) (type (slice u8) "(rows"))
+    (let (mut expected) (type (slice u8) ""))
+    (for i 0 8
+      (let (mut row) (Cursor (split (ref cases) 10)))
+      (let machine (split (ref row) 124))
+      (let tune (decimal (split (ref row) 124)))
+      (let cpu (split (ref row) 124))
+      (let mode (% (+ i round) 3))
+      (let opts (% (+ i (/ round 3)) 4))
+      (let host (< i 4))
+      (let tier
+        (select host mode
+          (select (< i 6) (u64 3) (select (== mode 1) (u64 1) (u64 4)))))
+      (let name (join "r" (number i)))
+      (let head (args name (args machine (option "dev|trace|release" mode))))
+      (let flags
+        (option "(flag neon)|(flag simd128)|(flag neon) (flag simd128)|(flag avx2)"
+          opts))
+      (let feature-text
+        (option "flag neon|flag simd128|flag neon flag simd128|flag avx2" opts))
+      (let entry (args head (args cpu flags)))
+      (set! rows (args rows (join "(row " (join entry ")"))))
+      (let header (args head (args row.data feature-text)))
+      (let action (select host (option builders mode) "-"))
+      (let level (option "local|record|native|mobile|browser" tier))
+      (let isa (option "scalar|base128|index|wide|lanes|packed" tune))
+      (let value (option "single|pair|both|fallback" opts))
+      (let exit-code (select host (number (+ tier (* 8 tune) (* 64 opts))) "-"))
+      (set! expected (join expected (join header (join "|" (join action "|")))))
+      (set! expected (join expected (join level (join "|" (join isa "|")))))
+      (set! expected (join expected (join value (join "|" (join exit-code "\n"))))))
+
+    (end-fields cases.data)
+    (save (file c "platforms.blade") (join prefix (join rows (join ")" suffix))))
+    (save (file c "matrix") expected)
+    (let left (cross-targets c dev))
+    (let right (cross-targets c release))
+    (confirm c (same left right) "target, profile and flag product")
+    (let (mut lines) (Cursor expected))
+    (for i 0 8
+      (let (mut header) (Cursor (split (ref lines) 10)))
+      (let name (next-item (ref header)))
+      (conflicts c name (next-item (ref header)) (% (+ i round) 3)))
+
+    (return unit))
+
+  (fn selector-controls ((c (ref Fixture))) unit
+    (uses linux (write c))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (let (mut selectors) (Cursor (load "test/runner/parity/conditional.rejections")))
+    (for i 0 16
+      (let (mut row) (Cursor (split (ref selectors) 10)))
+      (let selection (split (ref row) 124))
+      (for j 0 6
+        (let action
+          (option "check|audit --status|build|--internal-dev|--internal-release|trace"
+            j))
+        (let args-text (args (args action manifest) selection))
+        (let cmd (select (< j 2) args-text (args args-text "-o @/failed-plan")))
+        (rejected-plan c (quoted cmd) 4 row.data)))
+
+    (end-fields selectors.data))
+
+  (fn products ((c (ref Fixture))) unit
+    (uses linux (write c))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let file-name (file c "platforms.blade"))
+    (let matrix (file c "matrix"))
+    (let original (load file-name))
+    (let rows (load matrix))
+    (let prefix (window original 0 (find original "(rows")))
+    (let suffix (rest original (find original "(source Cross")))
+    (let independent
+      (replacement suffix "(and (flag avx2) (not (cpu avx2)))" "(flag avx2)"))
+    (let tracing
+      (replacement independent "\"record.blade\" (mode trace))"
+        "\"record.blade\" (and (mode trace) (not (target arm64-linux))))"))
+    (for round 0 12
+      (product c round prefix tracing))
+
+    (selector-controls c)
+    (save file-name original)
+    (save matrix rows))
+
   (fn conditional ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -681,5 +808,8 @@
     (set! c.dir (join (path s "@/plans") "/"))
     (bad-plans c "test/conditional/hidden.cases")
     (need (and (== c.checks 1589) (== c.controls 432)) "target and feature matrix")
+    (set! c.dir (join dir "/"))
+    (products c)
+    (need (and (== c.checks 5777) (== c.controls 1840)) "target selector product")
     (count-field "manifest_checks=" c.checks)
     (return (count-field "manifest_controls=" c.controls))))

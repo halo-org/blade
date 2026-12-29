@@ -16,14 +16,39 @@
     (assert (== (clock_gettime 1 ts) 0))
     (return (+ (* (at ts 0) 1000000000) (at ts 1))))
 
-  (fn image-size ((file (slice u8))) u64
+  (fn image-fd ((file (slice u8))) u64
     (uses linux (read file))
-    (bounds (stack 32768) (steps 281474976710656))
+    (bounds (stack 8192) (steps 1048576))
 
     (let (mut name) (type (array u8 4096)))
     (set! (at name (append name 0 file)) 0)
     (let fd (openat 4294967196 name 0 0))
     (need (>= fd 0) file)
+    (return (u64 fd)))
+
+  (fn same-image ((a (slice u8)) (b (slice u8))) unit
+    (uses linux (read a b))
+    (bounds (stack 65536) (steps 281474976710656))
+
+    (let left (image-fd a))
+    (let right (image-fd b))
+    (let (mut x) (type (array u8 16384)))
+    (let (mut y) (type (array u8 16384)))
+    (for i 0 257
+      (let n (read left x))
+      (need (and (>= n 0) (== (read right y) n)) "ISA image length")
+      (when (== n 0)
+        (need (and (== (close left) 0) (== (close right) 0)) "close ISA images")
+        (return unit))
+      (need (same (window x 0 (u64 n)) (window y 0 (u64 n))) "ISA image parity"))
+
+    (need false "oversized ISA images"))
+
+  (fn image-size ((file (slice u8))) u64
+    (uses linux (read file))
+    (bounds (stack 32768) (steps 281474976710656))
+
+    (let fd (image-fd file))
     (let (mut chunk) (type (array u8 16384)))
     (let (mut size) (type u64 0))
     (while (<= size 4194304)
@@ -46,17 +71,26 @@
       (args "build/blade_rel --internal-release"
         (args middle (args emitter "test/blade/codegen/isa_check.blade"))) "@/generate")
     (let (mut controls) (type u64 0))
-    (for group 0 16
+    (for group 0 24
       (let image (select (== group 0) "@/native" "@/control"))
       (remove (path s image))
       (let option (select (== group 0) "" (number group)))
       (execute s (args "@/generate" (args image option)) 0)
-      (require s (same s.output "131500\n") "ISA generation count")
+      (require s (same s.output "163234\n") "ISA generation count")
+      (let bytes (image-size (path s image)))
+      (need (and (> bytes 0) (<= bytes 4194304)) "ISA image limit")
       (executable s (path s image))
       (execute s image group)
       (when (> group 0) (set! controls (+ controls 1))))
 
-    (count-field "checks=" 131500)
+    (build-image s
+      (args "build/blade1 --internal-dev"
+        (args middle (args emitter "test/blade/codegen/isa_check.blade"))) "@/dev-gen")
+    (execute s "@/dev-gen @/dev-image" 0)
+    (require s (same s.output "163234\n") "ISA Dev generation count")
+    (same-image (path s "@/native") (path s "@/dev-image"))
+    (need (== controls 23) "ISA negative controls")
+    (count-field "checks=" 163234)
     (count-field "negative_controls=" controls)
     (when bench
       (let start-time (clock))
