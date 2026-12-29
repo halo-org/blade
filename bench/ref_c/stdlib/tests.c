@@ -21,6 +21,7 @@
 #include "socketout.h"
 #include "journals.h"
 #include "branches.h"
+#include "alarms.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -690,6 +691,20 @@ static void branches_cases(void) {
           keys[1] == UINT64_MAX && values[1] == 81, "inclusive ordered scan");
 }
 
+static void alarms_cases(void) {
+    struct virtual_time c = {0};
+    struct agenda a = {0};
+    check(jump_to(&c, UINT64_MAX-2) == UINT64_MAX-2 && jump_to(&c, 1) == UINT64_MAX-2,
+          "clock cannot rewind");
+    uint64_t t = alarm_after(&a, &c, 9, 42);
+    check(t && alarm_after(&a, &c, 2, 0) && !poll_due(&a, c.tick).ticket,
+          "saturated timers not due early");
+    check(elapse(&c, 3) == UINT64_MAX && poll_due(&a, c.tick).ticket == t &&
+          !agenda_cancel(&a, t), "saturation preserves order and invalidates handle");
+    struct reminder event = poll_due(&a, c.tick);
+    check(event.ticket && !event.tag && !a.count, "zero tag is present");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -726,4 +741,5 @@ void test_kernels(void) {
     socketout_cases();
     journal_cases();
     branches_cases();
+    alarms_cases();
 }

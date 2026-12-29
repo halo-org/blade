@@ -208,5 +208,6 @@ int main(void) {
     bench_socketout();
     bench_journals();
     bench_branches();
+    bench_alarms();
     return fflush(stdout) != 0;
 }
