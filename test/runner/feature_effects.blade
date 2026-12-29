@@ -103,7 +103,7 @@
     (let (mut inputs)
       (type Cursor
         (Cursor
-          "services app io probe forward ct wire alias loanentry charge abort cascade relay nested contract lengths stateless console portable transport circuit linear")))
+          "services app io probe forward ct wire alias loanentry charge abort cascade relay nested contract lengths stateless console portable transport multiplex circuit linear")))
     (while (> (len inputs.data) 0)
       (decreases (len inputs.data))
       (let name (join (next-item (ref inputs)) ".blade"))
@@ -620,7 +620,8 @@
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
 
     (build-image s "build/blade_rel --internal-dev test/arm64/sim.blade" "@/sim")
-    (let (mut names) (type Cursor (Cursor "stateless console portable transport")))
+    (let (mut names)
+      (type Cursor (Cursor "stateless console portable transport multiplex")))
     (while (> (len names.data) 0)
       (decreases (len names.data))
       (let stem (join "@/" (join (next-item (ref names)) ".")))
@@ -649,7 +650,9 @@
     (uses linux (write s c))
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
 
-    (let (mut tests) (type Cursor (Cursor (fixture c "targets"))))
+    (let limits (load "test/effects/multiplex.limits"))
+    (need (== (count-lines limits) 5) "multiplex target limits")
+    (let (mut tests) (Cursor (join (fixture c "targets") limits)))
     (while (> (len tests.data) 0)
       (decreases (len tests.data))
       (let (mut row) (type Cursor (Cursor (split (ref tests) 10))))
@@ -909,7 +912,9 @@
     (fail-case s c status reason cmd)
     (require s (== (len s.output) 0) cmd)
     (let errors (join s.errors ""))
-    (execute s (args dev cmd) (decimal status))
+    (let (mut code) (type u64 6))
+    (when (not (same status "vc")) (set! code (decimal status)))
+    (execute s (args dev cmd) code)
     (no-output s (path s "@/rejected"))
     (claim s c (and (== (len s.output) 0) (same errors s.errors)) cmd))
 
@@ -1035,6 +1040,204 @@
 
     unit)
 
+  (fn multiplex ((s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let src (file-data s "@/multiplex.blade"))
+    (let native "@/multiplex-main")
+    (write-case s native (attach-main src (load "test/effects/multiplex.driver")))
+    (positive s c 0 native)
+    (let status (audit-pair s "audit --strict @/multiplex.blade"))
+    (line s c "private op Multiplex.Meter.bump handlers=2 calls=3 normal_exits=2")
+    (line s c "  ensures [proved] (<= result 255)")
+    (line s c
+      "proved_clauses=4 unproved_clauses=0 unproved_export_clauses=0 unproved_bounds=18")
+    (claim s c
+      (== (prefix-lines status "private fn Multiplex.leaf") 2)
+      "two leaf specializations")
+    (let _ (audit-pair s "inspect --effects Multiplex.run @/multiplex.blade"))
+    (line s c
+      "(effects Multiplex.run (uses (read src) (write s)) (reachable Multiplex.scoped (uses Meter)) (reachable Multiplex.pump (uses Policy Meter)) (reachable Multiplex.leaf (uses Meter)) (reachable Multiplex.guarded (uses Meter Policy)))")
+    (let (mut tests) (Cursor (load "test/effects/multiplex.cases")))
+    (need (== (count-lines tests.data) 30) "nested handler controls")
+    (while (> (len tests.data) 0)
+      (decreases (len tests.data))
+      (let (mut row) (Cursor (split (ref tests) 10)))
+      (let code (split (ref row) 124))
+      (let reason (split (ref row) 124))
+      (let before (split (ref row) 124))
+      (mutate s native before row.data)
+      (circuit-reject s c code reason "check @/bad.blade")
+      (circuit-reject s c code reason "audit --status @/bad.blade")
+      (circuit-reject s c code reason "inspect --effects Multiplex.run @/bad.blade")
+      (circuit-reject s c code reason
+        "build --nonfunc --invariants @/bad.blade -o @/rejected")
+      (mutate s "@/multiplex.blade" before row.data)
+      (circuit-reject s c code reason "build --target=arm64 @/bad.blade -o @/rejected")
+      (circuit-reject s c code reason
+        "build --target=wasm32 @/bad.blade -o @/rejected"))
+
+    unit)
+
+  (fn multiplex-simulator ((s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let host "@/multiplex.host")
+    (let (mut header) (type (array u32 6)))
+    (set! (at header 0) 32768)
+    (set! (at header 2) 65536)
+    (set! (at header 4) 65536)
+    (set! (at header 5) 12)
+    (let (mut bytes) (type (array u8 3)))
+    (let (mut answer) (type (array u32 4)))
+    (for i 0 260
+      (let n (select (< i 256) (u64 2) (% i 4)))
+      (let x (select (== n 0) (u32 0) (u32 (u8 (^ i 173)))))
+      (let y (select (< n 2) (u32 0) (u32 (u8 i))))
+      (set! (at bytes 0) (u8 x))
+      (set! (at bytes 1) (u8 y))
+      (set! (at bytes 2) 255)
+      (set! (at header 1) (u32 n))
+      (set! (at header 3) (u32 n))
+      (let first (^ 17 x))
+      (let stop (== y 255))
+      (let sent (and (not stop) (== (& y 1) 1)))
+      (let final (select stop first (^ first (select sent (u32 1) y))))
+      (let middle (select sent (^ final y) (u32 (select (== y 0) 11 13))))
+      (let value (u32 (u8 (+ 214 first (* 2 middle) (* 3 final)))))
+      (set! (at answer 0) (select stop (u32 43) value))
+      (set! (at answer 1) final)
+      (set! (at answer 2) (select stop 1 (select sent 3 2)))
+      (set! (at answer 3) (select stop x y))
+      (feed s host (join (view-as u8 header) (window bytes 0 n)) 0)
+      (claim s c (same s.output (view-as u8 answer)) "nested ARM64 exits and state"))
+
+    (set! (at header 3) 0)
+    (set! (at header 1) 98305)
+    (trap-request s c host (view-as u8 header) 67)
+    (set! (at header 1) 0)
+    (set! (at header 2) 131061)
+    (trap-request s c host (view-as u8 header) 67))
+
+  (fn boundary-matrix ((s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let port "test/blade/effects/port.fixture")
+    (feature-edits s c "test/blade/effects/channel.fixture" port "channel_edges" 12)
+    (feature-edits s c "test/blade/effects/masking.fixture" port "masking_edges" 15)
+    (junction-edits s c "junction_edges" 14)
+    (route-edits s c "module_edges" 14)
+    (let stacked (load "test/blade/generics/stacked.fixture"))
+    (let edits (load "test/blade/negative/stacked_edges.cases"))
+    (let (mut sizes)
+      (Cursor "u8 255 u16 65535 u32 4294967295 u64 18446744073709551615"))
+    (for i 0 4
+      (let width (next-item (ref sizes)))
+      (let max-value (next-item (ref sizes)))
+      (trial-edits s c
+        (bind stacked width max-value "") "test/blade/generics/family.blade"
+        (bind edits width max-value "") 16))
+
+    (let lanes (load "test/blade/fuzz/lanes.blade"))
+    (let (mut rows) (Cursor (load "test/blade/negative/lane_edges.cases")))
+    (trial-edits s c
+      (change-one lanes "(export run)" "(export run Pair)")
+      "test/blade/fuzz/run_lanes.blade" rows.data 11)
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (let (mut row) (Cursor (split (ref rows) 10)))
+      (let code (split (ref row) 124))
+      (let pos (split (ref row) 124))
+      (let reason (split (ref row) 124))
+      (let before (split (ref row) 124))
+      (write-case s "@/changed" (change-one lanes before row.data))
+      (let header (join (join "error[E" code) (join "]: " reason)))
+      (for t 0 2
+        (let target (select (== t 0) "wasm32" "arm64"))
+        (let cmd (args (join "build --target=" target) "@/changed -o @/rejected"))
+        (circuit-reject s c (rest code 1) reason cmd)
+        (require s (exact-line s.errors header) header)
+        (require s (exact-line s.errors (join (path s "  --> @/changed:") pos)) pos)))
+
+    unit)
+
+  (fn replay-images ((s (ref Launch)) (c (ref Totals)) (files (slice u8)) (status u64))
+    unit
+    (uses linux (write s c) (read files))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (for tier 0 2
+      (let mode (select (== tier 0) "--internal-dev" "build"))
+      (let cmd (args mode (args "--invariants --nonfunc" files)))
+      (build-image s (args dev cmd) "@/peer")
+      (build-image s (args release cmd) "@/image")
+      (equal-files s "@/peer" "@/image")
+      (run-image s c status))
+
+    unit)
+
+  (fn replay-limits
+    ((s (ref Launch))
+      (c (ref Totals))
+      (file (slice u8))
+      (deps (slice u8))
+      (name (slice u8))) unit
+    (uses linux (write s c) (read file deps name))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let short (args "--nonfunc --invariants @/short.blade" deps))
+    (let rejected (args short "-o @/rejected"))
+    (cut s file name "steps")
+    (let why (args "steps budget:" name))
+    (circuit-reject s c "53" why (args "--internal-dev" rejected))
+    (circuit-reject s c "53" why (args "build" rejected))
+    (cut s file name "stack")
+    (build-image s (args "build/blade_rel --internal-dev" short) "@/short")
+    (verify-both s "@/short" 8)
+    (claim s c (has s.errors "declared stack bound exceeded") name)
+    (circuit-reject s c "8" "declared stack bound exceeded" (args "build" rejected)))
+
+  (fn replays ((s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let (mut cases) (Cursor (load "test/runner/integration/replays.cases")))
+    (need (== (count-lines cases.data) 2) "integration replays")
+    (let (mut functions) (type u64 0))
+    (while (> (len cases.data) 0)
+      (decreases (len cases.data))
+      (let (mut row) (Cursor (split (ref cases) 10)))
+      (let file (split (ref row) 124))
+      (let deps (split (ref row) 124))
+      (let closure (split (ref row) 124))
+      (let (mut names) (Cursor (split (ref row) 124)))
+      (let before (split (ref row) 124))
+      (let files (args file deps))
+      (let _ (audit-pair s (args "audit --status" files)))
+      (line s c closure)
+      (line s c "  ensures [proved] (== result 0)")
+      (let original (load file))
+      (for tier 0 2
+        (let cc (select (== tier 0) dev release))
+        (execute s (args cc (args "fmt" file)) 0)
+        (claim s c (same s.output original) file)
+        (silence s (args cc (args "core" files)) 0)
+        (silence s (args cc (args "check" files)) 0)
+        (set! c.checks (+ c.checks 2)))
+
+      (replay-images s c files 0)
+      (mutate s file before row.data)
+      (replay-images s c (args "@/bad.blade" deps) 255)
+      (while (> (len names.data) 0)
+        (decreases (len names.data))
+        (replay-limits s c file deps (next-item (ref names)))
+        (set! functions (+ functions 1))))
+
+    (claim s c (== functions 5) "exact replay budgets"))
+
   (fn effects ((s (ref Launch)) (c (ref Totals))) unit
     (uses linux (write s c))
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
@@ -1045,7 +1248,10 @@
       "test/blade/effects/port.fixture" "channel" 40)
     (masking s c)
     (dispatch-handlers s c)
+    (boundary-matrix s c)
+    (replays s c)
     (prepare s c)
+    (multiplex s c)
     (split-circuit s c)
     (circuit-images s c)
     (circuit-queries s c)
@@ -1065,6 +1271,7 @@
     (forwarding s c)
     (manifest s c)
     (target-images s c)
+    (multiplex-simulator s c)
     (target-limits s c)
     (target-errors s c "wasm32")
     (target-errors s c "arm64")
