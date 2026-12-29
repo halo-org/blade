@@ -530,6 +530,31 @@ static void shift_high(unsigned n, int descending) {
     finish_trace();
 }
 
+/* Reflect a sparse set through the unsigned midpoint. After each
+   move, insert the new key again and try to delete the vacated one.
+   Drain the reflected set in reverse insertion order. */
+static void cross_midpoint(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t mid = UINT32_C(1) << 31;
+    for (unsigned i = 0; i < n; ++i) command(add, mid - 2 * i - 1, 0);
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned j = reverse ? n - 1 - i : i;
+        uint32_t low = mid - 2 * j - 1, high = mid + 2 * j;
+        command(add, high, 0);
+        command(drop, low, low);
+        command(add, high, high);
+        command(drop, low, 0);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "reflected keys");
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t key = mid + 2 * (reverse ? i : n - 1 - i);
+        command(drop, key, key);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -614,6 +639,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         shift_high(domains[i], 0);
         shift_high(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        cross_midpoint(domains[i], 0);
+        cross_midpoint(domains[i], 1);
     }
     finish_cases();
 }

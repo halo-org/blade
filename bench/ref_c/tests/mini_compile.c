@@ -475,6 +475,24 @@ static void square_gap(uint32_t x, uint32_t y) {
     returns(UINT64_C(4) * x * y - y, lines / 10);
 }
 
+/* Recover xy by subtracting x squared from x(x+y). Both input
+   registers are overwritten by their squares before the subtraction. */
+static void isolate_product(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 10; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 1 + i / 7 % 6) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmov r%u %u\nadd r0 r%u\nmul r0 r%u\n"
+                         "mul r%u r%u\nmul r%u r%u\nsub r0 r%u\nadd r0 r%u\nret\n",
+                         x, a, x, b, y, b, a, a, a, b, b, a, b);
+        check(n > 0 && (size_t)n < sizeof source - pos, "isolated product IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + 3 * 3 + 3 * 4 + 1;
+    }
+    exercise(want);
+    returns(((uint64_t)x + y) * y, lines / 10);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -607,5 +625,9 @@ int main(int argc, char **argv) {
     square_gap(UINT32_MAX, UINT32_MAX);
     square_gap(UINT32_C(1) << 31, 65537);
     square_gap(INT32_MAX, UINT32_C(2147483649));
+    isolate_product(0, UINT32_MAX);
+    isolate_product(UINT32_MAX, UINT32_MAX);
+    isolate_product(UINT32_C(1) << 31, 65537);
+    isolate_product(INT32_MAX, UINT32_C(2147483649));
     finish_cases();
 }
