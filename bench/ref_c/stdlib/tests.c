@@ -23,6 +23,7 @@
 #include "branches.h"
 #include "alarms.h"
 #include "names.h"
+#include "addresses.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -723,6 +724,19 @@ static void names_cases(void) {
     check(name_write(msg+12, 3, out, 3) == 3 && !memcmp(out, msg+12, 3), "DNS name copy");
 }
 
+static void addresses_cases(void) {
+    struct address_parts p;
+    const char *s = "x://a@[::1]:65535?#";
+    check(split_address(s, strlen(s), &p) && p.user.size == 1 && p.host.size == 5 &&
+          p.number == 65535 && !p.path.size && p.query.present && !p.query.size &&
+          p.fragment.present && !p.fragment.size, "IPv6 and empty URI components");
+    check(split_address("a/b:c", 5, &p) && !p.scheme.present && p.path.size == 5 &&
+          !p.query.present, "relative URI with colon");
+    check(!split_address("//x:65536", 9, &p) && !split_address("//a@b@c", 7, &p) &&
+          !split_address("//[v1.]", 7, &p) && !split_address("/%0g", 4, &p),
+          "invalid URI components");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -761,4 +775,5 @@ void test_kernels(void) {
     branches_cases();
     alarms_cases();
     names_cases();
+    addresses_cases();
 }

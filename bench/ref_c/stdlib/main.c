@@ -210,5 +210,6 @@ int main(void) {
     bench_branches();
     bench_alarms();
     bench_names();
+    bench_addresses();
     return fflush(stdout) != 0;
 }
