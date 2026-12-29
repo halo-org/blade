@@ -1,0 +1,104 @@
+(module ProofRecords
+  (export main)
+  (import Mir Vcgen Solver Kernel Cache NativeTest)
+
+  (fn tag-sweep
+    ((code (slice Inst))
+      (goals (slice VC))
+      (cert (mut-slice u64))
+      (scratch (mut-slice u64))
+      (wide bool)) u64
+    (uses (read code goals) (write cert scratch))
+    (bounds (stack 32768) (steps 18446744073709551615))
+
+    (let (mut rows) (type (array CacheEntry 16)))
+    (let (mut data) (type (array u8 4096)))
+    (let (mut reference) (type (array u64 4)))
+    (assert (== (solve code goals 1 cert scratch) 4))
+    (for i 0 4
+      (assert (< (at cert i) 256))
+      (set! (at reference i) (at cert i)))
+
+    (let size (select wide (u64 32) (u64 4)))
+    (for slot 0 16
+      (let start (+ 72 (* 6 slot)))
+      (let bytes (window data (* 256 slot) (+ start 2 size 32)))
+      (let body-start (+ start 2))
+      (for j 0 4
+        (if wide
+          (body
+            (set! (at (view-as u64 (window bytes body-start size)) j) (at reference j)))
+          (body
+            (set! (at bytes (+ body-start j)) (at reference j)))))
+
+      (set! (at rows slot root) (+ 1 (* slot 2)))
+      (set! (at rows slot hit) true)
+      (set! (at rows slot index) start)
+      (set! (at rows slot records) bytes))
+
+    (let (mut accepts) (type u64 0))
+    (for tag 0 65536
+      (let slot (% (+ tag (>> tag 8)) 16))
+      (let pos (+ 72 (* 6 slot)))
+      (let bytes (at rows slot records))
+      (set! (at bytes pos) tag)
+      (set! (at bytes (+ pos 1)) (>> tag 8))
+      (let words (& tag 0x7fff))
+      (let width (select (< tag 0x8000) (u64 1) (u64 8)))
+      (let room (<= (* words width) size))
+      (let expected (select room words (u64 0)))
+      (let sentinel 0xc0ffeebabe)
+      (set! (at cert expected) sentinel)
+      (let root (+ 1 (* slot 2)))
+      (let n (cache-search rows root code goals 1 cert scratch))
+      (assert (and (== n expected) (== (at cert expected) sentinel)))
+      (assert (== (at rows 0 last-row) slot))
+      (let advance (select (== n 0) (u64 0) (+ 2 (* words width))))
+      (assert (== (at rows slot index) (+ pos advance)))
+      (let ok (verify code goals 1 cert n scratch))
+      (assert (== ok (== tag (select wide 0x8004 4))))
+      (when ok
+        (for i 0 4
+          (assert (== (at reference i) (at cert i))))
+
+        (set! accepts (+ accepts 1)))
+      (set! (at rows slot index) pos))
+
+    (assert (== accepts 1))
+    (for i 0 16
+      (assert (== (at rows i index) (+ 72 (* 6 i)))))
+
+    (return (- 65536 accepts)))
+
+  (fn reseal () u64
+    (uses linux)
+    (bounds (stack 4096) (steps 8589934592))
+
+    (let (mut data) (type (array u8 1024)))
+    (let read-size (read 0 data))
+    (when (or (< read-size 104) (>= read-size 1024)) (return 1))
+    (let n (u64 read-size))
+    (let end (- n 32))
+    (sha256 (window data 0 end) (window data end 32))
+    (return (u64 (!= (write 1 (window data 0 n)) n))))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 65536) (heap 81920) (steps 18446744073709551615))
+
+    (when (== (argc) 2) (return (reseal)))
+    (let code (view-as Inst (mmap 84)))
+    (let goals (view-as VC (mmap 40)))
+    (let cert (view-as u64 (mmap 32768)))
+    (let scratch (view-as u64 (mmap 32768)))
+    (set! (at code 1) (Inst 23 0 0 0 0))
+    (set! (at code 2) (Inst 2 5 0 1 0))
+    (set! (at code 3) (Inst 2 5 0 41 0))
+    (set! (at code 4) (Inst 2 5 0 42 0))
+    (set! (at code 5) (Inst 2 5 0 42 0))
+    (set! (at code 6) (Inst 34 5 15 2 4))
+    (assert (== (vcgen code 7 goals) 2))
+    (let small (tag-sweep code goals cert scratch false))
+    (let wide (tag-sweep code goals cert scratch true))
+    (report (+ small wide))
+    (return 0)))

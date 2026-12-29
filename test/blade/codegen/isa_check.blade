@@ -110,6 +110,17 @@
     (uses (write o))
     (bounds (stack 512) (steps 4096))
 
+    (when (<= x 0xffffffff)
+      (when (>= reg 8) (byte o 0x41))
+      (byte o (+ 184 (& reg 7)))
+      (le o x 4)
+      (return unit))
+    (when (>= x 0xffffffff80000000)
+      (byte o (+ 72 (>> reg 3)))
+      (byte o 0xc7)
+      (byte o (+ 192 (& reg 7)))
+      (le o x 4)
+      (return unit))
     (byte o (+ 72 (>> reg 3)))
     (byte o (+ 184 (& reg 7)))
     (le o x 8)
@@ -569,6 +580,167 @@
 
     (return unit))
 
+  (fn wide-divide ((s (ref Suite)) (x u64) (y u64) (width u64) (edge bool)) unit
+    (uses (write s))
+    (bounds (stack 16384) (steps 524288))
+
+    (let mask (>> 0xffffffffffffffff (- 64 width)))
+    (let divisor (& y mask))
+    (when (== divisor 0) (return unit))
+    (let hi (select edge (- divisor 1) (% x divisor)))
+    (let (mut q) (type u64 0))
+    (let (mut r) (type u64 hi))
+    (for i 0 width
+      (let next (& (>> x (- (- width 1) i)) 1))
+      (let step (| (<< r 1) next))
+      (let take (or (>= step divisor) (!= (>> r 63) 0)))
+      (set! q (| (<< q 1) (bit take)))
+      (set! r (select take (- step divisor) step)))
+
+    (let o (ref s.out))
+    (let canary 0xbda5549f8057a230)
+    (imm o 9 y)
+    (if (== width 8)
+      (body
+        (let top (& x 0xffffffffffff0000))
+        (imm o 0 (| top (| (<< hi 8) (& x mask))))
+        (imm o 2 canary)
+        (le o 0xf1f641 3)
+        (expect s 0 (| top (| (<< r 8) q)) 16)
+        (expect s 2 canary 17))
+      (body
+        (let keep (select (== width 16) 0xffffffffffff0000 0))
+        (let upper (& canary (^ mask 0xffffffffffffffff)))
+        (imm o 0 x)
+        (imm o 2 (| upper hi))
+        (when (== width 16) (byte o 0x66))
+        (byte o (select (== width 64) 0x49 0x41))
+        (le o 0xf1f7 2)
+        (expect s 0 (| (& x keep) q) 16)
+        (expect s 2 (| (& upper keep) r) 17)))
+    (expect s 9 y 11))
+
+  (const Counts
+    (array u64 18)
+    (items 0 1 2 7 8 9 15 16 17 31 32 33 63 64 65 127 128 255))
+
+  (fn signed-shifts ((s (ref Suite)) (x u64) (width u64)) unit
+    (uses (write s))
+    (bounds (stack 16384) (steps 16777216))
+
+    (let o (ref s.out))
+    (let top (- width 1))
+    (let mask (>> 0xffffffffffffffff (- 64 width)))
+    (let fill (- 0 (& (>> x top) 1)))
+    (let keep (select (< width 32) (& x (^ mask 0xffffffffffffffff)) (u64 0)))
+    (for i 0 (len Counts)
+      (let count (at Counts i))
+      (let k (& count (select (== width 64) 63 31)))
+      (imm o 1 (| 0xdead0000 count))
+      (imm o 8 x)
+      (le o 0xc03948 3)
+      (when (== width 16) (byte o 0x66))
+      (byte o (select (== width 64) 0x49 0x41))
+      (le o (select (== width 8) 0xf8d2 0xf8d3) 2)
+      (le o 0x5a419c 3)
+      (let shifted (>> (& (^ x fill) mask) k))
+      (let z (& (^ shifted fill) mask))
+      (expect s 8 (| keep z) 18)
+      (let (mut test) (type u64 0x8d5))
+      (let (mut want) (type u64 0x44))
+      (when (> k 0)
+        (set! test (select (== k 1) 0x8c5 (select (< k width) 0xc5 0xc4)))
+        (let carry (select (< k width) (& (>> x (- k 1)) 1) (u64 0)))
+        (set! want (| carry (| (szp z) (<< (>> z top) 7)))))
+      (le o 0xe28141 3)
+      (le o test 4)
+      (expect s 10 want 19))
+
+    (return unit))
+
+  (fn branches ((s (ref Suite)) (x u64) (y u64) (width u64)) unit
+    (uses (write s))
+    (bounds (stack 16384) (steps 8388608))
+
+    (let o (ref s.out))
+    (imm o 8 x)
+    (imm o 9 y)
+    (when (== width 16) (byte o 0x66))
+    (byte o (select (== width 64) 0x4d 0x45))
+    (le o (select (== width 8) 0xc838 0xc839) 2)
+    (for code 0 16
+      (let shift (select (== (>> code 1) 5) (u64 0) (- 64 width)))
+      (let take (== (condition (<< x shift) (<< y shift) code) 1))
+      (let short (+ 0x70 (^ code (bit (== s.control 20)))))
+      (let near (+ 0x80 (^ code (bit (!= s.control 21)))))
+      (byte o short)
+      (byte o (select take 5 2))
+      (when (not take) (le o 0x05eb 2))
+      (byte o 0xe9)
+      (disp o (+ s.fail (* 7 20)))
+      (byte o 0x0f)
+      (byte o near)
+      (if take
+        (body
+          (disp o (+ s.fail (* 7 21))))
+        (body
+          (le o 5 4)
+          (byte o 0xe9)
+          (disp o (+ s.fail (* 7 21))))))
+
+    (le o 0x20c48349 4)
+    (set! s.checks (+ s.checks 32))
+    (return unit))
+
+  (fn signed-product ((s (ref Suite)) (x u64) (y u64) (width u64)) unit
+    (uses (write s))
+    (bounds (stack 16384) (steps 524288))
+
+    (let o (ref s.out))
+    (let sign (<< 1 (- width 1)))
+    (let mask (>> 0xffffffffffffffff (- 64 width)))
+    (let a (& x mask))
+    (let b (& y mask))
+    (let lo (& (* a b) mask))
+    (let hi (select (== width 64) (high-word x y) (>> (* a b) width)))
+    (let deduct (+ (select (>= a sign) b (u64 0)) (select (>= b sign) a (u64 0))))
+    (let upper (& (- hi deduct) mask))
+    (let overflow (!= upper (select (>= lo sign) mask (u64 0))))
+    (imm o 0 x)
+    (imm o 9 y)
+    (when (== width 16) (byte o 0x66))
+    (byte o (select (== width 64) 0x49 0x41))
+    (le o (select (== width 8) 0xe9f6 0xe9f7) 2)
+    (le o 0x5a419c 3)
+    (if (== width 8)
+      (body
+        (expect s 0 (| (& x 0xffffffffffff0000) (| lo (<< upper 8))) 22))
+      (body
+        (let keep (select (== width 16) 0xffffffffffff0000 0))
+        (expect s 0 (| (& x keep) lo) 22)
+        (when (== width 16) (le o 0xd2b70f48 4))
+        (expect s 2 upper 22)))
+    (le o 0x801e28141 7)
+    (expect s 10 (select overflow 0x801 0) 23))
+
+  (fn widths ((s (ref Suite)) (xs (slice u64))) unit
+    (uses (write s) (read xs))
+    (bounds (stack 32768) (steps 99999999999))
+
+    (for k 0 4
+      (let width (<< 8 k))
+      (for i 0 (len xs)
+        (let x (at xs i))
+        (signed-shifts s x width)
+        (for j 0 (len xs)
+          (let y (at xs j))
+          (wide-divide s x y width (== (& i 1) 1))
+          (when (or (== i j) (== (% j 4) k))
+            (branches s x y width)
+            (signed-product s x y width)))))
+
+    (return unit))
+
   (fn exercise ((s (ref Suite)) (pc (slice u64)) (xs (slice u64))) unit
     (uses (write s) (read pc xs))
     (bounds (stack 32768) (steps 99999999999))
@@ -686,7 +858,7 @@
         (when (or (< c 48) (> c 57)) (return 1))
         (set! s.control (+ (* s.control 10) (- c 48))))
 
-      (when (or (== (at arg 0) 48) (> s.control 15)) (return 1)))
+      (when (or (== (at arg 0) 48) (> s.control 23)) (return 1)))
     (let xs (view-as u64 (mmap 192)))
     (set! (at xs 0) 0)
     (set! (at xs 1) 1)
@@ -717,7 +889,7 @@
     (let pc (view-as u64 (mmap 256)))
     (header o)
     (set! s.fail o.used)
-    (for group 0 16
+    (for group 0 24
       (byte o 184)
       (le o group 4)
       (le o 0xc3c9 2))
@@ -727,6 +899,8 @@
     (le o 0x40ec8348e5894855 8)
     (le o 0xe43145 3)
     (exercise (ref s) pc xs)
+    (assert (== s.checks 131499))
+    (widths (ref s) xs)
     (expect (ref s) 12 s.checks 8)
     (le o 0xc3c9c031 4)
     (patch o 96 o.used 8)
