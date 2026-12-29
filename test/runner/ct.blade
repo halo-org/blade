@@ -1,5 +1,5 @@
 (module CtCases
-  (export ct-suite verify-cell)
+  (export ct-suite verify-cell verify-replay)
   (import Process NativeTest Fixtures Workspace LibraryCases CryptoCases CryptoTrace)
 
   (const entry (slice u8) "test/blade/ct/ct_verify_entry.blade")
@@ -927,6 +927,51 @@
 
     (return pairs))
 
+  (fn verify-replay ((s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 327680) (heap 1073741824) (steps 18446744073709551615))
+
+    (let (mut counts) (type Totals))
+    (let name (load (path s "@/replay")))
+    (fixtures s "test/blade/ct/replays.sources")
+    (let source (join "@/ct_verify_" (join name "_trace.blade")))
+    (let pairs (crypto-replays s (ref counts) source))
+    (need (and (== counts.rejected 0) (== counts.refused 0)) source)
+    (metric (join name " ") counts.verified)
+    (metric " " pairs)
+    (let _ (write 1 "\n"))
+    (return unit))
+
+  (fn replay-batch ((s (ref Launch)) (names (slice u8))) Cursor
+    (uses linux (write s) (read names))
+    (bounds (stack 131072) (heap 8388608) (steps 18446744073709551615))
+
+    (let first "@/a @/b @/c")
+    (let last "@/d @/e @/f")
+    (let (mut dirs) (Cursor (args first last)))
+    (let (mut tasks) (Cursor names))
+    (for i 0 6
+      (let lane (next-item (ref dirs)))
+      (let family (next-item (ref tasks)))
+      (need (> (len family) 0) "missing CT replay family")
+      (save (path s (join lane "/replay")) family))
+
+    (need (== (len tasks.data) 0) names)
+    (let group "@/cell-runner @ replay")
+    (return (Cursor (paired-output s (args group first) (args group last)))))
+
+  (fn replay-report ((t (ref Totals)) (reports (ref Cursor)) (name (slice u8))) u64
+    (uses linux (write t reports) (read name))
+    (bounds (stack 8192) (steps 1099511627776))
+
+    (let (mut row) (Cursor (split reports 10)))
+    (need (same (next-item (ref row)) name) name)
+    (let verified (decimal (next-item (ref row))))
+    (let pairs (decimal (next-item (ref row))))
+    (need (and (== verified 4) (== (len row.data) 0)) name)
+    (set! t.verified (+ t.verified verified))
+    (return pairs))
+
   (fn ct-suite ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -1028,9 +1073,10 @@
         (== t.refused 3722)
         (== t.route-count 1200)
         (== transported 54720)) "CT carrier coverage")
-    (fixtures s "test/blade/ct/replays.sources")
-    (let records-traced (crypto-replays s t "@/ct_verify_record_trace.blade"))
-    (let identities-traced (crypto-replays s t "@/ct_verify_identity_trace.blade"))
+    (let (mut replays)
+      (replay-batch s "record identity context stream envelope directory"))
+    (let records-traced (replay-report t (ref replays) "record"))
+    (let identities-traced (replay-report t (ref replays) "identity"))
     (need
       (and (== records-traced 162) (== identities-traced 2) (== t.verified 7496))
       "CT crypto replays")
@@ -1042,7 +1088,7 @@
         (== t.refused 4842)
         (== t.route-count 1760)
         (== framed 63840)) "CT frame coverage")
-    (let contexts-traced (crypto-replays s t "@/ct_verify_context_trace.blade"))
+    (let contexts-traced (replay-report t (ref replays) "context"))
     (need (and (== contexts-traced 162) (== t.verified 9740)) "CT context replays")
     (let panels (carrier-matrix s t "panel" 9))
     (need
@@ -1052,10 +1098,10 @@
         (== t.refused 6282)
         (== t.route-count 2480)
         (== panels 82080)) "CT panel coverage")
-    (let streams-traced (crypto-replays s t "@/ct_verify_stream_trace.blade"))
+    (let streams-traced (replay-report t (ref replays) "stream"))
     (need (and (== streams-traced 162) (== t.verified 12624)) "CT stream replays")
-    (let envelopes-traced (crypto-replays s t "@/ct_verify_envelope_trace.blade"))
-    (let directory-traced (crypto-replays s t "@/ct_verify_directory_trace.blade"))
+    (let envelopes-traced (replay-report t (ref replays) "envelope"))
+    (let directory-traced (replay-report t (ref replays) "directory"))
     (need
       (and (== envelopes-traced 162) (== directory-traced 2) (== t.verified 12632))
       "CT envelope and directory replays")
@@ -1067,8 +1113,10 @@
         (== t.refused 8042)
         (== t.route-count 3360)
         (== tiles 100320)) "CT tile coverage")
-    (let binding-traced (crypto-replays s t "@/ct_verify_binding_trace.blade"))
-    (let roster-traced (crypto-replays s t "@/ct_verify_roster_trace.blade"))
+    (need (== (len replays.data) 0) "unexpected first replay report")
+    (set! replays (replay-batch s "binding roster archive badge parcel duet"))
+    (let binding-traced (replay-report t (ref replays) "binding"))
+    (let roster-traced (replay-report t (ref replays) "roster"))
     (need
       (and (== binding-traced 234) (== roster-traced 2) (== t.verified 16160))
       "CT binding and roster replays")
@@ -1080,8 +1128,8 @@
         (== t.refused 10122)
         (== t.route-count 4400)
         (== braids 118560)) "CT braid coverage")
-    (let archive-traced (crypto-replays s t "@/ct_verify_archive_trace.blade"))
-    (let badge-traced (crypto-replays s t "@/ct_verify_badge_trace.blade"))
+    (let archive-traced (replay-report t (ref replays) "archive"))
+    (let badge-traced (replay-report t (ref replays) "badge"))
     (need
       (and (== archive-traced 234) (== badge-traced 2) (== t.verified 20328))
       "CT archive and badge replays")
@@ -1101,11 +1149,12 @@
         (== t.refused 14922)
         (== t.route-count RouteCount)
         (== rings 145920)) "CT ring coverage")
-    (let parcel-traced (crypto-replays s t "@/ct_verify_parcel_trace.blade"))
-    (let duet-traced (crypto-replays s t "@/ct_verify_duet_trace.blade"))
+    (let parcel-traced (replay-report t (ref replays) "parcel"))
+    (let duet-traced (replay-report t (ref replays) "duet"))
     (need
       (and (== parcel-traced 234) (== duet-traced 2) (== t.verified 29936))
       "CT parcel and duet replays")
+    (need (== (len replays.data) 0) "unexpected second replay report")
     (metric "ct_verified_images=" t.verified)
     (metric " ct_rejected_images=" t.rejected)
     (metric " crypto_modules=" t.modules)
