@@ -199,6 +199,33 @@ static void intersections(clause *f) {
     }
 }
 
+/* Two triples share exactly one variable, in different literal slots.
+   Their other four bits remain independent. Pin the distant bit at the
+   end of the occurrence table and check both complete assignments. */
+static void shared_bit(clause *f) {
+    for (int a = 0; a < 8; ++a) {
+        for (int b = 0; b < 8; ++b) {
+            int n = 0;
+            for (int mask = 0; mask < 8; ++mask) {
+                if (mask != a) f[n++] = forbid(mask, 2);
+                if (mask != b) {
+                    clause c = forbid(mask, variables - 1);
+                    c.lit[0] += 2; /* x0 becomes x1 */
+                    c.lit[1] += 4; /* x1 becomes x3 */
+                    f[n++] = c;
+                }
+            }
+            int possible = ((a >> 1) & 1) == (b & 1);
+            exercise(f, n, possible);
+            if (possible) {
+                const int *v = states[0].value;
+                check(v[0] + 2 * v[1] + 4 * v[2] == a, "first triple");
+                check(v[1] + 2 * v[3] + 4 * v[variables - 1] == b, "second triple");
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -244,5 +271,6 @@ int main(int argc, char **argv) {
     overlap(f);
     triple(f);
     intersections(f);
+    shared_bit(f);
     finish_cases();
 }

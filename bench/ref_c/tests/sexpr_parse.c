@@ -234,5 +234,24 @@ int main(int argc, char **argv) {
             if (i) check(ast[depth - i + 1].next == atom, "closing sibling");
         }
     }
+    /* Place an empty list before each nested list and a string after
+       it. Check both sibling links as each child list returns. */
+    for (unsigned depth = 1; depth <= 16; ++depth) {
+        size_t start = size - 6 * depth + 2;
+        memset(source + size - 1024, '\n', 1024);
+        for (unsigned i = 0; i < depth; ++i) {
+            if (i + 1 < depth) memcpy(source + start + 3 * i, "(()", 3);
+            else source[start + 3 * i] = '(';
+            memcpy(source + size - 3 * (i + 1), "\"\")", 3);
+        }
+        exercise(1024);
+        check(used == 3 * depth - 1, "mixed children count");
+        for (unsigned i = 0; i + 1 < depth; ++i) {
+            unsigned empty = 2 * i + 2, last = used - i;
+            check(!ast[empty].first && ast[empty].next == empty + 1, "empty before list");
+            check(ast[empty + 1].next == last && !ast[last].next, "string after list");
+            check(ast[last].end + 1 == ast[empty - 1].end, "string before close");
+        }
+    }
     finish_cases();
 }

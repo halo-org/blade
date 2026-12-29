@@ -21,8 +21,8 @@ int main(int argc, char **argv) {
     begin_cases(argc, argv);
     vector("", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     vector("abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-    vector("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
-           "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    const char two_blocks[] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    vector(two_blocks, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
 
     /* Known answers for runs of 'a', checked independently with hashlib.
        Exercise both sides of the length-field and block boundaries. */
@@ -128,6 +128,14 @@ int main(int argc, char **argv) {
             msg[n - 1] = (uint8_t)last;
             message(msg, n);
         }
+    }
+    /* Pass the short and two-block known-answer inputs through both
+       adapters at every alignment, not just the standalone C checks. */
+    for (unsigned offset = 0; offset < 64; ++offset) {
+        memcpy(input + offset, "abc", 3);
+        message(input + offset, 3);
+        memcpy(input + offset, two_blocks, sizeof two_blocks - 1);
+        message(input + offset, sizeof two_blocks - 1);
     }
     finish_cases();
 }

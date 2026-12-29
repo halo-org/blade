@@ -156,5 +156,19 @@ int main(int argc, char **argv) {
         a[last] = -sign * FLT_MAX;
         exercise(0);
     }
+    /* In one lane both half-ulp terms round away. Move them together
+       to the adjacent lane and they combine before the final fold. */
+    a[lanes - 1] = a[middle + lanes - 1] = a[count - 1] = 0;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        a[15] = (float)sign;
+        b[15] = 1;
+        for (int lane = 15; lane <= 16; ++lane) {
+            int center = middle + lane, last = count - lanes + lane;
+            a[center] = a[last] = sign * 0x1p-24f;
+            b[center] = b[last] = 1;
+            exercise(sign * (lane == 15 ? 1.0f : 1 + 0x1p-23f));
+            a[center] = a[last] = 0;
+        }
+    }
     finish_cases();
 }
