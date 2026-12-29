@@ -1,0 +1,112 @@
+::ct_verify_mux.blade
+(module RingMux
+  (export Node advance pulse)
+  (import Ct)
+
+  (struct Node (open-record)
+    (head u64)
+    (tail u64))
+
+  (fn advance ((carry u64) (a u64) (b u64) (index u64)) u64
+    (ct)
+    (bounds (stack 512) (steps 2048))
+
+    (let swap (& (^ a carry) 1))
+    (let x (ct_select_u64 swap a b))
+    (let y (ct_select_u64 swap b a))
+    (let next (+ (* 3 carry) (^ x (* 5 y)) index))
+    (return (| (<< next 12) (+ y (* 11 x)))))
+
+  (fn pulse ((tag u64) (x u64) (y u64)) u64
+    (ct)
+    (bounds (stack 512) (steps 2048))
+
+    (let bit (& (>> tag 1) 1))
+    (let delta (& (* bit 0xffffffffffffffff) (^ x y)))
+    (let a (^ x delta))
+    (let b (^ y delta))
+    (return (ct_select_u64 (& tag 1) (+ a (* b 7)) (^ (* a 3) b 43)))))
+::ct_verify_rings.blade
+(module RingCarrier
+  (export route)
+  (import RingMux LabelGate Ct)
+
+  (fn extract ((data (slice u8)) (ring (slice Node))) u64
+    (ct)
+    (uses (read data ring))
+    (bounds (stack 4096) (steps 1000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64) (!= (len ring) 24)) (return 0))
+    (let mid (>> n 1))
+    (return (u64 (at data mid))))
+
+  (fn route ((data (slice u8)) (rows (slice Node))) u64
+    (ct)
+    (uses (read data rows))
+    (bounds (stack 8192) (steps 2500000))
+
+    (let width (len data))
+    (when (or (== width 0) (!= (len rows) 25)) (return 0))
+    (let ring (window rows 1 24))
+    (let raw (+ (extract data ring) (* 13 (u64 (at data 0)))))
+    (let value raw)
+    (return (consume value width data))))
+::ct_verify_feed.blade
+(module RingFeed
+  (export main)
+  (import RingMux RingCarrier)
+
+  (fn sum ((data (slice u8))) u64
+    (ct)
+    (uses (read data))
+    (bounds (stack 256) (steps 4096))
+
+    (let n (len data))
+    (when (> n 64) (return 0))
+    (let (mut total) (type u64 0))
+    (for i 0 n
+      (set! total (+ total (u64 (at data i)))))
+
+    (return total))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 32768) (steps 4000000))
+
+    (when (!= (argc) 2) (return 0))
+    (let data (argv 1))
+    (let n (len data))
+    (when (or (== n 0) (> n 64)) (return 1))
+    (let (mut result) (type (array u8 2)))
+    (set! (at result 0) (u8 (sum data)))
+    (let last (- n 1))
+    (let (mut lanes) (type (array Node 6)))
+    (let (mut carry) (type u64 (+ 41 (at data last))))
+    (for i 0 6
+      (let offset (/ (* i last) 9))
+      (let a (u64 (at data offset)))
+      (let b (u64 (at data (- last offset))))
+      (let step (advance carry a b i))
+      (set! carry (>> step 12))
+      (set! (at lanes i) (Node carry (& step 4095))))
+
+    (let (mut rows) (type (array Node 32)))
+    (let start (+ 2 (% n 4)))
+    (for i 0 6
+      (let pos (% (+ n i) 6))
+      (let self (at lanes pos))
+      (let next (at lanes (% (+ pos 1) 6)))
+      (let x (pulse self.head self.tail next.head))
+      (let y (pulse x next.tail self.head))
+      (set! (at rows (+ start i)) self)
+      (set! (at rows (+ start 6 i)) (Node x y)))
+
+    (for i 0 12
+      (let cell (at rows (+ start i)))
+      (set! (at rows (+ start 12 i)) (Node cell.tail cell.head)))
+
+    (let outer (window rows 1 30))
+    (let view (window outer (- start 2) 25))
+    (set! (at result 1) (u8 (route data view)))
+    (return (u64 (!= (write 1 result) 2)))))
