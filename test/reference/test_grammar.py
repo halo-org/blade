@@ -969,6 +969,52 @@ def proof_forms():
             yield from marked_forms(site, leaves)
 
 
+def declaration_forms():
+    # A completed alias and a constant initializer both return to the
+    # declaration list. Check the first declaration after axioms, a
+    # sibling among declarations, and the last one before module close.
+    sites = tuple(module(site) for site in (
+        'FOCUS', '(axiom init true) FOCUS (const last T 1)',
+        '(axiom a true) (axiom b false) FOCUS', '(checked-slices) FOCUS',
+        '(type Prev U) FOCUS (type Next V)', '(const start T 0) FOCUS (fn stop () T x)',
+        '(struct Cell (value T)) FOCUS (enum Flag u8 (Off 0) (On 1))',
+        '(effect Clock (op now () u64)) FOCUS (effect Device (op read () U))'))
+    for ty in nested_forms('(mut-ref io.State)', ('(slice FOCUS)', '(array FOCUS 11)')):
+        leaves = (f'(type Alias {ty}~)', f'(type Table (array {ty} 32)~)',
+                  f'(type Input (slice {ty})~)', f'(type Output (mut-slice {ty})~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+    for value in nested_forms('(init 7)', ('(next FOCUS)', '(if ready FOCUS 0)')):
+        leaves = (f'(const first T {value}~)', f'(const second T (comptime {value})~)',
+                  f'(const view (ref T) (ref {value})~)',
+                  f'(const limit u64 (comptime (len {value}))~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
+def decreases_forms():
+    # DECREASES is a proof step and a loop clause. After its sole
+    # operand, a proof may close or resume with another step, but the
+    # loop still requires a body. Include nested loops of both kinds.
+    sites = (function(slots='(proof FOCUS)'),
+             function(slots='(proof (by init) FOCUS (show true))'),
+             function('(fn count (x) (proof FOCUS (assert true)) x) n'),
+             function('(apply (fn ((t T)) (proof (show true) FOCUS) t) n)'),
+             function('(for i 0 n FOCUS (use i)) n'),
+             function('(for i 0 n (invariant ready) FOCUS (assert ready) (use i)) n'),
+             function('(while ready FOCUS (advance)) n'),
+             function('(while ready (invariant true) FOCUS (advance) (check)) n'),
+             function('(for i 0 n (while active FOCUS (step i))) n'),
+             function('(while active (for j i n FOCUS (step j))) n'),
+             function('(match v (case A (while ready FOCUS x)) (case B n))'),
+             function('(handle n (with E (op get () T (for i 0 n FOCUS x) n)))'))
+    for value in nested_forms('(size rest)', ('(dec FOCUS)', '(min n FOCUS)')):
+        leaves = (f'(decreases {value}~)', f'(decreases (- n {value})~)',
+                  f'(decreases (if ready {value} 0)~)', f'(decreases (at ranks {value})~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -979,7 +1025,8 @@ def recovery_boundaries(cli, grammars):
                                      operand_forms(), reference_forms(), optional_forms(),
                                      arm_forms(), member_forms(), layout_forms(),
                                      parameter_forms(), contract_forms(), need_forms(),
-                                     operation_forms(), proof_forms()):
+                                     operation_forms(), proof_forms(),
+                                     declaration_forms(), decreases_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1032,7 +1079,7 @@ def recovery_boundaries(cli, grammars):
                 accepted += 1
     assert accepted == (384 + 256 + 32 + 256 + 256 + 64 + 256 + 128 + 320 + 256
                         + 384 + 320 + 352 + 448 + 432 + 432 + 384 + 384 + 512 + 384
-                        + 384 + 256 + 320 + 256 + 256 + 384)
+                        + 384 + 256 + 320 + 256 + 256 + 384 + 256 + 256 + 384)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
