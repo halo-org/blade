@@ -290,6 +290,37 @@ static void ring(clause *f) {
     }
 }
 
+/* Two Boolean functions share their input pair and write separate
+   results. Check whether the results can agree or differ, then verify
+   the chosen pair in both truth tables. */
+static void tables(clause *f) {
+    for (int a = 0; a < 16; ++a) {
+        for (int b = 0; b < 16; ++b) {
+            for (int differ = 0; differ < 2; ++differ) {
+                int n = 0;
+                for (int pair = 0; pair < 4; ++pair) {
+                    f[n++] = forbid(pair + 4 * (1 - ((a >> pair) & 1)), 2);
+                    f[n++] = forbid(pair + 4 * (1 - ((b >> pair) & 1)), variables - 1);
+                }
+                for (int result = 0; result < 2; ++result) {
+                    for (int guard = 0; guard < 2; ++guard)
+                        f[n++] = (clause){{4 + result, 2 * (variables - 1) + 1 - (result ^ differ),
+                                         guard}};
+                }
+                int possible = differ ? a != b : (a ^ b) != 15;
+                exercise(f, n, possible);
+                if (possible) {
+                    const int *v = states[0].value;
+                    int pair = v[0] + 2 * v[1];
+                    check(v[2] == ((a >> pair) & 1), "first table result");
+                    check(v[variables - 1] == ((b >> pair) & 1), "second table result");
+                    check((v[2] ^ v[variables - 1]) == differ, "table relation");
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -338,5 +369,6 @@ int main(int argc, char **argv) {
     shared_bit(f);
     triangle(f);
     ring(f);
+    tables(f);
     finish_cases();
 }

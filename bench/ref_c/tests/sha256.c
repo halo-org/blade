@@ -155,5 +155,13 @@ int main(int argc, char **argv) {
         }
         for (unsigned tail = 0; tail < 64; ++tail) message(msg, 192 + tail);
     }
+    /* Deliver identical ASCII messages at all offsets. Exercise both
+       sides of the padding and block boundaries after four full blocks. */
+    const unsigned lengths4[] = {311, 312, 313, 319, 320, 321};
+    for (unsigned offset = 0; offset < 64; ++offset) {
+        for (unsigned i = 0; i < 321; ++i) input[offset + i] = 'a' + i % 26;
+        for (unsigned j = 0; j < sizeof lengths4 / sizeof *lengths4; ++j)
+            message(input + offset, lengths4[j]);
+    }
     finish_cases();
 }

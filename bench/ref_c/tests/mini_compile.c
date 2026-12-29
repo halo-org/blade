@@ -311,6 +311,24 @@ static void replace_product(uint32_t x, uint32_t y, uint32_t z) {
     returns((z ^ product) * (y - product) + z, lines / 10);
 }
 
+/* Reconstruct the negation of the first input in the second register.
+   The return uses both the sum before cancellation and its residue. */
+static void recover(uint32_t x, uint32_t y, uint32_t z) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 8; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 1 + i / 7 % 6) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmov r%u %u\nadd r%u r%u\n"
+                         "xor r0 r%u\nsub r%u r%u\nmul r0 r%u\nret\n",
+                         z, a, x, b, y, a, b, a, b, a, b);
+        check(n > 0 && (size_t)n < sizeof source - pos, "recovery IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + 3 * 3 + 4 + 1;
+    }
+    exercise(want);
+    returns((z ^ ((uint64_t)x + y)) * (0 - (uint64_t)x), lines / 8);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -407,5 +425,9 @@ int main(int argc, char **argv) {
     replace_product(UINT32_MAX, 1, 0);
     replace_product(UINT32_MAX, UINT32_MAX, UINT32_MAX);
     replace_product(65537, UINT32_C(1) << 31, INT32_MAX);
+    recover(0, 1, 0);
+    recover(UINT32_MAX, UINT32_MAX, 1);
+    recover(65537, UINT32_C(1) << 31, UINT32_MAX);
+    recover(UINT32_C(1) << 31, 3, INT32_MAX);
     finish_cases();
 }

@@ -167,5 +167,17 @@ int main(int argc, char **argv) {
             data[i + 1] = (uint64_t)INT64_MAX + ((word >> i) & 1);
         compare_range(17);
     }
+    /* At width 22 both implementations partition. Each left-hand key
+       has an unequal partner at its mirrored position, but all pairs
+       share just three values with identical low halves. */
+    const uint64_t high[] = {0, (uint64_t)INT32_MAX << 32, UINT64_C(1) << 63};
+    for (unsigned word = 0; word < 177147; ++word) {
+        unsigned digits = word;
+        for (unsigned i = 0; i < 11; ++i, digits /= 3) {
+            data[i + 1] = high[digits % 3] | 1;
+            data[22 - i] = high[(digits + 1) % 3] | 1;
+        }
+        compare_range(22);
+    }
     finish_cases();
 }
