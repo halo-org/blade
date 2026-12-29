@@ -1091,8 +1091,12 @@ def cold_seed_layouts(tmp, root, images, env):
     seed.mkdir(parents=True)
     driver = work / 'bootstrap.sh'
     shutil.copy(ROOT / 'bootstrap.sh', driver)
-    for name in ('src', 'lisp', 'boot'):
+    for name in ('src', 'boot'):
         (work / name).symlink_to(ROOT / name)
+    lisp = work / 'lisp' / 'lisp0.asm'
+    lisp.parent.mkdir()
+    original = (ROOT / 'lisp/lisp0.asm').read_bytes()
+    lisp.write_bytes(original)
     sources = {}
     for name in ('hex0', 'asm0'):
         marker = '#' if name == 'hex0' else ';'
@@ -1121,6 +1125,30 @@ def cold_seed_layouts(tmp, root, images, env):
             assert not (out / following).exists() or not (out / following).read_bytes()
             rejected += 1
         path.write_bytes(sources[name])
+    # Put the final seed nibble at the beginning of the third hex0 read.
+    # A comment holds it pending across the entire intervening block.
+    # Give asm0 exactly its input limit without assuming a Lisp0 size.
+    encoded = read_exe(root / 'asm0').hex().encode()
+    digits = encoded[:-1] + b'#'
+    boundary = (len(digits) // 16384 + 2) * 16384
+    padded = digits.ljust(boundary - 1, b'F') + b'\n' + encoded[-1:]
+    (seed / 'asm0.hex').write_bytes(padded)
+    full = original + b'\n#'
+    assert len(full) < 2**20
+    full = full.ljust(2**20, b'x')
+    lisp.write_bytes(full)
+    out = work / 'full read'
+    run(driver, out, env=env)
+    for name in ('hex0', 'asm0', 'lisp0', *images):
+        assert read_exe(out / name) == read_exe(root / name), name
+
+    # Even an extra ignored byte must fail before writing a Lisp image.
+    lisp.write_bytes(full + b'x')
+    out = work / 'overlong read'
+    assert not checked(driver, out, env=env, status=1).stdout
+    assert read_exe(out / 'asm0') == read_exe(root / 'asm0')
+    assert not (out / 'lisp0').read_bytes() and not (out / 'blade0').exists()
+    rejected += 1
     print(f'cold_seed_rejections={rejected}')
 
 
