@@ -42,11 +42,40 @@ def report(name, text):
     pairs = re.findall(r'\b(\w+)=(-?\d+(?:\.\d+)?)(?=\s|$)', text)
     metrics = {k: float(v) if '.' in v else int(v) for k, v in pairs}
     if name == 'ref_c':
-        checks = re.findall(r'^(\w+)\.c: ok ([\da-f]{16})$', text, re.M)
-        expected = sorted(f.stem for f in (REF / 'tests').glob('*.c'))
-        if len(expected) < 8 or sorted(k for k, _ in checks) != expected:
-            raise ValueError(f'incomplete or duplicate reference checksums: {checks}')
-        return {'metrics': metrics, 'checksums': dict(checks)}
+        import os
+
+        names = {f.stem for f in (REF / 'tests').glob('*.c')}
+        compilers = [os.environ['CC']] if os.environ.get('CC') else ['gcc', 'clang']
+        mode = os.environ.get('SANITIZE') or 'both'
+        tiers = ['0', '1'] if mode == 'both' else [mode]
+        lines = iter(text.splitlines())
+        reference = None
+        for compiler in compilers:
+            for tier in tiers:
+                header = next(lines, '')
+                tool, option, flags = header.partition(' -O3')
+                if (tool != compiler or not option or
+                        ('-fsanitize=address,undefined' in flags.split()) != (tier == '1')):
+                    raise ValueError(f'unexpected reference toolchain: {header}')
+                checks = {}
+                for _ in names:
+                    line = next(lines, '')
+                    row = re.fullmatch(r'  (\w+): ([1-9]\d*) cases, ok ([0-9a-f]{16})', line)
+                    if not row or row[1] not in names or row[1] in checks:
+                        raise ValueError(f'invalid or duplicate reference row: {line}')
+                    checks[row[1]] = int(row[2]), row[3]
+                summary = next(lines, '')
+                count = sum(n for n, _ in checks.values())
+                if (len(checks) < 8 or count != metrics.get('differential_cases') or
+                        metrics.get('malformed', 0) <= 0 or
+                        summary != f"differential_cases={count} malformed={metrics['malformed']}"):
+                    raise ValueError(f'inconsistent reference totals: {summary}')
+                if reference is not None and checks != reference:
+                    raise ValueError(f'inconsistent reference counts or checksums: {header}')
+                reference = checks
+        if next(lines, None) is not None:
+            raise ValueError('unexpected trailing reference output')
+        return {'metrics': metrics, 'checksums': {k: v for k, (_, v) in reference.items()}}
     # A successful command with a missing or truncated report is not a pass.
     if not metrics or (name == 'grammar' and metrics.get('LL1_conflicts') != 0):
         raise ValueError(f'missing or invalid {name} metrics')
