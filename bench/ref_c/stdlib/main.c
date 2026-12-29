@@ -249,5 +249,7 @@ int main(void) {
     bench_splitcrc();
     bench_segments();
     bench_intersect();
+    bench_overlays();
+    bench_ballots();
     return fflush(stdout) != 0;
 }
