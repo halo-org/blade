@@ -365,6 +365,24 @@ static void cross_term(uint32_t x, uint32_t y) {
     returns(UINT64_C(2) * x * y, lines / 10);
 }
 
+/* Reuse the common factor as a destination only after the first
+   product reads it. The third input stays live across both products. */
+static void distribute(uint32_t x, uint32_t y, uint32_t z) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 8; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 1 + i / 7 % 6) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmov r%u %u\nmul r0 r%u\n"
+                         "mul r%u r%u\nadd r0 r%u\nsub r0 r%u\nret\n",
+                         x, a, y, b, z, a, a, b, a, b);
+        check(n > 0 && (size_t)n < sizeof source - pos, "distributed IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + 2 * 4 + 2 * 3 + 1;
+    }
+    exercise(want);
+    returns(((uint64_t)x + z) * y - z, lines / 8);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -473,5 +491,9 @@ int main(int argc, char **argv) {
     cross_term(UINT32_MAX, 65537);
     cross_term(INT32_MAX, UINT32_C(1) << 31);
     cross_term(UINT32_MAX, UINT32_MAX);
+    distribute(0, 1, UINT32_MAX);
+    distribute(UINT32_MAX, 0, 1);
+    distribute(INT32_MAX, UINT32_C(1) << 31, 65537);
+    distribute(UINT32_MAX, UINT32_MAX, UINT32_MAX);
     finish_cases();
 }

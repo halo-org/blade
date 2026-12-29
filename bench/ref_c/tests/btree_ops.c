@@ -368,6 +368,29 @@ static void migrate(unsigned n, int descending) {
     finish_trace();
 }
 
+/* Grow two bands from opposite ends of the key space. Drain them
+   in lockstep, both ascending or both descending, so each operation
+   pairs an outer edge of one band with the inner edge of the other. */
+static void extremes(unsigned n, int descending) {
+    words = used = 0;
+    root = alloc_node();
+    for (unsigned i = 0; i < n; ++i) {
+        command(add, i + 1, 0);
+        command(add, UINT32_MAX - i, 0);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT64_C(1) << 32, 1, &height) == 2 * n, "two bands");
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned j = descending ? n - 1 - i : i;
+        uint32_t low = j + 1, high = UINT32_MAX - (n - 1 - j);
+        command(drop, low, low);
+        command(probe, high, high);
+        command(drop, high, high);
+        command(probe, low, 0);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -428,6 +451,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         migrate(domains[i], 0);
         migrate(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        extremes(domains[i], 0);
+        extremes(domains[i], 1);
     }
     finish_cases();
 }

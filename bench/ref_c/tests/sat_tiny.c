@@ -381,6 +381,38 @@ static void feedback(clause *f) {
     }
 }
 
+/* Read two tables in opposite input orders. Constrain the parity of
+   both outputs and the first input, so a witness must satisfy all three
+   relations at once. The second output uses the last variable slot. */
+static void parity(clause *f) {
+    for (int a = 0; a < 16; ++a) {
+        for (int b = 0; b < 16; ++b) {
+            for (int want = 0; want < 2; ++want) {
+                int n = 0, possible = 0;
+                for (int pair = 0; pair < 4; ++pair) {
+                    int x = pair & 1, y = pair >> 1;
+                    int first = (a >> pair) & 1;
+                    int second = (b >> (y + 2 * x)) & 1;
+                    if ((x ^ first ^ second) == want) possible = 1;
+                    f[n++] = forbid(pair + 4 * (1 - first), 2);
+                    f[n++] = forbid(pair + 4 * (1 - second), variables - 1);
+                    /* Here the pair denotes x and the first output. */
+                    clause c = forbid(pair + 4 * (1 - (want ^ x ^ y)), variables - 1);
+                    c.lit[1] += 2;
+                    f[n++] = c;
+                }
+                exercise(f, n, possible);
+                if (possible) {
+                    const int *v = states[0].value;
+                    check(v[2] == ((a >> (v[0] + 2 * v[1])) & 1), "forward table");
+                    check(v[variables - 1] == ((b >> (v[1] + 2 * v[0])) & 1), "reverse table");
+                    check((v[0] ^ v[2] ^ v[variables - 1]) == want, "output parity");
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -432,5 +464,6 @@ int main(int argc, char **argv) {
     tables(f);
     compose(f);
     feedback(f);
+    parity(f);
     finish_cases();
 }
