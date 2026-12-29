@@ -204,22 +204,23 @@
       (if (symbol? (car xs))
         (if (assq (car xs) '((linux) (stdin) (stdout) (argv))) nil (no-effects (car xs))) nil)
       (capabilities (cdr xs))))))
-(define implementation (lambda (xs)
+; Carry the clause head in a spare slot while walking to the body.
+(define implementation (lambda (xs k)
   (if (null? xs) (error "missing implementation")
-    (clause xs (if (pair? (car xs)) (car (car xs)) (car xs))))))
-(define clause (lambda (xs k)
-  (if (= k 'bounds) (implementation (cdr xs))
-    (if (= k 'uses)
-      (begin (capabilities (cdr (car xs))) (implementation (cdr xs)))
-      (if (assq k '((ct) (intrinsic) (stack-fuel) (spec) (proof))) (implementation (cdr xs))
-        (if (= k 'meta) (error "unexpected meta") xs))))))
+    (begin
+      (set! k (if (pair? (car xs)) (car (car xs)) (car xs)))
+      (if (assq k '((bounds) (ct) (intrinsic) (stack-fuel) (spec) (proof)))
+        (implementation (cdr xs) #f)
+        (if (= k 'uses)
+          (begin (capabilities (cdr (car xs))) (implementation (cdr xs) #f))
+          (if (= k 'meta) (error "unexpected meta") xs)))))))
 ; Discard ghost clauses as each module arrives. This keeps them out of
 ; the live set if the reader collects before processing a later file.
 (define prepare-decl (lambda (d)
   (if (= (car d) 'fn)
     (begin
       (if (= (head (third d)) 'generic) (fail "generic declarations require Direct" (second d)) nil)
-      (set! d (cdr (cdr (cdr d)))) (set-cdr! d (implementation (cdr d))))
+      (set! d (cdr (cdr (cdr d)))) (set-cdr! d (implementation (cdr d) #f)))
     (prepare-other d (car d)))))
 (define prepare-other (lambda (d k)
   (if (if (= k 'struct) (= (head (third d)) 'open-record) #f)
@@ -755,9 +756,10 @@
     (if (= (car x) 'at) (indexed-place x #f) (fail "not assignable" x)))))
 ; Pass window operands as arguments instead of capturing the caller's
 ; locals in nested let frames. Preserve the order of emitted operations.
-(define view-result (lambda (base elem result)
-  (if (= (head base) 'slice) (pair 'slice elem) result)))
-(define view-type (lambda (base elem) (view-result base elem (descriptor elem))))
+; Descriptor constructs a fresh type. A read-only view can reuse it.
+(define view-type (lambda (base elem)
+  (set! elem (descriptor elem))
+  (if (= (head base) 'slice) (set-car! elem 'slice) nil) elem))
 (define window-code (lambda (xs base elem)
   (spilled-as 'u64 (car xs)) (byte 0x50) (spilled-as 'u64 (car (cdr xs)))
   ; mov rdx,rax; pop rcx; pop rax; pop rsi; sub rsi,rcx
@@ -814,11 +816,10 @@
       (if (if (cdr hits) (bytes-eq? s (car (cdr hits))) #f) (cdr (cdr hits))
         (new-string s key (car hits) (+ 17 (length s)))))
     (new-string s key #f (+ 17 (length s))))))
-(define string-key (lambda (s n)
-  (if (= n 0) 0 (% (+ (* n 131) (+ (bytes-ref s 0) (* 7 (bytes-ref s (- n 1))))) 8192))))
-(define string-slot (lambda (s key) (intern-string s key (vector-ref strings key))))
-(define string-address (lambda (s) (string-slot s (string-key s (length s)))))
-(define string-value (lambda (s) (literal (string-address s)) '(slice u8)))
+(define string-address (lambda (s n)
+  (set! n (if (= n 0) 0 (% (+ (* n 131) (+ (bytes-ref s 0) (* 7 (bytes-ref s (- n 1))))) 8192)))
+  (intern-string s n (vector-ref strings n))))
+(define string-value (lambda (s) (literal (string-address s (length s))) '(slice u8)))
 (define write-value (lambda (t x) (byte 0x50) (spilled-as t x) (store t)))
 (define fill-array (lambda (xs elem at left)
   (if (null? xs) nil
@@ -946,13 +947,19 @@
   (if (assq t unions) 'enum
     (begin (set! t (cdr (cdr t))) ; tag type followed by variants
       (tag-int (car t) (car (lookup (car (cdr (cdr m))) (cdr t))))))))
-(define classify (lambda (m)
-  (if (enum-name (find-name (car (cdr m)))) (tag-operand m (canonical (car (cdr m)))) 'field)))
+; Reuse the enum binding instead of resolving the name twice. A
+; primitive type of the same name still takes precedence in canonical.
+(define classify (lambda (m item)
+  (if (enum-name item)
+    (tag-operand m
+      (if (if (assq (car (cdr m)) widths) #t (= (car (cdr m)) 'bytes))
+        (canonical (car (cdr m))) (cdr item)))
+    'field)))
 (define projection (lambda (m t emit b)
   ; A local can shadow the enum even on a cache hit.
   (if b (if emit #f (field m (if t t #t) b))
     (begin
-      (if (car m) nil (set-car! m (classify m)))
+      (if (car m) nil (set-car! m (classify m (find-name (car (cdr m))))))
       (if emit (if (pair? (car m)) (emit (car (car m)) (cdr (car m))) #f)
         (if (= (car m) 'field) (field m (if t t #t) #f)
           (if (if t (if (pair? (car m)) (not (aggregate t)) #f) #f)
@@ -1152,7 +1159,7 @@
                     (assq t '((u64) (u8) (u16) (u32) (i8) (i16) (i32) (i64) (linux) (literal))))
                 (named-value x #f push-small (vector-ref splits (symbol-slot x))) #f))
             (if (if (bytes? x) (if (pair? t) (assq (car t) slices) #f) #f)
-              (begin (push-int (string-address x)) #t) #f))))
+              (begin (push-int (string-address x (length x))) #t) #f))))
     nil (begin (spilled-as t x) (byte 0x50)))))
 ; Use b for the current local binding without allocating a let frame.
 (define push-args (lambda (params xs b)
