@@ -1095,12 +1095,12 @@ static unsigned indexed_branches(uint64_t base)
     memset(data, 0x6b, sizeof data);
     unsigned tested = 0, taken[16] = {0};
     for (unsigned i = 0; i < BRANCH_CASES; ++i) {
-        IndexedBranch b;
+        IndexedCase b;
         encode_branch(&b, i);
         Sequence seq = {.n = b.size};
         memcpy(seq.code, b.code, b.size);
         seq.expected[0] = CMP + 1;
-        seq.expected[b.jump] = JCC + 1;
+        seq.expected[b.next] = JCC + 1;
         seq.expected[b.move] = MOV + 1;
         initial.gpr[b.reg] = base + 1024;
         initial.gpr[b.index] = 29;
@@ -1124,6 +1124,53 @@ static unsigned indexed_branches(uint64_t base)
                 actual.gpr[R15] != (skip ? initial.gpr[R15] : FALLTHROUGH))
                 fail(tested, &seq, "indexed branch");
             taken[b.cc] += skip;
+            ++tested;
+        }
+    }
+    for (unsigned cc = 0; cc < LENGTH(taken); ++cc)
+        if (!taken[cc] || taken[cc] == tested / 16) abort();
+    return tested;
+}
+
+/* Choose the unadjusted result rather than an arbitrary input. Toggling
+   CF then takes the same memory word across a known boundary. Check both
+   the bytes changed by ADC/SBB and the flag byte written by SETcc. */
+static unsigned indexed_carries(uint64_t base)
+{
+    uint8_t data[PAGE], want[PAGE];
+    memset(data, 0xa5, PAGE);
+    unsigned tested = 0, taken[16] = {0};
+    for (unsigned i = 0; i < CARRY_CASES; ++i) {
+        IndexedCase b;
+        encode_carry(&b, i);
+        unsigned sub = i & 1;
+        Sequence seq = {.n = b.size};
+        memcpy(seq.code, b.code, b.size);
+        seq.expected[0] = (sub ? SBB : ADC) + 1;
+        seq.expected[b.next] = SETCC + 1;
+        initial.gpr[b.reg] = base + 512;
+        initial.gpr[b.index] = 31;
+        unsigned off = 512 + 31 * b.scale + b.disp;
+        uint64_t sign = UINT64_C(1) << (b.width - 1), mask = sign + (sign - 1);
+        uint64_t edges[] = {0, 1, 15, 16, sign-1, sign, sign+1, mask};
+        uint64_t edge = edges[b.edge], rhs = (uint64_t)b.imm & mask;
+        uint64_t lhs = (sub ? edge + rhs : edge - rhs) & mask;
+        memcpy(data + off, &lhs, b.width / 8);
+        memcpy(want, data, PAGE);
+        for (unsigned in = 0; in < 2; ++in) {
+            initial.rflags = 0x202 | (in ? STATUS : 0);
+            uint64_t z = (sub ? edge - in : edge + in) & mask;
+            unsigned cf = sub ? lhs < rhs || (in && lhs == rhs)
+                              : lhs > mask - rhs || (in && lhs == mask - rhs);
+            unsigned of = !!((lhs ^ z) & (sub ? lhs ^ rhs : ~(lhs ^ rhs)) & sign);
+            unsigned sf = !!(z & sign), zf = !z, even = 1;
+            for (unsigned bit = 0; bit < 8; ++bit) even ^= (z >> bit) & 1;
+            unsigned cond[] = {of,cf,zf,cf | zf,sf,even,sf ^ of,(sf ^ of) | zf};
+            memcpy(want + off, &z, b.width / 8);
+            want[off + FLAG_SLOT] = cond[b.cc / 2] ^ (b.cc & 1);
+            if (!check(0, &seq, data) || memcmp(arena, want, PAGE))
+                fail(tested, &seq, "indexed carry");
+            taken[b.cc] += want[off + FLAG_SLOT];
             ++tested;
         }
     }
@@ -1178,6 +1225,10 @@ static void differential(unsigned count)
     if (extended != 327680) abort();
     unsigned branches = indexed_branches(base);
     if (branches != 2 * BRANCH_CASES) abort();
+    unsigned updates = indexed_carries(base);
+    if (updates != 2 * CARRY_CASES) abort();
+    extended += updates;
+    printf("indexed_carries=%u\n", updates);
     printf("indexed_branches=%u extended_sequences=%u total_sequences=%u\n",
            branches, extended + branches, passed + extended + branches);
     printf("indexed_selects=%u\n", selects);
