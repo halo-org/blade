@@ -3,6 +3,49 @@
   (import Process NativeTest Diag Normalize Arena Lex Parse Check Mir Vcgen Solver
     Kernel Opt X64 Elf64 TVal)
 
+  (fn field32 ((bytes (slice u8)) (offset u64)) u64
+    (uses (read bytes))
+    (bounds (stack 128) (steps 1024))
+
+    (assert (<= (+ offset 4) (len bytes)))
+    (let (mut value) (type u64 0))
+    (for i 0 4
+      (set! value (+ (* 256 value) (at bytes (- (+ offset 3) i)))))
+
+    (return value))
+
+  (fn records ((fs (slice Proc)) (image-size u64) (data (slice u8))) unit
+    (uses (read fs data))
+    (bounds (stack 1024) (steps 1099511627776))
+
+    (let (mut pos) (+ 16 image-size))
+    (for i 0 (len fs)
+      (let f (ref (at fs i)))
+      (assert (== (field32 data pos) f.node))
+      (assert (== (field32 data (+ pos 4)) f.obligations))
+      (let base (field32 data (+ pos 8)))
+      (set! pos (+ pos 12))
+      (if f.live
+        (body
+          (assert (== base f.base))
+          (assert (== (field32 data pos) f.tail))
+          (let rows (field32 data (+ pos 4)))
+          (assert (== (+ rows 1) f.end))
+          (set! pos (+ pos 8))
+          (for j 0 rows
+            (let offset (+ pos (* j 12)))
+            (let step (ref (at f.plan (+ 1 j))))
+            (assert (== (field32 data offset) step.pc))
+            (assert (== (field32 data (+ offset 4)) step.root))
+            (assert (== (field32 data (+ offset 8)) step.loc)))
+
+          (set! pos (+ pos (* rows 12))))
+        (body
+          (assert (== base 0)))))
+
+    (assert (== pos (len data)))
+    (return unit))
+
   (fn backend
     ((fs (mut-slice Proc))
       (entry u64)
@@ -27,6 +70,20 @@
       (assert (== (at cert.data (+ 4 i)) (u8 (>> o.used shift))))
       (assert (== (at cert.data (+ 8 i)) (u8 (>> (at fs entry node) shift))))
       (assert (== (at cert.data (+ 12 i)) (u8 (>> (len fs) shift)))))
+
+    (records fs o.used (window cert.data 0 cert.used))
+    (assert (not (replay-image fs (len fs) o cert)))
+    (for side 0 2
+      (let target (select (== side 0) o cert))
+      (let full target.data)
+      (set! target.data (window full 0 (- target.used 1)))
+      (assert (not (replay-image fs entry o cert)))
+      (set! target.data (window full 0 target.used))
+      (assert (replay-image fs entry o cert))
+      (set! target.error true)
+      (assert (not (replay-image fs entry o cert)))
+      (set! target.error false)
+      (set! target.data full))
 
     (let complete cert.used)
     (for i 0 17
