@@ -148,6 +148,86 @@
 
     unit)
 
+  (fn mixed-streams
+    ((code (slice Inst))
+      (goals (slice VC))
+      (cert (mut-slice u64))
+      (scratch (mut-slice u64))
+      (stats (ref Probes))) unit
+    (uses (read code goals) (write cert scratch stats))
+    (bounds (stack 32768) (steps 18446744073709551615))
+
+    (let (mut table) (type (array CacheEntry 64)))
+    (let (mut data) (type (array u8 12288)))
+    (let (mut proof) (type (array u64 4)))
+    (assert (== (solve code goals 1 cert scratch) 4))
+    (for i 0 4
+      (assert (< (at cert i) 256))
+      (set! (at proof i) (at cert i)))
+
+    (for i 0 64
+      (set! (at table i root) (+ 3 (* i 5)))
+      (set! (at table i hit) true)
+      (set! (at table i index) 72)
+      (set! (at table i records) (window data (* 192 i) 192)))
+
+    (let sentinel 0xbadc0ffee)
+    (for width 1 65
+      (let rows (window table 0 width))
+      (for slot 0 width
+        (let root (at rows slot root))
+        (let start (+ 72 (% (+ width (* slot 3)) 8)))
+        (let bytes (window data (* slot 192) (+ start 40 32)))
+        (set! (at rows slot records) bytes)
+        (let first-wide (== (% (+ width slot) 2) 0))
+        (let boundary (+ start (select first-wide (u64 34) (u64 6))))
+        (for index 0 2
+          (let pos (select (== index 0) start boundary))
+          (let wide (== first-wide (== index 0)))
+          (set! (at bytes pos) 4)
+          (set! (at bytes (+ pos 1)) (select wide 128 0))
+          (for j 0 4
+            (if wide
+              (body
+                (set! (at (view-as u64 (window bytes (+ pos 2) 32)) j) (at proof j)))
+              (body
+                (set! (at bytes (+ pos 2 j)) (at proof j))))))
+
+        (let first-bits (select first-wide (u64 256) (u64 32)))
+        (for trial 0 289
+          (let clean (== trial 288))
+          (let first (< trial first-bits))
+          (let offset (select clean start (+ start (select first 2 4) (/ trial 8))))
+          (let before (at bytes offset))
+          (when (not clean) (set! (at bytes offset) (^ before (u8 (<< 1 (% trial 8))))))
+          (set! (at rows slot index) start)
+          (set! (at rows 0 last-row) (u8 (% (+ slot 1) width)))
+          (set! (at cert 4) sentinel)
+          (for index 0 2
+            (let n (cache-search rows root code goals 1 cert scratch))
+            (assert (and (== n 4) (== (at cert 4) sentinel)))
+            (assert (== (at rows 0 last-row) slot))
+            (assert
+              (== (at rows slot index) (select (== index 0) boundary (+ start 40))))
+            (let valid (verify code goals 1 cert n scratch))
+            (if (and (not clean) (== first (== index 0)))
+              (body
+                (assert (not valid))
+                (set! stats.flips (+ stats.flips 1)))
+              (body
+                (assert valid)
+                (for j 0 4
+                  (assert (== (at cert j) (at proof j)))))))
+
+          (set! (at bytes offset) before))
+
+        (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+        (assert (== (at rows slot index) (+ start 40)))
+        (set! stats.hits (+ stats.hits 2))
+        (set! stats.rejects (+ stats.rejects 1))))
+
+    unit)
+
   (fn reseal () u64
     (uses linux)
     (bounds (stack 4096) (steps 8589934592))
@@ -181,6 +261,8 @@
     (let (mut stats) (type Probes))
     (replay-sweep code goals cert scratch false (ref stats))
     (replay-sweep code goals cert scratch true (ref stats))
+    (assert (and (== stats.rejects 95680) (== stats.flips 18432) (== stats.hits 4160)))
+    (mixed-streams code goals cert scratch (ref stats))
     (report (+ small wide stats.rejects))
     (assert (== (write 1 " ") 1))
     (report stats.flips)
