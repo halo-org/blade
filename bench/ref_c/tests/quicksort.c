@@ -549,5 +549,24 @@ int main(int argc, char **argv) {
         }
         compare_window(3, 31, 37);
     }
+    /* Blade samples three zeros and C samples two maxima. Even
+       after removing zeros and UINT64_MAX - 1, at least 19 maxima
+       remain, enough for another partition in Blade. */
+    for (unsigned word = 0; word < 177147; ++word) {
+        uint64_t *a = data + 4;
+        data[0] = data[37] = 0;
+        data[1] = data[38] = UINT64_MAX;
+        data[2] = split;
+        data[3] = split - 1;
+        for (unsigned i = 0; i < 33; ++i) a[i] = UINT64_MAX;
+        a[8] = a[16] = a[24] = 0;
+        unsigned digits = word;
+        for (unsigned j = 0; j < 11; ++j) {
+            unsigned digit = digits % 3;
+            a[2 * j + 1] = digit ? UINT64_MAX - (digit - 1) : 0;
+            digits /= 3;
+        }
+        compare_window(4, 33, 39);
+    }
     finish_cases();
 }

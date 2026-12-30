@@ -719,6 +719,25 @@ static void cross_product(uint32_t x, uint32_t y) {
     returns((left + right) * (left ^ right) - left * right, lines / 10);
 }
 
+/* Overwrite the full-width product with a fresh immediate. Reuse
+   that register in a subtraction to expose any stale high bits. */
+static void reload(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 8; ++i) {
+        unsigned a = 1 + i % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmul r%u r0\nxor r0 r%u\n"
+                         "mov r%u %u\nsub r%u r0\nmul r0 r%u\nret\n",
+                         x, a, y, a, a, a, y, a, a);
+        check(n > 0 && (size_t)n < sizeof source - pos, "reload IR overflow");
+        pos += (size_t)n;
+        want += 5 + 2 * (a < 5 ? 5 : 6) + 2 * 4 + 2 * 3 + 1;
+    }
+    exercise(want);
+    uint64_t mixed = x ^ ((uint64_t)x * y);
+    returns(mixed * (y - mixed), lines / 8);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -903,5 +922,9 @@ int main(int argc, char **argv) {
     cross_product(65537, 65535);
     cross_product(INT32_MAX, UINT32_C(1) << 31);
     cross_product(UINT32_MAX, UINT32_MAX);
+    reload(0, UINT32_MAX);
+    reload(65537, 65535);
+    reload(INT32_MAX, UINT32_C(1) << 31);
+    reload(UINT32_MAX, UINT32_MAX);
     finish_cases();
 }

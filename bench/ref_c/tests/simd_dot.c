@@ -479,5 +479,15 @@ int main(int argc, char **argv) {
             exercise(-sign * (odd ? 0x1p-24f : 0x1p-23f));
         }
     }
+    /* Cross one from its predecessor. The spacing doubles, so the
+       two exact sums land halfway above an even or an odd endpoint. */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int odd = 0; odd < 2; ++odd) {
+            a[7] = sign * (1.0f - 0x1p-24f);
+            a[middle + 7] = sign * (odd ? 0x1p-22f : 0x1p-23f);
+            a[count - lanes + 8] = -sign;
+            exercise(odd ? sign * 0x1p-22f : 0.0f);
+        }
+    }
     finish_cases();
 }

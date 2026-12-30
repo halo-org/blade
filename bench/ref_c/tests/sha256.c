@@ -377,5 +377,15 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 1792; n < 1920; ++n) message(input + offset, n);
+    /* Seven-byte records with a little-endian counter and both
+       padding-like bytes. The counter straddles block boundaries. */
+    for (unsigned i = 0; i < 302; ++i) {
+        input[7 * i] = 0x80;
+        input[7 * i + 1] = 0;
+        for (unsigned j = 0; j < 4; ++j) input[7 * i + 2 + j] = (uint8_t)(i >> (8 * j));
+        input[7 * i + 6] = 255;
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 1920; n < 2048; ++n) message(input + offset, n);
     finish_cases();
 }

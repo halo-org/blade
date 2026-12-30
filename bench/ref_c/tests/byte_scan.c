@@ -676,5 +676,28 @@ int main(int argc, char **argv) {
         feed(range, sizeof range);
         verify(align + edges + w * 64 + range[0], 48);
     }
+    /* Majority-filter each circular delimiter mask. A single hit
+       vanishes and a single gap closes. Separate input and output
+       with a run of delimiters and vary the alignment. */
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + edges + w * 64 + w % 16;
+        p[0] = ';';
+        memcpy(p + 17, hits, 15);
+        p[48] = 255;
+        for (unsigned j = 0; j < 16; ++j) {
+            unsigned prev = w >> ((j + 15) % 16) & 1;
+            unsigned bit = w >> j & 1;
+            unsigned next = w >> ((j + 1) % 16) & 1;
+            p[1 + j] = bit ? hits[j] : misses[j];
+            p[32 + j] = prev + bit + next >= 2 ? hits[j] : hits[j] | 128;
+        }
+    }
+    memset(flags, 0xff, sizeof flags);
+    run();
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 16, 47};
+        feed(range, sizeof range);
+        verify(align + edges + w * 64 + range[0], 49);
+    }
     finish_cases();
 }

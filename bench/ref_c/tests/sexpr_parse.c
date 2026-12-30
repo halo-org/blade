@@ -788,5 +788,26 @@ int main(int argc, char **argv) {
                   "empty list between atoms");
         }
     }
+    /* A comment hides a close after each quoted semicolon. Put
+       an atom just after every inner close, up to the depth limit. */
+    const char layer[] = "(a\";\";)\n";
+    for (unsigned n = 1; n <= 16; ++n) {
+        size_t width = sizeof layer - 1, start = size - n * (width + 2);
+        memset(source + size - 1024, ' ', 1024);
+        for (unsigned i = 0; i < n; ++i) {
+            memcpy(source + start + i * width, layer, width);
+            memcpy(source + size - 2 * (i + 1), "b)", 2);
+        }
+        exercise(1024);
+        check(used == 4 * n && !ast[1].next, "nested list size");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned id = 3 * i + 1, tail = used - i;
+            node *p = ast + id;
+            check(p->start == start + i * width && p->first == id + 1 &&
+                  p->end == size - 2 * i && p->next == (i ? tail + 1 : 0), "delayed close");
+            check(p[1].next == id + 2 && p[1].end == p[2].start && p[2].next == id + 3 &&
+                  ast[tail].end == p->end - 1 && !ast[tail].next, "last atom");
+        }
+    }
     finish_cases();
 }

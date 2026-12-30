@@ -930,10 +930,11 @@ static void fixed_implication(clause *f) {
     }
 }
 
-/* Feed the carry of x0 + x1 into a parity check with the two
-   table outputs. The carry is set only on input pair 3, so mask
-   1000 selects the rows where it inverts their XOR. */
-static void carry_parity(clause *f) {
+/* Feed the carry of x0 + x1 or the borrow of x0 - x1 into a
+   parity check with the table outputs. Carry selects input pair 3,
+   borrow selects pair 2, so each inverts a different row. */
+static void arithmetic_parity(clause *f, int borrow) {
+    int selected = borrow ? 2 : 3;
     for (int a = 0; a < 16; ++a) {
         for (int b = 0; b < 16; ++b) {
             for (int flip = 0; flip < 2; ++flip) {
@@ -941,23 +942,23 @@ static void carry_parity(clause *f) {
                 for (int pair = 0; pair < 4; ++pair) {
                     f[n++] = forbid(pair + 4 * (1 - ((a >> pair) & 1)), 2);
                     f[n++] = forbid(pair + 4 * (1 - ((b >> pair) & 1)), 3);
-                    f[n++] = forbid(pair + 4 * (pair != 3), 4);
+                    f[n++] = forbid(pair + 4 * (pair != selected), 4);
                 }
                 for (int row = 0; row < 8; ++row) {
                     if (((row ^ (row >> 1) ^ (row >> 2)) & 1) == flip) continue;
                     clause c = forbid(row, 4);
-                    c.lit[0] += 4; /* Test x2, x3 and the carry x4. */
+                    c.lit[0] += 4; /* Test x2, x3 and x4. */
                     c.lit[1] += 4;
                     f[n++] = c;
                 }
-                int possible = (a ^ b ^ 8) != (flip ? 0 : 15);
+                int possible = (a ^ b ^ (1 << selected)) != (flip ? 0 : 15);
                 exercise(f, n, possible);
                 if (possible) {
                     const int *v = states[0].value;
                     int pair = v[0] + 2 * v[1];
                     check(v[2] == ((a >> pair) & 1) && v[3] == ((b >> pair) & 1) &&
-                          v[4] == (v[0] & v[1]) && (v[2] ^ v[3] ^ v[4]) == flip,
-                          "carry parity witness");
+                          v[4] == ((v[0] ^ borrow) & v[1]) && (v[2] ^ v[3] ^ v[4]) == flip,
+                          "arithmetic parity witness");
                 }
             }
         }
@@ -1033,6 +1034,7 @@ int main(int argc, char **argv) {
     fixed_and(f);
     fixed_or(f);
     fixed_implication(f);
-    carry_parity(f);
+    arithmetic_parity(f, 0);
+    arithmetic_parity(f, 1);
     finish_cases();
 }

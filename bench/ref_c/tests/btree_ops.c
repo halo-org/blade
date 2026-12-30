@@ -855,6 +855,26 @@ static void interpose(unsigned n, int reverse) {
     finish_trace();
 }
 
+/* Move every key from one side of the sign boundary to the other.
+   Check both old and new keys as the tree splits and merges. */
+static void rekey(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t base = UINT32_C(1) << 31;
+    for (unsigned i = 1; i <= n; ++i) command(add, base - i, 0);
+    for (unsigned i = 1; i <= n; ++i) {
+        unsigned step = reverse ? n + 1 - i : i;
+        command(drop, base - step, base - step);
+        command(add, base + step, 0);
+        command(drop, base - step, 0);
+        command(add, base + step, base + step);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "moved key count");
+    for (unsigned i = 1; i <= n; ++i) command(drop, base + i, base + i);
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -991,6 +1011,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         interpose(domains[i], 0);
         interpose(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        rekey(domains[i], 0);
+        rekey(domains[i], 1);
     }
     finish_cases();
 }
