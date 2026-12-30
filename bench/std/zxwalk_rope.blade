@@ -1,0 +1,165 @@
+(module ZxwalkRope
+  (export main)
+  (import NativeHost Host FdIo Bytes Sha512)
+
+  (fn mix ((h u64) (value u64)) u64
+    (bounds (stack 24) (heap 0) (steps 7))
+
+    (* (^ h value) 1099511628211))
+
+  (fn digest ((h u64) (data (slice u8))) u64
+    (uses (read data))
+    (bounds (stack 1128) (heap 0) (steps 1137159751307))
+
+    (let (mut sum) (type (array u8 64)))
+    (assert (sha512 data sum))
+    (for j 0 64
+      (invariant (<= j 64))
+      (set! h (mix h (at sum j))))
+
+    h)
+
+  (fn pattern ((i u64) (n u64) (salt u64)) u64
+    (bounds (stack 72) (heap 0) (steps 1436))
+
+    (assert (<= n 12))
+    (let (mut packed) (type u64 0))
+    (for j 0 n
+      (invariant (<= j n))
+      (let value
+        (+ (* 31 i i) (* 43 j j) (* 23 i j) (* 13 j) (* (+ salt 2) (+ j 5) (+ i 1))))
+      (let v
+        (cond
+          (on (== i 0) (u64 0))
+          (on (== i 1) (u64 7))
+          (on (== i 2) (% j 8))
+          (on (== i 3) (% (- n (+ j 1)) 8))
+          (on (== i 4) (* 7 (% j 2)))
+          (on (== i 5) (/ j 3))
+          (% (% value 251) 8)))
+      (set! packed (| packed (<< v (* 3 j)))))
+
+    packed)
+
+  (fn trail ((packed u64) (n u64) (path (mut-slice u64))) u64
+    (uses (write path))
+    (bounds (stack 88) (heap 0) (steps 1837))
+
+    (assert (<= n 12))
+    (assert (== (len path) 25))
+    (let (mut point) (type u64 (+ (* 32 64) 32)))
+    (let (mut steps) (type u64 0))
+    (set! (at path 0) point)
+    (for i 0 n
+      (invariant (<= i n))
+      (let command (& (>> packed (* 3 i)) 7))
+      (let direction (& command 3))
+      (for k 0 2
+        (invariant (<= k 2))
+        (when (or (== k 0) (>= command 4))
+          (set! point
+            (cond
+              (on (== direction 0) (+ point 1))
+              (on (== direction 1) (+ point 64))
+              (on (== direction 2) (- point 1))
+              (- point 64)))
+          (set! steps (+ steps 1))
+          (set! (at path steps) point))))
+
+    steps)
+
+  (fn follow ((from u64) (to u64)) u64
+    (bounds (stack 16) (heap 0) (steps 23))
+
+    (cond
+      (on (< from to) (+ from 1))
+      (on (> from to) (- from 1))
+      from))
+
+  (fn sample ((h u64) (packed u64) (n u64)) u64
+    (bounds (stack 1584) (heap 0) (steps 1137159762999))
+
+    (assert (>= n 3))
+    (assert (<= n 12))
+    (let (mut path) (type (array u64 25)))
+    (let steps (u64 (trail packed n path)))
+    (assert (<= steps 24))
+    (let (mut x) (type (array u64 4)))
+    (let (mut y) (type (array u64 4)))
+    (for k 0 4
+      (invariant (<= k 4))
+      (set! (at x k) 32)
+      (set! (at y k) 32))
+
+    (let (mut result) (type (array u8 48)))
+    (for i 0 steps
+      (invariant (<= i steps))
+      (let point (at path (+ i 1)))
+      (set! (at x 0) (% point 64))
+      (set! (at y 0) (/ point 64))
+      (for j 1 4
+        (invariant (<= j 4))
+        (let lead-x (at x (- j 1)))
+        (let lead-y (at y (- j 1)))
+        (let knot-x (at x j))
+        (let knot-y (at y j))
+        (when
+          (or
+            (> lead-x (+ knot-x 1))
+            (> knot-x (+ lead-x 1))
+            (> lead-y (+ knot-y 1))
+            (> knot-y (+ lead-y 1)))
+          (set! (at x j) (follow knot-x lead-x))
+          (set! (at y j) (follow knot-y lead-y))))
+
+      (set! (at result (* i 2)) (u8 (at x 3)))
+      (set! (at result (+ (* i 2) 1)) (u8 (at y 3))))
+
+    (digest h (window result 0 (* steps 2))))
+
+  (fn rope ((n u64) (salt u64)) u64
+    (bounds (stack 1640) (heap 0) (steps 72778224925008))
+
+    (let (mut h) (type u64 1))
+    (for i 0 64
+      (invariant (<= i 64))
+      (set! h (sample h (pattern i n salt) n)))
+
+    h)
+
+  (fn measure ((label (slice u8)) (units u64) (start u64) (hash u64) (expected u64))
+    unit
+    (uses linux (read label))
+    (bounds (stack 256) (heap 0) (steps 1507533523319))
+
+    (let stop (linux-ns))
+    (assert (== hash expected))
+    (assert (write-str 1 label))
+    (assert (write-str 1 " checksum=0x"))
+    (assert (write-hex 1 hash))
+    (when (== (argc) 1)
+      (assert (and (!= stop ClockFailed) (> stop start)))
+      (assert (write-str 1 " ns="))
+      (assert (write-u64 1 (- stop start)))
+      (assert (write-str 1 " ops-per-second="))
+      (assert (write-u64 1 (/ (* units 1000000000) (- stop start)))))
+    (assert (write-line 1 ""))
+    unit)
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 1712) (heap 0) (steps 594286070470756))
+    (spec
+      (ensures (== result 0)))
+
+    (when (and (!= (argc) 1) (not (and (== (argc) 2) (equal-bytes (argv 1) "--check"))))
+      (let _ (exit-group 1)))
+    (measure "zxwalk-rope-3-53" 64 (linux-ns) (rope 3 53) 0x9a6a8f07a69b15bb)
+    (measure "zxwalk-rope-4-17" 64 (linux-ns) (rope 4 17) 0xbc9bed8be4daf3e9)
+    (measure "zxwalk-rope-5-37" 64 (linux-ns) (rope 5 37) 0x2b4f3f015d4ec414)
+    (measure "zxwalk-rope-6-11" 64 (linux-ns) (rope 6 11) 0x15c9d0016a2e747e)
+    (measure "zxwalk-rope-7-89" 64 (linux-ns) (rope 7 89) 0xdfecae8c36a26d4b)
+    (measure "zxwalk-rope-8-7" 64 (linux-ns) (rope 8 7) 0x8a423580e6fd3a42)
+    (measure "zxwalk-rope-10-59" 64 (linux-ns) (rope 10 59) 0x70c808c12fe81c5d)
+    (measure "zxwalk-rope-12-23" 64 (linux-ns) (rope 12 23) 0xbc6cc50b1c86a616)
+    0))

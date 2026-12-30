@@ -1991,3 +1991,37 @@ subsequences. They compare the result bytes and SHA-512 digests for the
 timed rows, eight other salts and all 1,024 five-digit words over zero,
 three, five and six. Digest checks use Python and libsodium. Neither is
 needed to run the benchmarks.
+
+## Walks on a square grid
+
+Each `zxwalk-<operation>-<n>-<salt>` row reads the same 64 words as the
+subsequence benchmarks. Each digit gives a direction in its low two
+bits, east, north, west or south in that order. The high bit adds a
+second unit step. The walk starts at (32, 32). At most 24 unit steps
+keep both coordinates between 8 and 56, so one integer can store a
+point as `64 * y + x`. Output points use one byte for x then one for y.
+
+- `zxwalk_dice` rolls a die one quarter turn per step and records the
+  new top face in one byte. The top, east and north faces start at one,
+  two and three. Opposite faces sum to seven.
+- `zxwalk_erasure` erases each loop as soon as it closes. Revisiting a
+  point on the surviving path drops all points after it. The result is
+  the surviving path in order, including the start.
+- `zxwalk_faces` records the number of bounded regions after each step
+  in one byte. A new undirected edge creates one region if its endpoint
+  was already on the walk. Retracing an edge creates none.
+- `zxwalk_rope` moves the first of four knots along the walk. All knots
+  begin at the start. After each step, the other knots follow in order.
+  If a knot is more than one unit away from its predecessor on either
+  axis, it moves one unit toward it on each axis where they differ. The
+  result gives the last knot's position after each step.
+- `zxwalk_winding` closes the walk by returning to the starting column
+  and then the starting row. A scan from right to left counts upward
+  crossings minus downward crossings to find each cell's winding number.
+  The result gives the sum of positive windings, then the sum of the
+  magnitudes of negative windings, each in 16 bits, little-endian.
+
+Independent Python checks rotate all six faces, jump to each point's
+last visit, flood the cells between edges, search neighboring positions
+for each knot and count crossings of horizontal edges. They cover the
+same inputs, result bytes and digest checks as the word benchmarks.
