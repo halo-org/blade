@@ -2438,3 +2438,42 @@ on both tiers for the timed rows, alternate salts, all octal sequences
 of lengths three through six, every length-twelve sequence over zero
 and seven, and 4,096 mixed length-twelve inputs. Both hashlib and
 libsodium check the digests.
+
+## Signal measurement and reconstruction
+
+Each `zywave-<operation>-<n>-<salt>` row treats the 64 sequences from
+bytecode analysis as signals with `n` samples each. Levels run from zero
+to seven. Positions start at zero. Except for the correlation sums,
+each output field takes one byte.
+
+- `zywave_compress` starts at level three with step one. It steps up if
+  the sample meets or exceeds the estimate and down otherwise, clipping
+  to the allowed levels. After the first move, a repeated direction
+  doubles the step and a reversal halves it, within one through four.
+  Each sample records an up bit, the new estimate, absolute error and
+  next step.
+- `zywave_crossings` starts a pulse at the first sample of at least five.
+  The pulse ends just before the next sample of at most two or at the
+  end of the signal. The result gives the count, then each pulse's start,
+  width, first peak position and sum of levels.
+- `zywave_energy` computes autocorrelation for lags zero through `n - 1`.
+  Each little-endian 16-bit sum includes one product for every pair of
+  samples that far apart. Lag zero gives the sum of squares.
+- `zywave_median` tracks a five-sample window in eight frequency bins.
+  Each position records the middle value by rank. At either end the
+  window reflects the signal without repeating the endpoint.
+- `zywave_resample` gives each sample a width of seven and redistributes
+  the signal over seven bins of width `n`. Each bin records its area
+  (level times overlap, summed over samples) and mean level rounded to
+  the nearest integer, with ties rounding up.
+- `zywave_smooth` minimizes the sum of squared errors plus three times
+  the sum of absolute changes in reconstructed level. Two passes over
+  the levels propagate the cost of changing level in either direction.
+  Each prefix records the minimum cost and the lowest final level that
+  attains it.
+
+The independent Python checks track step exponents, group threshold
+crossings, multiply packed coefficients, sort reflected windows, repeat
+samples at unit width and compare every pair of successive levels.
+Input coverage, result framing and SHA-512 checks match the bytecode
+benchmarks.
