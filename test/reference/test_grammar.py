@@ -1308,6 +1308,43 @@ def shift_forms():
             yield from marked_forms(site, leaves)
 
 
+def quotient_forms():
+    # Division and remainder end after two operands even in a variadic
+    # expression. Resume before a sibling, a field name or a loop body.
+    sites = tuple(function(site) for site in (
+        '(+ n FOCUS 2)', '(* FOCUS page size)', '(- FOCUS 1)',
+        '(pack header FOCUS trailer)', '(at chunks FOCUS count)',
+        '(set! (at chunks FOCUS) n) n', '(let blocks FOCUS) (emit blocks)',
+        '(for i 0 FOCUS (write i)) n', '(for i FOCUS limit (step)) n',
+        '(if ready FOCUS 0)', '(cond (on ready n) FOCUS)',
+        '(return FOCUS)', '(fn scale (v) FOCUS) n',
+        '(while active (decreases FOCUS) (step)) n',
+        '(match part (case Whole n) (case _ FOCUS))',
+        '(assert (<= FOCUS capacity)) n'))
+    for count in nested_forms('(record-count n)', ('(+ FOCUS extra)', '(* scale FOCUS)')):
+        leaves = (f'(/ {count} stride~)', f'(% {count} (len entries)~)',
+                  f'(/ total (+ 1 {count})~)', f'(% index (max limit {count})~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
+def comparison_forms():
+    # Exercise the one- and two-character comparison heads at the same
+    # resume points. The secondary diagnostic must span the entire head.
+    sites = tuple(function(site) for site in (
+        '(if FOCUS pass fail)', '(when FOCUS (emit n)) n',
+        '(cond (on FOCUS accept) (on skip retry) decline)',
+        '(while FOCUS (advance)) n', '(for i 0 n (invariant valid FOCUS) (step)) n',
+        '(and FOCUS ready)', '(or stopped FOCUS done)',
+        '(not FOCUS)', '(assert FOCUS) n', '(return FOCUS)'))
+    sites += (function(slots='(spec (requires valid FOCUS live) (ensures valid))'),
+              function(slots='(proof (show FOCUS) (by close n))'))
+    for term in nested_forms('(offset n)', ('(- limit FOCUS)', '(next FOCUS)')):
+        leaves = tuple(f'({op} {term} (bound n)~)' for op in ('<', '<=', '==', '!=', '>=', '>'))
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1325,7 +1362,8 @@ def recovery_boundaries(cli, grammars):
                                      conditional_forms(), show_forms(),
                                      length_forms(), return_forms(),
                                      snapshot_forms(), comptime_forms(),
-                                     negation_forms(), shift_forms()):
+                                     negation_forms(), shift_forms(),
+                                     quotient_forms(), comparison_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1380,7 +1418,8 @@ def recovery_boundaries(cli, grammars):
                         + 384 + 320 + 352 + 448 + 432 + 432 + 384 + 384 + 512 + 384
                         + 384 + 256 + 320 + 256 + 256 + 384 + 256 + 256 + 384
                         + 256 + 384 + 256 + 320 + 640 + 512 + 512
-                        + 512 + 560 + 512 + 512 + 512 + 512 + 512 + 512)
+                        + 512 + 560 + 512 + 512 + 512 + 512 + 512 + 512
+                        + 512 + 576)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
