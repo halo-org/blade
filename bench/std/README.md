@@ -2838,3 +2838,41 @@ models, not rules for any particular language or font.
 Independent Python checks optimize prefixes, link consecutive non-seven
 positions, sort gap remainders and reverse runs. Input coverage, result
 framing and digest checks match the fair choices.
+
+## Weather records
+
+Each `zzweather-<operation>-<n>-<salt>` row uses the digit sequences
+and checksum scheme from the fair choices. A digit `d` describes one
+day. Each result lists days in input order. Fields wider than one byte
+use little-endian order.
+
+- `zzweather_frost` models temperature as `2 * d - 7` degrees at each
+  reading, changing linearly between readings. After each interval,
+  record the cumulative time below zero in two bytes and twice the
+  cumulative area below zero in four bytes. Each interval lasts 840
+  ticks. Every nonzero temperature difference divides 840, so a crossing
+  falls on a whole tick. The area uses degrees times ticks.
+- `zzweather_haze` assigns a weight to every sequence of clear or hazy
+  days. Multiply a factor of `1 + d` for each clear day and `8 - d` for
+  each hazy day, then a factor of three for each adjacent pair in the
+  same state. Record the total weight, then the weight of sequences
+  with haze on each given day. Each weight occupies eight bytes. Forward
+  and backward passes combine the two sides of a day without listing all
+  sequences. Divide a day's weight by the total to get its probability
+  of haze given all readings.
+- `zzweather_melt` adds a snow pile of `2 * (7 - d)` units each day.
+  Then every pile loses `1 + (d % 4)` units or all that remains, whichever
+  is less. Cumulative melt capacity determines each pile's last day and
+  its contribution that day. Record the number of piles left, total melt
+  that day and total snow left, one byte each.
+- `zzweather_wind` numbers eight compass sectors clockwise from zero.
+  For every nonempty prefix, find the shortest clockwise arc containing
+  at least three quarters of its readings, including both endpoints.
+  Prefer more readings, then the lowest starting sector. Record that
+  start, the span in sector steps, the number of readings covered and
+  the number of starts tied before the final tie break, one byte each.
+
+Independent Python checks split intervals at exact rational crossings,
+force haze on one day at a time, melt individual piles and scan sorted
+sectors on a doubled circle. Input coverage, result framing and digest
+checks match the fair choices.
