@@ -2650,6 +2650,85 @@ static bool writer_epoch(Journal *j, unsigned epoch, const unsigned *submit,
     return j->ack <= j->end;
 }
 
+/* Delay the replies as a batch, then retry in reverse order. The last
+   failure can still be in backoff. At the fourth write each disk has a
+   pending old snapshot, a pending refresh, or a durable prefix. Race
+   write five against their completions and drop replies independently. */
+static bool batch_epoch(Journal *j, unsigned epoch, const unsigned *submit,
+                        const unsigned *finish, const unsigned *repair,
+                        unsigned drops, unsigned modes, unsigned race, bool bug)
+{
+    unsigned base = j->end, tag = (epoch+1) << 24;
+    unsigned disk[3], mode[3], saved[3] = {0}, heard[3] = {0};
+    for (unsigned k = 0; k < 3; ++k) {
+        disk[k] = SYNC_A + submit[(k+epoch)%3];
+        mode[k] = ((modes >> (2*k)) + epoch) % 4;
+        j->tail[++j->end] = tag+k+1;
+        record(j, WRITER, 1, 0, tag+k+1, APPEND);
+        j->ack = base;
+        record(j, disk[k], 1, 0, 0, SYNC_START);
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = finish[(i+epoch)%3];
+        if (!mode[k]) saved[k] = k+1;
+        j->durable = base + votes(saved);
+        record(j, disk[k], 1, mode[k] ? IO_ERROR : DROP, 0, mode[k] ? IO_FAILED : DROPPED);
+    }
+    /* Only the longest prefix can replay a lost reply here. The shorter
+       ones have to resubmit instead, without inheriting the old failure. */
+    unsigned pending[3] = {0};
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = finish[(2-i+epoch)%3];
+        unsigned fault = 0, ticks = 2 + (i+epoch)%3;
+        enum Outcome result;
+        if (!mode[k] && k < 2) {
+            pending[k] = 3;
+            result = SYNC_START;
+        } else if (mode[k] == 1) {
+            pending[k] = k+1;
+            ticks = 1;
+            fault = IO_ERROR;
+            result = i ? IO_FAILED : BACKOFF;
+        } else {
+            saved[k] = k+1;
+            if (mode[k] == 2) fault = DROP;
+            else heard[k] = bug ? 3 : k+1;
+            result = fault ? DROPPED : SYNCED;
+        }
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[k], ticks, fault, 0, result);
+    }
+    j->tail[++j->end] = tag+4;
+    record(j, WRITER, 1, 0, tag+4, APPEND);
+    for (unsigned pass = 0; pass < 2; ++pass)
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = repair[((pass ? 2-i : i)+epoch)%3];
+        bool lost = pending[k] && (drops & (1u << k));
+        enum Outcome result;
+        if (pending[k]) {
+            saved[k] = pending[k];
+            bool retried = !pass && mode[k] == 1;
+            if (!lost) heard[k] = bug && retried ? j->end-base : saved[k];
+            pending[k] = 0;
+            result = lost ? DROPPED : SYNCED;
+        } else {
+            pending[k] = j->end-base;
+            result = SYNC_START;
+        }
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[k], 1, lost ? DROP : 0, 0, result);
+        if (!pass && i == race) {
+            j->tail[++j->end] = tag+5;
+            record(j, WRITER, 1, 0, tag+5, APPEND);
+        }
+    }
+    j->end = j->durable;
+    record(j, REBOOT, 1, 0, 0, RECOVER);
+    return j->ack <= j->end;
+}
+
 typedef bool (*Rotation)(Journal *, unsigned, const unsigned *, const unsigned *,
                          const unsigned *, unsigned, unsigned, unsigned, bool);
 
@@ -2704,6 +2783,14 @@ static void writer_retries(void)
     rotations(writer_epoch, stops, "writer_retries", 95339664);
     CHECK(stops[0] == 212964 && stops[1] == 287232);
     CHECK(stops[2] == 193968 && stops[3] == 190572);
+}
+
+static void batch_retries(void)
+{
+    unsigned stops[4] = {0};
+    rotations(batch_epoch, stops, "batch_retries", 104167728);
+    CHECK(stops[0] == 567648 && stops[1] == 122112);
+    CHECK(stops[2] == 103824 && stops[3] == 91152);
 }
 
 /* Certificates and cache outcomes after source reads 0 and 2. */
@@ -2970,6 +3057,7 @@ int main(void)
     TEST(skewed_retries());
     TEST(rotating_partitions());
     TEST(writer_retries());
+    TEST(batch_retries());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
