@@ -427,6 +427,18 @@ def zigzag_displacements():
                 yield from lane_operands(disp, lane)
 
 
+def ripple_displacements():
+    # Bias a repeated-byte word across its low-byte carry. Keep the
+    # original byte in the next lane so adding to both copies or
+    # carrying past the word boundary changes the address.
+    for high in (0x36, -0x36):
+        for lane in range(256):
+            for bias in (1, 127, 128, 255):
+                word = (lane * 257 + bias) & 0xffff
+                disp = (high << 24) | (lane << 16) | word
+                yield from lane_operands(disp, lane)
+
+
 def move_lanes():
     # Walk a changed byte through every lane of two nonuniform constants.
     # A write to a 32-bit register zeroes its high half. Every 64-bit
@@ -1361,6 +1373,33 @@ def shift_gap_links():
                 yield jump, jump
 
 
+def byte_gap_links():
+    # MOVZX needs an extra opcode byte, and RSP and R12 need a SIB.
+    # Offset the three-byte difference between disp8 and disp32 to
+    # land at 127..129 for JA or -127..-129 for the backward LEA.
+    for band, disp in enumerate((-129, -128, 127, 128)):
+        for load in range(2):
+            for i, base in enumerate(REGS):
+                mem = f'[{base}{disp:+}]'
+                for j, reg in enumerate(REGS):
+                    n = band * 512 + load * 256 + i * 16 + j
+                    other = n ^ 0x6cd
+                    gap = (116 if j & 1 else 123) - (0 if -128 <= disp < 128 else 3)
+                    yield f'ja tail_{n}', f'{{disp32}} ja tail_{n}'
+                    if load:
+                        op, gas = f'movb {reg},{mem}', f'movzx {reg},byte ptr {mem}'
+                    else:
+                        rex = 'rex ' if j < 4 and i < 8 else ''
+                        op, gas = f'movb {mem},{reg}', f'{rex}mov {mem},{LOW[j]}'
+                    yield f':byte_{n} {op}', f'byte_{n}: {gas}'
+                    yield '"' + 'b' * gap + '"', f'.fill {gap},1,98'
+                    yield f':tail_{n} lea {reg},byte_{n}', f'tail_{n}: lea {reg},[rip+byte_{n}]'
+                    call = f'call byte_{other}'
+                    yield call, call
+                    jump = f'jle tail_{other}'
+                    yield jump, jump
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -1721,6 +1760,8 @@ def differential(asm):
     assert packed == 2621440, packed
     zigzag = cross_independent(asm, zigzag_displacements())
     assert zigzag == 2621440, zigzag
+    ripple = cross_independent(asm, ripple_displacements())
+    assert ripple == 2621440, ripple
     lanes = cross_independent(asm, move_lanes())
     assert lanes == 48960, lanes
     wide = cross_independent(asm, wide_moves())
@@ -1815,17 +1856,20 @@ def differential(asm):
     assert immediate_gaps == 12288, immediate_gaps
     shift_gaps = cross_check(asm, shift_gap_links())
     assert shift_gaps == 12288, shift_gaps
+    byte_gaps = cross_check(asm, byte_gap_links())
+    assert byte_gaps == 12288, byte_gaps
     relative = fixups + chains + nested + strided + shifts + arithmetic
     relative += variable + products + quotients + links + comparisons + widths
     relative += directions + constants + stacks + payloads + accesses + boundaries
     relative += aliases + extensions + neighbors + padded + backward + gaps + calls + jumps
     relative += wide_gaps + conditional + addresses + stack_gaps + memory_gaps
-    relative += immediate_gaps + shift_gaps
+    relative += immediate_gaps + shift_gaps + byte_gaps
     unsupported, malformed = rejected(asm)
     assert (unsupported, malformed) == (74064, 1295)
     total = len(batch) + 6 + extra + edges + disp8 + sib
     total += alu + extreme + carries + interior + seams + signs + ends + adjacent
-    total += alternating + mirrored + nibbles + rotated + gray + shifted + spread + packed + zigzag
+    total += alternating + mirrored + nibbles + rotated + gray
+    total += shifted + spread + packed + zigzag + ripple
     total += lanes + wide + high + split + separated + complements + borrows
     total += swapped + decimal + unaligned + extended + words + immediates + widened
     print(f'GNU as: exact seed match, {total} instructions, '
