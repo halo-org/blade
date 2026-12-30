@@ -1648,6 +1648,32 @@ def contracted_lambda_forms():
     yield from continuations(sites, layers, leaves)
 
 
+def handler_tail_forms():
+    # After the last method, close the handler but leave HANDLE open.
+    # It can still accept a sibling WITH, not a method or a new state.
+    # The surrounding forms include other still-open handlers.
+    sites = tuple(function(site) for site in (
+        '(let r FOCUS) (return r)', '(apply f FOCUS x)', '(return FOCUS)',
+        '(cond (on ready FOCUS) default)', '(match item (case Some FOCUS) (case None n))',
+        '(if ready x FOCUS)', '(fn step (a) FOCUS) n', '(type T FOCUS)',
+        '(handle FOCUS (with A (op ask () T x)))',
+        '(handle call (with A (op ask () T FOCUS)))',
+        '(handle call (with A (state s) (op ask () T (escape FOCUS))))',
+        '(handle x (with A (op first () T FOCUS) (op next () T n)))',
+        '(handle n (with A (op f () T FOCUS)) (with B (op g () T x)))',
+        '(handle n (with A (op f () T x)) (with B (op g () T FOCUS)))'))
+    sites += (function(slots='(spec (ensures (observed FOCUS)))'),
+              function(slots='(proof (show (checked FOCUS)) (by finish))'))
+    layers = ('(handle FOCUS (with C (op get () T n)))', '(escape FOCUS)',
+              '(if ready FOCUS n)', '(apply FOCUS x)')
+    leaves = tuple(f'(handle read {before}(with Input {state}{method})~)'
+                   for before in ('', '(with Log (op send () unit n)) ')
+                   for state in ('', '(state stream) ')
+                   for method in ('(op get () T n)',
+                                  '(op get () T (escape n)) (op skip ((i T)) T i)'))
+    yield from continuations(sites, layers, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1673,7 +1699,8 @@ def recovery_boundaries(cli, grammars):
                                      slice_element_forms(), budget_forms(),
                                      resource_limit_forms(), layout_header_forms(),
                                      step_limit_forms(), reference_head_forms(),
-                                     typed_value_forms(), contracted_lambda_forms()):
+                                     typed_value_forms(), contracted_lambda_forms(),
+                                     handler_tail_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1683,6 +1710,9 @@ def recovery_boundaries(cli, grammars):
         note = "  = note: expected ')'"
         if child.startswith('(match '):
             note += " or '(case ...)'"
+        elif child.startswith('(handle ') and '(with ' in child:
+            # A field named handle has no WITH continuation.
+            note += " or '(with ...)'"
         elif child.startswith('(proof '):
             note = ("  = note: expected '(assert ...)', '(by ...)', '(decreases ...)', "
                     "'(show ...)' or ')'")
@@ -1730,7 +1760,7 @@ def recovery_boundaries(cli, grammars):
                         + 256 + 384 + 256 + 320 + 640 + 512 + 512
                         + 512 + 560 + 512 + 512 + 512 + 512 + 512 + 512
                         + 512 + 576 + 512 + 512 + 512 + 512 + 512 + 512
-                        + 512 + 512 + 1024 + 512 + 512 + 1024 + 1024 + 1024)
+                        + 512 + 512 + 1024 + 512 + 512 + 1024 + 1024 + 1024 + 1024)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
