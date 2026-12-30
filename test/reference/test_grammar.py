@@ -1473,6 +1473,48 @@ def attribute_forms():
                 yield from marked_forms(site.replace('PARAMS', group), leaves)
 
 
+def slice_element_forms():
+    # A slice has no length argument. The extent or layout offset in
+    # its parent may be the very next token after the required close.
+    sites = tuple(module(site) for site in (
+        '(type Data FOCUS)', '(type Block (array FOCUS 8))',
+        '(const empty FOCUS 0)', '(struct Index (layout 64 8) (chunk FOCUS 16))',
+        '(struct Row (key T) (tail FOCUS))', '(enum Entry u8 (Chunk 5 FOCUS) (End 6))',
+        '(fn run ((chunk FOCUS) (end T)) T end)', '(fn read () FOCUS (uses) data)',
+        '(fn run (generic T (needs read ((src T)) FOCUS)) () T n)',
+        '(effect Reader (op page () FOCUS) (op done () bool))',
+        '(effect Sink (op put ((v FOCUS)) unit (uses (read v))))'))
+    sites += tuple(function(site) for site in (
+        '(return (type FOCUS))', '(let dst (type FOCUS src)) (len dst)',
+        '(type (array FOCUS 0x10) data)', '(apply (fn ((v FOCUS)) v) data)',
+        '(handle work (with E (op read () FOCUS (view n))))'))
+    for ty in nested_forms('(mut-ref io.Row)', ('(array FOCUS 14)', '(slice FOCUS)')):
+        leaves = tuple(f'({head} {elem}~)' for head in ('slice', 'mut-slice')
+                       for elem in (ty, f'(array {ty} 0x21)'))
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
+def budget_forms():
+    # After STEPS the entire BOUNDS clause must end. Resume with a
+    # contract, proof or body after signatures with and without effects.
+    signatures = ('(fn read () TYPE', '(fn get ((v T)) TYPE (uses (read v))',
+                  '(fn step (generic T) ((x T)) TYPE (uses)',
+                  '(fn copy ((p T)) TYPE (ct) (uses (write p))')
+    tails = (('TYPE', 'value)'), ('(slice TYPE)', '(spec (ensures true)) (return n))'),
+             ('(array TYPE 4)', '(proof (by done)) n)'),
+             ('(array TYPE 8)', '(spec (ensures ok)) (proof (show ok)) (load p))'))
+    leaves = ('(bounds (stack 0) (steps 1)~)', '(bounds (stack 8) (steps 0xff)~)',
+              '(bounds (stack 16) (heap 0) (steps 8)~)',
+              '(bounds (stack 0x40) (heap 128) (steps 1024)~)')
+    for ty in nested_forms('(ref Block)', ('(array FOCUS 7)', '(mut-slice FOCUS)')):
+        for signature in signatures:
+            for outer, tail in tails:
+                result = outer.replace('TYPE', ty)
+                site = module(signature.replace('TYPE', result) + ' FOCUS ' + tail)
+                yield from marked_forms(site, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1494,7 +1536,8 @@ def recovery_boundaries(cli, grammars):
                                      quotient_forms(), comparison_forms(),
                                      difference_forms(), borrow_forms(),
                                      indexed_field_forms(), guard_result_forms(),
-                                     array_extent_forms(), attribute_forms()):
+                                     array_extent_forms(), attribute_forms(),
+                                     slice_element_forms(), budget_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1550,7 +1593,8 @@ def recovery_boundaries(cli, grammars):
                         + 384 + 256 + 320 + 256 + 256 + 384 + 256 + 256 + 384
                         + 256 + 384 + 256 + 320 + 640 + 512 + 512
                         + 512 + 560 + 512 + 512 + 512 + 512 + 512 + 512
-                        + 512 + 576 + 512 + 512 + 512 + 512 + 512 + 512)
+                        + 512 + 576 + 512 + 512 + 512 + 512 + 512 + 512
+                        + 512 + 512)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
