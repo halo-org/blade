@@ -602,5 +602,21 @@ int main(int argc, char **argv) {
         a[17] = split;
         compare_window(5, 35, 43);
     }
+    /* Keep the histogram fixed across every ternary word. Rotate
+       each triple independently, moving equal keys between sampling
+       positions while keeping six guard words on each side. */
+    for (unsigned word = 0; word < 177147; ++word) {
+        for (unsigned i = 0; i < 6; ++i) {
+            data[i] = UINT64_MAX - i;
+            data[39 + i] = i;
+        }
+        unsigned digits = word;
+        for (unsigned j = 0; j < 11; ++j) {
+            for (unsigned k = 0; k < 3; ++k)
+                data[6 + 3 * j + k] = split - 1 + (digits + k) % 3;
+            digits /= 3;
+        }
+        compare_window(6, 33, 45);
+    }
     finish_cases();
 }

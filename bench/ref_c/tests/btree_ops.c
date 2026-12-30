@@ -922,6 +922,26 @@ static void transplant(unsigned n, int reverse) {
     finish_trace();
 }
 
+/* Move the even keys into odd slots in reverse rank order. Deletion
+   and insertion cross at the middle of the tree in both directions. */
+static void reflect(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    for (unsigned i = 1; i <= n; ++i) command(add, 2 * i, 0);
+    for (unsigned i = 1; i <= n; ++i) {
+        uint32_t old = 2 * (reverse ? n + 1 - i : i);
+        uint32_t key = 2 * n + 1 - old;
+        command(drop, old, old);
+        command(add, key, 0);
+        command(probe, key, key);
+        command(probe, old, 0);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "reflected count");
+    for (unsigned i = n; i; --i) command(drop, 2 * i - 1, 2 * i - 1);
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -1070,6 +1090,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         transplant(domains[i], 0);
         transplant(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        reflect(domains[i], 0);
+        reflect(domains[i], 1);
     }
     finish_cases();
 }

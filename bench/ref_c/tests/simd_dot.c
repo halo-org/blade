@@ -511,5 +511,15 @@ int main(int argc, char **argv) {
             exercise(sign * (i ? 0x1p-21f : 0x1p-22f));
         }
     }
+    /* On either side of a halfway case, 1.25 times one or three
+       units rounds to one or four units. Remove the leading 1.25. */
+    b[7] = 1.25f;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int i = 0; i < 2; ++i) {
+            a[7] = sign * (1.0f + (2 * i + 1) * 0x1p-23f);
+            a[count - lanes + 8] = -sign * 1.25f;
+            exercise(sign * (i ? 0x1p-21f : 0x1p-23f));
+        }
+    }
     finish_cases();
 }

@@ -405,5 +405,11 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 2176; n < 2304; ++n) message(input + offset, n);
+    /* Slice fixed-width decimal records at every alignment, including
+       windows that start or end between CR and LF. */
+    for (unsigned i = 0; i < 312; ++i)
+        check(snprintf((char *)input + 8 * i, 9, "k=%04u\r\n", i) == 8, "record size");
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 2304; n < 2432; ++n) message(input + offset, n);
     finish_cases();
 }

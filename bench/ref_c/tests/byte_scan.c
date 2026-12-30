@@ -741,5 +741,26 @@ int main(int argc, char **argv) {
         feed(range, sizeof range);
         verify(align + edges + w * 64 + range[0], 39);
     }
+    /* Mark the centers of alternating triples, including the two
+       that wrap around. At other sites set the same byte's high bit. */
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + edges + w * 64 + w % 16;
+        p[0] = ',';
+        memcpy(p + 17, "a\t(x):z", 7);
+        p[40] = 255;
+        uint32_t twice = w | (w << 16);
+        for (unsigned j = 0; j < 16; ++j) {
+            unsigned triple = twice >> ((j + 15) % 16) & 7;
+            p[1 + j] = w & (1u << j) ? hits[j] : misses[j];
+            p[24 + j] = triple == 2 || triple == 5 ? hits[j] : hits[j] | 128;
+        }
+    }
+    memset(flags, 0xff, sizeof flags);
+    run();
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 16, 39};
+        feed(range, sizeof range);
+        verify(align + edges + w * 64 + range[0], 41);
+    }
     finish_cases();
 }

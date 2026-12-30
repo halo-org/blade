@@ -850,5 +850,30 @@ int main(int argc, char **argv) {
                   ast[last].end == p->end - 1 && !ast[last].next, "closing siblings");
         }
     }
+    /* Link each nested list to its trailing sibling, not to the
+       sibling's atom. End with atoms at the bottom so all sixteen
+       stack slots can hold parents without needing a seventeenth. */
+    for (unsigned n = 1; n <= 16; ++n) {
+        size_t start = size - 8 * n;
+        memset(source + size - 1024, ' ', 1024);
+        for (unsigned i = 0; i < n; ++i) {
+            memcpy(source + start + 3 * i, "(a ", 3);
+            memcpy(source + size - 5 * (i + 1), i + 1 == n ? " b c)" : " (b))", 5);
+        }
+        exercise(1024);
+        check(used == 4 * n, "nested sibling count");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned id = 2 * i + 1, last = used - 2 * i;
+            node *p = ast + id;
+            check(p->start == start + 3 * i && p->end == size - 5 * i &&
+                  p->first == id + 1 && p->next == (i ? last + 1 : 0), "parent links");
+            check(p[1].next == id + 2 && !ast[last].next, "sibling links");
+            if (i + 1 == n)
+                check(ast[last - 1].next == last && ast[last].end == p->end - 1, "leaf links");
+            else
+                check(ast[last - 1].first == last && !ast[last - 1].next &&
+                      ast[last].end == p->end - 2, "child links");
+        }
+    }
     finish_cases();
 }

@@ -956,7 +956,8 @@ static void arithmetic_parity(clause *f, int mask) {
                     int pair = v[0] + 2 * v[1];
                     int bit = mask == 8 ? v[0] & v[1] :
                               mask == 4 ? (v[0] ^ 1) & v[1] :
-                              mask == 2 ? v[0] & (v[1] ^ 1) : v[0] ^ v[1];
+                              mask == 2 ? v[0] & (v[1] ^ 1) :
+                              mask == 9 ? v[0] == v[1] : v[0] ^ v[1];
                     check(v[2] == ((a >> pair) & 1) && v[3] == ((b >> pair) & 1) &&
                           v[4] == bit && (v[2] ^ v[3] ^ v[4]) == flip,
                           "arithmetic parity witness");
@@ -1039,5 +1040,6 @@ int main(int argc, char **argv) {
     arithmetic_parity(f, 4); /* borrow */
     arithmetic_parity(f, 6); /* sum */
     arithmetic_parity(f, 2); /* borrow with the operands reversed */
+    arithmetic_parity(f, 9); /* equal bits */
     finish_cases();
 }

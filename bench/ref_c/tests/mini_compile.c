@@ -776,6 +776,25 @@ static void product_chain(uint32_t x, uint32_t y) {
     returns((sum - 1) * (sum ^ product), lines / 8);
 }
 
+/* Alternate the destination register, then use the same product in
+   both an addition and an XOR. The subtraction can wrap before MUL. */
+static void difference_chain(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 8; ++i) {
+        unsigned a = 1 + i % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nxor r%u r0\nsub r0 r%u\n"
+                         "mul r%u r0\nadd r0 r%u\nxor r0 r%u\nret\n",
+                         x, a, y, a, a, a, a, a);
+        check(n > 0 && (size_t)n < sizeof source - pos, "difference chain overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + 4 * 3 + 4 + 1;
+    }
+    exercise(want);
+    uint64_t bits = x ^ y, delta = x - bits, product = bits * delta;
+    returns((delta + product) ^ product, lines / 8);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -972,5 +991,9 @@ int main(int argc, char **argv) {
     product_chain(65537, 65535);
     product_chain(INT32_MAX, UINT32_C(1) << 31);
     product_chain(UINT32_MAX, UINT32_MAX);
+    difference_chain(0, UINT32_MAX);
+    difference_chain(65537, 65535);
+    difference_chain(INT32_MAX, UINT32_C(1) << 31);
+    difference_chain(UINT32_MAX, UINT32_MAX);
     finish_cases();
 }
