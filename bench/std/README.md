@@ -1576,3 +1576,40 @@ Independent Python references join overlapping pairs into groups, sum
 loads after each deletion, subtract sets of ticks, repaint each tick
 and intersect every pair directly. Both hashlib and libsodium check the
 digests. Neither is needed to run the benchmarks.
+
+## Trends in reading series
+
+Each `ztrend-<operation>-<n>-<levels>` row processes 64 series of `n`
+readings. Lengths range from 1 to 64. The values run from zero through
+`levels - 1` with at most 16 levels. The inputs include ramps, plateaus,
+alternating values, mirrored series and repeated cycles. Each operation
+folds the SHA-512 digest of one result into the row checksum. Pair and
+triple counts, repair costs and trading profits are little-endian 16-bit
+integers. All other fields are single bytes.
+
+- `ztrend_bitonic` finds the longest subsequence with its peak at each
+  position. It must rise strictly before the peak and fall strictly
+  afterward. Either side can be empty. The result combines lengths from
+  opposite scans and counts the peak only once.
+- `ztrend_inversions` counts strictly decreasing pairs and triples of
+  readings in each prefix. Two Fenwick trees use reversed ranks so a
+  prefix query counts larger values. One stores individual readings
+  and the other stores pairs by their last value.
+- `ztrend_progressions` records the longest arithmetic subsequence ending
+  at each position. A table tracks 31 possible signed differences per
+  position. The result stores each length followed by the difference
+  plus 15. Ties favor the smaller difference. A singleton uses zero.
+- `ztrend_repairs` finds the minimum total absolute change needed to make
+  each prefix nondecreasing. The previous level must not exceed the
+  current one. A running minimum over eligible costs lets the table
+  update in place.
+- `ztrend_trades` treats readings as daily prices. Each prefix reports
+  the maximum profit from buying and selling one unit at a time. A sale
+  requires a day off before the next purchase. The balance while holding
+  a unit includes a bias of `levels` to avoid unsigned underflow.
+
+Independent Python references use binary searches for the two slopes,
+count larger predecessors directly, group progressions by value, repair
+prefixes with a heap and try every earlier purchase for each sale. Both
+hashlib and libsodium check the digests. Neither is needed to run the
+benchmarks.
