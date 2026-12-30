@@ -2730,3 +2730,38 @@ Independent Python checks apply each marker's limit at every position,
 enumerate ticket plans, search start times using forward connections
 and try tunnel entries one tick at a time. Input coverage, result
 framing and digest checks match the fair choices.
+
+## Fitting survey readings
+
+Each `zzsurvey-<operation>-<n>-<salt>` row treats the digits from the
+fair choices as equally spaced readings. Except for slopes, each field
+takes one byte. Medians use the lower middle value for even counts.
+
+- `zzsurvey_bins` splits readings at or below a threshold from those
+  above it. Choose the integer threshold that minimizes the sum of
+  squared deviations from the two group means. Both groups must be
+  nonempty. The benchmark compares the variation between groups using
+  integer products. Record the smallest optimal threshold, the number
+  of optimal thresholds, then each group's count and sum, low group
+  first. Equal readings give threshold 255, zero ties and one low group
+  followed by two zeros.
+- `zzsurvey_levels` fits a nondecreasing sequence by least squares.
+  Start a block at each reading and merge adjacent blocks whenever
+  their means are out of order or equal. Record each final block's sum
+  and length in sequence order. Their ratio gives the fitted level.
+- `zzsurvey_periods` fits a repeating pattern. Try each period `k` that
+  fits at least twice. Use all readings, including the last partial
+  cycle. Each phase takes the lowest level minimizing its absolute
+  error. The score adds `2 * (k - 1)` to the sum of absolute errors.
+  Record the best score, shortest optimal period, number of optimal
+  periods and the fitted levels for that shortest period.
+- `zzsurvey_slopes` takes slopes between every pair of readings one
+  or more positions apart. Record the median slope plus seven and the
+  median absolute deviation from the median slope. Multiply both by
+  27,720 and store each as a little-endian 32-bit integer. All possible
+  separations divide this scale, so the rank searches need no rounding.
+
+Independent Python checks minimize squared error directly, repeatedly
+choose the longest prefix with minimum mean, sort readings by phase
+and take medians of exact scaled slopes. Input coverage, result framing
+and digest checks match the fair choices.
