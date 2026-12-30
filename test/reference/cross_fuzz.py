@@ -973,6 +973,29 @@ def weave(seed):
     return buf
 
 
+def braid(seed):
+    x = next(splitmix(seed))
+    buf = bytearray()
+    shift = seed % 64
+    for i in range(3):
+        y = x ^ (65537 * i)
+        signed = (y ^ (1 << 63)) - (1 << 63)
+        q, r = divmod(abs(signed), 3 + i)
+        buf += pack('<QqqQ', (y << shift) & MASK, -q if signed >= 0 else q,
+                    -r if signed < 0 else r, y >> shift)
+    width = seed % 81
+    first = 8 + x % (81 - width)
+    buf[first:first + width] = bytes([x & 255]) * width
+    # Swapping overlapping windows rotates each residue class separately.
+    # Some chains have one more byte than others when the gap doesn't divide 80.
+    gap = 1 + seed // 2 % 80
+    for start in range(8, 8 + gap):
+        chain = buf[start:88:gap]
+        pivot = -1 if seed & 1 else 1
+        buf[start:88:gap] = chain[pivot:] + chain[:pivot]
+    return buf
+
+
 def check_shuttle(case, seed, root):
     # Only the second call in the loop gets two exclusive loans to one
     # cell. Its first call still has disjoint, simultaneously live loans.
@@ -1166,7 +1189,7 @@ def check_reduction(work, root, name, mask):
     else:
         assert not (work / directory / 'issuer.blade').exists()
     phases = {'features', 'flow', 'spin', 'division', 'orbit', 'tandem', 'ribbon',
-              'checkpoint', 'caravan', 'hinge', 'shuttle', 'abacus', 'splice', 'weave'}
+              'checkpoint', 'caravan', 'hinge', 'shuttle', 'abacus', 'splice', 'weave', 'braid'}
     for other in phases - {name}:
         assert not (work / directory / f'{other}.blade').exists()
 
@@ -1180,11 +1203,11 @@ def check_cross_fuzz(tmp, root):
             'test/runner/process.blade', 'test/property/cross_fuzz.blade',
             '-o', work / 'cross', cwd=ROOT)
     # Cover every ordered payload pair and all 64 shifts on both sides.
-    seeds = (*range(2560), 1 << 63, MASK - 1, MASK)
+    seeds = (*range(3072), 1 << 63, MASK - 1, MASK)
     loans = set()
     for seed in seeds:
         case = work / f'seed-{seed:x}'
-        checked('./cross', case.name, '--trial', f'{seed:x}', 'ffffffff', cwd=work)
+        checked('./cross', case.name, '--trial', f'{seed:x}', '1ffffffff', cwd=work)
         value, error = TYPES[seed % 9], TYPES[(seed // 9) % 9]
         source = (case / 'features.blade').read_text()
         assert f'(instance Maybe Option {value})' in source
@@ -1207,7 +1230,8 @@ def check_cross_fuzz(tmp, root):
                                    ('ribbon', ribbon, 6), ('checkpoint', checkpoint, 2),
                                    ('caravan', caravan, 4), ('hinge', hinge, 2),
                                    ('shuttle', shuttle, 3), ('abacus', abacus, 4),
-                                   ('splice', splice, 4), ('weave', weave, 4)):
+                                   ('splice', splice, 4), ('weave', weave, 4),
+                                   ('braid', braid, 4)):
             assert checked(case / name).stdout == model(seed), (name, seed)
             for n in range(1, traps + 1):
                 assert not checked(case / name, *(['trap'] * n), status=255).stdout
@@ -1264,6 +1288,12 @@ def check_cross_fuzz(tmp, root):
     for file in old.glob('*.blade'):
         if file.name != 'formatted.blade':
             assert file.read_bytes() == (current / file.name).read_bytes(), file.name
+    checked('./cross', 'pre-braid', '--trial', '2a', 'ffffffff', cwd=work)
+    old = work / 'pre-braid'
+    assert not (old / 'braid.blade').exists()
+    for file in old.glob('*.blade'):
+        if file.name != 'formatted.blade':
+            assert file.read_bytes() == (current / file.name).read_bytes(), file.name
     assert len(loans) == 8 * 7 * 2  # Every disjoint pair in both argument orders.
     sim = work / 'sim'
     checked(root / 'blade_rel', '--internal-dev', ROOT / 'test/arm64/sim.blade', '-o', sim)
@@ -1287,6 +1317,7 @@ def check_cross_fuzz(tmp, root):
     check_reduction(work, root, 'abacus', 1 << 29)
     check_reduction(work, root, 'splice', 1 << 30)
     check_reduction(work, root, 'weave', 1 << 31)
+    check_reduction(work, root, 'braid', 1 << 32)
     print(f'cross_feature_seeds={len(seeds)}')
 
 
