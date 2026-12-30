@@ -1859,20 +1859,23 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
         ['load', '<', v => v < 31], ['div', '>=', v => v >= 31],
     ];
     let ready = 0, priorFault = 0, afterFault = 0, armFault = 0;
-    function exerciseTail(suffix, limit, body, model, helper = '') {
+    function exerciseTail(suffix, limit, body, model, helper = '', nativeHelper = helper) {
         const name = 'tail-' + suffix;
         const file = join(dir, name + '.blade');
-        writeFileSync(file, `(module Steps
+        const kernel = defs => `(module Steps
   (export run)
   (import)
   (linear-memory)
-  ${helper}
+  ${defs}
   (fn run ((src (slice u32)) (n u32) (dst (mut-slice u32))) u32
     (uses (read src) (write dst))
     (bounds (stack 1024) (steps 8192))
-    ${body}))`);
+    ${body}))`;
+        writeFileSync(file, kernel(helper));
+        const native = nativeHelper === helper ? file : join(dir, name + '-native.blade');
+        if (native !== file) writeFileSync(native, kernel(nativeHelper));
         const exe = join(dir, name + '-x64');
-        emit(compiler, ['build', '--nonfunc', file, driver], exe);
+        emit(compiler, ['build', '--nonfunc', native, driver], exe);
         execFileSync(compiler, ['verify', exe]);
         const {host, run, memory, bytes} = portable(file, name, false, true);
         execFileSync(validator, [join(dir, name + '.wasm')]);
@@ -2536,6 +2539,60 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     assert.deepEqual([ready - beforeBiasPairs, biasWraps, biasPriority], [8072, 120, 256]);
     console.log(JSON.stringify({bias_pair_returns: ready - beforeBiasPairs,
         bias_pair_wraps: biasWraps, bias_pair_priority: biasPriority}));
+
+    // Rotation preserves the all-ones test, not the stored value. A
+    // fault in the count must still precede the unused destination load.
+    // rotr32 is a portable intrinsic. Supply the same operation to the
+    // native driver using shifts, keeping the run body identical.
+    const nativeRotate = `(fn rotr32 ((x u32) (n u32)) u32
+    (uses) (bounds (stack 128) (steps 256))
+    (return (| (>> x (& n 31)) (<< x (& (- 0 n) 31)))))`;
+    const beforeRotated = ready;
+    let countTraps = 0, rotatedWraps = 0, rotatedPriority = 0;
+    for (const k of [1, 7, 31, 62, 63, 64, 0xffffffc0, 0xffffffff]) {
+        // A one-byte signed bias can absorb the successor through +63
+        // (flip to subtract -64), but not through +64.
+        const wide = Number(k === 64);
+        for (const [name, op, count, limit] of [
+            ['add', '+', '(+ n 11)', wide ? 71 : 68],
+            ['sub', '-', '(- n 3)', k === 0xffffffc0 ? 71 : 68],
+            ['xor', '^', '(^ n 17)', wide ? 72 : 68],
+            ['fault', '+', '(/ 9 n)', 77],
+            ['store', '^', 'n', 83 + wide],
+        ]) {
+            const stored = name === 'store', checked = name === 'fault';
+            const {run, heap} = exerciseTail('rotated-' + name + '-' + k, limit,
+                `(let v (rotr32 (${op} (at src 0) ${k}) ${count}))
+    ${stored ? '(set! (at dst 0) v)' : ''}
+    (let ignored (at dst 1))
+    (return (/ v (+ v 1)))`, (word, n, d, dest) => {
+                    if (checked && !n) {
+                        ++countTraps;
+                        return null;
+                    }
+                    const x = (op === '+' ? word + k : op === '-' ? word - k : word ^ k) >>> 0;
+                    if (stored) dest.writeUInt32LE(((x >>> n) | (x << -n)) >>> 0);
+                    if (x !== 0xffffffff) return 0;
+                    ++rotatedWraps;
+                    return null;
+                }, '', nativeRotate);
+            for (const n of edges) for (const short of [false, true]) {
+                const out = heap.length - (short ? 7 : 8);
+                heap.fill(0xa5);
+                wire(op === '-' ? k - 1 : ~k).copy(heap, 7);
+                const snapshot = Buffer.from(heap);
+                if (stored) snapshot.writeUInt32LE(0xffffffff, out);
+                const early = checked && !n;
+                assert.throws(() => run(7, n, out), short && !early ? /out of bounds/ : /divide by zero/);
+                assert.deepEqual(heap, snapshot);
+                ++rotatedPriority;
+            }
+        }
+    }
+    assert.deepEqual([ready - beforeRotated, countTraps, rotatedWraps, rotatedPriority],
+        [9576, 512, 152, 640]);
+    console.log(JSON.stringify({rotated_returns: ready - beforeRotated, count_traps: countTraps,
+        rotated_wraps: rotatedWraps, rotated_priority: rotatedPriority}));
 
     // v % d cannot reach UINT32_MAX, so the successor quotient is
     // zero. Only the arithmetic on the dividend can disappear: the
