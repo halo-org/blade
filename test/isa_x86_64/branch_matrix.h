@@ -9,12 +9,12 @@
 enum { INDEXED_OPERANDS = 8 * 4 * 4 * 8 * 8 * 16, BRANCH_CASES = 2 * INDEXED_OPERANDS,
        CARRY_CASES = 2 * INDEXED_OPERANDS, PARTIAL_CASES = 2 * INDEXED_OPERANDS,
        SELECT_CASES = 3 * INDEXED_OPERANDS, UNARY_CASES = 4 * INDEXED_OPERANDS,
-       ALIAS_CASES = 4 * INDEXED_OPERANDS,
+       ALIAS_CASES = 4 * INDEXED_OPERANDS, BYTE_CARRY_CASES = 4 * INDEXED_OPERANDS,
        SHIFT_BIT_CASES = 8 * 4 * 3 * 8 * 9 * 8 * 3 * 2,
        FLAG_SLOT = 1024, FALLTHROUGH = 0x13572468 };
 typedef struct {
     uint8_t code[40];
-    unsigned count, bit, shift, compare, high;
+    unsigned count, bit, shift, compare, high, byte_carry;
     unsigned reg, index, scale, width, cc, edge, next, move, size;
     int disp;
     int64_t imm;
@@ -28,6 +28,7 @@ static void indexed_operands(IndexedCase *b, unsigned n)
     };
     static const int disp[] = {-255,-129,-128,-1,0,1,127,128};
     static const int bytes[] = {-128,-127,-1,0,1,15,126,127};
+    b->byte_carry = 0;
     b->cc = n % 16;
     n /= 16;
     unsigned value = n % 8;
@@ -103,6 +104,24 @@ static void encode_alias(IndexedCase *b, unsigned n)
     x_set(&c, b->cc, xr(b->high ? X_AH : X_AX));
     b->move = c.n;
     x_extend(&c, n & 1, 32, X_AX, 16, xr(X_AX));
+    if (!x_link(&c)) abort();
+    b->size = c.n;
+}
+
+/* Consume the borrow between two indexed memory operations. The
+   middle instruction must address AH and AL without a REX prefix. */
+static void encode_byte_carry(IndexedCase *b, unsigned n)
+{
+    indexed_operands(b, n / 4);
+    b->byte_carry = 1;
+    b->high = (n >> 1) & 1;
+    XCode c = x_init(b->code, sizeof b->code, NULL, 0);
+    x_imm(&c, X_CMP, b->width, xs(b->reg, b->index, b->scale, b->disp), b->imm);
+    b->next = c.n;
+    x_alu(&c, n & 1 ? X_SBB : X_ADC, 8, b->high ? X_AX : X_AH,
+          xr(b->high ? X_AH : X_AX), 1);
+    b->move = c.n;
+    x_set(&c, b->cc, xs(b->reg, b->index, b->scale, b->disp + FLAG_SLOT));
     if (!x_link(&c)) abort();
     b->size = c.n;
 }

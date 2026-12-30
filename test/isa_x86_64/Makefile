@@ -58,6 +58,10 @@ inspect: $(OUT)/census
 	$(AS) --64 -o $(OUT)/alias.o $(OUT)/alias.s
 	objcopy -j .text -O binary $(OUT)/alias.o $(OUT)/alias-as.bin
 	cmp $(OUT)/alias.bin $(OUT)/alias-as.bin
+	$(OUT)/census --byte-carry $(OUT)/byte-carry.bin > $(OUT)/byte-carry.s
+	$(AS) --64 -o $(OUT)/byte-carry.o $(OUT)/byte-carry.s
+	objcopy -j .text -O binary $(OUT)/byte-carry.o $(OUT)/byte-carry-as.bin
+	cmp $(OUT)/byte-carry.bin $(OUT)/byte-carry-as.bin
 	$(OUT)/census $(OUT)/code.bin $(INPUT)/lisp0 $(INPUT)/blade1 $(INPUT)/blade_rel $(ELFS) $(PROFILES)
 	LC_ALL=C $(OBJDUMP) -D -z -w --no-show-raw-insn -b binary -m i386:x86-64 -Mintel \
 	    $(OUT)/code.bin > $(OUT)/listing
