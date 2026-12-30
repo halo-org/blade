@@ -41,6 +41,18 @@
 
     count)
 
+  (fn validate-module ((s (ref Launch)) (binary (slice u8)) (accepted bool)) unit
+    (uses linux (write s) (read binary))
+    (bounds (stack 98304) (heap 16777216) (steps 2305843009213693952))
+
+    (save (path s "@/module") binary)
+    (for i 0 2
+      (let validator (select (== i 0) "@/validate @/module" "@/validate-dev @/module"))
+      (execute s validator (u64 (not accepted)))
+      (require s (and (== (len s.output) 0) (== (len s.errors) 0)) validator))
+
+    (return unit))
+
   (fn validator-case
     ((s (ref Launch))
       (good (slice u8))
@@ -64,13 +76,7 @@
     (let end (append module (+ start 4) body-bytes))
     (set! (at module end) 11)
     (let binary (window module 0 (+ end 1)))
-    (save (path s "@/module") binary)
-    (for i 0 2
-      (let validator (select (== i 0) "@/validate @/module" "@/validate-dev @/module"))
-      (execute s validator (u64 (not accepted)))
-      (require s (and (== (len s.output) 0) (== (len s.errors) 0)) validator))
-
-    (return unit))
+    (return (validate-module s binary accepted)))
 
   (fn validate-limits ((s (ref Launch)) (good (slice u8)) (accepted bool)) u64
     (uses linux (write s) (read good))
@@ -712,6 +718,85 @@
     (need (and (== count 2816) (== (len bases.data) 0)) "Wasm overlapping copies")
     count)
 
+  (fn paired-results ((s (ref Launch)) (good (slice u8)) (valid bool)) u64
+    (uses linux (write s) (read good))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+
+    (let signatures (hex-bytes "0260"))
+    (let types (hex-bytes "027f7f6000017f"))
+    (let sections (hex-bytes "0303020001070501016600010a"))
+    (let endpoints (hex-bytes "00200020"))
+    (let middle (hex-bytes "20"))
+    (let as-float (hex-bytes "be"))
+    (let drop (hex-bytes "1a"))
+    (let explicit (hex-bytes "0f0b"))
+    (let implicit (hex-bytes "0b"))
+    (let call (hex-bytes "1000"))
+    (let bad-call (hex-bytes "1002"))
+    (let producers (hex-bytes "6a6b6c7273"))
+    (let consumers (hex-bytes "6b71737475767778"))
+    (let (mut values)
+      (Cursor
+        "4100 417f 4101 413f 4140 41c000 41bf7f 41ff3f 418040 4180c000 41ffbf7f 4184868808 41ef9bafcd78 41aad5d6aa05 41ffffffff07 418080808078"))
+    (let (mut args) (type (array Cursor 16)))
+    (for i 0 16
+      (set! (at args i data) (hex-bytes (next-item (ref values)))))
+
+    (let (mut count) (type u64 0))
+    (let (mut faults) (type (array u64 8)))
+    (for arity 4 12
+      (let (mut code) (type (array u8 128)))
+      (let type-size (append code 0 (window good 0 9)))
+      (set! (at code type-size) (u8 (+ 10 arity)))
+      (let params (append code (+ type-size 1) signatures))
+      (set! (at code params) (u8 arity))
+      (for i 0 arity
+        (set! (at code (+ params 1 i)) 127))
+
+      (let end-types (append code (+ params 1 arity) types))
+      (let size (append code end-types sections))
+      (set! (at code (+ size 1)) 2)
+      (let helper (+ size 2))
+      (let ending (select (== (& arity 1) 0) explicit implicit))
+      (for start 0 8
+        (for i 0 (len producers)
+          (for j 0 (len consumers)
+            (let fault (select valid (u64 8) (% (+ count arity start i) 8)))
+            (when (< fault 8) (set! (at faults fault) (+ 1 (at faults fault))))
+            (let (mut pos) (append code (+ helper 1) endpoints))
+            (set! (at code pos) (u8 (select (== fault 4) arity (- arity 1))))
+            (set! (at code (+ pos 1)) (at producers i))
+            (set! pos (+ pos 2))
+            (when (== fault 5) (set! pos (append code pos as-float)))
+            (set! pos (append code pos middle))
+            (set! (at code pos) (u8 (+ 1 (% i (- arity 2)))))
+            (set! pos (+ pos 1))
+            (when (== fault 6) (set! pos (append code pos as-float)))
+            (when (== fault 7) (set! pos (append code pos drop)))
+            (let caller (append code pos ending))
+            (set! (at code helper) (u8 (- caller (+ helper 1))))
+            (set! (at code (+ caller 1)) 0)
+            (set! pos (+ caller 2))
+            (for k 0 arity
+              (set! pos (append code pos (at args (% (+ start k) 16) data))))
+
+            (when (== fault 0) (set! pos (append code pos drop)))
+            (when (== fault 1) (set! pos (append code pos as-float)))
+            (set! pos (append code pos (select (== fault 2) bad-call call)))
+            (when (== fault 3) (set! pos (append code pos drop)))
+            (set! (at code pos) (at consumers j))
+            (let end (append code (+ pos 1) implicit))
+            (set! (at code caller) (u8 (- end (+ caller 1))))
+            (set! (at code size) (u8 (- end (+ size 1))))
+            (validate-module s (window code 0 end) valid)
+            (set! count (+ count 1))))))
+
+    (for i 0 8
+      (need (== (at faults i) (select valid 0 320)) "Wasm call faults"))
+
+    (need (== count 2560) "Wasm call results")
+    count)
+
   (fn wasm-suite ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
@@ -798,6 +883,8 @@
     (set! controls (+ controls (word-lanes s good false)))
     (set! checks (+ checks (overlapping-copies s good true)))
     (set! controls (+ controls (overlapping-copies s good false)))
+    (set! checks (+ checks (paired-results s good true)))
+    (set! controls (+ controls (paired-results s good false)))
     (metric "wasm_pure_checks=" (+ checks 1 canonical-integers))
     (metric " wasm_pure_controls=" controls)
     (let _ (write 1 "\n"))
