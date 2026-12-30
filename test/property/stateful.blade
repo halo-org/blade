@@ -3045,6 +3045,281 @@
 
     (Comparison 0 0))
 
+  (fn leases ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut queue) (type TimerQueue (timer-init)))
+    (let (mut due) (type (array u64 4)))
+    (let (mut order) (type (array u64 4)))
+    (let (mut tokens) (type (array u64 4)))
+    (let (mut retired) (type (array u64 4)))
+    (let (mut now) (type u64 0))
+    (let (mut fence) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (u64 (at actions i)))
+      (set! now (+ now (>> b 5)))
+      (let (mut drained) (type bool false))
+      (for round 0 5
+        (when (not drained)
+          (let (mut next) (type u64 4))
+          (let (mut first) (type u64 128))
+          (let (mut rank) (type u64 128))
+          (for j 0 4
+            (let deadline (at due j))
+            (let stamp (at order j))
+            (when
+              (and
+                (!= deadline 0)
+                (or (< deadline first) (and (== deadline first) (< stamp rank))))
+              (set! first deadline)
+              (set! rank stamp)
+              (set! next j)))
+
+          (let top (next-deadline (ref queue)))
+          (when (!= top.has (< next 4))
+            (return (Comparison (u64 (< next 4)) (u64 top.has))))
+          (when (and top.has (!= first top.deadline))
+            (return (Comparison first top.deadline)))
+          (let expired (pop-expired (mut-ref queue) now))
+          (let want (<= first now))
+          (when (!= expired.has want)
+            (return (Comparison (u64 want) (u64 expired.has))))
+          (set! drained (not want))
+          (when want
+            (when (!= expired.tag rank) (return (Comparison rank expired.tag)))
+            (set! (at retired next) (at tokens next))
+            (set! (at due next) 0))))
+
+      (let key (& b 3))
+      (when (!= (at due key) 0)
+        (let token (at tokens key))
+        (when (not (cancel (mut-ref queue) token)) (return (Comparison 1 0)))
+        (set! (at retired key) token)
+        (set! (at due key) 0))
+      (when (== (& b 4) 0)
+        (let deadline (+ now 1 (& (>> b 3) 3)))
+        (let token (schedule (mut-ref queue) deadline (+ i 1)))
+        (when (<= token fence) (return (Comparison (+ fence 1) token)))
+        (set! fence token)
+        (set! (at tokens key) token)
+        (set! (at due key) deadline)
+        (set! (at order key) (+ i 1)))
+      (let (mut active) (type u64 0))
+      (for j 0 4
+        (when (cancel (mut-ref queue) (at retired j)) (return (Comparison 0 1)))
+        (when (!= (at due j) 0) (set! active (+ active 1))))
+
+      (let got (timer-len (ref queue)))
+      (when (!= active got) (return (Comparison active got))))
+
+    (Comparison 0 0))
+
+  (fn cache-stamp ((node u64) (versions (slice u64))) u64
+    (uses (read versions))
+
+    (let a (at versions 0))
+    (let b (* 16 (at versions 1)))
+    (let c (* 256 (at versions 2)))
+    (cond
+      (on (< node 3) (at versions node))
+      (on (== node 3) (+ a b))
+      (on (== node 4) (+ b c))
+      (+ a b c)))
+
+  (fn cache-dag ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut keys) (type (array u64 4)))
+    (let (mut values) (type (array u64 4)))
+    (let (mut states) (type (array u64 4)))
+    (let (mut table) (type Map (map-new keys values states)))
+    (let (mut saved) (type (array u64 6)))
+    (let (mut versions) (type (array u64 3)))
+    (for j 0 3
+      (set! (at versions j) 1))
+
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (u64 (at actions i)))
+      (let node (% b 6))
+      (when (>= b 192)
+        (let leaf (% node 3))
+        (set! (at versions leaf) (+ 1 (at versions leaf)))
+        (let (mut dirty) (type (array bool 6)))
+        (set! (at dirty leaf) true)
+        (set! (at dirty 3) (or (at dirty 0) (at dirty 1)))
+        (set! (at dirty 4) (or (at dirty 1) (at dirty 2)))
+        (set! (at dirty 5) (or (at dirty 3) (at dirty 4)))
+        (for j 0 6
+          (when (at dirty j)
+            (let had (!= (at saved j) 0))
+            (let removed (map-delete (mut-ref table) (+ 3 (* 4 j))))
+            (when (!= had removed) (return (Comparison (u64 had) (u64 removed)))))
+          (when (!= (at saved j) (cache-stamp j versions)) (set! (at saved j) 0))))
+      (let (mut count) (type u64 0))
+      (for j 0 6
+        (when (!= (at saved j) 0) (set! count (+ count 1))))
+
+      (when (< b 192)
+        (let value (cache-stamp node versions))
+        (let miss (== (at saved node) 0))
+        (let fits (or (not miss) (< count 4)))
+        (let accepted (map-put (mut-ref table) (+ 3 (* node 4)) value))
+        (when (!= fits accepted) (return (Comparison (u64 fits) (u64 accepted))))
+        (when fits
+          (set! (at saved node) value)
+          (when miss (set! count (+ count 1)))))
+      (let used (map-count (ref table)))
+      (when (!= count used) (return (Comparison count used)))
+      (for j 0 6
+        (let hit (map-get (ref table) (+ 3 (* 4 j))))
+        (let want (at saved j))
+        (when (!= hit.found (!= want 0))
+          (return (Comparison (u64 (!= want 0)) (u64 hit.found))))
+        (when (!= hit.value want) (return (Comparison want hit.value)))))
+
+    (Comparison 0 0))
+
+  (fn serial-id ((index u64)) u64
+    (+ (* 64 (/ index 4)) (* 62 (% (/ index 2) 2)) (% index 2)))
+
+  (fn revocations ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut clock) (type VirtualClock (clock-init)))
+    (let base (u64 0xfffffffffffffff3))
+    (let start (advance-to (mut-ref clock) base))
+    (when (!= start base) (return (Comparison base start)))
+    (let (mut expiry) (type (array u64 8)))
+    (let (mut retired) (type (array bool 8)))
+    (let (mut revoked) (type (array bool 8)))
+    (let (mut bits) (type (array u64 2)))
+    (for j 0 8
+      (let delay (* 2 (+ 1 j)))
+      (let due (clock-after (ref clock) delay))
+      (let expected (+ base (select (< delay 12) delay (u64 12))))
+      (when (!= expected due) (return (Comparison expected due)))
+      (set! (at expiry j) due))
+
+    (let n (len actions))
+    (assert (<= n 8))
+    (let (mut elapsed) (type u64 0))
+    (let (mut count) (type u64 0))
+    (for i 0 n
+      (let b (u64 (at actions i)))
+      (let delta (>> b 6))
+      (let jump (!= (& b 32) 0))
+      (let next
+        (select jump (select (> delta elapsed) delta elapsed) (+ elapsed delta)))
+      (set! elapsed (select (< next 12) next (u64 12)))
+      (let now
+        (if jump
+          (advance-to (mut-ref clock) (+ base delta))
+          (clock-advance (mut-ref clock) delta)))
+      (when (!= now (+ base elapsed)) (return (Comparison (+ base elapsed) now)))
+      (let stored (clock-now (ref clock)))
+      (when (!= stored now) (return (Comparison now stored)))
+      (let key (& b 7))
+      (when (!= (& b 8) 0)
+        (let valid (== (& b 16) 0))
+        (let id (select valid (serial-id key) (+ 128 key)))
+        (let fresh (and valid (not (at revoked key))))
+        (let changed (bit-put bits id true))
+        (when (!= fresh changed) (return (Comparison (u64 fresh) (u64 changed))))
+        (when fresh
+          (set! (at revoked key) true)
+          (set! count (+ count 1))))
+      (let got (bit-count bits))
+      (when (!= got count) (return (Comparison count got)))
+      (for j 0 8
+        (let id (serial-id j))
+        (let deny (bit-get bits id))
+        (when (!= deny (at revoked j))
+          (return (Comparison (u64 (at revoked j)) (u64 deny))))
+        (let expired (or (== elapsed 12) (>= elapsed (* 2 (+ 1 j)))))
+        (when (or expired (at revoked j)) (set! (at retired j) true))
+        (let blocked (or deny (>= now (at expiry j))))
+        (when (!= blocked (at retired j))
+          (return (Comparison (u64 (at retired j)) (u64 blocked))))))
+
+    (Comparison 0 0))
+
+  (fn extents ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut pool) (type Slab (slab_init)))
+    (let (mut mask) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (u64 (at actions i)))
+      (let width (<< (u64 4) (& b 3)))
+      (let block (- (<< (u64 1) width) 1))
+      (if (>= b 160)
+        (body
+          (let first (* width (% (>> b 2) (/ 64 width))))
+          (for offset 0 32
+            (when (< offset width)
+              (let id (+ first offset))
+              (let expected (!= (& (>> mask id) 1) 0))
+              (let freed (slab_free (mut-ref pool) id))
+              (when (!= expected freed)
+                (return (Comparison (u64 expected) (u64 freed))))))
+
+          (set! mask (& mask (^ (<< block first) 0xffffffffffffffff))))
+        (body
+          (let (mut expected) (type u64 64))
+          (for j 0 16
+            (let k (* j width))
+            (when (and (< k expected) (== (& mask (<< block k)) 0)) (set! expected k)))
+
+          (let (mut found) (type u64 64))
+          (let (mut grabbed) (type u64 0))
+          (let (mut run) (type u64 0))
+          (let (mut prior) (type u64 64))
+          (let (mut done) (type bool false))
+          (for j 0 64
+            (when (not done)
+              (let p (slab_alloc (mut-ref pool)))
+              (when (is p Full)
+                (when (!= (| mask grabbed) 0xffffffffffffffff)
+                  (return (Comparison 1 0)))
+                (set! done true))
+              (when (is p Allocated)
+                (let page (payload p Allocated))
+                (when (>= page 64) (return (Comparison 63 page)))
+                (let bit (<< (u64 1) page))
+                (when (!= (& (| mask grabbed) bit) 0) (return (Comparison 0 1)))
+                (set! grabbed (| grabbed bit))
+                (set! run (select (== page (+ prior 1)) (+ run 1) (u64 1)))
+                (set! prior page)
+                (when (and (>= run width) (== (% (+ page 1) width) 0))
+                  (set! found (- (+ page 1) width))
+                  (set! done true)))))
+
+          (when (!= expected found) (return (Comparison expected found)))
+          (when (< expected 64) (set! mask (| mask (<< block expected))))
+          (for page 0 64
+            (when (and (!= (& (>> grabbed page) 1) 0) (== (& (>> mask page) 1) 0))
+              (when (not (slab_free (mut-ref pool) page)) (return (Comparison 1 0)))))))
+      (let bits (slab_bitmap (ref pool)))
+      (when (!= bits mask) (return (Comparison mask bits))))
+
+    (Comparison 0 0))
+
+  (fn compare-fence ((model u64) (actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (assert (and (> (len actions) 0) (<= (len actions) 8)))
+    (cond
+      (on (== model 0) (leases actions))
+      (on (== model 1) (cache-dag actions))
+      (on (== model 2) (revocations actions))
+      (extents actions)))
+
   (fn compare-plan ((model u64) (actions (slice u8))) Comparison
     (uses (read actions))
 
@@ -3140,6 +3415,7 @@
     (when (and (>= tag 40) (< tag 44)) (return (compare-load (- tag 40) actions)))
     (when (and (>= tag 48) (< tag 52)) (return (compare-wrap (- tag 48) actions)))
     (when (and (>= tag 56) (< tag 60)) (return (compare-plan (- tag 56) actions)))
+    (when (and (>= tag 64) (< tag 68)) (return (compare-fence (- tag 64) actions)))
     (let model (& tag 7))
     (cond
       (on (== model 0) (follower actions))
@@ -3221,13 +3497,13 @@
     (let (mut witness) (type (array u8 9)))
     (let (mut checked) (type u64 0))
     (let (mut failed) (type bool false))
-    (for batch 0 8
+    (for batch 0 9
       (let mask (select (>= batch 4) (u64 3) (u64 7)))
       (let rounds
-        (u64 (if (== batch 7) (u64 12288) (if (== batch 6) (u64 8192) (u64 4096)))))
+        (u64 (if (>= batch 7) (u64 12288) (if (== batch 6) (u64 8192) (u64 4096)))))
       (assert (<= rounds 12288))
       (for seed 0 rounds
-        (when (and (not failed) (or (== only 8) (== batch only)))
+        (when (and (not failed) (or (== only 9) (== batch only)))
           (gen-bytes (ref g) trace)
           (set! (at trace 0) (u8 (+ (* batch 8) (& seed mask))))
           (let check (compare trace))
@@ -3255,8 +3531,10 @@
       (let loads (== (at mode 2) 108))
       (let wraps (== (at mode 2) 119))
       (let plans (== (at mode 2) 112))
+      (let fence (== (at mode 2) 102))
       (let expected
         (cond
+          (on fence "--fence")
           (on plans "--plans")
           (on wraps "--wraps")
           (on loads "--loads")
@@ -3266,12 +3544,16 @@
 
       (return
         (sweep
-          (select plans (u64 0x1234) (u64 0x654321))
           (cond
+            (on fence (u64 0xf3ce))
+            (on plans (u64 0x1234))
+            (u64 0x654321))
+          (cond
+            (on fence 8)
             (on plans 7)
             (on wraps 6)
             (on loads 5)
             4))))
     (let args (replay-args))
     (when (not args.valid) (return 2))
-    (sweep (select args.single args.seed (u64 195)) 8)))
+    (sweep (select args.single args.seed (u64 195)) 9)))
