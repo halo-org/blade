@@ -1,0 +1,143 @@
+(module ZzcodecPackets
+  (export main)
+  (import NativeHost Host FdIo Bytes Sha512)
+
+  (fn mix ((h u64) (value u64)) u64
+    (bounds (stack 24) (heap 0) (steps 7))
+
+    (* (^ h value) 1099511628211))
+
+  (fn digest ((h u64) (data (slice u8))) u64
+    (uses (read data))
+    (bounds (stack 1128) (heap 0) (steps 1137159751307))
+
+    (let (mut sum) (type (array u8 64)))
+    (assert (sha512 data sum))
+    (for j 0 64
+      (invariant (<= j 64))
+      (set! h (mix h (at sum j))))
+
+    h)
+
+  (fn pattern ((i u64) (n u64) (salt u64)) u64
+    (bounds (stack 72) (heap 0) (steps 1436))
+
+    (assert (<= n 12))
+    (let (mut packed) (type u64 0))
+    (for j 0 n
+      (invariant (<= j n))
+      (let value
+        (+ (* 31 i i) (* 43 j j) (* 23 i j) (* 13 j) (* (+ salt 2) (+ j 5) (+ i 1))))
+      (let v
+        (cond
+          (on (== i 0) (u64 0))
+          (on (== i 1) (u64 7))
+          (on (== i 2) (% j 8))
+          (on (== i 3) (% (- n (+ j 1)) 8))
+          (on (== i 4) (* 7 (% j 2)))
+          (on (== i 5) (/ j 3))
+          (% (% value 251) 8)))
+      (set! packed (| packed (<< v (* 3 j)))))
+
+    packed)
+
+  (fn digit-at ((packed u64) (index u64)) u64
+    (bounds (stack 24) (heap 0) (steps 13))
+
+    (assert (< index 12))
+    (& (>> packed (* 3 index)) 7))
+
+  (fn sample ((h u64) (packed u64) (n u64)) u64
+    (bounds (stack 1552) (heap 0) (steps 1137159768018))
+
+    (assert (>= n 3))
+    (assert (<= n 12))
+    (let (mut cost) (type (array u64 13)))
+    (let (mut header) (type (array u64 12)))
+    (for back 0 n
+      (invariant (<= back n))
+      (let start (- n (+ back 1)))
+      (let value (digit-at packed start))
+      (let (mut same) (type bool true))
+      (let (mut best) (type u64 255))
+      (for offset 0 n
+        (invariant (<= offset n))
+        (when (<= offset back)
+          (let take (+ offset 1))
+          (when (!= (digit-at packed (+ start offset)) value) (set! same false))
+          (let repeat (and same (> take 1)))
+          (when (or repeat (<= take 4))
+            (let bytes (select repeat (u64 2) (+ take 1)))
+            (let total (+ bytes (at cost (+ start take))))
+            (when (<= total best)
+              (set! best total)
+              (set! (at header start) (select repeat (+ 128 take) take))))))
+
+      (set! (at cost start) best))
+
+    (let (mut result) (type (array u8 24)))
+    (let (mut cursor) (type u64 0))
+    (let (mut size) (type u64 0))
+    (for packet 0 n
+      (invariant (<= packet n))
+      (when (< cursor n)
+        (let tag (at header cursor))
+        (let count (select (>= tag 128) (u64 1) tag))
+        (set! (at result size) (u8 tag))
+        (for k 0 4
+          (invariant (<= k 4))
+          (when (< k count)
+            (set! (at result (+ size k 1)) (u8 (digit-at packed (+ cursor k))))))
+
+        (set! cursor (+ cursor (& tag 127)))
+        (set! size (+ size count 1))))
+
+    (assert (and (== cursor n) (== size (at cost 0))))
+    (digest h (window result 0 size)))
+
+  (fn packets ((n u64) (salt u64)) u64
+    (bounds (stack 1608) (heap 0) (steps 72778225246224))
+
+    (let (mut h) (type u64 1))
+    (for i 0 64
+      (invariant (<= i 64))
+      (set! h (sample h (pattern i n salt) n)))
+
+    h)
+
+  (fn measure ((label (slice u8)) (units u64) (start u64) (hash u64) (expected u64))
+    unit
+    (uses linux (read label))
+    (bounds (stack 256) (heap 0) (steps 1507533523319))
+
+    (let stop (linux-ns))
+    (assert (== hash expected))
+    (assert (write-str 1 label))
+    (assert (write-str 1 " checksum=0x"))
+    (assert (write-hex 1 hash))
+    (when (== (argc) 1)
+      (assert (and (!= stop ClockFailed) (> stop start)))
+      (assert (write-str 1 " ns="))
+      (assert (write-u64 1 (- stop start)))
+      (assert (write-str 1 " ops-per-second="))
+      (assert (write-u64 1 (/ (* units 1000000000) (- stop start)))))
+    (assert (write-line 1 ""))
+    unit)
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 1680) (heap 0) (steps 594286073040484))
+    (spec
+      (ensures (== result 0)))
+
+    (when (and (!= (argc) 1) (not (and (== (argc) 2) (equal-bytes (argv 1) "--check"))))
+      (let _ (exit-group 1)))
+    (measure "zzcodec-packets-3-73" 64 (linux-ns) (packets 3 73) 0x366b92848606f0ef)
+    (measure "zzcodec-packets-4-137" 64 (linux-ns) (packets 4 137) 0xc85954b00fb28daa)
+    (measure "zzcodec-packets-5-83" 64 (linux-ns) (packets 5 83) 0x37ecb00b84e904ee)
+    (measure "zzcodec-packets-6-41" 64 (linux-ns) (packets 6 41) 0x2993b086b4d627da)
+    (measure "zzcodec-packets-7-101" 64 (linux-ns) (packets 7 101) 0xde743367ef291112)
+    (measure "zzcodec-packets-8-197" 64 (linux-ns) (packets 8 197) 0x34ec381e1910e330)
+    (measure "zzcodec-packets-10-29" 64 (linux-ns) (packets 10 29) 0x4397b4c57868d79)
+    (measure "zzcodec-packets-12-13" 64 (linux-ns) (packets 12 13) 0x79454beadd4be8a9)
+    0))

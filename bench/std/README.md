@@ -2519,3 +2519,46 @@ result and its SHA-512 digest on both tiers for the timed rows, alternate
 salts, all octal inputs of lengths three through six, all length-twelve
 inputs over zero and seven, and 4,096 other length-twelve samples. Both
 hashlib and libsodium check the digests.
+
+## Short sequence encodings
+
+Each `zzcodec-<operation>-<n>-<salt>` row uses the binary image
+benchmarks' 64 sequences as strings of octal digits. Each encoding
+contributes one SHA-512 digest to the checksum. The two bit streams
+start with a one-byte bit count, followed by the bits in order from
+the high bit of the first byte. Unused low bits are zero.
+
+- `zzcodec_arithmetic` subdivides an interval of width `16^n` starting
+  at zero. In digit order the eight subintervals take 1, 1, 2, 4, 4,
+  2, 1 and 1 sixteenths of the current width. No rounding is necessary.
+  The final lower endpoint and width each occupy six little-endian bytes.
+- `zzcodec_gamma` adds one to each digit. For a value with a binary
+  representation of length `b`, emit `b - 1` zero bits and then all
+  `b` bits of the value.
+- `zzcodec_packets` finds the shortest packet stream by computing the
+  best byte count for each suffix. A literal packet holds a count from
+  one to four followed by that many digits, one per byte. A run packet
+  holds 128 plus the repeat count and one digit. Runs require at least
+  two copies. When several first packets yield the same total length,
+  take the one that consumes the most digits.
+- `zzcodec_ranks` counts the distinct permutations of the input and
+  finds the input's zero-based lexicographic rank among them. Each
+  result is a little-endian 32-bit integer. The share of permutations
+  starting with a smaller digit equals the fraction of remaining
+  digits smaller than the current one.
+- `zzcodec_rice` encodes changes from the preceding digit, initially
+  zero. Map nonnegative changes to twice their value and negative ones
+  to twice their magnitude minus one. The preceding mapped value starts
+  at zero. It selects `k` equal to zero below three, one from three
+  through six and two otherwise. For a mapped value `v`, emit one zero
+  bit per whole `2^k` in `v`, a one bit and the low `k` bits of `v`.
+- `zzcodec_trits` reads the digits as one unsigned octal integer,
+  most significant digit first. It emits balanced ternary digits in
+  the opposite order, one byte each. Remainder two represents minus
+  one and carries one into the next position. Zero takes one byte.
+
+Independent Python models build intervals from the last digit backward,
+concatenate bit strings, compare packet choices recursively, count
+permutations with factorials and normalize ordinary ternary digits.
+Input coverage, result framing and digest checks match the binary
+image benchmarks.
