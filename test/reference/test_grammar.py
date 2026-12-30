@@ -1698,6 +1698,23 @@ def destructuring_forms():
     yield from continuations(sites, layers, leaves)
 
 
+def axiom_predicate_forms():
+    # An axiom can take another predicate or close before the next
+    # axiom or declaration. Neither continuation can resume inside a
+    # fixed-arity child, even when its parent takes more operands.
+    prefixes = ('', '(axiom init ready) ', '(axiom model live (ok n)) ',
+                '(axiom port (read n)) (axiom tick true) ')
+    targets = ('(axiom test FOCUS)', '(axiom test active FOCUS (last n))',
+               '(axiom test (guard FOCUS)) (axiom done true)',
+               '(axiom test (or live FOCUS ready)) (const size u64 8)')
+    layers = ('(not FOCUS)', '(and ready FOCUS)', '(implies FOCUS (ok n))')
+    leaves = ('(not (busy n)~)', '(old (next n)~)', '(< n (limit)~)',
+              '(== (read p) (peek x)~)', '(- n (used)~)', '(ref (at rows n)~)',
+              '(len (window rows i n)~)', '(if live n (fallback n)~)')
+    sites = tuple(module(prior + target) for prior in prefixes for target in targets)
+    yield from continuations(sites, layers, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1724,7 +1741,8 @@ def recovery_boundaries(cli, grammars):
                                      resource_limit_forms(), layout_header_forms(),
                                      step_limit_forms(), reference_head_forms(),
                                      typed_value_forms(), contracted_lambda_forms(),
-                                     handler_tail_forms(), destructuring_forms()):
+                                     handler_tail_forms(), destructuring_forms(),
+                                     axiom_predicate_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1784,7 +1802,8 @@ def recovery_boundaries(cli, grammars):
                         + 256 + 384 + 256 + 320 + 640 + 512 + 512
                         + 512 + 560 + 512 + 512 + 512 + 512 + 512 + 512
                         + 512 + 576 + 512 + 512 + 512 + 512 + 512 + 512
-                        + 512 + 512 + 1024 + 512 + 512 + 1024 + 1024 + 1024 + 1024 + 1024)
+                        + 512 + 512 + 1024 + 512 + 512 + 1024 + 1024 + 1024 + 1024 + 1024
+                        + 1024)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
