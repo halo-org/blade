@@ -6,6 +6,7 @@
 
 #include <assert.h>
 #include <elf.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -185,11 +186,16 @@ static void collect(const char *path, int lisp, FILE *out)
            instructions - before, code, end - HEAD - code);
 }
 
+static const char *const conditions[] = {
+    "o","no","b","ae","e","ne","be","a","s","ns","p","np","l","ge","le","g"
+};
+static const char *const regs[] = {
+    "rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi",
+    "r8","r9","r10","r11","r12","r13","r14","r15"
+};
+
 static int mnemonic(Instruction d, const char *name)
 {
-    static const char *const conditions[] = {
-        "o","no","b","ae","e","ne","be","a","s","ns","p","np","l","ge","le","g"
-    };
 #define NAME(op) [op] = #op
     static const char *const words[OP_COUNT] = {
         NAME(MOV), NAME(MOVZX), NAME(MOVSX), NAME(LEA), NAME(ADD), NAME(OR), NAME(ADC),
@@ -235,10 +241,6 @@ static int mnemonic(Instruction d, const char *name)
    SIB fields to check the register names and scale in the listing. */
 static int address(Instruction d, const char *line)
 {
-    static const char *const regs[] = {
-        "rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi",
-        "r8","r9","r10","r11","r12","r13","r14","r15"
-    };
     const char *p = strchr(line, '[');
     if (!p) return 0;
     ++p;
@@ -312,6 +314,13 @@ static void indexed_stream(FILE *out)
         indexed_instruction(&b, b.next, b.size, SETCC);
         assert(fwrite(b.code, 1, b.size, out) == b.size);
     }
+    for (unsigned i = 0; i < UNARY_CASES; ++i) {
+        encode_unary(&b, i);
+        indexed_instruction(&b, 0, b.next, i & 2 ? NEG : NOT);
+        indexed_instruction(&b, b.next, b.move, i & 1 ? SBB : ADC);
+        indexed_instruction(&b, b.move, b.size, SETCC);
+        assert(fwrite(b.code, 1, b.size, out) == b.size);
+    }
     for (unsigned i = 0; i < PARTIAL_CASES; ++i) {
         encode_partial(&b, i);
         indexed_instruction(&b, 0, b.next, CMP);
@@ -361,7 +370,8 @@ static void compare(const char *path, const char *listing)
 {
     FILE *in = fopen(path, "rb"), *text = fopen(listing, "r");
     assert(in && text);
-    enum { templates = BRANCH_CASES + CARRY_CASES + PARTIAL_CASES + SELECT_CASES + SHIFT_BIT_CASES };
+    enum { templates = BRANCH_CASES + CARRY_CASES + PARTIAL_CASES + SELECT_CASES +
+                       SHIFT_BIT_CASES + UNARY_CASES };
     static uint8_t flat[LIMIT + templates * sizeof(((IndexedCase *)0)->code)];
     unsigned n = fread(flat, 1, sizeof flat, in), pc = 0, checked = 0;
     assert(n && feof(in) && !ferror(in) && !fclose(in));
@@ -404,8 +414,34 @@ static void compare(const char *path, const char *listing)
     printf("objdump_agreements=%u bytes=%u addresses=%u\n", checked, pc, addresses);
 }
 
+/* Give GNU as the original operands rather than a disassembly. Compare
+   all bytes, including REX, displacement and immediate size choices. */
+static void unary_assembly(const char *path)
+{
+    FILE *out = fopen(path, "wb");
+    assert(out);
+    for (unsigned i = 0; i < UNARY_CASES; ++i) {
+        IndexedCase b;
+        encode_unary(&b, i);
+        char size = b.width == 8 ? 'b' : b.width == 16 ? 'w' : b.width == 32 ? 'l' : 'q';
+        const char *base = regs[b.reg], *index = regs[b.index];
+        printf("%s%c %d(%%%s,%%%s,%u)\n", i & 2 ? "neg" : "not", size,
+               b.disp, base, index, b.scale);
+        printf("%s%c $%" PRId64 ",%d(%%%s,%%%s,%u)\n", i & 1 ? "sbb" : "adc", size,
+               b.imm, b.disp, base, index, b.scale);
+        printf("set%s %d(%%%s,%%%s,%u)\n", conditions[b.cc], b.disp + FLAG_SLOT,
+               base, index, b.scale);
+        assert(fwrite(b.code, 1, b.size, out) == b.size);
+    }
+    assert(!fclose(out) && !fclose(stdout));
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 3 && !strcmp(argv[1], "--unary")) {
+        unary_assembly(argv[2]);
+        return 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "--compare")) {
         compare(argv[2], argv[3]);
         return 0;
@@ -427,12 +463,14 @@ int main(int argc, char **argv)
     unsigned original = instructions;
     indexed_stream(out);
     assert(instructions == original + 3 * BRANCH_CASES + 2 * CARRY_CASES +
-                           3 * PARTIAL_CASES + 3 * SELECT_CASES + 4 * SHIFT_BIT_CASES);
+                           3 * PARTIAL_CASES + 3 * SELECT_CASES + 4 * SHIFT_BIT_CASES +
+                           3 * UNARY_CASES);
     assert(!fclose(out));
     unsigned families = 0, rex = 0, longest = 0;
     for (unsigned i = 0; i < OP_COUNT; ++i) families += !!hits[i];
     for (unsigned i = 0x40; i <= 0x4f; ++i) rex += prefixes[i];
     for (unsigned i = 1; i < 16; ++i) if (width[i]) longest = i;
+    printf("unary_carry_templates=%u\n", UNARY_CASES);
     printf("shifted_bit_templates=%u\n", SHIFT_BIT_CASES);
     printf("updated_select_templates=%u\n", SELECT_CASES);
     printf("partial_flag_templates=%u\n", PARTIAL_CASES);
