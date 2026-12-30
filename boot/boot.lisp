@@ -576,8 +576,10 @@
 ; entry invalidate the marker. Direct argument pushes preserve RAX.
 (define held #f) (define held-offset 0)
 ; Builtins take precedence even when a local has the same spelling.
-; A local hit only needs that check after check-entry has seen such a
-; binding. Keep this conservative flag across scopes and modules.
+; Only a binding with a builtin spelling can hide one from a fast
+; value lookup. Switch to the filtered lookups on the first collision
+; and keep them across scopes and modules. Never change env itself:
+; assignment and address lookup still need the actual frame slot.
 (define builtins '((true) (false) (unit)))
 (define builtin-local #f)
 ; Cache checked names, not slots. Scan backwards so a local comparison
@@ -586,15 +588,19 @@
 (define simple-name (lambda (s i)
   (if (< i 0) nil
     (if (= (bytes-ref s i) 46) (fail "dotted local binding" s) (simple-name s (- i 1))))))
-(define check-name (lambda (s) (simple-name s (- (length s) 1))))
-(define check-entry (lambda (key)
-  (if (= key (vector-ref simple-names (symbol-slot key))) nil
-    (begin (check-name (symbol->bytes key))
-      (if (assq key builtins)
-        (begin (set! builtin-local #t) (set! push-args shadow-push-args)) nil)
-      (vector-set! simple-names (symbol-slot key) key)))))
+(define check-name (lambda (key s)
+  (simple-name s (- (length s) 1))
+  (if (assq key builtins)
+    (begin
+      (set! builtin-local #t)
+      (set! push-args shadow-push-args)
+      (set! identifier shadow-identifier)
+      (set! field shadow-field)
+      (set! local-condition shadow-local-condition)) nil)
+  (vector-set! simple-names (symbol-slot key) key)))
 (define local (lambda (key t off)
-  (check-entry key) (set! env (cons (cons key (cons t off)) env))))
+  (if (= key (vector-ref simple-names (symbol-slot key))) nil (check-name key (symbol->bytes key)))
+  (set! env (cons (cons key (cons t off)) env))))
 ; Displaced scalar loads use RBP for a frame slot or RAX for a field.
 (define load-at (lambda (base off op)
   (if op
@@ -704,8 +710,8 @@
 ; Pass the cached field alongside the local binding. A different
 ; referent can change both the type and the displacement, even for
 ; the same dotted spelling.
-(define field (lambda (x value entry p)
-  (if (if builtin-local (if (assq (car (cdr x)) builtins) #f entry) entry)
+(define direct-field (lambda (x value entry p)
+  (if entry
     (if (if (pair? (car entry)) (assq (car (car entry)) references) #f)
       (begin
         (if (if (= pc held) (= held-offset (cdr entry)) #f) nil (offset 0x458b48 (cdr entry)))
@@ -720,6 +726,9 @@
               (fail "field of non-struct" (field-form x))))))
       (record-field x value (car entry) (cdr entry)))
     (field-at x value (effective (expr (car (cdr x)))) (third x)))))
+(define field direct-field)
+(define shadow-field (lambda (x value entry p)
+  (direct-field x value (if (assq (car (cdr x)) builtins) #f entry) p)))
 (define record-field (lambda (x value t off)
   (if (if (< off 0) (= (head t) 'struct) #f)
     (local-field value off (find-field t (car (cdr (cdr x))) x (fields t)))
@@ -1257,8 +1266,8 @@
       (if (if (number? b) #t (assq b builtins)) (cmp op t b)
         (if (assq (rhs t b (if n (named-operand b n compare-int) #f) #f) signed-types)
           (car (cdr (cdr op))) (car (cdr op))))))))
-(define local-condition (lambda (op a b entry)
-  (if (if builtin-local (if (assq a builtins) #f entry) entry)
+(define direct-local-condition (lambda (op a b entry)
+  (if entry
     (begin (set! entry (cdr entry))
       (if (if (pair? (car entry)) (assq (car (car entry)) references)
             (assq (car entry) '((u64) (u8) (bool) (u32) (i8) (i32) (i64) (literal) (linux))))
@@ -1266,6 +1275,9 @@
           (if (number? b) (if (if (< b 0) #f (< b 128)) b #f) (index-operand b #f)))
         (cmp op (untag (slot #t (car entry) (cdr entry))) b)))
     (cmp op (scalar a) b))))
+(define local-condition direct-local-condition)
+(define shadow-local-condition (lambda (op a b entry)
+  (direct-local-condition op a b (if (assq a builtins) #f entry))))
 ; A bool occupies one byte even when its frame slot is a full word.
 ; Compare that byte with zero, not one. Loads may see any nonzero value.
 (define test-name (lambda (x binding yes)
@@ -1368,9 +1380,6 @@
         (push-args (cdr params) (cdr xs)
           (if (symbol? (car (cdr xs))) (assq (car (cdr xs)) env) #f))))
     (error "too many arguments"))))
-; Avoid checking every argument for a builtin collision. Once a local
-; takes a builtin name, check-entry switches the remaining calls to
-; this filter. Address and assignment lookups still see the real slot.
 (define push-args direct-push-args)
 (define shadow-push-args (lambda (params xs b)
   (direct-push-args params xs (if (assq (car xs) builtins) #f b))))
@@ -1398,8 +1407,8 @@
       (begin (set! active (car item)) (set! env nil) (set! item (cdr (cdr (cdr item))))
         (typed (canonical (car item)) (car (cdr item)))))
     (fail "expected constant" (third item)))))
-(define identifier (lambda (x t b)
-  (if (if builtin-local (if (assq x builtins) #f b) b)
+(define direct-identifier (lambda (x t b)
+  (if b
     (if (= (car (cdr b)) 'u64)
       ; Identifier always requests a value, never the slot address.
       (begin
@@ -1409,6 +1418,10 @@
     (if (assq x builtins)
       (begin (literal (if (= x 'true) 1 0)) (set! value-end pc) (if (= x 'unit) 'unit 'bool))
       (named-value x t #f (vector-ref splits (symbol-slot x)))))))
+
+(define identifier direct-identifier)
+(define shadow-identifier (lambda (x t b)
+  (direct-identifier x t (if (assq x builtins) #f b))))
 
 ; Raw syscall convention: pop operands into rdi,rsi,rdx,r10,r8,r9.
 ; The two-argument I/O forms take their byte count from a slice or array.
@@ -1565,7 +1578,8 @@
           (if (< frame-offset -2147483647) (error "frame too large") nil))
         (reserve (width t)))
       (offset 0x458948 frame-offset) (set! held-offset frame-offset) (set! held pc)))
-  (check-entry key) (set! env (cons (cons key (cons t frame-offset)) env))))
+  (if (= key (vector-ref simple-names (symbol-slot key))) nil (check-name key (symbol->bytes key)))
+  (set! env (cons (cons key (cons t frame-offset)) env))))
 (define statements nil)
 (define stmt (lambda (k f) (set! statements (bind k f statements))))
 (define typed-local (lambda (key t init)
@@ -1788,7 +1802,12 @@
   (set-cdr! result nil)))
 ; Check names in binding order, just before lowering the body.
 (define check-params (lambda (xs)
-  (if (null? xs) nil (begin (check-params (cdr xs)) (check-entry (car (car xs)))))))
+  (if (null? xs) nil
+    (begin
+      (check-params (cdr xs))
+      (set! xs (car (car xs)))
+      (if (= xs (vector-ref simple-names (symbol-slot xs))) nil
+        (check-name xs (symbol->bytes xs)))))))
 (define prologue "\x55\x48\x89\xe5\x48\x81\xec\x00\x00\x00\x00")
 ; Startup requires a main function, so this list is nonempty. Carry the
 ; current declaration alongside the list of items, as in prepare-decls.
