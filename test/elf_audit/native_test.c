@@ -1044,8 +1044,8 @@ static void compact(size_t table, uint64_t peak) {
 
 /* The startup call must reach the stub, the stub's jump must reach a
    function and the first frame must start after the runtime. Exercise
-   their distinct origins at every byte of the headers, startup sequence,
-   stub, first directory row and footer. No edited image is executed. */
+   their distinct origins at every byte of the headers, startup code,
+   index check, stub, first directory row and footer. No edited image is executed. */
 static unsigned layout_checks, shifted_loads, layout_cuts;
 static void put_field(size_t at, uint64_t value, unsigned width) {
     for (unsigned i = 0; i < width; ++i) file[at+i] = value >> (8*i);
@@ -1053,7 +1053,7 @@ static void put_field(size_t at, uint64_t value, unsigned width) {
 static void layout_boundaries(const char *path, size_t table) {
     Native out;
     size_t n = image.length, stub = table-28;
-    const size_t start[] = {0,stub,n-16}, end[] = {152,table+16,n+1};
+    const size_t start[] = {0,stub,n-16}, end[] = {168,table+16,n+1};
     const size_t field[] = {128,table-4,table}, origin[] = {132,table,0};
     unsigned before = layout_checks;
     check(table+16 <= n-16 && le(file+128,4)+132 == stub,path);
@@ -1069,7 +1069,7 @@ static void layout_boundaries(const char *path, size_t table) {
         }
         put_field(field[i],saved,4);
     }
-    check(layout_checks-before == 3*(152+44+17)-1,path);
+    check(layout_checks-before == 3*(168+44+17)-1,path);
     rejected += layout_checks-before;
     /* Preserve the entry's segment-relative offset across a page move.
        A valid generic mapping must still fail the fixed-address ABI. */
@@ -1222,7 +1222,7 @@ static void relocation_pairs(const char *path, size_t table) {
     put_field(58,64,2);
     put_field(60,1,2);
     /* A complete section header over the startup code is invalid too. */
-    for (unsigned target = 120; target < 152; ++target) {
+    for (unsigned target = 120; target < 168; ++target) {
         put_field(40,target,8);
         check(!audit_native(&image,&out) && !out.pc,path);
         ++section_starts;
@@ -1303,6 +1303,61 @@ static void split_loads(const char *path) {
     control(NULL);
 }
 
+/* Map a suffix of a header copy at the last user page. It can be
+   either read/write or executable, but only the non-executable mapping
+   may zero-fill the page. The exact virtual limit is exclusive. */
+static unsigned high_rejected;
+static void high_page(const char *path) {
+    static const unsigned cuts[] = {0,1,7,8,15,16,23,24,31,32,39,40,47,48,55,56,63};
+    const uint64_t last = (UINT64_C(1)<<47)-4096;
+    size_t n = image.length, ph = (n+7)&~(size_t)7;
+    size_t page = (ph+112+8191)&~(size_t)8191, length = page+64;
+    check(length <= MAX_FILE,path);
+    memset(file+n,0,length-n);
+    memcpy(file+page,file,64);
+    put_field(32,ph,8);
+    put_field(56,2,2);
+    unsigned before = high_rejected;
+    for (unsigned swap = 0; swap < 2; ++swap)
+    for (unsigned i = 0; i < sizeof cuts/sizeof *cuts; ++i) {
+        size_t cut = cuts[i], data = ph+56*swap;
+        memcpy(file+ph+56*(1-swap),file+64,56);
+        load_header(data,page+cut,length,last-page);
+        put_field(data+4,6,4);
+        put_field(data+48,4096,8);
+        Native out;
+        check(parse(&image,file,length) && image.count == 1,path);
+        check(!segment(&image,last+cut) && !audit_native(&image,&out) && !out.pc,path);
+        put_field(24,last+cut,8);
+        check(!parse(&image,file,length),path); /* entry in data */
+        put_field(24,0x400078,8);
+        put_field(data+4,7,4);
+        check(!parse(&image,file,length),path); /* W+X */
+        put_field(data+4,5,4);
+        check(parse(&image,file,length) && image.count == 2,path);
+        const Segment *s = segment(&image,last+63);
+        check(s && s->off == page+cut && s->size == 64-cut && !segment(&image,last+64),path);
+        check(!audit_native(&image,&out) && !out.pc,path);
+        put_field(data+40,4096-cut,8);
+        check(!parse(&image,file,length),path); /* executable zero-fill */
+        put_field(data+4,6,4);
+        check(parse(&image,file,length) && image.count == 1,path);
+        check(!audit_native(&image,&out) && !out.pc,path);
+        check(!parse(&image,file,length-1),path); /* one missing file byte */
+        put_field(data+40,4097-cut,8);
+        check(!parse(&image,file,length),path); /* one extra virtual byte */
+        put_field(data+40,4096-cut,8);
+        put_field(data+48,8192,8);
+        check(!parse(&image,file,length),path); /* last page is odd */
+        high_rejected += 9;
+    }
+    check(high_rejected-before == 2*9*(sizeof cuts/sizeof *cuts),path);
+    rejected += high_rejected-before;
+    memcpy(file,file+page,64);
+    check(parse(&image,file,n),path);
+    control(NULL);
+}
+
 int main(int argc, char **argv) {
     check(argc >= 44,"expected directory or -, compilers, examples, CT cases and benchmarks");
     if (strcmp(argv[1],"-")) directory = argv[1];
@@ -1326,6 +1381,7 @@ int main(int argc, char **argv) {
         rebased_loads(argv[i]);
         relocation_pairs(argv[i],table);
         split_loads(argv[i]);
+        high_page(argv[i]);
         profile_contracts(argv[i],table,&out,i <= 3);
         if (i == 2) compiler(table);
         if (i == 4) compact(table,out.peak);
@@ -1352,13 +1408,14 @@ int main(int argc, char **argv) {
     check(rejected >= 30000+aliases && directory_rejected >= 20000 && reordered,"directory fields");
     check(aliases >= 15000 && rejected >= 45000,"frame start aliases");
     unsigned images = argc-2;
-    check(layout_checks == 638*images && shifted_loads == 6*images,"layout fields");
+    check(layout_checks == 686*images && shifted_loads == 6*images,"layout fields");
     check(layout_cuts == 18*images && rejected >= 60000,"layout coverage");
     check(fuel_pairs == 372*images && load_windows == 24*images,"load and fuel coverage");
     check(rebased == 6*11*4*images,"rebased load coverage");
     check(rel_pairs == 56*images && section_tails == 65*images,"relative and section fields");
-    check(section_starts == 32*images,"startup sections");
-    check(rejected >= 205000,"native rejection total");
+    check(section_starts == 48*images,"startup sections");
+    check(rejected >= 245000,"native rejection total");
+    printf("high_page_rejected=%u%c",high_rejected,10);
     printf("split_loads=%u startup_sections=%u%c",split_rejected,section_starts,10);
     printf("rebased_loads=%u relocation_pairs=%u section_tails=%u%c",
            rebased,rel_pairs,section_tails,10);
