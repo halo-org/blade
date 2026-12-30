@@ -442,6 +442,60 @@
 
     (- (len formats) (len rows.data)))
 
+  (fn minimal-replay ((s (ref Launch)) (c (ref Coverage))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (let model "test/property/model.blade")
+    (let claims (audit-pair s (args "audit --status --std" model)))
+    (need
+      (== (exact-count claims "  ensures [proved] (<= result.count (len trace))") 2)
+      "property trace bounds")
+    (need
+      (exact-line claims "  ensures [proved] (<= result.count (len actions))")
+      "model trace bound")
+    (set! c.checks (+ c.checks 2))
+    (let broken
+      (replacement
+        (load "std/collections/collections.blade") "(^ word mask)" "(+ word mask)"))
+    (save (path s "@/bits.blade") broken)
+    (let witness
+      "E142 invariant violated: bits / initial: empty / actions: set 0 clear 0 / expected: 0 / actual: 2 / replay: --seed 3\n")
+    (let pair
+      (replacement
+        (load model) "(gen-actions (ref g) actions 3 127)"
+        "(set! (at actions 0) 0) (set! (at actions 1) 128)"))
+    (for tier 0 2
+      (let compiler
+        (args
+          (compile-mode (select (== tier 0) "dev" "build"))
+          "--nonfunc --std @/bits.blade"))
+      (build-image s (args compiler model) "@/model")
+      (verify-both s "@/model" 0)
+      (execute s "@/model --replay 3" 1)
+      (require s (and (same s.output witness) (== (len s.errors) 0)) witness)
+      (let printed (rest s.output (find s.output "--seed")))
+      (let replay (args "@/model" (window printed 0 (- (len printed) 1))))
+      (quiet s "@/model --replay 1" 0)
+      (execute s replay 1)
+      (require s (and (same s.output witness) (== (len s.errors) 0)) replay)
+      (set! c.replays (+ c.replays 3))
+      (let (mut spans) (Cursor "0 0|0 1|1 1|0 2"))
+      (for i 0 4
+        (let span (split (ref spans) 124))
+        (let check (join "(check-bits (window actions " (join span "))")))
+        (save (path s "@/direct.blade") (replacement pair "(check-bits actions)" check))
+        (build-image s (args compiler "@/direct.blade") "@/direct")
+        (verify-both s "@/direct" 0)
+        (if (== i 3)
+          (body
+            (execute s "@/direct --replay 0000000000000003" 1)
+            (require s (and (same s.output witness) (== (len s.errors) 0)) witness))
+          (quiet s "@/direct --replay 3" 0))
+        (set! c.replays (+ c.replays 1))))
+
+    unit)
+
   (fn counterexamples ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -465,6 +519,7 @@
       (require s (== (len s.output) 0) "invalid seed produced a report")
       (set! c.checks (+ c.checks 1)))
 
+    (minimal-replay s c)
     (cross-fuzz s c false)
     (buffered-controls s c)
     (let before c.rejected)
