@@ -327,6 +327,12 @@ if ! "$compiler" "$@" -std=c11 -pedantic -Wall -Wextra -Werror -O3 -ffunction-se
     "$src/bench_pulseruns.c" "$src/pulseruns.c" \
     "$src/bench_pulseperms.c" "$src/pulseperms.c" \
     "$src/bench_pulsesource.c" "$src/pulsesource.c" \
+    "$src/bench_pulseperiods.c" "$src/pulseperiods.c" \
+    "$src/bench_pulsereserve.c" "$src/pulsereserve.c" \
+    "$src/bench_pulseflips.c" "$src/pulseflips.c" \
+    "$src/bench_pulsechains.c" "$src/pulsechains.c" \
+    "$src/bench_pulseislands.c" "$src/pulseislands.c" \
+    "$src/bench_pulselevels.c" "$src/pulselevels.c" \
     "$src/tests.c" -lcrypto -o "$d/gcc"; then
     die 'C reference build failed. Check the C compiler and the OpenSSL development headers and libcrypto.'
 fi
@@ -428,6 +434,7 @@ pulses='pulsepairs pulsegaps pulsegroup pulseedits pulsetaps pulseways pulsevote
 pulses="$pulses pulsebalance pulsefill pulsepack pulsebands pulseranks pulsequeue"
 pulses="$pulses pulsemirror pulsecover pulsebrackets pulsepaths pulserain pulsewords"
 pulses="$pulses pulsetraffic pulseholds pulseunique pulseruns pulseperms pulsesource"
+pulses="$pulses pulseperiods pulsereserve pulseflips pulsechains pulseislands pulselevels"
 
 build_suites() {
     target=$1; shift

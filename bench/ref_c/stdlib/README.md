@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 4,289 workloads in both Blade Dev and Release,
+The first command checks 4,385 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -320,6 +320,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [pulseruns](pulseruns.blade) | Fewest flips and number of closest signals for each exact run count |
 | [pulseperms](pulseperms.blade) | Permutations matching a prescribed pattern of rises and falls |
 | [pulsesource](pulsesource.blade) | Source counts for intervals observed through adjacent ORs |
+| [pulseperiods](pulseperiods.blade) | Shortest period and number of nonempty proper borders of each prefix |
+| [pulsereserve](pulsereserve.blade) | Starting fuel and first empty tank for each cyclic route |
+| [pulseflips](pulseflips.blade) | Most set bits after inverting one nonempty interval and number of optimal choices |
+| [pulsechains](pulsechains.blade) | Tilings with unlike dominoes and total domino count per prefix |
+| [pulseislands](pulseislands.blade) | Longest run of ones and number of runs after each single deletion |
+| [pulselevels](pulselevels.blade) | Pairwise height differences and equal heights along a walk |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1829,6 +1835,46 @@ both source bits to zero. A run of r ones forbids adjacent source zeros.
 With zero, one or two endpoints forced to zero, the counts are the
 Fibonacci numbers at indices r + 3, r + 1 and r − 1, starting with
 F(0) = 0 and F(1) = 1.
+
+The period rows find the smallest shift that agrees with each prefix
+where the copies overlap. The full prefix length is always a valid
+shift. Each smaller positive shift corresponds to a nonempty proper
+border, a prefix that is also a suffix. C compares packed bit ranges.
+Blade maintains a two-way transition table for the longest border and
+counts shorter borders through its chain of suffixes.
+
+The reserve rows start at each position on a ring and travel one lap.
+A one adds two units of fuel and a zero consumes one. Both record the
+least starting fuel that avoids a deficit and the first time the tank
+is empty, including time zero. C adds one unit whenever the tank would
+run dry and records the last such step. Blade compares the lowest fuel
+levels before and after wrapping, preferring the earlier minimum.
+
+The flips rows invert exactly one nonempty interval in each prefix.
+Both record the maximum resulting number of ones and the number of
+intervals that achieve it. C tries every left endpoint when a bit
+arrives. Blade extends the best suffix or starts a new one, keeping
+both choices when the old suffix has zero gain.
+
+The chains rows tile each prefix with single bits and dominoes that
+cover two different adjacent bits. Both count tilings and sum the
+number of dominoes across them. Blade considers which tile ends the
+prefix. C factors the signal at equal neighbors. In an alternating
+chain of length m, a tiling with d dominoes chooses their positions
+among m − d tiles.
+
+The islands rows remove one position at a time from the original
+signal and join the remaining parts. Both report the longest run of
+ones and the number of runs of ones, both zero if none remain. C skips
+the deleted bit during a scan. Blade combines prefix and suffix summaries,
+merging the two boundary runs when both touch the deletion.
+
+The levels rows follow a walk from height zero, going up one for each
+one and down one for each zero. After each step both sum absolute height
+differences over unordered pairs of visits, including the initial visit,
+and count pairs at equal heights. C sums step differences on intervals.
+Blade tracks visits below the current height. Moving one level changes
+the distance to each previous visit by exactly one in either direction.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

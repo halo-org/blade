@@ -229,6 +229,12 @@
 #include "pulseruns.h"
 #include "pulseperms.h"
 #include "pulsesource.h"
+#include "pulseperiods.h"
+#include "pulsereserve.h"
+#include "pulseflips.h"
+#include "pulsechains.h"
+#include "pulseislands.h"
+#include "pulselevels.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -2806,6 +2812,72 @@ static void pulsesource_cases(void) {
           "independent runs between forced endpoints");
 }
 
+static void pulseperiods_cases(void) {
+    check(pulseperiods_sample(1, 0, 1, 2) == UINT64_C(0x08a6150004e51b82),
+          "empty proper border set");
+    check(pulseperiods_sample(1, 1, 32, 14) == UINT64_C(0x07516c816916b401),
+          "every shorter prefix is a border");
+    check(pulseperiods_sample(1, 2, 13, 2) == UINT64_C(0x0630c02de3406704),
+          "period need not divide length");
+    check(pulseperiods_sample(1, 63, 32, 9) == UINT64_C(0xff20e1ae68e88266),
+          "border fallback after mismatch");
+}
+
+static void pulsereserve_cases(void) {
+    check(pulsereserve_sample(1, 0, 32, 1) == UINT64_C(0x0e734418647de181),
+          "a shortfall on every step");
+    check(pulsereserve_sample(1, 1, 7, 15) == UINT64_C(0xbdb26ea7fe53b262),
+          "surplus throughout");
+    check(pulsereserve_sample(1, 2, 13, 9) == UINT64_C(0xc24b1a73bc7d7487),
+          "first step or seam shortage");
+    check(pulsereserve_sample(1, 63, 32, 5) == UINT64_C(0xd6d67255aa4cbb5b),
+          "lowest supply across cyclic starts");
+}
+
+static void pulseflips_cases(void) {
+    check(pulseflips_sample(1, 1, 1, 14) == UINT64_C(0x00000100000001b3),
+          "the single bit must be inverted");
+    check(pulseflips_sample(1, 1, 32, 1) == UINT64_C(0x973e3796f7d9df41),
+          "every singleton is optimal");
+    check(pulseflips_sample(1, 0, 32, 15) == UINT64_C(0xe336210804f61e01),
+          "invert the entire dark signal");
+    check(pulseflips_sample(1, 2, 31, 9) == UINT64_C(0x99e155508db8cf23),
+          "tied intervals at alternating sites");
+}
+
+static void pulsechains_cases(void) {
+    check(pulsechains_sample(1, 0, 32, 1) == UINT64_C(0xfa50643154247f01),
+          "only single tiles fit");
+    check(pulsechains_sample(1, 3, 2, 1) == UINT64_C(0xa0017708563b8130),
+          "one optional domino");
+    check(pulsechains_sample(1, 2, 32, 14) == UINT64_C(0xd339a69131700bf9),
+          "one uninterrupted alternating chain");
+    check(pulsechains_sample(1, 63, 32, 9) == UINT64_C(0xffbba3c725f2ffd5),
+          "independent choices across equal neighbors");
+}
+
+static void pulseislands_cases(void) {
+    check(pulseislands_sample(1, 1, 1, 9) == UINT64_C(0x0000000000000000),
+          "empty signal after deletion");
+    check(pulseislands_sample(1, 1, 32, 2) == UINT64_C(0x04816d052dc66ca1),
+          "shorten one uninterrupted island");
+    check(pulseislands_sample(1, 3, 9, 14) == UINT64_C(0xa6bbcc5f3874df95),
+          "remove a peak or join two islands");
+    check(pulseislands_sample(1, 63, 32, 9) == UINT64_C(0xdd5e22c22f421ce5),
+          "competing islands on both sides");
+}
+
+static void pulselevels_cases(void) {
+    check(pulselevels_sample(1, 0, 1, 5) == UINT64_C(0x08a6150004e51b82),
+          "one descending step");
+    check(pulselevels_sample(1, 1, 32, 14) == UINT64_C(0xd75928ce9ea2f8f1),
+          "all levels distinct");
+    check(pulselevels_sample(1, 2, 32, 9) == UINT64_C(0xf06860a9180e98e1),
+          "two repeatedly visited heights");
+    check(pulselevels_sample(1, 63, 32, 9) == UINT64_C(0x86e1cc2be2c4439a),
+          "returns on both sides of the origin");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -3052,4 +3124,10 @@ void test_kernels(void) {
     pulseruns_cases();
     pulseperms_cases();
     pulsesource_cases();
+    pulseperiods_cases();
+    pulsereserve_cases();
+    pulseflips_cases();
+    pulsechains_cases();
+    pulseislands_cases();
+    pulselevels_cases();
 }
