@@ -3028,30 +3028,6 @@
 
     (return n))
 
-  (fn literal-prefix ((c (ref Driver)) (d u64) (arg u64) (end u64)) bool
-    (uses (write c))
-    (bounds (stack 1896) (steps 562949953421312))
-
-    (let (mut data) (type (array u8 16)))
-    (let n (prefix-literal c d arg end data))
-    (when (is-zero n) (return false))
-    (let o c.out)
-    (load-rcx c (child arg))
-    (unpack-local c arg)
-    (le o 0x798d48c68948 6)
-    (byte o n)
-    (le o 0x77d73948c031 6)
-    (byte o (- (* 8 n) 1))
-    (for i 0 n
-      (invariant (<= i n))
-      (le24-byte o 0x0e3c80 (at data i))
-      (when (< (+ i 1) n)
-        (byte-pair o 117 (- (* 8 (- n i)) 7))
-        (le16 o 0xc1ff)))
-
-    (le24 o 0xc0940f)
-    (return true))
-
   (fn byte-lookup ((c (ref Driver)) (d u64) (arg u64)) bool
     (uses (write c))
     (bounds (stack 1832) (steps 1125899906842624))
@@ -3371,7 +3347,7 @@
     (let d (find-decl c id))
     (return (select-word (or (is-zero d) (other-tag c d Tok.Fn)) 0 d)))
 
-  (fn local-call ((c (ref Driver)) (id u64)) u64
+  (fn local-call ((c (ref Driver)) (id u64) (branch bool) (chain u64)) u64
     (uses (write c))
     (bounds (stack 2072) (steps 9007199254740992))
 
@@ -3382,8 +3358,8 @@
     (let d (named-function c id))
     (when (is-zero d) (return 0))
     (let t (resolve-type c (after-second c d)))
-    (when (and (== t 1) (literal-prefix c d arg end)) (return t))
-    (when (or (!= t 4) (unit-name c arg)) (return 0))
+    (when (== t ValueType.Bool) (return (emit-prefix c d arg end branch chain)))
+    (when (or branch (!= t 4) (unit-name c arg)) (return 0))
     (when (scan-span c d arg end 0) (return t))
     (when (or (!= end (second-slot arg)) (not (value-name c (child arg)))) (return 0))
     (return (select-word (or (byte-lookup c d arg) (first-ge c d arg)) t 0)))
@@ -4476,7 +4452,7 @@
     (when (== k Tok.Case) (return (apply c id (next c id))))
     (when (== k Tok.Head)
       (when c.tuned
-        (let result (local-call c id))
+        (let result (local-call c id false 0))
         (when (nonzero result) (return result)))
       (let (mut mask) (call-spills c id))
       (when (nonzero mask)
@@ -5619,35 +5595,46 @@
         (when (== n 3) (fixed o "83c102 0fb63408 c1e610 09f7"))))
     (return (bind-short o done)))
 
-  (fn prefix-failure ((c (ref Driver)) (id u64) (chain u64)) u64
+  (fn emit-prefix
+    ((c (ref Driver)) (d u64) (arg u64) (end u64) (branch bool) (chain u64)) u64
     (uses (write c))
-    (bounds (stack 1928) (steps 9007199254740992))
+    (bounds (stack 1928) (steps 562949953421312))
 
-    (when (or (!= (+ id 4) (next c id)) (other-tag c (third-slot id) Tok.Bytes))
-      (return 0))
-    (let d (named-function c id))
-    (when (or (is-zero d) (!= (resolve-type c (after-second c d)) 1)) (return 0))
     (let (mut data) (type (array u8 16)))
-    (let n (prefix-literal c d (child id) (next c id) data))
+    (let n (prefix-literal c d arg end data))
     (when (is-zero n) (return 0))
     (let o c.out)
-    (load-rcx c (second-slot id))
-    (unpack-local c (child id))
+    (load-rcx c (child arg))
+    (unpack-local c arg)
+    (when (not branch)
+      (le o 0x798d48c68948 6)
+      (byte o n)
+      (le o 0x77d73948c031 6)
+      (byte o (- (* 8 n) 1))
+      (for i 0 n
+        (invariant (<= i n))
+        (le24-byte o 0x0e3c80 (at data i))
+        (when (< (+ i 1) n)
+          (byte-pair o 117 (- (* 8 (- n i)) 7))
+          (le16 o 0xc1ff)))
+
+      (le24 o 0xc0940f)
+      (return ValueType.Bool))
     (le24-byte o 0x798d48 n)
-    (let (mut pos) (chain-jump c chain 0xd73948 0x870f))
+    (set! chain (chain-jump c chain 0xd73948 0x870f))
     (when (between n 2 4)
       (prefix-word c n)
       (le16 o 0xff81)
       (for i 0 4
         (byte o (at data i)))
 
-      (return (chain-jump c pos 0 0x850f)))
+      (return (chain-jump c chain 0 0x850f)))
     (for i 0 n
       (when (nonzero i) (le16 o 0xc1ff))
       (le24-byte o 0x083c80 (at data i))
-      (set! pos (chain-jump c pos 0 0x850f)))
+      (set! chain (chain-jump c chain 0 0x850f)))
 
-    (return pos))
+    (return chain))
 
   (fn branch-if ((c (ref Driver)) (id u64) (yes bool) (chain u64)) u64
     (stack-fuel 1)
@@ -5658,8 +5645,13 @@
     (let a (child id))
     (let o c.out)
     (when (== k 42) (return (branch-if c a (not yes) chain)))
-    (when (and (== k Tok.Head) (not yes) c.tuned)
-      (let miss (prefix-failure c id chain))
+    (when
+      (and
+        (== k Tok.Head)
+        (not yes) c.tuned
+        (== (+ id 4) (next c id))
+        (tagged c (third-slot id) Tok.Bytes))
+      (let miss (local-call c id true chain))
       (when (nonzero miss) (return miss)))
     (let (mut cc) 0x95)
     (if (either k 15 44)
