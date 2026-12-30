@@ -617,5 +617,29 @@ int main(int argc, char **argv) {
                   p[4].start == p[3].end && !p[4].next && !p[5].next, "inner siblings");
         }
     }
+    /* A quote in the comment cannot absorb the following list. The
+       same semicolon inside a string cannot hide an empty sibling. */
+    const char hinged[] = "((a);\"(\n(\";\"())b)";
+    for (unsigned n = 1; n <= 16; ++n) {
+        size_t width = sizeof hinged - 1, start = size - n * width;
+        memset(source + size - 1024, ' ', 1024);
+        for (unsigned i = 0; i < n; ++i)
+            memcpy(source + start + i * width, hinged, width);
+        exercise(1024);
+        check(used == 7 * n, "hinged lists");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned id = 7 * i + 1;
+            size_t pos = start + i * width;
+            node *p = ast + id;
+            check(p[0].start == pos && p[0].end == pos + width && p[0].first == id + 1 &&
+                  p[0].next == (i + 1 < n ? id + 7 : 0), "list extent");
+            check(p[1].first == id + 2 && p[1].next == id + 3 && !p[2].next &&
+                  p[3].start == pos + 8 && p[3].first == id + 4, "comment gap");
+            check(p[4].end == p[4].start + 3 && p[4].next == id + 5 &&
+                  p[5].start == p[4].end && !p[5].first && !p[5].next, "quoted delimiter");
+            check(p[3].next == id + 6 && p[3].end == p[6].start && !p[6].next &&
+                  p[6].end + 1 == p[0].end, "atom after list");
+        }
+    }
     finish_cases();
 }

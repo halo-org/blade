@@ -669,6 +669,33 @@ static void spread(unsigned n, int reverse) {
     finish_trace();
 }
 
+/* Rotate a consecutive interval across the unsigned midpoint by
+   two keys at a time. Each removed key becomes a hole and each
+   insertion extends the other side of the tree. */
+static void slide_pair(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t mask = reverse ? UINT32_MAX : 0;
+    uint32_t base = (UINT32_C(1) << 31) - n;
+    for (unsigned i = 0; i < n; ++i) command(add, mask ^ (base + i), 0);
+    for (unsigned i = 0; i < n; i += 2) {
+        uint32_t old = base + i;
+        command(drop, mask ^ old, mask ^ old);
+        if (i + 1 < n) command(drop, mask ^ (old + 1), mask ^ (old + 1));
+        if (i + 1 < n) command(add, mask ^ (old + n + 1), 0);
+        command(add, mask ^ (old + n), 0);
+        command(probe, mask ^ old, 0);
+        command(probe, mask ^ (old + n), mask ^ (old + n));
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "paired slide");
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t key = mask ^ (base + n + i);
+        command(drop, key, key);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -777,6 +804,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         spread(domains[i], 0);
         spread(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        slide_pair(domains[i], 0);
+        slide_pair(domains[i], 1);
     }
     finish_cases();
 }

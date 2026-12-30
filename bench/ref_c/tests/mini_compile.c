@@ -586,6 +586,25 @@ static void cube_difference(uint32_t x, uint32_t y) {
     returns((uint64_t)x * x * x - (uint64_t)y * y * y, lines / 10);
 }
 
+/* Reuse the first square's source only after the other operand
+   has been consumed. The two chains give x*x*y - y*y*x, checked
+   separately as a factored expression modulo 2^64. */
+static void product_gap(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 10; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 2) % 7, c = 1 + (i + 5) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmov r%u %u\nmov r%u %u\nmul r0 r%u\n"
+                         "mul r0 r%u\nmul r%u r%u\nmul r%u r%u\nsub r0 r%u\nret\n",
+                         x, a, x, b, y, c, y, a, b, b, c, b, a, b);
+        check(n > 0 && (size_t)n < sizeof source - pos, "product gap IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + (c < 5 ? 5 : 6) + 4 * 4 + 3 + 1;
+    }
+    exercise(want);
+    returns((uint64_t)x * y * ((uint64_t)x - y), lines / 10);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -742,5 +761,9 @@ int main(int argc, char **argv) {
     cube_difference(UINT32_MAX, UINT32_MAX);
     cube_difference(UINT32_C(1) << 31, INT32_MAX);
     cube_difference(65537, 65535);
+    product_gap(UINT32_MAX, 1);
+    product_gap(65535, 65537);
+    product_gap(INT32_MAX, UINT32_C(1) << 31);
+    product_gap(UINT32_MAX, UINT32_MAX);
     finish_cases();
 }

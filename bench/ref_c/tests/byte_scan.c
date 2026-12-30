@@ -515,5 +515,30 @@ int main(int argc, char **argv) {
         feed(range, sizeof range);
         verify(align + edges + w * 64 + range[0], 36);
     }
+    /* Reuse the edge slots after checking their original contents.
+       A hit toggles the running parity. A three-byte separator shifts
+       each parity flag three lanes past its corresponding input. */
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + edges + w * 64 + w % 16;
+        p[0] = 255;
+        p[17] = '[';
+        p[18] = 0;
+        p[19] = ']';
+        p[36] = ':';
+        unsigned parity = 0;
+        for (unsigned j = 0; j < 16; ++j) {
+            unsigned bit = (w >> j) & 1;
+            parity ^= bit;
+            p[1 + j] = bit ? hits[j] : hits[j] | 128;
+            p[20 + j] = parity ? hits[15 - j] : misses[15 - j];
+        }
+    }
+    memset(flags, 0xff, sizeof flags);
+    run();
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 16, 35};
+        feed(range, sizeof range);
+        verify(align + edges + w * 64 + range[0], 37);
+    }
     finish_cases();
 }

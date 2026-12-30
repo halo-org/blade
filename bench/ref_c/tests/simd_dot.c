@@ -396,5 +396,18 @@ int main(int argc, char **argv) {
             exercise(odd ? sign * 0x1p-23f : 0.0f);
         }
     }
+    /* The exact product is half or one and a half subnormal units
+       below FLT_MIN. Round to even before subtracting the normal
+       endpoint in the same lane. */
+    a[count - lanes + 7] = 0;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        a[7] = sign * FLT_MIN;
+        a[middle + 7] = -sign * FLT_MIN;
+        b[middle + 7] = 1;
+        b[7] = 0x1.fffffep-1f;
+        exercise(0.0f);
+        b[7] = 0x1.fffffap-1f;
+        exercise(-sign * 2 * FLT_TRUE_MIN);
+    }
     finish_cases();
 }
