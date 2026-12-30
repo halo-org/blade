@@ -443,5 +443,26 @@ int main(int argc, char **argv) {
         }
         compare_range(33);
     }
+    /* Force the two median filters to opposite sides of the sign bit.
+       Each pair either ties its nearer sample or crosses the pivot
+       interval in one of two directions. Include both unsigned limits. */
+    for (unsigned word = 0; word < 177147; ++word) {
+        data[1] = data[35] = split - 1;
+        data[10] = data[26] = split + 1;
+        data[14] = data[22] = data[18] = split;
+        data[15] = UINT64_MAX;
+        data[21] = 0;
+        data[16] = data[20] = split - 1;
+        data[17] = data[19] = split + 1;
+        unsigned digits = word;
+        for (unsigned j = 2; j <= 13; ++j) {
+            if (j == 10) continue;
+            unsigned side = digits % 3;
+            data[j] = side == 0 ? split - j : side == 1 ? split - 1 : split + j;
+            data[36 - j] = side == 0 ? split + j : side == 1 ? split + 1 : split - j;
+            digits /= 3;
+        }
+        compare_range(35);
+    }
     finish_cases();
 }

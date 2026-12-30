@@ -624,6 +624,26 @@ static void carry_square(uint32_t x, uint32_t y) {
     returns(carry * carry, lines / 8);
 }
 
+/* Square the product and the bitwise difference in parallel chains.
+   Each square aliases both operands. The last add joins the chains
+   across different register banks as the register numbers rotate. */
+static void sum_squares(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 10; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 3) % 7, c = 1 + (i + 6) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmov r%u %u\nmov r%u %u\nmul r0 r%u\n"
+                         "xor r%u r%u\nmul r0 r0\nmul r%u r%u\nadd r0 r%u\nret\n",
+                         x, a, y, b, x, c, y, a, b, c, b, b, b);
+        check(n > 0 && (size_t)n < sizeof source - pos, "sum of squares IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + (c < 5 ? 5 : 6) + 3 * 4 + 2 * 3 + 1;
+    }
+    exercise(want);
+    uint64_t product = (uint64_t)x * y, bits = x ^ y;
+    returns(product * product + bits * bits, lines / 10);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -788,5 +808,9 @@ int main(int argc, char **argv) {
     carry_square(65535, 65536);
     carry_square(INT32_MAX, UINT32_MAX);
     carry_square(UINT32_MAX, UINT32_MAX);
+    sum_squares(0, UINT32_MAX);
+    sum_squares(65535, 65537);
+    sum_squares(UINT32_C(1) << 31, INT32_MAX);
+    sum_squares(UINT32_MAX, UINT32_MAX);
     finish_cases();
 }

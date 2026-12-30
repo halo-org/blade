@@ -563,5 +563,27 @@ int main(int argc, char **argv) {
         feed(range, sizeof range);
         verify(align + edges + w * 64 + range[0], 40);
     }
+    /* Flag a lane in the second mask only if it hits in the first
+       mask and misses one word away. An odd separator shifts all
+       those surviving delimiters by one lane within the word. */
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + edges + w * 64 + w % 16;
+        p[0] = 255;
+        memcpy(p + 17, "]\0(\t,\") [", 9);
+        p[42] = ':';
+        for (unsigned j = 0; j < 16; ++j) {
+            unsigned bit = w >> j & 1;
+            unsigned other = w >> (j ^ 8) & 1;
+            p[1 + j] = bit ? hits[j] : misses[j];
+            p[26 + j] = bit && !other ? hits[j] : hits[j] | 128;
+        }
+    }
+    memset(flags, 0xff, sizeof flags);
+    run();
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 16, 41};
+        feed(range, sizeof range);
+        verify(align + edges + w * 64 + range[0], 43);
+    }
     finish_cases();
 }
