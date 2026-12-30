@@ -146,30 +146,32 @@
 
   (fn rmem ((c (ref Code)) (op u64) (r u64) (to-cx bool)) unit
     (uses (write c))
-    (bounds (stack 96) (steps 408))
+    (bounds (stack 96) (steps 228))
 
-    (emit c op (+ 1 (u64 (> op 255))))
     (let short (< r 16))
     (return
       (emit c
-        (+ (select short 0x45 0x85) (* (u64 to-cx) 8) (<< r 11))
-        (select short 2 5))))
+        (+ op
+          (<<
+            (+ (select short 0x45 0x85) (* (u64 to-cx) 8) (<< r 11))
+            (select (> op 255) 16 8)))
+        (+ (select (> op 255) 2 1) (select short 2 5)))))
 
   (fn read-reg ((c (ref Code)) (r u64) (wide bool) (cx bool)) unit
     (uses (write c))
-    (bounds (stack 144) (steps 418))
+    (bounds (stack 144) (steps 238))
 
     (return (rmem c (select wide 0x8b48 0x8b) r cx)))
 
   (fn write-reg ((c (ref Code)) (r u64)) unit
     (uses (write c))
-    (bounds (stack 144) (steps 415))
+    (bounds (stack 144) (steps 235))
 
     (return (rmem c 0x8948 r false)))
 
   (fn guard-callee-saves ((c (ref Code))) unit
     (uses (write c))
-    (bounds (stack 224) (steps 26784))
+    (bounds (stack 224) (steps 21263))
 
     (for r 19 30
       (invariant (<= r 30))
@@ -233,7 +235,7 @@
 
   (fn branch ((c (ref Code)) (i u64) (w u64) (d u64)) bool
     (uses (write c))
-    (bounds (stack 208) (steps 5711))
+    (bounds (stack 208) (steps 5026))
 
     (when (== w 0xd65f03c0)
       (emit c 0xc3 1)
@@ -289,7 +291,7 @@
 
   (fn memory ((c (ref Code)) (w u64) (d u64) (n u64) (size u64)) unit
     (uses (write c))
-    (bounds (stack 232) (steps 5892))
+    (bounds (stack 232) (steps 5370))
 
     (let store (== (& w 0x400000) 0))
     (let (mut off) (type u64 (* size (& (>> w 10) 4095))))
@@ -302,6 +304,7 @@
     (read-reg c n true false)
     (when (== (& w 0x1000000) 0)
       (read-reg c (& (>> w 16) 31) false true)
+      (when (!= (& w 0x1000) 0) (emit c 0x02e1c148 4))
       (emit c 0xc80148 3)
       (set! off 0))
     (emit c 0x3d48 2)
@@ -335,7 +338,7 @@
 
   (fn expect-reg ((c (ref Code)) (r u64) (v u64)) unit
     (uses (write c))
-    (bounds (stack 192) (steps 1206))
+    (bounds (stack 192) (steps 1026))
 
     (read-reg c r true false)
     (emit c 0x3d48 2)
@@ -351,7 +354,7 @@
 
   (fn supervisor ((c (ref Code)) (i u64)) bool
     (uses (write c))
-    (bounds (stack 256) (steps 18911))
+    (bounds (stack 256) (steps 16391))
 
     (when (or (not c.process) (== i 0)) (return false))
     (let prev (at c.image (- i 1)))
@@ -412,12 +415,12 @@
 
   (fn immediate ((c (ref Code)) (w u64) (d u64) (n u64)) bool
     (uses (write c))
-    (bounds (stack 256) (steps 5968))
+    (bounds (stack 256) (steps 4352))
 
     (when (and (== (& w 0x9fe08000) 0x12000000) (< w 0x72000000))
       (when (or (== d 31) (== n 31) (== (& w 0x7c00) 0x7c00)) (return false))
       (read-reg c n false false)
-      (emit c (logical-bits w) 5)
+      (emit c (+ 0x9d00000000009c (<< (logical-bits w) 8)) 7)
       (write-reg c d)
       (return true))
     (let key (>> w 22))
@@ -463,7 +466,7 @@
 
   (fn fp ((c (ref Code)) (w u64) (d u64) (n u64) (m u64)) bool
     (uses (write c))
-    (bounds (stack 200) (steps 3831))
+    (bounds (stack 200) (steps 3093))
 
     (when (== (& w 0xfffffc00) 0x1e270000)
       (read-reg c n false false)
@@ -488,24 +491,34 @@
 
   (fn shift-imm ((c (ref Code)) (w u64) (d u64) (n u64) (m u64)) bool
     (uses (write c))
-    (bounds (stack 224) (steps 1134))
+    (bounds (stack 216) (steps 797))
 
     (let op (& w 0xffe08000))
-    (let s (& (>> w 10) 31))
-    (let (mut shift) (type u64 s))
+    (let (mut shift) (& (>> w 10) 31))
     (let (mut code) (type u64 0))
     (when (and (== (& w 0xfffffc00) 0x5ac00800) (!= d 31)) (set! code 0xc80f))
     (when (and (== op 0x13800000) (== m n)) (set! code 0xc8c1))
     (when (== op 0x53000000)
-      (when (== s 31)
-        (set! shift m)
-        (set! code 0xe8c1))
-      (when (== m (+ s 1))
-        (set! shift (- 32 m))
-        (set! code 0xe0c1)))
+      (cond
+        (on (== shift 31)
+          (body
+            (set! shift m)
+            (set! code 0xe8c1)))
+        (on (== m (+ shift 1))
+          (body
+            (set! shift (- 32 m))
+            (set! code 0xe0c1)))
+        (on (and (== shift (+ 29 m)) (!= d 31))
+          (body
+            (set! shift m)
+            (set! code 0x3fffffff2500e8c1)))
+        (body
+          (return false))))
     (when (or (== code 0) (== n 31)) (return false))
     (read-reg c n false false)
-    (emit c (+ code (<< shift 16)) (select (== code 0xc80f) 2 3))
+    (emit c
+      (+ code (<< shift 16))
+      (select (== code 0xc80f) 2 (select (> code 65535) 8 3)))
     (write-reg c d)
     (return true))
 
@@ -531,7 +544,7 @@
 
   (fn alu ((c (ref Code)) (w u64) (d u64) (n u64) (m u64)) bool
     (uses (write c))
-    (bounds (stack 224) (steps 5718))
+    (bounds (stack 224) (steps 4570))
 
     (let op (& w 0xffe0fc00))
     (let wide (>= w 0x80000000))
@@ -593,7 +606,7 @@
 
   (fn table-site ((ops (slice u32))) u64
     (uses (read ops))
-    (bounds (stack 80) (steps 80))
+    (bounds (stack 48) (steps 71))
 
     (when (== (len ops) 0) (return 0))
     (let head (at ops 0))
@@ -606,7 +619,7 @@
 
   (fn table-limit ((ops (slice u32)) (site u64)) u64
     (uses (read ops))
-    (bounds (stack 96) (steps 106))
+    (bounds (stack 48) (steps 106))
 
     (let tail (+ site (& (>> (at ops site) 5) 524287)))
     (when (or (<= tail (+ site 7)) (>= tail (len ops))) (return 0))
@@ -654,7 +667,7 @@
     (Pop 5))
 
   (fn pair-mode ((w u64) (n u64)) u64
-    (bounds (stack 40) (steps 75))
+    (bounds (stack 32) (steps 75))
 
     (when (or (== w 0xad400420) (== w 0xad000400)) (return Pair.Table))
     (when (!= n 31)
@@ -670,7 +683,7 @@
 
   (fn adjust-base ((c (ref Code)) (r u64) (delta u64)) unit
     (uses (write c))
-    (bounds (stack 144) (steps 1211))
+    (bounds (stack 144) (steps 851))
 
     (rmem c 0x8b48 r false)
     (emit c 0x808d48 3)
@@ -679,7 +692,7 @@
 
   (fn conditional-compare ((c (ref Code)) (w u64) (n u64) (imm u64) (nzcv u64)) bool
     (uses (write c))
-    (bounds (stack 200) (steps 1125))
+    (bounds (stack 200) (steps 945))
 
     (let cc (& (>> w 12) 15))
     (when
@@ -692,7 +705,7 @@
     (return true))
 
   (fn writeback ((word u64)) u64
-    (bounds (stack 32) (steps 64))
+    (bounds (stack 32) (steps 43))
 
     (let key (& word 0xffbffc00))
     (when (== key 0x381ffc00) (return 0xffffffff))
@@ -704,7 +717,7 @@
 
   (fn load-table ((c (ref Code)) (start u64) (n u64)) bool
     (uses (write c))
-    (bounds (stack 296) (steps 3593))
+    (bounds (stack 192) (steps 3053))
 
     (read-reg c 12 true false)
     (emit c 0x2d48 2)
@@ -720,7 +733,7 @@
 
   (fn table-word ((c (ref Code)) (index u64)) bool
     (uses (write c))
-    (bounds (stack 360) (steps 11608))
+    (bounds (stack 296) (steps 9947))
 
     (let start (* 4 (len c.pc)))
     (when (== index 0)
@@ -736,7 +749,7 @@
 
   (fn instruction ((c (ref Code)) (i u64) (w u64)) bool
     (uses (write c))
-    (bounds (stack 408) (steps 59740))
+    (bounds (stack 408) (steps 52478))
 
     (let d (& w 31))
     (let n (& (>> w 5) 31))
@@ -753,6 +766,15 @@
       (return true))
     (when (== w 0xd4000001) (return (supervisor c i)))
     (when (branch c i w d) (return true))
+    (when (== (& w 0xffe0fc1b) 0x7a401002)
+      (when (or (== n 31) (== m 31)) (return false))
+      (read-reg c n false false)
+      (read-reg c m false true)
+      (emit c 0x0a75 2)
+      (emit c (select (== d 2) 0x1b8 0xb8) 5)
+      (emit c 0xb9 5)
+      (emit c 0xc839 2)
+      (return true))
     (when (== (& w 0xffe00c10) 0x7a400800) (return (conditional-compare c w n m d)))
     (let mode (select (and (== n 12) (== (>> w 22) 165)) Pair.Words (pair-mode w n)))
     (let second (& (>> w 10) 31))
@@ -805,9 +827,18 @@
         (or (== n 15) (== n 14) (== n 18))
         (and (!= m 31) (== (& w 0x0120fc00) 0x00204800)))
       (set! size (address-mode (+ w 0x1000000))))
+    (when
+      (and
+        (== (& w 0xffe0fc00) 0xb8605800)
+        (or (== n 15) (== n 14) (== n 18))
+        (!= m 31)
+        (!= d 31))
+      (set! size 4))
     (when (!= size 0)
       (when (!= before 0) (adjust-base c n before))
+      (when (== (& w 0xffe0ffe0) 0xb86049e0) (emit c 0x9c 1))
       (memory c w d n size)
+      (when (== (& w 0xffe0ffe0) 0xb86049e0) (emit c 0x9d 1))
       (when (!= mode Pair.None) (memory c (+ w 1024) second n size))
       (when (!= after 0) (adjust-base c n after))
       (return true))
@@ -848,7 +879,7 @@
 
   (fn table-prefix ((c (ref Code)) (count bool)) u64
     (uses (write c))
-    (bounds (stack 560) (steps 1575133))
+    (bounds (stack 480) (steps 1378818))
 
     (let site (table-site c.image))
     (when (== site 0) (return 0))
@@ -867,7 +898,7 @@
 
   (fn append-table ((c (ref Code))) bool
     (uses (write c))
-    (bounds (stack 200) (steps 786432))
+    (bounds (stack 144) (steps 213125))
 
     (when (== (table-site c.image) 0) (return true))
     (let start (len c.pc))
@@ -884,7 +915,7 @@
 
   (fn image-limit ((ops (slice u32))) u64
     (uses (read ops))
-    (bounds (stack 224) (steps 2490650))
+    (bounds (stack 112) (steps 2490590))
 
     (let site (table-site ops))
     (when (!= site 0) (return (table-limit ops site)))
@@ -892,7 +923,7 @@
 
   (fn save-image ((c (ref Code))) u64
     (uses linux (write c))
-    (bounds (stack 240) (steps 256))
+    (bounds (stack 112) (steps 51))
 
     (let out (view-as u64 c.buf))
     (set! (at out 12) c.pos)
@@ -906,7 +937,7 @@
 
   (fn main () u64
     (uses linux)
-    (bounds (stack 872) (heap 2359296) (steps 1971575741))
+    (bounds (stack 872) (heap 2359296) (steps 1732642622))
     (spec
       (requires (linux-argv))
       (ensures (<= result 9)))
