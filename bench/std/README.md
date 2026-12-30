@@ -2477,3 +2477,45 @@ crossings, multiply packed coefficients, sort reflected windows, repeat
 samples at unit width and compare every pair of successive levels.
 Input coverage, result framing and SHA-512 checks match the bytecode
 benchmarks.
+
+## Three-row binary images
+
+Each `zzatlas-<operation>-<n>-<salt>` row processes the 64 sequences
+from the table games. A digit describes one column of three pixels.
+Bit zero is at the top. A set bit marks a filled pixel. Columns and
+rows start at zero. Pixels beyond the image are empty. Each operation
+folds the SHA-512 digest of each result into the row checksum. All
+result fields occupy one byte.
+
+- `zzatlas_blur` applies weights 1, 2 and 1 along each axis. Separate
+  byte lanes keep the three vertical sums apart during the horizontal
+  pass. The result gives the unscaled sums from 0 to 16 in column order,
+  top to bottom within each column.
+- `zzatlas_closing` spreads every filled pixel to its four edge
+  neighbors. A pixel survives if this expanded image covers it and all
+  four neighbors. Keeping a one-pixel margin during expansion preserves
+  the original border pixels. The result gives the surviving column
+  masks, including any gaps filled by the operation.
+- `zzatlas_corners` visits each vertical grid line, including the two
+  outer edges. Its three counts classify vertices with one, three or
+  two diagonally opposite filled neighbors. Straight edges do not count.
+- `zzatlas_life` advances four generations. A pixel with three filled
+  neighbors becomes or stays filled. With two it keeps its state.
+  Otherwise it clears. Only the eight surrounding positions count.
+  Each generation records its new column masks from left to right.
+- `zzatlas_mirrors` measures asymmetry about each vertical axis through
+  a column or halfway between columns, from left to right. It subtracts
+  the number of reflected matches from the filled area. The result
+  counts filled pixels whose reflections are empty or outside the image.
+- `zzatlas_squares` records the side of the largest filled square ending
+  at each pixel as its bottom right corner, in the same order as the
+  blur sums. At a filled pixel, extend the smallest of the three squares
+  ending above, to the left and diagonally above left.
+
+Independent Python models use direct neighborhood sums, sets of covered
+positions, lists of adjacent cells, explicit neighbor counts, reversed
+bit strings and square enumeration. They compare each length-prefixed
+result and its SHA-512 digest on both tiers for the timed rows, alternate
+salts, all octal inputs of lengths three through six, all length-twelve
+inputs over zero and seven, and 4,096 other length-twelve samples. Both
+hashlib and libsodium check the digests.
