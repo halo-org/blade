@@ -204,6 +204,13 @@
 #include "deckmerge.h"
 #include "rankfold.h"
 #include "rankwait.h"
+#include "pulsepairs.h"
+#include "pulsegaps.h"
+#include "pulsegroup.h"
+#include "pulseedits.h"
+#include "pulsetaps.h"
+#include "pulseways.h"
+#include "pulsevote.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -2510,6 +2517,79 @@ static void rankwait_cases(void) {
           "longest task finishes at tick 528");
 }
 
+static void pulsepairs_cases(void) {
+    check(pulsepairs_sample(1, 0, 1, 1) == UINT64_C(0x08a97b0004e7feab),
+          "no pairs in a single zero");
+    check(pulsepairs_sample(1, 1, 32, 15) == UINT64_C(0x7876a5cd7689bf13),
+          "32 pairs at every lag");
+    check(pulsepairs_sample(1, 2, 6, 2) == UINT64_C(0xd30b267490909c62),
+          "three aligned pulses at each even lag");
+    check(pulsepairs_sample(1, 47, 8, 6) == UINT64_C(0x23ffa4028206187c),
+          "no pair at lag two");
+}
+
+static void pulsegaps_cases(void) {
+    check(pulsegaps_sample(1, 0, 4, 2) == UINT64_C(0xb59572468b1bfc60),
+          "every empty site has distance four");
+    check(pulsegaps_sample(1, 1, 1, 1) == UINT64_C(0x00000100000001b3),
+          "one lit site is its own neighbor");
+    check(pulsegaps_sample(1, 47, 8, 6) == UINT64_C(0x1567d3e3bd250a98),
+          "the last site reaches the first across the seam");
+    check(pulsegaps_sample(1, 2, 32, 15) == UINT64_C(0xed259ba78974d56f),
+          "all even sites tie at distance one");
+}
+
+static void pulsegroup_cases(void) {
+    check(pulsegroup_sample(1, 0, 4, 2) == UINT64_C(0x30b961f8212a420b),
+          "five empty block positions");
+    check(pulsegroup_sample(1, 1, 5, 5) == UINT64_C(0x55704e798afbba74),
+          "one full block position");
+    check(pulsegroup_sample(1, 2, 6, 2) == UINT64_C(0xd5c054da11fc6892),
+          "two swaps tie at starts two and three");
+    check(pulsegroup_sample(1, 47, 8, 6) == UINT64_C(0xc519375bbef140ec),
+          "two swaps to start five");
+}
+
+static void pulseedits_cases(void) {
+    check(pulseedits_sample(1, 1, 5, 5) == UINT64_C(0x08278afb811639df),
+          "the only optimal cut precedes all ones");
+    check(pulseedits_sample(1, 2, 6, 2) == UINT64_C(0x70dfa0a513fe0bae),
+          "three optimal cuts with two edits");
+    check(pulseedits_sample(1, 63, 7, 14) == UINT64_C(0x15e5da261486f9f0),
+          "two choices to resolve the first inversion");
+}
+
+static void pulsetaps_cases(void) {
+    check(pulsetaps_sample(1, 0, 4, 2) == UINT64_C(0xf54383a05ace38b1),
+          "every tap mask is empty");
+    check(pulsetaps_sample(1, 1, 32, 15) == UINT64_C(0x0fd77ddec11816c3),
+          "one tap clears the entire word at width 32");
+    check(pulsetaps_sample(1, 2, 6, 2) == UINT64_C(0xf794e2795d4132aa),
+          "three width-three taps clear the alternating word");
+    check(pulsetaps_sample(1, 47, 8, 6) == UINT64_C(0x890a9ef73bb1ebb4),
+          "width two leaves only the final pulse");
+}
+
+static void pulseways_cases(void) {
+    check(pulseways_sample(1, 1, 5, 5) == UINT64_C(0x7bcb47e50816c703),
+          "five one-bit choices and no longer alternatives");
+    check(pulseways_sample(1, 2, 6, 2) == UINT64_C(0xe0eaa43624015d86),
+          "only the full alternating subsequence reaches six");
+    check(pulseways_sample(1, 47, 8, 6) == UINT64_C(0x4d4953a89e815aef),
+          "twelve length-four subsequences ending in one");
+}
+
+static void pulsevote_cases(void) {
+    check(pulsevote_sample(1, 1, 1, 1) == UINT64_C(0x000366000002e329),
+          "a single site is stable");
+    check(pulsevote_sample(1, 2, 32, 15) == UINT64_C(0x5e2e9b62eacf2933),
+          "an even alternating ring flips forever");
+    check(pulsevote_sample(1, 3, 5, 9) == UINT64_C(0x22b9705478374e05),
+          "matching ends stabilize the ring in two rounds");
+    check(pulsevote_sample(1, 47, 8, 6) == UINT64_C(0xb53fbcb74ca5528f),
+          "isolated pulse disappears in the first round");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -2731,4 +2811,11 @@ void test_kernels(void) {
     deckmerge_cases();
     rankfold_cases();
     rankwait_cases();
+    pulsepairs_cases();
+    pulsegaps_cases();
+    pulsegroup_cases();
+    pulseedits_cases();
+    pulsetaps_cases();
+    pulseways_cases();
+    pulsevote_cases();
 }

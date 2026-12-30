@@ -272,6 +272,13 @@ void bench_dropwave(void);
 void bench_deckmerge(void);
 void bench_rankfold(void);
 void bench_rankwait(void);
+void bench_pulsepairs(void);
+void bench_pulsegaps(void);
+void bench_pulsegroup(void);
+void bench_pulseedits(void);
+void bench_pulsetaps(void);
+void bench_pulseways(void);
+void bench_pulsevote(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,

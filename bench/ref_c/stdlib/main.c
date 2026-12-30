@@ -429,5 +429,12 @@ int main(void) {
     bench_deckmerge();
     bench_rankfold();
     bench_rankwait();
+    bench_pulsepairs();
+    bench_pulsegaps();
+    bench_pulsegroup();
+    bench_pulseedits();
+    bench_pulsetaps();
+    bench_pulseways();
+    bench_pulsevote();
     return fflush(stdout) != 0;
 }

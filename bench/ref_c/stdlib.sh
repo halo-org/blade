@@ -301,6 +301,14 @@ if ! "$compiler" "$@" -std=c11 -pedantic -Wall -Wextra -Werror -O3 -ffunction-se
     "$src/bench_deckmerge.c" "$src/deckmerge.c" \
     "$src/bench_rankfold.c" "$src/rankfold.c" \
     "$src/bench_rankwait.c" "$src/rankwait.c" \
+    "$src/pulses.c" \
+    "$src/bench_pulsepairs.c" "$src/pulsepairs.c" \
+    "$src/bench_pulsegaps.c" "$src/pulsegaps.c" \
+    "$src/bench_pulsegroup.c" "$src/pulsegroup.c" \
+    "$src/bench_pulseedits.c" "$src/pulseedits.c" \
+    "$src/bench_pulsetaps.c" "$src/pulsetaps.c" \
+    "$src/bench_pulseways.c" "$src/pulseways.c" \
+    "$src/bench_pulsevote.c" "$src/pulsevote.c" \
     "$src/tests.c" -lcrypto -o "$d/gcc"; then
     die 'C reference build failed. Check the C compiler and the OpenSSL development headers and libcrypto.'
 fi
@@ -398,6 +406,7 @@ decks="$decks rollcost rangetree swapsort sortcuts ranktrios drawring"
 decks="$decks bubblework stackdeal cardmex rankleaps tradegain deckends"
 decks="$decks deckfloor trickplay pairarcs rankriffle deckbalance deckorbit"
 decks="$decks knockout deckpark dropwave deckmerge rankfold rankwait"
+pulses='pulsepairs pulsegaps pulsegroup pulseedits pulsetaps pulseways pulsevote'
 
 build_suites() {
     target=$1; shift
@@ -411,7 +420,10 @@ build_suites() {
     for suite in $decks; do
         "$@" --std "$src/metrics.blade" "$src/deal.blade" "$src/$suite.blade" -o "$target/$suite"
     done
-    for suite in $suites access $edges $decks; do
+    for suite in $pulses; do
+        "$@" --std "$src/metrics.blade" "$src/pulses.blade" "$src/$suite.blade" -o "$target/$suite"
+    done
+    for suite in $suites access $edges $decks $pulses; do
         "$bin/blade1" verify "$target/$suite"
         "$bin/blade_rel" verify "$target/$suite"
     done

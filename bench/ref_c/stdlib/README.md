@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 3,889 workloads in both Blade Dev and Release,
+The first command checks 4,001 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -295,6 +295,13 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [deckmerge](deckmerge.blade) | Comparisons on each pass of bottom-up merge sort |
 | [rankfold](rankfold.blade) | Total distance from sorted positions after each possible prefix reversal |
 | [rankwait](rankwait.blade) | Completion times for round-robin jobs with lengths set by rank |
+| [pulsepairs](pulsepairs.blade) | Pairs of set bits at every cyclic offset |
+| [pulsegaps](pulsegaps.blade) | Distance to the nearest set bit around a ring |
+| [pulsegroup](pulsegroup.blade) | Adjacent swaps to gather all set bits at each possible start |
+| [pulseedits](pulseedits.blade) | Minimum flips to sort each binary prefix and number of optimal cuts |
+| [pulsetaps](pulsetaps.blade) | Fixed-width toggles to clear a line of bits |
+| [pulseways](pulseways.blade) | Alternating subsequences by length and final bit |
+| [pulsevote](pulsevote.blade) | Synchronous majority updates around a ring |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1624,6 +1631,57 @@ Blade computes the work before a card's final pass from the deck size
 and rank. Only earlier cards with higher ranks still take a turn ahead
 of it on that pass. Both record completion times in deck order and
 their sum weighted by one-based position.
+
+The [pulse suites](pulses.blade) use 64 binary signals per row. The
+first four are all zeros, all ones and the two alternating patterns.
+For the remaining seeds, a bit is set when its intensity from 0 to 15
+is below the row's level. Blade evaluates a quadratic at each position.
+C advances the same sequence by first and second differences. Both
+include the input bits in the checksum before the results. In masks,
+bit zero represents the first position.
+
+The pairs rows count ordered pairs of set bits by clockwise distance,
+including self-pairs at distance zero. C groups pairs by distance.
+Blade compares two parts of a circular shift with the original signal.
+Both record the counts and the sum of their squares.
+
+The gaps rows measure the shortest distance around the ring to any set
+bit. With no set bits, every distance equals the signal length. C starts
+a breadth-first search at all set bits. Blade scans in both directions
+using the first and last set bits to handle the seam. Both record all
+distances, their maximum and a mask of positions at that maximum.
+
+The grouping rows move all set bits into a contiguous block on a line.
+C adds the number of bits that must cross each boundary. Blade counts
+how many zeros precede each set bit. Moving the target block one place
+right adds one swap for each count at or below the old start and saves
+one for each larger count. Both record the cost at each possible start,
+the minimum and its first start. An empty block fits at every boundary.
+
+The edits rows turn each nonempty prefix into zeros followed by ones.
+Either part can be empty. C compares extending the best solutions by a
+one with changing the whole prefix to zeros. Blade minimizes the number
+of ones minus zeros before a cut, then adds the total zeros in the
+prefix. Both record the fewest flips and the number of optimal cuts.
+
+A tap toggles a full window on a line. For each width, scan from left
+to right and tap at every remaining one where the window fits. No
+later tap can clear that position. C tracks when each toggle expires.
+Blade toggles the packed window directly. Both record the mask of tap
+starts and the mask of bits left on.
+
+The subsequence rows count selections of positions whose bits alternate.
+For each length, both record the counts ending in zero and in one.
+C extends shorter selections as bits arrive. Blade scans by length,
+keeping counts at each ending position and summing earlier endings
+with the opposite bit.
+
+In the vote rows each bit takes the majority of itself and its two
+neighbors on a ring. C recomputes all votes each round. Blade tracks
+which bits change. A bit that matches a neighbor stays fixed, so only
+changing bits with two changing neighbors flip again. For a signal of
+`n` bits, both record the mask after each of `n` rounds, then the last
+round with a change or zero for an initially stable signal.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
