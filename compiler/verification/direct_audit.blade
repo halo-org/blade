@@ -239,6 +239,16 @@
           (byte c.out Punctuation.Close))))
     (return (text c.out "))")))
 
+  (fn stack-metric ((c (ref Driver)) (bound u64) (peak (ref StackPeak))) unit
+    (uses (write c) (read peak))
+    (bounds (stack 1152) (steps 1099511627776))
+
+    (let declared (!= bound 0))
+    (let (mut stack) (type u64))
+    (when declared (set! stack (number c (next-index bound))))
+    (text c.out " (stack")
+    (cost-metric c declared stack peak.bytes peak.bytes peak.via true))
+
   (fn loop-token ((k u64)) bool
     (bounds (stack 16) (steps 9))
     (spec
@@ -287,20 +297,15 @@
       (let d (at c.decl j))
       (when (kind-is c d Tok.Fn)
         (let cost (ref (at c.costs d)))
-        (let bound cost.budget)
-        (let peak (ref (at peaks (previous-index cost.frame))))
-        (let explicit (explicit-budget bound (at c.nodes d flat)))
-        (let (mut stack) (type u64))
+        (let explicit (explicit-budget cost.budget (at c.nodes d flat)))
         (let (mut heap) (type u64))
         (let (mut steps) (type u64))
-        (when (nonzero-word bound) (set! stack (number c (next-index bound))))
         (when explicit
-          (set! heap (budget-heap c bound))
-          (set! steps (number c (previous-index (next c bound)))))
+          (set! heap (budget-heap c cost.budget))
+          (set! steps (number c (previous-index (next c cost.budget)))))
         (text c.out "(cost ")
         (cost-name c d)
-        (text c.out " (stack")
-        (cost-metric c (nonzero-word bound) stack peak.bytes peak.bytes peak.via true)
+        (stack-metric c cost.budget (ref (at peaks (previous-index cost.frame))))
         (text c.out " (heap")
         (cost-metric c explicit heap cost.heap-charge cost.inferred-heap cost.heap-site
           false)
@@ -445,11 +450,11 @@
     (uses (read c))
     (bounds (stack 1192) (steps 1125899906842624))
 
-    (let (mut ends) (type (array u32 256)))
     (let (mut depth) (type u64))
     (let (mut peak) (type u64))
     (let first-end (u64 (last-child c d)))
     (let end (u64 (next c d)))
+    (let (mut ends) (type (array u32 256)))
     (assert (<= end 262144))
     (for i first-end end
       (invariant (>= i first-end))
@@ -477,28 +482,26 @@
   (fn profile-frame
     ((c (ref Driver)) (d u64) (frame u64) (limit u64) (peak (ref StackPeak))) unit
     (uses (write c) (read peak))
-    (bounds (stack 1336) (steps 18014398509481984))
+    (bounds (stack 1328) (steps 18014398509481984))
 
-    (show-count c.out " (frame " frame)
-    (show-count c.out " (code-bytes " (- limit (& (at c.pc d) OffsetMask)))
-    (byte c.out Punctuation.Close)
-    (when (== (machine-policy c d) ConstantTimePolicy) (text c.out " (constant-time)"))
-    (let paths (at c.profiles d paths))
-    (text c.out " (simd")
-    (when (nonzero-word (& paths VectorPath.Sse2)) (text c.out " sse2"))
-    (when (nonzero-word (& paths VectorPath.Avx2)) (text c.out " guarded-avx2"))
-    (when (nonzero-word (& paths VectorPath.Avx512)) (text c.out " guarded-avx512"))
-    (when (nonzero-word (& paths VectorPath.Sha)) (text c.out " guarded-sha-ni"))
-    (text c.out ") (stack")
-    (let bounds-id (slot c d Tok.Bounds))
-    (let (mut stack) (type u64))
-    (when (nonzero-word bounds-id) (set! stack (number c (next-index bounds-id))))
-    (cost-metric c (nonzero-word bounds-id) stack peak.bytes peak.bytes peak.via true)
-    (show-count c.out " (frame-bytes " (at c.profiles d frame))
-    (show-count c.out ") (register-spills " (at c.profiles d spills))
-    (show-count c.out ") (bounds-checks " (at c.profiles d checks))
-    (show-count c.out ") (loop-depth " (loop-depth c d))
-    (byte c.out Punctuation.Close)
+    (let o c.out)
+    (show-count o " (frame " frame)
+    (show-count o " (code-bytes " (- limit (& (at c.pc d) OffsetMask)))
+    (byte o Punctuation.Close)
+    (when (== (machine-policy c d) ConstantTimePolicy) (text o " (constant-time)"))
+    (let profile (ref (at c.profiles d)))
+    (text o " (simd")
+    (when (nonzero-word (& profile.paths VectorPath.Sse2)) (text o " sse2"))
+    (when (nonzero-word (& profile.paths VectorPath.Avx2)) (text o " guarded-avx2"))
+    (when (nonzero-word (& profile.paths VectorPath.Avx512)) (text o " guarded-avx512"))
+    (when (nonzero-word (& profile.paths VectorPath.Sha)) (text o " guarded-sha-ni"))
+    (byte o Punctuation.Close)
+    (stack-metric c (slot c d Tok.Bounds) peak)
+    (show-count o " (frame-bytes " profile.frame)
+    (show-count o ") (register-spills " profile.spills)
+    (show-count o ") (bounds-checks " profile.checks)
+    (show-count o ") (loop-depth " (loop-depth c d))
+    (byte o Punctuation.Close)
     (let first-end (u64 (last-child c d)))
     (let end (u64 (next c d)))
     (assert (<= end 262144))
@@ -506,7 +509,7 @@
       (invariant (>= i first-end))
       (let loop-kind (kind c i))
       (when (loop-token loop-kind)
-        (show-count c.out " (loop (at " (cost-offset c i))
+        (show-count o " (loop (at " (cost-offset c i))
         (let start (second-index i))
         (if
           (and
@@ -517,12 +520,12 @@
             (let stop (number c (following start)))
             (let (mut trips) (type u64))
             (when (> stop first) (set! trips (- stop first)))
-            (show-count c.out ") (trips " trips))
+            (show-count o ") (trips " trips))
           (body
-            (text c.out ") (trips dynamic")))
-        (text c.out "))")))
+            (text o ") (trips dynamic")))
+        (text o "))")))
 
-    (return (byte c.out Punctuation.Close)))
+    (return (byte o Punctuation.Close)))
 
   (fn profile-report
     ((c (ref Driver))
@@ -531,7 +534,7 @@
       (info (slice u64))
       (count u64)) u64
     (uses linux (write c) (read name peaks info))
-    (bounds (stack 1448) (steps 72057594037927936))
+    (bounds (stack 1440) (steps 72057594037927936))
     (spec
       (requires (<= count (len peaks)) (<= count (len c.scratch)) (== (len info) 6))
       (ensures (implies (== result 0) (and (not c.out.error) (> c.out.used 0)))))
@@ -797,9 +800,9 @@
     (uses (read c))
     (bounds (stack 1160) (steps 4398046511104))
 
-    (let k (kind c i))
-    (let count (- (next c i) i))
     (let node (ref (at c.nodes i)))
+    (let k node.kind)
+    (let count (- (u64 node.end) i))
     (when
       (or
         (zero-word node.size)
@@ -951,10 +954,10 @@
       (return (text o ")\n")))
     (let (mut i) d)
     (let (mut depth) (type u64))
-    (let (mut closes) (type (array u64 256)))
-    (let (mut dots) (type (array u64 256)))
     (let (mut space) false)
     (let end (u64 (next c d)))
+    (let (mut closes) (type (array u64 256)))
+    (let (mut dots) (type (array u64 256)))
     (assert (<= end 262144))
     (for cursor d end
       (invariant (>= cursor d))
@@ -1000,13 +1003,13 @@
                 (on (== node.kind Tok.Meta)
                   (body
                     (let last (previous-index node.end))
-                    (text o "(")
+                    (byte o Punctuation.Open)
                     (text o (word c i))
                     (when (> last (second-index i)) (text o ") (intrinsic"))
                     (when (!= (kind c last) Tok.True)
-                      (text o " ")
+                      (byte o Punctuation.Space)
                       (text o (word c last)))
-                    (text o ")")))
+                    (byte o Punctuation.Close)))
                 (on (== node.kind Tok.True) (body (text o "true")))
                 (on (== node.kind Tok.False) (body (text o "false")))
                 (on (folded-table node.kind node.flat) (body (table-format c d i)))
@@ -1149,19 +1152,21 @@
 
     (return (and (!= matches 1) (!= seen root))))
 
-  (fn include-import ((c (ref Driver)) (root u64) (i u64) (n u64)) u64
+  (const TrustRootSlot u64 0)
+
+  (fn include-import ((c (ref Driver)) (i u64) (n u64)) u64
     (uses (write c))
     (bounds (stack 176) (steps 4398046511104))
 
     (let nodes (u64 c.count))
     (assert (<= nodes 262144))
+    (let root (at c.decl TrustRootSlot))
     (let (mut dep) 1)
     (let (mut matches) (type u64))
     (for visit dep nodes
       (when (>= dep nodes)
-        (let mark (at c.symbol i))
-        (when (unresolved-import matches (at c.pc mark) root)
-          (set! (at c.pc mark) root)
+        (when (unresolved-import matches (at c.pc (at c.symbol i)) root)
+          (set! (at c.pc (at c.symbol i)) root)
           (if (zero-word matches)
             (body
               (text c.out " (external "))
@@ -1200,25 +1205,27 @@
     (text c.out "trust ")
     (text c.out (word c (following root)))
     (let (mut n) 1)
-    (set! (at c.decl 0) root)
+    (set! (at c.decl TrustRootSlot) root)
     (set! (at c.pc root) root)
     (let capacity (len c.decl))
     (assert (<= capacity 4096))
     (for j 0 capacity
       (invariant (<= j capacity))
-      (when (< j n)
-        (let m (at c.decl j))
-        (let imports (after-second c m))
-        (let first-names (u64 (following imports)))
-        (let names (u64 (next c imports)))
-        (assert (<= names 262144))
-        (when (> first-names names) (return false))
-        (for i first-names names
-          (invariant (>= i first-names) (<= i names))
-          (set! n (include-import c root i n))
-          (when (zero-word n) (return false)))
+      (when (>= j n)
+        (byte c.out Punctuation.Newline)
+        (return (references c root n)))
+      (let m (at c.decl j))
+      (let imports (after-second c m))
+      (let first-names (u64 (following imports)))
+      (let names (u64 (next c imports)))
+      (assert (<= names 262144))
+      (when (> first-names names) (return false))
+      (for i first-names names
+        (invariant (>= i first-names) (<= i names))
+        (set! n (include-import c i n))
+        (when (zero-word n) (return false)))
 
-        (show-axioms c m names)))
+      (show-axioms c m names))
 
     (byte c.out Punctuation.Newline)
     (return (references c root n)))
@@ -1488,7 +1495,7 @@
     (uses (write c counts))
     (bounds (stack 5800) (steps 18014398509481984))
 
-    (let exported (contains c (second-index (owner c e)) (following e)))
+    (let exported (published c e))
     (let (mut operation) (second-index e))
     (let end (u64 (next c e)))
     (assert (<= end 262144))
