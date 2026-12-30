@@ -1879,3 +1879,44 @@ shapes, play both sides of the game, try adjacent merges and erase runs
 of color. The checks include all 1,024 length-five sequences over zero,
 three, five and six. Python and libsodium check the digests and are not
 needed to run the benchmarks.
+
+## Finite-state decisions
+
+Each `zxstate-<operation>-<n>-<salt>` row processes 64 sequences of `n`
+three-bit digits. The first six are all zeros, all sevens, an increasing
+counter modulo eight, its reversal, alternating zeros and sevens, and a
+counter that advances every third digit. The sample number, position
+and salt determine the remaining sequences. Each sample contributes
+the SHA-512 digest of its result to the row checksum. Prefixes begin
+at length one. Fields wider than one byte use little-endian order.
+
+- `zxstate_codes` splits decimal digits into octets from 0 through 255.
+  Only a single zero may start with zero. For each prefix it tries the
+  last one, two or three digits and records the number of valid splits
+  in 16 bits and the fewest octets in one byte.
+- `zxstate_dials` moves two pointers around an eight-position dial.
+  They start at zero and four. Either pointer can move to the requested
+  digit in either direction, at a cost of one per position. Pointers may
+  meet or pass. After each request the program keeps the cheapest cost
+  for each idle pointer position and records the minimum in one byte.
+- `zxstate_lamps` switches off a ring of lamps. A digit gives the initial
+  state in its low bit and the cost to press that switch in its upper
+  bits plus one. Each press toggles the lamp and its two neighbors. The
+  first two switches determine all later presses. The result gives the
+  lowest cost in one byte and the smallest 16-bit press mask at that
+  cost. Bit zero denotes the first switch. An impossible ring gives
+  cost 255 and mask zero.
+- `zxstate_lanes` counts paths through three lanes. Set bits block lanes.
+  A path can start in any open lane and stay or move to an adjacent
+  lane at each step. Each prefix records the number of paths in 32 bits.
+- `zxstate_repairs` reads each low bit as a binary digit, most significant
+  first. Changing a bit costs one plus the upper two bits. Each prefix
+  records the minimum cost of making the value divisible by five in one
+  byte, then the smallest corrected value at that cost in 16 bits. A
+  table keeps one candidate for each remainder.
+
+Independent Python references split from the left, track both pointers,
+try all switch masks, count paths backwards and enumerate multiples of
+five. They also check all 1,024 length-five sequences over zero, three,
+five and six. Python and libsodium check the digests and are not needed
+to run the benchmarks.
