@@ -21,13 +21,22 @@
 
     (return (join "@/" (join name suffix))))
 
+  (fn record-bytes ((s (ref Launch)) (name (slice u8)) (ext (slice u8))) (slice u8)
+    (uses linux (read s name ext))
+    (bounds (stack 16384) (heap 1048576) (steps 10995116277760))
+
+    (let (mut file) (type (array u8 4096)))
+    (let base (append file (append file 0 s.directory) "/"))
+    (let end (append file (append file base name) ext))
+    (return (load (window file 0 end))))
+
   (fn inspect-record
     ((s (ref Launch)) (name (slice u8)) (profile u64) (deps (slice u8))) unit
     (uses linux (write s) (read name deps))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (let api (fetch s (cached-file name ".biface")))
-    (let proof (fetch s (cached-file name ".bproof")))
+    (let api (record-bytes s name ".biface"))
+    (let proof (record-bytes s name ".bproof"))
     (need
       (and
         (>= (len api) 52)
@@ -38,7 +47,7 @@
     (let (mut n) (type u64 0))
     (while (> (len imports.data) 0)
       (decreases (len imports.data))
-      (let dep (fetch s (cached-file (next-item (ref imports)) ".biface")))
+      (let dep (record-bytes s (next-item (ref imports)) ".biface"))
       (need
         (and
           (>= (len dep) 52)
@@ -95,14 +104,20 @@
     (same-file s "@/plain" "@/app")
     (let (mut log) (type Cursor (Cursor s.errors)))
     (let (mut input) (type Cursor (Cursor run.order)))
-    (let missed (join " " (join misses " ")))
+    (let (mut expected) (type (array u8 8192)))
     (while (> (len input.data) 0)
       (decreases (len input.data))
       (let name (next-item (ref input)))
-      (let state
-        (select
-          (has missed (join " " (join name " "))) "cache miss: @/" "cache hit: @/"))
-      (require s (same (split (ref log) 10) (path s (join state name))) name))
+      (let (mut list) (Cursor misses))
+      (let (mut miss) false)
+      (while (> (len list.data) 0)
+        (decreases (len list.data))
+        (when (same name (next-item (ref list))) (set! miss true)))
+
+      (let state (select miss "cache miss: " "cache hit: "))
+      (let base (append expected (append expected 0 state) s.directory))
+      (let end (append expected (append expected base "/") name))
+      (require s (same (split (ref log) 10) (window expected 0 end)) name))
 
     (require s
       (and
@@ -750,15 +765,16 @@
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
     (let (mut rows) (Cursor names))
-    (let (mut result-bytes) "")
+    (let records (mmap 32768))
+    (let (mut used) (type u64 0))
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
       (let name (next-item (ref rows)))
-      (let iface (fetch s (cached-file name ".biface")))
-      (let proof (fetch s (cached-file name ".bproof")))
-      (set! result-bytes (join result-bytes (join iface proof))))
+      (let iface (record-bytes s name ".biface"))
+      (let proof (record-bytes s name ".bproof"))
+      (set! used (append records (append records used iface) proof)))
 
-    (return result-bytes))
+    (return (window records 0 used)))
 
   (fn ladder ((s (ref Launch)) (run (ref Run)) (deep bool)) unit
     (uses linux (write s run))
@@ -901,6 +917,22 @@
     (inspect-record s "Common" run.profile "SeedA")
     (set! run.matches (+ run.matches 1))
     (let narrowed (ladder-records s names))
+    (let seed-b (fetch s "@/SeedB"))
+    (let b-template (fetch s "@/SeedB.in"))
+    (let west (ladder-records s "Common West Near"))
+    (store s "@/SeedB" (formatted b-template "6"))
+    (invalid s run "requires east")
+    (need (same narrowed (ladder-records s names)) "detached east rollback")
+    (store s "@/SeedB" (formatted b-template "2"))
+    (let eastern (args "SeedB East Far" chain))
+    (image s run (* weight 17) eastern)
+    (need
+      (same west (ladder-records s "Common West Near")) "detached east changed west")
+    (set! run.matches (+ run.matches 1))
+    (store s "@/SeedB" seed-b)
+    (image s run (* weight 13) eastern)
+    (need (same narrowed (ladder-records s names)) "detached east repair")
+    (set! run.matches (+ run.matches 1))
     (let only-a (fetch s "@/Common"))
     (let seed-a (fetch s "@/SeedA"))
     (store s "@/Common" (changed (changed common "SeedA SeedB" "SeedB") "(a)" "4"))
@@ -1014,8 +1046,8 @@
 
     (need
       (and
-        (== (- run.matches start) 612)
-        (== (- run.rejected errors) 272)
+        (== (- run.matches start) 748)
+        (== (- run.rejected errors) 340)
         (== (- run.flips flips) 748)) "bypass ladder coverage"))
 
   (fn run-cache_dag ((s (ref Launch))) unit

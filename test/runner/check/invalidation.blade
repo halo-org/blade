@@ -49,29 +49,41 @@
     (feed s (args "@/edit" op) (load (path s input)) 0)
     (return (save (path s out) s.output)))
 
+  (struct PairProbe
+    (first (slice u8))
+    (second (slice u8))
+    (output (slice u8))
+    (problem (slice u8)))
+
+  (fn probe-pair ((s (ref Launch)) (mode (slice u8)) (source-path (slice u8))) PairProbe
+    (uses linux (read s mode source-path))
+    (bounds (stack 131072) (heap 1048576) (steps 18446744073709551615))
+
+    (let options (path s (args mode (args "--cache=@" (args files "-o @/rejected")))))
+    (let problem (join "Invalid cache pair: " (path s source-path)))
+    (return
+      (PairProbe
+        (args dev options)
+        (args release options)
+        (path s "@/rejected") problem)))
+
   (fn broken-pair
-    ((s (ref Launch))
-      (mode (slice u8))
-      (source-path (slice u8))
-      (file (slice u8))
-      (damaged (slice u8))) unit
-    (uses linux (write s) (read mode source-path file damaged))
+    ((s (ref Launch)) (probe PairProbe) (file (slice u8)) (damaged (slice u8))) unit
+    (uses linux (write s) (read probe file damaged))
     (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
 
     (store s file damaged)
-    (let problem (join "Invalid cache pair: " (path s source-path)))
+    (let problem probe.problem)
     (for i 0 2
-      (let cc (select (== i 0) dev release))
-      (let cmd (args (args cc mode) (args "--cache=@" files)))
-      (no-output s (path s "@/rejected"))
-      (execute s (args cmd "-o @/rejected") 8)
+      (no-output s probe.output)
+      (execute s (select (== i 0) probe.first probe.second) 8)
       (require s
         (and
           (== (len s.output) 0)
           (exact-line s.errors problem)
           (has s.errors "could not read a complete, valid .biface/.bproof pair"))
         problem)
-      (no-output s (path s "@/rejected"))
+      (no-output s probe.output)
       (need (same damaged (fetch s file)) file))
 
     (return unit))
@@ -81,7 +93,9 @@
     (uses linux (write s) (read mode source-path file))
     (bounds (stack 917504) (heap 1073741824) (steps 18446744073709551615))
 
-    (let original (fetch s file))
+    (let probe (probe-pair s mode source-path))
+    (let record (path s file))
+    (let original (fetch s record))
     (let n (len original))
     (need (>= n 104) file)
     (let copy (mmap n))
@@ -90,16 +104,16 @@
     (for i 0 32
       (let j (+ (- n 32) i))
       (set! (at copy j) (^ (at original j) (u8 (<< 1 (% i 8)))))
-      (broken-pair s mode source-path file copy)
+      (broken-pair s probe record copy)
       (set! (at copy j) (at original j))
       (set! count (+ count 1)))
 
     (for end 0 104
-      (broken-pair s mode source-path file (window original 0 end))
+      (broken-pair s probe record (window original 0 end))
       (set! count (+ count 1)))
 
-    (broken-pair s mode source-path file (join original "x"))
-    (broken-pair s mode source-path file (join original original))
+    (broken-pair s probe record (join original "x"))
+    (broken-pair s probe record (join original original))
     (store s file original)
     (return (+ count 2)))
 
@@ -136,12 +150,15 @@
     (uses linux (write s) (read mode file mate))
     (bounds (stack 917504) (heap 1073741824) (steps 18446744073709551615))
 
-    (let original (fetch s file))
-    (let intact (fetch s mate))
+    (let probe (probe-pair s mode "@/mid"))
+    (let record (path s file))
+    (let peer (path s mate))
+    (let original (fetch s record))
+    (let intact (fetch s peer))
     (let (mut count) (type u64 0))
     (for end 104 (len original)
-      (broken-pair s mode "@/mid" file (window original 0 end))
-      (need (same intact (fetch s mate)) mate)
+      (broken-pair s probe record (window original 0 end))
+      (need (same intact (fetch s peer)) mate)
       (set! count (+ count 1)))
 
     (let scratch (mmap (len original)))
@@ -151,20 +168,22 @@
     (for i 0 104
       (let prefix (window original 0 i))
       (let suffix (rest original (+ i 1)))
-      (broken-pair s mode "@/mid" file (join prefix suffix))
-      (broken-pair s mode "@/mid" file
-        (join (window original 0 (+ i 1)) (rest original i)))
+      (broken-pair s probe record (join prefix suffix))
+      (broken-pair s probe record (join (window original 0 (+ i 1)) (rest original i)))
       (let j (+ tail (% i 32)))
       (let middle (window original (+ i 1) (- (- j i) 1)))
-      (broken-pair s mode "@/mid" file
-        (join prefix (join middle (rest original (+ j 1)))))
+      (broken-pair s probe record (join prefix (join middle (rest original (+ j 1)))))
+      (let slipped
+        (join prefix (join middle (join (window original j 1) (rest original j)))))
+      (need (and (== (len slipped) (len original)) (not (same slipped original))) file)
+      (broken-pair s probe record slipped)
       (set! (at scratch i) (^ (at original i) (u8 1)))
       (set! (at scratch j) (^ (at original j) (u8 0x80)))
-      (broken-pair s mode "@/mid" file scratch)
+      (broken-pair s probe record scratch)
       (set! (at scratch i) (at original i))
       (set! (at scratch j) (at original j))
-      (need (same intact (fetch s mate)) mate)
-      (set! count (+ count 4)))
+      (need (same intact (fetch s peer)) mate)
+      (set! count (+ count 5)))
 
     (store s file original)
     count)
@@ -181,33 +200,34 @@
     (let proof-cuts (torn-tail s mode proof api))
     (let api-cuts (torn-tail s mode api proof))
     (need
-      (and (== proof-cuts (+ payload 416)) (== api-cuts (+ (len iface) 312)))
+      (and (== proof-cuts (+ payload 520)) (== api-cuts (+ (len iface) 416)))
       "torn diamond records")
-    (let options (args mode (args "--cache=@" files)))
+    (let probe (probe-pair s mode "@/mid"))
+    (let record (path s proof))
+    (let seal (path s "@/edit seal"))
     (for i 0 (/ payload 2)
       (let end (+ 104 (* i 2)))
-      (feed s "@/edit seal" (window original 0 end) 0)
+      (feed s seal (window original 0 end) 0)
       (let cut (snapshot s.output))
       (need
         (and (== (len cut) end) (same (window cut 0 72) (window original 0 72))) mode)
-      (store s proof cut)
+      (store s record cut)
       (let (mut diagnostic) (type (slice u8) ""))
       (for j 0 2
-        (let cc (select (== j 0) dev release))
-        (no-output s (path s "@/rejected"))
-        (execute s (args (args cc options) "-o @/rejected") 6)
+        (no-output s probe.output)
+        (execute s (select (== j 0) probe.first probe.second) 6)
         (when (== j 0) (set! diagnostic (snapshot s.errors)))
         (require s
           (and
             (== (len s.output) 0)
             (has s.errors "Unproved VC:")
             (same s.errors diagnostic)) mode)
-        (no-output s (path s "@/rejected"))
-        (need (same cut (fetch s proof)) proof)))
+        (no-output s probe.output)
+        (need (same cut (fetch s record)) proof)))
 
     (for i 40 72
       (feed s (args "@/edit seal" (digits-of i)) original 0)
-      (broken-pair s mode "@/mid" proof (snapshot s.output)))
+      (broken-pair s probe record (snapshot s.output)))
 
     (need (same iface (fetch s api)) api)
     (store s proof original)
@@ -368,7 +388,7 @@
           (set! checks (+ checks 6)))))
 
     (need (and (== checks 298) (== controls 1128)) "cache case count")
-    (need (and (== pairs 14) (>= cuts 5380)) "diamond stream coverage")
+    (need (and (== pairs 14) (>= cuts 5588)) "diamond stream coverage")
     (set! checks (+ checks (* 13 pairs) (isolated s)))
     (set! controls (+ controls cuts (targets s)))
     (set! checks (+ checks 13))
