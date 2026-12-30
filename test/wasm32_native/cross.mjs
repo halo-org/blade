@@ -1000,6 +1000,16 @@ resultBlock('4100290000410029000054', true, true);
 resultBlock('410029000041010d00410029000054', false, true);
 resultBlock('410741002900000d00', false, true);
 
+// i32.wrap_i64 consumes exactly one wide operand and produces one word.
+resultBlock('4100290000a7', true, true);
+resultBlock('41074100290000a76a', true, true);
+resultBlock('a7', false);                   // missing wide operand
+resultBlock('4107a7', false);               // narrow operand
+resultBlock('4107bea7', false);             // floating operand
+resultBlock('4100290000a7a7', false, true); // wrap twice
+resultBlock('4100290000a71a', false, true); // drop the only result
+resultBlock('4100290000027fa70b', false, true); // operand below the block frame
+
 // The first function returns two words. One word remains after popping
 // the condition; the second word on fallthrough arrives too late.
 const shortPair = Buffer.from(pairModule.replace('0a0e0206004107410d',
