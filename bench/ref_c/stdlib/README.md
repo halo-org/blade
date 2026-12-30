@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 3,121 workloads in both Blade Dev and Release,
+The first command checks 3,217 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -247,6 +247,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [subshades](subshades.blade) | Distinct and single-occurrence colors in each subtree |
 | [gatewalk](gatewalk.blade) | Trips crossing each edge of a tree |
 | [treecover](treecover.blade) | Fewest cameras covering a tree at distance one or less |
+| [shorttags](shorttags.blade) | Shortest unique prefix of each suffix |
+| [spellways](spellways.blade) | Ways to spell a target by selecting letters from each prefix |
+| [gramcost](gramcost.blade) | Replacements needed to turn each window into an anagram |
+| [tandems](tandems.blade) | Adjacent repeated blocks grouped by block length |
+| [blockerase](blockerase.blade) | Repeated removal of runs of equal letters |
+| [wordranks](wordranks.blade) | Lexicographic rank of each suffix among its distinct permutations |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1246,6 +1252,48 @@ from the leaves. When a vertex still needs coverage, a camera at its
 parent covers at least as many remaining vertices as a camera at the
 vertex itself. Blade adds a final camera if the root needs one. C tests
 subsets of camera sites. Both record the minimum camera count.
+
+The word rows record the input bytes as well as the results. A unique
+tag is a prefix of a suffix that occurs nowhere else in the word.
+Blade scans pairs of suffixes at each fixed separation from right to
+left, tracking the length of each match. C sorts the suffixes and
+compares neighbors. The shortest tag is one byte longer than the longest
+shared prefix. Both record the shortest tag length at each start and
+mark starts with no possible tag, which get length zero.
+
+Spelling a target uses letters at strictly increasing positions. Blade
+counts matches for each target prefix, updating longer prefixes first
+so a letter cannot count twice in one spelling. C visits each matching
+choice of positions and counts how often it ends at each letter. Both
+record the target, the number of spellings in each input prefix and
+the set of possible final positions.
+
+Each anagram window has the length of the target. Blade counts missing
+letters as the window moves. C sorts the window and target and pairs
+up equal letters. Both record the target, the number of replacements
+for each window, the minimum and all starts that attain it.
+
+A tandem consists of two adjacent copies of a nonempty block. Blade
+compares letters one block length apart. Each run of matches at least
+that long ends a tandem at its last letter. C compares the two blocks
+directly. Both record all starts by block length and the total count,
+including overlaps.
+
+Erasure removes a fixed number of adjacent equal letters at a time.
+Blade pushes letters onto a stack and pops a complete block as soon as
+it forms. C repeatedly deletes the rightmost block. Disjoint deletions
+commute and overlapping deletions leave the same letters. Both record
+the number of deletions, the remaining length and letters, and the
+number of distinct letters left.
+
+The rank rows record each suffix's zero-based rank and its number of
+distinct permutations. C counts permutations by the first letter that
+differs from the suffix, using factorials for the remaining positions.
+Blade prepends one letter at a time. If the old suffix has W permutations
+and the new one has length L with M copies of the added letter, the new
+count is W times L divided by M. If S letters of the old suffix are
+smaller, W times S divided by M permutations come before those starting
+with the added letter. The rank increases by that amount.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
