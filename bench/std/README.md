@@ -1613,3 +1613,37 @@ count larger predecessors directly, group progressions by value, repair
 prefixes with a heap and try every earlier purchase for each sale. Both
 hashlib and libsodium check the digests. Neither is needed to run the
 benchmarks.
+
+## Contiguous reading ranges
+
+Each `zvalue-<operation>-<n>-<levels>` row uses the same 64 series and
+checksum calculation as the trend benchmarks. Each series produces one
+record per nonempty prefix in increasing order of length, except in
+`zvalue_partitions`.
+
+- `zvalue_circles` subtracts `floor(levels / 2)` from each reading and
+  treats each prefix as a ring. The best nonempty sum is the maximum
+  contiguous sum or the total minus the minimum contiguous sum. The
+  latter cannot win by omitting the whole ring. Each record stores the
+  best sum plus 512 as a little-endian 16-bit integer.
+- `zvalue_divisible` tracks prefix sums modulo seven. Earlier occurrences
+  of the current remainder count nonempty suffixes with sum divisible by
+  seven. The result gives the count and the length of the longest such
+  suffix as two bytes. Both are zero when none qualifies.
+- `zvalue_missing` finds the smallest absent nonnegative integer in the
+  last few readings. The window width cycles from 1 to 16 across series
+  and is capped at the prefix length. Counts determine when to clear a
+  bit as an old reading leaves the window. Each record is one byte.
+- `zvalue_partitions` splits a series into as many pieces as possible
+  without letting any value occur in more than one piece. Each piece
+  ends at the farthest last occurrence of the values it contains. The
+  result gives its length and number of distinct values as two bytes.
+- `zvalue_ranges` sums the differences between maximum and minimum over
+  all nonempty suffixes. Links to a previous larger or smaller reading
+  let each scan reuse the totals for longer suffixes. Each record is a
+  little-endian 16-bit integer.
+
+Independent Python references compare prefix sums, enumerate suffixes,
+find missing values by set subtraction and cut where the two sides
+have disjoint sets of values. Both hashlib and libsodium check the
+digests. Neither is needed to run the benchmarks.
