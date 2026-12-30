@@ -55,6 +55,10 @@ def concise_pairs():
         (function('(match n (case (or A B) n) (case _ 0))'), '(or A B)', '(or A (B _))'),
         (function('(fn f ((a u64) (b u64)) (+ a b)) (f n n)'), '(b u64)', 'b'),
         (module('(fn f ((r (mut-ref Row))) u64 r.n)'), '(mut-ref Row)', '(mut-ref (ref Row))'),
+        (module('(fn run ((f (mut-ref Frame)) (reply u64)) u64 (uses (write f)) '
+                '(resume f reply (handle (fetch reply) '
+                '(with Bus (op ask ((x u64)) u64 (escape x))))))'),
+         '(escape x)', '(escape (let y x))'),
         (function('(touch (mut-ref (at rows n cell))) n'), '(at rows n cell)', '(at rows n 0)'),
         (function('(set! (at rows n cell) n) n'), '(at rows n cell)', '(at rows n (cell n))'),
     ]
@@ -220,6 +224,8 @@ def positives():
     for body in ['unit', '1', '(let x 1) (+ x 1)']:
         yield function(f'(handle x (with E (op f () u64 {body})))')
     yield function('(return (handle (E.f) (with E (state s) (op f () u64 (escape n)))))')
+    # A user-defined resume is still an ordinary call.
+    yield module('(fn resume ((x u64)) u64 x) (fn run () u64 (resume 42))')
     yield module('(struct S (layout 8 8) (handle u64 0)) (fn f ((handle u64)) u64 '
                  + BOUNDS + ' (return (escape (state (with (op (effect handle)))))))')
     yield '(module X (pure) (export) (import) (checked-slices))'
