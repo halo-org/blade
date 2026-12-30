@@ -1715,6 +1715,25 @@ def axiom_predicate_forms():
     yield from continuations(sites, layers, leaves)
 
 
+def invariant_predicate_forms():
+    # The same head can be a call at the end of INV and a field
+    # immediately after it. Resume in the predicate, not at the
+    # member list or the offsets of an explicit layout.
+    records = (('(generic T)', '(ready T) (ct u8)'),
+               ('(generic T U)', '(ready T) (state U)'),
+               ('(layout 16 8)', '(ready u64 0) (op u32 8)'),
+               ('(layout 32 8)', '(ready u64 8) (escape u64 16)'))
+    predicates = ('FOCUS', 'live FOCUS (ready self)',
+                  '(or active FOCUS) (ready self)', '(valid (test FOCUS)) (ready self)')
+    sites = tuple(module(f'(struct Gate (open-record) {header} (inv {pred}) {fields})')
+                  for header, fields in records for pred in predicates)
+    layers = ('(not FOCUS)', '(and live FOCUS)', '(implies FOCUS (valid self))')
+    leaves = ('(old (limit self)~)', '(== self.size (len data)~)', '(< 0 self.a~)',
+              '(- self.hi self.lo~)', '(not (full self)~)', '(if empty 0 (first x)~)',
+              '(ref (at rows n)~)', '(len (window rows i n)~)')
+    yield from continuations(sites, layers, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1742,7 +1761,7 @@ def recovery_boundaries(cli, grammars):
                                      step_limit_forms(), reference_head_forms(),
                                      typed_value_forms(), contracted_lambda_forms(),
                                      handler_tail_forms(), destructuring_forms(),
-                                     axiom_predicate_forms()):
+                                     axiom_predicate_forms(), invariant_predicate_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1803,7 +1822,7 @@ def recovery_boundaries(cli, grammars):
                         + 512 + 560 + 512 + 512 + 512 + 512 + 512 + 512
                         + 512 + 576 + 512 + 512 + 512 + 512 + 512 + 512
                         + 512 + 512 + 1024 + 512 + 512 + 1024 + 1024 + 1024 + 1024 + 1024
-                        + 1024)
+                        + 1024 + 1024)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
