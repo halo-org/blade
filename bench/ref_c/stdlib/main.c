@@ -375,5 +375,11 @@ int main(void) {
     bench_rowcover();
     bench_hillpaths();
     bench_drybasins();
+    bench_treedists();
+    bench_treeguests();
+    bench_leafcode();
+    bench_subshades();
+    bench_gatewalk();
+    bench_treecover();
     return fflush(stdout) != 0;
 }

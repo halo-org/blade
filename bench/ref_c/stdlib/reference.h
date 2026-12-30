@@ -218,6 +218,12 @@ void bench_queenview(void);
 void bench_rowcover(void);
 void bench_hillpaths(void);
 void bench_drybasins(void);
+void bench_treedists(void);
+void bench_treeguests(void);
+void bench_leafcode(void);
+void bench_subshades(void);
+void bench_gatewalk(void);
+void bench_treecover(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,
