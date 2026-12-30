@@ -3310,6 +3310,234 @@
 
     (Comparison 0 0))
 
+  (fn reassembly ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut words) (type (array u64 2)))
+    (set! (at words 0) 0x0fffffffffffffff)
+    (let (mut seen) (type (array bool 16)))
+    (let (mut prefix) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (u64 (at actions i)))
+      (let start (& b 15))
+      (let size (+ 1 (& (>> b 4) 7)))
+      (let receive (< b 192))
+      (let acknowledged (bit-first-zero words))
+      (for j 0 8
+        (let part (+ start j))
+        (let index (+ 60 part))
+        (when (and (< j size) (< part 16) (>= index acknowledged))
+          (let changed (bit-put words index receive))
+          (let want (!= receive (at seen part)))
+          (when (!= changed want) (return (Comparison (u64 want) (u64 changed))))))
+
+      (let (mut count) (type u64 60))
+      (for k 0 16
+        (when (and (>= k prefix) (>= k start) (< k (+ start size)))
+          (set! (at seen k) receive))
+        (let present (bit-get words (+ 60 k)))
+        (when (!= present (at seen k))
+          (return (Comparison (u64 (at seen k)) (u64 present))))
+        (when (at seen k)
+          (set! count (+ count 1))
+          (when (== k prefix) (set! prefix (+ prefix 1)))))
+
+      (let actual (bit-count words))
+      (when (!= actual count) (return (Comparison count actual)))
+      (let gap (bit-first-zero words))
+      (when (!= gap (+ 60 prefix)) (return (Comparison (+ 60 prefix) gap))))
+
+    (Comparison 0 0))
+
+  (fn mailbox ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut store) (type (array u8 13)))
+    (let (mut ring) (type ByteRing (ring-init store)))
+    (let (mut first) (type u64 0))
+    (let (mut size) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (u64 (at actions i)))
+      (let width (+ 1 (% b 8)))
+      (for j 0 7
+        (when (> (+ size width 1) 13)
+          (let want (+ 1 (% (at actions first) 8)))
+          (let actual (ring-pop-byte (mut-ref ring)))
+          (when (!= actual want) (return (Comparison want actual)))
+          (let dropped (ring-skip (mut-ref ring) actual))
+          (when (!= dropped want) (return (Comparison want dropped)))
+          (set! size (- size (+ want 1)))
+          (set! first (+ first 1))))
+
+      (when (== (ring-push-byte (mut-ref ring) (u8 width)) 0) (return (Comparison 1 0)))
+      (let (mut message) (type (array u8 8)))
+      (for k 0 8
+        (set! (at message k) (u8 (+ b k))))
+
+      (let wrote (ring-write (mut-ref ring) (window message 0 width)))
+      (when (!= wrote width) (return (Comparison width wrote)))
+      (set! size (+ size width 1))
+      (let (mut bytes) (type u64 0))
+      (let (mut retained) (type u64 0))
+      (for back 0 8
+        (when (<= back i)
+          (let length (+ 2 (& (at actions (- i back)) 7)))
+          (set! bytes (+ bytes length))
+          (when (<= bytes 13) (set! retained bytes))))
+
+      (let total (ring-len (ref ring)))
+      (when (!= total retained) (return (Comparison retained total)))
+      (let (mut pos) (type u64 0))
+      (for record 0 8
+        (when (and (>= record first) (<= record i))
+          (let value (at actions record))
+          (let count (+ 1 (& value 7)))
+          (let header (ring-peek (ref ring) pos))
+          (when (!= count header) (return (Comparison count header)))
+          (for k 0 8
+            (when (< k count)
+              (let got (ring-peek (ref ring) (+ pos 1 k)))
+              (let want (& (+ (u64 value) k) 255))
+              (when (!= want got) (return (Comparison want got)))))
+
+          (set! pos (+ pos count 1))))
+
+      (let end (ring-peek (ref ring) pos))
+      (when (!= end 256) (return (Comparison 256 end))))
+
+    (Comparison 0 0))
+
+  (fn service ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut queue) (type Ring (ring_init)))
+    (let (mut jobs) (type (array u64 4)))
+    (let (mut work) (type (array u64 4)))
+    (let (mut ticket) (type (array u64 4)))
+    (let (mut stamp) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (u64 (at actions i)))
+      (let lane (% b 4))
+      (let units (+ 1 (& (>> b 2) 7)))
+      (when (== (at jobs lane) 0)
+        (when (not (push (mut-ref queue) lane)) (return (Comparison 1 0))))
+      (set! (at jobs lane) (+ units (at jobs lane)))
+      (when (== (at work lane) 0)
+        (set! stamp (+ stamp 1))
+        (set! (at ticket lane) stamp))
+      (set! (at work lane) (+ units (at work lane)))
+      (for tick 0 7
+        (when (< tick (>> b 5))
+          (let (mut oldest) (type u64 128))
+          (let (mut target) (type u64 4))
+          (for k 0 4
+            (when (and (> (at work k) 0) (< (at ticket k) oldest))
+              (set! oldest (at ticket k))
+              (set! target k)))
+
+          (let head (pop (mut-ref queue)))
+          (let present (is head Value))
+          (when (!= present (< target 4))
+            (return (Comparison (u64 (< target 4)) (u64 present))))
+          (when present
+            (let id (payload head Value))
+            (when (!= target id) (return (Comparison target id)))
+            (let quantum (+ id 1))
+            (let left (at jobs id))
+            (set! (at jobs id) (if (> left quantum) (- left quantum) 0))
+            (when (and (> left quantum) (not (push (mut-ref queue) id)))
+              (return (Comparison 1 0)))
+            (for j 0 4
+              (when (and (<= j target) (> (at work target) 0))
+                (set! (at work target) (- (at work target) 1))))
+
+            (set! stamp (+ stamp 1))
+            (set! (at ticket target) stamp))))
+
+      (let (mut count) (type u64 0))
+      (for k 0 4
+        (let pending (at work k))
+        (when (!= pending (at jobs k)) (return (Comparison pending (at jobs k))))
+        (when (> pending 0) (set! count (+ count 1))))
+
+      (let got (ring_len (ref queue)))
+      (when (!= count got) (return (Comparison count got)))
+      (for pos 0 4
+        (when (< pos got)
+          (let id (ring_at (ref queue) pos))
+          (when (>= id 4) (return (Comparison 3 id)))
+          (when (== (at work id) 0) (return (Comparison 1 0)))
+          (let (mut rank) (type u64 0))
+          (for k 0 4
+            (when (and (> (at work k) 0) (< (at ticket k) (at ticket id)))
+              (set! rank (+ rank 1))))
+
+          (when (!= pos rank) (return (Comparison pos rank))))))
+
+    (Comparison 0 0))
+
+  (fn reservations ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut pool) (type (array u64 560)))
+    (let (mut tree) (type BTree (btree-init pool)))
+    (let free (mut-ref tree))
+    (let (mut due) (type (array u64 16)))
+    (for k 0 16
+      (when (not (btree-insert free (* k 0x100000001) k)) (return (Comparison 1 0))))
+
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (u64 (at actions i)))
+      (for k 0 16
+        (when (and (> i 0) (== (at due k) i))
+          (when (not (btree-insert free (* k 0x100000001) k))
+            (return (Comparison 1 0)))))
+
+      (let start (% b 16))
+      (let (mut slot) (type u64 16))
+      (let (mut count) (type u64 0))
+      (for j 0 16
+        (let k (% (+ j start) 16))
+        (when (<= (at due k) i)
+          (set! count (+ count 1))
+          (when (== slot 16) (set! slot k))))
+
+      (let used (btree-len free))
+      (when (!= count used) (return (Comparison count used)))
+      (let (mut item) (type BEntry (btree-lower-bound free (* start 0x100000001))))
+      (when (not item.found) (set! item (btree-min free)))
+      (when (not item.found) (return (Comparison 1 0)))
+      (when (!= item.value slot) (return (Comparison slot item.value)))
+      (let key (* slot 0x100000001))
+      (when (!= item.key key) (return (Comparison key item.key)))
+      (when (not (btree-remove free key)) (return (Comparison 1 0)))
+      (set! (at due slot) (+ i 1 (>> b 4)))
+      (for k 0 16
+        (let hit (btree-get free (* k 0x100000001)))
+        (let wanted (<= (at due k) i))
+        (when (!= hit.found wanted) (return (Comparison (u64 wanted) (u64 hit.found))))
+        (when (and wanted (!= hit.value k)) (return (Comparison k hit.value)))))
+
+    (Comparison 0 0))
+
+  (fn compare-ports ((model u64) (actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (assert (and (> (len actions) 0) (<= (len actions) 8)))
+    (cond
+      (on (== model 0) (reassembly actions))
+      (on (== model 1) (mailbox actions))
+      (on (== model 2) (service actions))
+      (reservations actions)))
+
   (fn compare-fence ((model u64) (actions (slice u8))) Comparison
     (uses (read actions))
 
@@ -3416,6 +3644,7 @@
     (when (and (>= tag 48) (< tag 52)) (return (compare-wrap (- tag 48) actions)))
     (when (and (>= tag 56) (< tag 60)) (return (compare-plan (- tag 56) actions)))
     (when (and (>= tag 64) (< tag 68)) (return (compare-fence (- tag 64) actions)))
+    (when (and (>= tag 72) (< tag 76)) (return (compare-ports (- tag 72) actions)))
     (let model (& tag 7))
     (cond
       (on (== model 0) (follower actions))
@@ -3497,13 +3726,13 @@
     (let (mut witness) (type (array u8 9)))
     (let (mut checked) (type u64 0))
     (let (mut failed) (type bool false))
-    (for batch 0 9
+    (for batch 0 10
       (let mask (select (>= batch 4) (u64 3) (u64 7)))
       (let rounds
         (u64 (if (>= batch 7) (u64 12288) (if (== batch 6) (u64 8192) (u64 4096)))))
       (assert (<= rounds 12288))
       (for seed 0 rounds
-        (when (and (not failed) (or (== only 9) (== batch only)))
+        (when (and (not failed) (or (== only 10) (== batch only)))
           (gen-bytes (ref g) trace)
           (set! (at trace 0) (u8 (+ (* batch 8) (& seed mask))))
           (let check (compare trace))
@@ -3532,8 +3761,10 @@
       (let wraps (== (at mode 2) 119))
       (let plans (== (at mode 2) 112))
       (let fence (== (at mode 2) 102))
+      (let ports (and plans (== (at mode 3) 111)))
       (let expected
         (cond
+          (on ports "--ports")
           (on fence "--fence")
           (on plans "--plans")
           (on wraps "--wraps")
@@ -3545,10 +3776,12 @@
       (return
         (sweep
           (cond
+            (on ports (u64 0x715))
             (on fence (u64 0xf3ce))
             (on plans (u64 0x1234))
             (u64 0x654321))
           (cond
+            (on ports 9)
             (on fence 8)
             (on plans 7)
             (on wraps 6)
@@ -3556,4 +3789,4 @@
             4))))
     (let args (replay-args))
     (when (not args.valid) (return 2))
-    (sweep (select args.single args.seed (u64 195)) 9)))
+    (sweep (select args.single args.seed (u64 195)) 10)))
