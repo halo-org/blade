@@ -217,6 +217,12 @@
 #include "pulsebands.h"
 #include "pulseranks.h"
 #include "pulsequeue.h"
+#include "pulsemirror.h"
+#include "pulsecover.h"
+#include "pulsebrackets.h"
+#include "pulsepaths.h"
+#include "pulserain.h"
+#include "pulsewords.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -2662,6 +2668,72 @@ static void pulsequeue_cases(void) {
           "four idle slots and two queued arrivals");
 }
 
+static void pulsemirror_cases(void) {
+    check(pulsemirror_sample(1, 0, 1, 1) == UINT64_C(0x08a6160004e51d35),
+          "a single zero is a palindrome");
+    check(pulsemirror_sample(1, 1, 32, 15) == UINT64_C(0x4fce2267babd88a1),
+          "the full prefix and every shorter suffix are palindromes");
+    check(pulsemirror_sample(1, 2, 6, 2) == UINT64_C(0x69708d3e5c40d2de),
+          "three odd palindromes end at the last position");
+    check(pulsemirror_sample(1, 47, 8, 6) == UINT64_C(0x91570b77fe9967e7),
+          "the final double pulse has two palindromic suffixes");
+}
+
+static void pulsecover_cases(void) {
+    check(pulsecover_sample(1, 0, 1, 1) == UINT64_C(0x000366000002e329),
+          "no arc is needed on a dark ring");
+    check(pulsecover_sample(1, 1, 32, 15) == UINT64_C(0x3eff80845e5ef753),
+          "every start covers all pulses in one lap");
+    check(pulsecover_sample(1, 2, 6, 2) == UINT64_C(0x1fd70fd3b90765a5),
+          "three shortest arcs of length five cover three pulses");
+    check(pulsecover_sample(1, 47, 8, 6) == UINT64_C(0x71c0a6dd8586b046),
+          "only one adjacent pair of pulses");
+}
+
+static void pulsebrackets_cases(void) {
+    check(pulsebrackets_sample(1, 0, 1, 1) == UINT64_C(0x08a97b0004e7feab),
+          "a close without an open");
+    check(pulsebrackets_sample(1, 1, 32, 15) == UINT64_C(0x640f97231a7c5da1),
+          "none of the open brackets close");
+    check(pulsebrackets_sample(1, 2, 6, 2) == UINT64_C(0xda0ab809b13ae4bb),
+          "two consecutive pairs end one bit before the end");
+    check(pulsebrackets_sample(1, 47, 8, 6) == UINT64_C(0xb2a9150e54fb929f),
+          "only the first open bracket closes");
+}
+
+static void pulsepaths_cases(void) {
+    check(pulsepaths_sample(1, 0, 1, 1) == UINT64_C(0x08a6160004e51d35),
+          "landing on a zero costs one");
+    check(pulsepaths_sample(1, 1, 32, 15) == UINT64_C(0xd8b75001a662a7df),
+          "eleven placements of the two-step jump");
+    check(pulsepaths_sample(1, 2, 6, 2) == UINT64_C(0x8ef687150ed9904f),
+          "only one cheapest route to the final one");
+    check(pulsepaths_sample(1, 47, 8, 6) == UINT64_C(0x8de50402b9bfb7cd),
+          "three routes share the minimum toll of four");
+}
+
+static void pulserain_cases(void) {
+    check(pulserain_sample(1, 0, 1, 1) == UINT64_C(0x000366000002e329),
+          "a single descent traps no water");
+    check(pulserain_sample(1, 1, 32, 15) == UINT64_C(0x13042070dbb78d21),
+          "an uphill path traps no water");
+    check(pulserain_sample(1, 2, 6, 2) == UINT64_C(0x10a25f9dad4f03cd),
+          "three separate unit depressions");
+    check(pulserain_sample(1, 47, 8, 6) == UINT64_C(0xb9ac0815e167679c),
+          "the last rise adds three units of water");
+}
+
+static void pulsewords_cases(void) {
+    check(pulsewords_sample(1, 0, 1, 1) == UINT64_C(0x08a6160004e51d35),
+          "one single-letter word");
+    check(pulsewords_sample(1, 1, 32, 15) == UINT64_C(0x77177f49c2dd596e),
+          "only the whole signal occurs just once at its length");
+    check(pulsewords_sample(1, 2, 6, 2) == UINT64_C(0x3309cf30b4694133),
+          "only one of the two length-four words occurs once");
+    check(pulsewords_sample(1, 47, 8, 6) == UINT64_C(0x5a88f33462e97d3f),
+          "all five length-four words are different");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -2896,4 +2968,10 @@ void test_kernels(void) {
     pulsebands_cases();
     pulseranks_cases();
     pulsequeue_cases();
+    pulsemirror_cases();
+    pulsecover_cases();
+    pulsebrackets_cases();
+    pulsepaths_cases();
+    pulserain_cases();
+    pulsewords_cases();
 }

@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 4,097 workloads in both Blade Dev and Release,
+The first command checks 4,193 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -308,6 +308,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [pulsebands](pulsebands.blade) | Counts and total lengths of intervals by number of set bits |
 | [pulseranks](pulseranks.blade) | Lexicographic rank and multiplicity of every cyclic rotation |
 | [pulsequeue](pulsequeue.blade) | Waits, peak backlog and unused service slots in a FIFO |
+| [pulsemirror](pulsemirror.blade) | Count and longest length of palindromes ending at each bit |
+| [pulsecover](pulsecover.blade) | Shortest arcs covering each target number of set bits |
+| [pulsebrackets](pulsebrackets.blade) | Properly nested bracket suffixes of every prefix |
+| [pulsepaths](pulsepaths.blade) | Minimum tolls and counts of optimal paths with jumps of length one to three |
+| [pulserain](pulserain.blade) | Trapped water volume after each terrain step |
+| [pulsewords](pulsewords.blade) | Distinct and single-occurrence words by length |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1732,6 +1738,46 @@ counts the slots that went unused before each arrival. Skipping those
 slots gives the service time by rank. Both record waits in arrival
 order, using the signal length for requests still pending, then the
 peak queue length and the total number of unused slots.
+
+The mirror rows find all palindromes ending at each position. C expands
+outward from each bit and each gap between bits. Blade scans possible
+starts from left to right so it can still read whether the enclosed
+interval was a palindrome one step earlier. Both record the count and
+the longest length at every position.
+
+The cover rows start with the number of set bits on a ring. For each
+positive target up to that number, both record the shortest arc that
+covers the target and the number of starts that attain it. C grows an
+arc from each position. A shortest arc must start and end on set bits,
+so Blade compares spans between set bits listed over two laps.
+
+The bracket rows read ones as opening brackets and zeros as closing
+brackets. For each prefix they count nonempty, properly nested suffixes
+and record the length of the longest, or zero if none qualify. C scans
+backward until an opener lacks a closer. At each close, Blade looks
+just before the preceding valid suffix for a matching opener. It then
+includes any valid suffix that ends immediately before that opener.
+
+The path rows start before the first bit. Each jump advances one to
+three positions and costs one plus the landing bit. Both record the
+least cost and the number of cheapest paths to each position. C keeps
+only the best paths to each landing. Blade counts paths by total cost
+and finds the first nonzero count. No optimum costs more than 22 since
+every position is reachable in at most eleven jumps.
+
+The rain rows trace a terrain profile from a starting point, uphill one
+unit for a one and downhill one unit for a zero. Each step records the
+volume of water the profile can hold so far. C works inward from both
+ends of each prefix, advancing the lower wall. Blade keeps a stack of
+walls in nonincreasing height order. A new rise fills a layer above each
+lower wall it removes if another wall still encloses that layer.
+
+The word rows record two counts at each length: distinct contiguous
+words and words that occur just once. C inserts suffixes in a binary
+trie and counts visits to each node. Blade compares pairs of suffixes
+from the end of the signal. A word is new if its length exceeds every
+match with an earlier suffix. It occurs once if it also exceeds every
+match with a later suffix.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
