@@ -680,11 +680,19 @@ def pivot_result(words):
         mirror[1] = ((prior ^ amount) + 2 * fee) & mask
         state = (prior ^ (amount + fee)) & mask
         if bank:
-            # Move only the word field. The two high banks fill the gap
-            # with the fee instead of wrapping the displaced values.
+            # Only word fields move. The last two banks let each write
+            # feed a later read, toggling the fee on alternate blocks.
             snapshot = [r[1] for r in active]
             if bank == 1:
                 moved = snapshot[1:] + snapshot[:1] if key & 16 else snapshot[-1:] + snapshot[:-1]
+            elif bank >= 4:
+                step = 1 + (key >> 5) % count
+                back = not key & 16
+                head = snapshot[::-1][:step] if back else snapshot[:step]
+                pattern = head + [(word ^ fee) & mask for word in head]
+                moved = list(islice(cycle(pattern), count))
+                if back:
+                    moved.reverse()
             else:
                 gap = (key >> 5) % (count + 1)
                 pad = [fee & mask] * gap
@@ -770,7 +778,7 @@ def check_carousel(work, root, sim):
 def check_pivot(work, root, sim):
     header = pack('<6I', 32768, 32776, 9, 116, 32768, 116)
     check_forwarding(work, root, sim, 'pivot', pivot_rows, pivot_result,
-                     29, header, (2016, 1056), limit=3072)
+                     29, header, (3024, 1584), limit=4608)
 
 
 def checkpoint(seed):
