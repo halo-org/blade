@@ -1955,3 +1955,39 @@ whether each height can continue from an earlier column, search from
 every position on the circle and explore both siding moves. They cover
 the same exhaustive five-digit inputs and digest checks as the
 finite-state benchmarks.
+
+## Words and subsequences
+
+The `zxtext-<operation>-<n>-<salt>` rows use the same 64 words of `n`
+three-bit digits and SHA-512 checksum scheme as the finite-state
+benchmarks. Digits occupy one byte. Counts wider than one byte use
+little-endian order.
+
+- `zxtext_absent` reduces the digits modulo three and finds the shortest
+  word over zero, one and two that is not a subsequence. It records the
+  lexicographically first such word. A reverse scan keeps the next
+  occurrence of each digit and the best choice for each suffix.
+- `zxtext_burrows` adds one to each digit and appends a unique zero.
+  It ranks the cyclic rotations of this word as packed integers and
+  records the last digit of each rotation in rank order. This gives the
+  Burrows-Wheeler transform with zero marking the original row.
+- `zxtext_dictionary` builds an LZ78 dictionary in a trie. Each new
+  phrase gives a pair of bytes, the index of its longest known prefix
+  and the next digit. Index zero denotes the empty word. New phrases
+  receive consecutive indices starting at one. A final known phrase
+  gives its index followed by 255.
+- `zxtext_palparts` splits each nonempty prefix into palindromes. It
+  records the minimum number of pieces in one byte and the number of
+  splits attaining that minimum in 16 bits. It tests each possible
+  last piece by comparing its packed digits in both directions.
+- `zxtext_subwords` counts distinct subsequences of each length from one
+  to `n` in 16 bits each. Appending a digit replaces all subsequences
+  ending in that digit with extensions of the shorter subsequences.
+  Updating lengths in descending order prevents reuse of the new digit.
+
+Independent Python checks enumerate absent words, sort suffixes, match
+whole phrases, split palindromes from the left and collect sets of
+subsequences. They compare the result bytes and SHA-512 digests for the
+timed rows, eight other salts and all 1,024 five-digit words over zero,
+three, five and six. Digest checks use Python and libsodium. Neither is
+needed to run the benchmarks.
