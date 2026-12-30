@@ -1,0 +1,72 @@
+::ct_verify_mux.blade
+(module SpanMux
+  (export Interval clamp merge-score)
+  (import Ct)
+
+  (struct Interval (open-record)
+    (value u64)
+    (opposite u64))
+
+  (fn clamp ((x u64) (low u64) (high u64)) u64
+    (ct)
+    (bounds (stack 256) (steps 512))
+
+    (return (ct_min_u64 high (ct_max_u64 x low))))
+
+  (fn merge-score ((x u64) (y u64) (tag u64)) u64
+    (ct)
+    (bounds (stack 512) (steps 2048))
+
+    (let picked (ct_select_u64 (& tag 1) x y))
+    (return (& 65535 (+ (* 7 picked) (* 19 (^ x y)) tag)))))
+::ct_verify_spans.blade
+(module SpanCarrier
+  (export route)
+  (import SpanMux LabelGate Ct)
+
+  (fn extract ((data (slice u8)) (spans (slice Interval))) u64
+    (ct)
+    (uses (read data spans))
+    (bounds (stack 4096) (steps 1000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64) (!= (len spans) 16)) (return 0))
+    (let mid (>> n 1))
+    (return (u64 (at data mid))))
+
+  (fn route ((data (slice u8)) (rows (slice Interval))) u64
+    (ct)
+    (uses (read data rows))
+    (bounds (stack 8192) (steps 2500000))
+
+    (let width (len data))
+    (when (or (== width 0) (!= (len rows) 20)) (return 0))
+    (let spans (window rows 3 16))
+    (let raw (+ (extract data spans) (* 61 (u64 (at data (/ width 4))))))
+    (let value raw)
+    (return (consume value width data))))
+::ct_verify_feed.blade
+(module LabelFeed
+  (export feed)
+  (import SpanMux SpanCarrier Ct)
+
+  (fn feed ((data (slice u8))) u64
+    (uses (read data))
+    (bounds (stack 32768) (steps 4000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64)) (return 1))
+    (let (mut rows) (type (array Interval 32)))
+    (let start (+ 5 (& n 7)))
+    (for j 0 8
+      (let a (at data (% (+ (/ n 2) (* 7 j)) n)))
+      (let b (at data (- n (+ 1 (% (* 3 j) n)))))
+      (let x (& (+ (u64 a) (* n 5) (* j 19)) 255))
+      (let y (& (^ (u64 b) (+ (* n 3) (* j 23))) 255))
+      (let row (Interval (ct_min_u64 x y) (ct_max_u64 x y)))
+      (set! (at rows (+ start j)) row)
+      (set! (at rows (+ start j 8)) (Interval row.opposite row.value)))
+
+    (let outer (window rows 2 30))
+    (let inner (window outer (- start 5) 20))
+    (return (route data inner))))
