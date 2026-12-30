@@ -1320,6 +1320,57 @@ static unsigned byte_carries(uint64_t base)
     return tested;
 }
 
+/* Infer carry or borrow from wraparound of the low word. The result
+   can equal the original even with a carry when adding or subtracting
+   all ones plus CF. Aim the upper word at a known flag boundary. */
+static unsigned limb_carries(uint64_t base)
+{
+    uint8_t data[PAGE], want[PAGE];
+    memset(data, 0x6d, PAGE);
+    unsigned tested = 0, taken[4][16] = {{0}}, transfers[4] = {0};
+    for (unsigned i = 0; i < LIMB_CASES; ++i) {
+        IndexedCase b;
+        encode_limbs(&b, i);
+        unsigned low = i & 1, high = (i >> 1) & 1, bytes = b.width / 8;
+        Sequence seq = {.n = b.size};
+        memcpy(seq.code, b.code, b.size);
+        seq.expected[0] = (low ? SBB : ADC) + 1;
+        seq.expected[b.next] = (high ? SBB : ADC) + 1;
+        seq.expected[b.move] = SETCC + 1;
+        initial.gpr[b.reg] = base + 512;
+        initial.gpr[b.index] = 17;
+        unsigned off = 512 + 17 * b.scale + b.disp;
+        uint64_t sign = UINT64_C(1) << (b.width - 1), mask = sign + (sign - 1);
+        uint64_t edges[] = {0, 1, 15, 16, sign-1, sign, sign+1, mask};
+        uint64_t edge = edges[b.edge], lo = (uint64_t)b.imm & mask, hi = mask - lo;
+        uint64_t upper = (high ? edge + hi : edge - hi) & mask;
+        for (unsigned in = 0; in < 2; ++in) {
+            initial.rflags = 0x202 | (in ? STATUS : 0);
+            uint64_t lower = edge ^ (in ? mask : 0);
+            uint64_t x = (low ? lower - lo - in : lower + lo + in) & mask;
+            unsigned carry = x == lower ? in : low ? x > lower : x < lower;
+            uint64_t y = (high ? edge - carry : edge + carry) & mask;
+            memcpy(data + off, &lower, bytes);
+            memcpy(data + off + bytes, &upper, bytes);
+            memcpy(want, data, PAGE);
+            memcpy(want + off, &x, bytes);
+            memcpy(want + off + bytes, &y, bytes);
+            want[off + FLAG_SLOT] = carry_condition(b.cc, high, upper, hi, carry, y, sign);
+            if (!check(0, &seq, data) || memcmp(arena, want, PAGE))
+                fail(tested, &seq, "adjacent carry");
+            taken[i & 3][b.cc] += want[off + FLAG_SLOT];
+            transfers[i & 3] |= 1u << (2 * in + carry);
+            ++tested;
+        }
+    }
+    for (unsigned pair = 0; pair < 4; ++pair) {
+        if (transfers[pair] != 15) abort();
+        for (unsigned cc = 0; cc < 16; ++cc)
+            if (!taken[pair][cc] || taken[pair][cc] == tested / 64) abort();
+    }
+    return tested;
+}
+
 /* Compare the signed and unsigned conditions after a partial flag write.
    For each encoding use both a boundary word and its bitwise complement. */
 static unsigned partial_flags(uint64_t base)
@@ -1527,7 +1578,10 @@ static void differential(unsigned count)
     if (aliases != 2 * ALIAS_CASES) abort();
     unsigned byte_ops = byte_carries(base);
     if (byte_ops != 2 * BYTE_CARRY_CASES) abort();
-    extended += updates + partial + updated + shifts + unary + aliases + byte_ops;
+    unsigned limbs = limb_carries(base);
+    if (limbs != 2 * LIMB_CASES) abort();
+    extended += updates + partial + updated + shifts + unary + aliases + byte_ops + limbs;
+    printf("limb_sequences=%u\n", limbs);
     printf("byte_carry_sequences=%u\n", byte_ops);
     printf("byte_alias_sequences=%u\n", aliases);
     printf("unary_carry_sequences=%u\n", unary);

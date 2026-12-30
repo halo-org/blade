@@ -10,6 +10,7 @@ enum { INDEXED_OPERANDS = 8 * 4 * 4 * 8 * 8 * 16, BRANCH_CASES = 2 * INDEXED_OPE
        CARRY_CASES = 2 * INDEXED_OPERANDS, PARTIAL_CASES = 2 * INDEXED_OPERANDS,
        SELECT_CASES = 3 * INDEXED_OPERANDS, UNARY_CASES = 4 * INDEXED_OPERANDS,
        ALIAS_CASES = 4 * INDEXED_OPERANDS, BYTE_CARRY_CASES = 4 * INDEXED_OPERANDS,
+       LIMB_CASES = 4 * INDEXED_OPERANDS,
        SHIFT_BIT_CASES = 8 * 4 * 3 * 8 * 9 * 8 * 3 * 2,
        FLAG_SLOT = 1024, FALLTHROUGH = 0x13572468 };
 typedef struct {
@@ -120,6 +121,23 @@ static void encode_byte_carry(IndexedCase *b, unsigned n)
     b->next = c.n;
     x_alu(&c, n & 1 ? X_SBB : X_ADC, 8, b->high ? X_AX : X_AH,
           xr(b->high ? X_AH : X_AX), 1);
+    b->move = c.n;
+    x_set(&c, b->cc, xs(b->reg, b->index, b->scale, b->disp + FLAG_SLOT));
+    if (!x_link(&c)) abort();
+    b->size = c.n;
+}
+
+/* Pass CF from one indexed word to its immediate neighbor. Crossing
+   the word boundary can also change the displacement encoding. */
+static void encode_limbs(IndexedCase *b, unsigned n)
+{
+    indexed_operands(b, n / 4);
+    XCode c = x_init(b->code, sizeof b->code, NULL, 0);
+    x_imm(&c, n & 1 ? X_SBB : X_ADC, b->width,
+          xs(b->reg, b->index, b->scale, b->disp), b->imm);
+    b->next = c.n;
+    x_imm(&c, n & 2 ? X_SBB : X_ADC, b->width,
+          xs(b->reg, b->index, b->scale, b->disp + (int)b->width / 8), ~b->imm);
     b->move = c.n;
     x_set(&c, b->cc, xs(b->reg, b->index, b->scale, b->disp + FLAG_SLOT));
     if (!x_link(&c)) abort();

@@ -342,6 +342,15 @@ static void indexed_stream(FILE *out)
         indexed_instruction(&b, b.move, b.size, SETCC);
         assert(fwrite(b.code, 1, b.size, out) == b.size);
     }
+    for (unsigned i = 0; i < LIMB_CASES; ++i) {
+        encode_limbs(&b, i);
+        IndexedCase upper = b;
+        upper.disp += (int)b.width / 8;
+        indexed_instruction(&b, 0, b.next, i & 1 ? SBB : ADC);
+        indexed_instruction(&upper, b.next, b.move, i & 2 ? SBB : ADC);
+        indexed_instruction(&b, b.move, b.size, SETCC);
+        assert(fwrite(b.code, 1, b.size, out) == b.size);
+    }
     for (unsigned i = 0; i < PARTIAL_CASES; ++i) {
         encode_partial(&b, i);
         indexed_instruction(&b, 0, b.next, CMP);
@@ -392,7 +401,8 @@ static void compare(const char *path, const char *listing)
     FILE *in = fopen(path, "rb"), *text = fopen(listing, "r");
     assert(in && text);
     enum { templates = BRANCH_CASES + CARRY_CASES + PARTIAL_CASES + SELECT_CASES +
-                       SHIFT_BIT_CASES + UNARY_CASES + ALIAS_CASES + BYTE_CARRY_CASES };
+                       SHIFT_BIT_CASES + UNARY_CASES + ALIAS_CASES + BYTE_CARRY_CASES +
+                       LIMB_CASES };
     static uint8_t flat[LIMIT + templates * sizeof(((IndexedCase *)0)->code)];
     unsigned n = fread(flat, 1, sizeof flat, in), pc = 0, checked = 0;
     assert(n && feof(in) && !ferror(in) && !fclose(in));
@@ -437,21 +447,22 @@ static void compare(const char *path, const char *listing)
 
 /* Give GNU as the original operands rather than a disassembly. Compare
    all bytes, including REX, displacement and immediate size choices. */
-enum Assembly { UNARY, ALIAS, BYTE_CARRY };
+enum Assembly { UNARY, ALIAS, BYTE_CARRY, LIMBS };
 static void indexed_assembly(const char *path, enum Assembly form)
 {
     FILE *out = fopen(path, "wb");
     assert(out);
-    unsigned cases = form == BYTE_CARRY ? BYTE_CARRY_CASES :
+    unsigned cases = form == LIMBS ? LIMB_CASES : form == BYTE_CARRY ? BYTE_CARRY_CASES :
                      form == ALIAS ? ALIAS_CASES : UNARY_CASES;
     for (unsigned i = 0; i < cases; ++i) {
         IndexedCase b;
-        if (form == BYTE_CARRY) encode_byte_carry(&b, i);
+        if (form == LIMBS) encode_limbs(&b, i);
+        else if (form == BYTE_CARRY) encode_byte_carry(&b, i);
         else if (form == ALIAS) encode_alias(&b, i);
         else encode_unary(&b, i);
         char size = b.width == 8 ? 'b' : b.width == 16 ? 'w' : b.width == 32 ? 'l' : 'q';
         const char *base = regs[b.reg], *index = regs[b.index];
-        if (form != UNARY) {
+        if (form == BYTE_CARRY || form == ALIAS) {
             printf("cmp%c $%" PRId64 ",%d(%%%s,%%%s,%u)\n", size,
                    b.imm, b.disp, base, index, b.scale);
         }
@@ -459,7 +470,12 @@ static void indexed_assembly(const char *path, enum Assembly form)
             printf("set%s %%%s\n", conditions[b.cc], i & 2 ? "ah" : "al");
             printf("mov%cwl %%ax,%%eax\n", i & 1 ? 's' : 'z');
         } else {
-            if (form == BYTE_CARRY) {
+            if (form == LIMBS) {
+                printf("%s%c $%" PRId64 ",%d(%%%s,%%%s,%u)\n", i & 1 ? "sbb" : "adc", size,
+                       b.imm, b.disp, base, index, b.scale);
+                printf("%s%c $%" PRId64 ",%d(%%%s,%%%s,%u)\n", i & 2 ? "sbb" : "adc", size,
+                       -1 - b.imm, b.disp + (int)b.width / 8, base, index, b.scale);
+            } else if (form == BYTE_CARRY) {
                 printf("%sb %s\n", i & 1 ? "sbb" : "adc", i & 2 ? "%al,%ah" : "%ah,%al");
             } else {
                 printf("%s%c %d(%%%s,%%%s,%u)\n", i & 2 ? "neg" : "not", size,
@@ -481,6 +497,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[1], "--unary")) indexed_assembly(argv[2], UNARY);
         else if (!strcmp(argv[1], "--alias")) indexed_assembly(argv[2], ALIAS);
         else if (!strcmp(argv[1], "--byte-carry")) indexed_assembly(argv[2], BYTE_CARRY);
+        else if (!strcmp(argv[1], "--limbs")) indexed_assembly(argv[2], LIMBS);
         else return 2;
         return 0;
     }
@@ -506,12 +523,14 @@ int main(int argc, char **argv)
     indexed_stream(out);
     assert(instructions == original + 3 * BRANCH_CASES + 2 * CARRY_CASES +
                            3 * PARTIAL_CASES + 3 * SELECT_CASES + 4 * SHIFT_BIT_CASES +
-                           3 * UNARY_CASES + 3 * ALIAS_CASES + 3 * BYTE_CARRY_CASES);
+                           3 * UNARY_CASES + 3 * ALIAS_CASES + 3 * BYTE_CARRY_CASES +
+                           3 * LIMB_CASES);
     assert(!fclose(out));
     unsigned families = 0, rex = 0, longest = 0;
     for (unsigned i = 0; i < OP_COUNT; ++i) families += !!hits[i];
     for (unsigned i = 0x40; i <= 0x4f; ++i) rex += prefixes[i];
     for (unsigned i = 1; i < 16; ++i) if (width[i]) longest = i;
+    printf("limb_templates=%u\n", LIMB_CASES);
     printf("byte_carry_templates=%u\n", BYTE_CARRY_CASES);
     printf("byte_alias_templates=%u\n", ALIAS_CASES);
     printf("unary_carry_templates=%u\n", UNARY_CASES);
