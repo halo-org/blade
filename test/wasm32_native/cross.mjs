@@ -2448,6 +2448,58 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     console.log(JSON.stringify({discard_returns: ready - beforeDead,
         discard_traps: discardTraps, discard_short: discardShort}));
 
+    // Only an all-ones test may replace XOR with a sum. A live remainder
+    // needs the actual bits. The intervening read must still fault first.
+    const beforeComplement = ready;
+    let wrapped = 0, afterStore = 0, exact = 0;
+    for (const offset of [1, 31, 62, 63]) {
+        const extra = offset === 63 ? 3 : 0;
+        for (const [label, op, rhs, bias, limit] of [
+            ['literal', '^', String(offset), () => offset, 63 + extra],
+            ['sum', '^', `(+ n ${offset})`, n => n + offset, 66 + extra],
+            ['difference', '^', `(- n ${offset})`, n => n - offset, 66 + extra],
+            ['union', '|', `(+ n ${offset})`, n => n + offset, 69],
+            ['live', '^', `(+ n ${offset})`, n => n + offset, 71],
+            ['stored', '^', `(- n ${offset})`, n => n - offset, 83],
+        ]) {
+            const name = 'complement-' + label + '-' + offset;
+            const store = label === 'stored', live = label === 'live';
+            const {run, heap} = exerciseTail(name, limit,
+                `(let v (${op} (at src 0) ${rhs}))
+    ${store ? '(set! (at dst 0) v)' : ''}
+    (let ignored (at src 1))
+    (return (${live ? '%' : '/'} v (+ v 1)))`, (word, n, d, dest) => {
+                    const y = bias(n);
+                    const v = (op === '|' ? word | y : word ^ y) >>> 0;
+                    if (store) dest.writeUInt32LE(v);
+                    if (v !== 0xffffffff) return live ? v : 0;
+                    if (store) ++afterStore; else ++wrapped;
+                    return null;
+                });
+            // Force a wrapping successor even when the two complementary
+            // operands are absent from the ordinary edge set.
+            for (const n of edges) {
+                heap.fill(0xa5);
+                const ptr = heap.length - 8;
+                wire(~bias(n)).copy(heap, ptr);
+                const after = Buffer.from(heap);
+                if (store) wire(0xffffffff).copy(after, 17);
+                assert.throws(() => run(ptr, n, 17), live ? /remainder by zero/ : /divide by zero/);
+                assert.deepEqual(heap, after);
+                heap.fill(0xa5);
+                wire(~bias(n)).copy(heap, ptr + 1);
+                const short = Buffer.from(heap);
+                if (store) wire(0xffffffff).copy(short, 17);
+                assert.throws(() => run(ptr + 1, n, 17), /out of bounds/);
+                assert.deepEqual(heap, short);
+                exact += 2;
+            }
+        }
+    }
+    assert.deepEqual([ready - beforeComplement, wrapped, afterStore, exact], [5904, 192, 48, 384]);
+    console.log(JSON.stringify({complement_returns: ready - beforeComplement, complement_wraps: wrapped,
+        complement_late: afterStore, complement_priority: exact}));
+
     // The explicit linear-memory trap has no x86 intrinsic. Exercise the
     // complementary guard directly on ARM and V8, including a double eqz.
     let inversePassed = 0, inverseFailed = 0;
