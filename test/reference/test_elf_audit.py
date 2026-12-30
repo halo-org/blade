@@ -1116,6 +1116,42 @@ def load_windows(tmp, sources, compiler, mode):
     del image[n:]
     image[:64] = original[:64]
 
+    # Relocate code by one page, leaving data to fill its old page. Cut
+    # at every program header byte, through the first entry byte.
+    image.extend(bytes(ph-n + 112))
+    moved = entry+4096
+    struct.pack_into('<QQ', image, 24, moved, ph)
+    struct.pack_into('<H', image, 56, 2)
+    for cut, (data, code) in product(range(64, 121), permutations((ph, ph+56))):
+        addr = moved-120+cut
+        struct.pack_into('<II6Q', image, data, 1, 6, 0, entry-120, entry-120, cut, 4096, 1 << 21)
+        struct.pack_into('<II6Q', image, code, 1, 5, cut, addr, addr, n-cut, n-cut, 4096)
+        assert moved-addr+cut == 120 and addr % 8192 != cut
+        refuse(native)
+        tail = image.pop()
+        refuse(elf)  # one missing byte in the second program header
+        image.append(tail)
+        for pc in (entry, addr-1):  # non-executable mapping, then gap
+            struct.pack_into('<Q', image, 24, pc)
+            refuse(elf)
+        struct.pack_into('<Q', image, 24, moved)
+        for flags in (4, 7):
+            struct.pack_into('<I', image, code+4, flags)
+            refuse(elf)
+        struct.pack_into('<I', image, code+4, 5)
+        struct.pack_into('<Q', image, code+48, 8192)
+        refuse(elf)
+        struct.pack_into('<Q', image, code+48, 4096)
+        struct.pack_into('<I', image, data+4, 5)
+        refuse(elf)  # zero fill on executable load
+        struct.pack_into('<I', image, data+4, 6)
+        for extent in (4097, 4096+cut, 4097+cut):
+            # Sharing only a page, touching the first RX byte, covering it.
+            struct.pack_into('<Q', image, data+40, extent)
+            refuse(elf)
+    del image[n:]
+    image[:64] = original[:64]
+
     # Give a copy of the ELF header its own mapping in the last user
     # page. Try every file suffix in both header orders. The added load
     # may end exactly at the user limit, but only by zero-filling data.
@@ -1261,7 +1297,7 @@ def independent_controls(tmp):
             result = pool.submit(layout_boundaries, directory, sources, BUILD/'compiler'/compiler, mode)
             checks.append((result, per_layout))
         windows = list(product(subjects, profiles + [('blade_rel', '--internal-release')]))
-        per_window = 120*4 + 11*12*4 + 56*2*7 + 64*2*9 + 28*2 + 65 + 12*31
+        per_window = 120*4 + 11*12*4 + 56*2*7 + 57*2*11 + 64*2*9 + 28*2 + 65 + 12*31
         for i, (sources, (compiler, mode)) in enumerate(windows):
             directory = tmp/f'windows-{i}'
             directory.mkdir()
@@ -1404,7 +1440,7 @@ def integrity(tmp, seed_rejections):
     total, changed = independent_controls(tmp)
     attempts += total
     rejected += changed
-    assert attempts == rejected and rejected >= 145000
+    assert attempts == rejected and rejected >= 180000
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 
 
