@@ -1332,3 +1332,36 @@ Independent Python references compare prefix and suffix slices, remove
 least suffixes, enumerate palindromes and rotations, and scan sets of
 bytes. Both hashlib and libsodium check the result digests. Neither is
 needed to run the benchmarks.
+
+## Word pairs
+
+Each row processes 64 pairs of equal-length words. As in the word
+structure benchmarks, the label ends with the length and alphabet size.
+The second word can be a rotation, the reverse, a copy with one symbol
+advanced modulo the alphabet size or a separately generated word. Each
+operation folds the SHA-512 digest of its result into the checksum.
+
+- `ywork_align` computes the edit distance from the first word to every
+  prefix of the second, including the empty prefix. Insertions, deletions
+  and substitutions cost one. A single row holds the distances.
+- `ywork_blocks` records the longest suffix of each nonempty prefix of
+  the second word that occurs as a contiguous block in the first. Each
+  result byte gives the length in bytes. Updating the lengths from right
+  to left keeps the previous row's diagonal available.
+- `ywork_covers` scans the first word for a target from the start of the
+  second. The target length cycles from one to four, capped at the word
+  length. For each nonempty prefix the result gives the shortest suffix
+  length covering all target symbols with their multiplicities. Zero
+  means no such suffix exists.
+- `ywork_offsets` counts equal positions at every cyclic left shift of
+  the second word. It rotates a bitmap per symbol. The sum of counts must
+  equal the number of matching pairs of positions across the two words.
+- `ywork_ways` uses the same target as `ywork_covers`. For each nonempty
+  prefix of the first word it counts the increasing index sequences that
+  spell the target. It writes each count as a little-endian 32-bit integer.
+  The largest possible count is 635,376 ways to choose four of 64 indices.
+
+Independent Python references solve smaller edit problems recursively,
+search for byte slices, count symbols in suffixes, rotate the second
+word and sum over possible last indices. Both hashlib and libsodium
+check the result digests. Neither is needed to run the benchmarks.
