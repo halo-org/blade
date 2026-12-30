@@ -402,6 +402,18 @@ def spread_displacements():
                 yield from lane_operands(disp, lane)
 
 
+def packed_displacements():
+    # Store the same byte as binary and as three packed decimal digits.
+    # Cross both low-word sign boundaries without changing the high byte
+    # or the displacement width, even when the digits are all zero.
+    for high in (0x2e, -0x2e):
+        for lane in range(256):
+            digits = int(str(lane), 16)
+            for tag in (0, 7, 8, 15):
+                disp = (high << 24) | (lane << 16) | (tag << 12) | digits
+                yield from lane_operands(disp, lane)
+
+
 def move_lanes():
     # Walk a changed byte through every lane of two nonuniform constants.
     # A write to a 32-bit register zeroes its high half. Every 64-bit
@@ -1293,6 +1305,28 @@ def memory_gap_links():
                     yield jump, jump
 
 
+def immediate_gap_links():
+    # The same MOV takes five, six, seven or ten bytes. A 121-byte
+    # gap puts the forward branch at 126, 127, 128 or 131. Shorten
+    # the gap by six to put the backward LEA at -127, -128 or beyond.
+    values = (-2**31 - 1, -2**31, -1, 0, 2**31, 2**32 - 1, 2**32, 2**63 - 1)
+    for band, value in enumerate(values):
+        for i, reg in enumerate(REGS):
+            target = DWORD[i] if 0 <= value < 2**32 else reg
+            for j, dst in enumerate(REGS):
+                n = band * 256 + i * 16 + j
+                other = n ^ 0x588
+                gap = 115 if j & 1 else 121
+                yield f'je end_{n}', f'{{disp32}} je end_{n}'
+                yield f':mov_{n} mov {reg},{value}', f'mov_{n}: mov {target},{value}'
+                yield '"' + 'v' * gap + '"', f'.fill {gap},1,118'
+                yield f':end_{n} lea {dst},mov_{n}', f'end_{n}: lea {dst},[rip+mov_{n}]'
+                call = f'call end_{other}'
+                yield call, call
+                jump = f'jb mov_{other}'
+                yield jump, jump
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -1649,6 +1683,8 @@ def differential(asm):
     assert shifted == 2621440, shifted
     spread = cross_independent(asm, spread_displacements())
     assert spread == 2621440, spread
+    packed = cross_independent(asm, packed_displacements())
+    assert packed == 2621440, packed
     lanes = cross_independent(asm, move_lanes())
     assert lanes == 48960, lanes
     wide = cross_independent(asm, wide_moves())
@@ -1739,16 +1775,18 @@ def differential(asm):
     assert stack_gaps == 8192, stack_gaps
     memory_gaps = cross_check(asm, memory_gap_links())
     assert memory_gaps == 12288, memory_gaps
+    immediate_gaps = cross_check(asm, immediate_gap_links())
+    assert immediate_gaps == 12288, immediate_gaps
     relative = fixups + chains + nested + strided + shifts + arithmetic
     relative += variable + products + quotients + links + comparisons + widths
     relative += directions + constants + stacks + payloads + accesses + boundaries
     relative += aliases + extensions + neighbors + padded + backward + gaps + calls + jumps
-    relative += wide_gaps + conditional + addresses + stack_gaps + memory_gaps
+    relative += wide_gaps + conditional + addresses + stack_gaps + memory_gaps + immediate_gaps
     unsupported, malformed = rejected(asm)
     assert (unsupported, malformed) == (74064, 1295)
     total = len(batch) + 6 + extra + edges + disp8 + sib
     total += alu + extreme + carries + interior + seams + signs + ends + adjacent
-    total += alternating + mirrored + nibbles + rotated + gray + shifted + spread
+    total += alternating + mirrored + nibbles + rotated + gray + shifted + spread + packed
     total += lanes + wide + high + split + separated + complements + borrows
     total += swapped + decimal + unaligned + extended + words + immediates + widened
     print(f'GNU as: exact seed match, {total} instructions, '
