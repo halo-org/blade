@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 3,025 workloads in both Blade Dev and Release,
+The first command checks 3,121 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -241,6 +241,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [rowcover](rowcover.blade) | Fewest rows and columns covering all marks in each prefix of rows |
 | [hillpaths](hillpaths.blade) | Length and multiplicity of the longest climbs from each grid cell |
 | [drybasins](drybasins.blade) | Spill heights, retained water and flooded area on a height grid |
+| [treedists](treedists.blade) | Sums of weighted distances and all tree medians |
+| [treeguests](treeguests.blade) | Maximum invitation weight and number of optimal guest lists |
+| [leafcode](leafcode.blade) | Prüfer codes and final edges of labeled trees |
+| [subshades](subshades.blade) | Distinct and single-occurrence colors in each subtree |
+| [gatewalk](gatewalk.blade) | Trips crossing each edge of a tree |
+| [treecover](treecover.blade) | Fewest cameras covering a tree at distance one or less |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1198,6 +1204,48 @@ starts the interior at the highest possible level and lowers it until
 stable. C starts at the boundary and finalizes the lowest accessible
 cell first. Both record ground and spill heights, total water volume
 and the number of cells retaining water.
+
+Each new tree vertex attaches to an earlier vertex. Where a span is
+specified, only the last span vertices can be parents. A span of one
+produces a path. Both implementations record the edges of each tree.
+
+A tree median minimizes the sum of distances to all vertices. C walks
+the tree from each vertex. Blade computes the sum at the root from
+subtree sizes. Moving to a child shortens the distance to each vertex
+in its subtree by the edge length and lengthens all other distances
+by the same amount. Both record the edge lengths, the distance sums
+and all medians.
+
+A guest list cannot include both ends of an edge. Blade tracks the
+best weight in each subtree with and without its root available. It
+multiplies counts across children and adds them for tied choices.
+C checks every subset, including the empty list. Both record guest
+weights, the maximum total weight and the number of optimal lists.
+
+The Prüfer code records the neighbor of the smallest remaining leaf
+at each removal until two vertices remain. Blade finds the leaf with
+a bitmap and its neighbor by maintaining the XOR of adjacent labels.
+C recounts neighbors from an adjacency matrix. Both record the code
+and the last edge in ascending label order.
+
+Blade merges color masks from children into their parent. A color
+repeats if it repeated in a child or appears on both sides of a merge.
+C adds each vertex's color to a histogram at every ancestor. Both
+record the vertex colors and, for each subtree, how many colors are
+present and how many occur exactly once.
+
+A gate lies on each edge. Blade counts both ends of each trip and
+cancels them at their lowest common ancestor, the highest numbered
+vertex in both ancestor masks. Summing from leaves to root gives the
+load at each gate. C follows each path separately. Both record the
+trip endpoints and the gate loads. A trip to the same vertex crosses
+no gates.
+
+A camera covers its vertex and all direct neighbors. Blade works up
+from the leaves. When a vertex still needs coverage, a camera at its
+parent covers at least as many remaining vertices as a camera at the
+vertex itself. Blade adds a final camera if the root needs one. C tests
+subsets of camera sites. Both record the minimum camera count.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

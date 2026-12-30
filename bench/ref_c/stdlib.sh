@@ -246,6 +246,12 @@ if ! "$compiler" "$@" -std=c11 -pedantic -Wall -Wextra -Werror -O3 -ffunction-se
     "$src/bench_rowcover.c" "$src/rowcover.c" \
     "$src/bench_hillpaths.c" "$src/hillpaths.c" \
     "$src/bench_drybasins.c" "$src/drybasins.c" \
+    "$src/bench_treedists.c" "$src/treedists.c" \
+    "$src/bench_treeguests.c" "$src/treeguests.c" \
+    "$src/bench_leafcode.c" "$src/leafcode.c" \
+    "$src/bench_subshades.c" "$src/subshades.c" \
+    "$src/bench_gatewalk.c" "$src/gatewalk.c" \
+    "$src/bench_treecover.c" "$src/treecover.c" \
     "$src/tests.c" -lcrypto -o "$d/gcc"; then
     die 'C reference build failed. Check the C compiler and the OpenSSL development headers and libcrypto.'
 fi
@@ -326,6 +332,9 @@ edges="$edges freshspan shortjobs"
 edges="$edges townhall rectpins"
 edges="$edges queenview rowcover"
 edges="$edges hillpaths drybasins"
+edges="$edges treedists treeguests"
+edges="$edges leafcode subshades"
+edges="$edges gatewalk treecover"
 
 build_suites() {
     target=$1; shift

@@ -150,6 +150,12 @@
 #include "rowcover.h"
 #include "hillpaths.h"
 #include "drybasins.h"
+#include "treedists.h"
+#include "treeguests.h"
+#include "leafcode.h"
+#include "subshades.h"
+#include "gatewalk.h"
+#include "treecover.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1964,6 +1970,62 @@ static void drybasins_cases(void) {
           "deep pools");
 }
 
+static void treedists_cases(void) {
+    check(treedists_sample(1, 0, 1, 32) == UINT64_C(0x000365000002e176),
+          "singleton median");
+    check(treedists_sample(1, 63, 32, 1) == UINT64_C(0x64ced9fecd85ed1b),
+          "two medians on a weighted path");
+    check(treedists_sample(1, 0, 32, 32) == UINT64_C(0xcee81a6c0e62f847),
+          "star center minimizes distance");
+}
+
+static void treeguests_cases(void) {
+    check(treeguests_sample(1, 0, 1, 14) == UINT64_C(0x08a97d0004e80211),
+          "zero weight ties the empty invitation");
+    check(treeguests_sample(1, 63, 14, 1) == UINT64_C(0xb7a904745db18aa6),
+          "three optimal path invitations");
+    check(treeguests_sample(1, 1, 6, 2) == UINT64_C(0x770bb567ad407c9d),
+          "unique invitation of weight nine");
+}
+
+static void leafcode_cases(void) {
+    check(leafcode_sample(1, 31, 2, 1) == UINT64_C(0x97513208514dbf99),
+          "empty leaf code");
+    check(leafcode_sample(1, 0, 31, 31) == UINT64_C(0xc4bc57132deb4620),
+          "star code repeats its center");
+    check(leafcode_sample(1, 63, 31, 1) == UINT64_C(0x0a6db85769db262f),
+          "leaf order on a rotated path");
+}
+
+static void subshades_cases(void) {
+    check(subshades_sample(1, 0, 1, 32) == UINT64_C(0x08a6160004e51d35),
+          "singleton color");
+    check(subshades_sample(1, 63, 48, 1) == UINT64_C(0xc8c6110de229f15e),
+          "one color repeated in every nonleaf subtree");
+    check(subshades_sample(1, 0, 48, 32) == UINT64_C(0x8c5c23c4c53259e3),
+          "shared colors across star leaves");
+}
+
+static void gatewalk_cases(void) {
+    check(gatewalk_sample(1, 0, 1, 32) == UINT64_C(0x0e9be24f4c2cc101),
+          "no edges on repeated zero length trips");
+    check(gatewalk_sample(1, 1, 6, 2) == UINT64_C(0xf6b3674c471de2ef),
+          "one stationary trip and one two-edge path");
+    check(gatewalk_sample(1, 0, 32, 32) == UINT64_C(0xfcfa17836410ff4b),
+          "loads on star edges");
+}
+
+static void treecover_cases(void) {
+    check(treecover_sample(1, 0, 1, 14) == UINT64_C(0x0000000000000000),
+          "root needs its own camera");
+    check(treecover_sample(1, 0, 14, 14) == UINT64_C(0x01717fcfd8ae05a6),
+          "one camera covers a star");
+    check(treecover_sample(1, 63, 14, 1) == UINT64_C(0xf27b63ce35c9137a),
+          "five cameras cover fourteen vertices in a path");
+    check(treecover_sample(1, 17, 14, 3) == UINT64_C(0x2e4f1c4c70fcf1f2),
+          "six cameras across branches");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -2131,4 +2193,10 @@ void test_kernels(void) {
     rowcover_cases();
     hillpaths_cases();
     drybasins_cases();
+    treedists_cases();
+    treeguests_cases();
+    leafcode_cases();
+    subshades_cases();
+    gatewalk_cases();
+    treecover_cases();
 }
