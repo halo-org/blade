@@ -1224,6 +1224,52 @@ def load_windows(tmp, sources, compiler, mode):
         del image[n:]
     image[:64] = original[:64]
 
+    # Isolate one file byte in a third RX mapping. PC must be exactly
+    # that address. A shared file endpoint is valid, but overlapping
+    # the byte or a virtual page with either neighbor is not.
+    image.extend(bytes(ph-n + 3*56))
+    struct.pack_into('<Q', image, 32, ph)
+    struct.pack_into('<H', image, 56, 3)
+
+    def executable(header, start, stop, bias):
+        addr = bias + start
+        struct.pack_into('<II6Q', image, header, 1, 5, start, addr, addr,
+                         stop-start, stop-start, 1 << 21)
+
+    for cut, (lo, mid, hi) in product(range(112, 128), permutations((ph, ph+56, ph+112))):
+        pc = 0x800000 + cut
+        struct.pack_into('<Q', image, 24, pc)
+        executable(lo, 0, cut, 0x400000)
+        executable(mid, cut, cut+1, 0x800000)
+        executable(hi, cut+1, n, 0xc00000)
+        refuse(native)
+        for addr in (pc-1, pc+1):
+            struct.pack_into('<Q', image, 24, addr)
+            refuse(elf)
+        struct.pack_into('<Q', image, 24, pc)
+        for flags in (4, 7):
+            struct.pack_into('<I', image, mid+4, flags)
+            refuse(elf)
+        for bias in (0x400000, 0xc00000):
+            executable(mid, cut, cut+1, bias)
+            struct.pack_into('<Q', image, 24, bias+cut)
+            refuse(elf)
+        struct.pack_into('<Q', image, 24, pc)
+        executable(mid, cut, cut+1, 0x800000)
+        struct.pack_into('<Q', image, mid+40, 2)
+        refuse(elf)
+        for size in (2, 0):
+            executable(mid, cut, cut+size, 0x800000)
+            refuse(elf)
+        executable(mid, cut, cut+1, 0x800000)
+        executable(lo, 0, cut+1, 0x400000)
+        refuse(elf)
+        executable(lo, 0, cut, 0x400000)
+        executable(hi, cut, n, 0xc00000)
+        refuse(elf)
+    del image[n:]
+    image[:64] = original[:64]
+
     # Preserve the sum of the two signed displacements, moving the call
     # and jump targets in opposite directions by up to one stub length.
     call, = struct.unpack_from('<i', image, 128)
@@ -1334,7 +1380,7 @@ def independent_controls(tmp):
             result = pool.submit(layout_boundaries, directory, sources, BUILD/'compiler'/compiler, mode)
             checks.append((result, per_layout))
         windows = list(product(subjects, profiles + [('blade_rel', '--internal-release')]))
-        per_window = 120*4 + 11*12*4 + 56*2*7 + 57*2*11 + 64*2*9 + 12*6*13 + 28*2 + 65 + 12*31
+        per_window = 120*4 + 11*12*4 + 56*2*7 + 57*2*11 + 64*2*9 + 12*6*13 + 16*6*12 + 28*2 + 65 + 12*31
         for i, (sources, (compiler, mode)) in enumerate(windows):
             directory = tmp/f'windows-{i}'
             directory.mkdir()
@@ -1477,7 +1523,7 @@ def integrity(tmp, seed_rejections):
     total, changed = independent_controls(tmp)
     attempts += total
     rejected += changed
-    assert attempts == rejected and rejected >= 180000
+    assert attempts == rejected and rejected >= 242000
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 
 

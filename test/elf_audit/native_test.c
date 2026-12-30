@@ -1491,6 +1491,76 @@ static void bss_pages(const char *path) {
     control(NULL);
 }
 
+/* A one-byte executable mapping owns the entry. Its neighbors in the
+   file are both executable too, but neither is adjacent in memory.
+   The ELF reader must not bridge either gap or let a second mapping
+   claim the entry byte, even when the headers are out of order. */
+static unsigned island_rejected;
+static void entry_islands(const char *path) {
+    static const unsigned cuts[] = {1,63,64,111,112,119,120,121,128};
+    size_t n = image.length, ph = (n+7)&~(size_t)7, length = ph+3*56;
+    uint8_t original[64];
+    check(length <= MAX_FILE && n > 129,path);
+    memcpy(original,file,sizeof original);
+    memset(file+n,0,length-n);
+    put_field(32,ph,8);
+    put_field(56,3,2);
+    unsigned before = island_rejected;
+    for (unsigned slot = 0; slot < 3; ++slot)
+    for (unsigned swap = 0; swap < 2; ++swap)
+    for (unsigned i = 0; i < sizeof cuts/sizeof *cuts; ++i) {
+        size_t cut = cuts[i], mid = ph+56*slot;
+        size_t lo = ph+56*((slot+1+swap)%3), hi = ph+56*((slot+2-swap)%3);
+        uint64_t entry = 0x800000+cut;
+        load_header(lo,0,cut,0x400000);
+        load_header(mid,cut,cut+1,0x800000);
+        load_header(hi,cut+1,n,0xc00000);
+        put_field(24,entry,8);
+        Native out;
+        check(parse(&image,file,length) && image.count == 3,path);
+        const Segment *s = segment(&image,entry);
+        check(s && s->off == cut && s->size == 1 && s->va == entry,path);
+        check(!segment(&image,entry-1) && !segment(&image,entry+1),path);
+        check(!audit_native(&image,&out) && !out.pc,path);
+        ++island_rejected;
+        for (unsigned j = 0; j < 2; ++j) {
+            put_field(24,j ? entry+1 : entry-1,8);
+            check(!parse(&image,file,length),path);
+            put_field(24,entry,8);
+            put_field(mid+4,j ? 7 : 4,4);
+            check(!parse(&image,file,length),path);
+            put_field(mid+4,5,4);
+            /* Moving the byte into either neighbor's virtual page leaves
+               disjoint addresses but aliases the page. Move PC with it. */
+            size_t bias = j ? 0xc00000 : 0x400000;
+            load_header(mid,cut,cut+1,bias);
+            put_field(24,bias+cut,8);
+            check(!parse(&image,file,length),path);
+            load_header(mid,cut,cut+1,0x800000);
+            put_field(24,entry,8);
+            island_rejected += 3;
+        }
+        put_field(mid+40,2,8); /* RX zero-fill */
+        check(!parse(&image,file,length),path);
+        put_field(mid+32,2,8); /* second byte belongs to suffix */
+        check(!parse(&image,file,length),path);
+        load_header(mid,cut,cut,0x800000);
+        check(!parse(&image,file,length),path);
+        load_header(mid,cut,cut+1,0x800000);
+        load_header(lo,0,cut+1,0x400000);
+        check(!parse(&image,file,length),path);
+        load_header(lo,0,cut,0x400000);
+        load_header(hi,cut,n,0xc00000);
+        check(!parse(&image,file,length),path);
+        island_rejected += 5;
+    }
+    check(island_rejected-before == 6*12*(sizeof cuts/sizeof *cuts),path);
+    rejected += island_rejected-before;
+    memcpy(file,original,sizeof original);
+    check(parse(&image,file,n),path);
+    control(NULL);
+}
+
 int main(int argc, char **argv) {
     check(argc >= 44,"expected directory or -, compilers, examples, CT cases and benchmarks");
     if (strcmp(argv[1],"-")) directory = argv[1];
@@ -1517,6 +1587,7 @@ int main(int argc, char **argv) {
         high_page(argv[i]);
         adjacent_loads(argv[i]);
         bss_pages(argv[i]);
+        entry_islands(argv[i]);
         profile_contracts(argv[i],table,&out,i <= 3);
         if (i == 2) compiler(table);
         if (i == 4) compact(table,out.peak);
@@ -1551,7 +1622,9 @@ int main(int argc, char **argv) {
     check(section_starts == 48*images,"startup sections");
     check(adjacent_rejected == 29*2*11*images,"adjacent load coverage");
     check(bss_rejected == 8*6*13*images,"BSS page coverage");
-    check(rejected >= 350000,"native rejection total");
+    check(island_rejected == 9*6*12*images,"entry island coverage");
+    check(rejected >= 420000,"native rejection total");
+    printf("island_rejected=%u%c",island_rejected,10);
     printf("bss_rejected=%u%c",bss_rejected,10);
     printf("adjacent_rejected=%u%c",adjacent_rejected,10);
     printf("high_page_rejected=%u%c",high_rejected,10);
