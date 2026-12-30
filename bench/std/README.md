@@ -2765,3 +2765,39 @@ Independent Python checks minimize squared error directly, repeatedly
 choose the longest prefix with minimum mean, sort readings by phase
 and take medians of exact scaled slopes. Input coverage, result framing
 and digest checks match the fair choices.
+
+## Search trees and heap order
+
+Each `zztree-<operation>-<n>-<salt>` row uses the 64 digit sequences
+from the table games. Positions start at zero. Unless noted otherwise,
+each result field occupies one byte.
+
+- `zztree_heaps` builds a ternary max heap from the last parent up.
+  Larger digits come first, with ties going to earlier positions. A
+  deletion replaces the root with the last entry and sifts it down.
+  Record the original positions in level order after construction and
+  after every deletion. The result contains `n * (n + 1) / 2` bytes.
+- `zztree_hot` searches an initially empty binary search tree for each
+  digit. Split the search path into smaller and larger keys and make the
+  requested key the new root, inserting it if absent. Record the number
+  of keys inspected on each search, then the final root, eight left
+  children and eight right children in key order. Key references use the
+  digit plus one, with zero for an empty link or absent parent.
+- `zztree_optima` finds the cheapest binary search tree for every nonempty
+  prefix. Position `i` has search weight one plus digit `i`. A comparison
+  costs the weight of the requested key, including at the root. Try each
+  root of each contiguous interval and combine optimal child trees. For
+  each prefix write the minimum cost in two bytes, the smallest optimal
+  root position and the number of optimal trees in four bytes. Both
+  multibyte fields use little-endian order.
+- `zztree_splits` inserts `16 * digit + position` into a 2-3-4 tree. Split
+  full nodes on descent, retaining the left part and promoting the
+  middle key. Allocate a new root before its right child when splitting
+  the root. Record the final root number, then each node in allocation
+  order as a count, three key slots and four child numbers. Nodes start
+  at one. Unused slots and missing children contain zero.
+
+Independent Python checks use recursive sifting, rebuild the search tree
+by most recent access, memoize subtrees by weight sequence and split
+child lists before recursive insertion. Input coverage, result framing
+and digest checks match the fair choices.
