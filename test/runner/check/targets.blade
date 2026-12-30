@@ -1190,6 +1190,85 @@
       "signed quotients by sign")
     count)
 
+  (fn rounding-windows ((s (ref Launch)) (node (slice u8))) u64
+    (uses linux (write s) (read node))
+    (bounds (stack 393216) (heap 134217728) (steps 18446744073709551615))
+
+    (let (mut count) (type u64 0))
+    (let (mut negative) (type u64 0))
+    (let (mut rounded) (type u64 0))
+    (let (mut short) (type u64 0))
+    (let (mut faults) (type (array u64 8)))
+    (for distance 0 32
+      (let divisor (<< (u64 1) distance))
+      (let mask (- divisor 1))
+      (let (mut tails) (type (array u64 5)))
+      (set! (at tails 1) (& 1 mask))
+      (set! (at tails 2) (>> mask 1))
+      (set! (at tails 3) (>> divisor 1))
+      (set! (at tails 4) mask)
+      (for lane 0 10
+        (let pattern (/ lane 2))
+        (let sign (<< (& lane 1) 31))
+        (let high (& (* 0x159e26af (+ 1 pattern)) (- 2147483647 mask)))
+        (let x (+ sign high (at tails pattern)))
+        (let group (+ (* 10 distance) lane))
+        (let base (+ 49152 (* 8 group)))
+        (let (mut results) (type (array u32 7)))
+        (for op 0 7
+          (let pos (+ base (% (+ (* 3 op) distance lane) 8)))
+          (let n (+ 3 (& (+ distance op) 1)))
+          (let y (select (< op 4) divisor distance))
+          (let result
+            (if (< op 4) (restoring-result x y op) (power-result x false distance op)))
+          (set! (at results op) result)
+          (need
+            (== result (arithmetic-result (u32 x) (u32 y) (u32 op)))
+            "power quotient and shift oracle")
+          (need
+            (not (arithmetic-case s node (u32 x) (u32 y) (u32 op) (u32 pos) (u32 n)))
+            "power quotient frame")
+          (when (>= result 2147483648) (set! negative (+ negative 1)))
+          (set! count (+ count 1)))
+
+        (need
+          (and (== (at results 0) (at results 5)) (== (at results 2) (u32 (& x mask))))
+          "unsigned shift and mask")
+        (let quotient (at results 1))
+        (let truncated (select (== distance 31) (- (u32 0) quotient) quotient))
+        (let round-down (>= (at results 3) 2147483648))
+        (need
+          (== (at results 6) (- truncated (u32 round-down)))
+          "negative remainder rounds arithmetic shift down")
+        (when round-down (set! rounded (+ rounded 1)))
+        (let pos (+ base (% (+ 21 distance lane) 8)))
+        (let kind (% (/ group 2) 8))
+        (let op (select (== kind 7) (u64 1) kind))
+        (let (mut left) x)
+        (let (mut right) (select (< op 4) divisor distance))
+        (let (mut n) (% group 3))
+        (if (== sign 0)
+          (body
+            (set! short (+ short 1)))
+          (body
+            (set! n (+ 3 (& (+ distance 7) 1)))
+            (set! right (select (< op 4) (u64 0) (+ 32 distance)))
+            (when (== kind 7)
+              (set! left 2147483648)
+              (set! right 4294967295))
+            (set! (at faults kind) (+ 1 (at faults kind)))))
+        (need
+          (arithmetic-case s node (u32 left) (u32 right) (u32 op) (u32 pos) (u32 n))
+          "short frame or arithmetic fault")
+        (set! count (+ count 1))))
+
+    (for kind 0 8
+      (need (== (at faults kind) 20) "power quotient faults"))
+
+    (need (and (== count 2560) (== short 160)) "power quotient coverage")
+    (need (and (== negative 589) (== rounded 123)) "signed shift rounding")
+    count)
+
   (fn arithmetic-windows ((s (ref Launch)) (node (slice u8))) u64
     (uses linux (write s) (read node))
     (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
@@ -1258,7 +1337,8 @@
         (wrapped-multiples s node)
         (mask-flanks s node)
         (crossing-windows s node)
-        (neighboring-magnitudes s node))))
+        (neighboring-magnitudes s node)
+        (rounding-windows s node))))
 
   (fn portable ((s (ref Launch)) (node (slice u8))) unit
     (uses linux (write s) (read node))
