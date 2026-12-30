@@ -403,5 +403,24 @@ int main(int argc, char **argv) {
         }
         compare_range(29);
     }
+    /* Straddle the carry into the high word with two different
+       pivots. C samples the endpoints, Blade the inner quarters.
+       Vary how many pairs touch either pivot or meet in between. */
+    for (unsigned word = 0; word < 177147; ++word) {
+        data[1] = data[31] = data[15] = carry - 1;
+        data[9] = data[23] = data[17] = carry + 1;
+        data[8] = 0;
+        data[16] = carry;
+        data[24] = UINT64_MAX;
+        unsigned digits = word;
+        for (unsigned j = 2; j <= 14; ++j) {
+            if (j == 8 || j == 9) continue;
+            unsigned side = digits % 3;
+            data[j] = side == 0 ? carry - j : side == 1 ? carry : carry + 1;
+            data[32 - j] = side == 0 ? carry - 1 : side == 1 ? carry : carry + j;
+            digits /= 3;
+        }
+        compare_range(31);
+    }
     finish_cases();
 }

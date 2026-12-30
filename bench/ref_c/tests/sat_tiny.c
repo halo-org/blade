@@ -729,6 +729,41 @@ static void parity_tables(clause *f) {
     }
 }
 
+/* The high input bit selects the comparison: strict order in the
+   low two rows, equality in the high two. Compute the mask directly
+   and check the selected relation on every returned witness. */
+static void compare_tables(clause *f) {
+    for (int a = 0; a < 16; ++a) {
+        for (int b = 0; b < 16; ++b) {
+            int answers = (a & ~b & 3) | (~(a ^ b) & 12);
+            for (int want = 0; want < 2; ++want) {
+                int n = 0;
+                for (int pair = 0; pair < 4; ++pair) {
+                    f[n++] = forbid(pair + 4 * (1 - ((a >> pair) & 1)), 2);
+                    f[n++] = forbid(pair + 4 * (1 - ((b >> pair) & 1)), 3);
+                }
+                for (int row = 0; row < 8; ++row) {
+                    int x = row >> 1 & 1, y = row >> 2;
+                    if (((row & 1) ? x == y : x > y) == want) continue;
+                    clause c = forbid(row, 3);
+                    c.lit[0] += 2; /* Compare x2 and x3 under x1. */
+                    c.lit[1] += 2;
+                    f[n++] = c;
+                }
+                int possible = want ? answers != 0 : answers != 15;
+                exercise(f, n, possible);
+                if (possible) {
+                    const int *v = states[0].value;
+                    int pair = v[0] + 2 * v[1];
+                    check(v[2] == ((a >> pair) & 1) && v[3] == ((b >> pair) & 1) &&
+                          (v[1] ? v[2] == v[3] : v[2] > v[3]) == want,
+                          "conditional comparison witness");
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -792,5 +827,6 @@ int main(int argc, char **argv) {
     selector(f);
     difference(f);
     parity_tables(f);
+    compare_tables(f);
     finish_cases();
 }

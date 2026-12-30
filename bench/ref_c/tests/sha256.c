@@ -303,5 +303,15 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 1088; n < 1152; ++n) message(input + offset, n);
+    /* Three-byte records split at different positions in consecutive
+       blocks. Test every offset and padding length, including a final
+       partial record. */
+    for (unsigned i = 0; i < 426; ++i) {
+        input[3 * i] = (uint8_t)(i >> 8);
+        input[3 * i + 1] = (uint8_t)i;
+        input[3 * i + 2] = (uint8_t)~i;
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 1152; n < 1216; ++n) message(input + offset, n);
     finish_cases();
 }
