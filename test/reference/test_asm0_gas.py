@@ -439,6 +439,17 @@ def separated_byte_moves():
                     yield f'mov {reg},{value}', f'movabs {reg},{value:#x}'
 
 
+def complementary_moves():
+    # Pair the two halfwords on opposite sides of the dword boundary.
+    # They always disagree bit for bit, and the fixed low halfword
+    # forces a borrow across both when negated. Both signs need imm64.
+    for word in range(65536):
+        magnitude = (0x4010 << 48) | (word << 32) | ((word ^ 0xffff) << 16) | 0x8000
+        for value in (magnitude, -magnitude):
+            for reg in REGS:
+                yield f'mov {reg},{value:#x}', f'movabs {reg},{value}'
+
+
 def signed_words():
     # Vary every byte of a disp32 against a nonzero background. Pass that
     # same signed word through the immediate encoder in a different radix.
@@ -1012,6 +1023,32 @@ def backward_links():
                 yield 'ret', 'ret'
 
 
+def lea_gap_links():
+    # A RIP-relative LEA takes seven bytes. Put its target just across
+    # a signed-byte boundary, then link bands with opposite directions.
+    for band, delta in enumerate((-129, -128, 127, 128)):
+        gap = -delta - 7 if delta < 0 else delta
+        for i, reg in enumerate(REGS):
+            for j, dst in enumerate(REGS):
+                n = band * 256 + i * 16 + j
+                other = n ^ 0x388
+                pad = '"' + 'r' * gap + '"'
+                if delta < 0:
+                    yield f':base_{n} {pad}', f'base_{n}: .fill {gap},1,114'
+                    yield f'lea {reg},base_{n}', f'lea {reg},[rip+base_{n}]'
+                else:
+                    yield f':base_{n} lea {reg},end_{n}', f'base_{n}: lea {reg},[rip+end_{n}]'
+                    yield pad, f'.fill {gap},1,114'
+                test = f'test {reg},{dst}'
+                yield f':end_{n} {test}', f'end_{n}: {test}'
+                yield f'lea {dst},base_{other}', f'lea {dst},[rip+base_{other}]'
+                call = f'call end_{other}'
+                yield call, call
+                jump = f'jne base_{other}'
+                yield jump, '{disp32} ' + jump
+                yield 'ret', 'ret'
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -1194,6 +1231,9 @@ def outside_seed():
                 yield f'cmovle {reg},{mem}'
                 yield f'setl byte ptr {mem}'
                 yield f'bsr {reg},{mem}'
+                yield f'cmove {reg},{mem}'
+                yield f'setne byte ptr {mem}'
+                yield f'lzcnt {narrow},{mem}'
 
 
 def rejected(asm):
@@ -1269,7 +1309,10 @@ def rejected(asm):
                  f'bsf {reg},byte ptr [{reg}+128]', f'bsf r11d,[rip+{reg}*4]',
                  f'cmovle {reg},dword ptr [{reg}-129]', f'cmovle [{reg}+128],r13',
                  f'setl word ptr [{reg}-127]', f'setl byte ptr [{reg}+rsp*8]',
-                 f'bsr r9d,qword ptr [{reg}+127]', f'bsr {reg},[rip+{reg}*2]']
+                 f'bsr r9d,qword ptr [{reg}+127]', f'bsr {reg},[rip+{reg}*2]',
+                 f'cmove {reg},word ptr [{reg}+128]', f'cmove [{reg}-128],r10',
+                 f'setne qword ptr [{reg}+127]', f'setne byte ptr [{reg}+rsp*2]',
+                 f'lzcnt {reg},byte ptr [{reg}-129]', f'lzcnt r8d,[rip+{reg}*4]']
         for value in (-2**31 - 1, 2**31):
             cases.extend([f'mov r9,[{reg}{value:+}]', f'mov [{reg}{value:+}],r9'])
             cases.extend(f'{op} {reg},{value}' for op in (*ALU, 'test'))
@@ -1338,6 +1381,8 @@ def differential(asm):
     assert split == 2097152, split
     separated = cross_independent(asm, separated_byte_moves())
     assert separated == 2097152, separated
+    complements = cross_independent(asm, complementary_moves())
+    assert complements == 2097152, complements
     words = cross_independent(asm, signed_words())
     assert words == 49152, words
     immediates = cross_independent(asm, immediate_bytes())
@@ -1390,16 +1435,18 @@ def differential(asm):
     assert padded == 8192, padded
     backward = cross_check(asm, backward_links())
     assert backward == 8192, backward
+    gaps = cross_check(asm, lea_gap_links())
+    assert gaps == 7168, gaps
     relative = fixups + chains + nested + strided + shifts + arithmetic
     relative += variable + products + quotients + links + comparisons + widths
     relative += directions + constants + stacks + payloads + accesses + boundaries
-    relative += aliases + extensions + neighbors + padded + backward
+    relative += aliases + extensions + neighbors + padded + backward + gaps
     unsupported, malformed = rejected(asm)
-    assert (unsupported, malformed) == (56784, 1043)
+    assert (unsupported, malformed) == (59664, 1085)
     total = len(batch) + 6 + extra + edges + disp8 + sib
     total += alu + extreme + carries + interior + seams + signs + ends + adjacent
     total += alternating + mirrored + nibbles + rotated + gray
-    total += lanes + wide + high + split + separated + words + immediates + widened
+    total += lanes + wide + high + split + separated + complements + words + immediates + widened
     print(f'GNU as: exact seed match, {total} instructions, '
           f'{relative} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
