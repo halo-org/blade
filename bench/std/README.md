@@ -1838,3 +1838,44 @@ all feasible depths, cancel adjacent pairs in rotations and substrings,
 and count selections by their first matched pair. They also cover all
 1,024 strings of length ten. Python and libsodium check the digests and
 are not needed to run the benchmarks.
+
+## Interval decisions
+
+Each `zxsplit-<operation>-<n>-<salt>` row processes 64 sequences of `n`
+three-bit values. The first five are all zeros, all sevens, a counter
+starting at zero modulo eight, its reversal and alternating zeros and
+sevens. Later sequences depend on the sample number, position and salt.
+Each program fills a table of half-open intervals in increasing order of
+length. It folds the SHA-512 digest of each result into the row checksum.
+Prefix results start with length one. All 16-bit fields are little-endian.
+
+- `zxsplit_chords` places the values on a circle in input order. A chord
+  scores the squared difference between its endpoints. Chords cannot
+  cross or share endpoints. The first point can stay free or pair with
+  a later point, leaving two independent intervals. Each prefix records
+  its maximum score in 16 bits.
+- `zxsplit_duels` gives each position a prize worth its value plus one.
+  Two players take turns collecting a prize from either end. Each
+  maximizes their own total and chooses the left end on ties. The result
+  gives both totals in turn order followed by the original zero-based
+  positions in play order. Each field occupies one byte.
+- `zxsplit_fusions` treats each value plus one as a pile weight. Combining
+  two adjacent piles costs their combined weight. The program tries every
+  split for the final merge and records the minimum cost to merge each
+  prefix into one pile in 16 bits.
+- `zxsplit_logic` reads the low bit as a Boolean and the upper two bits
+  as the operator before the next value. Codes zero through three mean
+  AND, OR, exclusive OR and implication. The last operator in each prefix
+  is unused. Each prefix records two 16-bit counts of full binary
+  parenthesizations, first those yielding true and then those yielding
+  false.
+- `zxsplit_paint` reads the low two bits as a color. A stroke paints
+  one contiguous interval a single color and can cover earlier strokes.
+  Each prefix records the minimum number of strokes needed to reproduce
+  it on a blank strip in one byte.
+
+Independent Python checks enumerate noncrossing matchings and expression
+shapes, play both sides of the game, try adjacent merges and erase runs
+of color. The checks include all 1,024 length-five sequences over zero,
+three, five and six. Python and libsodium check the digests and are not
+needed to run the benchmarks.
