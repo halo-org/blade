@@ -594,5 +594,28 @@ int main(int argc, char **argv) {
                   !last.first && !last.next, "final empty child");
         }
     }
+    /* End one atom with a comment hiding a quote and a close. In
+       the nested list an escaped quote keeps the semicolon inside
+       the string, which ends immediately before another atom. */
+    const char tucked[] = "(a;\")\n(\"\\\";\"b)c)";
+    for (unsigned n = 1; n <= 16; ++n) {
+        size_t width = sizeof tucked - 1, start = size - n * width;
+        memset(source + size - 1024, '\n', 1024);
+        for (unsigned i = 0; i < n; ++i)
+            memcpy(source + start + i * width, tucked, width);
+        exercise(1024);
+        check(used == 6 * n, "tucked atoms");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned id = 6 * i + 1;
+            size_t pos = start + i * width;
+            node *p = ast + id;
+            check(p[0].start == pos && p[0].end == pos + width && p[0].first == id + 1 &&
+                  p[0].next == (i + 1 < n ? id + 6 : 0), "outer list");
+            check(p[1].end == pos + 2 && p[1].next == id + 2 && p[2].first == id + 3 &&
+                  p[2].next == id + 5 && p[2].end == p[5].start, "outer siblings");
+            check(p[3].end == p[3].start + 5 && p[3].next == id + 4 &&
+                  p[4].start == p[3].end && !p[4].next && !p[5].next, "inner siblings");
+        }
+    }
     finish_cases();
 }
