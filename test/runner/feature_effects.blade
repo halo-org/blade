@@ -623,7 +623,8 @@
     (build-image s "build/blade_rel --internal-dev test/arm64/sim.blade" "@/sim")
     (let (mut names)
       (type Cursor
-        (Cursor "stateless console portable transport multiplex prism handoff")))
+        (Cursor
+          "stateless console portable transport multiplex prism handoff suspend32")))
     (while (> (len names.data) 0)
       (decreases (len names.data))
       (let stem (join "@/" (join (next-item (ref names)) ".")))
@@ -1513,6 +1514,81 @@
 
     (claim s c (== functions 9) "exact replay budgets"))
 
+  (fn suspensions ((s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let file "test/blade/effects/suspend.fixture")
+    (let source (load file))
+    (execute s (args release (args "fmt" file)) 0)
+    (claim s c (same s.output source) file)
+    (let cmd (args "build --invariants --nonfunc" file))
+    (build-image s (args dev cmd) "@/peer")
+    (build-image s (args release cmd) "@/image")
+    (equal-files s "@/peer" "@/image")
+    (run-image s c 42)
+    (execute s (args release (args "cost" file)) 0)
+    (part s c
+      "(cost Suspend.step (frame 5) (stack (bound 184) (peak 184) (spare 0)) (heap (bound 0) (charged 0) (inferred 0) (spare 0)) (steps (bound 453) (charged 453) (inferred 453) (spare 0))")
+    (let short "build --nonfunc --invariants @/short.blade -o @/rejected")
+    (cut s file "step" "steps")
+    (circuit-reject s c "53" "steps budget: step" short)
+    (cut s file "step" "stack")
+    (circuit-reject s c "8" "declared stack bound exceeded" short)
+    (mutate s file "(assert (== g.pc 16))" "(let _ (eager (mut-ref g) value))")
+    (build-image s (args release "build --nonfunc @/bad.blade") "@/image")
+    (run-image s c 255)
+    (let rejected "build --nonfunc @/bad.blade -o @/rejected")
+    (let chain "test/blade/effects/choices.fixture")
+    (execute s (args release (args "fmt" chain)) 0)
+    (claim s c (same s.output (load chain)) chain)
+    (build-image s (args release (args "build --nonfunc" chain)) "@/image")
+    (run-image s c 42)
+    (mutate s chain "(+ n15 1)" "(Link.hop (+ n15 1))")
+    (fail-case s c "4" "at most 15 suspension sites" rejected)
+    (let (mut edits) (Cursor (load "test/blade/effects/suspend.cases")))
+    (need (== (count-lines edits.data) 5) "suspension controls")
+    (while (> (len edits.data) 0)
+      (decreases (len edits.data))
+      (let (mut row) (Cursor (split (ref edits) 10)))
+      (let status (split (ref row) 124))
+      (let why (split (ref row) 124))
+      (let needle (split (ref row) 124))
+      (mutate s file needle row.data)
+      (fail-case s c status why rejected))
+
+    (for variant 0 2
+      (let borrow (select (== variant 0) "(ref local)" "(ref-window (ref local))"))
+      (let use (select (== variant 0) "(ref-window saved)" "saved"))
+      (let prefix
+        (join "(let local (type u64 seed)) (let saved "
+          (join borrow ") (let response")))
+      (let changed (change-one source "(let response" prefix))
+      (write-case s "@/bad.blade"
+        (change-one changed "(^ response seed)"
+          (join "(^ response (at " (join use " 0))"))))
+      (fail-case s c "4" "borrow across suspension" rejected))
+
+    (let (mut request) (type (array u32 8)))
+    (let (mut result) (type (array u32 3)))
+    (set! (at request 0) 65536)
+    (set! (at request 1) 8)
+    (set! (at request 3) 8)
+    (set! (at request 4) 65536)
+    (set! (at request 5) 8)
+    (set! (at request 2) 20)
+    (for tick 0 2
+      (set! (at result 0) (select (== tick 0) 22 42))
+      (set! (at result 1) (select (== tick 0) 1 16))
+      (set! (at result 2) 20)
+      (feed s "@/suspend32.host" (view-as u8 request) 0)
+      (claim s c (same s.output (view-as u8 result)) "arm64 resume")
+      (set! (at request 2) (at result 0))
+      (set! (at request 6) (at result 1))
+      (set! (at request 7) (at result 2)))
+
+    (trap-request s c "@/suspend32.host" (view-as u8 request) 65))
+
   (fn effects ((s (ref Launch)) (c (ref Totals))) unit
     (uses linux (write s c))
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
@@ -1548,7 +1624,9 @@
     (relay s c)
     (forwarding s c)
     (manifest s c)
+    (write-case s "@/suspend32.blade" (load "test/blade/effects/suspend32.fixture"))
     (target-images s c)
+    (suspensions s c)
     (multiplex-simulator s c)
     (prism-simulator s c)
     (handoff-simulator s c)
