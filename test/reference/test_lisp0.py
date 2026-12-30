@@ -379,6 +379,17 @@ def extensions(vm, temp):
         (print (bytes-slice copy 2 7))
     ''', b'((module foo_bar (export foo.bar) (import) (fn foo-bar (+ <= != #t #f 57005))) bye)\n'
          b'#t\n#t\n()\n(true false 42 -55)\n8\n255\n#t\n#f\n#t\n\t\n\r\\"\n')
+    # Direct and first-class setters return the newly stored value. Keep
+    # both full-width fixnums live through a vector reference and GC.
+    check('''
+        (define p (cons nil nil)) (define v (vector 1))
+        (define set-tail set-cdr!)
+        (print (set-car! p -4611686018427387904))
+        (print (set-tail p 4611686018427387903))
+        (print (eq? (vector-set! v 0 p) p))
+        (gc) (print (vector-ref v 0))
+    ''', b'-4611686018427387904\n4611686018427387903\n#t\n'
+         b'(-4611686018427387904 . 4611686018427387903)\n')
     # A static quoted pair can point into moving space. Keep both indirect
     # cycles alive and print twice to exercise header restoration.
     check('''
@@ -594,7 +605,7 @@ def test(temp):
     print(f'lisp0_binary_bytes={vm.stat().st_size}')
     asm = SOURCE.read_bytes()
     check_handlers(temp / 'asm0', asm, vm.read_bytes())
-    assert vm.stat().st_size <= 5149
+    assert vm.stat().st_size <= 5099
     print(f'lisp0_asm_lines={len(asm.splitlines())}')
     size = b'16777216  # bytes per semispace'
     assert asm.count(size) == 1, 'missing semispace sizing instruction'
