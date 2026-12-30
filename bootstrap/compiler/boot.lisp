@@ -1453,7 +1453,7 @@
 ; Raw syscall convention: pop operands into rdi,rsi,rdx,r10,r8,r9.
 ; The two-argument I/O forms take their byte count from a slice or array.
 (define syscalls '((read 0 3) (write 1 3) (openat 257 4) (close 3 1)
-  (mmap 9 6) (munmap 11 2) (exit_group 231 1) (exit-group 231 1)))
+  (mmap 9 6) (munmap 11 2) (clock_gettime 228 2) (exit_group 231 1) (exit-group 231 1)))
 ; mov eax,nr and syscall
 (define sys (lambda (nr) (le (+ 0x050f00000000b8 (* nr 256)) 7)))
 (define sys-args (lambda (xs regs)
@@ -1481,6 +1481,14 @@
           (fail "wrong syscall arity" op)))))))
 (each (lambda (p) (install (cons (car p) nil) (lambda (x)
   (syscall (car x) (cdr x) (count (cdr x)) (second p) (third p))))) syscalls)
+; Like the named calls, raw calls require a fixed number of operands.
+; Direct checks the syscall capability against the module's ABI axiom.
+(each (lambda (p) (install (cons (car p) nil) (lambda (x)
+  (let ((nr (second x)) (args (cdr (cdr x))))
+    (if (if (number? nr) (if (< nr 0) #f (<= nr 0xffffffff)) #f)
+      (syscall (car x) args (count args) nr (second p))
+      (fail "expected literal syscall number" (car x)))))))
+  '((syscall2 2) (syscall3 3) (syscall4 4) (syscall5 5)))
 (install '(argv) (lambda (x)
   (expr (second x))
   (le 0x073b49 3) (guard 0x83) ; argc at [r15]
