@@ -1515,6 +1515,29 @@ def budget_forms():
                 yield from marked_forms(site, leaves)
 
 
+def resource_limit_forms():
+    # STACK and HEAP each take exactly one integer. After closing STACK
+    # the parent accepts either HEAP or STEPS. After HEAP only STEPS is
+    # possible, even when another clause follows the enclosing bounds.
+    headers = ('(fn load () RESULT', '(fn save ((src T)) RESULT (uses (read src))',
+               '(fn copy (generic T) ((item T)) RESULT (stack-fuel 2)',
+               '(fn put ((dst T)) RESULT (ct) (uses (write dst))')
+    continuations = (('TYPE', '', '(steps 1)) value)'),
+                     ('(array TYPE 4)', '(heap 8) ', '(steps 10)) (spec (ensures ok)) n)'),
+                     ('(array (slice TYPE) 8)', '', '(steps 0x40)) (proof (by done)) (return v))'),
+                     ('(mut-slice TYPE)', '(heap 0) ', '(steps 256)) (let x (copy n)) x)'))
+    sizes = ('0', '1', '0x7f', '1024')
+    stacks = tuple(f'(stack {size}~)' for size in sizes)
+    heaps = tuple(f'(heap {size}~)' for size in sizes)
+    for ty in nested_forms('(mut-ref Cell)', ('(array FOCUS 5)', '(slice FOCUS)')):
+        for header in headers:
+            for outer, after, tail in continuations:
+                result = outer.replace('TYPE', ty)
+                start = header.replace('RESULT', result) + ' (bounds '
+                yield from marked_forms(module(start + 'FOCUS ' + after + tail), stacks)
+                yield from marked_forms(module(start + '(stack 32) FOCUS ' + tail), heaps)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1537,7 +1560,8 @@ def recovery_boundaries(cli, grammars):
                                      difference_forms(), borrow_forms(),
                                      indexed_field_forms(), guard_result_forms(),
                                      array_extent_forms(), attribute_forms(),
-                                     slice_element_forms(), budget_forms()):
+                                     slice_element_forms(), budget_forms(),
+                                     resource_limit_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1594,7 +1618,7 @@ def recovery_boundaries(cli, grammars):
                         + 256 + 384 + 256 + 320 + 640 + 512 + 512
                         + 512 + 560 + 512 + 512 + 512 + 512 + 512 + 512
                         + 512 + 576 + 512 + 512 + 512 + 512 + 512 + 512
-                        + 512 + 512)
+                        + 512 + 512 + 1024)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
