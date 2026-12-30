@@ -414,6 +414,19 @@ def packed_displacements():
                 yield from lane_operands(disp, lane)
 
 
+def zigzag_displacements():
+    # Place a signed byte beside its zigzag encoding, where bit zero
+    # carries the sign. Vary the intervening byte across both signed
+    # boundaries independently of the high byte and the source sign.
+    for high in (0x4e, -0x4e):
+        for lane in range(256):
+            signed = lane if lane < 128 else lane - 256
+            low = 2 * signed if signed >= 0 else -2 * signed - 1
+            for middle in (0, 0x7f, 0x80, 0xff):
+                disp = (high << 24) | (lane << 16) | (middle << 8) | low
+                yield from lane_operands(disp, lane)
+
+
 def move_lanes():
     # Walk a changed byte through every lane of two nonuniform constants.
     # A write to a 32-bit register zeroes its high half. Every 64-bit
@@ -1327,6 +1340,27 @@ def immediate_gap_links():
                 yield jump, jump
 
 
+def shift_gap_links():
+    # SAR by one saves one byte, putting the branch at 127 instead
+    # of 128. With shorter gaps the backward LEA reaches -127 through
+    # -129. Pair distant cells across both count and register changes.
+    for band, count in enumerate((1, 0, 2, 3, 7, 31, 32, 63)):
+        for i, reg in enumerate(REGS):
+            for j, dst in enumerate(REGS):
+                n = band * 256 + i * 16 + j
+                other = n ^ 0x389
+                gap = (124, 118, 124, 117)[j % 4]
+                yield f'jne end_{n}', f'{{disp32}} jne end_{n}'
+                shift = f'sar {reg},{count}'
+                yield f':bit_{n} {shift}', f'bit_{n}: {shift}'
+                yield '"' + 's' * gap + '"', f'.fill {gap},1,115'
+                yield f':end_{n} lea {dst},bit_{n}', f'end_{n}: lea {dst},[rip+bit_{n}]'
+                call = f'call bit_{other}'
+                yield call, call
+                jump = f'jns end_{other}'
+                yield jump, jump
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -1685,6 +1719,8 @@ def differential(asm):
     assert spread == 2621440, spread
     packed = cross_independent(asm, packed_displacements())
     assert packed == 2621440, packed
+    zigzag = cross_independent(asm, zigzag_displacements())
+    assert zigzag == 2621440, zigzag
     lanes = cross_independent(asm, move_lanes())
     assert lanes == 48960, lanes
     wide = cross_independent(asm, wide_moves())
@@ -1777,16 +1813,19 @@ def differential(asm):
     assert memory_gaps == 12288, memory_gaps
     immediate_gaps = cross_check(asm, immediate_gap_links())
     assert immediate_gaps == 12288, immediate_gaps
+    shift_gaps = cross_check(asm, shift_gap_links())
+    assert shift_gaps == 12288, shift_gaps
     relative = fixups + chains + nested + strided + shifts + arithmetic
     relative += variable + products + quotients + links + comparisons + widths
     relative += directions + constants + stacks + payloads + accesses + boundaries
     relative += aliases + extensions + neighbors + padded + backward + gaps + calls + jumps
-    relative += wide_gaps + conditional + addresses + stack_gaps + memory_gaps + immediate_gaps
+    relative += wide_gaps + conditional + addresses + stack_gaps + memory_gaps
+    relative += immediate_gaps + shift_gaps
     unsupported, malformed = rejected(asm)
     assert (unsupported, malformed) == (74064, 1295)
     total = len(batch) + 6 + extra + edges + disp8 + sib
     total += alu + extreme + carries + interior + seams + signs + ends + adjacent
-    total += alternating + mirrored + nibbles + rotated + gray + shifted + spread + packed
+    total += alternating + mirrored + nibbles + rotated + gray + shifted + spread + packed + zigzag
     total += lanes + wide + high + split + separated + complements + borrows
     total += swapped + decimal + unaligned + extended + words + immediates + widened
     print(f'GNU as: exact seed match, {total} instructions, '
