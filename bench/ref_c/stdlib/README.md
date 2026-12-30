@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 3,505 workloads in both Blade Dev and Release,
+The first command checks 3,601 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -271,6 +271,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [flipdeck](flipdeck.blade) | Prefix reversals to sort a deck by rank |
 | [gapjoins](gapjoins.blade) | Longest empty run as a deck determines which slots to vacate |
 | [sightlines](sightlines.blade) | Visible pairs of cards and the count seen from each position |
+| [rollcost](rollcost.blade) | Adjacent swaps to sort each rotation |
+| [rangetree](rangetree.blade) | Depths in the maximum Cartesian tree |
+| [swapsort](swapsort.blade) | Minimum arbitrary swaps before and after trading neighbors |
+| [sortcuts](sortcuts.blade) | Independently sortable blocks of each prefix |
+| [ranktrios](ranktrios.blade) | Frequencies of all six relative orders of three cards |
+| [drawring](drawring.blade) | Shortest rotations to draw ranks in order |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1392,7 +1398,7 @@ separately. Excursions outside the interval between neighboring stops
 cost twice the excess. Both also record the original length, the largest
 saving and the number of stops tied for that saving.
 
-The six deck suites use 64 seeds per row. Cards have distinct ranks
+The deck suites use 64 seeds per row. Cards have distinct ranks
 starting at zero. Each new card trades places with a card among the
 last `reach` positions, including its own. C starts with a sorted deck.
 [Blade](deal.blade) builds the permutation one card at a time. Both
@@ -1434,6 +1440,44 @@ taller card. Blade maintains a decreasing stack of ranks. Each new card
 sees all the smaller cards it pops and the first taller card left on the
 stack, if any. Both record how many cards each position sees and the
 number of unordered visible pairs.
+
+The rotation cost is the number of inverted pairs, or the fewest adjacent
+swaps needed to sort the rotated deck. C marks the interval of rotations
+that reverses each pair. Blade moves the first card to the back, losing
+one inversion per lower rank and gaining one per higher rank. Both record
+every cost, the minimum and the first left rotation that attains it.
+
+The depth rows split each interval at its largest rank. That card is
+the root, at depth zero for the full deck. C splits recursively. Blade
+visits ranks from largest to smallest. A card's parent is the smaller
+of its nearest higher neighbors, or the only one if there is just one.
+Both record depths in deck order, the greatest depth and its first index.
+
+The swap rows allow exchanges between any two positions. C puts each
+rank in its final position and counts the exchanges. Blade subtracts
+the number of permutation cycles from the deck size. Trading neighbors
+splits a cycle or joins two cycles, changing the cost by one. Both record
+the original cost, the cost after each independent neighbor trade, the
+minimum and its first index. Index zero means no trade.
+
+The cut rows maximize the number of blocks that can be sorted
+independently to sort each prefix. C checks each cut by comparing the
+maximum on its left with the minimum on its right. Blade keeps a stack
+of block maxima. Each new card merges the trailing blocks with larger
+maxima. Both record the counts and their sum.
+
+The trio rows count triples of positions by the relative order of their
+ranks, from 123 through 321 in lexicographic order. C visits each triple.
+Blade fixes the first two positions and counts remaining ranks below,
+between and above the pair. Both record the six counts and the number
+of orders present.
+
+The ring rows remove cards in increasing rank order. Each removal brings
+the card to the front by the shorter rotation, moving forward on ties.
+C walks a circular list in both directions. Blade counts surviving cards
+before the target in the original order and tracks the front by index.
+Both record twice each distance plus one for a backward rotation, then
+the sum of the distances.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

@@ -180,6 +180,12 @@
 #include "flipdeck.h"
 #include "gapjoins.h"
 #include "sightlines.h"
+#include "rollcost.h"
+#include "rangetree.h"
+#include "swapsort.h"
+#include "sortcuts.h"
+#include "ranktrios.h"
+#include "drawring.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -2270,6 +2276,60 @@ static void sightlines_cases(void) {
           "forty-six visible pairs");
 }
 
+static void rollcost_cases(void) {
+    check(rollcost_sample(1, 0, 1, 1) == UINT64_C(0x9ffaac085635bc91),
+          "one rotation with no inversions");
+    check(rollcost_sample(1, 3, 6, 5) == UINT64_C(0xf52a13f86a89d316),
+          "five inversions after two left rotations");
+    check(rollcost_sample(1, 63, 32, 8) == UINT64_C(0xd725397a192979f1),
+          "rotation costs above one byte");
+}
+
+static void rangetree_cases(void) {
+    check(rangetree_sample(1, 0, 1, 1) == UINT64_C(0x9ffaac085635bc91),
+          "root at depth zero");
+    check(rangetree_sample(1, 3, 6, 5) == UINT64_C(0x0598952931faa537),
+          "first deepest card at position three");
+    check(rangetree_sample(1, 63, 32, 1) == UINT64_C(0x850a1e7cd2e88e6e),
+          "left spine with depth thirty-one");
+}
+
+static void swapsort_cases(void) {
+    check(swapsort_sample(1, 0, 1, 1) == UINT64_C(0x9ffaac085635bc91),
+          "no neighboring pair");
+    check(swapsort_sample(1, 3, 6, 5) == UINT64_C(0xba2a6a742a8aaaac),
+          "first swap splits a cycle");
+    check(swapsort_sample(1, 63, 32, 8) == UINT64_C(0x6a1f187818c5f757),
+          "first of several equally good swaps");
+}
+
+static void sortcuts_cases(void) {
+    check(sortcuts_sample(1, 0, 1, 1) == UINT64_C(0x08a6160004e51d35),
+          "one sortable block");
+    check(sortcuts_sample(1, 9, 8, 4) == UINT64_C(0xb769c9ac7b1858e7),
+          "rank zero merges four sortable blocks");
+    check(sortcuts_sample(1, 63, 32, 1) == UINT64_C(0x63336049f110d0a3),
+          "sorted prefixes allow every cut");
+}
+
+static void ranktrios_cases(void) {
+    check(ranktrios_sample(1, 0, 2, 8) == UINT64_C(0x746f8e5489ababf2),
+          "two cards make no triples");
+    check(ranktrios_sample(1, 9, 8, 4) == UINT64_C(0xc9243f169de1935b),
+          "all six relative orders occur");
+    check(ranktrios_sample(1, 63, 32, 1) == UINT64_C(0xaad154273ca73f28),
+          "all 4960 triples increase");
+}
+
+static void drawring_cases(void) {
+    check(drawring_sample(1, 0, 1, 1) == UINT64_C(0x08a97b0004e7feab),
+          "last card needs no rotation");
+    check(drawring_sample(1, 3, 6, 5) == UINT64_C(0x4eeb99a717c68c07),
+          "three backward draws followed by two forward draws");
+    check(drawring_sample(1, 9, 8, 4) == UINT64_C(0x5c919f501ef5df5a),
+          "rotate eleven steps across eight removals");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -2467,4 +2527,10 @@ void test_kernels(void) {
     flipdeck_cases();
     gapjoins_cases();
     sightlines_cases();
+    rollcost_cases();
+    rangetree_cases();
+    swapsort_cases();
+    sortcuts_cases();
+    ranktrios_cases();
+    drawring_cases();
 }

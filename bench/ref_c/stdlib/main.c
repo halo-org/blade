@@ -405,5 +405,11 @@ int main(void) {
     bench_flipdeck();
     bench_gapjoins();
     bench_sightlines();
+    bench_rollcost();
+    bench_rangetree();
+    bench_swapsort();
+    bench_sortcuts();
+    bench_ranktrios();
+    bench_drawring();
     return fflush(stdout) != 0;
 }
