@@ -1,60 +1,84 @@
 # Blade
 
-Blade is a statically typed systems Lisp. Its compiler is written in Blade
-and emits standalone x86-64 Linux executables without a C toolchain,
-external linker or garbage collector. You can check source contracts and
-resource limits at build time, then check the executable without the source.
+Blade is a small, statically typed language for systems programming on
+x86-64 Linux. You control where data lives, how much memory a function
+can use and which parts of a program can talk to the outside world.
+Blade compiles to standalone executables without a garbage collector.
 
-## Build a word counter
+Suppose you want to make a word counter faster by reading larger chunks.
+You need to know whether a word split across two reads still counts once,
+whether the buffer fits on the stack and whether the change actually saves
+time. Blade gives you one tool to test the split, check the stack budget
+and time the result. The optimized executable you measure goes through the
+same machine-code checks as the one you ship.
 
-Use a trusted checkout on x86-64 Linux and a filesystem that allows
-execution. Run the commands from the repository root. The bootstrap needs
-only a POSIX `/bin/sh`, `mkdir` and `chmod`.
+The compiler is written in Blade. You can build it from a small machine-code
+seed without installing a compiler, linker, package manager or proof solver.
+
+## Quick start
+
+Use a trusted checkout on x86-64 Linux, on a filesystem that allows execution.
+From the repository root, run:
 
 ```sh
 ./bootstrap.sh build
-build/blade_rel build --nonfunc --std=LinuxHost examples/wc.blade -o build/wc
-printf 'red green\n' | build/wc
-build/blade_rel verify build/wc
+export PATH="$PWD/build:$PATH"
 ```
 
-The bootstrap produces the Release compiler, `blade_rel`. The next command
-builds [wc.blade](examples/wc.blade) with resource checks enabled. The
-counter prints `1 2 10` for one newline, two words and ten bytes. `verify`
-checks the executable and exits silently on success. It does not check the
-word count.
+The [bootstrap script](bootstrap.sh) produces **build/blade**. It needs only
+`/bin/sh`, `mkdir` and `chmod`. The bootstrap can finish in under half a
+second on a fast machine. The time depends on your hardware and system load.
 
-## Replay a Sans-I/O service
+Build and run [FizzBuzz](examples/fizzbuzz.blade):
 
-[examples/status_app](examples/status_app) separates protocol logic from I/O.
-The same application runs over Linux pipes or over an in-memory console and
-controlled clock with fault injection and zero heap allocation.
+```sh
+blade build --nonfunc --std=LinuxHost examples/fizzbuzz.blade -o build/fizzbuzz
+build/fizzbuzz
+blade verify build/fizzbuzz
+```
 
-### Examples
+You should see 100 lines starting with `1`, `2`, `Fizz`, `4` and `Buzz`.
+Line 15 is `FizzBuzz`. The program asks for a console. `--std=LinuxHost`
+connects it to standard input and output. `--nonfunc` checks resource limits
+such as stack space. `verify` repeats the machine-code checks without the
+source. It prints nothing on success. It doesn't check the text on line 15.
 
-The [examples](examples) directory contains five focused programs:
-[fizzbuzz.blade](examples/fizzbuzz.blade), [wc.blade](examples/wc.blade),
-[meter](examples/meter), [status_app](examples/status_app), and the
-freestanding [unikernel](examples/unikernel).
+Now inspect the cost of FizzBuzz and try a small program that checks its
+own results, the [meter](examples/meter/main.blade):
 
-## Read a Blade program
+```sh
+blade cost --std=LinuxHost examples/fizzbuzz.blade
+blade test --nonfunc examples/meter/meter.blade examples/meter/main.blade
+blade bench --nonfunc --trials 3 examples/meter/meter.blade examples/meter/main.blade
+```
 
-Each file defines one module. The word counter exports `app` and imports
-[Host](std/system/host.blade). The declaration `(uses Console)` requests
-console access. `--std=LinuxHost` supplies `main` and connects the
-console to Linux. The [host tests](test/runner/host.blade) connect it to
-memory buffers instead to simulate short reads and failed writes.
+Look for `App.app` in the cost report. Its heap budget is zero. The meter
+test should pass silently. The benchmark prints the code size and the
+median and minimum elapsed times in milliseconds. For a program this small,
+much of the time goes into starting the process.
 
-A function starts with its name, parameters and result type. For example,
-`(fn app () u64 ...)` takes no arguments and returns a `u64`. Write each
-parameter as `(name T)`, as in `(fn report ((c (ref Counts))) bool ...)`.
-After optional clauses such as `uses` and `bounds`, write the steps directly.
-The last expression gives the result. Use `return` to exit early.
+## Language tour
 
-The operation comes first, then its arguments. For example, `(!= b 32)`
-asks whether byte `b` differs from a space. Here `count` detects the start
-of a word. The loop visits indices from zero up to but not including `size`.
-Its `invariant` states a condition that must hold on every pass.
+### Read a function
+
+A Blade expression puts the operation first. `(+ x 1)` adds one to `x`.
+Nested expressions use the same rule. `(== (% n 3) 0)` asks whether the
+remainder after dividing `n` by three is zero. These parenthesized forms
+are called S-expressions.
+
+In `(fn app () u64 ...)`, `app` is the function name, `()` is an empty
+parameter list and `u64` is the result type, an unsigned 64-bit integer.
+Write each parameter as `(name Type)`. The last expression gives the result.
+Use `return` to exit early.
+
+Each file defines one module. The [word counter](examples/wc.blade) starts
+with `(module App ...)`. It imports `Host` for console access and exports
+`app`. Other modules can call `app` but not its private helper `count`.
+
+Here is the loop in `count`. It reads `size` bytes from `data` and updates
+`c`, the running counts. `for` includes its lower bound and excludes its
+upper bound. The `invariant` states a condition that must hold throughout
+the loop.
 
 ```lisp
 (for i 0 size
@@ -66,19 +90,18 @@ Its `invariant` states a condition that must hold on every pass.
   (set! c.inside inside))
 ```
 
-`let` names a value. `set!` updates a variable or field. `u64` converts
-true to one and false to zero, so `c.words` increases only on entering a
-word. Passing `c` by reference preserves `c.inside` across reads. A word
-spanning two buffers counts once.
+`let` names a value. `at` reads an element. `set!` changes a field. A byte
+is inside a word unless it's a space (32) or one of the whitespace bytes
+9 through 13. Converting a boolean to `u64` gives one for true and zero for
+false. So `words` increases only when the previous byte was outside a word.
+The caller keeps `c.inside` between reads. Splitting `green` between `gr`
+and `een` still gives one word.
 
-Run `./test.sh --cli` to check the [CLI commands](test/runner/readme.commands)
-and run the [code snippets together](test/runner/readme.template).
+### Choose storage and borrow it
 
-### Update values
-
-Use `mut` to change a local or its fields. `type` specifies the storage type.
-Omit the initial value for zeroed storage where allowed. This array holds
-eight rows, each with a `u64` field called `count`.
+A local binding is immutable by default. Here `mut` lets us change an index
+and an array. Each `Row` has a `count` field of type `u64`. The array starts
+with eight zeroed rows. The first write changes just one field.
 
 ```lisp
 (let (mut rows) (type (array Row 8)))
@@ -88,14 +111,17 @@ eight rows, each with a `u64` field called `count`.
 (set! i (+ i 1))
 ```
 
-`(at rows i count)` selects the field of the indexed row directly.
+To let a function use storage without copying it, pass a **loan**. Use
+`ref` for a shared read and `mut-ref` for an exclusive update. For a range
+of elements, use `slice` or `mut-slice`. A slice describes existing storage.
+The caller still owns the buffer.
 
-### Borrow storage
-
-A loan lets a function use storage owned by its caller. Use `ref` or `slice`
-for shared reads and `mut-ref` or `mut-slice` for exclusive writes. In the
-[meter client](examples/meter/main.blade), the shared loan ends before
-`tick` borrows the same meter for writing.
+The [meter module](examples/meter/meter.blade) exports the type `Meter` but
+keeps its fields private. It declares `(inv (<= self.ticks 100))`. This
+**struct invariant** says a valid meter never holds more than 100 ticks.
+Clients create an empty meter, read it with `value` and update it with `tick`.
+They cannot assign to `ticks` directly. A struct can opt into public fields
+with `(open-record)`.
 
 ```lisp
 (let (mut meter) (type Meter (empty-meter)))
@@ -104,55 +130,40 @@ for shared reads and `mut-ref` or `mut-slice` for exclusive writes. In the
   (assert (tick (mut-ref meter))))
 ```
 
-An exclusive loan grants write access even in an immutable binding.
-A write changes the borrowed storage, not the binding. The word counter
-passes `(mut-ref counts)` to `count`, which takes an exclusive loan on
-the counters.
+The read ends before `tick` takes the exclusive loan. After the loop, the
+next `tick` returns false and leaves the count at 100. The compiler tracks
+loans through their last use. Shared reads can overlap. For an exclusive
+loan, use separate storage, distinct fields or ranges the compiler can show
+do not overlap. These checks need no runtime locks.
 
-A handler can pass its state to a `mut-ref` helper if the state is a
-mutable local or a `mut-ref` parameter. In the
-[status app](examples/status_app/status.blade), `(state times)` lets the
-clock handler call `(advance times)`. A `write` row on a `ref` parameter
-permits writes but does not prove exclusivity.
+### Set a resource budget
 
-The compiler checks loans through their last use, including uses in the
-next loop iteration. Shared loans may overlap. For exclusive access, use
-separate storage, distinct fields or provably separate ranges. Unknown
-overlap is an error. Do not store or return an exclusive loan. These checks
-emit no runtime code.
+The declaration on `tick` says `(bounds (stack 24) (steps 15))`. It allows
+24 bytes of stack and 15 steps. Leaving heap out of an explicit budget
+allows no allocation. You can also omit the entire `bounds` clause and let
+Blade infer the limits.
 
-### Buffer a stream
+- **Stack** covers the peak along a chain of calls, not just local variables.
+- **Heap** counts bytes requested, not the maximum number still in use.
+- **Steps** bound work, including calls and loop iterations. They aren't
+  clock cycles or a promise about elapsed time.
 
-[Buffered](std/io/buffered.blade) moves bytes without allocating or
-calling the host. A cursor records the capacity, not the storage. Supply a
-buffer of 1 to 4096 bytes. Pass the same buffer on each call and use
-`mut-ref` to advance the cursor.
+`build --nonfunc` checks struct invariants and all three budgets. It rejects
+unknown or excessive costs. To find where the budget goes, run:
 
-- Start a reader with `(reader (len input))`. When `buffered-count` is zero,
-  fill the buffer and pass the byte count to `commit-input`. With `Console`,
-  `refill` from `BufferedInput` returns a positive count, zero at EOF or a
-  negative error.
-- Use `read-byte` to consume a byte or `peek-buffered` to look ahead from
-  the next unread byte. Both return `NoByte` (256) for an unavailable byte.
-  `read-until` copies through the delimiter into a separate buffer.
-  `read-line` uses LF. Check `count` for the bytes copied and `stop` for
-  `ReadStop.Delimiter`, `ReadStop.Full` (destination full) or `ReadStop.Empty`
-  (refill needed).
-- Start a writer with `(writer (len output))`. `write-byte` returns false
-  when full. `write-slice` returns the count accepted. For `write-u64-dec`,
-  start at offset zero. If `complete` is false, make room and retry the same
-  value at offset `next`.
-- Pass only `(window output 0 (pending-count (ref w)))` to `flush` from
-  `BufferedOutput`. Pass the count it returns and the whole buffer to
-  `consume-output`, even on a short write. This keeps the unsent suffix for
-  retry. See the [in-memory stream tests](test/property/buffered.blade).
+```sh
+blade cost --std=LinuxHost examples/wc.blade
+```
 
-### Choose a value
+Follow `via` to the largest contributing call. `repeat` accounts for loops.
+`charged` uses a callee's stated limits when available. `inferred` uses its
+body. A tighter limit on a helper can leave more room for its caller.
 
-Like functions, handler operations, `for`, `while`, `when` and `case` take
-one or more steps directly. In native code `if`, `cond` and `match` can supply
-a value. Only the selected branch runs. Use `(body ...)` to group steps where
-one expression is required, such as an arm of `if` or a local function.
+### Choose and unpack values
+
+`if` selects one of two values. `cond` tries conditions in order and falls
+back to a default. `match` selects by the variant of an enum. Only the
+selected branch runs.
 
 ```lisp
 (let sign (if negative 1 0))
@@ -162,17 +173,13 @@ one expression is required, such as an arm of `if` or a local function.
 (advance cursor)
 ```
 
-`match` must cover each variant exactly once. Group variants without
-payloads using `or`. Here both `Empty` and `Pending` give zero. `Full` carries
-a value that the last case binds to `x`. A call like `(advance cursor)` can
-stand on its own when it returns `unit`. Otherwise bind the result or
-explicitly discard it with `let` and `_`.
+Here `Empty` and `Pending` carry no data. `Full` carries a value that the
+last case names `x`. A match must cover every variant exactly once. A call
+like `(advance cursor)` can stand alone if it returns `unit`, the type for
+no useful result.
 
-### Unpack a record
-
-Use the same pattern in a `let`, a parameter or a variant. A final wildcard
-`_` matches all remaining variants, including any with payloads. Omit it if
-the other cases already cover the enum.
+A pattern can name several fields at once. This example defines a pair
+and an enum that can hold a pair or indicate that it's missing.
 
 ```lisp
 (struct Pair
@@ -193,15 +200,14 @@ the other cases already cover the enum.
     (case _ (+ x y))))
 ```
 
-Bind fields in declaration order. Skip a field with `_` or use `mut` to
-change a local copy. Patterns can nest. The compiler evaluates the source
-once. To allow direct access from another module, put `(open-record)` after
-the struct name as in [FramePlan](std/encoding/frames.blade).
+`sum` binds both fields in declaration order. `total` uses the same pattern
+inside a variant. The final `_` matches any remaining case. Here it selects
+the default pair, whose sum is 42.
 
-### Pass a function at compile time
+### Reuse an operation across types
 
-The [status board](examples/status_app/status.blade) uses a local `fn`
-to compare two pairs of timestamps.
+A local function can name a repeated comparison. The status application
+uses this one to reject timestamps that move backwards:
 
 ```lisp
 (fn regressed ((earlier u64) (later u64)) (> earlier later))
@@ -210,11 +216,10 @@ to compare two pairs of timestamps.
   (return 0))
 ```
 
-The [status tests](test/runner/status_app.blade) check that writing out the
-comparisons produces an identical executable. You can also pass local or
-anonymous functions to generic operations. Here [Seq](std/collections/seq.blade)
-searches and sorts the rows from the earlier example. The compiler infers
-that `r`, `a` and `b` are rows. The first function captures `target`.
+A **generic** function can work on different element types. For example,
+[Seq](std/collections/seq.blade) can search an array of rows if you tell it
+how to recognize a match. It can sort the same array if you tell it which
+row belongs after another.
 
 ```lisp
 (let target (u64 42))
@@ -222,27 +227,15 @@ that `r`, `a` and `b` are rows. The first function captures `target`.
 (sort-by rows (fn (a b) (> a.count b.count)))
 ```
 
-`find-index` and `rfind-index` return the first and last matching index,
-respectively, or the input length if there is no match. For `sort-by`, give
-a strict comparison that tests whether the left element belongs **after**
-the right. Here it sorts by ascending count. It uses in-place introsort
-with a fixed stack and O(n log n) comparisons in the worst case. It may
-reorder equal elements.
+Blade infers that `r`, `a` and `b` are rows. The first function also reads
+`target`. The search returns index zero before the sort. The sort puts the
+row with count 42 last. These function arguments must be pure. Blade
+specializes the operation at compile time rather than looking up a function
+on every iteration.
 
-`min-index-by` and `max-index-by` take the same comparison. They return the
-first index on ties and zero for empty input. `partition-by` moves matches
-to the front in place and returns their count.
-
-Functions passed this way must be pure. The compiler expands them at the
-call site. They can use `if`, `cond`, `match`, pure helpers and immutable
-`let` bindings. They can capture immutable scalars, records and slices.
-You cannot store a function or return it as a value.
-
-### Combine sequence operations
-
-`count-if` counts the bytes greater than 98. In a separate loop,
-`filter-map-fold` selects those bytes, adds one to each and sums the
-results without an intermediate buffer.
+The same operations work on bytes. `count-if` counts the bytes above 98.
+`filter-map-fold` selects them, adds one to each and sums the results
+without building a temporary array.
 
 ```lisp
 (let xs "abcd")
@@ -255,22 +248,18 @@ results without an intermediate buffer.
     (fn (sum x) (+ sum (u64 x)))))
 ```
 
-The matches are `c` and `d`, so `matches` is 2 and `total` is 100 + 101.
-Use `fold-filter` if you need no transformation. Give `map-into` and
-`filter-into` a separate output buffer at least as long as the input. Both
-return the number of elements written. Seq accepts up to 65,536 elements.
-
-Audit the [sequence example](test/blade/stdlib/std_seq.blade) to see which
-contracts the compiler proved for each use of a generic function.
+The matches are `c` and `d`. The total is 100 + 101. To see proof results
+for concrete uses of generic functions, inspect the [sequence tests](test/blade/stdlib/std_seq.blade):
 
 ```sh
-build/blade_rel audit --status --std test/blade/stdlib/std_seq.blade
+blade audit --status --std test/blade/stdlib/std_seq.blade
 ```
 
-### Compute a constant during compilation
+### Build a lookup table at compile time
 
-Use `comptime` in a typed constant to generate a table during compilation
-instead of filling it at startup.
+Use `comptime` to compute a constant instead of running initialization code
+at startup. The first table below holds squares. The second holds records
+with a numeric code and a state.
 
 ```lisp
 (const Answer u64 (comptime (+ 20 22)))
@@ -311,355 +300,479 @@ instead of filling it at startup.
       rows)))
 ```
 
-`(at Squares 7)` yields 49 and `(at Slots 1 code)` yields 42. `audit` shows
-exported constants. For records, payload enums and record arrays it prints
-the little-endian bytes, including enum tags and zero-filled padding.
+`(at Squares 7)` yields 49 and `(at Slots 1 code)` yields 42. Evaluation is
+bounded and cannot read files or call the host. A trap or an exceeded limit
+stops compilation.
 
-Use booleans, unsigned integers, records and enums. Fixed arrays can hold
-unsigned integers, records or enums. You can use earlier folded constants.
-Omit an initializer only when zero is valid for every field, including enum
-tags. Helpers take and return values by copy. They can use local mutation,
-`for`, `if`, `cond` and `match`. They cannot use references, slices, record
-invariants, effects, attributes, proof clauses or recursion. The compiler
-checks calls in skipped branches but evaluates only the selected branch.
-It never runs host code or reads files on behalf of the expression.
+## Algebraic effects
 
-Each module gets 1,048,576 steps, 256 active frames, 1 MiB of working
-storage and 64 KiB of results. Zeroing storage and copying aggregate values
-or results cost one step per byte. Traps, unsupported operations and
-exceeded limits stop compilation, even for unused constants.
+### Run one application with two consoles
 
-## What the checks establish
+The [status board](examples/status_app) accepts up to three HTTP requests in
+one batch. A client can post a message to `/status`, fetch it as JSON or
+read an HTML page at `/`. How would you test a write that fails halfway
+through a reply? Or a message that becomes stale between two reads?
 
-Compare the word counter's contracts with its resource limits. The first
-command checks exported contracts. The second also checks bounds. The last
-shows how each function contributes to the cost.
+Blade separates a request for an operation from the code that performs it.
+An **effect** names a set of operations. A **handler** supplies their
+implementations. For example, the [driver](examples/status_app/driver.blade)
+declares `(uses Console)`. It can ask to read or write bytes without knowing
+whether the other end is a Linux pipe or an array.
+
+- The [Linux handler](std/entry/host_linux.blade) calls the operating system.
+  The [application](examples/status_app/app.blade) runs the driver with
+  timestamps 0, 1 and 2. This is a synchronous handler. A write returns its
+  result directly to the caller.
+- The [replay program](examples/status_app/replay.blade) calls the same
+  driver with an in-memory console. It controls how many bytes each read
+  and write can transfer, when they fail and which timestamps to supply.
+- In both cases the [session](examples/status_app/status.blade) is pure.
+  It reads request bytes and writes into a caller-owned response buffer.
+  Its handlers answer `Clock` requests from the supplied timestamps and
+  `Store` requests from a local record. It never opens a socket.
+
+Run the replay without a server, network or real clock:
 
 ```sh
-build/blade_rel audit --strict --std=LinuxHost examples/wc.blade
-build/blade_rel audit --strict --nonfunc --std=LinuxHost examples/wc.blade
-build/blade_rel cost --std=LinuxHost examples/wc.blade
+blade test --nonfunc --std examples/status_app/page.blade examples/status_app/status.blade examples/status_app/driver.blade examples/status_app/replay.blade
 ```
 
-### Contracts
+The replay checks 16 scenarios, eight timelines and eight transfer sizes,
+for 1,024 combinations. It compares the result, bytes consumed and exact
+output against expectations. It also cuts off replies at each byte boundary.
+This is **deterministic simulation testing** (DST). The test controls the
+events instead of hoping the operating system produces the right failure.
 
-A `spec` states what callers must supply (`requires`) and what the function
-promises (`ensures`). For `App.app`, `ensures [proved] (<= result 1)` limits
-the return value to zero or one. It says nothing about the printed counts.
+### Suspend a request and answer it later
 
-`audit` lists public contracts and assumptions. Choose the check you need:
+An operation can also return control to a scheduler. The caller doesn't
+need a second, asynchronous version of every function. Only the handler
+chooses whether to answer immediately or suspend. This is what it means
+for an effectful function to be **uncolored**.
 
-- `--status` reports proof results. It assumes well-typed bodies and allows
-  missing imports. `[unproved]` means the check established no proof, not
-  that it found a counterexample.
+In this example, `fetch` asks a bus for a number and combines the reply
+with its original seed using bitwise exclusive-or (`^`). `sync` answers
+immediately. `step` uses `escape` to return the request to its caller and
+`resume` to continue when the caller supplies a reply.
+
+```blade
+(module Job
+  (export main)
+  (import)
+
+  (effect Bus
+    (op ask ((x u64)) u64))
+
+  (fn fetch ((seed u64)) u64
+    (uses Bus)
+    (let response (Bus.ask (+ seed 7)))
+    (^ response seed))
+
+  (fn sync ((seed u64)) u64
+    (handle (fetch seed)
+      (with Bus
+        (op ask ((x u64)) u64 (+ (* x 3) 7)))))
+
+  (struct Frame
+    (pc u64)
+    (live u64))
+
+  (fn step ((f (mut-ref Frame)) (reply u64)) u64
+    (uses (write f))
+    (resume f reply
+      (handle (fetch reply)
+        (with Bus
+          (op ask ((x u64)) u64 (escape x))))))
+
+  (fn main () u64
+    (let (mut frame) (type Frame))
+    (let request (step (mut-ref frame) 6))
+    (assert (== request 13))
+    (assert (== frame.pc 1))
+    (let value (step (mut-ref frame) 46))
+    (assert (== value (sync 6)))
+    (assert (== frame.pc 16))
+    0))
+```
+
+Follow the two calls to `step`:
+
+1. The caller supplies a zeroed frame and the seed 6. The request is 6 + 7,
+   so `step` returns 13. The frame records the suspension point in `pc`
+   and saves the seed in `live`.
+2. The caller supplies 46, the answer `sync` would give for 13. Execution
+   continues just after `Bus.ask`. Both versions return 40. The frame now
+   has `pc` equal to 16, which means complete.
+
+Each suspension is **one-shot**. A reply consumes it. Trying to resume a
+completed frame traps. A scheduler can keep one frame per task and choose
+which to resume next. A test can replay that choice and the replies in a
+fixed order, even when many requests are outstanding.
+
+For example, the asynchronous benchmark interleaves 16 tasks under 259
+schedules, including partial transfers and retries. One negative test gives
+all tasks the same frame by mistake. Starting with 320 events, the test
+reduces the failure to just two. Run task 5, then task 9. Task 9 picks up
+where task 5 left off instead of starting its own request.
+
+The zero-cost property has a specific scope. A synchronous handler uses
+direct calls. For a suspending handler, Blade flattens the supported calls
+into one state machine with a caller-owned frame. Resuming takes O(1)
+dispatch rather than walking a chain of waiting functions. It needs no
+heap allocation or background runtime. Saving values and doing the work
+after the reply still take time.
+
+Use straight-line scalar operations, named calls and counted loops, with
+at most 15 suspension sites per task. Keep only scalar values across a
+suspension, not borrowed buffers. The frame needs enough `live` storage
+for the busiest site. Use a fixed array for several values. The same
+`blade build --nonfunc` and `blade verify` checks apply to the resulting
+native program.
+
+## Verification without theater
+
+### Ask what was proved
+
+A specification (`spec`) states what a caller must supply (`requires`) and
+what the function promises in return (`ensures`). For example, the word
+counter promises to return a status no greater than one. Check that promise,
+then include resource limits:
+
+```sh
+blade audit --strict --std=LinuxHost examples/wc.blade
+blade audit --strict --nonfunc --std=LinuxHost examples/wc.blade
+```
+
+`ensures [proved] (<= result 1)` covers the exit status. It says nothing
+about the number of words printed. A proof covers the stated condition
+under its assumptions, including any explicit `trust` declarations. A test
+covers only the inputs it ran.
+
+- `--status` lists proof results and tolerates missing imports. Use it to
+  explore a module. An `[unproved]` clause lacks proof, not necessarily a
+  counterexample.
 - `--strict` requires all imports and checks concrete function bodies. It
-  exits 6 for unproved exported contracts or struct invariants. Private
-  clauses can remain unproved.
+  exits with status 6 for an unproved exported contract or struct invariant.
+  A private clause can still be unproved.
+- Add `--nonfunc` to either report for a complete native program to check
+  budgets too. Without this flag, the audit leaves bounds unproved.
 
-The [proof kernel](compiler/verification/kernel.blade) checks evidence for the conditions the
-compiler generates. A proof hint alone does not prove a contract. The
-standard library uses `trust` to declare assumptions about Linux system calls.
+### Run a specification and shrink a failure
 
-### Resources
-
-`build --nonfunc` checks stack, heap and steps, rejecting unknown costs.
-Heap counts bytes requested, not live storage. Steps count work, including
-calls, not time. This build also checks struct invariants like the
-[meter's limit](examples/meter/meter.blade) of 100 ticks.
-
-Omit `bounds` to infer all three limits and check resources for the whole
-build. Explicit limits are ceilings. Omitting heap from `bounds` allows no
-allocation.
-
-Add `--nonfunc` to `--status` or `--strict` to check bounds too. Supply a
-complete native program. A failed resource check stops the audit before it
-prints a report. `proved_bounds` counts checked limits. For generated effect
-handlers the compiler infers heap and step costs instead of checking
-inherited limits. These limits stay `[unproved]`. Without `--nonfunc`, all
-bounds stay `[unproved]`.
-
-`cost` runs the same checks as `build --nonfunc` without writing an executable.
-Each line identifies a function and its machine-code frame. Follow `via` to
-find the largest contributing calls. `repeat` includes enclosing loops.
-`charged` uses a callee's declared limits when present. `inferred` uses its
-body instead. The check uses `charged` to compute the remaining `spare`.
-
-### Machine code
-
-An ordinary x86-64 Linux `build` checks control flow, call targets and stack
-use against the limits in the executable. `verify` repeats those checks
-without source. For `(ct)` functions it also checks for secret-dependent
-branches and addresses in the supported instructions. It does not measure
-timing or prove that the executable implements the source.
-
-Use `--certificate=PATH` for a single module in the supported subset. This
-separate build path writes an executable and a
-translation certificate. `verify` does not accept this format. Certificates
-and the ARM64 and Wasm32 targets require explicit bounds. Use `trace` only
-for diagnostics.
+An executable specification can be a simpler implementation of the intended
+behavior. The [bit set test](test/property/model.blade) generates operations
+and checks both the return values and the resulting bits against a model.
+Run just seed 2, either through the compiler or with a saved executable:
 
 ```sh
-build/blade_rel build --certificate=build/probe.btv test/blade/nonfunc/entry.blade -o build/probe
-build/blade_rel trace --std=LinuxHost examples/wc.blade -o build/wc-trace
-```
-
-## Work with modules
-
-Put the command before its options. A native program must export one `main`
-taking no arguments and returning `u64`. Use `check` for syntax and purity.
-Pure code can update buffers but cannot perform external I/O. `fmt` prints
-canonical source. Never redirect it over the input.
-
-```sh
-build/blade_rel --help
-build/blade_rel fmt examples/wc.blade
-build/blade_rel check --std examples/wc.blade
-```
-
-`--std` resolves missing imports from the [catalog](std/catalog).
-`--std-dir DIR` uses the catalog and relative paths under `DIR`.
-
-A manifest selects files by build mode, target and flags. For example,
-[these two rows](test/property/bytering_variants.blade) test different
-implementations of one module. `check` and `audit` accept `--row` by name or
-`--all-rows` in declaration order. With `--nonfunc`, select one x86-64 Linux
-release row.
-
-```sh
-build/blade_rel audit --manifest test/property/bytering_variants.blade --row primary
-build/blade_rel audit --manifest test/property/bytering_variants.blade --all-rows
-```
-
-### Query a program
-
-`inspect` prints one parenthesized record per module without resolving
-imports or proving contracts. To query a declaration, name it as
-`Module.name` and supply its imports. Queries take files, not manifests.
-
-```sh
-build/blade_rel inspect examples/wc.blade
-build/blade_rel inspect --describe App.app --std examples/wc.blade
-build/blade_rel inspect --callers App.count --std examples/wc.blade
-build/blade_rel inspect --effects App.app --std examples/wc.blade
-build/blade_rel inspect --affected App.count --std=LinuxHost examples/wc.blade
-build/blade_rel inspect --why-unproved App.app --std-dir std examples/wc.blade
-build/blade_rel inspect --why-slow App.app --std=LinuxHost examples/wc.blade
-```
-
-- `--describe` shows a function's contract or a constant's evaluated value.
-- `--callers` finds direct calls. Here it prints
-  `(callers App.count App.count-input)`. Callers include constant initializers.
-  Query a generic function to include calls to its specializations.
-- `--effects` shows declared capabilities and inferred reads and writes for
-  the function and the functions it can call.
-- `--affected` follows calls and constant uses back through private helpers to
-  exports. Here a change to `App.count` affects `App.app` and `LinuxHost.main`.
-  For a type, query its module instead. This follows imports in reverse.
-  Results include the target module and follow input order.
-- `--why-unproved` reports `open-effect` here because `Console` has no handler.
-  Supply `--std=LinuxHost` to include it. For a `disjoint` requirement,
-  `needs-mut-ref` means a write through a shared reference does not prove
-  exclusive access. Each gap lists the clause kind, reason and expression
-  (showing only unproved conjuncts, such as `uninterpreted-predicate`).
-- `--why-slow` needs a complete program. It checks the native image without
-  writing it. It reports generated code, `frame-bytes`, verified stack peaks,
-  `register-spills`, emitted `bounds-checks`, vector paths and static
-  `loop-depth`, not timings. A guarded path depends on CPU features at run time.
-
-### Reuse work across builds
-
-Builds do not cache by default. With no import cycles, `--cache=DIR` writes
-one `.biface` and `.bproof` pair per module to an existing directory.
-
-For an editor or build worker, keep one compiler process open. Send one
-`(build)` line per request. This example builds the meter twice.
-
-```sh
-printf '(build)\n(build)\n(quit)\n' | build/blade_rel session examples/meter/*.blade -o build/counter
-```
-
-The replies are `(ok rebuilt)` and `(ok unchanged)`. The compiler rechecks
-edited modules. It can reuse an importer's code and replay its proofs when
-an edit preserves the module's interface. The interface includes contracts
-and simple return expressions that callers can inline. A matching hash is
-not enough. The compiler also compares the relevant syntax and source text.
-
-Even with unchanged inputs, the compiler checks the machine code and writes
-the executable from memory. It never reads the old output or writes cache
-files.
-
-Keep file names, output and flags fixed. Use explicit files with optional
-`--nonfunc` or `--invariants`, not `--std`, `--manifest` or `--cache=DIR`.
-The step budget applies per request. There is no request limit. Send `(quit)`
-or close standard input to stop. On error, the process exits nonzero.
-
-## Test what the contract leaves open
-
-### Change one expression
-
-Mutation testing asks which changes the compiler, proofs or tests catch.
-For example, replacing `(> b 13)` with `(>= b 13)` still counts `red green`
-correctly but treats a carriage return as part of a word.
-`printf 'red\rgreen\n' | build/wc` prints `1 2 10`. The changed version prints
-`1 1 10`.
-
-```sh
-build/blade_rel mutate examples/wc.blade
-build/blade_rel mutate --all examples/wc.blade
-build/blade_rel mutate --index 11 examples/wc.blade
-```
-
-`mutate` lists possible changes in source order. Mutation numbers, file
-numbers, lines and columns start at one. `--all` adds byte edits. Ranges
-start at zero and exclude the end byte. `--index` prints only the changed
-module. Keep file order fixed. Change 11 alters the carriage return test.
-
-### Run a mutation campaign
-
-The [standalone runner](test/mutation/project.blade) tests changes to a
-single file. Only run it on trusted projects. It executes the original and
-each successfully built mutant with your permissions. This example uses
-the meter client as a test.
-
-```sh
-build/blade_rel build --std compiler/syntax/lex.blade compiler/syntax/parse.blade compiler/diagnostics/mutate.blade test/mutation/project.blade -o build/blade-mutate
-build/blade-mutate build/blade_rel examples/meter/meter.blade examples/meter/main.blade
-```
-
-Pass the compiler path, the file to mutate, a test with a `main` function
-and any additional source files. You can copy both binaries to another
-project. Run them from a writable directory. The runner checks that the
-original builds and passes, then stages each change in a private directory
-without editing the source. It emits one verdict per site in the order
-shown by `mutate --all`, then a summary.
-The meter client catches all changes in this example. If you see
-`(survived (mutation 2 ...))`, use `--index 2` on the same source file to
-inspect the change that passed the test.
-
-Tests should return zero for success and one for failure. An assertion
-failure also kills a mutant. The runner exits 0 if none survived, 1 if
-any survived and 2 on an error, including a failed baseline, unexpected
-test exit or child timeout (10 seconds). It does not compare printed
-output.
-
-Use [test.sh](test.sh) with `--mutations` for the compiler and standard
-library. A surviving change can reveal a missing test. For ByteRing and
-BTree, `--witness` searches for a short sequence that distinguishes a change
-from the original. Use `--replay` with the reported hex seed to repeat it.
-Finding no such sequence does not prove equivalence.
-
-### Shrink and replay a failure
-
-The [bit set example](test/property/model.blade) checks each operation and
-its effect on state against a model. On a mismatch,
-[check-model](std/testing/property.blade) removes actions and simplifies
-arguments. No single allowed deletion preserves the failure, but a shorter
-trace may exist. E142 reports the reduced trace and a hex seed. Rerun the
-program with that seed. Here seed 2 passes silently.
-
-```sh
-build/blade_rel build --nonfunc --std test/property/model.blade -o build/bits
+blade test --nonfunc --std test/property/model.blade --replay 2
+blade build --nonfunc --std test/property/model.blade -o build/bits
 build/bits --seed 2
 ```
 
-The [ordered collection tests](test/property/ordered.blade) compare sort
-and B-tree operations against simple models. Replay up to 64 bytes of input.
-Each byte supplies one sort key and one B-tree action. The low five bits
-give the key. A set high bit removes it. Otherwise the upper bits give the
-value to insert. Use `--hex -` for an empty input.
+Both pass silently. On a mismatch, [check-model](std/testing/property.blade)
+removes actions and simplifies arguments while preserving the failure. This
+is **shrinking**. The reduced example need not be the shortest possible one.
+The diagnostic reports the expected and actual results and a seed to replay.
+
+Some tests also accept the exact input. For example, the
+[ordered collection tests](test/property/ordered.blade) use each byte as a
+sort key and a B-tree operation. Replay these two bytes:
 
 ```sh
-build/blade_rel build --nonfunc --std test/property/ordered.blade -o build/ordered
+blade build --nonfunc --std test/property/ordered.blade -o build/ordered
 build/ordered --hex 7f5b
 ```
 
-Deterministic simulation testing (DST) uses a seed to reproduce event order,
-timing and faults. In the [replicated log](test/blade/simulation/dst_test.blade),
-seed 32 exposes an injected bug. A restart loses acknowledged data. The
-`--dst` tests reduce the failure from 38 turns to 8 and replay it.
+### Check that a test can fail
 
-## Measure proof coverage and size
+A **mutant** is a program with one intentional change. `blade test --mutant N`
+tests change number `N` without editing the source. To see a real failure,
+start with the original [UTF-8 decoder](std/encoding/utf8.blade). Then change
+a boundary comparison so the decoder accepts the first surrogate code point,
+which is invalid in UTF-8.
 
-Bootstrap the current sources before measuring them. The first command
-prints the report. The second checks it and prints only test counts.
+```sh
+blade test --nonfunc --std std/encoding/utf8.blade test/property/negative.blade --replay 7
+```
+
+The next two commands **should fail with exit status 1**. The first searches
+for a counterexample. The second replays the reported seed.
+
+```sh
+blade test --mutant 33 --nonfunc --std std/encoding/utf8.blade test/property/negative.blade
+blade test --mutant 33 --nonfunc --std std/encoding/utf8.blade test/property/negative.blade --replay 7
+```
+
+Look for `test_killed 33` and `E142`. The [property test](test/property/negative.blade)
+reduces the failure to three bytes, `237 160 128`. The model rejects them
+with width zero. The changed decoder consumes all three. A surviving mutant
+might expose a gap in the test or be equivalent on valid inputs.
+
+Keep important mistakes as permanent negative implementations. For example,
+the [negative cases](test/mutation/negative_models.cases) include this exact
+boundary error and a sort that misses the final element. They check that a
+test or proof still rejects each broken implementation.
+
+To find change numbers for your own code, list the sites in source order.
+Keep the files in the same order when testing. `--all` adds byte ranges and
+replacements. `--index` prints the changed module.
+
+```sh
+blade mutate examples/wc.blade
+blade mutate --all examples/wc.blade
+blade mutate --index 11 examples/wc.blade
+```
+
+Site 11 changes `(> b 13)` to `(>= b 13)`. An ordinary space still separates
+words. A carriage return no longer does. The word counter example below
+checks both cases.
+
+To test every site in one file, build the [campaign runner](test/mutation/project.blade).
+Pass the path of the compiler, the file to change and the test program.
+Only use trusted projects. Each runnable mutant executes with your permissions.
+
+```sh
+blade build --std compiler/syntax/lex.blade compiler/syntax/parse.blade compiler/diagnostics/mutate.blade test/mutation/project.blade -o build/blade-mutate
+blade-mutate build/blade examples/meter/meter.blade examples/meter/main.blade
+```
+
+The runner checks that the original passes before testing changes. The meter
+client catches all nine. Tests should return zero for success and one for
+failure. The runner doesn't compare printed output.
+
+## Command-line reference
+
+### Declare the inputs
+
+Blade takes explicit files. It doesn't search for a project in the current
+directory, discover tests by filename or fetch dependencies. This fits a
+build rule in Bazel. Declare the compiler, sources, any standard library
+files and the output. Keep inputs and outputs separate.
+
+- Pass one file per module, including imports. A native program must export
+  one `main` with no parameters and a `u64` result.
+- `--std` fills missing imports from the [standard library catalog](std/catalog)
+  under `std` relative to where you run the command. Use `--std-dir DIR` to
+  set the root explicitly. Catalog paths are relative to that root.
+- `--std=LinuxHost` adds a `main` for applications that export `app`.
+  `--std=Replay` supplies a replay handler, not a `main`.
+- There is no disk cache by default. `--cache=DIR` uses an existing
+  directory for module interfaces and proofs. It requires acyclic imports.
+
+### Choose a command
+
+| Command | Use it to |
+| --- | --- |
+| `blade fmt` | Print canonical source to standard output. Don't redirect over the input. |
+| `blade check` | Check syntax and purity without producing an executable. |
+| `blade audit` | List contracts, assumptions and, with `--status` or `--strict`, proof results. |
+| `blade build` | Write a checked native executable to the path following `-o`. |
+| `blade verify` | Repeat the machine-code checks on an existing native executable. |
+| `blade cost` | Check resource limits and report where each function spends its budget. |
+| `blade test` | Build, verify and run a program. Return its exit status. |
+| `blade bench` | Build and verify once, then time repeated runs with program output suppressed. |
+| `blade mutate` | List changes to try with `test --mutant`. |
+| `blade inspect` | Read a module or query a declaration. |
+
+```sh
+blade --help
+blade fmt examples/wc.blade
+blade check --std examples/wc.blade
+```
+
+For `test` and `bench`, put program arguments after `--`. Use `-o` to keep
+the executable. Otherwise Blade removes its temporary files. `bench` runs
+five trials by default and accepts `--trials` from 1 through 1,000.
+
+### Ask about a declaration
+
+`inspect` alone prints one record per module without resolving imports or
+proving anything. For queries, supply the module and declaration name and
+the files needed to resolve imports.
+
+```sh
+blade inspect examples/wc.blade
+blade inspect --describe App.app --std examples/wc.blade
+blade inspect --callers App.count --std examples/wc.blade
+blade inspect --effects App.app --std examples/wc.blade
+blade inspect --affected App.count --std=LinuxHost examples/wc.blade
+blade inspect --why-unproved App.app --std-dir std examples/wc.blade
+blade inspect --why-slow App.app --std=LinuxHost examples/wc.blade
+```
+
+- `--describe` shows a declaration with its contract or a constant's value.
+- `--callers` lists direct callers. Here `App.count-input` calls `App.count`.
+- `--effects` shows declared operations and reachable reads and writes.
+- `--affected` follows uses back to exports. Changing `App.count` affects
+  `App.app` and `LinuxHost.main`. Query a module to follow imports instead.
+- `--why-unproved` explains gaps in the evidence. Here `open-effect` means
+  the console has no handler. The command loads the standard library but
+  doesn't select `LinuxHost`.
+- `--why-slow` reports code size, stack peaks, loop information and other
+  static costs for a complete native program. It doesn't measure time.
+
+### Check several configurations or repeat a build
+
+A [manifest](test/property/bytering_variants.blade) can name several sets of
+inputs. Here the `primary` and `cursors` rows select different implementations
+of the same byte ring. Use `check` or `audit` with one row or all rows. For
+`--nonfunc`, choose a single x86-64 Linux release row.
+
+```sh
+blade audit --manifest test/property/bytering_variants.blade --row primary
+blade audit --manifest test/property/bytering_variants.blade --all-rows
+```
+
+For an editor or build worker, keep a compiler process open. Give `session`
+explicit files and a fixed output path. Send one request per line:
+
+```sh
+printf '(build)\n(build)\n(quit)\n' | blade session examples/meter/meter.blade examples/meter/main.blade -o build/counter
+```
+
+Expect `(ok rebuilt)` followed by `(ok unchanged)`. Blade can reuse work
+between requests. Even when nothing changes, it checks the machine code
+and writes the executable again.
+
+## Five examples to explore
+
+### 1. FizzBuzz: print a sequence
+
+Run [FizzBuzz](examples/fizzbuzz.blade) in one command. Compare the first
+15 lines with the `cond` in `app`. Numbers divisible by both three and five
+must reach the first branch.
+
+```sh
+blade test --nonfunc --std=LinuxHost examples/fizzbuzz.blade
+```
+
+### 2. Word counter: process a stream
+
+[wc](examples/wc.blade) reads in chunks and prints newline, word and byte
+counts. Both inputs should print `1 2 10`. The mutant from site 11 would
+print `1 1 10` for the second input.
+
+```sh
+blade build --nonfunc --std=LinuxHost examples/wc.blade -o build/wc
+printf 'red green\n' | build/wc
+printf 'red\rgreen\n' | build/wc
+blade verify build/wc
+```
+
+### 3. Meter: protect a record across modules
+
+Compare the [public operations](examples/meter/meter.blade) with the
+[client's assertions](examples/meter/main.blade). The initial count of
+zero has a proof. Check which promises about later updates still rely on
+tests.
+
+```sh
+blade audit --status --nonfunc examples/meter/meter.blade examples/meter/main.blade
+```
+
+### 4. Status board: swap the handler
+
+Build the Linux version of the [status board](examples/status_app) from
+the same page, session and driver as the replay. The last input is now
+`app.blade`. The resulting program reads HTTP requests from standard input
+through end of file and writes replies to standard output. It doesn't
+listen on a port.
+
+```sh
+blade build --nonfunc --std=LinuxHost examples/status_app/page.blade examples/status_app/status.blade examples/status_app/driver.blade examples/status_app/app.blade -o build/status
+blade verify build/status
+```
+
+Ask for the status before anyone posts a message. Expect `404 Not Found`.
+
+```sh
+printf 'GET /status HTTP/1.1\r\nHost: demo\r\n\r\n' | build/status
+```
+
+### 5. Unikernel: create a freestanding image
+
+The [image builder](examples/unikernel/image.blade) assembles a 24,576-byte
+boot image. Build and verify the [Linux tool](examples/unikernel/metal.blade)
+that emits and inspects it. The [check script](examples/unikernel/check.sh)
+checks the image and deliberately damaged copies without booting the guest.
+Verifying the tool isn't a proof of the guest or the hardware it assumes.
+
+```sh
+blade build --nonfunc examples/unikernel/image.blade examples/unikernel/metal.blade -o build/metal
+blade verify build/metal
+./examples/unikernel/check.sh build
+```
+
+## Bootstrap and trust boundaries
+
+### Reproducible builds
+
+The [bootstrap](bootstrap/) starts with two small machine-code seeds. They
+build a Lisp interpreter that runs the first compiler. That first stage
+ignores proofs and purity. The [fixed-point check](bootstrap/compiler/fixed.lisp)
+requires each final compiler, Dev and Release, to reproduce itself byte for
+byte. It doesn't require Dev and Release to be identical.
+
+Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 5,049 bytes.
+
+These are executable sizes, not the size of everything you must trust.
+Reproducibility can catch a compiler that changes its own output. It can't
+rule out a bug reproduced in every build. You still rely on the sources,
+the bootstrap tools, the checks themselves, the operating system and the
+processor.
+
+### Machine-code checks
+
+A normal x86-64 Linux build checks control flow, call targets and stack use
+against the limits in the executable. For functions marked `(ct)` it also
+checks for secret-dependent branches and addresses in supported instructions.
+It doesn't measure timing. A successful `verify` doesn't prove the executable
+implements the source or that the specification captures your intent.
+
+A translation certificate is a separate option for a supported subset of
+single-module programs. It requires explicit bounds and produces a different
+format that `verify` doesn't accept. The ARM64 and Wasm32 outputs don't get
+the native checks. Use `trace` only for diagnostics.
+
+```sh
+blade build --certificate=build/probe.btv test/blade/nonfunc/entry.blade -o build/probe
+blade trace --std=LinuxHost examples/wc.blade -o build/wc-trace
+```
+
+### Independent checks
+
+To inspect compiler sizes and proof coverage, run the report and its
+[controls](bench/report_driver.blade). Coverage counts proved clauses, not
+functions. The source totals include the compiler, so don't add the two
+rows together.
 
 ```sh
 ./bench/check_report.sh build
 ./bench/check_report.sh --check build
 ```
 
-The [report driver](bench/report_driver.blade) checks that Dev and Release
-each reproduce themselves byte for byte. With `--check` it also compares
-Dev and Release builds of the [reporter](bench/report.blade), independently
-recounts the rows and tests invalid inputs. Expect
-`report_rows=15 report_controls=16`.
+The repository also has [reference programs](test/reference/) and
+[independent instruction tests](test/isa_x86_64/). These use external tools
+such as Python or a C compiler to compare results with a separate
+implementation. Such comparisons can expose shared mistakes in Blade's own
+checks. They aren't proofs or dependencies of the bootstrap. The
+[native benchmarks](bench/run_native.sh) can also compare checked Blade
+programs with [C implementations](bench/ref_c/).
 
-### Read the audit rows
+## Repository map
 
-`audit=compiler` counts the compiler alone. `audit=src` includes that same
-compiler plus the standard library except [entry modules](std/entry/).
-Do not add the two rows together. Each ratio is proved clauses over total
-clauses, not a count of functions.
+| Directory | Start here |
+| --- | --- |
+| [bootstrap/](bootstrap/) | Machine-code seeds and the first compiler. |
+| [compiler/](compiler/) | The self-hosted compiler, command-line tools and verification code. |
+| [std/](std/) | Standard library modules for collections, I/O, encodings and tests. |
+| [examples/](examples/) | The five programs above. |
+| [bench/](bench/) | Performance workloads, size reports and measurement tools. |
+| [test/](test/) | Language tests, property tests, negative cases and the test runner. |
 
-- `export_clauses` combines `export_ensures`, `export_requires` and `export_inv`
-  (struct invariants). Clauses under `open` count as unproved.
-- `clauses` adds `private` and `loops`. Each loop invariant counts once in
-  `loops`, even in a private function.
-
-These counts come from `audit --status`, not `--strict`. They exclude
-uninstantiated templates and resource bounds. The separate `unproved_bounds`
-count reflects that this audit did not check resources. Use `--nonfunc` on
-a complete program to check its bounds.
-
-### Read the size rows
-
-The first row lists executable sizes in bytes. `seed_bytes` counts only
-`hex0` and `asm0`. Compare `blade1_bytes` (Dev) and `blade_rel_bytes` (Release)
-with the corresponding `profile` rows. Each `total_bytes` includes 120 bytes
-of ELF headers, `code_bytes` and `trailer_bytes`. The five `tier` rows below
-each profile rank functions by size, including inline data. `max_declared_stack`
-is the largest declaration, not a measured stack peak.
-
-## Measure performance
-
-Run `bench/scoreboard.sh --paired --samples 3` for a cold bootstrap, compiler
-timings and [native workloads](bench/blade/checksums.txt). The paired run
-needs GCC and `taskset`. Allow 800 MB for the dot product input.
-
-- `bootstrap` times one build from the seeds. The self-compilation and
-  verification rows show medians of three runs. The word counter row
-  averages 16 checked builds per sample, including process startup.
-- For each workload the runner rotates raw Release (no final audit),
-  checked Blade (`blade build`) and GCC (`-O3`) on one CPU. Compare `native`
-  with `native_build` to distinguish raw from checked output. A refused
-  build gets no timing.
-
-To compare just checked Blade and GCC with the compiler you built, run
-`bench/run_native.sh --checked --compare-c --trials 3`. Both commands check
-workload checksums. Each trial times five samples after a warmup. The
-reported time is the median of the trial medians. Speedup is GCC time
-divided by Blade time, so a value above one favors Blade. Use `--cpu ID` to
-select the same CPU across runs.
-
-Run `test/blade/dst.sh` to check the replicated log and measure simulation
-steps per second. It reports the median of seven runs after a warmup.
-
-## Repository guide
-
-- [grammar/](grammar/blade.ebnf) defines the syntax. [compiler/](compiler/) contains
-  the self-hosted compiler and [std/](std/) contains the standard library.
-- The [test runner](test/runner/) checks [sample programs](test/blade/),
-  [proof replay](test/proof/) and [diagnostics](test/runner/diagnostics.cases).
-
-[bootstrap.sh](bootstrap.sh) builds the compiler from [bootstrap/](bootstrap/). The first pass ignores proofs and purity.
-The [fixed-point check](bootstrap/compiler/fixed.lisp) compares each compiler with its own
-rebuild, not Dev with Release. Matching bytes establish reproducibility for
-these builds, not compiler correctness. The sizes below count executable
-bytes, not everything you must trust.
-
-Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 5,049 bytes.
-
-[check.sh](check.sh) checks formatting, imports, seed sizes and agreement
-between Dev and Release audits. Run [test.sh](test.sh) with `--full` for
-the full suite. It rebuilds from the seeds and needs standard shell utilities
-and `/proc`. Expect diagnostics from deliberate failures and a final `PASS`.
+See the [grammar](grammar/blade.ebnf) for the syntax and [check.sh](check.sh)
+for repository checks. Run `./test.sh --cli` to check the [commands](test/runner/readme.commands)
+and compile and run the [nine language tour snippets together](test/runner/readme.template).
+The [test script](test.sh) rebuilds from the seeds. Expect diagnostics from
+intentional failures and a final `PASS`.
