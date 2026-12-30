@@ -1,9 +1,9 @@
 (module LibraryCases
   (export proving library Source source spelling filename compile-mode check-sources
-    build-image reject lower edit-source no-capabilities empty-heap metric calls
-    function-id verify-both compact-cut replace-function-body verify-witness audit-pair
-    Boundary BoundaryTiers exercise-boundary exercise-client exercise-import AuditTotals
-    AuditKeys UnprovedExports check-view add-summary)
+    build-image reject lower lower-stack edit-source no-capabilities empty-heap metric
+    calls function-id verify-both compact-cut replace-function-body verify-witness
+    audit-pair Boundary BoundaryTiers exercise-boundary exercise-client exercise-import
+    AuditTotals AuditKeys UnprovedExports check-view add-summary)
   (import Process NativeTest Lex Parse Io Fixtures RunnerTree Workspace)
 
   (struct Suite
@@ -335,6 +335,27 @@
         (path session "@/short.blade")
         (replace-bytes data node.start node.size value))))
 
+  (fn fallback-peak ((src Source) (id u64)) u64
+    (uses (read src))
+    (bounds (stack 8192) (steps 36028797018963968))
+
+    (let name (spelling src (+ id 1)))
+    (when (and (same name "frame-step") (same (spelling src 1) "Frames")) (return 160))
+    (when (and (same name "failed") (same (spelling src 1) "Reactor")) (return 248))
+    (return 0))
+
+  (fn lower-stack ((session (ref Launch)) (src Source) (id u64) (command (slice u8)))
+    unit
+    (uses linux (write session) (read src command))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+
+    (let peak (fallback-peak src id))
+    (when (== peak 0) (return (lower session src id "stack")))
+    (edit-budget session src id "stack" peak)
+    (build-image session command "@/at-peak")
+    (verify-both session "@/at-peak" 0)
+    (return (edit-budget session src id "stack" (- peak 1))))
+
   (fn compact-cut
     ((session (ref Launch))
       (rows (slice u8))
@@ -396,10 +417,11 @@
       (set! plan.step-cuts (+ plan.step-cuts 1)))
 
     (when (or (same plan.name "uri") (same plan.name "checksum")) (return unit))
-    (lower session src id "stack")
+    (let fallback (!= (fallback-peak src id) 0))
     (let ct (same plan.name "ct-ceilings"))
     (let before plan.stacks)
     (set! tiers.data (select ct "dev release" plan.tiers))
+    (when fallback (set! tiers.data "dev release build"))
     (when (same plan.lib "std/crypto/sha256.blade")
       (set! tiers.data "dev release release-host"))
     (while (> (len tiers.data) 0)
@@ -410,9 +432,15 @@
         (args
           (args (compile-mode (select host "release" tier)) flags)
           (select host (args files "std/system/host.blade") files)))
+      (if (and fallback (not (same tier "release")))
+        (body
+          (lower-stack session src id command))
+        (body
+          (lower session src id "stack")))
       (if (same tier "build")
         (body
-          (when (!= (len plan.peaks) 0) (compact-cut session plan.peaks src id command))
+          (when (and (not fallback) (!= (len plan.peaks) 0))
+            (compact-cut session plan.peaks src id command))
           (reject session command 8 "CFG peak requires")
           (set! plan.stacks (+ plan.stacks 1)))
         (body
