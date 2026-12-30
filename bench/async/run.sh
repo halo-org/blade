@@ -9,11 +9,13 @@ tool=async cpu=${CPU:-auto} trials=7
 usage() {
     echo 'Usage: bench/async/run.sh [--check | --trials N]'
     echo 'Check both workloads once, or run 1..101 trials (default 7) after warmup.'
-    echo 'First check 259 schedules and replay the two-event shared-frame witness.'
+    echo 'Check full task lifetimes, 259 schedules and a two-event bug replay.'
     echo 'Timings include setup and checksum, not output. CPU defaults to auto.'
     echo 'One pipeline op resumes one of 128 tasks. One echo op round-trips'
     echo 'a 16-byte frame over one of 32 nonblocking Unix socketpairs.'
-    echo 'Compare epoll (gcc, manual) with 32-wide io_uring echo batches.'
+    echo 'Compare GCC, a manual state machine and compiler-generated effects.'
+    echo 'The io_uring row batches 32 echoes using the manual state machine.'
+    echo 'Blade step charges bound complete loops even when a handler escapes.'
     echo 'The verified ring model always runs. A denied or unavailable setup'
     echo 'skips only the live row. Setup maps two 4 KiB shared ring pages.'
     echo 'Code bytes: Blade code with inline data, GCC executable LOAD segment'
@@ -52,11 +54,33 @@ build_engine() {
         die "$engine: expected exact bounds"
     fi
 }
-engines=manual
+
+# Generated handler operations inherit their enclosing stack cap. Infer the
+# two resume functions instead and check their exact costs here, so that the
+# spare-budget check above still covers every declared bound.
+check_resume() {
+    cost=$(grep -F "(cost AsyncTasks.resume-$1 " "$d/cost") || die "missing $1 cost"
+    case $cost in
+        *"(peak $2)"*"(charged 0) (inferred 0)"*"(charged $3) (inferred $3)"*) ;;
+        *) die "$engine $1: unexpected cost: $cost" ;;
+    esac
+    echo "$engine resume-$1 stack=$2 heap=0 steps=$3" >>"$d/budgets"
+}
+
+# Every 128 turns each slot advances 64 times: 65536 resumes per task,
+# or 21845 lookup/publish/send triples and one final lookup. The echo
+# task likewise returns its last reply after 1023 receive/send pairs.
+engines='manual effects'
+echo 'dst schedules=259 checksum=0x63ad2121b1a227f9 shared-frame seed=1 events=320->2 replay=5,9' >"$d/expected"
 for engine in $engines; do
     build_engine dst "$engine-dst"
     "$d/$engine-dst" >"$d/dst"
+    cmp "$d/dst" "$d/expected" || die "$engine: schedule or replay mismatch"
     build_engine driver "$engine"
+    case $engine in
+        manual) check_resume request 32 49; check_resume echo 24 26 ;;
+        effects) check_resume request 120 961318; check_resume echo 120 36959 ;;
+    esac
 done
 
 # Syscall 425 is outside the resource checker's syscall set. Check the same
@@ -111,7 +135,7 @@ while [ "$trial" -le "$trials" ]; do
     set -- "$@" "$1"; shift
     trial=$((trial + 1))
 done
-cat "$d/dst" >"$d/result"
+cat "$d/dst" "$d/budgets" >"$d/result"
 echo "checksums pipeline=0x$pipeline_hash echo=0x$echo_hash ($engines gcc)" >>"$d/result"
 echo "ring_model=passed io_uring=$ring" >>"$d/result"
 if [ "$trials" -eq 0 ]; then cat "$d/result"; exit 0; fi
