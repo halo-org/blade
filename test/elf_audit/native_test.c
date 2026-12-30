@@ -1358,6 +1358,69 @@ static void high_page(const char *path) {
     control(NULL);
 }
 
+/* Relocate the native entry into the page immediately after a data
+   mapping. The file is split at a header boundary; the data load fills
+   the rest of its page with zeros. Even an unmapped gap before RX bytes
+   cannot separate the two mappings if their pages overlap. */
+static unsigned adjacent_rejected;
+static void adjacent_loads(const char *path) {
+    static const unsigned cuts[] = {7,15,16,23,24,31,32,39,40,47,48,63,64,67,68,71,72,
+                                    79,80,87,88,95,96,103,104,111,112,119,120};
+    size_t n = image.length, ph = (n+7)&~(size_t)7, length = ph+112;
+    uint8_t original[64];
+    check(length <= MAX_FILE,path);
+    memcpy(original,file,sizeof original);
+    memset(file+n,0,length-n);
+    put_field(24,0x401078,8);
+    put_field(32,ph,8);
+    put_field(56,2,2);
+    unsigned before = adjacent_rejected;
+    for (unsigned swap = 0; swap < 2; ++swap)
+    for (unsigned i = 0; i < sizeof cuts/sizeof *cuts; ++i) {
+        size_t cut = cuts[i], data = ph+56*swap, code = ph+56*(1-swap);
+        load_header(data,0,cut,0x400000);
+        put_field(data+4,6,4);
+        put_field(data+40,4096,8);
+        load_header(code,cut,n,0x401000);
+        put_field(code+48,4096,8);
+        check(parse(&image,file,length) && image.count == 1,path);
+        const Segment *s = segment(&image,image.entry);
+        check(s && s->off == cut && s->size == n-cut && s->off+image.entry-s->va == 120,path);
+        check(!segment(&image,s->va-1) && !segment(&image,s->va+s->size),path);
+        Native out;
+        check(!audit_native(&image,&out) && !out.pc,path);
+        check(!parse(&image,file,length-1),path); /* incomplete program header */
+        put_field(24,0x400078,8); /* old entry is in non-executable data */
+        check(!parse(&image,file,length),path);
+        put_field(24,0x401000+cut-1,8);
+        check(!parse(&image,file,length),path);
+        put_field(24,0x401078,8);
+        for (unsigned flags = 4; flags <= 7; flags += 3) {
+            put_field(code+4,flags,4);
+            check(!parse(&image,file,length),path);
+        }
+        put_field(code+4,5,4);
+        put_field(code+48,8192,8); /* odd page bias */
+        check(!parse(&image,file,length),path);
+        put_field(code+48,4096,8);
+        put_field(data+4,5,4); /* RX zero fill */
+        check(!parse(&image,file,length),path);
+        put_field(data+4,6,4);
+        /* One byte into the next page, touching RX, then overlapping it. */
+        const size_t extents[] = {4097,4096+cut,4097+cut};
+        for (unsigned j = 0; j < 3; ++j) {
+            put_field(data+40,extents[j],8);
+            check(!parse(&image,file,length),path);
+        }
+        adjacent_rejected += 11;
+    }
+    check(adjacent_rejected-before == 2*11*(sizeof cuts/sizeof *cuts),path);
+    rejected += adjacent_rejected-before;
+    memcpy(file,original,sizeof original);
+    check(parse(&image,file,n),path);
+    control(NULL);
+}
+
 int main(int argc, char **argv) {
     check(argc >= 44,"expected directory or -, compilers, examples, CT cases and benchmarks");
     if (strcmp(argv[1],"-")) directory = argv[1];
@@ -1382,6 +1445,7 @@ int main(int argc, char **argv) {
         relocation_pairs(argv[i],table);
         split_loads(argv[i]);
         high_page(argv[i]);
+        adjacent_loads(argv[i]);
         profile_contracts(argv[i],table,&out,i <= 3);
         if (i == 2) compiler(table);
         if (i == 4) compact(table,out.peak);
@@ -1414,7 +1478,9 @@ int main(int argc, char **argv) {
     check(rebased == 6*11*4*images,"rebased load coverage");
     check(rel_pairs == 56*images && section_tails == 65*images,"relative and section fields");
     check(section_starts == 48*images,"startup sections");
-    check(rejected >= 245000,"native rejection total");
+    check(adjacent_rejected == 29*2*11*images,"adjacent load coverage");
+    check(rejected >= 285000,"native rejection total");
+    printf("adjacent_rejected=%u%c",adjacent_rejected,10);
     printf("high_page_rejected=%u%c",high_rejected,10);
     printf("split_loads=%u startup_sections=%u%c",split_rejected,section_starts,10);
     printf("rebased_loads=%u relocation_pairs=%u section_tails=%u%c",
