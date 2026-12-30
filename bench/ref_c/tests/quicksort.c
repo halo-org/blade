@@ -501,5 +501,27 @@ int main(int argc, char **argv) {
         }
         compare_range(29);
     }
+    /* Offset an even window by two keys. Force the outer and quarter
+       samples to choose pivots just below and above the sign bit.
+       Each reflected pair ties one pivot or spans a whole low word. */
+    for (unsigned word = 0; word < 177147; ++word) {
+        uint64_t *a = data + 2;
+        data[0] = data[34] = UINT64_MAX;
+        data[1] = data[35] = 0;
+        a[0] = a[31] = a[15] = split - 1;
+        a[8] = a[24] = split + 1;
+        a[7] = a[16] = a[23] = split;
+        a[14] = UINT64_MAX;
+        a[17] = 0;
+        unsigned digits = word;
+        for (unsigned j = 1; j <= 13; ++j) {
+            if (j == 7 || j == 8) continue;
+            unsigned side = digits % 3;
+            a[j] = side == 0 ? split - 1 : side == 1 ? split - j - 2 : split + carry + j;
+            a[31 - j] = side == 0 ? split + j + 2 : side == 1 ? split + 1 : split - carry - j;
+            digits /= 3;
+        }
+        compare_window(2, 32, 36);
+    }
     finish_cases();
 }

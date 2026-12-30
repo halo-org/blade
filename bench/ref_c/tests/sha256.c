@@ -356,5 +356,14 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 1536; n < 1664; ++n) message(input + offset, n);
+    /* Three-byte samples cross successive block boundaries in different
+       positions. Sweep both partial and complete samples at either end. */
+    for (unsigned i = 0; i < 619; ++i) {
+        input[3 * i] = (uint8_t)(i >> 8);
+        input[3 * i + 1] = (uint8_t)i;
+        input[3 * i + 2] = (uint8_t)(255 - i);
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 1664; n < 1792; ++n) message(input + offset, n);
     finish_cases();
 }

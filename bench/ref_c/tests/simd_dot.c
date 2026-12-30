@@ -457,5 +457,16 @@ int main(int argc, char **argv) {
             exercise(sign * (odd ? 4.0f : 8.0f));
         }
     }
+    /* Step back below 2^24 where the spacing is one, landing exactly
+       between adjacent integers. Reduce the rounded value against the
+       original in the following lane to expose the tie direction. */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int odd = 0; odd < 2; ++odd) {
+            a[7] = sign * (0x1p24f - odd);
+            a[middle + 7] = -sign * 2.5f;
+            a[count - lanes + 8] = -a[7];
+            exercise(-sign * (odd ? 3.0f : 2.0f));
+        }
+    }
     finish_cases();
 }
