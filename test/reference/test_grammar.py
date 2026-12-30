@@ -1674,6 +1674,30 @@ def handler_tail_forms():
     yield from continuations(sites, layers, leaves)
 
 
+def destructuring_forms():
+    # After the initializer closes, a destructuring LET cannot take
+    # another value. Resume the item list, not a nested binding or
+    # the argument list of an initializer with a soft head.
+    sites = tuple(function(site) for site in (
+        'FOCUS (return n)', '(when ok FOCUS (visit n)) n',
+        '(for i 0 n (invariant (<= i n)) FOCUS (advance i)) n', '(while ready FOCUS (step)) n',
+        '(match x (case A FOCUS n) (case B other))',
+        '(match x (case (Pair a b) FOCUS (return a)))',
+        '(if ready (body FOCUS n) other)', '(if ready n (body FOCUS other))',
+        '(cond (on done (body FOCUS n)) none)', '(cond (on done n) (body FOCUS x))',
+        '(apply (fn (v) (body FOCUS v)) n)', '(return (body FOCUS n))',
+        '(handle job (with E (op act () T FOCUS n) (op next () T x)))',
+        '(handle job (with E (state s) (op act () T FOCUS (escape n))))',
+        '(set! dest (body FOCUS n)) n', '(assert (body FOCUS ready)) n'))
+    layers = ('(when ready FOCUS)', '(for i 0 n FOCUS)',
+              '(when flag FOCUS n)', '(while active FOCUS)')
+    leaves = tuple(f'(let {pattern} {value}~)'
+                   for pattern in ('(Pair x (mut y))', '((mut x) y)',
+                                   '(Node (Pair a b) tail)', '((Left a) (Right (mut b)))')
+                   for value in ('(take source (len source))', '(if test (next n) backup)'))
+    yield from continuations(sites, layers, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1700,7 +1724,7 @@ def recovery_boundaries(cli, grammars):
                                      resource_limit_forms(), layout_header_forms(),
                                      step_limit_forms(), reference_head_forms(),
                                      typed_value_forms(), contracted_lambda_forms(),
-                                     handler_tail_forms()):
+                                     handler_tail_forms(), destructuring_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1760,7 +1784,7 @@ def recovery_boundaries(cli, grammars):
                         + 256 + 384 + 256 + 320 + 640 + 512 + 512
                         + 512 + 560 + 512 + 512 + 512 + 512 + 512 + 512
                         + 512 + 576 + 512 + 512 + 512 + 512 + 512 + 512
-                        + 512 + 512 + 1024 + 512 + 512 + 1024 + 1024 + 1024 + 1024)
+                        + 512 + 512 + 1024 + 512 + 512 + 1024 + 1024 + 1024 + 1024 + 1024)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
