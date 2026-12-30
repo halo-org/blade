@@ -2299,6 +2299,73 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     assert.deepEqual([ready - beforeBias, biasEarly, biasLate], [3840, 224, 32]);
     console.log(JSON.stringify({bias_returns: ready - beforeBias, bias_early: biasEarly,
         bias_after: biasLate}));
+
+    // Complex arguments still arrive in parameter order. Check both the
+    // standalone helper and a discarded word following a live word. Only
+    // total arithmetic may move across the discarded read.
+    const beforePairs = ready;
+    let shortPairs = 0;
+    for (const [name, op, apply] of [
+        ['add', '+', (a, b) => a + b], ['sub', '-', (a, b) => a - b],
+        ['mul', '*', Math.imul], ['xor', '^', (a, b) => a ^ b],
+        ['shl', '<<', (a, b) => a << b], ['shr', '>>', (a, b) => a >>> b],
+    ]) {
+        exerciseTail('args-' + name, 78,
+            `(let v (combine (^ n 3) (& (+ n 11) 31)))
+    (set! (at dst 0) 8)
+    (return (- (at src 0) v))`, (word, n, d, dest) => {
+                wire(8).copy(dest);
+                return word - apply(n ^ 3, (n + 11) & 31);
+            }, `(fn combine ((a u32) (b u32)) u32
+    (uses)
+    (bounds (stack 64) (steps 64))
+    (return (${op} a b)))`);
+
+        const {run, heap} = exerciseTail('pair-' + name, 81,
+            `(let v (${op} (at src 0) (& (+ n 5) 31)))
+    (let y (^ v 29))
+    (let ignored (at src 1))
+    (set! (at dst 0) (- y v))
+    (return (^ v y))`, (word, n, d, dest) => {
+                const v = apply(word, (n + 5) & 31) >>> 0, y = v ^ 29;
+                wire(y - v).copy(dest);
+                return v ^ y;
+            });
+        const before = Buffer.from(heap);
+        for (let short = 1; short <= 7; ++short) {
+            assert.throws(() => run(heap.length - short, 7, 5), /memory access out of bounds/);
+            ++shortPairs;
+            assert.deepEqual(heap, before);
+        }
+    }
+
+    // An intervening arithmetic trap wins over the second memory fault.
+    // The late arithmetic uses a fresh read after both stores.
+    let pairEarly = 0, pairLate = 0;
+    for (const first of ['/', '%']) for (const last of ['/', '%']) {
+        const suffix = (first === '/' ? 'div' : 'rem') + (last === '/' ? '-div' : '-rem');
+        const {run, heap} = exerciseTail('order-' + suffix, 103,
+            `(let v (${first} (at src 0) n))
+    (let ignored (at src 1))
+    (for i 0 2 (set! (at dst i) (+ v (u32 i))))
+    (return (${last} v (at src 1)))`, (word, n, d, dest) => {
+                if (!n) { ++pairEarly; return null; }
+                const v = first === '/' ? Math.floor(word / n) : word % n;
+                wire(v, v + 1).copy(dest);
+                if (!d) { ++pairLate; return null; }
+                return last === '/' ? Math.floor(v / d) : v % d;
+            });
+        const short = heap.length - 4;
+        const before = Buffer.from(heap);
+        assert.throws(() => run(short, 0, 7), first === '/' ? /divide by zero/ : /remainder by zero/);
+        assert.deepEqual(heap, before);
+        assert.throws(() => run(short, 1, 7), /memory access out of bounds/);
+        shortPairs += 2;
+        assert.deepEqual(heap, before);
+    }
+    assert.deepEqual([ready - beforePairs, pairEarly, pairLate, shortPairs], [3744, 256, 96, 50]);
+    console.log(JSON.stringify({pair_returns: ready - beforePairs, pair_early: pairEarly,
+        pair_after: pairLate, pair_short: shortPairs}));
 }
 
 // Use checked slices to force the same out-of-range access on all three
@@ -2620,4 +2687,97 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     }
     assert.deepEqual([completed, trapped], [189, 3]);
     console.log(JSON.stringify({width_returns: completed, width_early: trapped, width_short: 24}));
+}
+
+// Two checked reads around a store loop must stay distinct. Probe the
+// last valid index of each view and one past it on all three backends.
+{
+    const prior = windowCases, traps = windowTraps;
+    const name = 'pair-bounds';
+    const file = join(dir, name + '.blade');
+    writeFileSync(file, `(module ReturnedWindows
+  (export run)
+  (import)
+  (checked-slices)
+  (fn run ((src (slice u32)) (dst (mut-slice u32))) u32
+    (uses (read src) (write dst))
+    (bounds (stack 1024) (steps 8192))
+    (let j (at src 1))
+    (let k (at src 2))
+    (let v (- (at src 0) (at (window src 4 16) j)))
+    (for i 0 2 (set! (at dst (+ k (u32 i))) (+ v (u32 i))))
+    (let ignored (at (window src 4 16) (+ j 1)))
+    (return v)))`);
+    const exe = join(dir, name + '-x64');
+    emit(compiler, ['build', '--nonfunc', file, fixture('native/returned_windows_main.blade')], exe);
+    execFileSync(compiler, ['verify', exe]);
+    const probe = probeWindows(name, 347, exe, file);
+    execFileSync(validator, [join(dir, name + '.wasm')]);
+    const indices = [0, 1, 14, 15, 16, 0xffffffff];
+    for (const word of edges) for (const j of indices) for (const k of indices) {
+        const input = wire(word, j, k, 0, ...lanes), output = Buffer.alloc(64);
+        let answer;
+        if (j < 16 && k < 16) {
+            const v = (word - lanes[j]) >>> 0;
+            wire(v, v + 1).copy(output, k * 4);
+            if (j < 15 && k < 15) answer = v;
+        }
+        probe(input, 20, 16, output, answer);
+    }
+    assert.deepEqual([windowCases - prior, windowTraps - traps], [72, 216]);
+    console.log(JSON.stringify({pair_bounds_returns: 72, pair_bounds_faults: 216}));
+}
+
+// A low-bit difference may drop the byte mask, but a later use of v
+// needs the full value. The word cases straddle a two-byte memarg.
+{
+    let pairs = 0, faults = 0;
+    for (const [tag, byte, offset, mask, limit] of [
+        ['short', true, 4, 63, 74], ['long', true, 4, 64, 86],
+        ['live', true, 4, 31, 78], ['last', false, 123, 7, 75],
+        ['next', false, 124, 7, 81],
+    ]) {
+        const live = tag === 'live', width = byte ? 4 : 8;
+        const name = 'delta-' + tag, file = join(dir, name + '.blade');
+        writeFileSync(file, `(module Delta
+  (export run)
+  (import)
+  (linear-memory)
+  (fn run ((p u32) (n u32) (out u32)) u32
+    (uses)
+    (bounds (stack 1024) (steps 8192))
+    (let v (+ (${byte ? 'load8' : 'load32'} p ${offset}) n))
+    (let y (^ v ${mask}))
+    (let ignored (load32 p ${offset + width - 4}))
+    (store32 out 0 (- y v))
+    (return ${live ? 'v' : '(^ v y)'})))`);
+        const {host, bytes, run, memory} = portable(file, name, false, true);
+        execFileSync(validator, [join(dir, name + '.wasm')]);
+        assert(bytes <= limit, name + ': load difference grew');
+        const heap = Buffer.from(memory.buffer);
+        for (const word of edges) for (const n of edges) {
+            const v = ((byte ? word & 255 : word) + n) >>> 0;
+            const output = wire((v ^ mask) - v), result = live ? v : mask;
+            const input = Buffer.alloc(offset + width, 0xa5);
+            input.writeUInt32LE(word, offset);
+            compare(host, Buffer.concat([wire(7, n, 201, input.length, 201, 4), input]),
+                Buffer.concat([wire(result), output]));
+            heap.fill(0);
+            input.copy(heap, 7);
+            const after = Buffer.from(heap);
+            output.copy(after, 201);
+            assert.equal(run(7, n, 201) >>> 0, result);
+            assert.deepEqual(heap, after);
+            ++pairs;
+        }
+        const before = Buffer.from(heap);
+        for (let remaining = 0; remaining < width; ++remaining) {
+            const p = heap.length - offset - remaining;
+            assert.throws(() => run(p, 31, 201), /memory access out of bounds/);
+            assert.deepEqual(heap, before);
+            ++faults;
+        }
+    }
+    assert.deepEqual([pairs, faults], [320, 28]);
+    console.log(JSON.stringify({delta_returns: pairs, delta_short: faults}));
 }
