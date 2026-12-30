@@ -961,6 +961,156 @@ for (const args of [[131067, 6, 65528], [131073, 0, 65528], [-1, 1, 65528],
 }
 assert.equal(runs - ledgerStart, 400921);
 
+// Each stage adds one stroke *outside* the preceding handler. Escapes
+// drop that handler's whole partial score but keep any marks already made.
+// Only the two escapes from the base handler roll the ribbon back.
+const ribbonModule = instantiate(load('ribbon'));
+const spool = new Uint8Array(ribbonModule.memory.buffer);
+const ribbonState = new DataView(spool.buffer);
+const ribbonExits = new Set();
+function printSheet(seed = 0, a = 0, b = 0, c = 0, d = 0, e = 0, f = 0) {
+    let pos = seed, marks = 0, trace = 0;
+    const base = {
+        feed(delta) {
+            pos = (pos + delta) & 255;
+            trace = (3 * trace + delta + 1) & 255;
+            if (delta === 15) throw 455;
+            return pos;
+        },
+        ink(color) {
+            marks = (marks ^ (pos + color)) & 255;
+            trace = ((5 * trace) ^ color ^ 128) & 255;
+            if (color === 15) throw 456;
+            return marks;
+        }
+    };
+    const coat = {
+        feed: delta => base.feed(delta ^ 1),
+        ink(color) {
+            if (color === 8) throw 36;
+            return base.ink(color);
+        }
+    };
+    const guard = {
+        feed(delta) {
+            if (delta === 9) {
+                coat.ink(5);
+                throw 35;
+            }
+            return coat.feed(delta);
+        },
+        ink: coat.ink
+    };
+    const press = {
+        feed: guard.feed,
+        ink(color) {
+            const value = guard.ink(color ^ 2);
+            if (color === 3) throw 34;
+            return value;
+        }
+    };
+    const reverse = {
+        feed(delta) {
+            const value = press.feed(delta ^ 4);
+            if (delta === 2) throw 33;
+            return value;
+        },
+        ink: press.ink
+    };
+    const mask = {
+        feed: reverse.feed,
+        ink(color) {
+            if (color === 7) {
+                reverse.feed(3);
+                throw 32;
+            }
+            return reverse.ink(color);
+        }
+    };
+    const notch = {
+        feed(delta) {
+            if (!delta) throw 31;
+            return mask.feed(delta);
+        },
+        ink: color => mask.ink(color) ^ mask.feed(1)
+    };
+    const stages = [notch, mask, reverse, press, guard, coat, base];
+    const bytes = [a, b, c, d, e, f, a ^ c ^ f];
+    const weights = [0, 3, 5, 7, 11, 13, 17];
+    function score(i) {
+        let prior = 0;
+        if (i) {
+            try {
+                prior = score(i - 1);
+            } catch (code) {
+                if (code !== 30 + i) throw code;
+                ribbonExits.add(code);
+                prior = code;
+            }
+        }
+        const place = stages[i].feed(bytes[i] & 15);
+        const tint = stages[i].ink(bytes[i] >>> 4);
+        return (prior * weights[i] + place + 9 * tint) & 255;
+    }
+    try {
+        return [score(6), pos, marks, trace];
+    } catch (code) {
+        if (code !== 455 && code !== 456) throw code;
+        ribbonExits.add(code);
+        return [code & 255, seed, 0, 0];
+    }
+}
+function checkRibbon(src, bytes, dst) {
+    spool.set(bytes, src);
+    spool.fill(0xc3, dst, dst + 12);
+    const left = spool[dst - 1], right = spool[dst + 12];
+    const result = ribbonModule.run(src, bytes.length, dst);
+    const fields = [0, 4, 8].map(k => ribbonState.getUint32(dst + k, true));
+    assert.deepEqual([result, ...fields], printSheet(...bytes));
+    assert.equal(spool[dst - 1], left);
+    assert.equal(spool[dst + 12], right);
+    assert.deepEqual([...spool.subarray(src, src + bytes.length)], bytes);
+    ++runs;
+}
+spool.fill(0x5a);
+const ribbonStart = runs;
+const ribbonStops = [0, 1, 2, 10, 13, 14, 49, 113, 129, 161, 209, 241, 254, 255,
+                     0, 1, 2, 9, 10, 13, 48, 112, 128, 160, 208, 240, 254, 255];
+for (let x = 0; x < 256; ++x) {
+    const peer = (29 * x + 17) & 255;
+    for (const [j, fixed] of ribbonStops.entries()) {
+        const pair = j < 14 ? [fixed, x] : [x, fixed];
+        checkRibbon(65548, [9 * j, ...pair, peer, x ^ 37, peer ^ 71, x ^ 149], 65528);
+    }
+    for (let n = 1; n < 7; ++n) {
+        const prefix = [x, peer, peer ^ 61, x ^ 7, peer ^ 83, x ^ 23].slice(0, n);
+        checkRibbon(spool.length - n, prefix, 65528);
+    }
+    for (let y = 0; y < 256; ++y) {
+        // Vary all adjacent pairs and the two ends of the closing stroke.
+        checkRibbon(65548, [x, y, 1, 3, 4, 5, 6], 65535 - x % 11);
+        checkRibbon(65529, [255, x, y, 3, 4, 5, 6], spool.length - 12);
+        checkRibbon(65533, [0, 1, x, y, 4, 5, 6], 65540);
+        checkRibbon(spool.length - 7, [37, 1, 1, x, y, 5, 6], 65534);
+        checkRibbon(32768, [73, 1, 1, 3, x, y, 6], 65527);
+        checkRibbon(65528, [18, 1, 1, 3, 4, x, y], 65535);
+        checkRibbon(65537, [254, x, 1, 3, 4, 5, y], 65525);
+    }
+}
+checkRibbon(spool.length, [], 65528);
+assert.equal(runs - ribbonStart, 7 * 65536 + 8705);
+assert.deepEqual(ribbonExits, new Set([31, 32, 33, 34, 35, 36, 455, 456]));
+for (const args of [[131066, 7, 65528], [131073, 0, 65528], [-1, 1, 65528],
+                    [32768, -1, 65528], [32768, 7, -12], [32768, 0, 131061],
+                    [131072, 0, -1], [65534, 65539, 65520]]) {
+    unchangedOnTrap(ribbonModule, ...args);
+    // Roll back from both operations on the last stroke, then complete.
+    checkRibbon(65548, [37, 3, 1, 1, 1, 1, 13], 65528);
+    checkRibbon(65548, [37, 3, 1, 1, 1, 1, 242], 65528);
+    checkRibbon(65548, [37, 3, 1, 1, 1, 1, 4], 65528);
+}
+assert.equal(runs - ribbonStart, 467481);
+
 const raw = new Uint8Array(linear.memory.buffer);
 for (const address of [0, 65534, raw.length - 5]) {
     raw.fill(0x5a);
