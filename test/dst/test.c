@@ -2729,6 +2729,81 @@ static bool batch_epoch(Journal *j, unsigned epoch, const unsigned *submit,
     return j->ack <= j->end;
 }
 
+/* Race the fourth write against a lost reply. An up-to-date replica
+   can replay its reply without I/O, even on a failing disk. A laggard
+   must submit another snapshot instead. After write five, fail these
+   second snapshots and retry in reverse order, one tick early for the
+   last failure. Other replicas can commit the entire tail. */
+static bool reply_epoch(Journal *j, unsigned epoch, const unsigned *submit,
+                        const unsigned *finish, const unsigned *repair,
+                        unsigned drops, unsigned modes, unsigned race, bool bug)
+{
+    unsigned base = j->end, tag = (epoch+1) << 24;
+    unsigned disk[3], mode[3], saved[3] = {0}, heard[3] = {0}, refresh[3] = {0};
+    for (unsigned k = 0; k < 3; ++k) {
+        disk[k] = SYNC_A + submit[(k+epoch)%3];
+        mode[k] = ((modes >> (2*k)) + epoch) % 4;
+        j->tail[++j->end] = tag+k+1;
+        record(j, WRITER, 1, 0, tag+k+1, APPEND);
+        j->ack = base;
+        record(j, disk[k], 1, 0, 0, SYNC_START);
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = finish[(i+epoch)%3];
+        bool lost = mode[k] == 1, failed = mode[k] >= 2;
+        if (!failed) saved[k] = k+1;
+        if (!lost && !failed) heard[k] = k+1;
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[k], 1, failed ? IO_ERROR : lost ? DROP : 0, 0,
+               failed ? IO_FAILED : lost ? DROPPED : SYNCED);
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = repair[(i+epoch)%3], current = j->end-base;
+        unsigned fault = mode[k] < 2 ? IO_ERROR : mode[k] == 2 ? DROP : 0;
+        enum Outcome result;
+        if (!saved[k]) {
+            saved[k] = k+1;
+            if (!fault) heard[k] = bug ? current : saved[k];
+            result = fault ? DROPPED : SYNCED;
+        } else if (saved[k] < current) {
+            refresh[k] = current;
+            result = SYNC_START;
+        } else if (heard[k]) result = IDLE;
+        else {
+            heard[k] = saved[k];
+            result = SYNCED;
+        }
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[k], 2, fault, 0, result);
+        if (i == race) {
+            j->tail[++j->end] = tag+4;
+            record(j, WRITER, 1, 0, tag+4, APPEND);
+        }
+    }
+    j->tail[++j->end] = tag+5;
+    record(j, WRITER, 1, 0, tag+5, APPEND);
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = finish[(i+epoch)%3];
+        record(j, disk[k], 1, IO_ERROR|DROP, 0, refresh[k] ? IO_FAILED : SYNC_START);
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = finish[(2-i+epoch)%3];
+        bool blocked = !i && refresh[k], lost = drops & (1u << k);
+        if (!blocked) {
+            saved[k] = refresh[k] ? refresh[k] : 5;
+            if (!lost) heard[k] = bug ? 5 : saved[k];
+        }
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[k], 1, lost ? DROP : 0, 0, blocked ? BACKOFF : lost ? DROPPED : SYNCED);
+    }
+    j->end = j->durable;
+    record(j, REBOOT, 1, 0, 0, RECOVER);
+    return j->ack <= j->end;
+}
+
 typedef bool (*Rotation)(Journal *, unsigned, const unsigned *, const unsigned *,
                          const unsigned *, unsigned, unsigned, unsigned, bool);
 
@@ -2791,6 +2866,14 @@ static void batch_retries(void)
     rotations(batch_epoch, stops, "batch_retries", 104167728);
     CHECK(stops[0] == 567648 && stops[1] == 122112);
     CHECK(stops[2] == 103824 && stops[3] == 91152);
+}
+
+static void reply_retries(void)
+{
+    unsigned stops[4] = {0};
+    rotations(reply_epoch, stops, "reply_retries", 104993784);
+    CHECK(stops[0] == 601392 && stops[1] == 111360);
+    CHECK(stops[2] == 85992 && stops[3] == 85992);
 }
 
 /* Certificates and cache outcomes after source reads 0 and 2. */
@@ -3058,6 +3141,7 @@ int main(void)
     TEST(rotating_partitions());
     TEST(writer_retries());
     TEST(batch_retries());
+    TEST(reply_retries());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
