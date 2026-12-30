@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 2,353 workloads in both Blade Dev and Release,
+The first command checks 2,449 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -199,6 +199,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [ringlife](ringlife.blade) | Cell states and populations under four rules on a circular grid |
 | [movefront](movefront.blade) | Move-to-front ranks and final symbol order after repeated accesses |
 | [zigrows](zigrows.blade) | Zigzag byte reordering with incomplete final cycles |
+| [teamgap](teamgap.blade) | Smallest score range for a team of a given size, including ties |
+| [linecover](linecover.blade) | Fewest fixed-width intervals covering requested sites in each prefix |
+| [pricebars](pricebars.blade) | Consecutive days with prices at or below the current price |
+| [boxblurs](boxblurs.blade) | Square averages clipped to image edges and a mask of bright pixels |
+| [quadloops](quadloops.blade) | Undirected four-cycles through each vertex, including cycles with chords |
+| [commonseq](commonseq.blade) | Longest common subsequence lengths as the first string grows |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -219,6 +225,10 @@ batch table and storage for 101 pairs off the stack. Each interval uses
 40 bits, enough for every allowed duration from 1 to
 1,000,000,000,000 ns. The report restores 64-bit values before
 calculating ratios and medians.
+
+The report collects the last six batches in a separate function to
+keep the launch code within the verifier's per-function limit. It
+checks the rows in the same order as the C driver.
 
 The columns ending in `_ns` give median nanoseconds. For byte workloads,
 `_Bps` gives bytes per second at those medians. For other workloads,
@@ -894,6 +904,40 @@ The zigzag rows distribute bytes down a column of rows and back up,
 visiting each end row once per cycle. Blade tags each byte with its row
 and filters the sequence by tag. C calculates the offsets of each visit
 directly. Both record the length and contents of each row in order.
+
+The team rows minimize the difference between the highest and lowest
+scores of a fixed number of candidates. Blade sorts the scores and
+checks consecutive windows. C slides a range over a histogram. Both
+record the minimum difference and a mask of all lowest scores that
+achieve it. Too few candidates give a difference of 64 and an empty mask.
+
+The line coverage rows count how many intervals of a given width are
+needed to cover all requested sites in each prefix. Blade starts an
+interval at the first uncovered site. C ends an interval at the last
+requested site and adds the cost of covering the remaining prefix.
+
+The price rows count consecutive days ending today with prices no
+higher than today's. Blade searches backward for the last strictly
+higher price. C combines spans on a stack of decreasing prices. Both
+record each price and span, then the earliest day with the longest span
+and its length.
+
+The blur rows average each square neighborhood after clipping it to the
+image. Blade uses four lookups in a table of rectangular prefix sums.
+C adds horizontal sums vertically. Both round down after summing the
+whole neighborhood and record a mask and count of averages at least 128.
+
+The four-cycle rows allow edges between opposite vertices. For each
+possible opposite vertex, Blade counts pairs of common neighbors using
+an intersection of bitmaps. C checks the three possible cycles on each
+set of four vertices. Both record the degree and cycle count at each
+vertex and the total number of cycles.
+
+The subsequence rows compare each prefix of the first byte string with
+the entire second string. C stores the best length for every pair of
+prefixes. Blade updates one row from right to left. It uses the last
+match for each new byte to leave as much room as possible for earlier
+matches. Unlike a shared run, a subsequence can skip bytes.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
