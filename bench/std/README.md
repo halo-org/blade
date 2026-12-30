@@ -1304,3 +1304,31 @@ Independent Python references use queue searches, a priority queue,
 level counts, mutual reachability and capacity thresholds. Both hashlib
 and libsodium check the result digests. Neither is needed to run the
 benchmarks.
+
+## Word structure
+
+Each row processes 64 words. The last two numbers in the label give the
+length in bytes from 1 to 64 and the alphabet size from 1 to 16. The
+samples include periodic words and palindromes. Each operation folds the
+SHA-512 digest of its result into the checksum.
+
+- `yword_borders` records a border length for every nonempty prefix.
+  A border is a shorter prefix that is also a suffix. On a mismatch the
+  search follows links to shorter borders to find the longest match.
+- `yword_factors` splits the word into Lyndon words in nonincreasing
+  byte order. Each factor is smaller than all its nonempty proper
+  suffixes. The result stores the factor lengths in order.
+- `yword_mirrors` finds the longest palindrome centered at each byte
+  and at the gap after it. A byte center counts the center and the pairs
+  around it. A gap counts only the pairs.
+- `yword_rotations` compares cyclic shifts. A mismatch rules out a run
+  of candidates as long as the matched prefix plus one. The result gives
+  the lowest starting index of a least rotation and the rotated bytes.
+- `yword_windows` records the length of the longest suffix of distinct
+  bytes for each nonempty prefix. A reverse search checks the previous
+  position of each byte before the window advances.
+
+Independent Python references compare prefix and suffix slices, remove
+least suffixes, enumerate palindromes and rotations, and scan sets of
+bytes. Both hashlib and libsodium check the result digests. Neither is
+needed to run the benchmarks.
