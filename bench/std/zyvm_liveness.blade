@@ -1,0 +1,140 @@
+(module ZyvmLiveness
+  (export main)
+  (import NativeHost Host FdIo Bytes Sha512)
+
+  (fn mix ((h u64) (value u64)) u64
+    (bounds (stack 24) (heap 0) (steps 7))
+
+    (* (^ h value) 1099511628211))
+
+  (fn digest ((h u64) (data (slice u8))) u64
+    (uses (read data))
+    (bounds (stack 1128) (heap 0) (steps 1137159751307))
+
+    (let (mut sum) (type (array u8 64)))
+    (assert (sha512 data sum))
+    (for j 0 64
+      (invariant (<= j 64))
+      (set! h (mix h (at sum j))))
+
+    h)
+
+  (fn pattern ((i u64) (n u64) (salt u64)) u64
+    (bounds (stack 72) (heap 0) (steps 1436))
+
+    (assert (<= n 12))
+    (let (mut packed) (type u64 0))
+    (for j 0 n
+      (invariant (<= j n))
+      (let value
+        (+ (* 31 i i) (* 43 j j) (* 23 i j) (* 13 j) (* (+ salt 2) (+ j 5) (+ i 1))))
+      (let v
+        (cond
+          (on (== i 0) (u64 0))
+          (on (== i 1) (u64 7))
+          (on (== i 2) (% j 8))
+          (on (== i 3) (% (- n (+ j 1)) 8))
+          (on (== i 4) (* 7 (% j 2)))
+          (on (== i 5) (/ j 3))
+          (% (% value 251) 8)))
+      (set! packed (| packed (<< v (* 3 j)))))
+
+    packed)
+
+  (fn digit-at ((packed u64) (index u64)) u64
+    (bounds (stack 24) (heap 0) (steps 13))
+
+    (assert (< index 12))
+    (& (>> packed (* 3 index)) 7))
+
+  (fn solve ((packed u64) (n u64) (live (mut-slice u8))) unit
+    (uses (write live))
+    (bounds (stack 168) (heap 0) (steps 79549))
+
+    (assert (<= n 12))
+    (set! (at live n) 1)
+    (for pass 0 49
+      (invariant (<= pass 49))
+      (let (mut changed) false)
+      (for j 0 n
+        (invariant (<= j n))
+        (let next (- n j))
+        (let i (- next 1))
+        (let op (digit-at packed i))
+        (let reg (& op 3))
+        (let bit (<< (u64 1) reg))
+        (let following (u64 (at live next)))
+        (let (mut bits) (type u64 0))
+        (if (< op 4)
+          (body
+            (let input (<< (u64 1) (% (+ reg 1) 4)))
+            (set! bits (| input (& following (^ 15 bit)))))
+          (body
+            (let target (% (+ i reg 2) (+ n 1)))
+            (set! bits (| bit following (u64 (at live target))))))
+        (let before (u64 (at live i)))
+        (assert (and (< bits 16) (== (& before bits) before)))
+        (when (!= bits before)
+          (set! (at live i) (u8 bits))
+          (set! changed true)))
+
+      (when (not changed) (return unit)))
+
+    (assert false)
+    unit)
+
+  (fn sample ((h u64) (packed u64) (n u64)) u64
+    (bounds (stack 1208) (heap 0) (steps 1137159830882))
+
+    (assert (>= n 3))
+    (assert (<= n 12))
+    (let (mut live) (type (array u8 13)))
+    (solve packed n live)
+    (digest h (window live 0 n)))
+
+  (fn liveness ((n u64) (salt u64)) u64
+    (bounds (stack 1264) (heap 0) (steps 72778229269520))
+
+    (let (mut h) (type u64 1))
+    (for i 0 64
+      (invariant (<= i 64))
+      (set! h (sample h (pattern i n salt) n)))
+
+    h)
+
+  (fn measure ((label (slice u8)) (units u64) (start u64) (hash u64) (expected u64))
+    unit
+    (uses linux (read label))
+    (bounds (stack 256) (heap 0) (steps 1507533523319))
+
+    (let stop (linux-ns))
+    (assert (== hash expected))
+    (assert (write-str 1 label))
+    (assert (write-str 1 " checksum=0x"))
+    (assert (write-hex 1 hash))
+    (when (== (argc) 1)
+      (assert (and (!= stop ClockFailed) (> stop start)))
+      (assert (write-str 1 " ns="))
+      (assert (write-u64 1 (- stop start)))
+      (assert (write-str 1 " ops-per-second="))
+      (assert (write-u64 1 (/ (* units 1000000000) (- stop start)))))
+    (assert (write-line 1 ""))
+    unit)
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 1336) (heap 0) (steps 594286105226852))
+    (spec
+      (ensures (== result 0)))
+
+    (when (and (!= (argc) 1) (not (and (== (argc) 2) (equal-bytes (argv 1) "--check"))))
+      (let _ (exit-group 1)))
+    (measure "zyvm-liveness-3-11" 64 (linux-ns) (liveness 3 11) 0x8d183446f743a9f)
+    (measure "zyvm-liveness-4-37" 64 (linux-ns) (liveness 4 37) 0x731098c2ffc97db3)
+    (measure "zyvm-liveness-5-211" 64 (linux-ns) (liveness 5 211) 0xfbc775eabb13c367)
+    (measure "zyvm-liveness-6-59" 64 (linux-ns) (liveness 6 59) 0xeda4d5b9333eeda1)
+    (measure "zyvm-liveness-7-103" 64 (linux-ns) (liveness 7 103) 0x9129116063daf430)
+    (measure "zyvm-liveness-8-163" 64 (linux-ns) (liveness 8 163) 0x55d481aea17e471)
+    (measure "zyvm-liveness-10-17" 64 (linux-ns) (liveness 10 17) 0x98aa98a331493c9d)
+    (measure "zyvm-liveness-12-83" 64 (linux-ns) (liveness 12 83) 0x621d1cc2b61039c8)
+    0))

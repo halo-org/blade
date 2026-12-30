@@ -1,0 +1,144 @@
+(module ZyvmJumps
+  (export main)
+  (import NativeHost Host FdIo Bytes Sha512)
+
+  (fn mix ((h u64) (value u64)) u64
+    (bounds (stack 24) (heap 0) (steps 7))
+
+    (* (^ h value) 1099511628211))
+
+  (fn digest ((h u64) (data (slice u8))) u64
+    (uses (read data))
+    (bounds (stack 1128) (heap 0) (steps 1137159751307))
+
+    (let (mut sum) (type (array u8 64)))
+    (assert (sha512 data sum))
+    (for j 0 64
+      (invariant (<= j 64))
+      (set! h (mix h (at sum j))))
+
+    h)
+
+  (fn pattern ((i u64) (n u64) (salt u64)) u64
+    (bounds (stack 72) (heap 0) (steps 1436))
+
+    (assert (<= n 12))
+    (let (mut packed) (type u64 0))
+    (for j 0 n
+      (invariant (<= j n))
+      (let value
+        (+ (* 31 i i) (* 43 j j) (* 23 i j) (* 13 j) (* (+ salt 2) (+ j 5) (+ i 1))))
+      (let v
+        (cond
+          (on (== i 0) (u64 0))
+          (on (== i 1) (u64 7))
+          (on (== i 2) (% j 8))
+          (on (== i 3) (% (- n (+ j 1)) 8))
+          (on (== i 4) (* 7 (% j 2)))
+          (on (== i 5) (/ j 3))
+          (% (% value 251) 8)))
+      (set! packed (| packed (<< v (* 3 j)))))
+
+    packed)
+
+  (fn digit-at ((packed u64) (index u64)) u64
+    (bounds (stack 24) (heap 0) (steps 13))
+
+    (assert (< index 12))
+    (& (>> packed (* 3 index)) 7))
+
+  (fn relax ((packed u64) (n u64) (result (mut-slice u8))) unit
+    (uses (write result))
+    (bounds (stack 368) (heap 0) (steps 23749))
+
+    (assert (<= n 12))
+    (let (mut sizes) (type (array u64 12)))
+    (let (mut offsets) (type (array u64 13)))
+    (for i 0 n
+      (invariant (<= i n))
+      (let op (digit-at packed i))
+      (set! (at sizes i) (select (< op 4) (+ op 1) (u64 1))))
+
+    (for pass 0 13
+      (invariant (<= pass 13))
+      (for i 0 n
+        (invariant (<= i n))
+        (set! (at offsets (+ i 1)) (+ (at offsets i) (at sizes i))))
+
+      (let (mut changed) false)
+      (for i 0 n
+        (invariant (<= i n))
+        (let op (digit-at packed i))
+        (let start (at offsets i))
+        (let end (at offsets (+ i 1)))
+        (assert (and (< start end) (<= end 48)))
+        (when (>= op 4)
+          (let target (% (+ i 2 (* 2 (- op 4))) (+ n 1)))
+          (let distance (- (+ 64 (at offsets target)) end))
+          (when (and (== (at sizes i) 1) (or (< distance 60) (> distance 67)))
+            (set! (at sizes i) 3)
+            (set! changed true))
+          (set! (at result (+ (* 3 i) 2)) (u8 distance)))
+        (set! (at result (* 3 i)) (u8 start))
+        (set! (at result (+ (* 3 i) 1)) (u8 (at sizes i))))
+
+      (when (not changed) (return unit)))
+
+    (assert false)
+    unit)
+
+  (fn sample ((h u64) (packed u64) (n u64)) u64
+    (bounds (stack 1232) (heap 0) (steps 1137159775084))
+
+    (assert (>= n 3))
+    (assert (<= n 12))
+    (let (mut result) (type (array u8 36)))
+    (relax packed n result)
+    (digest h (window result 0 (* 3 n))))
+
+  (fn jumps ((n u64) (salt u64)) u64
+    (bounds (stack 1288) (heap 0) (steps 72778225698448))
+
+    (let (mut h) (type u64 1))
+    (for i 0 64
+      (invariant (<= i 64))
+      (set! h (sample h (pattern i n salt) n)))
+
+    h)
+
+  (fn measure ((label (slice u8)) (units u64) (start u64) (hash u64) (expected u64))
+    unit
+    (uses linux (read label))
+    (bounds (stack 256) (heap 0) (steps 1507533523319))
+
+    (let stop (linux-ns))
+    (assert (== hash expected))
+    (assert (write-str 1 label))
+    (assert (write-str 1 " checksum=0x"))
+    (assert (write-hex 1 hash))
+    (when (== (argc) 1)
+      (assert (and (!= stop ClockFailed) (> stop start)))
+      (assert (write-str 1 " ns="))
+      (assert (write-u64 1 (- stop start)))
+      (assert (write-str 1 " ops-per-second="))
+      (assert (write-u64 1 (/ (* units 1000000000) (- stop start)))))
+    (assert (write-line 1 ""))
+    unit)
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 1360) (heap 0) (steps 594286076658276))
+    (spec
+      (ensures (== result 0)))
+
+    (when (and (!= (argc) 1) (not (and (== (argc) 2) (equal-bytes (argv 1) "--check"))))
+      (let _ (exit-group 1)))
+    (measure "zyvm-jumps-3-11" 64 (linux-ns) (jumps 3 11) 0x859385aeed96184a)
+    (measure "zyvm-jumps-4-37" 64 (linux-ns) (jumps 4 37) 0x5432d88d97df0ed2)
+    (measure "zyvm-jumps-5-211" 64 (linux-ns) (jumps 5 211) 0xa30a22f41b27131d)
+    (measure "zyvm-jumps-6-59" 64 (linux-ns) (jumps 6 59) 0x93df363a34ce5908)
+    (measure "zyvm-jumps-7-103" 64 (linux-ns) (jumps 7 103) 0xd17e5e9237d117f4)
+    (measure "zyvm-jumps-8-163" 64 (linux-ns) (jumps 8 163) 0xc58a1cb23927e02d)
+    (measure "zyvm-jumps-10-17" 64 (linux-ns) (jumps 10 17) 0x398d9010c982f3a7)
+    (measure "zyvm-jumps-12-83" 64 (linux-ns) (jumps 12 83) 0x339f383d31846ec0)
+    0))

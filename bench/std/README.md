@@ -2389,3 +2389,52 @@ Independent Python checks group requests by bank, keep branch histories,
 track a set of cache readers, resolve conflicts stage by stage, timestamp
 memory bytes and search backward for register producers. Input coverage,
 framing and digest checks match the table games.
+
+## Bytecode analysis and lowering
+
+Each `zyvm-<operation>-<n>-<salt>` row uses the table games' 64 sequences
+of three-bit digits and SHA-512 checksum scheme. Indices start at zero.
+Position `n` denotes the exit. Each result field occupies one byte.
+
+- `zyvm_depths` uses the low two bits as the number of operands to pop
+  and the high bit as the number to push. Each prefix records the least
+  starting depth that avoids underflow, the resulting depth, the peak
+  depth and the first instruction count at that peak. A deeper starting
+  stack raises all earlier depths by the same amount.
+- `zyvm_jumps` lays out variable-length instructions. Digits below four
+  take one byte plus the digit. The other digits branch from instruction
+  `i` to `(i + 2 + 2 * (digit - 4)) mod (n + 1)`. A branch grows from
+  one byte to three if the displacement from its end falls outside
+  −4 through 3. Growth cannot bring a branch back into range. Each
+  instruction records its final byte offset, size and displacement plus
+  64. The last field is zero for nonbranches.
+- `zyvm_liveness` computes live registers on entry to each instruction.
+  The low two bits select register `r`. A clear high bit assigns the next
+  register's value to `r`, wrapping at four. A set high bit reads `r` and
+  can jump to `(i + r + 2) mod (n + 1)` or fall through. The exit reads
+  register zero. A backward scan adds bits until no mask changes.
+- `zyvm_merges` finds the first later position every path must visit.
+  Each instruction either falls through or skips as many instructions
+  as its digit specifies, stopping at the exit. Walking the two
+  successors' chains of known merges finds their first common position.
+- `zyvm_moves` implements simultaneous copies. Register `i` takes the
+  original value of `(i + 1 + digit) mod n`. The smallest pending
+  destination whose old value is no longer needed goes first. When only
+  cycles remain, the smallest pending destination saves its old value
+  in register `n`. The result gives the move count, then source and
+  destination for each move. Self-copies need no moves.
+- `zyvm_postfix` treats the digits as the precedences of left-associative
+  binary operators between `n + 1` operands. Higher precedence binds
+  first. A leaf needs one register. A binary operation can reuse either
+  input register. Each operator in postfix order records its input
+  position, minimum register count and a bit indicating that evaluating
+  the right subtree first saves a register. Ties favor the left.
+
+Independent Python checks use cumulative stack balances, widen one
+branch at a time, search for reads before writes, intersect sets of
+unavoidable positions, replay copies and split expressions recursively.
+They compare individually length-prefixed results and SHA-512 digests
+on both tiers for the timed rows, alternate salts, all octal sequences
+of lengths three through six, every length-twelve sequence over zero
+and seven, and 4,096 mixed length-twelve inputs. Both hashlib and
+libsodium check the digests.
