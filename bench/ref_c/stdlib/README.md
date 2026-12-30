@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 4,577 workloads in both Blade Dev and Release,
+The first command checks 4,673 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -338,6 +338,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [pulsemissing](pulsemissing.blade) | Shortest missing subsequences and how many have that length |
 | [pulseresidue](pulseresidue.blade) | Binary suffixes divisible by seven and their longest length |
 | [pulsecycles](pulsecycles.blade) | Minimum swaps and longest cycle in a stable binary sort |
+| [pulsewalls](pulsewalls.blade) | Largest rectangle under rising runs of ones and count of optimal intervals |
+| [pulsetriples](pulsetriples.blade) | Masks and counts of equally spaced alternating triples by center |
+| [pulseweave](pulseweave.blade) | Minimum adjacent swaps to alternate bits and number of optimal targets |
+| [pulsehalves](pulsehalves.blade) | Steps and additions to reduce binary prefixes to zero or one |
+| [pulsebreaks](pulsebreaks.blade) | Fewest flips to cap constant runs at two or three bits |
+| [pulseindex](pulseindex.blade) | Lexicographic rank and count of words with the same population |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1979,6 +1985,52 @@ swaps needed to restore each cycle of labels to its original order.
 Blade calculates destinations from the ranks of the two bits and joins
 positions into connected components. A cycle of size k needs k − 1
 swaps. Both record the minimum total swaps and the largest cycle size.
+
+The walls rows build a histogram. Each bar's height is the length of
+the run of ones ending there. For each prefix both record the largest
+rectangle area and the number of intervals attaining it. C maintains
+the shortest bar as it extends each interval to the left. Blade counts
+longest runs. Within a run of `r` ones the best rectangle of width `w`
+has area `w * (r + 1 - w)`. The nearest integers to `(r + 1) / 2` give
+the best widths. If all bars are zero, every nonempty interval ties.
+
+The triples rows find equally spaced bits that spell 010 or 101. For
+each center both record a mask of qualifying spacings, with spacing
+one at bit zero, then the number of triples. C tries endpoints at even
+distances. Blade aligns the reversed left side with the right side so
+that one bit in each mask describes the same distance from the center.
+It checks both endpoints at every spacing with bitwise operations.
+
+The weave rows turn each prefix into alternating bits by swapping
+neighbors. Both record the fewest swaps and the number of optimal
+targets, or two zeros if neither target fits. C fills each position
+with the nearest available copy of the required bit. Blade adds the
+distances from successive ones to their target positions. Ones never
+need to pass each other, and each useful swap moves one of them by one.
+
+The halves rows read each prefix as a binary integer, high bit first.
+While it exceeds one, halve it if even or add one if odd. Both record
+the number of steps and the number of additions. C performs the steps.
+Blade counts significant bits, ones and trailing zeros. Powers of two
+need only halvings. Otherwise the lowest one starts a carry that needs
+one further addition per zero above it. The final carry adds a bit, so
+the number of halvings equals the original significant width.
+
+The breaks rows find the fewest flips needed in each prefix to limit
+all constant runs to two bits, then to three. C tracks minimum costs by
+last bit and run length. For a limit `k`, Blade counts disjoint groups
+of `k + 1` in each input run. Each group needs a flip. Flip the last bit
+of every group if the run has a remainder, or the penultimate bit of
+every group otherwise. This meets the limit without changing either end
+of the run, so neighboring runs can be treated independently.
+
+The index rows rank each prefix among words of the same length and
+number of ones, in lexicographic order with zero before one. Both record
+the zero-based rank and the number of words. C counts smaller and larger
+words at every population as each bit arrives. Blade partitions the
+remaining candidates by next bit. The fraction starting with zero is
+the fraction of remaining positions that must be zero. A one skips that
+whole group in the ranking.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

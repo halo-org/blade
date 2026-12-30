@@ -247,6 +247,12 @@
 #include "pulsemissing.h"
 #include "pulseresidue.h"
 #include "pulsecycles.h"
+#include "pulsewalls.h"
+#include "pulsetriples.h"
+#include "pulseweave.h"
+#include "pulsehalves.h"
+#include "pulsebreaks.h"
+#include "pulseindex.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -3022,6 +3028,72 @@ static void pulsecycles_cases(void) {
           "distinct components in a stable partition");
 }
 
+static void pulsewalls_cases(void) {
+    check(pulsewalls_sample(1, 0, 32, 1) == UINT64_C(0x7f190c7458ae92b1),
+          "all 528 intervals have zero area");
+    check(pulsewalls_sample(1, 1, 32, 15) == UINT64_C(0xe74e5f6f3a2bb991),
+          "two rectangles of area 272");
+    check(pulsewalls_sample(1, 2, 6, 2) == UINT64_C(0x530379d94fe1ff61),
+          "three isolated unit bars");
+    check(pulsewalls_sample(1, 6, 8, 8) == UINT64_C(0x961be0c8a2834b7a),
+          "two longest runs give four best rectangles");
+}
+
+static void pulsetriples_cases(void) {
+    check(pulsetriples_sample(1, 0, 1, 1) == UINT64_C(0x08a97b0004e7feab),
+          "singleton has no midpoint");
+    check(pulsetriples_sample(1, 1, 32, 15) == UINT64_C(0x640f97231a7c5da1),
+          "constant endpoints match the center");
+    check(pulsetriples_sample(1, 2, 32, 2) == UINT64_C(0x9baf7825c5684ed9),
+          "odd radii through fifteen");
+    check(pulsetriples_sample(1, 32, 8, 8) == UINT64_C(0xf4072d7b6971edd8),
+          "three triples around the single zero");
+}
+
+static void pulseweave_cases(void) {
+    check(pulseweave_sample(1, 0, 1, 1) == UINT64_C(0x08a97a0004e7fcf8),
+          "one bit is already alternating");
+    check(pulseweave_sample(1, 1, 32, 15) == UINT64_C(0x3310016b4eb00d26),
+          "no alternating target after the first pair");
+    check(pulseweave_sample(1, 2, 6, 2) == UINT64_C(0x71b7acd5cfd427d6),
+          "only one target needs no swaps");
+    check(pulseweave_sample(1, 12, 8, 8) == UINT64_C(0x4c7adac61d10e02b),
+          "both alternating orders cost three swaps");
+}
+
+static void pulsehalves_cases(void) {
+    check(pulsehalves_sample(1, 0, 32, 1) == UINT64_C(0xe7487b0aabc38181),
+          "zero stays at zero");
+    check(pulsehalves_sample(1, 1, 32, 15) == UINT64_C(0xfc4a4013e6242d84),
+          "carry into bit thirty-two");
+    check(pulsehalves_sample(1, 2, 6, 2) == UINT64_C(0x789b7e801e4bb495),
+          "twenty-one needs three additions");
+    check(pulsehalves_sample(1, 47, 8, 6) == UINT64_C(0xb0815e4e87af7a70),
+          "leading zeros before the first power of two");
+}
+
+static void pulsebreaks_cases(void) {
+    check(pulsebreaks_sample(1, 0, 1, 1) == UINT64_C(0x08a97b0004e7feab),
+          "a single zero needs no edit");
+    check(pulsebreaks_sample(1, 1, 32, 15) == UINT64_C(0x305706122ebda48a),
+          "ten or eight edits in a constant signal");
+    check(pulsebreaks_sample(1, 2, 6, 2) == UINT64_C(0x131b8ddb69d8766e),
+          "alternating bits meet both limits");
+    check(pulsebreaks_sample(1, 15, 8, 8) == UINT64_C(0x87a311301d0c7dab),
+          "six equal bits split with two edits or one");
+}
+
+static void pulseindex_cases(void) {
+    check(pulseindex_sample(1, 0, 1, 1) == UINT64_C(0x08a97a0004e7fcf8),
+          "one word with no set bits");
+    check(pulseindex_sample(1, 1, 32, 15) == UINT64_C(0xacfe5db48da1aa21),
+          "all ones always has rank zero");
+    check(pulseindex_sample(1, 2, 6, 2) == UINT64_C(0x4c246485e9e736cf),
+          "rank five among twenty balanced words");
+    check(pulseindex_sample(1, 5, 8, 8) == UINT64_C(0x9353e977e1d2f8f7),
+          "rank nineteen among seventy balanced words");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -3286,4 +3358,10 @@ void test_kernels(void) {
     pulsemissing_cases();
     pulseresidue_cases();
     pulsecycles_cases();
+    pulsewalls_cases();
+    pulsetriples_cases();
+    pulseweave_cases();
+    pulsehalves_cases();
+    pulsebreaks_cases();
+    pulseindex_cases();
 }
