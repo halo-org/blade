@@ -381,5 +381,11 @@ int main(void) {
     bench_subshades();
     bench_gatewalk();
     bench_treecover();
+    bench_shorttags();
+    bench_spellways();
+    bench_gramcost();
+    bench_tandems();
+    bench_blockerase();
+    bench_wordranks();
     return fflush(stdout) != 0;
 }

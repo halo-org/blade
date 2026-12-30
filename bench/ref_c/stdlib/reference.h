@@ -224,6 +224,12 @@ void bench_leafcode(void);
 void bench_subshades(void);
 void bench_gatewalk(void);
 void bench_treecover(void);
+void bench_shorttags(void);
+void bench_spellways(void);
+void bench_gramcost(void);
+void bench_tandems(void);
+void bench_blockerase(void);
+void bench_wordranks(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,

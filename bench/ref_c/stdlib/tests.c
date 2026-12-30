@@ -156,6 +156,12 @@
 #include "subshades.h"
 #include "gatewalk.h"
 #include "treecover.h"
+#include "shorttags.h"
+#include "spellways.h"
+#include "gramcost.h"
+#include "tandems.h"
+#include "blockerase.h"
+#include "wordranks.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -2026,6 +2032,64 @@ static void treecover_cases(void) {
           "six cameras across branches");
 }
 
+static void shorttags_cases(void) {
+    check(shorttags_sample(1, 0, 32, 1) == UINT64_C(0x951028098200a4ed),
+          "only the full word is unique");
+    check(shorttags_sample(1, 23, 8, 2) == UINT64_C(0xf63ee44f410af318),
+          "last two suffixes have no unique prefix");
+    check(shorttags_sample(1, 63, 3, 17) == UINT64_C(0x51d16195f1a2b4af),
+          "all letters unique");
+}
+
+static void spellways_cases(void) {
+    check(spellways_sample(1, 0, 20, 5) == UINT64_C(0xce9b96a9ab6c6519),
+          "15504 embeddings in a constant word");
+    check(spellways_sample(1, 63, 5, 5) == UINT64_C(0x07bbb8b1ac290a1e),
+          "one full-length embedding");
+    check(spellways_sample(1, 22, 5, 2) == UINT64_C(0x6e29dfc5e83ae67d),
+          "last letter of the goal is absent");
+}
+
+static void gramcost_cases(void) {
+    check(gramcost_sample(1, 11, 7, 1) == UINT64_C(0x0bf1ae6160f36066),
+          "every window lacks the requested letter");
+    check(gramcost_sample(1, 22, 12, 4) == UINT64_C(0x13f5780c812c3558),
+          "only one exact anagram");
+    check(gramcost_sample(1, 63, 12, 12) == UINT64_C(0xfd58c31e93482bd3),
+          "full window needs one replacement");
+    check(gramcost_sample(1, 0, 48, 1) == UINT64_C(0x82ba5016ab6ac6bd),
+          "tied best starts at zero and 32");
+}
+
+static void tandems_cases(void) {
+    check(tandems_sample(1, 0, 40, 1) == UINT64_C(0x96694f1350a0bd51),
+          "400 overlapping tandems");
+    check(tandems_sample(1, 22, 7, 2) == UINT64_C(0xad33172175811b4e),
+          "first byte breaks one of four repeats");
+    check(tandems_sample(1, 63, 7, 7) == UINT64_C(0xee66933adc2b0b00),
+          "no adjacent repeated blocks");
+}
+
+static void blockerase_cases(void) {
+    check(blockerase_sample(1, 0, 36, 2) == UINT64_C(0x62147ee520361301),
+          "erase a full run of pairs");
+    check(blockerase_sample(1, 20, 4, 2) == UINT64_C(0xa13fc0afabb6ef09),
+          "removing the center creates another pair");
+    check(blockerase_sample(1, 63, 7, 5) == UINT64_C(0xeab77f9908f499ac),
+          "no full block");
+    check(blockerase_sample(1, 22, 7, 3) == UINT64_C(0xdcd0e15c6c998544),
+          "two triples leave one letter");
+}
+
+static void wordranks_cases(void) {
+    check(wordranks_sample(1, 0, 18, 1) == UINT64_C(0xe33a17ba1530c641),
+          "one distinct permutation at every length");
+    check(wordranks_sample(1, 63, 4, 11) == UINT64_C(0xa89cf415c6ed575b),
+          "second of twelve permutations");
+    check(wordranks_sample(1, 6, 8, 4) == UINT64_C(0xc051bf0f64275a86),
+          "rank 1359 among 1680 distinct permutations");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -2199,4 +2263,10 @@ void test_kernels(void) {
     subshades_cases();
     gatewalk_cases();
     treecover_cases();
+    shorttags_cases();
+    spellways_cases();
+    gramcost_cases();
+    tandems_cases();
+    blockerase_cases();
+    wordranks_cases();
 }
