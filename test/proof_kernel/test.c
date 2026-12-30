@@ -3131,6 +3131,73 @@ static void check_sorted_addends(void) {
     printf("sorted_addends=%zu sorted_rejected=%zu\n",valid,negatives-before);
 }
 
+/* Sixteen alternatives lead to one exit through pairwise merges. At
+   each merge the parent literal inserted by the first resolution must
+   not be lost when the second inserts it again. Check the same theorem
+   in the opposite direction by propagating a false exit to every leaf. */
+static void check_merge_exits(void) {
+    enum { leaves=16, start=3, span=7, end=start+31*span };
+    size_t before=negatives, valid=0, models=0;
+    for (uint32_t signs=0; signs<POS(leaves); ++signs) {
+        uint32_t truth=signs|(signs<<leaves), exit_bit=POS(31);
+        Goal g={.atoms=MAX,.hyps=MAX,.goal={exit_bit&truth,exit_bit&~truth}};
+        uint8_t p[end+2]={HYP,0,SAVE}, q[2*MAX+4];
+        for (unsigned i=0; i<MAX; ++i) {
+            g.atom[i].op=PROP;
+            q[2*i]=HYP;
+            q[2*i+1]=31-i;
+        }
+        uint32_t choices=POS(leaves)-1;
+        g.hyp[0]=(Clause){choices&truth,choices&~truth};
+        for (unsigned i=0; i<31; ++i) {
+            uint32_t child=POS(i), parent=POS(leaves+i/2);
+            g.hyp[i+1]=(Clause){(child&~truth)|(parent&truth),(child&truth)|(parent&~truth)};
+            /* RES expects its positive pivot on the left. */
+            unsigned pos=child&truth;
+            uint8_t step[]={pos ? LOAD : HYP,pos ? i : i+1,pos ? HYP : LOAD,
+                            pos ? i+1 : i,RES,i,SAVE};
+            memcpy(p+start+i*span,step,sizeof step);
+        }
+        p[end]=LOAD;
+        p[end+1]=31;
+        uint8_t leave[]={RUP,MAX,1,31 | (exit_bit&truth ? 0 : NEG)};
+        memcpy(q+2*MAX,leave,sizeof leave);
+        CHECK(VERIFY(g,p)==127 && VERIFY(g,q)==33);
+        ++valid;
+        /* Make only the path from a leaf to the broken edge true. For
+           a broken choice clause, every leaf can stay false instead. */
+        for (unsigned row=0; row<MAX; ++row) {
+            uint32_t witness=~truth;
+            if (row) {
+                unsigned i=row-1;
+                witness^=POS(i);
+                while (i>=leaves) {
+                    i=2*(i-leaves);
+                    witness^=POS(i);
+                }
+            }
+            CHECK(!holds(g.goal,witness));
+            Clause h=g.hyp[row];
+            for (uint32_t m=h.pos|h.neg; m; m&=m-1) {
+                uint32_t flip=m&-m;
+                g.hyp[row]=(Clause){h.pos^flip,h.neg^flip};
+                for (unsigned i=0; i<MAX; ++i) CHECK(holds(g.hyp[i],witness));
+                REJECT(g,p);
+                REJECT(g,q);
+                ++models;
+                g.hyp[row]=h;
+            }
+        }
+        for (unsigned i=0; i<31; ++i) {
+            BAD_FIELDS(g,p,EDIT(p[start+i*span+5],leaves+i/2));
+            BAD_FIELDS(g,q,EDIT(q[2*i+1],q[2*i+3]));
+        }
+        CHECK(VERIFY(g,p)==127 && VERIFY(g,q)==33);
+    }
+    CHECK(valid==65536 && models==78*valid && negatives-before==218*valid);
+    printf("merge_exits=%zu merge_models=%zu merge_rejected=%zu\n",valid,models,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -3223,7 +3290,8 @@ int main(int argc, char **argv) {
     check_double_overflow();
     check_guarded_swaps();
     check_sorted_addends();
-    CHECK(negatives>=64000000);
+    check_merge_exits();
+    CHECK(negatives>=78000000);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
