@@ -365,5 +365,17 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 1664; n < 1792; ++n) message(input + offset, n);
+    /* Each line has an ASCII letter, a two-byte UTF-8 character and
+       CRLF. The five-byte stride splits the character and the line
+       ending across different blocks as the starting offset changes. */
+    for (unsigned i = 0; i < 400; ++i) {
+        input[5 * i] = (uint8_t)('A' + i % 26);
+        input[5 * i + 1] = (uint8_t)(0xc2 + i / 64);
+        input[5 * i + 2] = (uint8_t)(0x80 + i % 64);
+        input[5 * i + 3] = 13;
+        input[5 * i + 4] = 10;
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 1792; n < 1920; ++n) message(input + offset, n);
     finish_cases();
 }

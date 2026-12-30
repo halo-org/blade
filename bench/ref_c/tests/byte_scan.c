@@ -653,5 +653,28 @@ int main(int argc, char **argv) {
         feed(range, sizeof range);
         verify(align + edges + w * 64 + range[0], 45);
     }
+    /* Fill single holes between adjacent runs on the circular mask.
+       Compare the original and filled masks thirty bytes apart with
+       high-bit lookalikes in every remaining hole. */
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + edges + w * 64 + w % 16;
+        p[0] = '{';
+        memcpy(p + 17, misses, 14);
+        p[47] = 128;
+        for (unsigned j = 0; j < 16; ++j) {
+            unsigned prev = w >> ((j + 15) % 16) & 1;
+            unsigned bit = w >> j & 1;
+            unsigned next = w >> ((j + 1) % 16) & 1;
+            p[1 + j] = bit ? hits[j] : misses[j];
+            p[31 + j] = bit || (prev && next) ? hits[j] : hits[j] | 128;
+        }
+    }
+    memset(flags, 0xff, sizeof flags);
+    run();
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 16, 46};
+        feed(range, sizeof range);
+        verify(align + edges + w * 64 + range[0], 48);
+    }
     finish_cases();
 }

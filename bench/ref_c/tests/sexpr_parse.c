@@ -764,5 +764,29 @@ int main(int argc, char **argv) {
                   "quoted and empty sibling spans");
         }
     }
+    /* A quoted semicolon stays inside its string. The next semicolon
+       hides a close, leaving the nested list in the same parent. */
+    const char two_semicolons[] = "(\"(;)\"();)\n(a()b))";
+    for (unsigned n = 1; n <= 16; ++n) {
+        size_t width = sizeof two_semicolons - 1, start = size - n * width;
+        memset(source + size - 1024, ' ', 1024);
+        for (unsigned i = 0; i < n; ++i)
+            memcpy(source + start + i * width, two_semicolons, width);
+        exercise(1024);
+        check(used == 7 * n, "quoted semicolon forest");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned id = i * 7 + 1;
+            size_t pos = start + i * width;
+            node *p = ast + id;
+            check(p[0].start == pos && p[0].end == pos + width && p[0].first == id + 1 &&
+                  p[0].next == (i + 1 < n ? id + 7 : 0), "parent after hidden close");
+            check(p[1].end == pos + 6 && p[1].next == id + 2 && !p[2].first &&
+                  p[2].next == id + 3 && p[3].start == pos + 11 && p[3].first == id + 4 &&
+                  !p[3].next, "empty sibling before comment");
+            check(p[4].next == id + 5 && !p[5].first && p[5].next == id + 6 &&
+                  p[4].end == p[5].start && p[5].end == p[6].start && !p[6].next,
+                  "empty list between atoms");
+        }
+    }
     finish_cases();
 }

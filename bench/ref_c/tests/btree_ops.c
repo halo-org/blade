@@ -829,6 +829,32 @@ static void stagger(unsigned n, unsigned first) {
     finish_trace();
 }
 
+/* Fill the holes between even keys in the reverse insertion order.
+   Delete each original key and probe it and its new neighbor before
+   draining the remaining keys in the opposite direction. */
+static void interpose(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t base = (UINT32_C(1) << 31) - 2 * (n / 2);
+    for (unsigned i = 0; i < n; ++i)
+        command(add, base + 2 * (reverse ? n - 1 - i : i), 0);
+    for (unsigned i = 0; i < n; ++i)
+        command(add, base + 2 * (reverse ? i : n - 1 - i) + 1, 0);
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t key = base + 2 * (reverse ? n - 1 - i : i);
+        command(drop, key, key);
+        command(probe, key, 0);
+        command(probe, key + 1, key + 1);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "remaining odd keys");
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t key = base + 2 * (reverse ? i : n - 1 - i) + 1;
+        command(drop, key, key);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -961,6 +987,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         stagger(domains[i], 0);
         stagger(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        interpose(domains[i], 0);
+        interpose(domains[i], 1);
     }
     finish_cases();
 }

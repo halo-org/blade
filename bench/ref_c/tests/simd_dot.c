@@ -468,5 +468,16 @@ int main(int argc, char **argv) {
             exercise(-sign * (odd ? 3.0f : 2.0f));
         }
     }
+    /* Just below one, subtract one and a half units of the last
+       place. The even endpoint lies two units below one in both
+       cases, so cancellation in the next lane leaves one or two. */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int odd = 0; odd < 2; ++odd) {
+            a[7] = sign * (1.0f - odd * 0x1p-24f);
+            a[middle + 7] = -sign * 0x1.8p-24f;
+            a[count - lanes + 8] = -a[7];
+            exercise(-sign * (odd ? 0x1p-24f : 0x1p-23f));
+        }
+    }
     finish_cases();
 }

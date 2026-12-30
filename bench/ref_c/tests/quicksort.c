@@ -523,5 +523,31 @@ int main(int argc, char **argv) {
         }
         compare_window(2, 32, 36);
     }
+    /* The pivot samples and all eleven variable pairs share a low
+       dword. C chooses the upper pivot and Blade the lower one. Tie
+       either pivot on both sides, or exchange the two pivot values. */
+    for (unsigned word = 0; word < 177147; ++word) {
+        uint64_t *a = data + 3;
+        uint64_t lo = split - carry, hi = split + carry;
+        data[0] = data[35] = split;
+        data[1] = data[36] = UINT64_MAX;
+        data[2] = data[34] = 0;
+        a[0] = a[30] = hi;
+        a[8] = a[22] = lo;
+        a[15] = split;
+        a[13] = lo - 1;
+        a[17] = hi + 1;
+        a[14] = hi - 1;
+        a[16] = lo + 1;
+        unsigned digits = word;
+        for (unsigned j = 1; j <= 12; ++j) {
+            if (j == 8) continue;
+            unsigned side = digits % 3;
+            a[j] = side == 0 ? lo : hi;
+            a[30 - j] = side == 1 ? hi : lo;
+            digits /= 3;
+        }
+        compare_window(3, 31, 37);
+    }
     finish_cases();
 }
