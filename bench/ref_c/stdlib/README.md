@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 3,313 workloads in both Blade Dev and Release,
+The first command checks 3,409 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -259,6 +259,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [candyrows](candyrows.blade) | Minimum candy allocation under neighboring rating constraints |
 | [changebags](changebags.blade) | Fewest coins and number of optimal multisets for each amount |
 | [firstbloom](firstbloom.blade) | Earliest day to make each number of bouquets from adjacent flowers |
+| [peelpoints](peelpoints.blade) | Layers of coordinatewise minima, with ties at coincident points |
+| [farwalk](farwalk.blade) | Farthest Manhattan distance from each point and the sum |
+| [midpairs](midpairs.blade) | Disjoint pairs of segments with a common midpoint |
+| [halftri](halftri.blade) | Incidence counts for triangles with half-integer area |
+| [trimarea](trimarea.blade) | Bounding box areas after dropping each point and ties for the minimum |
+| [skipstop](skipstop.blade) | Walking distance saved by omitting each interior stop on a route |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1341,6 +1347,44 @@ cannot overlap. C considers skipping each flower or ending a bouquet
 there. Blade scans each day in order, taking the earliest available
 blocks from left to right. For every feasible bouquet count, both record
 the first day it can be reached and the total flowers in bloom that day.
+
+Each point workload processes 64 sequences of lattice points. The side
+length bounds both coordinates, starting at zero. All checksums include
+the coordinates in input order. Coincident points keep distinct indices.
+
+The layer rows remove all coordinatewise minima at once and repeat until
+no points remain. A point dominates another if both its coordinates are
+no larger and at least one is smaller. C removes the undominated points
+in rounds. Blade scans a grid where each occupied site adds one to the
+larger depth from the previous row or column. Each point contributes its
+round number starting at one. The last value is the number of rounds.
+
+The farthest walk rows record the greatest Manhattan distance from each
+point and the sum of these distances. C examines every pair. Blade uses
+the extremes of the coordinate sums and differences.
+
+The midpoint rows count ways to pair four distinct indices into two
+segments with the same midpoint. C tests all three pairings. Blade
+indexes prior pairs by coordinate sums. For a new pair it subtracts
+matches sharing the earlier endpoint before adding any pairs ending
+at the new point. The checksum covers counts by last index and the total.
+
+The triangle rows count triples whose doubled area is odd. C computes
+area parity for each triple. Blade groups points by the parity of both
+coordinates. A triangle qualifies exactly when its vertices belong to
+three different groups. Both record each point's incidence count and
+the total number of qualifying triangles.
+
+The bounding box rows omit each point in turn. C recomputes the four
+extremes. Blade scans coordinate histograms after discounting one copy
+of the omitted point. Both record each remaining box's area, the minimum
+and the number of omissions attaining it. A line has area zero.
+
+The route rows record how much Manhattan distance each interior stop
+adds. C walks the route again without that stop. Blade checks each axis
+separately. Excursions outside the interval between neighboring stops
+cost twice the excess. Both also record the original length, the largest
+saving and the number of stops tied for that saving.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

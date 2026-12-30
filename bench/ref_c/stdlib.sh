@@ -264,6 +264,12 @@ if ! "$compiler" "$@" -std=c11 -pedantic -Wall -Wextra -Werror -O3 -ffunction-se
     "$src/bench_candyrows.c" "$src/candyrows.c" \
     "$src/bench_changebags.c" "$src/changebags.c" \
     "$src/bench_firstbloom.c" "$src/firstbloom.c" \
+    "$src/bench_peelpoints.c" "$src/peelpoints.c" \
+    "$src/bench_farwalk.c" "$src/farwalk.c" \
+    "$src/bench_midpairs.c" "$src/midpairs.c" \
+    "$src/bench_halftri.c" "$src/halftri.c" \
+    "$src/bench_trimarea.c" "$src/trimarea.c" \
+    "$src/bench_skipstop.c" "$src/skipstop.c" \
     "$src/tests.c" -lcrypto -o "$d/gcc"; then
     die 'C reference build failed. Check the C compiler and the OpenSSL development headers and libcrypto.'
 fi
@@ -353,6 +359,9 @@ edges="$edges blockerase wordranks"
 edges="$edges boxloads jumpcost"
 edges="$edges endpicks candyrows"
 edges="$edges changebags firstbloom"
+edges="$edges peelpoints farwalk"
+edges="$edges midpairs halftri"
+edges="$edges trimarea skipstop"
 
 build_suites() {
     target=$1; shift

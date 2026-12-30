@@ -168,6 +168,12 @@
 #include "candyrows.h"
 #include "changebags.h"
 #include "firstbloom.h"
+#include "peelpoints.h"
+#include "farwalk.h"
+#include "midpairs.h"
+#include "halftri.h"
+#include "trimarea.h"
+#include "skipstop.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -2150,6 +2156,60 @@ static void firstbloom_cases(void) {
           "one flower per bouquet");
 }
 
+static void peelpoints_cases(void) {
+    check(peelpoints_sample(1, 7, 1, 1) == UINT64_C(0x9ff747085632db1b),
+          "single minimum");
+    check(peelpoints_sample(1, 5, 6, 3) == UINT64_C(0xa16bd5822d7d5d06),
+          "duplicates on the first of four layers");
+    check(peelpoints_sample(1, 63, 24, 11) == UINT64_C(0x4684db5a52022808),
+          "eight layers");
+}
+
+static void farwalk_cases(void) {
+    check(farwalk_sample(1, 7, 1, 1) == UINT64_C(0x9ffaac085635bc91),
+          "no other point");
+    check(farwalk_sample(1, 5, 6, 3) == UINT64_C(0xb972cbf9dc6da815),
+          "farthest distances total seventeen");
+    check(farwalk_sample(1, 63, 32, 11) == UINT64_C(0x48980bcb3dd80f20),
+          "diameter eighteen");
+}
+
+static void midpairs_cases(void) {
+    check(midpairs_sample(1, 7, 4, 1) == UINT64_C(0x8fe72b7a4c61b061),
+          "three pairings of coincident points");
+    check(midpairs_sample(1, 5, 6, 3) == UINT64_C(0xa75e8010622b8af7),
+          "two disjoint pairings");
+    check(midpairs_sample(1, 63, 16, 11) == UINT64_C(0x1bb2dc8be732beca),
+          "eight shared midpoints counting multiplicities");
+}
+
+static void halftri_cases(void) {
+    check(halftri_sample(1, 7, 3, 1) == UINT64_C(0x18a5210383502249),
+          "degenerate triple");
+    check(halftri_sample(1, 5, 6, 3) == UINT64_C(0x35ea852e319dbd43),
+          "ten triangles with odd doubled area");
+    check(halftri_sample(1, 63, 20, 11) == UINT64_C(0x47407dfcf07e39d7),
+          "370 half-integral triangles");
+}
+
+static void trimarea_cases(void) {
+    check(trimarea_sample(1, 7, 2, 1) == UINT64_C(0x1efac5090aef46bb),
+          "two singleton boxes");
+    check(trimarea_sample(1, 5, 6, 3) == UINT64_C(0x18d56cb2f1b7266d),
+          "two deletions halve the area");
+    check(trimarea_sample(1, 63, 28, 11) == UINT64_C(0xe45afac61f7459f1),
+          "all deletions leave the full box");
+}
+
+static void skipstop_cases(void) {
+    check(skipstop_sample(1, 7, 3, 1) == UINT64_C(0x18a5200383502096),
+          "coincident stops");
+    check(skipstop_sample(1, 5, 6, 3) == UINT64_C(0x0470b30227e8b750),
+          "two best detours save four steps");
+    check(skipstop_sample(1, 63, 32, 11) == UINT64_C(0xeaee9c7c00584628),
+          "three ties at eighteen steps");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -2335,4 +2395,10 @@ void test_kernels(void) {
     candyrows_cases();
     changebags_cases();
     firstbloom_cases();
+    peelpoints_cases();
+    farwalk_cases();
+    midpairs_cases();
+    halftri_cases();
+    trimarea_cases();
+    skipstop_cases();
 }

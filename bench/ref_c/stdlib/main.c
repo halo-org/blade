@@ -393,5 +393,11 @@ int main(void) {
     bench_candyrows();
     bench_changebags();
     bench_firstbloom();
+    bench_peelpoints();
+    bench_farwalk();
+    bench_midpairs();
+    bench_halftri();
+    bench_trimarea();
+    bench_skipstop();
     return fflush(stdout) != 0;
 }

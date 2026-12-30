@@ -236,6 +236,12 @@ void bench_endpicks(void);
 void bench_candyrows(void);
 void bench_changebags(void);
 void bench_firstbloom(void);
+void bench_peelpoints(void);
+void bench_farwalk(void);
+void bench_midpairs(void);
+void bench_halftri(void);
+void bench_trimarea(void);
+void bench_skipstop(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,
