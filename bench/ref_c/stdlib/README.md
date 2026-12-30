@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 2,545 workloads in both Blade Dev and Release,
+The first command checks 2,641 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -211,6 +211,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [shoremap](shoremap.blade) | Coastline exposed to open water, excluding the shores of lakes |
 | [palparts](palparts.blade) | Fewest palindromes forming each prefix and the number of optimal partitions |
 | [ropejoins](ropejoins.blade) | Shortest pairs of ropes joined at each step and the total length processed |
+| [nextkeys](nextkeys.blade) | Lexicographic successors of byte keys with repeated symbols and wraparound |
+| [majorities](majorities.blade) | Strict majority votes for every prefix, including ties and changes of winner |
+| [fuelstarts](fuelstarts.blade) | Minimum starting fuel for each rotation of a circular trip |
+| [lightmap](lightmap.blade) | Horizontal and vertical lamp coverage on square grids with walls |
+| [codeways](codeways.blade) | Ways to split decimal prefixes into codes from 1 to 26 without leading zeros |
+| [wirecost](wirecost.blade) | Minimum wiring cost between points at Manhattan distances, including coincident points |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -980,6 +986,44 @@ sorts the original lengths and takes from the fronts of two queues.
 Joined lengths arrive in nondecreasing order, so the second queue
 needs no sorting. C maintains a min-heap. Both record each pair of
 lengths and the total cost.
+
+The key rows record the initial bytes and the next eight permutations
+in lexicographic order. The greatest key wraps to the least. Blade swaps
+the byte before the longest nonincreasing suffix with the rightmost
+larger byte and reverses the suffix. C counts symbols from the end and
+rebuilds the suffix in ascending order.
+
+The majority rows record each vote, the winner of the prefix and the
+number of prefixes with a winner. Votes range from zero to eight. A
+winner needs more than half the votes. Nine means there is no winner.
+Blade cancels pairs of unequal votes and counts the remaining candidate
+in the prefix. C tracks the leader with a frequency table.
+
+The fuel rows visit every station in order, collecting fuel before
+paying the same cost for each leg. Blade finds the largest drop below
+the starting balance over a lap using a window of prefix sums. The
+initial offset covers the greatest possible deficit over two laps.
+C works backward to find the reserve needed for each suffix and adds
+the constraint for the wrapped part of the trip. Both record the fuel
+at each station, each minimum reserve and the mask and count of starts
+that need no reserve.
+
+Lamps illuminate their own cell and shine in four directions until
+a wall or the edge of the grid. Blade expands separate horizontal and
+vertical masks one step per round. C traces rays from each lamp. Both
+record the walls, lamps, two coverage masks and number of lit cells.
+
+The code rows count ways to split each prefix into decimal numbers
+from 1 to 26. A zero is valid only at the end of 10 or 20. Blade
+parses each pair of adjacent digits and combines the counts for the
+previous two prefixes. C propagates each count forward to valid code
+endpoints. Both record every digit and prefix count.
+
+The wiring rows minimize the total Manhattan distance needed to connect
+all points. Blade grows a tree by adding the closest point outside it.
+C processes edges by length and joins separate components. Different
+trees can minimize the cost, but the sorted edge lengths agree. Both
+record the coordinates, sorted lengths and total cost.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
