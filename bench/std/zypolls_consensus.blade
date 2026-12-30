@@ -1,0 +1,165 @@
+(module ZypollsConsensus
+  (export main)
+  (import NativeHost Host FdIo Bytes Sha512)
+
+  (fn mix ((h u64) (value u64)) u64
+    (bounds (stack 24) (heap 0) (steps 7))
+
+    (* (^ h value) 1099511628211))
+
+  (fn digest ((h u64) (data (slice u8))) u64
+    (uses (read data))
+    (bounds (stack 1128) (heap 0) (steps 1137159751307))
+
+    (let (mut sum) (type (array u8 64)))
+    (assert (sha512 data sum))
+    (for j 0 64
+      (invariant (<= j 64))
+      (set! h (mix h (at sum j))))
+
+    h)
+
+  (fn pattern ((i u64) (n u64) (salt u64)) u64
+    (bounds (stack 72) (heap 0) (steps 1436))
+
+    (assert (<= n 12))
+    (let (mut packed) (type u64 0))
+    (for j 0 n
+      (invariant (<= j n))
+      (let value
+        (+ (* 31 i i) (* 43 j j) (* 23 i j) (* 13 j) (* (+ salt 2) (+ j 5) (+ i 1))))
+      (let v
+        (cond
+          (on (== i 0) (u64 0))
+          (on (== i 1) (u64 7))
+          (on (== i 2) (% j 8))
+          (on (== i 3) (% (- n (+ j 1)) 8))
+          (on (== i 4) (* 7 (% j 2)))
+          (on (== i 5) (/ j 3))
+          (% (% value 251) 8)))
+      (set! packed (| packed (<< v (* 3 j)))))
+
+    packed)
+
+  (fn digit ((packed u64) (i u64)) u64
+    (bounds (stack 24) (heap 0) (steps 13))
+
+    (assert (< i 12))
+    (& (>> packed (* 3 i)) 7))
+
+  (fn rank ((d u64) (candidate u64)) u64
+    (bounds (stack 32) (heap 0) (steps 23))
+
+    (let first (% d 4))
+    (% (select (< d 4) (- (+ 4 candidate) first) (- (+ 4 first) candidate)) 4))
+
+  (fn sample ((h u64) (packed u64) (n u64)) u64
+    (bounds (stack 1376) (heap 0) (steps 1137159775890))
+
+    (assert (>= n 3))
+    (assert (<= n 12))
+    (let (mut against) (type (array u8 16)))
+    (for i 0 n
+      (invariant (<= i n))
+      (let d (digit packed i))
+      (for a 0 4
+        (invariant (<= a 4))
+        (let pos (rank d a))
+        (for b 0 4
+          (invariant (<= b 4))
+          (when (< (rank d b) pos)
+            (let key (+ (* a 4) b))
+            (set! (at against key) (u8 (+ 1 (u64 (at against key)))))))))
+
+    (let (mut score) (type (array u8 16)))
+    (let (mut first) (type (array u8 16)))
+    (for i 0 15
+      (invariant (<= i 15))
+      (let mask (+ i 1))
+      (let (mut best) (type u64 73))
+      (for a 0 4
+        (invariant (<= a 4))
+        (let bit (<< 1 a))
+        (when (!= (& mask bit) 0)
+          (let rest (^ mask bit))
+          (let (mut cost) (u64 (at score rest)))
+          (for b 0 4
+            (invariant (<= b 4))
+            (when (!= (& rest (<< 1 b)) 0)
+              (set! cost (+ cost (u64 (at against (+ (* a 4) b)))))))
+
+          (when (< cost best)
+            (set! best cost)
+            (set! (at first mask) (u8 a)))))
+
+      (assert (<= best (* 6 n)))
+      (set! (at score mask) (u8 best)))
+
+    (let (mut result) (type (array u8 5)))
+    (let (mut pending) (type u64 15))
+    (for i 0 4
+      (invariant (<= i 4))
+      (let winner (at first pending))
+      (set! (at result i) winner)
+      (set! pending (^ pending (<< 1 (u64 winner)))))
+
+    (assert (== pending 0))
+    (set! (at result 4) (at score 15))
+    (digest h (window result 0 5)))
+
+  (fn consensus ((n u64) (salt u64)) u64
+    (bounds (stack 1432) (heap 0) (steps 72778225750032))
+
+    (let (mut h) (type u64 1))
+    (for i 0 64
+      (invariant (<= i 64))
+      (set! h (sample h (pattern i n salt) n)))
+
+    h)
+
+  (fn measure ((label (slice u8)) (units u64) (start u64) (hash u64) (expected u64))
+    unit
+    (uses linux (read label))
+    (bounds (stack 256) (heap 0) (steps 1507533523319))
+
+    (let stop (linux-ns))
+    (assert (== hash expected))
+    (assert (write-str 1 label))
+    (assert (write-str 1 " checksum=0x"))
+    (assert (write-hex 1 hash))
+    (when (== (argc) 1)
+      (assert (and (!= stop ClockFailed) (> stop start)))
+      (assert (write-str 1 " ns="))
+      (assert (write-u64 1 (- stop start)))
+      (assert (write-str 1 " ops-per-second="))
+      (assert (write-u64 1 (/ (* units 1000000000) (- stop start)))))
+    (assert (write-line 1 ""))
+    unit)
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 1504) (heap 0) (steps 594286077070948))
+    (spec
+      (ensures (== result 0)))
+
+    (when (and (!= (argc) 1) (not (and (== (argc) 2) (equal-bytes (argv 1) "--check"))))
+      (let _ (exit-group 1)))
+    (measure "zypolls-consensus-3-101" 64
+      (linux-ns)
+      (consensus 3 101) 0x64f2739a429e35bb)
+    (measure "zypolls-consensus-4-83" 64 (linux-ns) (consensus 4 83) 0xe6f780c7640a0c41)
+    (measure "zypolls-consensus-5-67" 64 (linux-ns) (consensus 5 67) 0xecd74ad0ef7914f5)
+    (measure "zypolls-consensus-6-151" 64
+      (linux-ns)
+      (consensus 6 151) 0xee1c14fb5ce6e10)
+    (measure "zypolls-consensus-7-47" 64 (linux-ns) (consensus 7 47) 0x815307d5d630fce9)
+    (measure "zypolls-consensus-8-131" 64
+      (linux-ns)
+      (consensus 8 131) 0x80fa7e1fa7cad5a5)
+    (measure "zypolls-consensus-10-113" 64
+      (linux-ns)
+      (consensus 10 113) 0x841d3021239ea6a1)
+    (measure "zypolls-consensus-12-103" 64
+      (linux-ns)
+      (consensus 12 103) 0xc388497fce337af0)
+    0))

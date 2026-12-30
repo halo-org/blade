@@ -2149,3 +2149,51 @@ and SHA-512 digests for the timed rows, eight alternate rows, all 4,096
 four-digit sequences and all 1,024 five-digit sequences over zero,
 three, five and six. Digest checks use Python and libsodium. Neither is
 needed to run the benchmarks.
+
+## Rankings and voting weights
+
+Each `zypolls-<operation>-<n>-<salt>` row uses the same inputs and
+SHA-512 checksum scheme as the vehicle benchmarks. Indices start at
+zero. Result fields take one byte unless noted otherwise.
+
+- `zypolls_consensus` minimizes pairwise disagreements with the ballots
+  for four candidates. Each digit ranks its value modulo four
+  first. The order then advances cyclically for digits below four and
+  retreats for the rest. For each subset, try each possible first
+  candidate. Start with the best score for the remaining subset. For
+  each remaining candidate, add one for each ballot that ranks that
+  candidate ahead of the proposed first candidate. The result
+  gives the lexicographically first optimal order and the total number
+  of disagreements, at most six per ballot.
+- `zypolls_council` distributes `2n + 1` seats among parties. Each
+  party has one vote plus its digit. Each seat goes to the party with
+  the largest `votes / (2 * seats + 1)` at that point. Comparing
+  cross products gives exact ties, which favor lower indices. The result
+  records the winning party for each seat in succession.
+- `zypolls_districts` divides a row of precincts into groups of two or
+  three. Each precinct has seven voters, with its digit voting red.
+  A district needs a strict red majority to count as a win. For every
+  prefix of length at least two, the result gives the most districts
+  red can win and the number of partitions attaining that maximum.
+  Trying each last district extends only complete partitions.
+- `zypolls_pairing` assigns each of `n` applicants to one of `n` seats.
+  Applicant `i` lists seats in cyclic order starting at digit `i` modulo
+  `n`. Seat `j` ranks applicants cyclically starting at `j` plus digit
+  `j` modulo `n`. Each seat keeps the better offer. A rejected applicant
+  tries the next choice, so there are at most `n * n` proposals.
+  The result lists the eventual occupants in seat order.
+- `zypolls_swings` gives each voter one plus its digit in votes. For each
+  voter it counts losing coalitions that would reach a strict majority
+  by adding that voter. A table counts subsets by weight. To exclude
+  a voter of weight `w`, subtract the count already computed without
+  that voter at weight `s - w` from the full count at `s`. Each result
+  is a little-endian 16-bit count, at most 2,048.
+
+Independent Python checks try all 24 candidate orders, sort all possible
+seat quotients, enumerate partitions, resolve proposals in parallel
+rounds and enumerate coalitions without each voter. The matching check
+also rules out any applicant and seat that prefer each other to their
+assigned partners. Input coverage and digest checks match the vehicle
+benchmarks. Both families also cover every sequence of three or five
+digits and all 4,096 sequences of twelve digits drawn from zero and
+seven.
