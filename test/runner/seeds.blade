@@ -966,6 +966,151 @@
       "relocated entry, load offset and paired ELF extents")
     checks)
 
+  (fn split-operands ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
+
+    (let names "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15")
+    (let (mut elf) (type (array u8 167)))
+    (let _ (append elf 0 (window (load "build/hex0") 0 120)))
+    (set! (at elf 120) 0xe8)
+    (let _ (append elf 126 (binary "0fb6")))
+    (set! (at elf 129) 0x24)
+    (let (mut checks) (type u64 0))
+    (for base 0 2
+      (let src (select (== base 0) "[rsp-" "[r12-"))
+      (let dst (select (== base 0) "[r12+" "[rsp+"))
+      (let (mut xs) (Cursor names))
+      (for x 0 16
+        (let lhs (next-item (ref xs)))
+        (let first (args ":zero call fwd :again movb" (join lhs (join "," src))))
+        (let last (args ":fwd lea" (join lhs ",again ja zero :done call again")))
+        (let (mut ys) (Cursor names))
+        (for y 0 16
+          (let rhs (next-item (ref ys)))
+          (let center (args "] lea" (join rhs (join ",done test " dst))))
+          (let tail (args (join "]," rhs) last))
+          (for mode 0 3
+            (let minus (select (== mode 0) (- 0x80000000 x) (+ 121 x)))
+            (let plus (select (== mode 1) (- 0x7fffffff y) (+ 120 y)))
+            (let read (join first (number minus)))
+            (let code (join read (join center (join (number plus) tail))))
+            (let lea (+ (u64 130) (select (<= minus 128) 1 4)))
+            (let test (+ lea 7))
+            (let fwd (+ test 4 (select (< plus 128) 1 4)))
+            (let done (+ fwd 13))
+            (let rx (+ 0x48 (* 4 (/ x 8))))
+            (let ry (+ 0x48 (* 4 (/ y 8))))
+            (let fx (* 8 (% x 8)))
+            (let fy (* 8 (% y 8)))
+            (rel32 elf 121 fwd)
+            (set! (at elf 125) (+ rx base))
+            (set! (at elf 128) (+ fx (select (<= minus 128) 0x44 0x84)))
+            (for i 0 (- lea 130)
+              (set! (at elf (+ 130 i)) (u8 (>> (- 0x100000000 minus) (* 8 i)))))
+
+            (set! (at elf lea) ry)
+            (set! (at elf (+ lea 1)) 0x8d)
+            (set! (at elf (+ lea 2)) (+ 5 fy))
+            (rel32 elf (+ lea 3) done)
+            (set! (at elf test) (+ ry (- 1 base)))
+            (set! (at elf (+ test 1)) 0x85)
+            (set! (at elf (+ test 2)) (+ fy (select (< plus 128) 0x44 0x84)))
+            (set! (at elf (+ test 3)) 0x24)
+            (for i 0 (- fwd (+ test 4))
+              (set! (at elf (+ test 4 i)) (u8 (>> plus (* 8 i)))))
+
+            (set! (at elf fwd) rx)
+            (set! (at elf (+ fwd 1)) 0x8d)
+            (set! (at elf (+ fwd 2)) (+ 5 fx))
+            (rel32 elf (+ fwd 3) 125)
+            (let _ (append elf (+ fwd 7) (binary "0f87")))
+            (rel32 elf (+ fwd 9) 120)
+            (set! (at elf done) 0xe8)
+            (rel32 elf (+ done 1) 125)
+            (set! checks
+              (+ checks (encoded s code (window elf 0 (+ done 5)) "stack=48"))))
+
+          (compare-fed s "@/asm0" 1
+            (join first (join "1" (join center (join "1" (join tail " :fwd"))))) "")
+          (set! checks (+ checks 1)))))
+
+    (need
+      (== checks (* 2 16 16 10)) "byte loads and tests across interleaved RIP fixups")
+    checks)
+
+  (fn dense-refills ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
+
+    (let upper "0123456789ABCDEF")
+    (let lower "0123456789abcdef")
+    (let text (mmap 16388))
+    (let out (mmap 8193))
+    (set! (at text 0) 9)
+    (for i 0 8191
+      (set! (at text (+ 1 (* 2 i))) (at upper (% (/ i 16) 16)))
+      (set! (at text (+ 2 (* 2 i))) (at lower (% i 16)))
+      (set! (at out i) (u8 i)))
+
+    (let (mut checks) (type u64 0))
+    (for i 0 256
+      (set! (at text 16383) (at upper (/ i 16)))
+      (set! (at text 16384) (at lower (% i 16)))
+      (set! (at text 16385) (at upper (% i 16)))
+      (set! (at text 16386) (at lower (/ i 16)))
+      (set! (at text 16387) 255)
+      (set! (at out 8191) i)
+      (set! (at out 8192) (+ (* 16 (% i 16)) (/ i 16)))
+      (compare-fed s "@/hex0" 0 (window text 0 16387) out)
+      (compare-fed s "@/hex0" 1 text out)
+      (compare-fed s "@/hex0" 1 (window text 0 16386) (window out 0 8192))
+      (compare-fed s "@/hex0" 1 (window text 0 16384) (window out 0 8191))
+      (set! (at text 16384) 0)
+      (compare-fed s "@/hex0" 1 text (window out 0 8191))
+      (set! checks (+ checks 5)))
+
+    (need (== checks (* 256 5)) "hex output prefix and pending nibble on dense refill")
+    checks)
+
+  (fn conflicting-extents ((s (ref Launch)) (simulate bool)) u64
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
+
+    (let (mut files) (Cursor "build/hex0 build/asm0 build/lisp0"))
+    (let file (path s "@/extent"))
+    (let (mut checks) (type u64 0))
+    (for i 0 (select simulate 2 3)
+      (let original (load (next-item (ref files))))
+      (let size (len original))
+      (let image (join original (window original 0 64)))
+      (let data (mmap (len image)))
+      (let _ (append data 0 image))
+      (let lengths (view-as u64 (window data 96 16)))
+      (let edges (u32s 1 2 3 4 7 8 9 15 16 17 31 32 33 62 63 64))
+      (let dense (or simulate (== i 0)))
+      (for lane 0 (select dense 64 16)
+        (let delta (select dense (+ lane 1) (u64 (at edges (% lane 16)))))
+        (for side 0 2
+          (let short (== side 0))
+          (let n (select short (- size delta) (+ size delta)))
+          (set! (at lengths 0) (select short n size))
+          (set! (at lengths 1) (select short size n))
+          (save file (window data 0 n))
+          (if simulate
+            (body
+              (quiet s "@/sim-dev @/extent @/input" 3)
+              (quiet s "@/sim-rel @/extent @/input" 3)
+              (set! checks (+ checks 2)))
+            (body
+              (reject-image s file i)
+              (set! checks (+ checks 1)))))))
+
+    (need
+      (== checks (select simulate 512 192))
+      "ELF truncation and trailer with mismatched memory size")
+    checks)
+
   (fn seed ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 393216) (heap 67108864) (steps 18446744073709551615))
@@ -1016,10 +1161,16 @@
         (header-substitutions s true)
         (header-bits s true)
         (header-crossings s true)
+        (conflicting-extents s true)
         (coupled-fields s true)))
     (let digits (digit-pairs s))
     (let resumed
-      (+ (hex-resume s) (interrupted-pairs s) (hex-refills s) (double-refills s)))
+      (+
+        (hex-resume s)
+        (interrupted-pairs s)
+        (hex-refills s)
+        (dense-refills s)
+        (double-refills s)))
     (let register-checks (register-domain s))
     (let labels
       (+
@@ -1029,9 +1180,10 @@
         (sib-fixups s)
         (crossed-labels s)
         (mixed-width-fixups s)
+        (split-operands s)
         (crossed-bases s)))
     (let asm-simulations
-      (+ (* 2 256 7) (* 2 2 2 16 32) (* 2 2 16 16 2) (* 2 2 16 16 3)))
+      (+ (* 2 256 7) (* 2 2 2 16 32) (* 2 2 16 16 2) (* 2 2 16 16 3) (* 2 2 16 16 3)))
     (let hex-simulations (* 2 3 256))
     (count-field "seed_checks="
       (+ 19 count (* 256 6) 512 176 simulated digits resumed register-checks labels))
@@ -1092,6 +1244,7 @@
         (header-substitutions s false)
         (header-bits s false)
         (header-crossings s false)
+        (conflicting-extents s false)
         (coupled-fields s false)))
     (let other (audit s "build/blade_rel --internal-release"))
     (let b (seed-fragments s))
@@ -1100,6 +1253,7 @@
         (header-substitutions s false)
         (header-bits s false)
         (header-crossings s false)
+        (conflicting-extents s false)
         (coupled-fields s false)))
     (let checked (audit s "build/blade_rel build"))
     (let c (seed-fragments s))
@@ -1108,6 +1262,7 @@
         (header-substitutions s false)
         (header-bits s false)
         (header-crossings s false)
+        (conflicting-extents s false)
         (coupled-fields s false)))
     (need (and (== a 36) (== b 36) (== c 36)) "seed ELF fragment checks")
     (need (and (same first other) (same first checked)) "seed ELF reports differ")
