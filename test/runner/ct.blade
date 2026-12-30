@@ -1,5 +1,5 @@
 (module CtCases
-  (export ct-suite verify-cell verify-replay verify-vectors)
+  (export ct-suite verify-cell verify-matrix verify-replay verify-vectors)
   (import Process NativeTest Fixtures Workspace LibraryCases CryptoCases CryptoTrace)
 
   (const entry (slice u8) "test/blade/ct/ct_verify_entry.blade")
@@ -449,23 +449,11 @@
 
   (const RouteStride u64 77)
 
-  (fn record-route
-    ((t (ref Totals))
-      (name (slice u8))
-      (left (slice u8))
-      (right (slice u8))
-      (stripe (slice u8))
-      (ramp (slice u8))) unit
-    (uses linux (write t) (read name left right stripe ramp))
+  (fn index-route ((t (ref Totals)) (name (slice u8)) (row (slice u8))) unit
+    (uses linux (write t) (read name row))
     (bounds (stack 2048) (steps 36028797018963968))
 
-    (need (not (and (same left right) (same left stripe) (same left ramp))) name)
-    (need (< t.route-count RouteCount) name)
-    (let (mut row) (type (array u8 76)))
-    (let second (append row 0 left))
-    (let third (append row second right))
-    (let fourth (append row third stripe))
-    (need (== (append row fourth ramp) (len row)) name)
+    (need (and (< t.route-count RouteCount) (== (+ (len row) 1) RouteStride)) name)
     (let slots (/ (len t.routes) RouteStride))
     (let (mut home) (type u64 0))
     (for i 0 (len row)
@@ -482,6 +470,35 @@
       (need (not (same row (window t.routes data (len row)))) name))
 
     (need false "CT route table full")
+    (return unit))
+
+  (fn record-route
+    ((t (ref Totals))
+      (name (slice u8))
+      (left (slice u8))
+      (right (slice u8))
+      (stripe (slice u8))
+      (ramp (slice u8))) unit
+    (uses linux (write t) (read name left right stripe ramp))
+    (bounds (stack 4096) (steps 72057594037927936))
+
+    (need (not (and (same left right) (same left stripe) (same left ramp))) name)
+    (let (mut row) (type (array u8 76)))
+    (let second (append row 0 left))
+    (let third (append row second right))
+    (let fourth (append row third stripe))
+    (need (== (append row fourth ramp) (len row)) name)
+    (return (index-route t name row)))
+
+  (fn report-cells ((t (ref Totals)) (pairs u64)) unit
+    (uses linux (read t))
+    (bounds (stack 4096) (steps 8796093022208))
+
+    (metric "" t.verified)
+    (metric " " t.rejected)
+    (metric " " t.refused)
+    (metric " " pairs)
+    (let _ (write 1 "\n"))
     (return unit))
 
   (fn verify-cell ((s (ref Launch)) (name (slice u8))) unit
@@ -503,18 +520,35 @@
             " 7 |   (fn consume ((value u64) (limit u64) (data (slice u8))) u64")
           (exact-line s.errors
             "   |       ^^^^^^^ native verification failed for this function")) name))
-    (metric "" t.verified)
-    (metric " " t.rejected)
-    (metric " " t.refused)
-    (metric " " pairs)
-    (let _ (write 1 "\n"))
-    (return unit))
+    (return (report-cells t pairs)))
 
   (const first-lanes (slice u8) "@/a @/b @/c @/d @/e")
 
   (const last-lanes (slice u8) "@/f @/g @/h @/i @/j")
 
   (const route-lanes (slice u8) "@/k @/l @/m @/n @/o @/p @/q @/r @/s @/t")
+
+  (fn cell-report
+    ((t (ref Totals)) (name (slice u8)) (reports (ref Cursor)) (cells u64)) u64
+    (uses linux (write t reports) (read name))
+    (bounds (stack 8192) (steps 8796093022208))
+
+    (let (mut row) (Cursor (split reports 10)))
+    (let verified (decimal (next-item (ref row))))
+    (let rejected (decimal (next-item (ref row))))
+    (let refused (decimal (next-item (ref row))))
+    (let traces (decimal (next-item (ref row))))
+    (need
+      (and
+        (== (len row.data) 0)
+        (== verified (* cells 4))
+        (== rejected (* cells 2))
+        (== refused (* cells 2))
+        (== traces (* cells 114))) name)
+    (set! t.verified (+ t.verified verified))
+    (set! t.rejected (+ t.rejected rejected))
+    (set! t.refused (+ t.refused refused))
+    (return traces))
 
   (fn check-cells ((s (ref Launch)) (t (ref Totals)) (name (slice u8)) (count u64)) u64
     (uses linux (write s t) (read name))
@@ -527,22 +561,7 @@
     (let (mut reports) (Cursor (paired-output s first second)))
     (let (mut pairs) (type u64 0))
     (for i 0 count
-      (let (mut row) (Cursor (split (ref reports) 10)))
-      (let verified (decimal (next-item (ref row))))
-      (let rejected (decimal (next-item (ref row))))
-      (let refused (decimal (next-item (ref row))))
-      (let traces (decimal (next-item (ref row))))
-      (need
-        (and
-          (== (len row.data) 0)
-          (== verified 4)
-          (== rejected 2)
-          (== refused 2)
-          (== traces 114)) name)
-      (set! t.verified (+ t.verified verified))
-      (set! t.rejected (+ t.rejected rejected))
-      (set! t.refused (+ t.refused refused))
-      (set! pairs (+ pairs traces)))
+      (set! pairs (+ pairs (cell-report t name (ref reports) 1))))
 
     (need (== (len reports.data) 0) "unexpected channel report")
     (return pairs))
@@ -754,9 +773,8 @@
     (need (== count (select dual 13 11)) "CT handler count")
     (return pairs))
 
-  (fn carrier-matrix
-    ((s (ref Launch)) (t (ref Totals)) (family (slice u8)) (variants u64)) u64
-    (uses linux (write s t) (read family))
+  (fn verify-matrix ((s (ref Launch)) (family (slice u8))) unit
+    (uses linux (write s) (read family))
     (bounds (stack 393216) (heap 1073741824) (steps 18446744073709551615))
 
     (let simple (same family "carrier"))
@@ -778,6 +796,11 @@
       "CT carrier channel tables")
     (let table (join channels routes))
     (let cases (load (join prefix ".cases")))
+    (let variants (prefix-lines cases "@"))
+    (let cells (* variants 4 20))
+    (let (mut counts) (type Totals))
+    (let t (ref counts))
+    (set! t.routes (mmap (* 2 cells RouteStride)))
     (let transport-stem (select simple "" (join family "_")))
     (let transports
       (load (join "test/blade/ct/" (join transport-stem "transports.cases"))))
@@ -822,6 +845,31 @@
       (need (== (len cols.data) 0) carrier))
 
     (need (== (len rows.data) 0) "carrier input count")
+    (need (== t.route-count cells) family)
+    (report-cells t pairs)
+    (for i 0 (* 2 cells)
+      (let start (* i RouteStride))
+      (when (== (at t.routes start) 1)
+        (let row (window t.routes (+ start 1) (- RouteStride 1)))
+        (need (== (write 1 row) (len row)) family)))
+
+    (return unit))
+
+  (fn carrier-matrix
+    ((s (ref Launch)) (t (ref Totals)) (family (slice u8)) (variants u64)) u64
+    (uses linux (write s t) (read family))
+    (bounds (stack 393216) (heap 1073741824) (steps 18446744073709551615))
+
+    (execute s (args "@/cell-runner @ matrix" family) 0)
+    (require s (== (len s.errors) 0) family)
+    (let cells (* variants 4 20))
+    (let (mut reports) (Cursor s.output))
+    (let pairs (cell-report t family (ref reports) cells))
+    (let width (- RouteStride 1))
+    (need (== (len reports.data) (* cells width)) family)
+    (for i 0 cells
+      (index-route t family (window reports.data (* i width) width)))
+
     (return pairs))
 
   (const batch-first (slice u8) "@/a @/b @/c")
