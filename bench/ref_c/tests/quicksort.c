@@ -636,5 +636,24 @@ int main(int argc, char **argv) {
         }
         compare_window(7, 33, 47);
     }
+    /* Straddle a 32-bit carry with triples sharing the same middle
+       value. Rotate each triple to change which sample the pivot sees
+       without changing the multiset of values in the window. */
+    for (unsigned word = 0; word < 177147; ++word) {
+        for (unsigned i = 0; i < 8; ++i) {
+            data[i] = UINT64_MAX - i;
+            data[41 + i] = i;
+        }
+        unsigned digits = word;
+        for (unsigned j = 0; j < 11; ++j) {
+            unsigned turn = digits % 3;
+            uint64_t *p = data + 8 + 3 * j;
+            p[turn] = split - j - 1;
+            p[(turn + 1) % 3] = split;
+            p[(turn + 2) % 3] = split + j + 1;
+            digits /= 3;
+        }
+        compare_window(8, 33, 49);
+    }
     finish_cases();
 }

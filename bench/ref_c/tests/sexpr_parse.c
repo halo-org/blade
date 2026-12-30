@@ -898,5 +898,31 @@ int main(int argc, char **argv) {
                   ast[last - 1].next == last && !ast[last].next, "quoted tail");
         }
     }
+    /* Empty lists on both sides of a nested child have no first
+       link but must still point to the next atom or quoted string. Reserve
+       one of the sixteen open slots for the empty list. End the first
+       atom at whitespace or at the next opening parenthesis. */
+    for (unsigned trial = 0; trial < 16; ++trial) {
+        unsigned n = 8 + trial / 2;
+        size_t start = size - 12 * n;
+        memset(source + size - 1024, ' ', 1024);
+        for (unsigned i = 0; i < n; ++i) {
+            memcpy(source + start + 5 * i, trial % 2 ? "(()vw" : "(()v ", 5);
+            memcpy(source + size - 7 * (i + 1), "()\";)\")", 7);
+        }
+        exercise(1024);
+        check(used == 5 * n, "empty list sibling count");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned id = 3 * i + 1, last = used - 2 * i;
+            node *p = ast + id;
+            check(p->start == start + 5 * i && p->end == size - 7 * i &&
+                  p->first == id + 1 && p->next == (i ? last + 1 : 0), "paired list");
+            check(!p[1].first && p[1].next == id + 2 && p[2].next == id + 3 &&
+                  p[2].end == p->start + 4 + trial % 2,
+                  "empty head link");
+            check(!ast[last - 1].first && ast[last - 1].next == last &&
+                  !ast[last].next && ast[last].end == p->end - 1, "empty tail link");
+        }
+    }
     finish_cases();
 }

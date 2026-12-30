@@ -814,6 +814,25 @@ static void shared_factor(uint32_t x, uint32_t y) {
     returns(factor * (sum - factor), lines / 8);
 }
 
+/* Recover the XOR value by adding back the product just subtracted.
+   The last multiply reads that restored factor from a different bank. */
+static void restore_factor(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 8; ++i) {
+        unsigned a = 1 + i % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nxor r0 r%u\nmul r%u r0\n"
+                         "sub r0 r%u\nadd r%u r0\nmul r0 r%u\nret\n",
+                         x, a, y, a, a, a, a, a);
+        check(n > 0 && (size_t)n < sizeof source - pos, "factor recovery overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + 3 * 3 + 2 * 4 + 1;
+    }
+    exercise(want);
+    uint64_t factor = x ^ y;
+    returns((factor - factor * y) * factor, lines / 8);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -1018,5 +1037,9 @@ int main(int argc, char **argv) {
     shared_factor(65537, 65535);
     shared_factor(INT32_MAX, UINT32_C(1) << 31);
     shared_factor(UINT32_MAX, UINT32_MAX);
+    restore_factor(UINT32_MAX, 1);
+    restore_factor(65535, 65536);
+    restore_factor(UINT32_C(1) << 31, INT32_MAX);
+    restore_factor(0, UINT32_MAX);
     finish_cases();
 }

@@ -967,6 +967,30 @@ static void sidestep(unsigned n, int reverse) {
     finish_trace();
 }
 
+/* Drain pairs of adjacent keys from opposite ends. Reinsert the
+   upper half of each pair while the lower half remains absent. */
+static void paired_edges(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    for (unsigned i = 1; i <= n; ++i) {
+        command(add, 4 * i, 0);
+        command(add, 4 * i + 1, 0);
+    }
+    for (unsigned j = 0; j < n; ++j) {
+        unsigned i = (j % 2 == (unsigned)reverse) ? 1 + j / 2 : n - j / 2;
+        uint32_t key = 4 * i;
+        command(drop, key + 1, key + 1);
+        command(drop, key, key);
+        command(add, key + 1, 0);
+        command(probe, key, 0);
+        command(probe, key + 1, key + 1);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "surviving odd keys");
+    for (unsigned i = 1; i <= n; ++i) command(drop, 4 * i + 1, 4 * i + 1);
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -1123,6 +1147,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         sidestep(domains[i], 0);
         sidestep(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        paired_edges(domains[i], 0);
+        paired_edges(domains[i], 1);
     }
     finish_cases();
 }

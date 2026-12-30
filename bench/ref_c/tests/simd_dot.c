@@ -532,5 +532,15 @@ int main(int argc, char **argv) {
             exercise(-sign * (i ? 0x1p-21f : 0x1.8p-22f));
         }
     }
+    /* Around 2.5 a product increment of 2.5 or 7.5 units rounds to
+       the even neighbor. Cancel the shared part in another lane. */
+    b[7] = 1.25f;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int i = 0; i < 2; ++i) {
+            a[7] = sign * (2.0f + (2 * i + 1) * 0x1p-21f);
+            a[count - lanes + 8] = -sign * 2.5f;
+            exercise(sign * (i ? 0x1p-19f : 0x1p-21f));
+        }
+    }
     finish_cases();
 }

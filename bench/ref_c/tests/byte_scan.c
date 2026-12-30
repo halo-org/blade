@@ -783,5 +783,27 @@ int main(int argc, char **argv) {
         feed(range, sizeof range);
         verify(align + edges + w * 64 + range[0], 41);
     }
+    /* Alternate the class mask with its running parity, separated by
+       an embedded zero. The parity chain crosses both 16-byte lanes. */
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + edges + w * 64 + w % 16;
+        unsigned parity = 0;
+        p[0] = '{';
+        p[17] = 0;
+        p[34] = '}';
+        for (unsigned j = 0; j < 16; ++j) {
+            unsigned bit = w >> j & 1;
+            parity ^= bit;
+            p[j + 1] = bit ? hits[j] : misses[j];
+            p[j + 18] = parity ? hits[15 - j] : hits[15 - j] | 128;
+        }
+    }
+    memset(flags, 0xff, sizeof flags);
+    run();
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 16, 33};
+        feed(range, sizeof range);
+        verify(align + edges + w * 64 + range[0], 35);
+    }
     finish_cases();
 }

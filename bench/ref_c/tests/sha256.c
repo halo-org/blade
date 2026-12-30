@@ -421,5 +421,15 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 2432; n < 2560; ++n) message(input + offset, n);
+    /* Start and end at every byte in a stream of big-endian counters
+       interspersed with zero bytes and non-ASCII payload markers. */
+    for (unsigned i = 0; i < 688; ++i) {
+        input[4 * i] = (uint8_t)(i >> 8);
+        input[4 * i + 1] = (uint8_t)i;
+        input[4 * i + 2] = 0;
+        input[4 * i + 3] = (uint8_t)(128 + i % 128);
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 2560; n < 2688; ++n) message(input + offset, n);
     finish_cases();
 }
