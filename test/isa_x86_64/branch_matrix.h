@@ -9,11 +9,12 @@
 enum { INDEXED_OPERANDS = 8 * 4 * 4 * 8 * 8 * 16, BRANCH_CASES = 2 * INDEXED_OPERANDS,
        CARRY_CASES = 2 * INDEXED_OPERANDS, PARTIAL_CASES = 2 * INDEXED_OPERANDS,
        SELECT_CASES = 3 * INDEXED_OPERANDS, UNARY_CASES = 4 * INDEXED_OPERANDS,
+       ALIAS_CASES = 4 * INDEXED_OPERANDS,
        SHIFT_BIT_CASES = 8 * 4 * 3 * 8 * 9 * 8 * 3 * 2,
        FLAG_SLOT = 1024, FALLTHROUGH = 0x13572468 };
 typedef struct {
     uint8_t code[40];
-    unsigned count, bit, shift, compare;
+    unsigned count, bit, shift, compare, high;
     unsigned reg, index, scale, width, cc, edge, next, move, size;
     int disp;
     int64_t imm;
@@ -86,6 +87,22 @@ static void encode_unary(IndexedCase *b, unsigned n)
     x_imm(&c, n & 1 ? X_SBB : X_ADC, b->width, slot, b->imm);
     b->move = c.n;
     x_set(&c, b->cc, xs(b->reg, b->index, b->scale, b->disp + FLAG_SLOT));
+    if (!x_link(&c)) abort();
+    b->size = c.n;
+}
+
+/* A REX prefix on CMP must not carry over to the byte destination.
+   Both the overwritten and the preserved byte contribute to the extension. */
+static void encode_alias(IndexedCase *b, unsigned n)
+{
+    indexed_operands(b, n / 4);
+    b->high = (n >> 1) & 1;
+    XCode c = x_init(b->code, sizeof b->code, NULL, 0);
+    x_imm(&c, X_CMP, b->width, xs(b->reg, b->index, b->scale, b->disp), b->imm);
+    b->next = c.n;
+    x_set(&c, b->cc, xr(b->high ? X_AH : X_AX));
+    b->move = c.n;
+    x_extend(&c, n & 1, 32, X_AX, 16, xr(X_AX));
     if (!x_link(&c)) abort();
     b->size = c.n;
 }

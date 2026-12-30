@@ -1231,6 +1231,47 @@ static unsigned unary_carries(uint64_t base)
     return tested;
 }
 
+/* SETcc replaces one half of AX. A 32-bit write to EAX must clear
+   the upper half of RAX even when AX sign-extends to a negative number. */
+static unsigned byte_aliases(uint64_t base)
+{
+    uint8_t data[PAGE];
+    memset(data, 0xa7, PAGE);
+    unsigned tested = 0, taken[16] = {0};
+    for (unsigned i = 0; i < ALIAS_CASES; ++i) {
+        IndexedCase b;
+        encode_alias(&b, i);
+        Sequence seq = {.n = b.size};
+        memcpy(seq.code, b.code, b.size);
+        seq.expected[0] = CMP + 1;
+        seq.expected[b.next] = SETCC + 1;
+        seq.expected[b.move] = (i & 1 ? MOVSX : MOVZX) + 1;
+        initial.gpr[b.reg] = base + 512;
+        initial.gpr[b.index] = 17;
+        unsigned off = 512 + 17 * b.scale + b.disp;
+        uint64_t sign = UINT64_C(1) << (b.width - 1), mask = sign + (sign - 1);
+        uint64_t rhs = (uint64_t)b.imm & mask;
+        for (unsigned alt = 0; alt < 2; ++alt) {
+            uint64_t lhs = alt ? rhs ^ (sign | 1) : rhs;
+            unsigned take = carry_condition(b.cc, 1, lhs, rhs, 0, (lhs - rhs) & mask, sign);
+            uint32_t word = alt ? 0x80fe : 0x7f81;
+            initial.gpr[RAX] = UINT64_C(0xdeadbeefcafe0000) | word;
+            initial.rflags = 0x202 | (alt ? STATUS : 0);
+            if (b.high) word = (word & 255) | (take << 8);
+            else word = (word & 0xff00) | take;
+            if ((i & 1) && (word & 0x8000)) word |= 0xffff0000u;
+            memcpy(data + off, &lhs, b.width / 8);
+            if (!check(0, &seq, data) || memcmp(arena, data, PAGE) || actual.gpr[RAX] != word)
+                fail(tested, &seq, "byte alias");
+            taken[b.cc] += take;
+            ++tested;
+        }
+    }
+    for (unsigned cc = 0; cc < LENGTH(taken); ++cc)
+        if (!taken[cc] || taken[cc] == tested / 16) abort();
+    return tested;
+}
+
 /* Compare the signed and unsigned conditions after a partial flag write.
    For each encoding use both a boundary word and its bitwise complement. */
 static unsigned partial_flags(uint64_t base)
@@ -1434,7 +1475,10 @@ static void differential(unsigned count)
     if (shifts != 2 * SHIFT_BIT_CASES) abort();
     unsigned unary = unary_carries(base);
     if (unary != 2 * UNARY_CASES) abort();
-    extended += updates + partial + updated + shifts + unary;
+    unsigned aliases = byte_aliases(base);
+    if (aliases != 2 * ALIAS_CASES) abort();
+    extended += updates + partial + updated + shifts + unary + aliases;
+    printf("byte_alias_sequences=%u\n", aliases);
     printf("unary_carry_sequences=%u\n", unary);
     printf("shifted_bit_sequences=%u\n", shifts);
     printf("updated_select_sequences=%u\n", updated);

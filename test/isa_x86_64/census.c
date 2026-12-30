@@ -277,6 +277,11 @@ static void indexed_instruction(IndexedCase *b, unsigned start, unsigned end,
     assert(d.op == op && d.length == end - start);
     if (op == JCC) {
         assert(d.cc == b->cc && d.relative && d.displacement == b->size - b->move);
+    } else if (op == SETCC && end < b->size) {
+        assert(d.cc == b->cc && d.bits == 8 && !d.rex);
+        assert(d.modrm - 1 == (b->high ? 0xc4 : 0xc0));
+    } else if (op == MOVZX || op == MOVSX) {
+        assert(d.bits == 32 && d.modrm - 1 == 0xc0 && !d.rex);
     } else if (op == SETCC) {
         assert(d.cc == b->cc && d.bits == 8 && d.sib);
         assert(d.displacement == (uint64_t)(b->disp + FLAG_SLOT));
@@ -319,6 +324,13 @@ static void indexed_stream(FILE *out)
         indexed_instruction(&b, 0, b.next, i & 2 ? NEG : NOT);
         indexed_instruction(&b, b.next, b.move, i & 1 ? SBB : ADC);
         indexed_instruction(&b, b.move, b.size, SETCC);
+        assert(fwrite(b.code, 1, b.size, out) == b.size);
+    }
+    for (unsigned i = 0; i < ALIAS_CASES; ++i) {
+        encode_alias(&b, i);
+        indexed_instruction(&b, 0, b.next, CMP);
+        indexed_instruction(&b, b.next, b.move, SETCC);
+        indexed_instruction(&b, b.move, b.size, i & 1 ? MOVSX : MOVZX);
         assert(fwrite(b.code, 1, b.size, out) == b.size);
     }
     for (unsigned i = 0; i < PARTIAL_CASES; ++i) {
@@ -371,7 +383,7 @@ static void compare(const char *path, const char *listing)
     FILE *in = fopen(path, "rb"), *text = fopen(listing, "r");
     assert(in && text);
     enum { templates = BRANCH_CASES + CARRY_CASES + PARTIAL_CASES + SELECT_CASES +
-                       SHIFT_BIT_CASES + UNARY_CASES };
+                       SHIFT_BIT_CASES + UNARY_CASES + ALIAS_CASES };
     static uint8_t flat[LIMIT + templates * sizeof(((IndexedCase *)0)->code)];
     unsigned n = fread(flat, 1, sizeof flat, in), pc = 0, checked = 0;
     assert(n && feof(in) && !ferror(in) && !fclose(in));
@@ -416,21 +428,30 @@ static void compare(const char *path, const char *listing)
 
 /* Give GNU as the original operands rather than a disassembly. Compare
    all bytes, including REX, displacement and immediate size choices. */
-static void unary_assembly(const char *path)
+static void indexed_assembly(const char *path, int alias)
 {
     FILE *out = fopen(path, "wb");
     assert(out);
-    for (unsigned i = 0; i < UNARY_CASES; ++i) {
+    unsigned cases = alias ? ALIAS_CASES : UNARY_CASES;
+    for (unsigned i = 0; i < cases; ++i) {
         IndexedCase b;
-        encode_unary(&b, i);
+        if (alias) encode_alias(&b, i);
+        else encode_unary(&b, i);
         char size = b.width == 8 ? 'b' : b.width == 16 ? 'w' : b.width == 32 ? 'l' : 'q';
         const char *base = regs[b.reg], *index = regs[b.index];
-        printf("%s%c %d(%%%s,%%%s,%u)\n", i & 2 ? "neg" : "not", size,
-               b.disp, base, index, b.scale);
-        printf("%s%c $%" PRId64 ",%d(%%%s,%%%s,%u)\n", i & 1 ? "sbb" : "adc", size,
-               b.imm, b.disp, base, index, b.scale);
-        printf("set%s %d(%%%s,%%%s,%u)\n", conditions[b.cc], b.disp + FLAG_SLOT,
-               base, index, b.scale);
+        if (alias) {
+            printf("cmp%c $%" PRId64 ",%d(%%%s,%%%s,%u)\n", size,
+                   b.imm, b.disp, base, index, b.scale);
+            printf("set%s %%%s\n", conditions[b.cc], i & 2 ? "ah" : "al");
+            printf("mov%cwl %%ax,%%eax\n", i & 1 ? 's' : 'z');
+        } else {
+            printf("%s%c %d(%%%s,%%%s,%u)\n", i & 2 ? "neg" : "not", size,
+                   b.disp, base, index, b.scale);
+            printf("%s%c $%" PRId64 ",%d(%%%s,%%%s,%u)\n", i & 1 ? "sbb" : "adc", size,
+                   b.imm, b.disp, base, index, b.scale);
+            printf("set%s %d(%%%s,%%%s,%u)\n", conditions[b.cc], b.disp + FLAG_SLOT,
+                   base, index, b.scale);
+        }
         assert(fwrite(b.code, 1, b.size, out) == b.size);
     }
     assert(!fclose(out) && !fclose(stdout));
@@ -438,8 +459,8 @@ static void unary_assembly(const char *path)
 
 int main(int argc, char **argv)
 {
-    if (argc == 3 && !strcmp(argv[1], "--unary")) {
-        unary_assembly(argv[2]);
+    if (argc == 3 && (!strcmp(argv[1], "--unary") || !strcmp(argv[1], "--alias"))) {
+        indexed_assembly(argv[2], !strcmp(argv[1], "--alias"));
         return 0;
     }
     if (argc == 4 && !strcmp(argv[1], "--compare")) {
@@ -464,12 +485,13 @@ int main(int argc, char **argv)
     indexed_stream(out);
     assert(instructions == original + 3 * BRANCH_CASES + 2 * CARRY_CASES +
                            3 * PARTIAL_CASES + 3 * SELECT_CASES + 4 * SHIFT_BIT_CASES +
-                           3 * UNARY_CASES);
+                           3 * UNARY_CASES + 3 * ALIAS_CASES);
     assert(!fclose(out));
     unsigned families = 0, rex = 0, longest = 0;
     for (unsigned i = 0; i < OP_COUNT; ++i) families += !!hits[i];
     for (unsigned i = 0x40; i <= 0x4f; ++i) rex += prefixes[i];
     for (unsigned i = 1; i < 16; ++i) if (width[i]) longest = i;
+    printf("byte_alias_templates=%u\n", ALIAS_CASES);
     printf("unary_carry_templates=%u\n", UNARY_CASES);
     printf("shifted_bit_templates=%u\n", SHIFT_BIT_CASES);
     printf("updated_select_templates=%u\n", SELECT_CASES);
