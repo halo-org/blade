@@ -371,6 +371,23 @@ int main(int argc, char **argv) {
             p[18 + j] = p[1 + j] ^ 128;
         }
     }
+    /* Follow each mask with its transitions, separated by a quote
+       and its high-bit twin. The second half hits exactly where the
+       adjacent mask bits differ, including the wraparound edge. */
+    enum { edges = halves + patterns * 64 };
+    _Static_assert(edges + 4095 + patterns * 64 <= size - block, "edge masks");
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + edges + w * 64 + w % 16;
+        p[0] = 0;
+        p[17] = '"';
+        p[18] = '"' | 128;
+        p[35] = '\n';
+        for (unsigned j = 0; j < 16; ++j) {
+            unsigned bit = (w >> j) & 1, next = (w >> ((j + 1) % 16)) & 1;
+            p[1 + j] = bit ? hits[j] : misses[j];
+            p[19 + j] = bit != next ? hits[j] : hits[j] | 128;
+        }
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -492,6 +509,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {w % 16, 33};
         feed(range, sizeof range);
         verify(align + halves + w * 64 + range[0], 35);
+    }
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 16, 34};
+        feed(range, sizeof range);
+        verify(align + edges + w * 64 + range[0], 36);
     }
     finish_cases();
 }

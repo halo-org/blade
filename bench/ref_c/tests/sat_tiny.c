@@ -697,6 +697,38 @@ static void difference(clause *f) {
     }
 }
 
+/* Require the parity of two table outputs and their shared low
+   input bit. The alternating mask gives the answer for all four
+   inputs without evaluating the clauses. */
+static void parity_tables(clause *f) {
+    for (int a = 0; a < 16; ++a) {
+        for (int b = 0; b < 16; ++b) {
+            int answers = a ^ b ^ 10;
+            for (int want = 0; want < 2; ++want) {
+                int n = 0;
+                for (int pair = 0; pair < 4; ++pair) {
+                    f[n++] = forbid(pair + 4 * (1 - ((a >> pair) & 1)), 2);
+                    f[n++] = forbid(pair + 4 * (1 - ((b >> pair) & 1)), 3);
+                }
+                for (int row = 0; row < 8; ++row) {
+                    if (((row ^ (row >> 1) ^ (row >> 2)) & 1) == want) continue;
+                    clause c = forbid(row, 3);
+                    c.lit[1] += 2; /* Test x0, x2 and x3. */
+                    f[n++] = c;
+                }
+                int possible = want ? answers != 0 : answers != 15;
+                exercise(f, n, possible);
+                if (possible) {
+                    const int *v = states[0].value;
+                    int pair = v[0] + 2 * v[1];
+                    check(v[2] == ((a >> pair) & 1) && v[3] == ((b >> pair) & 1) &&
+                          (v[0] ^ v[2] ^ v[3]) == want, "parity table witness");
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -759,5 +791,6 @@ int main(int argc, char **argv) {
     majority(f);
     selector(f);
     difference(f);
+    parity_tables(f);
     finish_cases();
 }

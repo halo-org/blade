@@ -295,5 +295,13 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 1024; n < 1088; ++n) message(input + offset, n);
+    /* Interleave little- and big-endian copies of each counter so
+       a block can start at any byte of either representation. */
+    for (unsigned i = 0; i < 304; ++i) {
+        input[4 * i] = input[4 * i + 3] = (uint8_t)i;
+        input[4 * i + 1] = input[4 * i + 2] = (uint8_t)(i >> 8);
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 1088; n < 1152; ++n) message(input + offset, n);
     finish_cases();
 }

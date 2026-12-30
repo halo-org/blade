@@ -383,5 +383,18 @@ int main(int argc, char **argv) {
             exercise(sign * delta * delta);
         }
     }
+    /* Half an ulp rounds to the even endpoint. Subtract the lower
+       endpoint in the same lane to isolate the rounding decision. */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int odd = 0; odd < 2; ++odd) {
+            float low = 1 + odd * 0x1p-23f;
+            a[7] = sign * low;
+            b[7] = 1;
+            a[middle + 7] = sign * 0x1p-12f;
+            b[middle + 7] = 0x1p-12f;
+            a[count - lanes + 7] = -sign * low;
+            exercise(odd ? sign * 0x1p-23f : 0.0f);
+        }
+    }
     finish_cases();
 }

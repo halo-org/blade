@@ -568,6 +568,24 @@ static void sum_of_squares(uint32_t x, uint32_t y) {
     returns((uint64_t)x * x + (uint64_t)y * y, lines / 10);
 }
 
+/* Interleave two multiply chains while keeping both original
+   operands live. The difference wraps modulo 2^64. */
+static void cube_difference(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 10; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 1) % 7, c = 1 + (i + 4) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmov r%u %u\nmov r%u %u\nmul r0 r%u\n"
+                         "mul r%u r%u\nmul r0 r%u\nmul r%u r%u\nsub r0 r%u\nret\n",
+                         x, a, x, b, y, c, y, a, b, c, a, b, c, b);
+        check(n > 0 && (size_t)n < sizeof source - pos, "cube difference IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + (c < 5 ? 5 : 6) + 4 * 4 + 3 + 1;
+    }
+    exercise(want);
+    returns((uint64_t)x * x * x - (uint64_t)y * y * y, lines / 10);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -720,5 +738,9 @@ int main(int argc, char **argv) {
     sum_of_squares(UINT32_MAX, UINT32_MAX);
     sum_of_squares(INT32_MAX, UINT32_C(1) << 31);
     sum_of_squares(65537, 65535);
+    cube_difference(0, UINT32_MAX);
+    cube_difference(UINT32_MAX, UINT32_MAX);
+    cube_difference(UINT32_C(1) << 31, INT32_MAX);
+    cube_difference(65537, 65535);
     finish_cases();
 }

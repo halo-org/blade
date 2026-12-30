@@ -384,5 +384,24 @@ int main(int argc, char **argv) {
         }
         compare_range(28);
     }
+    /* C's outer samples straddle the high bit. Blade's inner pair
+       may also straddle it, or tie below it. Exercise each mirrored
+       pair as an ascending pair, a descending pair or a duplicate. */
+    for (unsigned word = 0; word < 177147; ++word) {
+        data[1] = split + 13;
+        data[13] = 0;
+        data[14] = split - 1;
+        data[15] = split;
+        data[16] = split + 1;
+        data[17] = UINT64_MAX;
+        data[29] = split - 13;
+        unsigned digits = word;
+        for (unsigned j = 2; j <= 12; ++j) {
+            data[j] = digits % 3 == 1 ? split + j : split - j;
+            data[30 - j] = digits % 3 == 0 ? split + j : split - j;
+            digits /= 3;
+        }
+        compare_range(29);
+    }
     finish_cases();
 }

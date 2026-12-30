@@ -645,6 +645,30 @@ static void squeeze(unsigned n, int reverse) {
     finish_trace();
 }
 
+/* Spread a contiguous run into every fourth position. Moving in
+   descending rank frees the destinations that were once occupied.
+   Probe both the new position and the hole left by the old key. */
+static void spread(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t mask = reverse ? UINT32_MAX : 0;
+    for (unsigned i = 1; i <= n; ++i) command(add, mask ^ i, 0);
+    for (unsigned i = n; i; --i) {
+        uint32_t src = mask ^ i, dst = mask ^ (4 * i + 1);
+        command(drop, src, src);
+        command(add, dst, 0);
+        command(probe, dst, dst);
+        command(probe, src, 0);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "spread keys");
+    for (unsigned i = 1; i <= n; ++i) {
+        uint32_t key = mask ^ (4 * i + 1);
+        command(drop, key, key);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -749,6 +773,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         squeeze(domains[i], 0);
         squeeze(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        spread(domains[i], 0);
+        spread(domains[i], 1);
     }
     finish_cases();
 }
