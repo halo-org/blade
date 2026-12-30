@@ -1,0 +1,162 @@
+(module ZzinkPalette
+  (export main)
+  (import NativeHost Host FdIo Bytes Sha512)
+
+  (fn mix ((h u64) (value u64)) u64
+    (bounds (stack 24) (heap 0) (steps 7))
+
+    (* (^ h value) 1099511628211))
+
+  (fn digest ((h u64) (data (slice u8))) u64
+    (uses (read data))
+    (bounds (stack 1128) (heap 0) (steps 1137159751307))
+
+    (let (mut sum) (type (array u8 64)))
+    (assert (sha512 data sum))
+    (for j 0 64
+      (invariant (<= j 64))
+      (set! h (mix h (at sum j))))
+
+    h)
+
+  (fn pattern ((i u64) (n u64) (salt u64)) u64
+    (bounds (stack 72) (heap 0) (steps 1436))
+
+    (assert (<= n 12))
+    (let (mut packed) (type u64 0))
+    (for j 0 n
+      (invariant (<= j n))
+      (let value
+        (+ (* 31 i i) (* 43 j j) (* 23 i j) (* 13 j) (* (+ salt 2) (+ j 5) (+ i 1))))
+      (let v
+        (cond
+          (on (== i 0) (u64 0))
+          (on (== i 1) (u64 7))
+          (on (== i 2) (% j 8))
+          (on (== i 3) (% (- n (+ j 1)) 8))
+          (on (== i 4) (* 7 (% j 2)))
+          (on (== i 5) (/ j 3))
+          (% (% value 251) 8)))
+      (set! packed (| packed (<< v (* 3 j)))))
+
+    packed)
+
+  (fn digit-at ((packed u64) (index u64)) u64
+    (bounds (stack 24) (heap 0) (steps 16))
+    (spec
+      (ensures (<= result 7)))
+
+    (when (< index 12) (return (% (>> packed (* 3 index)) 8)))
+    (return 0))
+
+  (fn color-error ((color u64) (candidate u64)) u64
+    (bounds (stack 32) (heap 0) (steps 16))
+
+    (let diff (^ color candidate))
+    (+ (* 2 (& diff 3)) (>> diff 2)))
+
+  (fn sample ((h u64) (packed u64) (n u64)) u64
+    (bounds (stack 1448) (heap 0) (steps 1137159986979))
+
+    (assert (>= n 3))
+    (assert (<= n 12))
+    (let (mut frequency) (type (array u64 8)))
+    (for i 0 n
+      (invariant (<= i n))
+      (let color (digit-at packed i))
+      (set! (at frequency color) (+ (at frequency color) 1)))
+
+    (let (mut remap) (type (array u8 8)))
+    (let (mut best) (type u64 85))
+    (let (mut mask) (type u64 0))
+    (for high 2 8
+      (invariant (<= high 8))
+      (let limit (u64 (- high 1)))
+      (assert (<= limit 6))
+      (for offset 0 limit
+        (invariant (<= offset limit))
+        (let middle (u64 (+ offset 1)))
+        (assert (<= middle 6))
+        (for low 0 middle
+          (invariant (<= low middle))
+          (let (mut table) (type (array u8 8)))
+          (let (mut total) (type u64 0))
+          (for color 0 8
+            (invariant (<= color 8))
+            (let (mut nearest) (type u64 low))
+            (let (mut cost) (type u64 (color-error color low)))
+            (let second (color-error color middle))
+            (when (< second cost)
+              (set! nearest middle)
+              (set! cost second))
+            (let third (color-error color high))
+            (when (< third cost)
+              (set! nearest high)
+              (set! cost third))
+            (set! (at table color) (u8 nearest))
+            (set! total (+ total (* (at frequency color) cost))))
+
+          (when (< total best)
+            (set! mask (| (<< 1 high) (<< 1 middle) (<< 1 low)))
+            (set! best total)
+            (for c 0 8
+              (invariant (<= c 8))
+              (set! (at remap c) (at table c)))))))
+
+    (assert (and (!= mask 0) (<= best (* 7 n))))
+    (let (mut result) (type (array u8 14)))
+    (set! (at result 0) (u8 mask))
+    (set! (at result 1) (u8 best))
+    (for i 0 n
+      (invariant (<= i n))
+      (let color (at remap (digit-at packed i)))
+      (set! (at result (+ i 2)) color))
+
+    (digest h (window result 0 (+ n 2))))
+
+  (fn palette ((n u64) (salt u64)) u64
+    (bounds (stack 1504) (heap 0) (steps 72778239259728))
+
+    (let (mut h) (type u64 1))
+    (for i 0 64
+      (invariant (<= i 64))
+      (set! h (sample h (pattern i n salt) n)))
+
+    h)
+
+  (fn measure ((label (slice u8)) (units u64) (start u64) (hash u64) (expected u64))
+    unit
+    (uses linux (read label))
+    (bounds (stack 256) (heap 0) (steps 1507533523319))
+
+    (let stop (linux-ns))
+    (assert (== hash expected))
+    (assert (write-str 1 label))
+    (assert (write-str 1 " checksum=0x"))
+    (assert (write-hex 1 hash))
+    (when (== (argc) 1)
+      (assert (and (!= stop ClockFailed) (> stop start)))
+      (assert (write-str 1 " ns="))
+      (assert (write-u64 1 (- stop start)))
+      (assert (write-str 1 " ops-per-second="))
+      (assert (write-u64 1 (/ (* units 1000000000) (- stop start)))))
+    (assert (write-line 1 ""))
+    unit)
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 1576) (heap 0) (steps 594286185148516))
+    (spec
+      (ensures (== result 0)))
+
+    (when (and (!= (argc) 1) (not (and (== (argc) 2) (equal-bytes (argv 1) "--check"))))
+      (let _ (exit-group 1)))
+    (measure "zzink-palette-3-73" 64 (linux-ns) (palette 3 73) 0xb7407d579fdd2f7f)
+    (measure "zzink-palette-4-137" 64 (linux-ns) (palette 4 137) 0xd598bb6c2e0f55f3)
+    (measure "zzink-palette-5-83" 64 (linux-ns) (palette 5 83) 0x82f18b300d86aff0)
+    (measure "zzink-palette-6-41" 64 (linux-ns) (palette 6 41) 0xa9fe6f07e8a33577)
+    (measure "zzink-palette-7-101" 64 (linux-ns) (palette 7 101) 0x54330551984dd4ba)
+    (measure "zzink-palette-8-197" 64 (linux-ns) (palette 8 197) 0x65ed2dfbf633746e)
+    (measure "zzink-palette-10-29" 64 (linux-ns) (palette 10 29) 0x9e1b5413750fb1ca)
+    (measure "zzink-palette-12-13" 64 (linux-ns) (palette 12 13) 0x6144ba33b7c27144)
+    0))

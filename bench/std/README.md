@@ -2597,3 +2597,39 @@ and verify its SHA-512 digest with hashlib and libsodium. They cover timed
 rows, eight alternate length and salt pairs, every octal sequence of
 length three through six, every length-twelve sequence over zero and
 seven, and 4,096 other length-twelve samples.
+
+## Color rendering
+
+Each `zzink-<operation>-<n>-<salt>` row uses the same inputs and
+checksum scheme as the fair choices. A color mask uses bits zero,
+one and two for red, green and blue. The first two operations use a
+three-digit window at each position for the red, green and blue levels
+from zero through seven. The window wraps around the input. Each result
+field takes one byte.
+
+- `zzink_diffusion` rounds each channel to off or on and carries its
+  rounding error into the next pixel. Start each accumulator at three.
+  Add the level, turn the channel on if the sum reaches seven and carry
+  the remainder modulo seven. The output gives one mask per pixel.
+- `zzink_hues` records hue, saturation and value per pixel. Hue starts at
+  red and advances by 42 at each of yellow, green, cyan, blue and magenta
+  before wrapping at 252. Interpolate linearly as the middle channel
+  rises from the minimum to the maximum or falls back in alternate
+  intervals. Value is 36 times the maximum.
+  Saturation is 252 times the range divided by the maximum. Round down.
+  Gray pixels, including black, have zero hue and saturation.
+- `zzink_layers` blends each digit as a half-opaque color mask over the
+  previous result, starting from black. Twelve fractional bits keep all
+  twelve blends exact. After each layer record the three channels in RGB
+  order, scaled to 255 and rounded to the nearest integer with ties up.
+- `zzink_palette` selects three of the eight masks to represent the
+  input masks with the least total error. A differing red, green or blue
+  bit costs two, four or one. The result starts with a palette bitmap
+  whose set bits identify its members. The total error and the nearest
+  palette mask for each digit follow. Ties favor smaller bitmaps and
+  then smaller masks.
+
+Independent Python checks round cumulative levels, interpolate on six
+color intervals, sum layer contributions and score every palette using
+precomputed nearest colors. Input coverage, result framing and digest
+checks match the fair choices.
