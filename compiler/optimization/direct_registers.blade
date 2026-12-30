@@ -18,6 +18,18 @@
 
     (and (>= t 256) (!= (shape t) 1)))
 
+  (fn score-of ((c (ref Driver)) (key u64)) u64
+    (uses (read c))
+    (bounds (stack 24) (steps 5))
+
+    (at c.pc key))
+
+  (fn set-score ((c (ref Driver)) (key u64) (value u64)) unit
+    (uses (write c))
+    (bounds (stack 24) (steps 6))
+
+    (set! (at c.pc key) value))
+
   (fn next-register-node ((c (ref Driver)) (i u64)) u64
     (uses (read c))
     (bounds (stack 56) (steps 44))
@@ -88,6 +100,8 @@
       (return 0))
     d)
 
+  (const RegisterOrder u64 0xfedc3ba98)
+
   (fn plan-regs ((c (ref Driver)) (d u64) (body-id u64)) unit
     (uses (write c))
     (bounds (stack 1624) (steps 4503599627370496))
@@ -100,17 +114,17 @@
     (let end (next c d))
     (for i (third-index d) end
       (invariant (<= i end))
-      (set! (at c.pc (at c.symbol i)) 0))
+      (set-score c (at c.symbol i) 0))
 
     (let ret (after-second c d))
     (let n (u64 c.top))
     (when (not c.effects)
       (for param 0 n
         (invariant (<= param n))
-        (set! (at c.pc (at c.locals param key)) 0x10000000)))
+        (set-score c (at c.locals param key) 0x10000000)))
     (for i body-id (previous-index end)
       (when (in-triple (kind c i) Tok.Let Tok.Var Tok.For)
-        (set! (at c.pc (at c.symbol (next-index i))) 0x10000000)))
+        (set-score c (at c.symbol (next-index i)) 0x10000000)))
 
     (let (mut limit) (- 9 (u64 c.process-args)))
     (when c.extensions (set! limit 7))
@@ -158,9 +172,12 @@
           (or (kind-is c (previous-index i) Tok.Head) (kind-is c (- i 2) Tok.At)))
         (set! min-uses 0))
       (when forwarding
-        (when (either k Tok.Head Tok.Call)
-          (when (and (same c i (next-index d)) (forwards c d (next-index i) (next c i)))
-            (set! shared true)))
+        (when
+          (and
+            (either k Tok.Head Tok.Call)
+            (same c i (next-index d))
+            (forwards c d (next-index i) (next c i)))
+          (set! shared true))
         (when
           (and
             (either k Tok.Set Tok.Ref)
@@ -170,43 +187,43 @@
       (when (== k Tok.Name)
         (set! key (at c.symbol i))
         (let before (kind c (previous-index i)))
-        (let (mut score) (at c.pc key))
-        (when
-          (and
-            (== before Tok.Let)
-            (kind-is c (next-index i) Tok.At)
-            (kind-is c (second-index i) Tok.Name)
-            (byte-source c (second-index i)) ordinary)
-          (set! byte-load true)
-          (set! score (+ score 2)))
-        (when (and leaf (kind-is c (- i 2) Tok.For) (== score 0x10000000))
-          (set! score (next-index score)))
-        (when (== before Tok.Ref) (set! score (| score 0x20000000)))
+        (let (mut score) (score-of c key))
         (when
           (or
-            (> (at c.pc key) 0x10000000)
+            (> score 0x10000000)
             (in-triple before Tok.Let Tok.Var Tok.For)
             (zero-word (dotted-parts c i true)))
-          (set! (at c.pc key) (next-index score))))
+          (when
+            (and
+              (== before Tok.Let)
+              (kind-is c (next-index i) Tok.At)
+              (kind-is c (second-index i) Tok.Name)
+              (byte-source c (second-index i)) ordinary)
+            (set! byte-load true)
+            (set! score (+ score 2)))
+          (when (and leaf (kind-is c (- i 2) Tok.For) (== score 0x10000000))
+            (set! score (next-index score)))
+          (when (== before Tok.Ref) (set! score (| score 0x20000000)))
+          (set-score c key (next-index score))))
       (if
         (and byte-load
           (either k Tok.And Tok.Or)
           (classify c i (second-index i) classification))
         (body
           (set! key (at c.symbol (second-index i)))
-          (set! (at c.pc key) (next-index (at c.pc key)))
+          (set-score c key (next-index (score-of c key)))
           (set! i (next c i)))
         (body
           (set! i (next-register-node c i)))))
 
     (set! shared (and forwarding shared (not leaf) ordinary))
-    (set! (at c.pc (second-index d)) 0)
+    (set-score c (second-index d) 0)
     (when shared
       (for i 0 n
         (invariant (<= i n))
         (set! key (at c.locals i key))
-        (set! (at c.pc key) (| (at c.pc key) 0x08000000))))
-    (let stack (number c (+ (slot c d Tok.Bounds) 1)))
+        (set-score c key (| (score-of c key) 0x08000000))))
+    (let stack (number c (next-index (slot c d Tok.Bounds))))
     (when (not leaf) (set! min-uses (* min-uses 2)))
     (when (or (and (not leaf) (< n min-uses)) c.matches (not ordinary))
       (set! min-uses 0))
@@ -243,11 +260,10 @@
         (invariant (<= i end))
         (decreases (- end i))
         (set! key (at c.symbol i))
-        (let (mut score) (at c.pc key))
+        (let (mut score) (score-of c key))
         (let before (kind c (previous-index i)))
         (when (and (== score 0x10000001) (== before Tok.For))
-          (set! score 0x10000002)
-          (when ordinary (set! score 0x10000003)))
+          (set! score (+ 0x10000002 (u64 ordinary))))
         (when (and shared (> score 0x10000002) (< score 0x18000000))
           (set! score 0x10000002))
         (when
@@ -263,11 +279,10 @@
             (< score 0x20000000)
             (or
               (< i ret)
-              (== before Tok.For)
+              (either before Tok.For Tok.Var)
               (and
                 (== before Tok.Let)
-                (not (and compact (kind-is c (next-index i) Tok.Head))))
-              (== before Tok.Var)))
+                (not (and compact (kind-is c (next-index i) Tok.Head))))))
           (set! best key)
           (set! max-score score))
         (if (== i ret)
@@ -278,14 +293,12 @@
 
       (when (or (zero-word best) (and (not leaf) (< j 4) (< max-score 0x10000002)))
         (return unit))
-      (let (mut r) (+ j 8))
-      (when (== j 4) (set! r 3))
-      (when (> j 4) (set! r (+ j 7)))
-      (set! (at c.pc best) (+ r 0x40000000))
+      (let r (& (>> RegisterOrder (* j 4)) 15))
+      (set-score c best (+ r 0x40000000))
       (when (>= j 4)
         (set! c.saves (| c.saves (<< 1 r)))
         (when (and shared (< pick n))
-          (set! (at c.pc (second-index d)) (| (at c.pc (second-index d)) (<< 1 r)))))))
+          (set-score c (second-index d) (| (score-of c (second-index d)) (<< 1 r)))))))
 
   (fn activate ((c (ref Driver)) (r u64)) unit
     (uses (write c))
@@ -304,7 +317,7 @@
     (bounds (stack 264) (steps 536870912))
 
     (let (mut bits) 0)
-    (let r (at c.pc (at c.symbol id)))
+    (let r (score-of c (at c.symbol id)))
     (when (< (- r 0x40000008) 4) (set! bits (<< 1 (& r 15))))
     (let text (word c id))
     (for i 0 (len text)
@@ -356,9 +369,9 @@
     (let (mut i) lo)
     (while (< i hi)
       (decreases (- hi i))
-      (let name (next-index i))
-      (when (and (kind-is c i 51) (kind-is c name Tok.Name))
-        (let slot (find-slot c name))
+      (let end (next c i))
+      (when (and (kind-is c i Tok.Set) (kind-is c (next-index i) Tok.Name))
+        (let slot (find-slot c (next-index i)))
         (when (nonzero-word slot)
           (let target (ref (at c.locals (previous-index slot))))
           (let r (>> target.pos 32))
@@ -367,10 +380,10 @@
             (when
               (and
                 (zero-word (& seen bit))
-                (zero-word (& (referenced c (second-index i) (next c i)) bit)))
+                (zero-word (& (referenced c (second-index i) end) bit)))
               (set! dead (| dead bit))))))
-      (set! seen (| seen (referenced c i (next c i))))
-      (set! i (next c i)))
+      (set! seen (| seen (referenced c i end)))
+      (set! i end))
 
     dead)
 
@@ -428,7 +441,7 @@
       (set! live (| live (referenced c end (next c scope))))
       (when
         (and
-          (nonzero-word (at c.pc (second-index d)))
+          (nonzero-word (score-of c (second-index d)))
           (or (!= id stmt) (== k Tok.Call)))
         (set! live (& live (^ 0xffffffffffffffff (overwritten c end (next c scope))))))
       (when (either k Tok.For Tok.While)
@@ -437,9 +450,9 @@
           (set! live (| live iter))
           (set! defined (| defined iter)))
         (set! live (| live (& defined (referenced c stmt end)))))
-      (when (and (zero-word (at c.pc (second-index d))) (== (& live all) all))
+      (when (and (zero-word (score-of c (second-index d))) (== (& live all) all))
         (return all))
-      (when (or (== stmt id) (and (== k 38) (== (second-index stmt) id)))
+      (when (or (== stmt id) (and (== k Tok.Let) (== (second-index stmt) id)))
         (return (& live all)))
       (let (mut child) (next-index stmt))
       (while (and (< child end) (<= (next c child) id))
@@ -529,7 +542,7 @@
       (or
         (zero-word r)
         (< (- r 8) 4)
-        (nonzero-word (at c.pc (second-index c.current)))
+        (nonzero-word (score-of c (second-index c.current)))
         (same c stop (next-index id)))
       (return 0))
     (let first (+ stop 1))
@@ -572,11 +585,11 @@
             (== (at c.pc (at c.symbol id)) (+ 0x40000000 result))))))
 
     (let active c.spills)
-    (when (or (zero-word active) (zero-word (at c.pc (second-index c.current))))
+    (when (or (zero-word active) (zero-word (score-of c (second-index c.current))))
       (return 0))
     (let key (at c.symbol id))
-    (let rank (at c.pc key))
-    (when (or (< rank 0x10000000) (>= rank 0x20000000) (== key c.unit-name)) (return 0))
+    (let rank (score-of c key))
+    (when (or (>= (- rank 0x10000000) 0x10000000) (== key c.unit-name)) (return 0))
     (let live (call-spills c (previous-index id)))
     (when (== active live) (return 0))
     (let d c.current)
@@ -593,7 +606,7 @@
     (for r 8 12
       (invariant (>= r 8) (<= r 12))
       (when (nonzero-word (& (^ active live) (<< 1 r)))
-        (set! (at c.pc key) (+ r 0x40000000))
+        (set-score c key (+ r 0x40000000))
         (return r)))
 
     0)
