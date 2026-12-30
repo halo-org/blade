@@ -325,20 +325,18 @@
 ; A complete miss visits every imported module. Only then is it safe
 ; to skip that walk without suppressing an unbound module diagnostic.
 (define find-import (lambda (key p)
-  (if p (cdr p)
+  (set! p (if p (cdr p)
     (if (set! p (assq key (vector-ref exported (symbol-slot key))))
       (imported (cdr p) (cdr (fourth active)) #f)
-      (if (= active checked-imports) #f (imported nil (cdr (fourth active)) #f))))))
-; Keep imported items alongside private declarations. Projection slots
-; record the exact misses, so only cache successful bindings here.
-(define cached-name (lambda (key b)
+      (if (= active checked-imports) #f (imported nil (cdr (fourth active)) #f)))))
+  ; Cache only successful imports alongside private declarations.
+  (if p (insert-at (car active) key p (% (symbol-slot key) private-slots)) nil) p))
+; Start with the key's slot. Probe its private bucket once, then let
+; find-import handle a miss here or in dispatch.
+(define find-name (lambda (key b)
+  (set! b (vector-ref (car active) (if compact-tables (% b private-slots) b)))
   (if (if (= b 0) #f (set! b (assq key b))) (cdr b)
-    (begin
-      (set! b (find-import key (assq key (vector-ref public (symbol-slot key)))))
-      (if b (insert-at (car active) key b (% (symbol-slot key) private-slots)) nil) b))))
-(define find-name (lambda (key)
-  (cached-name key (vector-ref (car active)
-    (if compact-tables (% (symbol-slot key) private-slots) (symbol-slot key))))))
+    (find-import key (assq key (vector-ref public (symbol-slot key)))))))
 (define restore-module (lambda (saved value) (set! active saved) value))
 (define in-module (lambda (m f) (restore-module active (begin (set! active m) (f)))))
 
@@ -365,7 +363,7 @@
       (cons (car t) (cons (canonical (car (cdr t))) (cdr (cdr t)))))
     (if (= t 'u64) t
       (if (= t 'bytes) '(slice u8)
-        (if (assq t widths) t (named-type t (find-name t))))))))
+        (if (assq t widths) t (named-type t (find-name t (symbol-slot t)))))))))
 (define member-type (lambda (t ft)
   (if (assq ft widths) ft (in-module (lookup t owners) (lambda () (canonical ft))))))
 (define larger (lambda (a b) (if (> a b) a b)))
@@ -847,23 +845,26 @@
   (if (null? (cdr (cdr (cdr x))))
     (if value (read-indexed t (assq t indexed-loads)) (begin (indexed (width t)) t))
     (begin (indexed (width t)) (field-at x value t (car (cdr (cdr (cdr x)))))))))
-; Each split slot holds zero or (symbol module tag base member . field).
+; Each split slot holds zero or (symbol module tag base member . cache).
 ; Tag is initially unknown (#f), then field, enum or a small immediate.
-; Field holds at most one (record-type field-type . offset).
+; The tail caches (record-type field-type . offset) or (enum-item . tag).
+; A registered item wraps a declaration, so its identity can never match
+; a record type, even when a local shadows the enum.
 ; The module marks an exact miss, not merely a spelling match. Address
 ; lookup may split the name first, without looking up a declaration.
 (define splits (vector 1024))
 (define split-member (lambda (s i)
   (if (= i 0) (fail "unknown declaration" s)
     (if (= (bytes-ref s i) 46)
-      (pair (read (bytes-slice s 0 i)) (read (bytes-slice s (+ i 1) (length s))))
+      (cons #f (cons (read (bytes-slice s 0 i))
+                     (cons (read (bytes-slice s (+ i 1) (length s))) nil)))
       (split-member s (- i 1))))))
 (define new-field (lambda (x m s)
-  (set! s (cons #f (split-member s (- (length s) 1))))
+  (set! s (split-member s (- (length s) 1)))
   (vector-set! splits (symbol-slot x) (cons x (cons m s))) s))
 (define enum-name (lambda (item) (if item (= (car (cdr item)) 'enum) #f)))
 (define member-address (lambda (x b)
-  (if (if b #f (enum-name (find-name (car (cdr x)))))
+  (if (if b #f (enum-name (find-name (car (cdr x)) (symbol-slot (car (cdr x))))))
     (fail "not assignable" (cons 'tag (pair (second x) (third x))))
     (field x #f (if b (cdr b) #f) (cdr (cdr (cdr x)))))))
 ; A cached split proves the whole name contains a dot. Locals cannot,
@@ -1098,24 +1099,27 @@
   (if (assq t unions) 'enum
     (begin (set! t (cdr (cdr t))) ; tag type followed by variants
       (tag-int (car t) (car (lookup (car (cdr (cdr m))) (cdr t))))))))
-; Reuse the enum binding instead of resolving the name twice. A
-; primitive type of the same name still takes precedence in canonical.
-(define classify (lambda (m item)
+; Resolve the base again after a module change. When it names the
+; very same enum item, reuse the tag instead of rescanning variants.
+; Primitive types still take precedence in canonical.
+(define classify (lambda (m item cache)
   (if (enum-name item)
-    (tag-operand m
-      (if (if (assq (car (cdr m)) widths) #t (= (car (cdr m)) 'bytes))
-        (canonical (car (cdr m))) (cdr item)))
+    (if (if (pair? cache) (= item (car cache)) #f) (cdr cache)
+      (begin
+        (set! cache (tag-operand m
+          (if (if (assq (car (cdr m)) widths) #t (= (car (cdr m)) 'bytes))
+            (canonical (car (cdr m))) (cdr item))))
+        (set-cdr! (cdr (cdr m)) (cons item cache)) cache))
     'field)))
-(define projection (lambda (m t emit b)
-  ; A local can shadow the enum even on a cache hit.
-  (if b (if emit #f (field m (if t t #t) (cdr b) (cdr (cdr (cdr m)))))
-    (begin
-      (if (car m) nil (set-car! m (classify m (find-name (car (cdr m))))))
-      (if emit (if (pair? (car m)) (emit (car (car m)) (cdr (car m))) #f)
-        (if (= (car m) 'field) (field m (if t t #t) #f #f)
-          (if (if t (if (pair? (car m)) (not (aggregate t)) #f) #f)
-            (begin (literal (car (car m))) (cdr (car m)))
-            (tag-value (cons 'tag (pair (second m) (third m)))))))))))
+(define projection (lambda (m t emit)
+  (if (car m) nil
+    (set-car! m (classify m
+      (find-name (car (cdr m)) (symbol-slot (car (cdr m)))) (cdr (cdr (cdr m))))))
+  (if emit (if (pair? (car m)) (emit (car (car m)) (cdr (car m))) #f)
+    (if (= (car m) 'field) (field m (if t t #t) #f #f)
+      (if (if t (if (pair? (car m)) (not (aggregate t)) #f) #f)
+        (begin (literal (car (car m))) (cdr (car m)))
+        (tag-value (cons 'tag (pair (second m) (third m)))))))))
 (define emit-constant (lambda (d emit)
   (if (= (car d) 'const)
     (begin (set! d (cdr (cdr d)))
@@ -1129,15 +1133,23 @@
         (if (pair? s)
           (begin (set-car! (cdr s) active) (set! s (cdr (cdr s))) (set-car! s #f))
           (set! s (new-field x active s)))
-        (projection s t emit (assq (car (cdr s)) env)))))))
+        (if (set! x (assq (car (cdr s)) env))
+          (if emit #f (field s (if t t #t) (cdr x) (cdr (cdr (cdr s)))))
+          (projection s t emit)))))))
 (define cold-name (lambda (x t emit s)
   (if (if emit #f (= (bytes-ref s 0) 64)) (wide (wide-value s))
-    (resolve-projection x t emit s (find-name x)))))
+    (resolve-projection x t emit s (find-name x (symbol-slot x))))))
+; Handle local bases and cached immediates at the lookup site. The
+; base must be checked in the current scope before using a cached tag.
 (define named-value (lambda (x t emit p)
   (if (if (= p 0) #f (= (car p) x))
     (if (= active (car (cdr p)))
-      (begin (set! p (cdr (cdr p))) (projection p t emit (assq (car (cdr p)) env)))
-      (resolve-projection x t emit p (find-name x)))
+      (begin (set! p (cdr (cdr p)))
+        (if (set! x (assq (car (cdr p)) env))
+          (if emit #f (field p (if t t #t) (cdr x) (cdr (cdr (cdr p)))))
+          (if (if emit (pair? (car p)) #f) (emit (car (car p)) (cdr (car p)))
+            (projection p t emit))))
+      (resolve-projection x t emit p (find-name x (symbol-slot x))))
     (cold-name x t emit (symbol->bytes x)))))
 ; Consume word locals in place for comparisons or as RCX operands.
 ; Every other right operand goes through normal expression lowering.
@@ -1539,7 +1551,7 @@
       (set! p (vector-ref (car active)
         (if compact-tables (% (symbol-slot (car x)) private-slots) (symbol-slot (car x)))))
       (set! p (if (if (pair? p) (set! p (assq (car x) p)) #f) (cdr p)
-        (cached-name (car x) 0)))
+        (find-import (car x) (assq (car x) (vector-ref public (symbol-slot (car x)))))))
       (if (if p (number? (car (cdr p))) #f)
         (begin
           (if (pair? (cdr x))
