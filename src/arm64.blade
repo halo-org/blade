@@ -33,7 +33,7 @@
       (set! base 16))
     (let (mut value) 0)
     (for i first (len s)
-      (invariant (<= value 4294967295))
+      (invariant (>= i first) (<= value 4294967295))
       (let c (u64 (at s i)))
       (let (mut digit) (- c 48))
       (when (> c 57) (set! digit (- (| c 32) 87)))
@@ -208,13 +208,16 @@
 
   (fn to-register ((a (ref AState)) (destination u64) (word u64)) unit
     (uses (write a))
-    (bounds (stack 144) (steps 883))
+    (bounds (stack 144) (steps 623))
 
     (when (== word destination) (return unit))
-    (when (< word A64Imm) (return (put-word a (+ 0x2a0003e0 destination (<< word 16)))))
     (let lo (& word 65535))
     (let hi (& (>> word 16) 65535))
-    (set! word (+ 0x52800000 (<< lo 5)))
+    (set! word
+      (select-word
+        (< word A64Imm)
+        (+ 0x2a0003e0 (<< word 16))
+        (+ 0x52800000 (<< lo 5))))
     (when (and (== lo 0) (!= hi 0)) (set! word (+ 0x52a00000 (<< hi 5))))
     (when (== hi 65535) (set! word (+ 0x12800000 (<< (^ lo 65535) 5))))
     (put-word a (+ word destination))
@@ -256,19 +259,22 @@
 
   (fn operand-register ((a (ref AState)) (i u64)) u64
     (uses (write a))
-    (bounds (stack 192) (steps 927))
+    (bounds (stack 192) (steps 696))
 
     (let v (at a.values i))
-    (when (< v 31) (return v))
-    (when (== v 31) (return i))
-    (when (and (> v A64Imm) (== v (+ A64Imm a.mask))) (return 13))
+    (when (<= v 31) (return (select-word (== v 31) i v)))
+    (when (> v A64Imm)
+      (when (== v (+ A64Imm a.mask)) (return 13))
+      (when (and (not a.leaf) (not a.checked) (== a.mask 0))
+        (set! a.mask (- v A64Imm))
+        (set! i 13)))
+    (when (< i 13) (set! (at a.values i) i))
     (to-register a i v)
-    (set! (at a.values i) i)
     i)
 
   (fn sync-prefix ((a (ref AState)) (n u64) (home u64)) unit
     (uses (write a))
-    (bounds (stack 208) (steps 32768))
+    (bounds (stack 208) (steps 16384))
 
     (for i 0 n
       (invariant (<= i n))
@@ -279,7 +285,7 @@
 
   (fn result-register ((a (ref AState)) (i u64)) u64
     (uses (write a))
-    (bounds (stack 256) (steps 32811))
+    (bounds (stack 256) (steps 16427))
 
     (let (mut home) 0)
     (when (< (- (at a.ir a.cur) WOp.LocalSet) 2)
@@ -292,12 +298,67 @@
     (set! (at a.values i) home)
     home)
 
+  (fn vector-stream ((a (ref AState)) (slot u64)) bool
+    (uses (write a))
+    (bounds (stack 200) (steps 1048576))
+
+    (let (mut depth) 0)
+    (let (mut expected) 0xfd)
+    (for i 0 96
+      (invariant (<= i 96))
+      (when (>= a.cur a.limit) (return (== expected 0)))
+      (let op (read-op a))
+      (when (and (!= expected 0) (<= op WOp.Call))
+        (cond
+          (on (== op WOp.If) (body (set! depth (+ depth 1))))
+          (on (and (== op WOp.End) (> depth 1)) (body (set! depth (- depth 1))))
+          (body
+            (return false))))
+      (when (and (< (- op WOp.LocalGet) 3) (== a.arg slot))
+        (when
+          (or
+            (!= depth 1)
+            (!= op WOp.LocalGet)
+            (== expected 0)
+            (!= (ir-word a) expected))
+          (return false))
+        (if (== expected 0xfd)
+          (body
+            (set! expected 0x216a1041))
+          (body
+            (set! a.cur (+ a.cur 4))
+            (when (!= (pick-byte a) slot) (return false))
+            (set! expected 0)))))
+
+    false)
+
+  (fn promote-streams ((a (ref AState)) (count u64)) unit
+    (uses (write a))
+    (bounds (stack 264) (steps 268435456))
+
+    (let start a.cur)
+    (for p 0 count
+      (invariant (<= p count))
+      (let home (at a.homes p))
+      (when (and (< (- home 8) 23) (vector-stream a p))
+        (put-word a (+ 0x8b2041e0 (* 65537 home)))
+        (set! (at a.homes p) (+ home 32)))
+      (set! a.cur start)))
+
   (fn local-op ((a (ref AState)) (wasm-op u64)) unit
     (uses (write a))
-    (bounds (stack 280) (steps 35212))
+    (bounds (stack 280) (steps 18663))
 
     (let home (at a.homes a.arg))
     (let top a.top)
+    (when (> home 31)
+      (when (!= (ir-word a) 0xfd)
+        (set! a.cur (+ a.cur 5))
+        (return unit))
+      (set! a.cur (+ a.cur 4))
+      (set! (at a.values top) 31)
+      (set! a.top (+ top 1))
+      (return (put-word a (+ 0x3cc10400 (<< (& (u64 home) 31) 5) top))))
     (let word (+ a.slot-base (<< a.arg 10)))
     (when (== wasm-op WOp.LocalGet)
       (when (== home 0) (put-word a (+ word 0x400000 top)))
@@ -417,7 +478,7 @@
 
   (fn address-bits ((a (ref AState)) (i u64) (size u64)) u64
     (uses (write a))
-    (bounds (stack 264) (steps 2820))
+    (bounds (stack 264) (steps 2332))
 
     (when (>= (at a.values i) A64Imm)
       (let immediate (scaled-offset (+ (- (at a.values i) A64Imm) a.arg) size))
@@ -440,6 +501,7 @@
       (body
         (put-word a (+ 0x9100018c (<< a.arg 10))))
       (body
+        (set! a.mask 0)
         (to-register a 13 (+ A64Imm a.arg))
         (put-word a 0x8b0d018c)))
     0x1000180)
@@ -472,7 +534,7 @@
 
   (fn emit-memory ((a (ref AState)) (wasm-op u64)) unit
     (uses (write a))
-    (bounds (stack 368) (steps 41864))
+    (bounds (stack 368) (steps 24761))
 
     (let vector (>= wasm-op 256))
     (let store (and (>= wasm-op WOp.Store32) (!= wasm-op 0x100)))
@@ -768,9 +830,10 @@
         (implies result (< (old r) 31))))
 
     (when (or (< r 8) (== r 13) (>= r 31)) (return false))
-    (let start (at a.label (- a.depth 1)))
-    (when (> (- a.out.used start) 512) (return false))
-    (for i (/ start 4) (- (/ a.out.used 4) 1)
+    (let start (u64 (/ (at a.label (- a.depth 1)) 4)))
+    (when (> (- (/ a.out.used 4) start) 128) (return false))
+    (for i start (- (/ a.out.used 4) 1)
+      (invariant (>= i start))
       (let word (at (view-as u32 a.out.data) i))
       (when (and (== (& word 31) r) (!= (& word 0x7c000000) 0x14000000))
         (return false)))
@@ -785,7 +848,7 @@
 
   (fn compare-op ((a (ref AState)) (wasm-op u64)) unit
     (uses (write a))
-    (bounds (stack 384) (steps 53038))
+    (bounds (stack 384) (steps 36192))
 
     (let y (- a.top 1))
     (let i (- y (u64 (!= wasm-op WOp.EqZero))))
@@ -902,6 +965,7 @@
             (- 0xa9c003e0 (<< a.frame 12))))))
     (when (not restore) (le a.out edge 4))
     (for pair (u64 paired) (/ a.saved 2)
+      (invariant (>= pair (u64 paired)))
       (let i (* pair 2))
       (le a.out
         (+ 0xa90003e0
@@ -919,7 +983,7 @@
 
   (fn emit-results ((a (ref AState))) unit
     (uses (write a))
-    (bounds (stack 184) (steps 2695))
+    (bounds (stack 184) (steps 1915))
 
     (when a.pair
       (when (< a.top 2) (return (fail-op a)))
@@ -929,12 +993,13 @@
 
   (fn arm-op ((a (ref AState)) (wasm-op u64)) unit
     (uses (write a))
-    (bounds (stack 592) (steps 2298277))
+    (bounds (stack 592) (steps 2180025))
 
-    (when (or (<= wasm-op WOp.Call) (== wasm-op WOp.RemainderU)) (set! a.base-reg 0))
+    (when (or (<= wasm-op WOp.Call) (== wasm-op WOp.RemainderU))
+      (set! a.base-reg 0)
+      (when (and (not a.leaf) (!= wasm-op WOp.RemainderU)) (set! a.mask 0)))
     (when (== wasm-op WOp.Trap) (return (put-word a 0xd4200000)))
     (when (< wasm-op WOp.Return)
-      (let j a.depth)
       (let (mut branch) a.branch)
       (when (or (== wasm-op WOp.If) (== wasm-op WOp.BranchIf))
         (set! a.top (- a.top 1))
@@ -943,16 +1008,32 @@
           (set! branch (^ branch (select-word (>= branch 0x54000000) 1 0x1000000))))
         (set! a.branch 0))
       (sync-prefix a a.top 0)
-      (let here a.out.used)
       (when (< (- wasm-op WOp.Block) 3)
-        (let (mut target) (select-word (== wasm-op WOp.Block) 0x0100000000000000 here))
-        (set! (at a.levels j) a.top)
-        (set! a.depth (+ j 1))
-        (when (== wasm-op WOp.If)
-          (when (defer-loop-compare a j branch) (return unit))
-          (set! target (+ here (<< branch 32)))
+        (when
+          (and
+            (== wasm-op WOp.If)
+            (not a.checked)
+            (>= branch 0x54000000)
+            (== (& (ir-word a) 0x80ff80ff) 0x00210020)
+            (< (+ a.cur 4) a.limit)
+            (== (at a.ir (+ a.cur 4)) WOp.End))
+          (let from (at a.homes (at a.ir (+ a.cur 1))))
+          (let to (at a.homes (at a.ir (+ a.cur 3))))
+          (when (and (!= from 0) (!= to 0))
+            (set! a.cur (+ a.cur 5))
+            (return
+              (put-word a
+                (+ 0x1a800000 (<< (& branch 15) 12) (<< from 16) (* 33 to))))))
+        (set! (at a.levels a.depth) a.top)
+        (set!
+          (at a.label a.depth)
+          (select-word
+            (== wasm-op WOp.Block) 0x0100000000000000
+            (+ a.out.used (<< branch 32))))
+        (set! a.depth (+ a.depth 1))
+        (when
+          (and (== wasm-op WOp.If) (not (defer-loop-compare a (- a.depth 1) branch)))
           (put-word a 0))
-        (set! (at a.label j) target)
         (return unit))
       (return (control-op a wasm-op branch)))
     (when (== wasm-op WOp.Return)
@@ -1012,10 +1093,18 @@
     (let x (operand-register a i))
     (when (== wasm-op WOp.Multiply)
       (set! shift 0x7c00)
-      (when (and (!= i 0) (== (at a.ir a.cur) WOp.Add) (not a.checked))
-        (set! i (- i 1))
-        (set! shift (<< (operand-register a i) 10))
-        (set! a.cur (+ a.cur 1))))
+      (when (not a.checked)
+        (if (and (!= i 0) (== (at a.ir a.cur) WOp.Add))
+          (body
+            (set! i (- i 1))
+            (set! shift (<< (operand-register a i) 10))
+            (set! a.cur (+ a.cur 1)))
+          (body
+            (when (== (& (ir-word a) 0xff80ff) 0x6a0020)
+              (let addend (at a.homes (at a.ir (+ a.cur 1))))
+              (when (!= addend 0)
+                (set! shift (<< addend 10))
+                (set! a.cur (+ a.cur 3))))))))
     (set! a.top (+ i 1))
     (let v (at a.values y))
     (let (mut destination) i)
@@ -1276,9 +1365,11 @@
       (when (!= (& (at a.scores i) A64Imm) 0)
         (let home (at a.homes i))
         (let param (< i params-n))
-        (when (!= home 0) (to-register a home (select-word param i A64Imm)))
-        (when (== home 0)
-          (put-word a (+ a.slot-base (<< i 10) (select-word param i 31))))))
+        (if (== home 0)
+          (body
+            (put-word a (+ a.slot-base (<< i 10) (select-word param i 31))))
+          (body
+            (to-register a home (select-word param i A64Imm))))))
 
     (when (!= a.mask 0) (to-register a 13 (+ A64Imm a.mask)))
     (for i 0 2
@@ -1555,6 +1646,8 @@
     (while (and (< a.cur a.limit) (not a.failed))
       (decreases (- a.limit a.cur))
       (let wasm-op (read-op a))
+      (when (and (== wasm-op WOp.Loop) (== a.depth 0) (== a.top 0) (not a.checked))
+        (promote-streams a count))
       (let reverse (and (== wasm-op WOp.Call) (at a.reversed a.arg)))
       (cond
         (on (and (== wasm-op WOp.And) (== (at a.ir a.cur) WOp.EqZero))
@@ -1582,7 +1675,7 @@
                     (set! (at a.values (- a.top (+ k 1))) (at a.preloads i)))))))
           (when
             (and
-              (== wasm-op WOp.Subtract)
+              (== wasm-op WOp.Subtract) a.leaf
               (!= a.mask 0)
               (== (at a.ir a.cur) WOp.Const32))
             (let (mut resume) a.cur)
@@ -1635,7 +1728,7 @@
   (fn table-loop ((quads u64)) bool
     (bounds (stack 16) (steps 16))
     (spec
-      (ensures (implies result (>= (old quads) 6))))
+      (ensures (implies result (>= (old quads) 6)) (== result (>= (old quads) 6))))
 
     (when (< quads 6) (return false))
     true)
