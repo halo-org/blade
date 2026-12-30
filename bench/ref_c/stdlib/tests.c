@@ -162,6 +162,12 @@
 #include "tandems.h"
 #include "blockerase.h"
 #include "wordranks.h"
+#include "boxloads.h"
+#include "jumpcost.h"
+#include "endpicks.h"
+#include "candyrows.h"
+#include "changebags.h"
+#include "firstbloom.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -2090,6 +2096,60 @@ static void wordranks_cases(void) {
           "rank 1359 among 1680 distinct permutations");
 }
 
+static void boxloads_cases(void) {
+    check(boxloads_sample(1, 9, 1, 1) == UINT64_C(0x0010fa00000e6901),
+          "one box");
+    check(boxloads_sample(1, 39, 6, 6) == UINT64_C(0x7f4dcfc370c283df),
+          "one truck per box");
+    check(boxloads_sample(1, 63, 27, 1) == UINT64_C(0x383cd1cd1b1bc016),
+          "single load");
+}
+
+static void jumpcost_cases(void) {
+    check(jumpcost_sample(1, 3, 1, 1) == UINT64_C(0x569ecf00310ff461),
+          "start is the goal");
+    check(jumpcost_sample(1, 2, 16, 1) == UINT64_C(0x74b300f0bc118777),
+          "mandatory consecutive jumps");
+    check(jumpcost_sample(1, 17, 14, 5) == UINT64_C(0xb2351773602646d0),
+          "multiple cheapest routes");
+}
+
+static void endpicks_cases(void) {
+    check(endpicks_sample(1, 17, 1, 32) == UINT64_C(0xd0021d0075d9dac6),
+          "only one opening");
+    check(endpicks_sample(1, 13, 15, 1) == UINT64_C(0x49ca49d200af002d),
+          "tying end choices");
+    check(endpicks_sample(1, 53, 14, 17) == UINT64_C(0x97a099ab81758f37),
+          "unequal ends");
+}
+
+static void candyrows_cases(void) {
+    check(candyrows_sample(1, 0, 1, 2) == UINT64_C(0x08a6160004e51d35),
+          "isolated child");
+    check(candyrows_sample(1, 13, 64, 1) == UINT64_C(0x562ce56bff4effb3),
+          "all ratings equal");
+    check(candyrows_sample(1, 42, 61, 19) == UINT64_C(0xa349d93953e5c2a7),
+          "competing slopes");
+}
+
+static void changebags_cases(void) {
+    check(changebags_sample(1, 1, 48, 1) == UINT64_C(0x85203e7c25883bd3),
+          "unreachable odd amounts");
+    check(changebags_sample(1, 0, 48, 1) == UINT64_C(0x94d3082279f9b740),
+          "one way to make each amount");
+    check(changebags_sample(1, 23, 41, 7) == UINT64_C(0x9af5975c2f045eeb),
+          "multiple optimal multisets");
+}
+
+static void firstbloom_cases(void) {
+    check(firstbloom_sample(1, 2, 2, 5) == UINT64_C(0x005f1a000050c0b2),
+          "not enough flowers");
+    check(firstbloom_sample(1, 1, 5, 5) == UINT64_C(0xe7fd47f995cd3b49),
+          "one full row");
+    check(firstbloom_sample(1, 57, 33, 1) == UINT64_C(0x79843ae2753b2a9a),
+          "one flower per bouquet");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -2269,4 +2329,10 @@ void test_kernels(void) {
     tandems_cases();
     blockerase_cases();
     wordranks_cases();
+    boxloads_cases();
+    jumpcost_cases();
+    endpicks_cases();
+    candyrows_cases();
+    changebags_cases();
+    firstbloom_cases();
 }

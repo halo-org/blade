@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 3,217 workloads in both Blade Dev and Release,
+The first command checks 3,313 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -253,6 +253,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [tandems](tandems.blade) | Adjacent repeated blocks grouped by block length |
 | [blockerase](blockerase.blade) | Repeated removal of runs of equal letters |
 | [wordranks](wordranks.blade) | Lexicographic rank of each suffix among its distinct permutations |
+| [boxloads](boxloads.blade) | Minimum truck capacity for each prefix of a line of boxes |
+| [jumpcost](jumpcost.blade) | Energy and number of cheapest paths to each landing |
+| [endpicks](endpicks.blade) | Optimal score and opening moves when taking turns picking from either end |
+| [candyrows](candyrows.blade) | Minimum candy allocation under neighboring rating constraints |
+| [changebags](changebags.blade) | Fewest coins and number of optimal multisets for each amount |
+| [firstbloom](firstbloom.blade) | Earliest day to make each number of bouquets from adjacent flowers |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1294,6 +1300,47 @@ and the new one has length L with M copies of the added letter, the new
 count is W times L divided by M. If S letters of the old suffix are
 smaller, W times S divided by M permutations come before those starting
 with the added letter. The rank increases by that amount.
+
+The following six suites record the input values before the results.
+Each operation solves one instance. The first label parameter gives the
+row length or, for change, the largest amount to make.
+
+Boxes must stay in order. Each truck takes a contiguous run, possibly
+empty. Both implementations record the smallest common truck capacity
+for each prefix. C tries every split before the last load. Blade searches
+between the heaviest box and the total weight. For a given capacity,
+filling each truck as far as possible leaves the shortest remaining row.
+
+A jump moves forward at most the specified reach and costs the absolute
+height difference. C visits every route from the first landing. Blade
+finds the cheapest arrival from previous landings within reach and adds
+the path counts for all ties. Both record minimum energy and path count
+at each landing, starting with one path of cost zero.
+
+Two players take turns picking one value from either end of a row. Both
+maximize their own total. C evaluates the score difference recursively.
+Blade solves shorter intervals first and subtracts the smaller of the
+two possible opponent scores from the interval sum. For each prefix,
+both record the first player's score and number of optimal openings.
+A single value offers only one opening.
+
+Each child needs at least one candy and more than either neighbor with a
+lower rating. Equal ratings impose no constraint. C visits children by
+increasing rating. Blade scans from both ends and keeps the larger of
+the two requirements. Both record each child's minimum and the total.
+
+Change uses unlimited copies of each denomination. C enumerates coin
+multisets in nondecreasing order. Blade processes one denomination at a
+time and updates amounts in increasing order so the same coin value can
+be used again. Both record the minimum coin count and number of optimal
+multisets for each positive amount. An unreachable amount gets 49 and
+zero, since no target exceeds 48. The final value counts such amounts.
+
+A bouquet needs a fixed number of adjacent flowers in bloom. Bouquets
+cannot overlap. C considers skipping each flower or ending a bouquet
+there. Blade scans each day in order, taking the earliest available
+blocks from left to right. For every feasible bouquet count, both record
+the first day it can be reached and the total flowers in bloom that day.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

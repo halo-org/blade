@@ -387,5 +387,11 @@ int main(void) {
     bench_tandems();
     bench_blockerase();
     bench_wordranks();
+    bench_boxloads();
+    bench_jumpcost();
+    bench_endpicks();
+    bench_candyrows();
+    bench_changebags();
+    bench_firstbloom();
     return fflush(stdout) != 0;
 }
