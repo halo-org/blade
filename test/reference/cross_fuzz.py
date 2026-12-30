@@ -1,6 +1,6 @@
 """Independent byte and scalar models for the generated cross-feature images."""
 
-from itertools import cycle, islice
+from itertools import accumulate, cycle, islice
 from pathlib import Path
 from shutil import which
 from struct import pack
@@ -682,12 +682,23 @@ def pivot_result(words):
         mirror[1] = ((prior ^ amount) + 2 * fee) & mask
         state = (prior ^ (amount + fee)) & mask
         if bank:
-            # Only word fields move. The last two banks let each write
-            # feed a later read, toggling the fee on alternate blocks.
+            # Only word fields change. Use the pre-operation snapshot so
+            # the model need not reproduce the kernel's update order.
             snapshot = [r[1] for r in active]
             if bank == 1:
                 moved = snapshot[1:] + snapshot[:1] if key & 16 else snapshot[-1:] + snapshot[:-1]
+            elif bank >= 8:
+                reverse = not key & 16
+                ordered = snapshot[::-1] if reverse else snapshot
+                sums = list(accumulate(ordered, initial=fee))
+                moved = [x & mask for x in (sums[:-1] if key & 32 else sums[1:])]
+                if reverse:
+                    moved.reverse()
+            elif bank >= 6:
+                bit = 1 << (key >> 5 & 31)
+                moved = sorted(snapshot, key=lambda word: word & bit, reverse=not key & 16)
             elif bank >= 4:
+                # Each write feeds a later read, toggling the fee on alternate blocks.
                 step = 1 + (key >> 5) % count
                 back = not key & 16
                 head = snapshot[::-1][:step] if back else snapshot[:step]
@@ -789,7 +800,7 @@ def check_carousel(work, root, sim):
 def check_pivot(work, root, sim):
     header = pack('<6I', 32768, 32776, 9, 116, 32768, 116)
     check_forwarding(work, root, sim, 'pivot', pivot_rows, pivot_result,
-                     29, header, (3024, 1584), limit=4608)
+                     29, header, (5040, 2640), limit=7680)
 
 
 def checkpoint(seed):
@@ -1214,7 +1225,7 @@ def check_cross_fuzz(tmp, root):
             'test/runner/process.blade', 'test/property/cross_fuzz.blade',
             '-o', work / 'cross', cwd=ROOT)
     # Cover every ordered payload pair and all 64 shifts on both sides.
-    seeds = (*range(3072), 1 << 63, MASK - 1, MASK)
+    seeds = (*range(3072), *(MASK - i for i in range(129, 1, -1)), 1 << 63, MASK - 1, MASK)
     loans = set()
     for seed in seeds:
         case = work / f'seed-{seed:x}'
