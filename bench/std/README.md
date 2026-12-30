@@ -2665,3 +2665,35 @@ Independent Python checks use separate counters, search the switch
 connections, weight distances by transition counts and scan back through
 held keys. Input coverage, result framing and digest checks match the
 fair choices.
+
+## Weaving patterns
+
+Each `zzloom-<operation>-<n>-<salt>` row uses the same inputs and
+checksum scheme as the fair choices. A digit describes one row across
+three lengthwise threads (the warp). Bit zero names thread zero.
+Rows and threads start at zero. Fields take one byte unless noted.
+
+- `zzloom_floats` treats set bits as raised threads. For each thread,
+  record its longest raised run and longest lowered run. Runs can cross
+  the end of the pattern but cannot exceed its length.
+- `zzloom_shafts` groups threads that always move together or always
+  move in opposite directions. After each row, record each thread's
+  lowest numbered group member. Add four if the two move in opposite
+  directions. Once threads differ in how they change relative to the
+  first row, they stay in separate groups.
+- `zzloom_stripes` treats set bits as requests for white rather than
+  black. The warp shows where row and thread numbers have equal parity.
+  One crosswise thread (the weft) shows elsewhere in each row. Choose
+  colors to minimize mismatches plus weft color changes. Record the
+  cost, the white warp mask and a 16-bit little-endian weft mask with
+  row zero at bit `n - 1`. Ties favor the smaller masks. The low 12 bits
+  of each running score hold the weft mask to resolve ties by comparison.
+- `zzloom_treadles` assigns a distinct nonempty lift mask to each pedal.
+  A row can use any combination of pedals. It is possible if the union
+  of all lifts contained in that row equals the row. Record the fewest
+  pedals needed for the pattern, the number of optimal sets and the
+  smallest set mask. Bit `m - 1` selects lift mask `m`.
+
+Independent Python checks split repeated bit strings, compare complete
+thread histories, enumerate weft masks and build all pedal unions.
+Input coverage, result framing and digest checks match the fair choices.
