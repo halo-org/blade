@@ -875,5 +875,28 @@ int main(int argc, char **argv) {
                       ast[last].end == p->end - 2, "child links");
         }
     }
+    /* Each parent starts with a quoted semicolon and a comment
+       containing a close. Link the nested list to a string containing
+       another close, leaving the real final close at the last byte. */
+    for (unsigned n = 1; n <= 16; ++n) {
+        size_t start = size - 15 * n;
+        memset(source + size - 1024, ' ', 1024);
+        for (unsigned i = 0; i < n; ++i) {
+            memcpy(source + start + 8 * i, "(\"(;\";)\n", 8);
+            memcpy(source + size - 7 * (i + 1), "\"x)\" z)", 7);
+        }
+        exercise(1024);
+        check(used == 4 * n, "quoted sibling count");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned id = 2 * i + 1, last = used - 2 * i;
+            node *p = ast + id;
+            check(p->start == start + 8 * i && p->end == size - 7 * i &&
+                  p->first == id + 1 && p->next == (i ? last + 1 : 0), "quoted list");
+            check(p[1].start == p->start + 1 && p[1].end == p->start + 5 &&
+                  p[1].next == id + 2, "quoted head");
+            check(ast[last - 1].start == p->end - 7 && ast[last - 1].end == p->end - 3 &&
+                  ast[last - 1].next == last && !ast[last].next, "quoted tail");
+        }
+    }
     finish_cases();
 }

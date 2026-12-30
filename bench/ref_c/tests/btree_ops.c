@@ -942,6 +942,31 @@ static void reflect(unsigned n, int reverse) {
     finish_trace();
 }
 
+/* Insert an adjacent key before deleting the original. Alternate
+   predecessor and successor replacements so each split or merge
+   has to preserve the key immediately across the deleted boundary. */
+static void sidestep(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    for (unsigned i = 1; i <= n; ++i) command(add, 3 * i, 0);
+    for (unsigned j = 1; j <= n; ++j) {
+        unsigned i = reverse ? n + 1 - j : j;
+        uint32_t old = 3 * i, key = old - 1 + 2 * (i % 2);
+        command(add, key, 0);
+        command(probe, old, old);
+        command(drop, old, old);
+        command(probe, key, key);
+        command(drop, old, 0);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "adjacent replacements");
+    for (unsigned i = n; i; --i) {
+        uint32_t key = 3 * i - 1 + 2 * (i % 2);
+        command(drop, key, key);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -1094,6 +1119,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         reflect(domains[i], 0);
         reflect(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        sidestep(domains[i], 0);
+        sidestep(domains[i], 1);
     }
     finish_cases();
 }

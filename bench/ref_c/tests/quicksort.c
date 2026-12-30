@@ -618,5 +618,23 @@ int main(int argc, char **argv) {
         }
         compare_window(6, 33, 45);
     }
+    /* Mirror a ternary word about a run equal to the sign boundary.
+       Each opposing pair has equal low words but a different high word
+       unless both keys belong to the middle run. */
+    for (unsigned word = 0; word < 177147; ++word) {
+        for (unsigned i = 0; i < 7; ++i) {
+            data[i] = UINT64_MAX - i;
+            data[40 + i] = i;
+        }
+        unsigned digits = word;
+        for (unsigned j = 0; j < 11; ++j) {
+            uint64_t delta = (uint64_t)(digits % 3) << 32;
+            data[7 + j] = split - delta;
+            data[18 + j] = split;
+            data[39 - j] = split + delta;
+            digits /= 3;
+        }
+        compare_window(7, 33, 47);
+    }
     finish_cases();
 }

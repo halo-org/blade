@@ -762,5 +762,26 @@ int main(int argc, char **argv) {
         feed(range, sizeof range);
         verify(align + edges + w * 64 + range[0], 41);
     }
+    /* Compare a circular class mask with its run boundaries. Each
+       transition contributes a delimiter even when the current byte
+       is a miss. Keep the separator and both neighbors in the oracle. */
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + edges + w * 64 + w % 16;
+        p[0] = '\t';
+        memcpy(p + 17, "[x]\r\n;:", 7);
+        p[40] = 0;
+        unsigned changes = w ^ ((w << 1) | (w >> 15));
+        for (unsigned j = 0; j < 16; ++j) {
+            p[1 + j] = w & (1u << j) ? hits[j] : misses[j];
+            p[24 + j] = changes & (1u << j) ? hits[15 - j] : hits[15 - j] | 128;
+        }
+    }
+    memset(flags, 0xff, sizeof flags);
+    run();
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 16, 39};
+        feed(range, sizeof range);
+        verify(align + edges + w * 64 + range[0], 41);
+    }
     finish_cases();
 }

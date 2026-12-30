@@ -521,5 +521,16 @@ int main(int argc, char **argv) {
             exercise(sign * (i ? 0x1p-21f : 0x1p-23f));
         }
     }
+    /* Approach one from below, where the input spacing is half as
+       large. At 1.75 the products lose 2.625 or 4.375 units, which
+       round in opposite directions before cancellation. */
+    b[7] = 1.75f;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int i = 0; i < 2; ++i) {
+            a[7] = sign * (1.0f - (2 * i + 3) * 0x1p-24f);
+            a[count - lanes + 8] = -sign * 1.75f;
+            exercise(-sign * (i ? 0x1p-21f : 0x1.8p-22f));
+        }
+    }
     finish_cases();
 }

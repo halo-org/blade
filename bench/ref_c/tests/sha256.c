@@ -411,5 +411,15 @@ int main(int argc, char **argv) {
         check(snprintf((char *)input + 8 * i, 9, "k=%04u\r\n", i) == 8, "record size");
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 2304; n < 2432; ++n) message(input + offset, n);
+    /* Slice length-prefixed binary fields across the padding boundary.
+       Embedded NUL and 0x80 bytes are part of the message. */
+    for (unsigned i = 0; i < 656; ++i) {
+        input[4 * i] = 3;
+        input[4 * i + 1] = (uint8_t)i;
+        input[4 * i + 2] = (uint8_t)(i >> 8);
+        input[4 * i + 3] = 0x80;
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 2432; n < 2560; ++n) message(input + offset, n);
     finish_cases();
 }

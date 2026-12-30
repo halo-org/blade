@@ -795,6 +795,25 @@ static void difference_chain(uint32_t x, uint32_t y) {
     returns((delta + product) ^ product, lines / 8);
 }
 
+/* Preserve the old factor for a multiply before squaring it in
+   place. The two products may both wrap before the subtraction. */
+static void shared_factor(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 8; ++i) {
+        unsigned a = 1 + i % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nadd r0 r%u\nxor r%u r0\n"
+                         "mul r0 r%u\nmul r%u r%u\nsub r0 r%u\nret\n",
+                         x, a, y, a, a, a, a, a, a);
+        check(n > 0 && (size_t)n < sizeof source - pos, "shared factor overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + 3 * 3 + 2 * 4 + 1;
+    }
+    exercise(want);
+    uint64_t sum = (uint64_t)x + y, factor = sum ^ y;
+    returns(factor * (sum - factor), lines / 8);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -995,5 +1014,9 @@ int main(int argc, char **argv) {
     difference_chain(65537, 65535);
     difference_chain(INT32_MAX, UINT32_C(1) << 31);
     difference_chain(UINT32_MAX, UINT32_MAX);
+    shared_factor(1, UINT32_MAX);
+    shared_factor(65537, 65535);
+    shared_factor(INT32_MAX, UINT32_C(1) << 31);
+    shared_factor(UINT32_MAX, UINT32_MAX);
     finish_cases();
 }
