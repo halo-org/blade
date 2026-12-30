@@ -3198,6 +3198,77 @@ static void check_merge_exits(void) {
     printf("merge_exits=%zu merge_models=%zu merge_rejected=%zu\n",valid,models,negatives-before);
 }
 
+/* Carry a predicate down eight equalities either by substitution at
+   every link or by composing the links first. Each equality may point
+   backwards and each new term can be a variable or its image under f. */
+static void check_predicate_transport(void) {
+    enum { links=8, objects=2*links+1, chain=2*links, pred=chain+links-1, bytes=2*(3*links+1) };
+    size_t valid=0, models=0, before=negatives;
+    for (unsigned mask=0; mask<POS(2*links); ++mask) {
+        Goal g={.objects=objects,.atoms=MAX,.hyps=links+1,.goal={POS(pred+links),0}};
+        uint8_t term[links+1]={0}, edge[links], p[bytes], q[bytes];
+        unsigned n=0, m=0;
+        for (unsigned i=0; i<=links; ++i) {
+            g.obj[i].op=OBJ;
+            if (i) {
+                g.obj[i+links]=(Object){APP,255,i};
+                term[i]=mask&POS(links+i-1) ? i+links : i;
+            }
+            g.atom[pred+i]=(Atom)ATOM(PRED,0,term[i]);
+        }
+        g.hyp[links].pos=POS(pred);
+        for (unsigned i=0; i<links; ++i) {
+            g.atom[i]=(Atom)E(term[i],term[i+1]);
+            g.atom[links+i]=(Atom)E(term[i+1],term[i]);
+            edge[i]=mask&POS(i) ? links+i : i;
+            g.hyp[i].pos=POS(edge[i]);
+            if (i) g.atom[chain+i-1]=(Atom)E(term[0],term[i+1]);
+        }
+        /* SUBST consumes its equality below the predicate. Stack those
+           edges in reverse order, unlike the left fold with TRANS. */
+        for (unsigned i=0; i<links; ++i) {
+            unsigned j=links-1-i;
+            p[n++]=HYP; p[n++]=i;
+            if (edge[i]!=i) { p[n++]=SYM; p[n++]=i; }
+            if (i) { p[n++]=TRANS; p[n++]=chain+i-1; }
+            q[m++]=HYP; q[m++]=j;
+            if (edge[j]!=j) { q[m++]=SYM; q[m++]=j; }
+        }
+        p[n++]=HYP; p[n++]=links; p[n++]=SUBST; p[n++]=pred+links;
+        q[m++]=HYP; q[m++]=links;
+        for (unsigned i=1; i<=links; ++i) { q[m++]=SUBST; q[m++]=pred+i; }
+        CHECK(n==m && check_goal(&g,p,n,&arena)==n/2 && check_goal(&g,q,m,&arena)==m/2);
+        ++valid;
+        for (unsigned cut=0; cut<links; ++cut) {
+            /* Interpret f as identity and P as the true half of the cut.
+               Replacing either endpoint with any term on the opposite
+               side satisfies all premises while leaving P(last) false. */
+            unsigned value[objects];
+            for (unsigned i=0; i<=links; ++i) value[i]=i<=cut;
+            for (unsigned i=links+1; i<g.objects; ++i) value[i]=value[g.obj[i].arg];
+            Atom *a=&g.atom[edge[cut]];
+            for (unsigned j=0; j<=links; ++j) {
+                uint8_t *part=value[a->a]==value[term[j]] ? &a->b : &a->a;
+                uint8_t old=*part;
+                *part=term[j];
+                for (unsigned i=0; i<links; ++i) {
+                    Atom e=g.atom[edge[i]];
+                    CHECK(value[e.a]==value[e.b]);
+                }
+                CHECK(value[g.atom[pred].b] && !value[g.atom[pred+links].b]);
+                CHECK(!check_goal(&g,p,n,&arena) && !check_goal(&g,q,m,&arena));
+                negatives+=2;
+                ++models;
+                *part=old;
+            }
+        }
+        CHECK(check_goal(&g,p,n,&arena)==n/2 && check_goal(&g,q,m,&arena)==m/2);
+    }
+    CHECK(valid==65536 && models==72*valid && negatives-before==2*models);
+    printf("transport_paths=%zu transport_models=%zu transport_rejected=%zu\n",
+           valid,models,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -3291,7 +3362,8 @@ int main(int argc, char **argv) {
     check_guarded_swaps();
     check_sorted_addends();
     check_merge_exits();
-    CHECK(negatives>=78000000);
+    check_predicate_transport();
+    CHECK(negatives>=88000000);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
