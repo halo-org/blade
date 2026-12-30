@@ -94,30 +94,42 @@
 (define slide-calls (lambda (xs p n)
   (set-car! xs (- (car xs) n))
   (if (> (car (cdr (cdr xs))) p) (slide-calls (cdr (cdr xs)) p n) nil)))
-(define compact (lambda (p cc delta)
-  ; Reuse cc for the bytes saved: three for JMP, four for Jcc.
-  (if (= cc 0xe9)
-    (begin (store-le! image (- p 5) (+ 0xeb (* 256 delta)) 2) (set! cc 3))
-    (begin (store-le! image (- p 6) (+ (- cc 16) (* 256 delta)) 2) (set! cc 4)))
-  (set! pc (bytes-copy! image (- p cc) (bytes-slice image p pc)))
-  (if (>= zero-pc p) (set! zero-pc (- zero-pc cc)) nil)
-  (if (>= ret-pc p) (set! ret-pc (- ret-pc cc)) nil)
-  ; Once the last jump settles, none of the saved targets can move
-  ; another branch. Discard them without walking the final suffix.
-  (if (pair? targets)
-    (if (pair? pending) (slide-targets targets p cc) (set! targets nil)) nil)
-  (if (> (car calls) p) (slide-calls calls p cc) nil)
-  (set! descriptor-end #f) (set! held #f) (set! bool-end #f)))
-; Even a short crossing jump may precede a long suffix. Bound each
-; temporary byte copy to 512 bytes past the four-byte displacement.
+; A direct jump targets pc, so the displacement is also the size of
+; the suffix. For a crossing jump it may be smaller. Check that suffix
+; separately before recursing so each copy stays within 512 bytes.
 (define settle (lambda (p delta)
   (set! pending (cdr pending))
-  (if (if (< delta 128) (<= (- pc p) 512) #f)
-    (compact p (bytes-ref image (- p 5)) delta) (store-le! image (- p 4) delta 4))
+  (if (< delta 128)
+    (begin
+      ; Reuse delta for the bytes saved: three for JMP, four for Jcc.
+      (if (= (bytes-ref image (- p 5)) 0xe9)
+        (begin (store-le! image (- p 5) (+ 0xeb (* 256 delta)) 2) (set! delta 3))
+        (begin
+          (store-le! image (- p 6) (+ (- (bytes-ref image (- p 5)) 16) (* 256 delta)) 2)
+          (set! delta 4)))
+      (set! pc (bytes-copy! image (- p delta) (bytes-slice image p pc)))
+      (if (>= zero-pc p) (set! zero-pc (- zero-pc delta)) nil)
+      (if (>= ret-pc p) (set! ret-pc (- ret-pc delta)) nil)
+      (if (> (car calls) p) (slide-calls calls p delta) nil)
+      (set! held #f) (set! value-end #f))
+    (store-le! image (- p 4) delta 4))
   (if (pair? targets)
     (if (null? pending) (set! targets nil)
-      (if (pair? (car pending))
-        (settle (cdr (car pending)) (- (car (car pending)) (cdr (car pending)))) nil)) nil)))
+      (begin
+        ; On a short jump delta now holds the saved width. Long jumps
+        ; keep their original displacement and move nothing.
+        (if (< delta 128) (slide-targets targets p delta) nil)
+        (if (pair? (car pending))
+          (if (<= (- pc (cdr (car pending))) 512)
+            (settle (cdr (car pending)) (- (car (car pending)) (cdr (car pending))))
+            (settle-long (car pending))) nil))) nil)))
+; Every earlier jump has at least as long a suffix. Patch the resolved
+; prefix without moving it. Stop at the first unknown target.
+(define settle-long (lambda (site)
+  (set! pending (cdr pending))
+  (store-le! image (- (cdr site) 4) (- (car site) (cdr site)) 4)
+  (if (null? pending) (set! targets nil)
+    (if (pair? (car pending)) (settle-long (car pending)) nil))))
 (define rel (lambda (site)
   (if (= site pending) (settle (car site) (- pc (car site)))
     (if (pair? (car site)) (begin (rel (cdr site)) (rel (car site)))
@@ -466,9 +478,10 @@
       (begin (set! op (cdr op)) ; use the register form of ModRM
         (set! pc (store-le! (if (> pc limit) (grow (car (cdr op))) image) pc
           (+ (car op) (* 0xc0 (car (cdr (cdr op))))) (car (cdr op)))))) nil)))
-; Only skip a bool cast when the current RAX is already 0 or 1.
-; Shortening a branch invalidates the marker. Even bool loads may be arbitrary bytes.
-(define bool-end #f)
+; A positive end PC marks a known 0 or 1 in RAX. A negative one marks
+; a fresh descriptor instead. Each producer emits code, so the two
+; cannot end at the same PC. Shortening a branch invalidates either.
+(define value-end #f)
 (define test (lambda (t)
   (if (assq t load-ops)
     (set! pc (store-le! (if (> pc limit) (grow 2) image) pc 0xc085 2))
@@ -477,11 +490,11 @@
   (if (= t 'u64) t
     (begin
       (if (= t 'bool)
-        (if (= pc bool-end) nil
+        (if (= pc value-end) nil
           (begin ; TEST RAX,RAX; SETNE AL; MOVZX EAX,AL
             (set! pc (bytes-copy! (if (> pc code-limit) (grow 9) image) pc
               "\x48\x85\xc0\x0f\x95\xc0\x0f\xb6\xc0"))
-            (set! bool-end pc)))
+            (set! value-end pc)))
         (narrow (assq t load-ops))) t))))
 (define scalar-load (lambda (p) (if p (packed (cdr p)) (le 0x008b48 3))))
 (define load (lambda (t)
@@ -734,13 +747,13 @@
 ; The final two stores and LEA have no internal branches. If a binding
 ; consumes this fresh descriptor immediately, save-block redirects
 ; both stores without copying it or changing the frame layout.
-(define descriptor-end #f) (define descriptor-start 0)
+(define descriptor-start 0)
 (define store-descriptor (lambda (off)
   (offset 0x458948 off) (offset 0x558948 (+ off 8))))
 (define descriptor-at (lambda (elem off)
   (set! descriptor-start pc)
   (store-descriptor off) (offset lea-frame off)
-  (set! descriptor-end pc) (pair 'mut-slice elem)))
+  (set! value-end (- 0 pc)) (pair 'mut-slice elem)))
 (define descriptor (lambda (elem) (descriptor-at elem (reserve 16))))
 (define scale (lambda (short size)
   (if (= size 1) nil (immediate short (- short 0x200) size)))) ; IMUL r,r,imm8 or imm32
@@ -996,7 +1009,7 @@
       (make-variant t (lookup (third x) (rest3 t)) (rest3 x))))))
 (define flag (lambda (cc)
   (set! pc (store-le! (if (> pc limit) (grow 6) image) pc (+ 0xc0b60fc0000f (* cc 256)) 6))
-  (set! bool-end pc) 'bool))
+  (set! value-end pc) 'bool))
 (define variant (lambda (x)
   (if (not (= (count x) 3)) (fail "variant arity" x) nil)
   (let ((t (expr (second x))))
@@ -1183,12 +1196,12 @@
 (define branch-list (lambda (exits xs yes skip)
   (if (null? (cdr xs))
     (if (= yes 'value) (logical (car xs) skip exits)
-      (if (= yes skip) (cons exits (branch-on (car xs) yes))
-        (begin (set! xs (branch-on (car xs) yes)) (rel exits) xs)))
-    (branch-list (cons exits (branch-on (car xs) skip)) (cdr xs) yes skip))))
+      (if (= yes skip) (cons exits (branch-on (car xs) yes #f))
+        (begin (set! xs (branch-on (car xs) yes #f)) (rel exits) xs)))
+    (branch-list (cons exits (branch-on (car xs) skip #f)) (cdr xs) yes skip))))
 (define short-circuit (lambda (xs yes skip)
   (if (null? (cdr (cdr xs))) nil (check-depth (cdr (cdr xs)) 255))
-  (branch-list (branch-on (car xs) skip) (cdr xs) yes skip)))
+  (branch-list (branch-on (car xs) skip #f) (cdr xs) yes skip)))
 ; Emit TEST and the reserved Jcc together for an ordinary value. Match
 ; the register width in test. Only the 32-bit form fits one store.
 ; Keep the end PC for branch relaxation.
@@ -1200,27 +1213,30 @@
         "\x48\x85\xc0\x0f\x85\x00\x00\x00\x00"
         "\x48\x85\xc0\x0f\x84\x00\x00\x00\x00"))))
   (set! pending (cons pc pending))))
-; The comparison table supplies both branch polarities and SETcc.
-; Only a miss in branch position needs logical or general lowering.
-(define jcc (lambda (yes x cc)
-  (if cc
-    (begin
-      (set! cc
-        (if (null? (cdr (cdr (cdr x))))
-          (if (symbol? (car (cdr x)))
-            (local-condition cc (car (cdr x)) (car (cdr (cdr x))) (assq (car (cdr x)) env))
-            (cmp cc (scalar (car (cdr x))) (car (cdr (cdr x)))))
-          (fail "bad comparison arity" x)))
-      (if (= yes 'value) (flag (third cc))
-        (begin
-          ; Emit both opcode bytes and the reserved rel32 at once.
-          (set! pc (store-le! (if (> pc limit) (grow 6) image) pc
-            (if yes (car (cdr cc)) (car cc)) 6))
-          (set! pending (cons pc pending)))))
-    (if (= (car x) 'not)
-      (if (null? (cdr (cdr x))) (branch-on (car (cdr x)) (not yes)) (fail "bad not arity" x))
-      (if (assq (car x) '((and) (or))) (short-circuit (cdr x) yes (= (car x) 'or))
-        (branch-test yes (dispatch x (assq (car x) (vector-ref ops (symbol-slot (car x)))))))))))
+; Use the spare cc slot for the comparison entry, then the row for
+; its signedness. The same row supplies both Jcc polarities and SETcc.
+(define branch-on (lambda (x yes cc)
+  (if (pair? x)
+    (if (set! cc (assq (car x) comparisons))
+      (begin
+        (set! cc
+          (if (null? (cdr (cdr (cdr x))))
+            (if (symbol? (car (cdr x)))
+              (local-condition cc (car (cdr x)) (car (cdr (cdr x))) (assq (car (cdr x)) env))
+              (cmp cc (scalar (car (cdr x))) (car (cdr (cdr x)))))
+            (fail "bad comparison arity" x)))
+        (if (= yes 'value) (flag (third cc))
+          (begin
+            ; Emit both opcode bytes and the reserved rel32 at once.
+            (set! pc (store-le! (if (> pc limit) (grow 6) image) pc
+              (if yes (car (cdr cc)) (car cc)) 6))
+            (set! pending (cons pc pending)))))
+      (if (= (car x) 'not)
+        (if (null? (cdr (cdr x))) (branch-on (car (cdr x)) (not yes) #f) (fail "bad not arity" x))
+        (if (= (car x) 'and) (short-circuit (cdr x) yes #f)
+          (if (= (car x) 'or) (short-circuit (cdr x) yes #t)
+            (branch-test yes (dispatch x (assq (car x) (vector-ref ops (symbol-slot (car x))))))))))
+    (if (symbol? x) (test-name x (assq x env) yes) (branch-test yes (expr x))))))
 ; Compare frame scalars in place. The sign-extended imm8 has the
 ; same value for either signedness, so the left type still selects CC.
 (define compare-local (lambda (op t off b n)
@@ -1261,17 +1277,13 @@
         (set! pc (store-le! (if (> pc limit) (grow 7) image) pc (if yes 0x850f00 0x840f00) 7))
         (set! pending (cons pc pending))))
     (branch-test yes (identifier x #f binding)))))
-(define branch-on (lambda (x yes)
-  (if (pair? x)
-    (jcc yes x (assq (car x) comparisons))
-    (if (symbol? x) (test-name x (assq x env) yes) (branch-test yes (expr x))))))
 ; In value position materialize only the selected result. The short
 ; circuit skips the RHS entirely, including any side effects.
 (define logical (lambda (x skip end)
   (expr x) (cast 'bool)
   ; Skip xor eax,eax and optional mov al,1.
   (set! pc (store-le! (if (> pc limit) (grow 2) image) pc (if skip 0x04eb 0x02eb) 2))
-  (rel end) (literal (if skip 1 0)) (set! bool-end pc) 'bool))
+  (rel end) (literal (if skip 1 0)) (set! value-end pc) 'bool))
 (install '(and or) (lambda (x) (short-circuit (cdr x) 'value (= (car x) 'or))))
 
 ; Stack ABI: source-order pushes; aggregate results use a final hidden
@@ -1351,10 +1363,10 @@
       (if b
         (arg-slot (car (cdr (car params))) (car (cdr b)) (cdr (cdr b)))
         (other-arg (car (cdr (car params))) (car xs) bounds-site))
-      (if (pair? (cdr xs))
+      (if (null? (cdr xs))
+        (if (pair? (cdr params)) (error "missing argument") nil)
         (push-args (cdr params) (cdr xs)
-          (if (symbol? (car (cdr xs))) (assq (car (cdr xs)) env) #f))
-        (if (pair? (cdr params)) (error "missing argument") nil)))
+          (if (symbol? (car (cdr xs))) (assq (car (cdr xs)) env) #f))))
     (error "too many arguments"))))
 ; Avoid checking every argument for a builtin collision. Once a local
 ; takes a builtin name, check-entry switches the remaining calls to
@@ -1395,7 +1407,7 @@
           (offset 0x458b48 (cdr (cdr b)))) 'u64)
       (slot (if t t #t) (car (cdr b)) (cdr (cdr b))))
     (if (assq x builtins)
-      (begin (literal (if (= x 'true) 1 0)) (set! bool-end pc) (if (= x 'unit) 'unit 'bool))
+      (begin (literal (if (= x 'true) 1 0)) (set! value-end pc) (if (= x 'unit) 'unit 'bool))
       (named-value x t #f (vector-ref splits (symbol-slot x)))))))
 
 ; Raw syscall convention: pop operands into rdi,rsi,rdx,r10,r8,r9.
@@ -1472,7 +1484,7 @@
   (if (null? (cdr (cdr (cdr x)))) nil
     (if (assq (car x) '((+) (*) (&) (|) (^))) (set! x (fold-form x)) (fail "invalid binary arity" x)))
   (math (car x) (scalar (car (cdr x))) (car (cdr (cdr x))) #f)))
-(install '(== != < <= > >=) (lambda (x) (jcc 'value x (assq (car x) comparisons))))
+(install '(== != < <= > >=) (lambda (x) (branch-on x 'value #f)))
 (install '(not) (lambda (x)
   (if (null? (rest2 x)) nil (fail "bad not arity" x))
   (test (expr (second x))) (flag 0x94)))
@@ -1529,7 +1541,7 @@
           (set! calls (cons pc (cons p calls)))
           ; RET imm16 discards the arguments unless their total exceeds 16 bits.
           (if (> (car (cdr p)) 65535) (immediate 0xc48348 0xc48148 (car (cdr p))) nil)
-          (if (= x 'bool) (set! bool-end pc) nil) x)
+          (if (= x 'bool) (set! value-end pc) nil) x)
         (construct-value x p))))))
 (define expr (lambda (x)
   (if (pair? x) (dispatch x (assq (car x) (vector-ref ops (symbol-slot (car x)))))
@@ -1540,8 +1552,8 @@
 ; All initializers leave their result in RAX. Each local owns at least a
 ; word, so scalar bindings can store it directly without a stack spill.
 (define save-block (lambda (t off)
-  (if (if (= pc descriptor-end) (assq (car t) slices) #f)
-    (begin (set! pc descriptor-start) (set! descriptor-end #f) (store-descriptor off))
+  (if (if (= (- 0 pc) value-end) (assq (car t) slices) #f)
+    (begin (set! pc descriptor-start) (set! value-end #f) (store-descriptor off))
     (begin (offset 0x7d8d48 off) (copy-bytes (width t))))))
 (define bind-value (lambda (key t)
   ; Aggregates leave an address, so they cannot become a held scalar.
@@ -1657,7 +1669,7 @@
         (return-value (car (cdr (car xs)))) (sequence xs))
       (rel no)))))
 (define then-body (lambda (x no) (block (third x)) (else-body x no (jump 0xe9 5))))
-(stmt 'if (lambda (x) (then-body x (branch-on (car (cdr x)) #f))))
+(stmt 'if (lambda (x) (then-body x (branch-on (car (cdr x)) #f #f))))
 ; Reserve the backedge first. Resolving the exit can shorten the loop
 ; but cannot move its head or make a short backedge too long. Every
 ; remaining open jump precedes the head, so it moves both ends together.
@@ -1671,7 +1683,7 @@
 (define while-body (lambda (x top end)
   (sequence (cdr (cdr x))) (loop-end top end)))
 (stmt 'while (lambda (x)
-  (set! held #f) (while-body x pc (branch-on (car (cdr x)) #f))))
+  (set! held #f) (while-body x pc (branch-on (car (cdr x)) #f #f))))
 (define save-bound (lambda (x)
   (typed 'u64 x) (set! frame-offset (- frame-offset 8))
   (if (< frame-offset -2147483647) (error "frame too large") nil)
@@ -1698,7 +1710,7 @@
 ; Boolean operators and comparisons can branch without a SETcc round trip.
 (define choice-test (lambda (x)
   (if (if (pair? x) (if (assq (car x) comparisons) #t (assq (car x) '((and) (or) (not)))) #f)
-    (branch-on x #f)
+    (branch-on x #f #f)
     (if (= (expr x) 'bool) (begin (le 0xc085 2) (jump 0x840f 6)) (error "expected bool")))))
 (define choices (lambda (arms)
   (let ((arm (car arms)))
@@ -1722,7 +1734,7 @@
           (if (member key seen) (error "duplicate case") nil)
           (if (if (null? (cdr v)) (not (pair? p)) (if (pair? p) (= (count p) 2) #f))
             nil (error "wrong case arity"))
-          (let ((no (branch-on (cons 'is args) #f)))
+          (let ((no (branch-on (cons 'is args) #f #f)))
             (if (null? (cdr v)) nil
               (bind-value (second p) (variant (cons 'payload args))))
             (sequence (rest2 arm)) (set! env saved)
@@ -1746,7 +1758,7 @@
 ; body may return implicitly.
 (define statement (lambda (x k xs prev outer)
   (if (= k 'let) (let-value (car (cdr x)) (car (cdr (cdr x))))
-    (if (= k 'when) (when-arm (cdr (cdr x)) pending (branch-on (car (cdr x)) #f))
+    (if (= k 'when) (when-arm (cdr (cdr x)) pending (branch-on (car (cdr x)) #f #f))
       (if (= k 'set!)
         (assign (car (cdr x)) (car (cdr (cdr x)))
           (if (symbol? (car (cdr x))) (assq (car (cdr x)) env) #f))
