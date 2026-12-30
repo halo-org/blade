@@ -2519,6 +2519,97 @@ static void skewed_retries(void)
            cases, events, stops[0], stops[1], stops[2], stops[3]);
 }
 
+/* A lost reply normally triggers a replay. Append a fourth entry before
+   any replay: every disk must instead take a second snapshot. Race a
+   fifth write against the new submissions. Recover with a mixture of
+   blocked retries, lost replies and completions at or past the deadline. */
+static bool rotation_epoch(Journal *j, unsigned epoch, const unsigned *submit,
+                           const unsigned *finish, const unsigned *repair,
+                           unsigned partition, unsigned modes, unsigned race, bool bug)
+{
+    unsigned base = j->end, tag = (epoch+1) << 24;
+    unsigned disk[3], saved[3] = {0}, heard[3] = {0};
+    for (unsigned k = 0; k < 3; ++k) {
+        disk[k] = SYNC_A + submit[(k+epoch)%3];
+        j->tail[++j->end] = tag+k+1;
+        record(j, WRITER, 1, 0, tag+k+1, APPEND);
+        /* Reboot repaired every replica, but the client only learns
+           that prefix on its first sync, not on the preceding write. */
+        j->ack = base;
+        record(j, disk[k], 1, 0, 0, SYNC_START);
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = finish[(i+epoch)%3];
+        bool lost = partition & (1u << k);
+        saved[k] = k+1;
+        if (!lost) heard[k] = k+1;
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[k], 1, lost ? DROP : 0, 0, lost ? DROPPED : SYNCED);
+    }
+    j->tail[++j->end] = tag+4;
+    record(j, WRITER, 1, 0, tag+4, APPEND);
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = repair[(i+epoch)%3];
+        unsigned mode = ((modes >> (2*k)) + epoch) % 4;
+        unsigned cutoff = j->end - base;
+        record(j, disk[k], 1, 0, 0, SYNC_START);
+        if (i == race) {
+            j->tail[++j->end] = tag+5;
+            record(j, WRITER, 1, 0, tag+5, APPEND);
+        }
+        record(j, disk[k], 1, IO_ERROR, 0, IO_FAILED);
+        if (mode) saved[k] = cutoff;
+        if (mode >= 2) heard[k] = bug ? j->end-base : cutoff;
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[k], !mode ? 1 : mode == 3 ? 4 : 2, mode == 1 ? DROP : 0, 0,
+               !mode ? BACKOFF : mode == 1 ? DROPPED : SYNCED);
+    }
+    j->end = j->durable;
+    record(j, REBOOT, 1, 0, 0, RECOVER);
+    return j->ack <= j->end;
+}
+
+static void rotating_partitions(void)
+{
+    _Static_assert(3*21 <= STEPS, "three rotations");
+    unsigned cases = 0, events = 0, stops[4] = {0};
+    for (unsigned submit = 0; submit < 6; ++submit)
+    for (unsigned finish = 0; finish < 6; ++finish)
+    for (unsigned repair = 0; repair < 6; ++repair)
+    for (unsigned partition = 0; partition < 8; ++partition)
+    for (unsigned modes = 0; modes < 64; ++modes)
+    for (unsigned races = 0; races < 8; ++races) {
+        Journal plans[2] = {0};
+        for (unsigned bug = 0; bug < 2; ++bug) {
+            Journal *j = &plans[bug];
+            unsigned stop = 0;
+            for (unsigned i = 0; i < 3; ++i)
+                if (!rotation_epoch(j, i, permutations[submit], permutations[finish],
+                                    permutations[repair], partition, modes, (races >> i)&1, bug)) {
+                    stop = i+1;
+                    break;
+                }
+            CHECK(bug || !stop);
+            if (bug) ++stops[stop];
+            Trace t;
+            CHECK(run(WAL, bug, &plans[0].s, &t) == (stop ? LOST_PREFIX : HOLDS));
+            CHECK(t.count == j->s.count && t.count == 21*(stop ? stop : 3));
+            check_repairs(j, &t, bug);
+            events += t.count;
+        }
+        ++cases;
+    }
+    /* The mutant loses exactly when two replies claim five records
+       but fewer than two completed snapshots started after write five. */
+    CHECK(cases == 884736 && events == 101606400);
+    CHECK(stops[0] == 442368 && stops[1] == 165888);
+    CHECK(stops[2] == 138240 && stops[3] == 138240);
+    printf("rotating_partitions=%u events=%u surviving=%u losses=%u,%u,%u\n",
+           cases, events, stops[0], stops[1], stops[2], stops[3]);
+}
+
 /* Certificates and cache outcomes after source reads 0 and 2. */
 static void parent_inputs(CachePlan *p, bool bug, unsigned reads, bool *hit, unsigned *cost)
 {
@@ -2781,6 +2872,7 @@ int main(void)
     TEST(interrupted_renewals());
     TEST(paired_renewals());
     TEST(skewed_retries());
+    TEST(rotating_partitions());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
