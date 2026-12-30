@@ -764,6 +764,42 @@ static void compare_tables(clause *f) {
     }
 }
 
+/* Invert the strict order of the two table outputs when a chosen
+   input bit is set. The low and high guards toggle different pairs
+   of rows in the four-bit result mask. */
+static void guarded_order(clause *f) {
+    for (int a = 0; a < 16; ++a) {
+        for (int b = 0; b < 16; ++b) {
+            for (int guard = 0; guard < 2; ++guard) {
+                int answers = (~a & b) ^ (guard ? 12 : 10);
+                for (int want = 0; want < 2; ++want) {
+                    int n = 0;
+                    for (int pair = 0; pair < 4; ++pair) {
+                        f[n++] = forbid(pair + 4 * (1 - ((a >> pair) & 1)), 2);
+                        f[n++] = forbid(pair + 4 * (1 - ((b >> pair) & 1)), 3);
+                    }
+                    for (int row = 0; row < 8; ++row) {
+                        int x = row >> 1 & 1, y = row >> 2;
+                        if (((row & 1) ? x >= y : x < y) == want) continue;
+                        clause c = forbid(row, 3);
+                        c.lit[0] += 2 * guard;
+                        c.lit[1] += 2;
+                        f[n++] = c;
+                    }
+                    int possible = want ? answers != 0 : answers != 15;
+                    exercise(f, n, possible);
+                    if (possible) {
+                        const int *v = states[0].value;
+                        int pair = v[0] + 2 * v[1];
+                        check(v[2] == ((a >> pair) & 1) && v[3] == ((b >> pair) & 1) &&
+                              ((v[2] < v[3]) ^ v[guard]) == want, "guarded order witness");
+                    }
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -828,5 +864,6 @@ int main(int argc, char **argv) {
     difference(f);
     parity_tables(f);
     compare_tables(f);
+    guarded_order(f);
     finish_cases();
 }

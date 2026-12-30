@@ -641,5 +641,29 @@ int main(int argc, char **argv) {
                   p[6].end + 1 == p[0].end, "atom after list");
         }
     }
+    /* The unmatched quote and close in the comment must not hide
+       the nested empty list. The string ends right before an atom. */
+    const char quoted_atom[] = "(x;\")\n(())\";(\"y)";
+    for (unsigned n = 1; n <= 16; ++n) {
+        size_t width = sizeof quoted_atom - 1, start = size - n * width;
+        memset(source + size - 1024, ' ', 1024);
+        for (unsigned i = 0; i < n; ++i)
+            memcpy(source + start + i * width, quoted_atom, width);
+        exercise(1024);
+        check(used == 6 * n, "adjacent forms");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned id = 6 * i + 1;
+            size_t pos = start + i * width;
+            node *p = ast + id;
+            check(p[0].start == pos && p[0].end == pos + width && p[0].first == id + 1 &&
+                  p[0].next == (i + 1 < n ? id + 6 : 0), "outer siblings");
+            check(p[1].end == pos + 2 && p[1].next == id + 2 && p[2].start == pos + 6 &&
+                  p[2].first == id + 3 && p[2].next == id + 4, "comment after atom");
+            check(!p[3].first && !p[3].next && p[3].end == pos + 9, "nested empty list");
+            check(p[4].start == p[2].end && p[4].end == pos + 14 && p[4].next == id + 5 &&
+                  p[5].start == p[4].end && !p[5].next && p[5].end + 1 == p[0].end,
+                  "adjacent string and atom");
+        }
+    }
     finish_cases();
 }

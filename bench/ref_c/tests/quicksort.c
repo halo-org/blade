@@ -422,5 +422,26 @@ int main(int argc, char **argv) {
         }
         compare_range(31);
     }
+    /* Both pivots and the center have identical low words. The outer
+       samples select the larger pivot, the inner samples the smaller.
+       Each mirrored pair ties a pivot or straddles both. */
+    for (unsigned word = 0; word < 177147; ++word) {
+        data[1] = data[33] = split + carry;
+        data[9] = data[25] = split - carry;
+        data[8] = 0;
+        data[26] = UINT64_MAX;
+        data[10] = data[17] = data[24] = split;
+        data[16] = split + 1;
+        data[18] = split - 1;
+        unsigned digits = word;
+        for (unsigned j = 2; j <= 15; ++j) {
+            if (j >= 8 && j <= 10) continue;
+            unsigned side = digits % 3;
+            data[j] = split + (side == 0 ? carry : j * carry);
+            data[34 - j] = split - (side == 2 ? carry : j * carry);
+            digits /= 3;
+        }
+        compare_range(33);
+    }
     finish_cases();
 }

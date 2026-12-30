@@ -540,5 +540,28 @@ int main(int argc, char **argv) {
         feed(range, sizeof range);
         verify(align + edges + w * 64 + range[0], 37);
     }
+    /* Compare each mask with the circular majority of each bit and
+       its two neighbors. Separate the two runs with adjacent classes
+       and set the high bit on every miss in the second run. */
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + edges + w * 64 + w % 16;
+        p[0] = ';';
+        memcpy(p + 17, "(,\t\"\0)", 6);
+        p[39] = 255;
+        for (unsigned j = 0; j < 16; ++j) {
+            unsigned bit = w >> j & 1;
+            unsigned left = w >> ((j + 15) % 16) & 1;
+            unsigned right = w >> ((j + 1) % 16) & 1;
+            p[1 + j] = bit ? hits[j] : misses[j];
+            p[23 + j] = left + bit + right >= 2 ? hits[j] : hits[j] | 128;
+        }
+    }
+    memset(flags, 0xff, sizeof flags);
+    run();
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 16, 38};
+        feed(range, sizeof range);
+        verify(align + edges + w * 64 + range[0], 40);
+    }
     finish_cases();
 }

@@ -605,6 +605,25 @@ static void product_gap(uint32_t x, uint32_t y) {
     returns((uint64_t)x * y * ((uint64_t)x - y), lines / 10);
 }
 
+/* Subtract the bitwise XOR from the sum and square the remainder
+   in place. Check the result via twice the common set bits. */
+static void carry_square(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 8; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 3) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmov r%u %u\nadd r0 r%u\n"
+                         "xor r%u r%u\nsub r0 r%u\nmul r0 r0\nret\n",
+                         x, a, y, b, x, a, b, a, b);
+        check(n > 0 && (size_t)n < sizeof source - pos, "carry square IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + 3 * 3 + 4 + 1;
+    }
+    exercise(want);
+    uint64_t carry = 2 * (uint64_t)(x & y);
+    returns(carry * carry, lines / 8);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -765,5 +784,9 @@ int main(int argc, char **argv) {
     product_gap(65535, 65537);
     product_gap(INT32_MAX, UINT32_C(1) << 31);
     product_gap(UINT32_MAX, UINT32_MAX);
+    carry_square(UINT32_MAX, 1);
+    carry_square(65535, 65536);
+    carry_square(INT32_MAX, UINT32_MAX);
+    carry_square(UINT32_MAX, UINT32_MAX);
     finish_cases();
 }

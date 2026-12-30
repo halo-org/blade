@@ -409,5 +409,15 @@ int main(int argc, char **argv) {
         b[7] = 0x1.fffffap-1f;
         exercise(-sign * 2 * FLT_TRUE_MIN);
     }
+    /* Half a subnormal unit rounds to zero and three halves round
+       to two. Add one more unit after the product has rounded. */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        a[7] = sign * FLT_MIN;
+        a[middle + 7] = sign * FLT_TRUE_MIN;
+        b[7] = 0x1p-24f;
+        exercise(sign * FLT_TRUE_MIN);
+        b[7] = 0x1.8p-23f;
+        exercise(sign * 3 * FLT_TRUE_MIN);
+    }
     finish_cases();
 }
