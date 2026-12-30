@@ -1,0 +1,193 @@
+(module DirectCalls
+  (export emission-type imm8-op leaf-action admits-call expression-kind)
+  (import DirectContext DirectFragments DirectPatterns DirectRegisters Lex Mir X64)
+
+  (fn emission-type ((c (ref Driver)) (id u64)) u64
+    (uses (write c))
+    (bounds (stack 1256) (steps 562949953421312))
+    (spec
+      (ensures (implies (!= result 0) (!= (old id) 0))))
+
+    (when (== id 0) (return 0))
+    (when (or c.effects c.tuned c.trace) (return (resolve-type c id)))
+    (let row (ref (at c.values (next-index (& id (- (<< 1 StringPoolBits) 1))))))
+    (when (== row.root id) (return row.ty))
+    (set! row.ty (resolve-type c id))
+    (set! row.root id)
+    (return row.ty))
+
+  (fn imm8-op ((k u64) (alu u64)) u64
+    (bounds (stack 24) (steps 64))
+    (spec
+      (ensures (implies (!= result 0xc06b48) (!= (old k) 3))))
+
+    (when (== k 3) (return 0xc06b48))
+    (when (== alu 0) (return 0))
+    (return (| 0xc08348 (<< (& alu 56) 16))))
+
+  (fn leaf-action ((c (ref Driver)) (p u64) (ret u64) (t u64)) u64
+    (uses (write c))
+    (bounds (stack 1384) (steps 4503599627370496))
+    (spec
+      (ensures (implies (!= result 0) (< (old p) (old ret)))))
+
+    (when (or (> t 9) (>= p ret) (!= (next c p) ret)) (return 0))
+    (let d (- p 3))
+    (let block (last-child c d))
+    (let x (second-index block))
+    (let end (next c d))
+    (when
+      (or
+        (outside end (next-index x) (third-index x))
+        (other-tag c block Tok.Body)
+        (other-tag c (next-index block) Tok.Return)
+        (!= (next c x) end)
+        (unit-name c p)
+        (nonzero-word (machine-policy c d))
+        (nonzero-word (machine-policy c c.current)))
+      (return 0))
+    (let ty (emission-type c (next-index p)))
+    (when
+      (and
+        (== t 5)
+        (< (next-index x) end)
+        (kind-is c (next-index x) Tok.Name)
+        (same c p (next-index x)))
+      (when (and (== ty t) (local-immediate c x))
+        (let k (kind c x))
+        (let op (imm8-op k (alu-op (opcode (u32 k)))))
+        (when (either op 0 0xf88348) (return 0))
+        (let n (number c (second-index x)))
+        (when (< n 0x80000000) (return (| op (<< n 32)))))
+      (when (and (== end (second-index x)) (kind-is c x Tok.Len) (descriptor ty))
+        (return 9)))
+    (when
+      (or
+        (!= end (next-index x))
+        (other-tag c x Tok.Name)
+        (> (shape ty) 1)
+        (< (elem ty) 256))
+      (return 0))
+    (let owner-id (- (elem ty) 256))
+    (when (other-tag c owner-id Tok.Struct) (return 0))
+    (let keys (dotted-parts c x false))
+    (when (or (zero-word keys) (!= (at c.symbol p) (u32 keys))) (return 0))
+    (let field (field-id c owner-id (>> keys 32)))
+    (when (!= (emission-type c (next-index field)) t) (return 0))
+    (let off (number c (last-child c field)))
+    (when (< off 128) (return (next-index off)))
+    (return 0))
+
+  (fn syscall-abi ((c (ref Driver)) (key u64) (nr u64) (n u64)) bool
+    (uses (read c))
+    (bounds (stack 1208) (steps 562949953421312))
+
+    (let m (owner c key))
+    (let (mut ax) (next c (after-second c m)))
+    (while (and (< ax (next c m)) (kind-is c ax Tok.Axiom))
+      (decreases (- (next c m) ax))
+      (when (same c (next-index ax) key)
+        (let (mut matches) false)
+        (let (mut arity-ok) false)
+        (let (mut p) (second-index ax))
+        (while (< p (next c ax))
+          (decreases (- (next c ax) p))
+          (when (equal (word c p) "nr")
+            (set! matches
+              (and (== (next c p) (second-index p)) (== (number c (next-index p)) nr))))
+          (when (equal (word c p) "args")
+            (set! arity-ok (== (next c p) (+ (next-index p) n))))
+          (set! p (next c p)))
+
+        (return (and matches arity-ok)))
+      (set! ax (next c ax)))
+
+    (return false))
+
+  (fn admits-call ((c (ref Driver)) (nr u64) (n u64)) bool
+    (uses (read c))
+    (bounds (stack 1304) (steps 1125899906842624))
+    (spec
+      (ensures (implies result (<= (old nr) 0xffffffff))))
+
+    (when (> nr 0xffffffff) (return false))
+    (let d c.current)
+    (let (mut i) (after-second c d))
+    (let stop (last-child c d))
+    (while (< i stop)
+      (decreases (- stop i))
+      (when (kind-is c i 59)
+        (let (mut u) (next-index i))
+        (while (< u (next c i))
+          (decreases (- (next c i) u))
+          (when
+            (and
+              (equal (word c u) "syscall")
+              (== (next c u) (second-index u))
+              (syscall-abi c (next-index u) nr n))
+            (return true))
+          (set! u (next c u))))
+      (set! i (next c i)))
+
+    (return false))
+
+  (fn leaf-operand ((c (ref Driver)) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 152) (steps 536870912))
+
+    (let indexed (kind-is c id Tok.At))
+    (let base (+ id (u64 indexed)))
+    (when (not (value-name c base)) (return 0))
+    (let t (local-type c base))
+    (when (not indexed) (return t))
+    (when (between (shape t) 2 4) (return (elem t)))
+    (return 0))
+
+  (fn expression-kind ((c (ref Driver)) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 1336) (steps 35184372088832))
+    (spec
+      (ensures (implies (!= result 0) (!= (old id) 0))))
+
+    (when (== id 0) (return 0))
+    (let k (kind c id))
+    (when
+      (or
+        (!= k Tok.Head)
+        (and
+          (not c.frame-ops)
+          (or (not c.tuned) (nonzero-word (machine-policy c c.current)))) c.trace
+        c.effects)
+      (return k))
+    (let a (next-index id))
+    (let end (next c id))
+    (when (>= a end) (return k))
+    (let b (next c a))
+    (when (or (>= b end) (!= (next c b) end)) (return k))
+    (let ty (leaf-operand c a))
+    (when
+      (or
+        (outside ty 2 5)
+        (!= (leaf-operand c b) ty)
+        (nonzero-word (primitive (word c id))))
+      (return k))
+    (let d (binary-leaf c id))
+    (when (zero-word d) (return k))
+    (let x (third-index d))
+    (when
+      (or
+        (!= (primitive (word c (next-index x))) ty)
+        (not (same c (next-index x) (next-index (next c x)))))
+      (return k))
+    (let op (kind c (- (next c d) 3)))
+    (let answer (primitive (word c (after-second c d))))
+    (when
+      (or
+        (and (comparison op) (== answer 1))
+        (and
+          (== answer ty)
+          (or
+            (in-triple op Tok.Band Tok.Bor Tok.Xor)
+            (and (kind-is c b Tok.Name) (in-triple op Tok.Add Tok.Sub Tok.Mul)))))
+      (return op))
+    (return k)))
