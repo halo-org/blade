@@ -3269,6 +3269,63 @@ static void check_predicate_transport(void) {
            valid,models,negatives-before);
 }
 
+/* Each fact after the first two needs both of its predecessors. Derive
+   every unit by resolution, then check the final unit independently by
+   propagation. A reference to a later fact creates a circular premise. */
+static void check_circular_premises(void) {
+    enum { facts=16, last=facts-1 };
+    size_t before=negatives, valid=0, models=0;
+    for (uint32_t flipped=0; flipped<POS(last); ++flipped) {
+        Goal g={.atoms=facts,.hyps=facts,.goal={POS(last),0}};
+        uint8_t p[2*3+(facts-2)*11+2], q[2*facts+4];
+        unsigned n=0;
+        for (unsigned i=0; i<facts; ++i) {
+            g.atom[i].op=PROP;
+            uint32_t need=i<2 ? 0 : POS(i-2)|POS(i-1);
+            g.hyp[i]=(Clause){(POS(i)&~flipped)|(need&flipped),
+                              (POS(i)&flipped)|(need&~flipped)};
+            unsigned first=i<2 ? i : i-2;
+            q[2*i]=HYP;
+            q[2*i+1]=i;
+            /* Positive units go below the rule. Resolve those in reverse
+               order before loading the negative units above it. */
+            for (unsigned j=first; j<i; ++j)
+                if (!(flipped&POS(j))) { p[n++]=LOAD; p[n++]=j; }
+            p[n++]=HYP; p[n++]=i;
+            for (unsigned j=i; j>first; --j)
+                if (!(flipped&POS(j-1))) { p[n++]=RES; p[n++]=j-1; }
+            for (unsigned j=first; j<i; ++j)
+                if (flipped&POS(j)) { p[n++]=LOAD; p[n++]=j; p[n++]=RES; p[n++]=j; }
+            p[n++]=SAVE;
+        }
+        p[n++]=LOAD; p[n++]=last;
+        uint8_t prove[]={RUP,facts,1,last};
+        memcpy(q+2*facts,prove,sizeof prove);
+        CHECK(n==sizeof p && VERIFY(g,p)==89 && VERIFY(g,q)==17);
+        ++valid;
+        for (unsigned i=2; i<last; ++i) {
+            /* Only facts before the circular rule are true. */
+            uint32_t witness=(POS(i)-1)^flipped;
+            Clause old=g.hyp[i];
+            for (unsigned j=i-2; j<i; ++j)
+            for (unsigned k=i+1; k<facts; ++k) {
+                uint32_t change=POS(j)|POS(k);
+                g.hyp[i]=(Clause){old.pos^(change&flipped),old.neg^(change&~flipped)};
+                for (unsigned row=0; row<facts; ++row) CHECK(holds(g.hyp[row],witness));
+                CHECK(!holds(g.goal,witness));
+                REJECT(g,p);
+                REJECT(g,q);
+                ++models;
+            }
+            g.hyp[i]=old;
+        }
+        CHECK(VERIFY(g,p)==89 && VERIFY(g,q)==17);
+    }
+    CHECK(valid==32768 && models==182*valid && negatives-before==2*models);
+    printf("circular_rules=%zu circular_models=%zu circular_rejected=%zu\n",
+           valid,models,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -3363,7 +3420,8 @@ int main(int argc, char **argv) {
     check_sorted_addends();
     check_merge_exits();
     check_predicate_transport();
-    CHECK(negatives>=88000000);
+    check_circular_premises();
+    CHECK(negatives>=100000000);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
