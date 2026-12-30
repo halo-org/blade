@@ -24,54 +24,18 @@ counter prints `1 2 10` for one newline, two words and ten bytes. `verify`
 checks the executable and exits silently on success. It does not check the
 word count.
 
-## Documentation
-
-| Guide | Task |
-| --- | --- |
-| [Tutorial](docs/tutorials.md) | Build a zero-heap RESP service and reproduce a failing replay. |
-| [Sans-I/O](docs/sans-io.md) | Trace an HTTP request and replace Linux I/O with memory buffers. |
-| [Verification](docs/verification.md) | Read proof results, replay evidence and check a native image. |
-| [Verification cookbook](docs/cookbook.md) | Tighten a budget and test a proof by changing the function body. |
-| [Trust model](docs/trust-model.md) | Identify the assumptions behind each check and what it leaves open. |
-| [Architecture](docs/architecture.md) | Follow the bootstrap from the seed bytes to a self-hosted compiler. |
-| [Backends](docs/backends.md) | Compare x86-64 Linux with the ARM64 Linux and Wasm32 subsets. |
-
 ## Replay a Sans-I/O service
 
-Each service separates protocol logic from I/O. Run a batch over Linux
-pipes, then run the same logic with an in-memory console and a controlled
-clock. No network connection is needed. The [replay guide](docs/sans-io.md)
-shows how to build, verify and run all four replays. The example keys are
-public test data.
+[examples/status_app](examples/status_app) separates protocol logic from I/O.
+The same application runs over Linux pipes or over an in-memory console and
+controlled clock with fault injection and zero heap allocation.
 
-| Service | Replay checks | Replay stack limit (bytes) |
-| --- | --- | ---: |
-| [HTTP status board](examples/status_app/README.md) | Short writes preserve JSON and HTML. A backward clock fails. | [10,624](examples/status_app/replay.blade) |
-| [Capability gateway](examples/cap_gateway/README.md) | A valid signature cannot authorize an out-of-range destination. | [8,568](examples/cap_gateway/replay.blade) |
-| [Webhook relay](examples/webhook_relay/README.md) | Duplicate event IDs fail. Accepted events stay in input order. | [63,960](examples/webhook_relay/replay.blade) |
-| [Multiplexing broker](examples/mux_broker/README.md) | A full ring succeeds. One more publication rejects the batch. | [5,248](examples/mux_broker/replay.blade) |
+### Examples
 
-Each replay's `main` declares a zero-byte heap budget. `build --nonfunc`
-checks that budget and the stack and step limits. The table shows stack
-limits for the replays, not the Linux adapters or measured memory use.
-
-A checked executable can still have `[unproved]` source clauses. For example,
-the [status board](examples/status_app/status.blade) uses `status-transcript`
-in a postcondition. The prover treats this term as opaque. Replay tests the
-response bytes for specific inputs. It does not prove the postcondition.
-
-### Other examples
-
-- Learn shared and exclusive loans without I/O in the [meter](examples/meter/README.md).
-- Compare a [RESP key-value service](examples/resp_kv/README.md) with a
-  [replicated store](examples/raft_kv/README.md) that can lose a leader.
-- Route messages with the [WebSocket relay](examples/ws_relay/README.md),
-  [DNS filter](examples/dns_filter/README.md) or [HTTP audit proxy](examples/http_proxy/README.md).
-- Try the [encrypted echo](examples/noise_chat/README.md),
-  [signed audit log](examples/audit_log/README.md) or [rate limiter](examples/rate_limiter/README.md).
-
-The [full test suite](test.sh) runs the [guide commands](test/runner/example.commands)
-for the meter and the services above. It checks output and exit status.
+The [examples](examples) directory contains five focused programs:
+[fizzbuzz.blade](examples/fizzbuzz.blade), [wc.blade](examples/wc.blade),
+[meter](examples/meter), [status_app](examples/status_app), and the
+freestanding [unikernel](examples/unikernel).
 
 ## Read a Blade program
 
@@ -395,7 +359,6 @@ the return value to zero or one. It says nothing about the printed counts.
 The [proof kernel](src/kernel.blade) checks evidence for the conditions the
 compiler generates. A proof hint alone does not prove a contract. The
 standard library uses `trust` to declare assumptions about Linux system calls.
-See the [trust model](docs/trust-model.md) for the limits of these checks.
 
 ### Resources
 
@@ -430,7 +393,7 @@ branches and addresses in the supported instructions. It does not measure
 timing or prove that the executable implements the source.
 
 Use `--certificate=PATH` for a single module in the supported subset. This
-[separate build path](docs/verification.md) writes an executable and a
+separate build path writes an executable and a
 translation certificate. `verify` does not accept this format. Certificates
 and the ARM64 and Wasm32 targets require explicit bounds. Use `trace` only
 for diagnostics.

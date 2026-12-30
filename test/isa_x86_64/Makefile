@@ -5,7 +5,7 @@ BUILD := ../../build/isa_x86_64
 OUT := $(BUILD)/$(CONFIG)
 INPUT := $(BUILD)/inputs
 BENCH := ../../bench/blade
-PKG := ../../examples/signed_pkg
+PKG := ../../examples/status_app
 CODEGEN := register_homes compact_indices index_guards
 PROFILES := $(foreach p,$(CODEGEN) pkg-linux pkg-replay,$(addprefix $(INPUT)/$(p)-,dev build tuned))
 PROGRAMS := btree_ops byte_scan mini_compile quicksort sat_tiny sexpr_parse sha256 simd_dot
@@ -38,10 +38,10 @@ images:
 	    $(INPUT)/blade_rel build "$$@" -o $$dest-build; \
 	    $(INPUT)/blade_rel --internal-release "$$@" -o $$dest-tuned; }; \
 	for p in $(CODEGEN); do profile $$p ../blade/codegen/$$p.blade; done; \
-	for app in linux replay; do \
-	    profile pkg-$$app --nonfunc --std --std-dir ../../src/std \
-	        $(PKG)/$$app.blade $(PKG)/logic.blade $(PKG)/service.blade; \
-	done; \
+	profile pkg-linux --nonfunc --std=LinuxHost --std-dir ../../src/std \
+	    $(PKG)/app.blade $(PKG)/driver.blade $(PKG)/page.blade $(PKG)/status.blade; \
+	profile pkg-replay --nonfunc --std --std-dir ../../src/std \
+	    $(PKG)/replay.blade $(PKG)/driver.blade $(PKG)/page.blade $(PKG)/status.blade; \
 	for image in $(PROFILES); do \
 	    $(INPUT)/blade1 verify $$image; $(INPUT)/blade_rel verify $$image; \
 	done

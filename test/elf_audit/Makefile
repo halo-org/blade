@@ -72,7 +72,7 @@ native-images: native-compiler
 endif
 NATIVE := native_test.c native.c image.c digest.c
 SAMPLES := specialize meter json status meter-dev meter-tuned status-dev status-tuned
-PKG := ../../examples/signed_pkg
+PKG := ../../examples/status_app
 PKG_IMAGES := $(foreach app,linux replay,$(addprefix $(BUILD)/pkg-$(app)-,dev.elf build.elf tuned.elf))
 PROFILES := constants copy_edges counted_loops index_guards register_homes
 PROFILE_IMAGES := $(foreach p,$(PROFILES),$(addprefix $(BUILD)/tier-$(p)-,dev.elf build.elf tuned.elf wide-dev.elf wide-build.elf wide-tuned.elf))
@@ -105,12 +105,12 @@ native-images: | $(BUILD)
 	example meter --nonfunc ../../examples/meter/*.blade; \
 	example status --nonfunc $(STD) $(APP)/page.blade $(APP)/status.blade \
 	    $(APP)/driver.blade $(APP)/replay.blade
-	@set -e; for app in linux replay; do \
-	    set -- --nonfunc $(STD) $(PKG)/$$app.blade $(PKG)/logic.blade $(PKG)/service.blade; \
-	    $(COMPILER)/blade1 --internal-dev "$$@" -o $(BUILD)/pkg-$$app-dev.elf; \
-	    $(COMPILER)/blade_rel build "$$@" -o $(BUILD)/pkg-$$app-build.elf; \
-	    $(COMPILER)/blade_rel --internal-release "$$@" -o $(BUILD)/pkg-$$app-tuned.elf; \
-	done
+	@set -e; pkg_build() { name=$$1; shift; \
+	    $(COMPILER)/blade1 --internal-dev "$$@" -o $(BUILD)/pkg-$$name-dev.elf; \
+	    $(COMPILER)/blade_rel build "$$@" -o $(BUILD)/pkg-$$name-build.elf; \
+	    $(COMPILER)/blade_rel --internal-release "$$@" -o $(BUILD)/pkg-$$name-tuned.elf; }; \
+	pkg_build linux --nonfunc --std=LinuxHost --std-dir ../../src/std $(PKG)/app.blade $(PKG)/driver.blade $(PKG)/page.blade $(PKG)/status.blade; \
+	pkg_build replay --nonfunc $(STD) $(PKG)/replay.blade $(PKG)/driver.blade $(PKG)/page.blade $(PKG)/status.blade
 	# Keep the sentinel in a register: immediate half-word stores are outside
 	# the structural subset. The Python check uses the unmodified fixture.
 	sed 's/(set! (at short i) 0xffff)/(set! (at short i) (u16 0xffff))/' \
