@@ -460,5 +460,11 @@ int main(void) {
     bench_pulsechains();
     bench_pulseislands();
     bench_pulselevels();
+    bench_pulsemedians();
+    bench_pulsereverse();
+    bench_pulsevanish();
+    bench_pulsebursts();
+    bench_pulsetowers();
+    bench_pulsespray();
     return fflush(stdout) != 0;
 }

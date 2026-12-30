@@ -235,6 +235,12 @@
 #include "pulsechains.h"
 #include "pulseislands.h"
 #include "pulselevels.h"
+#include "pulsemedians.h"
+#include "pulsereverse.h"
+#include "pulsevanish.h"
+#include "pulsebursts.h"
+#include "pulsetowers.h"
+#include "pulsespray.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -2878,6 +2884,72 @@ static void pulselevels_cases(void) {
           "returns on both sides of the origin");
 }
 
+static void pulsemedians_cases(void) {
+    check(pulsemedians_sample(1, 0, 32, 1) == UINT64_C(0xa69356586f394e61),
+          "no demand leaves every site optimal");
+    check(pulsemedians_sample(1, 1, 32, 15) == UINT64_C(0x39025bc42a6a7bc1),
+          "two central sites share the optimum");
+    check(pulsemedians_sample(1, 2, 8, 4) == UINT64_C(0x73300fb260bad2a7),
+          "three choices across the median gap");
+    check(pulsemedians_sample(1, 63, 31, 10) == UINT64_C(0x12e6aae19aea6649),
+          "unevenly spaced service sites");
+}
+
+static void pulsereverse_cases(void) {
+    check(pulsereverse_sample(1, 0, 1, 1) == UINT64_C(0x08a6160004e51d35),
+          "one trivial reversal");
+    check(pulsereverse_sample(1, 1, 32, 15) == UINT64_C(0x94d55d20516be5e1),
+          "all reversals leave the signal unchanged");
+    check(pulsereverse_sample(1, 2, 9, 4) == UINT64_C(0x81375321f88e7751),
+          "matching ends duplicate shorter reversals");
+    check(pulsereverse_sample(1, 63, 32, 10) == UINT64_C(0x6fdbe91f4e05b2ea),
+          "distinct reversed spans at full width");
+}
+
+static void pulsevanish_cases(void) {
+    check(pulsevanish_sample(1, 0, 32, 1) == UINT64_C(0x0676a88143b1e991),
+          "every even suffix cancels");
+    check(pulsevanish_sample(1, 1, 1, 15) == UINT64_C(0x0000000000000000),
+          "one unpaired bit");
+    check(pulsevanish_sample(1, 3, 32, 10) == UINT64_C(0x991534379f871041),
+          "no equal adjacent pair");
+    check(pulsevanish_sample(1, 63, 32, 4) == UINT64_C(0x9453564bd3625f49),
+          "nested cancellations");
+}
+
+static void pulsebursts_cases(void) {
+    check(pulsebursts_sample(1, 0, 32, 1) == UINT64_C(0xe7487b0aabc38181),
+          "no odd burst possible");
+    check(pulsebursts_sample(1, 1, 32, 15) == UINT64_C(0x630b8dca8af5f028),
+          "compositions into odd parts");
+    check(pulsebursts_sample(1, 2, 9, 4) == UINT64_C(0x2023301e3d76c1cb),
+          "several cuts in the same dark gap");
+    check(pulsebursts_sample(1, 63, 32, 10) == UINT64_C(0x249cd26fb034e911),
+          "pieces of unequal width");
+}
+
+static void pulsetowers_cases(void) {
+    check(pulsetowers_sample(1, 0, 32, 1) == UINT64_C(0xc9e31c4c1d3547c1),
+          "all equal heights see each other");
+    check(pulsetowers_sample(1, 1, 5, 15) == UINT64_C(0x1865f0dc3918068c),
+          "strictly rising heights");
+    check(pulsetowers_sample(1, 3, 17, 10) == UINT64_C(0xb488b7fcea851fd4),
+          "alternating high towers and gaps");
+    check(pulsetowers_sample(1, 63, 32, 4) == UINT64_C(0xf68c47261b0e2652),
+          "distant towers across an uneven skyline");
+}
+
+static void pulsespray_cases(void) {
+    check(pulsespray_sample(1, 0, 32, 1) == UINT64_C(0x1d567e2f989bc9a1),
+          "only individual nozzles");
+    check(pulsespray_sample(1, 1, 32, 15) == UINT64_C(0x8ce1d9111d4d31f0),
+          "seven nozzles at full reach");
+    check(pulsespray_sample(1, 2, 5, 4) == UINT64_C(0xd532f90e148a3257),
+          "overlapping sprays at opposite ends");
+    check(pulsespray_sample(1, 63, 32, 4) == UINT64_C(0x442699bf75c2ef60),
+          "isolated dry sites require local spray");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -3130,4 +3202,10 @@ void test_kernels(void) {
     pulsechains_cases();
     pulseislands_cases();
     pulselevels_cases();
+    pulsemedians_cases();
+    pulsereverse_cases();
+    pulsevanish_cases();
+    pulsebursts_cases();
+    pulsetowers_cases();
+    pulsespray_cases();
 }

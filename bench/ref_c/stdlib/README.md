@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 4,385 workloads in both Blade Dev and Release,
+The first command checks 4,481 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -326,6 +326,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [pulsechains](pulsechains.blade) | Tilings with unlike dominoes and total domino count per prefix |
 | [pulseislands](pulseislands.blade) | Longest run of ones and number of runs after each single deletion |
 | [pulselevels](pulselevels.blade) | Pairwise height differences and equal heights along a walk |
+| [pulsemedians](pulsemedians.blade) | Minimum total service distance and number of optimal depot sites |
+| [pulsereverse](pulsereverse.blade) | Distinct results of one reversal and sum of their shortest reversal lengths |
+| [pulsevanish](pulsevanish.blade) | Count and longest length of suffixes erased by equal pair cancellation |
+| [pulsebursts](pulsebursts.blade) | Partitions into pieces with odd numbers of ones and total piece count |
+| [pulsetowers](pulsetowers.blade) | Visible earlier towers and visible ties at each height |
+| [pulsespray](pulsespray.blade) | Fewest nozzles covering each prefix |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1875,6 +1881,54 @@ differences over unordered pairs of visits, including the initial visit,
 and count pairs at equal heights. C sums step differences on intervals.
 Blade tracks visits below the current height. Moving one level changes
 the distance to each previous visit by exactly one in either direction.
+
+The medians rows choose a depot in each prefix to minimize the sum of
+its distances to the set bits. Both record the minimum cost and the
+number of optimal positions. With no set bits every position costs
+zero. C updates the cost at each candidate. Blade stores set positions
+in order. The two middle positions bound the optimal range. Adding a
+new rightmost site increases the cost by its distance from the old
+upper median, which remains optimal.
+
+The reverse rows count distinct results of reversing one nonempty
+interval in each prefix and sum their shortest reversal lengths.
+Reversing one bit gives the unchanged prefix at cost one. C reverses
+packed intervals and stores the shortest length for each mask of
+changed sites. Matching ends can be stripped from any reversal. For
+each changed result, the first and last changes uniquely identify the
+shortest interval. Blade counts pairs of different bits and uses sums
+of earlier positions to compute the total length.
+
+The vanish rows erase equal neighbors in pairs. For each prefix both
+count nonempty suffixes that disappear completely and report the
+longest such length, or zero if none disappear. C reduces suffixes on a stack.
+Blade walks one step per bit, reversing the meaning of zero and one
+at each step. Erasing an equal pair preserves displacement and any
+nonempty reduced string alternates, so only an empty reduction has
+zero displacement. Each return to a position identifies a suffix.
+
+The bursts rows split each prefix into pieces with an odd number of
+set bits. Both count partitions and sum their piece counts. C tries
+all final pieces. Blade updates only at set bits. The last two set bits
+can extend the same piece of a shorter partition. Otherwise the final
+piece contains only the last set bit, and each cut between the two
+set bits adds one piece to a partition through the penultimate bit.
+
+The towers rows read the last five bits as a height, padding on the
+left with zeros and putting the newest bit at the low end. Two towers
+see each other if no intervening tower exceeds the lower endpoint.
+Both count earlier towers visible from each position and how many of
+those have equal height. C scans the skyline backwards. Blade keeps a
+decreasing stack of height groups. A new tower sees all groups it
+removes and the nearest tower of the first taller group, if any.
+
+The spray rows cover each prefix with the fewest nozzles. Every site
+has a nozzle that covers itself. At a set bit it also covers up to two
+sites on either side. Nozzles anywhere in the signal are available,
+even beyond the prefix. C tries each nozzle covering the final site
+and looks up the cost of covering the remaining prefix. Blade picks
+the nozzle reaching farthest right from the first uncovered site.
+Replacing any other nozzle covering that site preserves coverage.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
