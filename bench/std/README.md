@@ -2633,3 +2633,35 @@ Independent Python checks round cumulative levels, interpolate on six
 color intervals, sum layer contributions and score every palette using
 precomputed nearest colors. Input coverage, result framing and digest
 checks match the fair choices.
+
+## Keyboard input
+
+Each `zzkeys-<operation>-<n>-<salt>` row uses the same inputs and
+checksum scheme as the fair choices. Keys start released. Bit zero
+represents key zero in every mask. Result fields take one byte each.
+
+- `zzkeys_debounce` reads a three-key mask per tick. Each key has a
+  counter that starts at zero, rises by one while pressed and falls by
+  one while released. At three the key reports pressed. At zero it
+  reports released. Counters stop at these limits. Two bit planes update
+  all three counters together. Each tick records the reported mask.
+- `zzkeys_ghosts` toggles the switch named by each digit in a two-row,
+  four-column matrix numbered in row order. Each closed switch connects
+  a row to a column. When the rows share a column, both rows see every
+  column connected to either one. Record a mask of switches that appear
+  closed but are open after each toggle.
+- `zzkeys_layouts` assigns keys zero through three to positions zero
+  through three in a line. A finger starts at the shift key in position
+  four. Visit the key named by the low two bits of each digit. If the
+  high bit is set, visit shift immediately before that key. The result
+  gives the minimum total distance, the number of optimal layouts and
+  the lexicographically first optimal list of positions in key order.
+- `zzkeys_repeat` reads a three-key mask per tick and records a mask of
+  new presses and repeats. The most recently pressed key still down
+  controls repeats. Ties favor the lowest key. Whenever control changes,
+  wait three ticks for the first repeat, then repeat every two ticks.
+
+Independent Python checks use separate counters, search the switch
+connections, weight distances by transition counts and scan back through
+held keys. Input coverage, result framing and digest checks match the
+fair choices.
