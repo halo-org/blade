@@ -301,6 +301,8 @@
 
   (const CreateTruncateNoFollowNonblock u64 133697)
 
+  (const OverwriteNoFollowNonblock u64 133185)
+
   (const CurrentDirectory u64 4294967196)
 
   (const OpenDirectory u64 65536)
@@ -316,9 +318,12 @@
       (contents (mut-slice u8))
       (save bool)) u64
     (uses linux (read row directory suffix) (write contents))
-    (bounds (stack 4528) (steps 5241328432))
+    (bounds (stack 4528) (steps 5090333501))
 
-    (let error (+ (len contents) 1))
+    (let limit (len contents))
+    (let error (+ limit 1))
+    (let (mut used) (type u64))
+    (let (mut flags) ReadNoFollowNonblock)
     (let (mut path) (type (array u8 4096)))
     (when (or (== (len directory) 0) (>= (len directory) (len path))) (return error))
     (let (mut prefix) (type u64 (copy-in path 0 directory)))
@@ -341,8 +346,10 @@
           (let _ (write 2 name))
           (let _ (write 2 "\n"))
           (return error))))
-    (let (mut flags) ReadNoFollowNonblock)
-    (when save (set! flags CreateTruncateNoFollowNonblock))
+    (when save
+      (set! flags CreateTruncateNoFollowNonblock)
+      (when (and (!= row.extra 0) (<= row.extra (+ row.index DigestBytes)))
+        (set! flags OverwriteNoFollowNonblock)))
     (let fd (openat CurrentDirectory name flags CachePermissions))
     (when (< fd 0)
       (when (and (not save) (== (u64 fd) MissingFile)) (return 0))
@@ -350,23 +357,20 @@
       (let _ (write 2 name))
       (let _ (write 2 "\n"))
       (return error))
-    (let (mut used) (type u64))
-    (let limit (len contents))
     (assert (<= limit 16777216))
     (for turn 0 limit
       (invariant (<= turn limit))
-      (when (== used limit)
-        (when (or (!= (close fd) 0) (not save)) (return error))
-        (return used))
-      (let chunk (window contents used (- limit used)))
       (let (mut n) (type i64))
-      (if save
-        (body
-          (set! n (write fd chunk)))
-        (body
-          (set! n (read fd chunk))))
+      (when (< used limit)
+        (let chunk (window contents used (- limit used)))
+        (if save
+          (body
+            (set! n (write fd chunk)))
+          (body
+            (set! n (read fd chunk)))))
       (when (<= n 0)
-        (when (or (!= (close fd) 0) save (< n 0) (== used 0)) (return error))
+        (when (or (!= (close fd) 0) (< n 0) (== used 0) (!= save (== used limit)))
+          (return error))
         (return used))
       (set! used (+ used n)))
 
@@ -388,7 +392,7 @@
       (cap u64)
       (key (slice u8))) bool
     (uses linux (read directory key) (write row scratch))
-    (bounds (stack 4824) (steps 35926816771))
+    (bounds (stack 4816) (steps 35926816771))
     (spec
       (ensures
         (implies result (>= (old cap) 104))
@@ -409,12 +413,13 @@
     (when (!= interface-size 0)
       (set! row.same-api (same-bytes row.iface prior))
       (when (not row.same-api)
-        (when (< interface-size (+ (len InterfaceMagic) DigestBytes)) (return false))
-        (let version (at prior 17))
         (when
-          (or (< version 49) (> version 54) (not (sealed prior "BIF1/Core-Kernel-")))
+          (or
+            (< interface-size (+ (len InterfaceMagic) DigestBytes))
+            (> (- (at prior 17) 49) 5)
+            (not (sealed prior "BIF1/Core-Kernel-")))
           (return false))
-        (when (< version 51)
+        (when (< (at prior 17) 51)
           (set! magic "BPROOF01")
           (set! alignment 8)))
       (let _ (copy-in prior-digest 0 (trailer prior))))
@@ -422,17 +427,17 @@
     (when
       (or
         (== proof-size (+ (len scratch) 1))
-        (!= (== interface-size 0) (== proof-size 0)))
+        (!= (bool interface-size) (bool proof-size)))
       (return false))
     (set! row.index ProofHeaderBytes)
     (set! row.hit false)
     (when (!= proof-size 0)
-      (when (or (< proof-size ProofOverhead) (!= (% proof-size alignment) 0))
-        (return false))
       (set! prior (window scratch 0 proof-size))
       (when
         (not
           (and
+            (>= proof-size ProofOverhead)
+            (== (% proof-size alignment) 0)
             (same-bytes prior-digest (window prior InterfaceDigestOffset DigestBytes))
             (sealed prior magic)))
         (return false))
@@ -442,9 +447,11 @@
         (set! row.records prior)
         (set! row.hit true)
         (return true)))
-    (let _ (copy-in scratch 0 ProofMagic))
-    (let _ (copy-in scratch ProofKeyOffset key))
-    (let _ (copy-in scratch InterfaceDigestOffset (trailer row.iface)))
+    (set! row.extra (* proof-size (u64 (<= interface-size (len row.iface)))))
+    (let _
+      (copy-in scratch
+        (copy-in scratch (copy-in scratch 0 ProofMagic) key)
+        (trailer row.iface)))
     (set! row.records (window scratch 0 cap))
     true)
 
@@ -577,7 +584,7 @@
       (options u8)
       (memory (mut-slice u8))) bool
     (uses linux (read nodes symbols source selection dir) (write rows memory))
-    (bounds (stack 6096) (steps 39046078964248320))
+    (bounds (stack 6088) (steps 39046078964248320))
     (spec
       (requires
         (and
@@ -686,8 +693,8 @@
       (set! mode (| mode 128)))
     (let (mut cursor) (len source-keys))
     (let (mut ready) (type u64))
-    (let (mut waiting) (type (array u64 64)))
     (let (mut done) (type u64))
+    (let (mut waiting) (type (array u64 64)))
     (for pass 0 total
       (invariant (<= pass total) (<= pass 64))
       (when (== ready total) (return true))
@@ -902,9 +909,9 @@
     (uses linux (read rows))
     (bounds (stack 4336) (steps 4563412203))
 
-    (let (mut buffer) (type (array u8 4096)))
     (let (mut used) (type u64))
     (let total (len rows))
+    (let (mut buffer) (type (array u8 4096)))
     (assert (<= total 64))
     (for i 0 total
       (invariant (<= i total))
