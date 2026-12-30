@@ -1,0 +1,386 @@
+(module DirectLoops
+  (export LoopPlan named-function plan-loop loop-kernel first-ge)
+  (import Check DirectContext DirectImage DirectPatterns DirectRegisters Lex Parse
+    RelOpt X64)
+
+  (struct LoopPlan (open-record)
+    (trips u64)
+    (copy-size u64)
+    (reading bool)
+    (lanes u64)
+    (bindings (array u32 25))
+    (table (array u8 64))
+    (values (array u8 256)))
+
+  (fn named-function ((c (ref Driver)) (name-id u64)) u64
+    (uses (read c))
+    (bounds (stack 936) (steps 26388279066624))
+    (spec
+      (ensures (implies (!= result 0) (!= (old name-id) 0))))
+
+    (when (or (== name-id 0) (nonzero-word (primitive (word c name-id)))) (return 0))
+    (let declaration (find-decl c name-id))
+    (when (or (zero-word declaration) (other-tag c declaration Tok.Fn)) (return 0))
+    (return declaration))
+
+  (fn guarded-pattern
+    ((c (ref Driver)) (loop-id u64) (root u64) (body-size u64) (plan (ref LoopPlan)))
+    bool
+    (uses (write c plan))
+    (bounds (stack 1984) (steps 18014398509481984))
+
+    (let captures (window plan.bindings 0 25))
+    (let (mut parameters) (type (array u32 24)))
+    (let (mut lanes) (type u64))
+    (if (== body-size 8)
+      (body
+        (when
+          (or
+            (and c.tuned (nonzero-word (& plan.trips 31)))
+            (and (not c.tuned) (outside plan.trips 64 1073741824)))
+          (return false))
+        (set! (at captures 8) (next-index loop-id))
+        (when (not (matches-pattern c root "(body (put Y I (F (at X I))))" captures 0))
+          (return false)))
+      (body
+        (when (or (outside body-size 17 62) (> plan.trips 16777215)) (return false))
+        (set! lanes (/ (- body-size 2) 15))
+        (when (!= body-size (+ 2 (* lanes 15))) (return false))
+        (set! (at captures 9) (next-index loop-id))
+        (when
+          (not
+            (matches-pattern c
+              (next-index root) "(let I (* J #))" captures
+              (* lanes 8)))
+          (return false))
+        (let (mut statement-id) (+ root 6))
+        (for lane 0 lanes
+          (invariant (<= lane lanes))
+          (when (>= statement-id (next c root)) (return false))
+          (if (zero-word lane)
+            (body
+              (when
+                (not
+                  (matches-pattern c statement-id "(set! A (+ A (* (F X I) (F Y I))))"
+                    captures 0))
+                (return false)))
+            (body
+              (when
+                (not
+                  (matches-pattern c statement-id
+                    "(set! A (+ A (* (F X (+ I #)) (F Y (+ I #)))))" captures
+                    (* lane 8)))
+                (return false))))
+          (let accumulator (at captures 0))
+          (when
+            (or
+              (not (frame-local c accumulator))
+              (!= (local-type c accumulator) 0x850000d))
+            (return false))
+          (set! (at captures (+ 16 lane)) accumulator)
+          (set! (at captures 0) 0)
+          (set! statement-id (next c statement-id)))
+
+        (when (!= statement-id (next c root)) (return false))))
+    (let callee (named-function c (at captures 5)))
+    (when
+      (or
+        (zero-word callee)
+        (nonzero-word (machine-policy c callee))
+        (nonzero-word (machine-policy c c.current)))
+      (return false))
+    (if (zero-word lanes)
+      (body
+        (when
+          (or
+            (not
+              (matches-pattern c (second-index callee) "(params (X u8))" parameters 0))
+            (not (equal (word c (after-second c callee)) "u8")))
+          (return false))
+        (let table-root (last-child c callee))
+        (when (> (- (next c table-root) table-root) 128) (return false))
+        (for i 0 256
+          (invariant (<= i 256))
+          (let byte-value (byte-result c (at parameters 23) table-root i))
+          (when (> byte-value 255) (return false))
+          (set! (at plan.values i) byte-value))
+
+        (when (and c.tuned (not (shuffle-table plan.values plan.table)))
+          (return false)))
+      (body
+        (when
+          (or
+            (not
+              (matches-pattern c
+                (second-index callee) "(params (X (slice f32)) (P u64))" parameters 0))
+            (not (matches-pattern c (after-second c callee) "(vec f32 8)" parameters 0))
+            (not
+              (matches-pattern c
+                (last-child c callee)
+                "(body (var V (vec f32 8)) (for J 0 8 (body (put V J (at X (+ P J))))) (return V))"
+                parameters 0)))
+          (return false))
+        (for i (next-index root) (next c root)
+          (when (and (kind-is c i Tok.Head) (!= (owner c i) (owner c (at captures 5))))
+            (return false)))
+
+        (for i (next-index (last-child c c.current)) loop-id
+          (let tag (kind c i))
+          (when (and (either tag Tok.For Tok.While) (> (next c i) loop-id))
+            (return false))
+          (when (and (== tag Tok.Name) (neither (kind c (- i 1)) 60 38))
+            (for j 0 lanes
+              (when (same c i (at captures (+ 16 j))) (return false)))))))
+    (for i 0 2
+      (let member-type (local-type c (at captures (+ 23 i))))
+      (if (nonzero-word lanes)
+        (body
+          (when (or (frame-local c (at captures (+ 23 i))) (!= member-type 0x20000d))
+            (return false)))
+        (body
+          (when
+            (or
+              (not (descriptor member-type))
+              (!= (elem member-type) 2)
+              (and (== i 1) (!= (shape member-type) 3)))
+            (return false)))))
+
+    (set! plan.lanes lanes)
+    (return true))
+
+  (fn plan-loop ((c (ref Driver)) (loop-id u64) (plan (ref LoopPlan))) bool
+    (uses (write c plan))
+    (bounds (stack 2128) (steps 36028797018963968))
+    (spec
+      (ensures (implies result (!= (old loop-id) 0))))
+
+    (when
+      (or
+        (== loop-id 0)
+        (not c.release) c.trace
+        (other-tag c (second-index loop-id) Tok.Integer)
+        (nonzero-word (number c (second-index loop-id))))
+      (return false))
+    (let stop (third-index loop-id))
+    (let (mut trips) (type u64))
+    (when (not (value-name c stop))
+      (when (other-tag c stop Tok.Integer) (return false))
+      (set! trips (number c stop))
+      (when (outside trips 1 2147483647) (return false)))
+    (let root (last-child c loop-id))
+    (let body-size (- (next c root) root))
+    (when (and (zero-word trips) (!= body-size 7)) (return false))
+    (set! plan.trips trips)
+    (when (not (in-triple body-size 7 14 28))
+      (when c.effects (return false))
+      (when (neither body-size 12 13)
+        (return (guarded-pattern c loop-id root body-size plan))))
+    (set! plan.copy-size body-size)
+    (set! plan.reading (or (!= body-size 28) (same c (+ root 10) (next-index loop-id))))
+    (let captures (window plan.bindings 0 22))
+    (set! (at captures 8) (next-index loop-id))
+    (when (either body-size 12 13)
+      (when
+        (or
+          (not c.tuned)
+          (not (in-triple trips 2 4 8))
+          (nonzero-word (machine-policy c c.current)))
+        (return false))
+      (when (== body-size 12)
+        (return
+          (or
+            (matches-pattern c root "(body (put D (+ P I) (u8 (>> V (* 8 I)))))"
+              captures 0)
+            (matches-pattern c root "(body (put D (+ P I) (u8 (>> V (* I 8)))))"
+              captures 0))))
+      (return
+        (or
+          (matches-pattern c root "(body (put D (+ P (u32 I)) (u8 (>> V (* 8 I)))))"
+            captures 0)
+          (matches-pattern c root "(body (put D (+ P (u32 I)) (u8 (>> V (* I 8)))))"
+            captures 0))))
+    (when (== body-size 7)
+      (return
+        (and
+          (or (zero-word trips) (>= trips 16))
+          (matches-pattern c root "(body (put D I (at F I)))" captures 0))))
+    (let scope (last-child c c.current))
+    (when
+      (or
+        (!= (second-index (next c loop-id)) (next c scope))
+        (not (matches-pattern c (next c loop-id) "(return unit)" captures 0)))
+      (return false))
+    (if (== body-size 14)
+      (body
+        (when
+          (or
+            (!= (next-index scope) loop-id)
+            (not
+              (matches-pattern c root
+                "(body (when (== I N) (body (return unit))) (put D I (at F I)))"
+                captures 0)))
+          (return false)))
+      (body
+        (when
+          (or
+            (!= (after-first c scope) loop-id)
+            (not (matches-pattern c (next-index scope) "(var C u64 B)" captures 0)))
+          (return false))
+        (let (mut pattern)
+          "(body (when (== I N) (body (return unit))) (put D C (at F I)) (set! C (+ C 1)) (when (== C (len D)) (body (set! C 0))))")
+        (when plan.reading
+          (set! pattern
+            "(body (when (== I N) (body (return unit))) (put D I (at F C)) (set! C (+ C 1)) (when (== C (len F)) (body (set! C 0))))"))
+        (when (not (matches-pattern c root pattern captures 0)) (return false))))
+    (return (== (local-type c (at captures 13)) 5)))
+
+  (fn loop-kernel ((c (ref Driver)) (lanes u64) (byte-count u64) (plan (ref LoopPlan)))
+    u64
+    (uses (write c) (read plan))
+    (bounds (stack 424) (steps 1073741824))
+    (spec
+      (ensures (implies (!= result 0) (<= (old lanes) 4))))
+
+    (when (> lanes 4) (return 0))
+    (let o c.out)
+    (let (mut top) (type u64))
+    (cond
+      (on (nonzero-word lanes)
+        (body
+          (let half-lanes (* 2 lanes))
+          (le o 0x968d48 3)
+          (le o byte-count 4)
+          (set! top o.used)
+          (cond
+            (on (not c.tuned)
+              (body
+                (for i 0 half-lanes
+                  (invariant (<= i half-lanes))
+                  (le o 0x46100f44 4)
+                  (byte o (* i 16))
+                  (le o 0x4f100f44 4)
+                  (byte o (* i 16))
+                  (le o 0xc1590f45 4)
+                  (le o (+ 0xc0580f41 (<< i 27)) 4))))
+            (on (< lanes 3)
+              (body
+                (for i 0 lanes
+                  (invariant (<= i lanes))
+                  (le o (+ 0x6610fcc5 (* i 0x8000000)) 4)
+                  (byte o (* i 32))
+                  (le o (+ 0x6759dcc5 (* i 0x7fff800)) 4)
+                  (byte o (* i 32)))))
+            (body
+              (for i 0 half-lanes
+                (invariant (<= i half-lanes))
+                (le o (+ 0x4610f8c5 (* i 0x8000000)) 4)
+                (byte o (* i 16)))
+
+              (for i 0 half-lanes
+                (invariant (<= i half-lanes))
+                (le o (+ 0x4759f8c5 (* i 0x7fff800)) 4)
+                (byte o (* i 16)))))
+          (le o (| 0xee8348 (<< (- 256 (* lanes 32)) 24)) 4)
+          (le o (| 0xef8348 (<< (- 256 (* lanes 32)) 24)) 4)
+          (when c.tuned
+            (let (mut add-opcode) 0xc458fcc5)
+            (let (mut accumulators) lanes)
+            (when (>= lanes 3)
+              (set! add-opcode 0xc05838c5)
+              (set! accumulators half-lanes))
+            (for i 0 accumulators
+              (invariant (<= i accumulators))
+              (le o (+ add-opcode (* i 0x8fff800)) 4)))
+          (le o 0xd63948 3)))
+      (on c.tuned
+        (body
+          (set! top (shuffle-loop o (window plan.table 0 64)))
+          (le o 0xf981 2)
+          (le o byte-count 4)))
+      (body
+        (let skip (jump c 0xe9))
+        (let data (+ 0x400000 o.used))
+        (for i 0 256
+          (byte o (at plan.values i)))
+
+        (bind o skip)
+        (fixed o "4889f2 4889d0 4805")
+        (le o byte-count 4)
+        (fixed o "4889c1 4889d0")
+        (set! top o.used)
+        (let (mut width) 1)
+        (when (zero-word (& byte-count 1)) (set! width 2))
+        (when (zero-word (& byte-count 7)) (set! width 8))
+        (for i 0 width
+          (when (nonzero-word i) (mov o 0 2))
+          (fixed o "0fb640")
+          (byte o i)
+          (fixed o "0fb6")
+          (mark-site c 8)
+          (byte o 0x80)
+          (le o data 4)
+          (fixed o "8807 4883efff"))
+
+        (fixed o "4883ea")
+        (byte o (- 256 width))
+        (fixed o "4889d0 4839c8")))
+    (return top))
+
+  (fn first-ge ((c (ref Driver)) (declaration u64) (argument u64)) bool
+    (uses (write c))
+    (bounds (stack 1648) (steps 4503599627370496))
+    (spec
+      (ensures (implies result (!= (old declaration) 0))))
+
+    (when (== declaration 0) (return false))
+    (let (mut captures) (type (array u32 26)))
+    (when
+      (not
+        (matches-pattern c
+          (second-index declaration) "(params (P (ref T)) (K u32))" captures 0))
+      (return false))
+    (when
+      (not
+        (matches-pattern c
+          (last-child c declaration)
+          "(body (var I u32 0) (while (and (< I (field P N)) (< (at (field P A) I) K)) (body (set! I (+ I 1)))) (return I))"
+          captures 0))
+      (set! (at captures 13) 0)
+      (set! (at captures 0) 0)
+      (when
+        (not
+          (matches-pattern c
+            (last-child c declaration)
+            "(body (var I u32 0) (while (and (< I N) (< (at A I) K)) (body (set! I (+ I 1)))) (return I))"
+            captures 0))
+        (return false))
+      (let size (local-projection c (at captures 13)))
+      (let data (local-projection c (at captures 0)))
+      (when (or (zero-word size) (zero-word data)) (return false))
+      (let base (at captures 15))
+      (when (or (not (same c (u32 size) base)) (not (same c (u32 data) base)))
+        (return false))
+      (set! (at captures 13) (>> size 32))
+      (set! (at captures 0) (>> data 32)))
+    (let record-type (resolve-type c (at captures 19)))
+    (when (or (< record-type 256) (other-tag c (- record-type 256) Tok.Struct))
+      (return false))
+    (let size (project-field c (at captures 13) record-type (at captures 13)))
+    (let data (project-field c (at captures 0) record-type (at captures 0)))
+    (let array-type (resolve-type c (next-index data)))
+    (when
+      (or
+        (!= (resolve-type c (next-index size)) 4)
+        (!= (& array-type 0xffffff) 0x400004))
+      (return false))
+    (let capacity (>> array-type 24))
+    (when (outside capacity 4 30) (return false))
+    (let pointer (scalar-home c argument (+ 0x100000 record-type)))
+    (let key (scalar-home c (next-index argument) 4))
+    (when (or (zero-word pointer) (zero-word key)) (return false))
+    (mov c.out 6 pointer)
+    (mov c.out 1 key)
+    (first-ge-code c.out
+      (number c (last-child c size))
+      (number c (last-child c data)) capacity)
+    (return true)))
