@@ -2562,3 +2562,38 @@ concatenate bit strings, compare packet choices recursively, count
 permutations with factorials and normalize ordinary ternary digits.
 Input coverage, result framing and digest checks match the binary
 image benchmarks.
+
+## Exact distributions from fair choices
+
+Each `zzdraw-<operation>-<n>-<salt>` row uses the 64 digit sequences
+from the table games. Each digit gives a choice between two equally
+likely actions. Each operation counts outcomes over all `2^n` sequences
+of choices. Each result is a histogram of little-endian 16-bit counts.
+The program checks their sum and folds the SHA-512 digest of the
+histogram into the row checksum.
+
+- `zzdraw_barriers` starts a walk at four. Move left or right by one
+  plus the digit modulo three. A walk that reaches or passes zero or
+  eight stops at that boundary. Both choices at each remaining step
+  keep it there. The bins give final positions from zero through eight.
+- `zzdraw_maxima` keeps or skips each digit. The first bin counts the
+  empty selection. The others count selections by maximum from zero
+  through seven. Each occurrence of a digit doubles the number of ways
+  to select values up to that digit. Subtract the previous cumulative
+  count to find the number with that exact maximum.
+- `zzdraw_pairs` keeps or skips each digit and looks for two consecutive
+  kept digits of the same parity. Each input position gets a count of
+  the selections where that position ends the first such pair. Track
+  selections with no pair by their last parity. A new pair counts once
+  for every possible suffix. The last bin counts selections with no pair.
+- `zzdraw_residues` adds each digit to a running sum or skips it. The
+  bins give the final sum modulo eight in increasing order. Adding a
+  digit rotates the counts by its value. Skipping it leaves them in place.
+
+Independent Python models follow both branches of a walk, enumerate
+selections, stop at the first pair and multiply polynomials with packed
+coefficients. Checks compare each length-prefixed result on both tiers
+and verify its SHA-512 digest with hashlib and libsodium. They cover timed
+rows, eight alternate length and salt pairs, every octal sequence of
+length three through six, every length-twelve sequence over zero and
+seven, and 4,096 other length-twelve samples.
