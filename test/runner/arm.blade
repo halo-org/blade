@@ -647,7 +647,7 @@
     (trap s r 65 (wire "64 0 1073741823 0 0 0"))
     (reject-words s r 228 "2df45f38 2dec5f38 2dfc5f78 21fc5f38 edff5f38 3ffc5f38")
     (return
-      (reject-words s r 252 "0d1c0038 0d240038 00140038 1f140038 ed170038 0d1400b8")))
+      (reject-words s r 252 "0d1c0038 0d240038 00140038 3f140038 ed170038 0d1400b8")))
 
   (fn negative-comparisons ((s (ref Launch)) (r (ref Score))) unit
     (uses linux (write s r))
@@ -1362,24 +1362,76 @@
       (same (window image 120 8) (hex-bytes "6940208b6a40228b"))
       "fold the entry memory base into both addresses")
     (need
-      (same (window image 148 4) (hex-bytes "08023037"))
+      (same (window image 148 4) (hex-bytes "28023037"))
       "TBNZ to the masked predicate before the common store")
     (need
-      (same (window image 164 8) (hex-bytes "e2879f1ac9010054"))
-      "CSET / B.LS short-circuit disjoint tags")
+      (same (window image 152 8) (hex-bytes "1f7d0071a8000054"))
+      "B.HI bypasses the disjoint lower interval")
     (let bytes (hex-bytes "001114191f2124252e2f3d4041576780ff00"))
     (let expected (join (wire "19") (hex-bytes "000101000110101002020800000202000000")))
     (output s (wire "1073741824 0 80 0 0 0") (wire "19"))
     (require s (same s.errors "8") "zero trips skip the first read")
     (output s (join (wire "64 18 128 18 128 18") bytes) expected)
-    (require s (same s.errors "271") "both masked lanes and disjoint low tags")
+    (require s (same s.errors "229") "both masked lanes and disjoint low tags")
     (output s (join (wire "64 18 64 18 64 18") bytes) expected)
     (trap s r 65 (wire "1073741824 1 80 0 0 0"))
     (trap s r 65 (wire "64 1 1073741824 0 0 0"))
     (reject-words s r 120 "6940200b 6940608b 6944208b 7f40208b")
     (reject-words s r 124 "6a4022cb 6a40028b 6ac0228b ea43228b")
     (reject-words s r 148 "a80030b6 a8003236 a8803036 bf003036")
-    (reject-words s r 164 "e2879f9a e287df1a e2879d1a e28b9f1a")
+    (reject-words s r 168 "e2879f9a e287df1a e2879d1a e28b9f1a")
+    (return unit))
+
+  (fn operand-edges ((s (ref Launch)) (r (ref Score))) unit
+    (uses linux (write s r))
+    (bounds (stack 229376) (heap 268435456) (steps 18446744073709551615))
+
+    (guest s
+      "(module Field (export run) (import) (linear-memory)  (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 512) (heap 0) (steps 65536)) (return (select (+ p 12) p (<= (load32 p 12) n)))))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 132 8) (hex-bytes "00310091e26960b8"))
+      "keep the full sum in X0 for the field access")
+    (output s (wire "64 41 0 16 0 0 0 0 0 42") (wire "64"))
+    (output s (wire "64 42 0 16 0 0 0 0 0 42") (wire "76"))
+    (reject-words s r 136 "e26d60b8 e2e960b8 e26960f8 e2696078 e26920b8 e2697fb8")
+    (guest s
+      "(module Field (export run) (import) (linear-memory)  (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 512) (heap 0) (steps 65536)) (set! p (- p 76)) (return (select (+ p 12) p (<= (load32 p 12) n)))))\n"
+      count-mode)
+    (trap s r 65 (wire "64 0 0 0 0 0"))
+    (guest s
+      "(module Fill (export run) (import) (linear-memory)  (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 512) (heap 0) (steps 65536)) (memory-fill p 0 n) (return n)))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 144 4) (hex-bytes "1f140038"))
+      "zero byte from WZR")
+    (output s (wire "64 2 0 4 64 4 4294967295") (wire "2 4294901760"))
+    (output s (wire "1073741824 0 0 0 0 0") (wire "0"))
+    (trap s r 65 (wire "1073741824 1 0 0 0 0"))
+    (reject-words s r 144 "1f140078 1f1400b8 1f144038 1f1c0038")
+    (guest s
+      "(module Call (export run) (import) (linear-memory) (fn go ((p u32)) u32 (uses) (bounds (stack 48) (heap 0) (steps 256)) (return (+ p 5))) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 512) (heap 0) (steps 65536)) (store32 out 0 (+ (+ p n) (go n))) (return (load32 out 0))))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 144 4) (hex-bytes "e10f1ef8"))
+      "reserve the prefix with the spill")
+    (need
+      (same (window (load (path s arm-image)) 160 4) (hex-bytes "e10742f8"))
+      "restore the prefix and pop")
+    (output s (wire "1 2 64 0 64 4") (wire "10 10"))
+    (output s (wire "1 4294967295 64 0 64 4") (wire "4 4"))
+    (reject-words s r 144 "e10f1ff8 e00f1ef8 e1071ef8 e10f5ef8")
+    (reject-words s r 160 "e10741f8 e00742f8 e10f42f8 e10702f8")
+    (guest s
+      "(module Early (export run) (import) (linear-memory) (fn moveval ((p u32) (n u32)) unit (uses) (bounds (stack 128) (heap 0) (steps 256)) (when (== p n) (return unit)) (store32 p 0 n) (when (> n 8) (moveval p 1))) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 512) (heap 0) (steps 65536)) (moveval p n) (return (load32 p 0))))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 180 4) (hex-bytes "e0000054"))
+      "direct branch from equality to the restore")
+    (output s (wire "64 64 0 4 0 0 123") (wire "123"))
+    (output s (wire "64 8 0 0 0 0") (wire "8"))
+    (output s (wire "64 9 0 0 0 0") (wire "1"))
+    (reject-words s r 180 "e0008054 f0000054 e0000055")
     (return unit))
 
   (fn scaled-index ((s (ref Launch)) (r (ref Score))) unit
@@ -1652,6 +1704,7 @@
     (fused-ops s r)
     (scratch-frontier s)
     (split-predicates s r)
+    (operand-edges s r)
     (scaled-index s r)
     (guarded-compares s r)
     (bulk-tails s r)
@@ -1971,7 +2024,7 @@
     (simulator s (ref rejected))
     (filters s (ref rejected))
     (checked s (ref rejected))
-    (need (== rejected.checks 483) "ARM64 negative controls")
+    (need (== rejected.checks 506) "ARM64 negative controls")
     (metric "arm64_checksums=" (workloads s))
     (metric " arm64_rejections=" rejected.checks)
     (let _ (write 1 "\n"))
