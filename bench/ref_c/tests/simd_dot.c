@@ -366,5 +366,22 @@ int main(int argc, char **argv) {
             exercise(odd ? (float)sign : 0.0f);
         }
     }
+    /* The product of 1+d and 1-d rounds to one. Cancel that rounded
+       product in the same lane, then add the exact missing square
+       in the last window. */
+    memset(a, 0, prefix * sizeof *a);
+    memset(a + middle, 0, 128 * sizeof *a);
+    memset(a + count - suffix, 0, suffix * sizeof *a);
+    b[middle + 7] = b[count - lanes + 7] = 1;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int i = 0; i < 2; ++i) {
+            float delta = i ? 0x1p-23f : 0x1p-22f;
+            a[7] = sign * (1 + delta);
+            b[7] = 1 - delta;
+            a[middle + 7] = (float)-sign;
+            a[count - lanes + 7] = sign * delta * delta;
+            exercise(sign * delta * delta);
+        }
+    }
     finish_cases();
 }

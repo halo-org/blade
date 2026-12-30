@@ -550,6 +550,24 @@ static void split_operands(uint32_t x, uint32_t y) {
     returns(((x ^ ((uint64_t)y * y)) - square) ^ square, lines / 10);
 }
 
+/* Form a difference of squares using separate copies of x. Add
+   the square of y twice to produce the sum modulo 2^64. */
+static void sum_of_squares(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 10; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 1 + i / 7 % 6) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmov r%u %u\nadd r0 r%u\nsub r%u r%u\n"
+                         "mul r0 r%u\nmul r%u r%u\nadd r0 r%u\nadd r0 r%u\nret\n",
+                         x, a, x, b, y, b, a, b, a, b, b, b, b);
+        check(n > 0 && (size_t)n < sizeof source - pos, "sum of squares IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + 4 * 3 + 2 * 4 + 1;
+    }
+    exercise(want);
+    returns((uint64_t)x * x + (uint64_t)y * y, lines / 10);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -698,5 +716,9 @@ int main(int argc, char **argv) {
     split_operands(UINT32_MAX, 0);
     split_operands(UINT32_C(1) << 31, UINT32_MAX);
     split_operands(65537, 65535);
+    sum_of_squares(0, UINT32_MAX);
+    sum_of_squares(UINT32_MAX, UINT32_MAX);
+    sum_of_squares(INT32_MAX, UINT32_C(1) << 31);
+    sum_of_squares(65537, 65535);
     finish_cases();
 }

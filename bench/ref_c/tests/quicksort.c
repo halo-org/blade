@@ -365,5 +365,24 @@ int main(int argc, char **argv) {
         }
         compare_range(27);
     }
+    /* The endpoint samples force C to choose the largest key. The
+       inner samples force Blade to choose the smallest. Each pair
+       contributes a distinct interior key and either another copy
+       of it or a tie at one of the two extremes. */
+    for (unsigned word = 0; word < 177147; ++word) {
+        data[1] = data[28] = UINT64_MAX;
+        data[8] = data[22] = 0;
+        data[2] = split + 1;
+        data[15] = split;
+        unsigned digits = word;
+        for (unsigned j = 3; j <= 14; ++j) {
+            if (j == 8) continue;
+            uint64_t key = j % 2 ? split + j : split - j;
+            data[j] = digits % 3 == 0 ? 0 : key;
+            data[30 - j] = digits % 3 == 2 ? UINT64_MAX : key;
+            digits /= 3;
+        }
+        compare_range(28);
+    }
     finish_cases();
 }

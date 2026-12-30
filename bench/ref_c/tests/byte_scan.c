@@ -356,6 +356,21 @@ int main(int argc, char **argv) {
         }
         p[32] = ']';
     }
+    /* Separate two complementary 16-byte masks with a NUL. Each
+       delimiter appears once and its high-bit copy crosses the NUL
+       in the other half, one lane out of phase. */
+    enum { halves = odd + patterns * 64 };
+    _Static_assert(halves + 4095 + patterns * 64 <= size - block, "split masks");
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + halves + w * 64 + w % 16;
+        p[0] = '(';
+        p[17] = 0;
+        p[34] = ')';
+        for (unsigned j = 0; j < 16; ++j) {
+            p[1 + j] = hits[j] | (((w >> j) & 1) << 7);
+            p[18 + j] = p[1 + j] ^ 128;
+        }
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -472,6 +487,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {w % 16, 31};
         feed(range, sizeof range);
         verify(align + odd + w * 64 + range[0], 33);
+    }
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 16, 33};
+        feed(range, sizeof range);
+        verify(align + halves + w * 64 + range[0], 35);
     }
     finish_cases();
 }

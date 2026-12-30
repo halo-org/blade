@@ -664,6 +664,39 @@ static void selector(clause *f) {
     }
 }
 
+/* Compare two table outputs on the same pair of inputs. For each
+   unwanted comparison, exclude both values of the last variable so
+   the result cannot depend on that auxiliary bit. */
+static void difference(clause *f) {
+    for (int a = 0; a < 16; ++a) {
+        for (int b = 0; b < 16; ++b) {
+            int greater = a & ~b;
+            for (int want = 0; want < 2; ++want) {
+                int n = 0;
+                for (int pair = 0; pair < 4; ++pair) {
+                    f[n++] = forbid(pair + 4 * (1 - ((a >> pair) & 1)), 2);
+                    f[n++] = forbid(pair + 4 * (1 - ((b >> pair) & 1)), 3);
+                }
+                for (int row = 0; row < 8; ++row) {
+                    if (((row & 3) == 1) == want) continue;
+                    clause c = forbid(row, variables - 1);
+                    c.lit[0] += 4;
+                    c.lit[1] += 4;
+                    f[n++] = c;
+                }
+                int possible = want ? greater != 0 : greater != 15;
+                exercise(f, n, possible);
+                if (possible) {
+                    const int *v = states[0].value;
+                    int pair = v[0] + 2 * v[1];
+                    check(v[2] == ((a >> pair) & 1) && v[3] == ((b >> pair) & 1) &&
+                          (v[2] > v[3]) == want, "comparison witness");
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -725,5 +758,6 @@ int main(int argc, char **argv) {
     conjunction(f);
     majority(f);
     selector(f);
+    difference(f);
     finish_cases();
 }
