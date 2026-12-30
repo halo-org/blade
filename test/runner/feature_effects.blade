@@ -1589,6 +1589,158 @@
 
     (trap-request s c "@/suspend32.host" (view-as u8 request) 65))
 
+  (fn resume-limit ((text (slice u8)) (marker (slice u8))) (slice u8)
+    (uses linux (read text marker))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let body-start (rest text (find text "(fn step ")))
+    (let header (window body-start 0 (find body-start "(resume ")))
+    (let start (find header marker))
+    (when (== start (len header)) (return "inferred"))
+    (let value (rest header (+ start (len marker))))
+    (window value 0 (find value ")")))
+
+  (fn resume-queries
+    ((s (ref Launch)) (c (ref Totals)) (file (slice u8)) (table (slice u8))) unit
+    (uses linux (write s c) (read file table))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let text (load file))
+    (claim s c (same text (audit-pair s (args "fmt" file))) file)
+    (write-case s "@/flat" (substitute text "\n" " "))
+    (claim s c (same text (audit-pair s "fmt @/flat")) "resume formatting")
+    (claim s c (== (len (audit-pair s (args "check" file))) 0) file)
+    (let stacks (substitute table "$stack" (resume-limit text "(stack ")))
+    (let (mut rows) (Cursor (substitute stacks "$steps" (resume-limit text "(steps "))))
+    (need (>= (count-lines rows.data) 5) "resume queries")
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (let (mut row) (Cursor (split (ref rows) 10)))
+      (let cmd (args "inspect" (split (ref row) 124)))
+      (claim s c (same (audit-pair s (args cmd file)) (join row.data "\n")) cmd)))
+
+  (fn resume-audit
+    ((s (ref Launch)) (c (ref Totals)) (file (slice u8)) (label (slice u8))) unit
+    (uses linux (write s c) (read file label))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let status (audit-pair s (args "audit --status" file)))
+    (claim s c (same status (audit-pair s (args "audit --strict" file))) file)
+    (let report (audit-pair s (args "audit --strict --nonfunc" file)))
+    (let step (join label ".step"))
+    (let text (file-data s file))
+    (let stack-size (resume-limit text "(stack "))
+    (let steps-limit (resume-limit text "(steps "))
+    (let title (args "private fn" step))
+    (line s c title)
+    (when (not (same stack-size "inferred"))
+      (let bound (join " (stack " (join stack-size ")")))
+      (claim s c (has status (join title (join "\n  bounds [unproved]" bound))) title)
+      (claim s c (has report (join title (join "\n  bounds [proved]" bound))) title))
+    (line s c "  ensures [proved] (== result 42)")
+    (part s c " unproved_clauses=0 unproved_export_clauses=0 proved_bounds=")
+    (claim s c (== (prefix-lines report "open ") 0) "suspending handler closed")
+    (let costs (audit-pair s (args "cost" file)))
+    (let key (args "(cost" step))
+    (let (mut records) (Cursor (rest costs (find costs key))))
+    (let row (split (ref records) 10))
+    (claim s c
+      (and
+        (has row "(heap ")
+        (has row "(charged 0) (inferred 0)")
+        (not (has row "(via "))) "flat zero-heap task")
+    (claim s c (has row (join "(steps (bound " (join steps-limit ")"))) step)
+    (let slow (audit-pair s (args "inspect --why-slow" (args step file))))
+    (part s c (args "(why-slow" step))
+    (part s c "(register-spills 0) (bounds-checks 0)")
+    (let frames (rest slow (find slow "(frame ")))
+    (claim s c
+      (and (> (len frames) 1) (not (has (rest frames 1) "(frame ")))
+      "single native frame")
+    (let frame (rest slow (find slow "(stack ")))
+    (let size (find frame " (frame-bytes "))
+    (claim s c
+      (and (> size 0) (< size (len frame)) (has row (window frame 0 size)))
+      "cost and profile stack disagree")
+    (when (same label "Protocol") (part s c "(loop-depth 0)")))
+
+  (fn resume-errors ((s (ref Launch)) (c (ref Totals)) (table (slice u8))) unit
+    (uses linux (write s c) (read table))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let (mut tests) (Cursor table))
+    (need (== (count-lines tests.data) 7) "invalid suspensions")
+    (while (> (len tests.data) 0)
+      (decreases (len tests.data))
+      (let (mut row) (Cursor (split (ref tests) 10)))
+      (let label (split (ref row) 124))
+      (let source
+        (select
+          (same label "Choices") "test/blade/effects/choices.fixture"
+          "test/blade/effects/suspend.fixture"))
+      (let where (join (path s "--> @/bad.blade:") (join (split (ref row) 124) "\n")))
+      (let why (split (ref row) 124))
+      (let old-text (split (ref row) 124))
+      (mutate s source old-text row.data)
+      (let cmds
+        (join "check|cost|audit --strict --nonfunc|inspect --why-unproved "
+          (join label ".step")))
+      (let (mut modes) (Cursor cmds))
+      (while (> (len modes.data) 0)
+        (decreases (len modes.data))
+        (let cmd (args (split (ref modes) 124) "@/bad.blade"))
+        (circuit-reject s c "4" why cmd)
+        (claim s c (has s.errors where) where))))
+
+  (fn resume-tools ((s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let cases (load "test/blade/effects/resume.cases"))
+    (let (mut tasks)
+      (Cursor "Suspend suspend Choices choices Protocol protocol Suspend32 suspend32"))
+    (while (> (len tasks.data) 0)
+      (decreases (len tasks.data))
+      (let label (next-item (ref tasks)))
+      (let file (join "test/blade/effects/" (join (next-item (ref tasks)) ".fixture")))
+      (resume-queries s c file (named-section cases label))
+      (when (not (same label "Suspend32")) (resume-audit s c file label)))
+
+    (let protocol "test/blade/effects/protocol.fixture")
+    (positive s c 42 protocol)
+    (let exposed
+      (change-one (load protocol) "(export main version)" "(export main version step)"))
+    (write-case s "@/open-step"
+      (change-one exposed "(uses (write f))"
+        "(uses (write f)) (spec (ensures (acknowledged result)))"))
+    (let _ (audit-pair s "inspect --why-unproved Protocol.step @/open-step"))
+    (line s c
+      "(why-unproved Protocol.step (ensures (uninterpreted-predicate acknowledged) (acknowledged result)))")
+    (fail-case s c "6" "unproved exported 'ensures' clause"
+      "audit --strict --nonfunc @/open-step")
+    (part s c "export fn Protocol.step\n  ensures [unproved] (acknowledged result)")
+    (part s c "unproved_export_clauses=1 ")
+    (let portable (load "test/blade/effects/suspend32.fixture"))
+    (let harness (attach-main portable (named-section cases "native32")))
+    (let program (change-one harness "(export run main)" "(export main)"))
+    (write-case s "@/portable" program)
+    (circuit-reject s c "8" "declared stack bound exceeded" "cost @/portable")
+    (let native
+      (change-one
+        (change-one program "(stack 24)" "(stack 48)") "(stack 36)" "(stack 80)"))
+    (write-case s "@/native32" native)
+    (resume-audit s c "@/native32" "Suspend32")
+    (for i 0 2
+      (let cmd (select (== i 0) dev release))
+      (build-image s (args cmd "build --nonfunc @/native32") "@/image")
+      (run-image s c 42)
+      (mutate s "@/native32" "(assert (== f.pc 16))"
+        "(let _ (run (mut-ref f) 8 answer))")
+      (build-image s (args cmd "build --nonfunc @/bad.blade") "@/image")
+      (run-image s c 255))
+
+    (resume-errors s c (named-section cases "invalid")))
+
   (fn effects ((s (ref Launch)) (c (ref Totals))) unit
     (uses linux (write s c))
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
@@ -1627,6 +1779,7 @@
     (write-case s "@/suspend32.blade" (load "test/blade/effects/suspend32.fixture"))
     (target-images s c)
     (suspensions s c)
+    (resume-tools s c)
     (multiplex-simulator s c)
     (prism-simulator s c)
     (handoff-simulator s c)
