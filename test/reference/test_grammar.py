@@ -1345,6 +1345,45 @@ def comparison_forms():
             yield from marked_forms(site, leaves)
 
 
+def difference_forms():
+    # Subtraction is binary even when surrounded by other arithmetic
+    # heads that accept more operands. Close the nested difference
+    # before resuming the enclosing operator, index or loop clause.
+    sites = tuple(function(site) for site in (
+        '(+ start FOCUS stride n)', '(* FOCUS width height)', '(- total FOCUS)',
+        '(- FOCUS used)', '(& mask FOCUS other)', '(<< base FOCUS)',
+        '(at rows FOCUS size)', '(set! (at offsets FOCUS) n) n',
+        '(if ready FOCUS last)', '(cond (on ready FOCUS) zero)',
+        '(for i FOCUS end (visit i)) n', '(for i start FOCUS (emit i)) n',
+        '(while more (decreases FOCUS) (skip)) n', '(let left FOCUS) (use left)',
+        '(return FOCUS)', '(assert (>= FOCUS minimum)) n'))
+    for end in nested_forms('(extent n)', ('(- FOCUS 1)', '(+ offset FOCUS stride)')):
+        leaves = (f'(- {end} start~)', f'(- limit {end}~)',
+                  f'(- {end} (- bound n)~)', f'(- (- bound n) {end}~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
+def borrow_forms():
+    # REF and MUT-REF take a name in a type but a whole expression
+    # in a value. Nest indexed fields and windows inside the latter
+    # and resume at another argument or the enclosing close.
+    sites = tuple(function(site) for site in (
+        '(read FOCUS n)', '(copy source FOCUS count)', '(write ptr n FOCUS)',
+        '(let view FOCUS) (use view)', '(set! current FOCUS) n',
+        '(set! (at views n) FOCUS) n', '(at FOCUS i)', '(lookup (at FOCUS j key))',
+        '(window FOCUS offset count)', '(ref-window FOCUS)',
+        '(if writable FOCUS fallback)', '(cond (on empty default) FOCUS)',
+        '(return FOCUS)', '(fn access (k) FOCUS) n',
+        '(match key (case First FOCUS) (case _ backup))',
+        '(handle FOCUS (with E (op get () T n)))'))
+    for data in nested_forms('(buffer n)', ('(at FOCUS i page)', '(window FOCUS 0 n)')):
+        leaves = tuple(f'({op} {place}~)' for op in ('ref', 'mut-ref')
+                       for place in (data, f'(at {data} j payload)'))
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1363,7 +1402,8 @@ def recovery_boundaries(cli, grammars):
                                      length_forms(), return_forms(),
                                      snapshot_forms(), comptime_forms(),
                                      negation_forms(), shift_forms(),
-                                     quotient_forms(), comparison_forms()):
+                                     quotient_forms(), comparison_forms(),
+                                     difference_forms(), borrow_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1419,7 +1459,7 @@ def recovery_boundaries(cli, grammars):
                         + 384 + 256 + 320 + 256 + 256 + 384 + 256 + 256 + 384
                         + 256 + 384 + 256 + 320 + 640 + 512 + 512
                         + 512 + 560 + 512 + 512 + 512 + 512 + 512 + 512
-                        + 512 + 576)
+                        + 512 + 576 + 512 + 512)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
