@@ -2929,6 +2929,67 @@ static bool paired_turns(Journal *j, unsigned epoch, const unsigned *submit,
     return j->ack <= j->end;
 }
 
+/* Give a replica with a lost first reply a second lost reply. Its last
+   turn starts a third snapshot instead of completing a retry. Race the
+   fifth append against submits on replicas that failed the first write. */
+static bool staggered_turns(Journal *j, unsigned epoch, const unsigned *submit,
+                            const unsigned *finish, const unsigned *repair,
+                            unsigned drops, unsigned modes, unsigned race, bool bug)
+{
+    unsigned base = j->end, tag = (epoch+1) << 24, cutoff[3];
+    Snapshots b = first_snapshots(j, epoch, submit, finish, modes);
+    j->tail[++j->end] = tag+4;
+    record(j, WRITER, 1, 0, tag+4, APPEND);
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = repair[(i+epoch)%3];
+        if (b.saved[k]) {
+            cutoff[k] = 4;
+            record(j, b.disk[k], 1, 0, 0, SYNC_START);
+        } else {
+            bool lost = b.mode[k] == 2;
+            b.saved[k] = k+1;
+            if (!lost) b.heard[k] = bug ? 4 : k+1;
+            j->durable = base + votes(b.saved);
+            j->ack = base + votes(b.heard);
+            record(j, b.disk[k], 1, lost ? DROP : 0, 0, lost ? DROPPED : SYNCED);
+        }
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = finish[(2-i+epoch)%3];
+        if (!b.mode[k]) record(j, b.disk[k], 1, IO_ERROR, 0, IO_FAILED);
+        else if (b.mode[k] == 1) {
+            b.saved[k] = cutoff[k];
+            j->durable = base + votes(b.saved);
+            record(j, b.disk[k], 1, DROP, 0, DROPPED);
+        } else {
+            cutoff[k] = j->end-base;
+            record(j, b.disk[k], 1, 0, 0, SYNC_START);
+        }
+        if (i == race) {
+            j->tail[++j->end] = tag+5;
+            record(j, WRITER, 1, 0, tag+5, APPEND);
+        }
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = repair[(2-i+epoch)%3];
+        unsigned fault = drops & (1u << k) ? DROP : 0;
+        enum Outcome outcome;
+        if (b.mode[k] == 1) outcome = SYNC_START;
+        else if (!b.mode[k] && !i && k == finish[epoch]) outcome = BACKOFF;
+        else {
+            b.saved[k] = cutoff[k];
+            if (!fault) b.heard[k] = bug && !b.mode[k] ? 5 : cutoff[k];
+            outcome = fault ? DROPPED : SYNCED;
+        }
+        j->durable = base + votes(b.saved);
+        j->ack = base + votes(b.heard);
+        record(j, b.disk[k], 1, fault, 0, outcome);
+    }
+    j->end = j->durable;
+    record(j, REBOOT, 1, 0, 0, RECOVER);
+    return j->ack <= j->end;
+}
+
 typedef bool (*Rotation)(Journal *, unsigned, const unsigned *, const unsigned *,
                          const unsigned *, unsigned, unsigned, unsigned, bool);
 
@@ -3015,6 +3076,14 @@ static void paired_refreshes(void)
     rotations(paired_turns, stops, "paired_refreshes", 104600160);
     CHECK(stops[0] == 588168 && stops[1] == 117504);
     CHECK(stops[2] == 92448 && stops[3] == 86616);
+}
+
+static void staggered_refreshes(void)
+{
+    unsigned stops[4] = {0};
+    rotations(staggered_turns, stops, "staggered_refreshes", 106275456);
+    CHECK(stops[0] == 662328 && stops[1] == 85248);
+    CHECK(stops[2] == 77184 && stops[3] == 59976);
 }
 
 /* Certificates and cache outcomes after source reads 0 and 2. */
@@ -3285,6 +3354,7 @@ int main(void)
     TEST(reply_retries());
     TEST(reboot_retries());
     TEST(paired_refreshes());
+    TEST(staggered_refreshes());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
