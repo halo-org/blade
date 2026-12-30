@@ -3375,6 +3375,62 @@ static void check_optional_edges(void) {
            valid,models,negatives-before,10);
 }
 
+static int literal_value(const int values[], int lit) {
+    return lit>0 ? values[lit] : !values[-lit];
+}
+
+/* Resolve the opposite of a parity bit backwards through all its XORs.
+   Replacing one operand with a different wire of the opposite value flips
+   the final bit. Evaluate the whole circuit to witness satisfiability. */
+static void check_parity_wires(void) {
+    /* Hypotheses follow the constant clause and four clauses per XOR. */
+    enum { inputs=16, last=2*inputs, first=2+4*(inputs-1) };
+    size_t before=negatives, valid=0, models=0;
+    for (uint32_t bits=0; bits<POS(inputs); ++bits) {
+        Circuit g={.n=last,.nh=inputs+1};
+        int values[last+1]={0,1};
+        int p[4*(inputs-1)+5]={CHAIN,first+inputs};
+        for (int i=0; i<inputs; ++i) {
+            int b=(bits>>i)&1;
+            values[i+2]=b;
+            g.hyp[i]=b ? i+2 : -(i+2);
+            if (!i) continue;
+            int out=inputs+1+i, left=i==1 ? 2 : out-1;
+            g.gate[out]=(Gate){G_XOR,left,i+2,0};
+            int parity=values[left]^b;
+            values[out]=parity;
+            /* The four clause rows correspond to 00, 11, 10 and 01. */
+            int row=2+4*(i-1)+2*parity+b;
+            int pair[]={parity ? out : -out,row,g.hyp[i],first+i};
+            memcpy(p+2+4*(inputs-1-i),pair,sizeof pair);
+        }
+        g.hyp[inputs]=values[last] ? -last : last;
+        p[COUNT(p)-3]=g.hyp[0];
+        p[COUNT(p)-2]=first;
+        CHECK(refute(&g,p,COUNT(p),&replay)==1);
+        ++valid;
+        for (int i=1; i<inputs; ++i) {
+            Gate *link=&g.gate[inputs+1+i];
+            for (int j=1; j<inputs; ++j) if (i!=j) {
+                link->y=values[i+2]==values[j+2] ? -(j+2) : j+2;
+                for (int k=inputs+2; k<=last; ++k) {
+                    Gate t=g.gate[k];
+                    values[k]=values[t.x]^literal_value(values,t.y);
+                }
+                for (int k=0; k<g.nh; ++k) CHECK(literal_value(values,g.hyp[k]));
+                CHECK(!refute(&g,p,COUNT(p),&replay));
+                ++negatives;
+                ++models;
+            }
+            link->y=i+2;
+        }
+        CHECK(refute(&g,p,COUNT(p),&replay)==1);
+    }
+    CHECK(valid==65536 && models==210*valid && negatives-before==models);
+    printf("parity_chains=%zu parity_models=%zu parity_rejected=%zu\n",
+           valid,models,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -3471,7 +3527,8 @@ int main(int argc, char **argv) {
     check_predicate_transport();
     check_circular_premises();
     check_optional_edges();
-    CHECK(negatives>=112000000);
+    check_parity_wires();
+    CHECK(negatives>=125000000);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
