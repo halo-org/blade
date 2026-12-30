@@ -2819,6 +2819,116 @@ static void check_swapped_bounds(void) {
     printf("swap_bounds=%zu swap_rejected=%zu\n",valid,negatives-before);
 }
 
+/* Unroll ten calls. Each frame saves an argument, then joins an early
+   exit with a return that requires the nested result as well. The loop
+   exit needs both the outermost argument and the final return. Atoms
+   0..10 are inputs, 11..20 returns, 21..30 guards and 31 the exit. */
+static void check_call_exits(void) {
+    enum { depth=10, unwind=3+9*depth, exit_at=unwind+13*depth };
+    size_t before=negatives, valid=0, models=0;
+    for (uint32_t signs=0; signs<POS(15); ++signs) {
+        uint32_t truth=(signs | (signs<<15)) & (POS(21)-1);
+        if (signs&POS(6)) truth|=POS(31);
+        Goal g={.atoms=MAX,.hyps=MAX,.goal={truth&POS(31),~truth&POS(31)}};
+        uint8_t p[exit_at+10]={HYP,0,SAVE};
+        unsigned n=3;
+        for (unsigned i=0; i<MAX; ++i) g.atom[i].op=PROP;
+        for (unsigned i=0; i<=depth; ++i) {
+            uint32_t arg=POS(i), source=i ? POS(i-1) : 0;
+            g.hyp[i]=(Clause){(arg&truth)|(source&~truth),(arg&~truth)|(source&truth)};
+            if (i) {
+                uint8_t call[]={LOAD,i-1,HYP,i,RUP,2,1,i | (arg&truth ? 0 : NEG),SAVE};
+                memcpy(p+n,call,sizeof call);
+                n+=sizeof call;
+            }
+        }
+        for (unsigned i=0; i<depth; ++i) {
+            unsigned arg=depth-i-1, ret=11+i, row=11+2*i;
+            uint32_t result=POS(ret), guard=POS(21+i);
+            for (unsigned arm=0; arm<2; ++arm) {
+                uint32_t deps=POS(arg) | (arm ? POS(ret-1) : 0);
+                g.hyp[row+arm]=(Clause){(result&truth)|(deps&~truth)|(arm ? 0 : guard),
+                                        (result&~truth)|(deps&truth)|(arm ? guard : 0)};
+            }
+            uint8_t join[]={LOAD,arg,LOAD,ret-1,HYP,row,HYP,row+1,RUP,4,1,
+                            ret | (result&truth ? 0 : NEG),SAVE};
+            memcpy(p+n,join,sizeof join);
+            n+=sizeof join;
+        }
+        uint32_t deps=POS(0)|POS(20);
+        g.hyp[31]=(Clause){g.goal.pos|(deps&~truth),g.goal.neg|(deps&truth)};
+        uint8_t leave[]={LOAD,0,LOAD,20,HYP,31,RUP,3,1,31 | (g.goal.pos ? 0 : NEG)};
+        CHECK(n==exit_at);
+        memcpy(p+n,leave,sizeof leave);
+        CHECK(VERIFY(g,p)==106);
+        ++valid;
+        /* Take every nested return except a changed early exit. Reverse
+           just the affected suffix of the call and return facts. */
+        for (unsigned row=0; row<MAX; ++row) {
+            unsigned first=row<=depth ? row : 11+(row-11)/2;
+            uint32_t guards=POS(31)-POS(21);
+            if (row>depth && row<31 && row%2) guards^=POS(first+10);
+            uint32_t witness=(truth^(POS(21)-POS(first))^POS(31))|guards;
+            CHECK(!holds(g.goal,witness));
+            Clause h=g.hyp[row];
+            for (uint32_t bits=h.pos|h.neg; bits; bits&=bits-1) {
+                uint32_t flip=bits&-bits;
+                g.hyp[row]=(Clause){h.pos^flip,h.neg^flip};
+                for (unsigned k=0; k<MAX; ++k) CHECK(holds(g.hyp[k],witness));
+                REJECT(g,p);
+                ++models;
+                g.hyp[row]=h;
+            }
+        }
+        /* Forward arguments, aliased saves, repeated branches and
+           returns from a different frame cannot stand in for this one. */
+        for (unsigned j=3; j<unwind; j+=9)
+            BAD_FIELDS(g,p,EDIT(p[j+1],p[j+1]+1),EDIT(p[j+3],p[j+3]-1),
+                       EDIT(p[j+7],p[j+7]^NEG));
+        for (unsigned j=unwind; j<exit_at; j+=13)
+            BAD_FIELDS(g,p,EDIT(p[j+1],p[j+3]),EDIT(p[j+3],p[j+1]),
+                       EDIT(p[j+5],p[j+7]),EDIT(p[j+7],p[j+5]),
+                       EDIT(p[j+3],p[j+3]-2),EDIT(p[j+11],p[j+11]^NEG));
+        BAD_FIELDS(g,p,EDIT(p[n+1],20),EDIT(p[n+3],0),EDIT(p[n+3],19));
+        CHECK(VERIFY(g,p)==106);
+    }
+    CHECK(valid==32768 && models==94*valid && negatives-before==187*valid);
+    printf("call_exits=%zu call_models=%zu call_rejected=%zu\n",valid,models,negatives-before);
+}
+
+/* x+c = ~(~x-c) with identical unsigned overflow and borrow. Use all
+   circular runs of ones, including those crossing bit 63. For unequal
+   constants, x at the last safe sum for the smaller constant separates the
+   two flags and the two results, even when one constant is zero. */
+static void check_complement_overflow(void) {
+    size_t before=negatives, valid=0;
+    for (unsigned width=0; width<=64; ++width)
+    for (unsigned start=0; start<(width && width<64 ? 64u : 1u); ++start) {
+        uint64_t low=width ? UINT64_MAX>>(64-width) : 0;
+        uint64_t c=start ? (low<<start)|(low>>(64-start)) : low;
+        Goal g={.words=7,.atoms=2,.goal={1,0},
+            .word={VAR(0),{.op=CONST,.constant=c},WORD(ADD,0,1),WORD(NOT,0,0),
+                   {.op=CONST,.constant=c},WORD(SUB,3,4),WORD(NOT,5,0)},
+            .atom={ATOM(WORD_EQ,2,6),ATOM(FLAG_EQ,2,5)}};
+        const uint8_t sum[]={BLAST,0,9}, overflow_proof[]={BLAST,1,9};
+        CHECK(VERIFY(g,sum)==1);
+        g.goal.pos=2;
+        CHECK(VERIFY(g,overflow_proof)==1);
+        ++valid;
+        for (unsigned bit=0; bit<64; ++bit) {
+            uint64_t d=c^(UINT64_C(1)<<bit), x=~(c<d ? c : d);
+            CHECK(x+c!=~(~x-d) && (x+c<x)!=(~x<d));
+            g.word[4].constant=d;
+            g.goal.pos=1;
+            REJECT(g,sum);
+            g.goal.pos=2;
+            REJECT(g,overflow_proof);
+        }
+    }
+    CHECK(valid==4034 && negatives-before==128*valid);
+    printf("complement_sums=%zu complement_rejected=%zu\n",valid,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -2905,7 +3015,9 @@ int main(int argc, char **argv) {
     check_cancelling_products();
     check_phi_feedback();
     check_swapped_bounds();
-    CHECK(negatives>=38000000);
+    check_call_exits();
+    check_complement_overflow();
+    CHECK(negatives>=45000000);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
