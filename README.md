@@ -695,7 +695,7 @@ rebuild, not Dev with Release. Matching bytes establish reproducibility for
 these builds, not compiler correctness. The sizes below count executable
 bytes, not everything you must trust.
 
-Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 5,099 bytes.
+Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 5,049 bytes.
 
 [check.sh](check.sh) checks formatting, imports, seed sizes and agreement
 between Dev and Release audits. Run [test.sh](test.sh) with `--full` for
