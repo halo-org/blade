@@ -1,6 +1,6 @@
 (module HostCases
   (export run-host)
-  (import Process NativeTest LibraryCases Fixtures Workspace Trials RunnerTree Lex)
+  (import Process NativeTest LibraryCases Fixtures Workspace Trials RunnerTree Lex Io)
 
   (const host (slice u8) "src/std/system/host.blade")
 
@@ -378,6 +378,11 @@
     (when (== pattern 0) (return (and (boundary start) (boundary end))))
     (let first (% start 16))
     (let ends (| (<< 1 first) (<< 1 (% end 16))))
+    (when (>= pattern 9)
+      (when (!= (& ends 0x9249) ends) (return false))
+      (when (== pattern 9) (return true))
+      (let span (- end start))
+      (return (and (>= (% (- 16 first) 16) span) (>= (% (- 19 first) 16) span))))
     (when (>= pattern 7)
       (when (!= (& ends 0x8c63) ends) (return false))
       (when (== pattern 7) (return true))
@@ -411,7 +416,9 @@
         (on (== pattern 5) "0x808080f1808090f0|0xbfbf8ff4bfbfbff3")
         (on (== pattern 6) "0xc08080f1808090f0|0xbfbf8ff4ffbfbff3")
         (on (== pattern 7) "0x90f026bfbf8ff43c|0x27bf808ff2228080")
-        "0x8ff026bfbf90f43c|0x27bf808ff2228080"))
+        (on (== pattern 8) "0x8ff026bfbf90f43c|0x27bf808ff2228080")
+        (on (== pattern 9) "0xbfefbf9fed80a0e0|0x00bfbfee8080e1bf")
+        "0xbfef80a0edbf9fe0|0x00bfbfee8080e1bf"))
     (let template
       (args
         (load "test/runner/host_replay.fixture")
@@ -419,7 +426,16 @@
     (let body-text
       "(let chunk $1) (let n $2) (let (mut out) (type (array u8 32))) (for i 0 32 (set! (at out i) (u8 (& 1 (>> (u64 $3) i)))))")
     (let calls
-      "(trial input (window out 0 n) 32 chunk 0 n 0) (trial input (window out 0 (- n 1)) 32 chunk 0 (- n 1) 1) (trial input \"\" $1 chunk 0 0 1) (trial input \"\" 0 chunk 1 n 1) (trial input \"\" $1 chunk 2 n 1) (trial input \"\" 0 chunk 3 n 1) (trial input (window out 0 n) 32 chunk 4 n 0) (return 0)))")
+      "$5 (trial input (window out 0 n) 32 chunk 0 n 0) (trial input (window out 0 (- n 1)) 32 chunk 0 (- n 1) 1) (trial input \"\" $4 chunk 0 0 1) (trial input \"\" 0 chunk 1 n 1) (trial input \"\" $4 chunk 2 n 1) (trial input \"\" 0 chunk 3 n 1) (trial input (window out 0 n) 32 chunk 4 n 0) (return 0)))")
+    (let src (path s "@/trial"))
+    (let image (path s "@/app"))
+    (let build (path s (args cmd (args files "-o @/app"))))
+    (let check-dev (args "build/blade1 verify" image))
+    (let check-build (args "build/blade_rel verify" image))
+    (let fixture (args template (args body-text calls)))
+    (let wrong "(set! (at out 0) (^ (at out 0) 1))")
+    (let (mut params) (type (array u8 128)))
+    (let (mut digits) (type (array u8 20)))
     (let before totals.replays)
     (for chunk 1 19
       (let width (select (< chunk 16) chunk (u64 16)))
@@ -431,18 +447,25 @@
         (when (valid-span (+ offset start) (+ offset end) pattern)
           (set! bits (| bits (<< 1 i)))))
 
-      (let args-text (join (digits-of chunk) (join "|" (digits-of n))))
-      (let init (formatted body-text (join args-text (join "|" (digits-of bits)))))
-      (let complete (args template (args init (formatted calls (digits-of width)))))
-      (store s "@/trial" complete)
-      (compile s totals cmd files)
-      (execute s "@/app" 0)
+      (let (mut end) (type u64 0))
+      (for i 0 4
+        (let value
+          (select (< i 2) (select (== i 0) chunk n) (select (== i 2) bits width)))
+        (let size (u64-to-dec digits value))
+        (set! end (append params (append params end (window digits 0 size)) "|")))
+
+      (for bad 0 2
+        (let used (append params end (select (== bad 1) wrong "")))
+        (save src (formatted fixture (window params 0 used)))
+        (remove image)
+        (execute s build 0)
+        (fresh s image)
+        (execute s check-dev 0)
+        (execute s check-build 0)
+        (set! totals.checks (+ totals.checks 2))
+        (execute s image (select (== bad 1) 255 0)))
+
       (set! totals.replays (+ totals.replays 7))
-      (let first "(trial input (window out 0 n) 32 chunk 0")
-      (store s "@/trial"
-        (changed complete first (args "(set! (at out 0) (^ (at out 0) 1))" first)))
-      (compile s totals cmd files)
-      (execute s "@/app" 255)
       (set! totals.controls (+ totals.controls 1)))
 
     (need (== (- totals.replays before) 126) "UTF-8 read boundaries"))
@@ -510,7 +533,7 @@
       (let command (args (compile-mode (select (== i 0) "dev" "build")) "--nonfunc"))
       (numbered-lines s (ref totals) command)
       (for offset 0 16
-        (for pattern 0 9
+        (for pattern 0 11
           (fragmented s (ref totals) command offset pattern)))
 
       (linux-blocks s (ref totals) command (== i 1)))
