@@ -1571,6 +1571,34 @@ def step_limit_forms():
                 yield from marked_forms(site.replace('FOCUS', f'(bounds {prefix} FOCUS)'), leaves)
 
 
+def reference_head_forms():
+    # The same REF or MUT-REF form can denote a type or a value.
+    # A qualified name still consumes a single token. Return to an
+    # extent, an offset, a new parameter or the function's effects.
+    sites = tuple(module(site) for site in (
+        '(type Buffer (array FOCUS 8))', '(const slot FOCUS value)',
+        '(struct Packet (layout 32 8) (body-ref FOCUS 16))',
+        '(enum Entry u8 (Link 1 FOCUS) (End 2))',
+        '(fn get ((link FOCUS) (offset u32)) T value)',
+        '(fn ref-data ((ptr T)) FOCUS (uses (read ptr)) ptr)',
+        '(effect Table (op find ((key T)) FOCUS) (op clear () unit))',
+        '(fn map (generic T (needs load () FOCUS)) ((link T)) T link)'))
+    leaves = tuple(f'({kind} {name}~)' for kind in ('ref', 'mut-ref')
+                   for name in ('Byte', 'io.Cell', 'net.Packet-Header', 'op'))
+    yield from continuations(sites, ('(array FOCUS 23)', '(mut-slice FOCUS)'), leaves)
+
+    # In an expression a dotted name can instead select a field.
+    # The same close now restores a value context, where the next
+    # token may start another argument, a branch or a loop body.
+    sites = tuple(function(site) for site in (
+        '(inspect FOCUS n)', '(let ptr FOCUS) (use ptr)',
+        '(if ready FOCUS alternative)', '(at FOCUS n field)',
+        '(match n (case One FOCUS) (case Two other))',
+        '(while FOCUS (tick)) n', '(handle FOCUS (with Read (op get () T x)))',
+        '(fn visit (x) (lookup x FOCUS)) n'))
+    yield from continuations(sites, ('(dereference FOCUS)', '(choose n FOCUS backup)'), leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1595,7 +1623,7 @@ def recovery_boundaries(cli, grammars):
                                      array_extent_forms(), attribute_forms(),
                                      slice_element_forms(), budget_forms(),
                                      resource_limit_forms(), layout_header_forms(),
-                                     step_limit_forms()):
+                                     step_limit_forms(), reference_head_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1652,7 +1680,7 @@ def recovery_boundaries(cli, grammars):
                         + 256 + 384 + 256 + 320 + 640 + 512 + 512
                         + 512 + 560 + 512 + 512 + 512 + 512 + 512 + 512
                         + 512 + 576 + 512 + 512 + 512 + 512 + 512 + 512
-                        + 512 + 512 + 1024 + 512 + 512)
+                        + 512 + 512 + 1024 + 512 + 512 + 1024)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
