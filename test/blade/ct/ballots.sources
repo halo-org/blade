@@ -1,0 +1,69 @@
+::ct_verify_mux.blade
+(module BallotMux
+  (export Tally margin)
+  (import Ct)
+
+  (struct Tally (open-record)
+    (count u64)
+    (turnout u64))
+
+  (fn margin ((a u64) (b u64)) u64
+    (ct)
+    (bounds (stack 256) (steps 512))
+
+    (return (- (ct_max_u64 a b) (ct_min_u64 a b)))))
+::ct_verify_ballots.blade
+(module BallotCarrier
+  (export route)
+  (import BallotMux LabelGate Ct)
+
+  (fn extract ((data (slice u8)) (votes (slice Tally))) u64
+    (ct)
+    (uses (read data votes))
+    (bounds (stack 4096) (steps 1000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64) (!= (len votes) 16)) (return 0))
+    (let mid (>> n 1))
+    (return (u64 (at data mid))))
+
+  (fn route ((data (slice u8)) (rows (slice Tally))) u64
+    (ct)
+    (uses (read data rows))
+    (bounds (stack 8192) (steps 2500000))
+
+    (let width (len data))
+    (when (or (== width 0) (!= (len rows) 21)) (return 0))
+    (let votes (window rows 2 16))
+    (let raw (+ (extract data votes) (* 59 (u64 (at data (/ width 5))))))
+    (let value raw)
+    (return (consume value width data))))
+::ct_verify_feed.blade
+(module LabelFeed
+  (export feed)
+  (import BallotCarrier BallotMux)
+
+  (fn feed ((data (slice u8))) u64
+    (uses (read data))
+    (bounds (stack 32768) (steps 4000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64)) (return 1))
+    (let (mut book) (type (array Tally 32)))
+    (let base (+ 4 (& n 7)))
+    (for i 0 8
+      (let (mut aye) (type u64 0))
+      (let (mut total) (type u64 0))
+      (for j 0 4
+        (let at-vote (% (+ (/ n 3) (* i 7) (* j 3)) n))
+        (let x (u64 (at data at-vote)))
+        (let weight (+ 1 (& (+ x (* i 17) (* j 29) (* n 5)) 31)))
+        (let vote (& (>> x (& (+ i j) 7)) 1))
+        (set! aye (+ aye (* weight vote)))
+        (set! total (+ total weight)))
+
+      (set! (at book (+ base i)) (Tally aye total))
+      (set! (at book (+ base i 8)) (Tally (- total aye) total)))
+
+    (let outer (window book 2 28))
+    (return (route data (window outer (- base 4) 21)))))
