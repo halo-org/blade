@@ -316,11 +316,11 @@
       (same (window (load (path s arm-image)) 140 4) (hex-bytes "0b000094"))
       "forward BL to reversal")
     (need
-      (same (window (load (path s arm-image)) 188 8) (hex-bytes "0009c05ac0035fd6"))
+      (same (window (load (path s arm-image)) 184 8) (hex-bytes "0009c05ac0035fd6"))
       "keep a callable REV for both callers")
     (output s (wire "1 2 0 0 0 0") (wire "4278190080"))
     (output s (wire "305419896 287454020 0 0 0 0") (wire "874713601"))
-    (require s (same s.errors "28") "both calls return through the link register")
+    (require s (same s.errors "26") "both calls return through the link register")
     (prepare s "test/wasm32_native/reverse.blade" "")
     (let image (load (path s arm-image)))
     (need (same (window image 136 4) (hex-bytes "4109c05a")) "REV w1,w10 for XOR")
@@ -351,9 +351,9 @@
     (prepare s "test/wasm32_native/choices.blade" "")
     (let image (load (path s arm-image)))
     (need
-      (same (window image 280 16) (hex-bytes "0e4286528ecaae720c5397528cdbbf72"))
+      (same (window image 276 16) (hex-bytes "0e4286528ecaae720c5397528cdbbf72"))
       "loop constants loaded into free w14 and w12")
-    (need (same (window image 324 4) (hex-bytes "8111821a")) "CSEL with hoisted w12")
+    (need (same (window image 320 4) (hex-bytes "8111821a")) "CSEL with hoisted w12")
     (need
       (same (window image 188 12) (hex-bytes "2108c05a420ac05a4208c05a"))
       "nested unary calls lowered to REV without clobbering live words")
@@ -361,9 +361,9 @@
       (wire "305419896 7 1024 0 1024 16")
       (wire "1686476736 2018915346 2018915353 117440512 2136355865"))
     (output s (wire "1 0 257 0 257 16") (wire "0 16777216 16777223 0 16777216"))
-    (patch s 280 "0e4286d2")
+    (patch s 276 "0e4286d2")
     (bad-image s r "@/patched" "")
-    (patch s 324 "8111829a")
+    (patch s 320 "8111829a")
     (bad-image s r "@/patched" "")
     (patch s 140 "010ac0da")
     (return (bad-image s r "@/patched" "")))
@@ -1462,8 +1462,8 @@
       "(module Offset (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 1024)) (return (load32 (<< (>> n 1) 2) 4))))\n"
       "")
     (need
-      (same (window (load (path s arm-image)) 132 4) (hex-bytes "00741e53"))
-      "keep the explicit LSL for a non-indexed displacement")
+      (same (window (load (path s arm-image)) 132 4) (hex-bytes "ec09008b"))
+      "fold LSL into the address add for a non-indexed displacement")
     (output s (wire "68 2147483681 0 4 0 0 171") (wire "171"))
     (return unit))
 
@@ -1668,8 +1668,146 @@
     (output s (wire "71 52 19 0 19 12") (wire "9 10 3 0"))
     (return
       (require s
-        (same s.errors "30")
+        (same s.errors "29")
         "reuse the divisor until a wide memory offset clobbers it")))
+
+  (fn rotated-tests ((s (ref Launch)) (r (ref Score))) unit
+    (uses linux (write s r))
+    (bounds (stack 229376) (heap 268435456) (steps 18446744073709551615))
+
+    (guest s
+      "(module NewTwo (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (while (and (< p out) (!= (load8 p 0) n)) (set! p (+ p 1))) (return p)))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 136 8) (hex-bytes "05000014e0496838"))
+      "enter the bottom test before loading the first byte")
+    (need
+      (same (window (load (path s arm-image)) 156 8) (hex-bytes "1f010a6b63ffff54"))
+      "branch back to the guarded load after a successful iteration")
+    (output s (wire "64 9 68 4 0 0 101255175") (wire "66"))
+    (require s (same s.errors "24") "second predicate stops the loop before the end")
+    (output s (wire "64 1 68 4 0 0 101255175") (wire "68"))
+    (require s (same s.errors "33") "one backward branch per full iteration")
+    (output s (wire "1073741824 1 1073741824 0 0 0") (wire "1073741824"))
+    (trap s r 65 (wire "1073741824 1 1073741825 0 0 0"))
+    (reject-words s r 160 "63ff7f54 63ffffd4 73ffff54 62000054")
+    (guest s
+      "(module NewFollow (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (while (lt64 (load64 p 0) (load64 0 72)) (set! p (+ p 8))) (while (gt64 (load64 n 0) (load64 0 72)) (set! n (- n 8))) (return (+ p n))))\n"
+      count-mode)
+    (need
+      (same
+        (window (load (path s arm-image)) 152 12)
+        (hex-bytes "a3ffff540200001429210051"))
+      "reuse the unchanged comparison operand across adjacent scans")
+    (output s (wire "64 80 0 24 0 0 1 0 2 0 3 0") (wire "144"))
+    (require s (same s.errors "22") "one pivot load for both scans")
+    (trap s r 65 (wire "64 1073741824 0 0 0 0"))
+    (guest s
+      "(module NewMutate (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (while (lt64 (load64 p 0) (load64 0 72)) (set! p (+ p 8))) (store64 0 72 (load64 n 0)) (while (gt64 (load64 n 0) (load64 0 72)) (set! n (- n 8))) (return (+ p n))))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 164 8) (hex-bytes "e12500f9e12540f9"))
+      "reload after a store between scans")
+    (output s (wire "64 80 0 24 0 0 1 0 2 0 3 0") (wire "152"))
+    (guest s
+      "(module NewDiff (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (while (lt64 (load64 p 0) (load64 0 72)) (set! p (+ p 8))) (while (gt64 (load64 n 0) (load64 0 80)) (set! n (- n 8))) (return (+ p n))))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 156 4) (hex-bytes "e12940f9"))
+      "a different second displacement needs its own load")
+    (output s (wire "64 80 0 24 0 0 1 0 2 0 3 0") (wire "152"))
+    (guest s
+      "(module NewEqual (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (let test (& (!= n out) (== (load32 p 0) n))) (return (+ test 2))))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 144 8) (hex-bytes "2210487ae0179f1a"))
+      "carry register CCMP into a materialized equality test")
+    (output s (wire "64 7 9 4 0 0 7") (wire "3"))
+    (output s (wire "64 7 9 4 0 0 9") (wire "2"))
+    (output s (wire "64 7 7 4 0 0 7") (wire "2"))
+    (trap s r 65 (wire "1073741824 7 7 0 0 0"))
+    (reject-words s r 144 "221048fa 22105f7a 2000487a 2310487a")
+    (guest s
+      "(module NewUnequal (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (let test (& (!= n out) (!= (load32 p 0) n))) (return (+ test 2))))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 144 8) (hex-bytes "2610487ae0079f1a"))
+      "false fallback for a materialized inequality")
+    (output s (wire "64 7 9 4 0 0 9") (wire "3"))
+    (output s (wire "64 7 7 4 0 0 9") (wire "2"))
+    (guest s
+      "(module NewDirect (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (return (inc (load8 p 0)))) (fn inc ((x u32)) u32 (uses) (bounds (stack 64) (heap 0) (steps 128)) (return (+ x 9))))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 132 8) (hex-bytes "e849703803000094"))
+      "load the computed unary argument directly into W8")
+    (need
+      (same (window (load (path s arm-image)) 148 4) (hex-bytes "00250011"))
+      "consume W8 without a prologue move")
+    (output s (wire "64 0 0 4 0 0 72") (wire "81"))
+    (require s (same s.errors "9") "no argument move in either function")
+    (trap s r 65 (wire "1073741824 0 0 0 0 0"))
+    (reject-words s r 136 "03008094 83000094 05000094")
+    (return unit))
+
+  (fn indexed-stores ((s (ref Launch)) (r (ref Score))) unit
+    (uses linux (write s r))
+    (bounds (stack 229376) (heap 268435456) (steps 18446744073709551615))
+
+    (guest s
+      "(module Sweep0 (export run) (import) (linear-memory) (fn swap ((x u32)) u32 (uses) (bounds (stack 64) (heap 0) (steps 128)) (return (^ (& (rotr32 x 8) 0xff00ff00) (& (rotr32 x 24) 0x00ff00ff)))) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (for j 0 4 (let i (<< j 2)) (store32 i 128 (swap (load32 (+ p i) 0)))) (return (+ (load32 out 128) (load32 n 128)))))\n"
+      count-mode)
+    (need
+      (same
+        (window (load (path s arm-image)) 148 12)
+        (hex-bytes "ec41298b814968b82108c05a"))
+      "form a single invariant input base before the indexed word walk")
+    (need
+      (same (window (load (path s arm-image)) 168 4) (hex-bytes "88ff2736"))
+      "backedge skips the hoisted addition")
+    (output s
+      (wire "64 0 8 16 128 16 1 2 3 4")
+      (wire "67108864 16777216 33554432 50331648 67108864"))
+    (require s (same s.errors "33") "one input base for four words")
+    (trap s r 65 (wire "1073741809 0 8 0 0 0"))
+    (reject-words s r 152 "814967b8 81497fb8 9f4968b8 814968f8 81496838")
+    (reject-words s r 152 "815968b8 894568b8 814d68b8 816968b8 814928b8")
+    (guest s
+      "(module NewPack (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (store32 (<< (>> n 1) 2) 0 (& out 7)) (return out)))\n"
+      count-mode)
+    (need
+      (same
+        (window (load (path s arm-image)) 132 12)
+        (hex-bytes "2079015301090012e15920b8"))
+      "truncate the shifted address before the scaled store")
+    (output s (wire "64 32 27 0 64 4") (wire "27 3"))
+    (output s (wire "64 2147483681 27 0 64 4") (wire "27 3"))
+    (trap s r 65 (wire "0 536870912 4 0 0 0"))
+    (reject-words s r 140 "e05920b8 015820b8 e1593fb8 e15920f8 e1592038")
+    (reject-words s r 140 "e15d20b8 e17920b8 e1d920b8 015a20b8")
+    (guest s
+      "(module NewFixed (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (store32 (<< (>> n 1) 2) 0 23) (return out)))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 136 8) (hex-bytes "e1028052e15920b8"))
+      "scale the store of an immediate without a second shift")
+    (output s (wire "64 2147483681 5 0 64 4") (wire "5 23"))
+    (guest s
+      "(module NewWide (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (store32 (<< (>> n 1) 2) 12 23) (return out)))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 136 4) (hex-bytes "ec09008b"))
+      "scale in the address add for an explicit displacement")
+    (output s (wire "64 2147483681 5 0 76 4") (wire "5 23"))
+    (reject-words s r 136 "ec89008b ec0900cb ec090c8b ed09008b ec0d008b 0c08008b")
+    (guest s
+      "(module NewBias (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (store32 p 64 n) (store32 p 128 n) (store32 p 192 n) (store32 out 64 n) (store32 out 128 n) (store32 out 192 n) (return (+ (load32 n 64) (+ (load32 n 128) (load32 n 192))))))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 124 8) (hex-bytes "ee010191f2010291"))
+      "keep the first two equally frequent field bases")
+    (output s (wire "64 64 64 0 0 0") (wire "192"))
+    (return unit))
 
   (fn simulator ((s (ref Launch)) (r (ref Score))) unit
     (uses linux (write s r))
@@ -1685,6 +1823,8 @@
       "@/check")
     (execute s "@/check @/hello @/fib @/sum @/forms" 0)
     (build-image s "build/blade_rel --internal-dev test/arm64/sim.blade" "@/sim")
+    (rotated-tests s r)
+    (indexed-stores s r)
     (shared-compares s r)
     (word-updates s r)
     (scan-edges s r)
@@ -2024,7 +2164,7 @@
     (simulator s (ref rejected))
     (filters s (ref rejected))
     (checked s (ref rejected))
-    (need (== rejected.checks 506) "ARM64 negative controls")
+    (need (== rejected.checks 548) "ARM64 negative controls")
     (metric "arm64_checksums=" (workloads s))
     (metric " arm64_rejections=" rejected.checks)
     (let _ (write 1 "\n"))
