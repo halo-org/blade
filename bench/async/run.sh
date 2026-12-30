@@ -14,10 +14,10 @@ usage() {
     echo 'One pipeline op resumes one of 128 tasks. One echo op round-trips'
     echo 'a 16-byte frame over one of 32 nonblocking Unix socketpairs.'
     echo 'Compare GCC, a manual state machine and compiler-generated effects.'
-    echo 'The io_uring row batches 32 echoes using the manual state machine.'
-    echo 'Blade step charges bound complete loops even when a handler escapes.'
-    echo 'The verified ring model always runs. A denied or unavailable setup'
-    echo 'skips only the live row. Setup maps two 4 KiB shared ring pages.'
+    echo 'Both Blade engines also run 32-wide io_uring echo batches.'
+    echo 'A mandatory escape limits a resume to one pass through its loop.'
+    echo 'Both reverse-completion ring models always run. A denied or missing'
+    echo 'setup skips only the affected live row. Each maps two 4 KiB pages.'
     echo 'Code bytes: Blade code with inline data, GCC executable LOAD segment'
     echo '(excluding shared libraries). Requires Linux, gcc and GNU binutils.'
 }
@@ -67,6 +67,32 @@ check_resume() {
     echo "$engine resume-$1 stack=$2 heap=0 steps=$3" >>"$d/budgets"
 }
 
+# The checked-in ring bounds are exact for manual tasks. Only the limits
+# depending on Echo's size or resume cost differ for effects. Use the same
+# ring source for the model and live build, changing only declarations.
+# Inference would force whole-program accounting of syscall 425. Spell out
+# both resume limits for the live build, where each needs 72 stack bytes.
+price_effects() (
+    name=
+    while IFS= read -r line; do
+        case $line in
+            '  (fn '*) name=${line#'  (fn '}; name=${name%% *} ;;
+        esac
+        case $name:$line in
+            complete:*'(bounds '*)   set -- 128 0 196 ;;
+            batch:*'(bounds '*)      set -- 328 0 15655 ;;
+            run:*'(bounds '*)        set -- 2208 0 64180227 ;;
+            ring-model:*'(bounds '*) set -- 5600 0 64180267 ;;
+            ring-echo:*'(bounds '*)  set -- 2352 8192 64180590 ;;
+            main:*'(bounds '*)       set -- 2568 8192 1200000000000 ;;
+            resume-request:*'(uses '*) printf '%s\n' "$line"; set -- 72 0 146 ;;
+            resume-echo:*'(uses '*)    printf '%s\n' "$line"; set -- 72 0 142 ;;
+            *) printf '%s\n' "$line"; continue ;;
+        esac
+        printf '    (bounds (stack %s) (heap %s) (steps %s))\n' "$@"
+    done
+)
+
 # Every 128 turns each slot advances 64 times: 65536 resumes per task,
 # or 21845 lookup/publish/send triples and one final lookup. The echo
 # task likewise returns its last reply after 1023 receive/send pairs.
@@ -78,21 +104,28 @@ for engine in $engines; do
     cmp "$d/dst" "$d/expected" || die "$engine: schedule or replay mismatch"
     build_engine driver "$engine"
     case $engine in
-        manual) check_resume request 32 49; check_resume echo 24 26 ;;
-        effects) check_resume request 64 146; check_resume echo 72 142 ;;
+        manual)
+            check_resume request 32 49
+            check_resume echo 24 26
+            live=$src ;;
+        effects)
+            check_resume request 64 146
+            check_resume echo 72 142
+            for file in ring uring effects; do
+                price_effects <"$src/$file.blade" >"$d/$file.blade"
+            done
+            live=$d ;;
     esac
-done
 
-# Syscall 425 is outside the resource checker's syscall set. Check the same
-# driver with reverse-order in-memory completions, including all wraparounds.
-# Only the live entry point needs build --invariants instead of --nonfunc.
-engine=manual
-build_engine model model "$src/ring.blade"
-"$d/model"
-grep -Eq '^\(cost AsyncRing\.run .*\(heap \(bound 0\) \(charged 0\) \(inferred 0\)' "$d/cost" ||
-    die 'expected zero heap in the ring loop'
-"$cc" build --invariants --std "$src/manual.blade" "$src/ring.blade" "$src/uring.blade" -o "$d/uring"
-"$cc" verify "$d/uring"
+    # Model reverse completion order and every wraparound for both engines.
+    build_engine model "$engine-model" "$live/ring.blade"
+    "$d/$engine-model"
+    grep -Eq '^\(cost AsyncRing\.run .*\(heap \(bound 0\) \(charged 0\) \(inferred 0\)' "$d/cost" ||
+        die "$engine: expected zero heap in the ring loop"
+    "$cc" build --invariants --std "$live/$engine.blade" "$live/ring.blade" \
+        "$live/uring.blade" -o "$d/uring-$engine"
+    "$cc" verify "$d/uring-$engine"
+done
 
 gcc -std=c11 -O3 -Wall -Wextra -Werror -pedantic "$src/reference.c" -o "$d/gcc"
 if [ "$trials" -gt 0 ]; then
@@ -104,22 +137,25 @@ if [ "$trials" -gt 0 ]; then
 fi
 
 # Check against fixed oracles on every pass, not just agreement between rows.
-rows="gcc $engines uring"
-set -- $rows
+rows="gcc $engines"
+set -- $rows uring-manual uring-effects
 pipeline_hash=a6c51284169f53a7 echo_hash=f07c3834db725841
-ring=live
+ring_status=
 trial=0
 while [ "$trial" -le "$trials" ]; do
     for row do
-        if [ "$row" = uring ] && [ "$ring" = unavailable ]; then continue; fi
         "$d/$row" >"$d/out" || die "$row failed"
         { read -r requests a replies b rest && ! read -r extra; } <"$d/out" ||
             die "$row expected one result"
-        if [ "$row" = uring ]; then
-            [ -z "$replies$b$rest" ] || die 'unexpected ring output'
+        if [ "${row%%-*}" = uring ]; then
+            [ -z "$replies$b$rest" ] || die "$row: unexpected ring output"
             if [ "$requests" = unavailable ] && [ -z "$a" ] && [ "$trial" -eq 0 ]; then
-                ring=unavailable
+                ring_status="$ring_status $row=unavailable"
                 continue
+            fi
+            if [ "$trial" -eq 0 ]; then
+                rows="$rows $row"
+                ring_status="$ring_status $row=live"
             fi
             replies=$requests b=$a
         else
@@ -131,13 +167,14 @@ while [ "$trial" -le "$trials" ]; do
         [ -z "$rest" ] && [ "$b" -gt 0 ] || die "$row invalid echo interval"
         if [ "$trial" -gt 0 ]; then echo "$b" >>"$d/$row.echo"; fi
     done
+    if [ "$trial" -eq 0 ]; then set -- $rows; fi
     # Rotate the first runner to distribute order effects across trials.
     set -- "$@" "$1"; shift
     trial=$((trial + 1))
 done
 cat "$d/dst" "$d/budgets" >"$d/result"
 echo "checksums pipeline=0x$pipeline_hash echo=0x$echo_hash ($engines gcc)" >>"$d/result"
-echo "ring_model=passed io_uring=$ring" >>"$d/result"
+echo "ring_model=passed ($engines) echo=0x$echo_hash$ring_status" >>"$d/result"
 if [ "$trials" -eq 0 ]; then cat "$d/result"; exit 0; fi
 
 median_ns() {
@@ -157,14 +194,13 @@ done <"$d/headers"
 [ "$bytes" -gt 0 ] || die 'no GCC executable segment'
 echo "cpu=$cpu trials=$trials pipeline_resumes=8388608 echo_roundtrips=32768" >>"$d/result"
 for row in $rows; do
-    if [ "$row" = uring ] && [ "$ring" = unavailable ]; then continue; fi
     if [ "$row" != gcc ]; then
         "$d/profile" "$d/$row" >"$d/info"
         read -r total code rest <"$d/info"
         bytes=${code#code_bytes=}
     fi
     a=-
-    if [ "$row" != uring ]; then a=$(median_ns 8388608 <"$d/$row.pipeline"); fi
+    if [ "${row%%-*}" != uring ]; then a=$(median_ns 8388608 <"$d/$row.pipeline"); fi
     b=$(median_ns 32768 <"$d/$row.echo")
     echo "$row code_bytes=$bytes pipeline_median_ns/op=$a echo_median_ns/op=$b" >>"$d/result"
 done
