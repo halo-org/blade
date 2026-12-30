@@ -174,6 +174,12 @@
 #include "halftri.h"
 #include "trimarea.h"
 #include "skipstop.h"
+#include "deckalign.h"
+#include "deckruns.h"
+#include "cardblocks.h"
+#include "flipdeck.h"
+#include "gapjoins.h"
+#include "sightlines.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -2210,6 +2216,60 @@ static void skipstop_cases(void) {
           "three ties at eighteen steps");
 }
 
+static void deckalign_cases(void) {
+    check(deckalign_sample(1, 0, 1, 1) == UINT64_C(0x975497085150a10f),
+          "one card in place");
+    check(deckalign_sample(1, 23, 6, 4) == UINT64_C(0x9ad100ae60c279a4),
+          "shifts two and four tie with two matches");
+    check(deckalign_sample(1, 63, 32, 8) == UINT64_C(0x13f1797d3f4e989f),
+          "shift twenty-six has six matches");
+}
+
+static void deckruns_cases(void) {
+    check(deckruns_sample(1, 0, 1, 1) == UINT64_C(0x08a6160004e51d35),
+          "one collecting pass");
+    check(deckruns_sample(1, 23, 6, 4) == UINT64_C(0x8262820da198cc01),
+          "the first swap saves a pass and the third costs one");
+    check(deckruns_sample(1, 63, 32, 8) == UINT64_C(0x5b570d0146817673),
+          "no swap improves on twelve passes");
+}
+
+static void cardblocks_cases(void) {
+    check(cardblocks_sample(1, 0, 1, 1) == UINT64_C(0x000366000002e329),
+          "no multi-card block");
+    check(cardblocks_sample(1, 23, 6, 4) == UINT64_C(0x10346cd4b7b81874),
+          "three pairs, a block of four and the full deck");
+    check(cardblocks_sample(1, 63, 32, 8) == UINT64_C(0x5a958f26875f0aff),
+          "four consecutive blocks including a length of thirty-one");
+}
+
+static void flipdeck_cases(void) {
+    check(flipdeck_sample(1, 0, 1, 1) == UINT64_C(0x000366000002e329),
+          "one card needs no flip");
+    check(flipdeck_sample(1, 23, 6, 4) == UINT64_C(0x8787fc14c1606213),
+          "flip four, six and four cards");
+    check(flipdeck_sample(1, 63, 32, 8) == UINT64_C(0x8152ba5e9f320edd),
+          "forty-nine prefix reversals");
+}
+
+static void gapjoins_cases(void) {
+    check(gapjoins_sample(1, 0, 1, 1) == UINT64_C(0x08a6160004e51d35),
+          "one empty slot");
+    check(gapjoins_sample(1, 23, 6, 4) == UINT64_C(0x8e1bbcbe70f4416e),
+          "longest gap jumps from three to six");
+    check(gapjoins_sample(1, 63, 32, 8) == UINT64_C(0x80eb45f0b353d41b),
+          "gap lengths sum to 305");
+}
+
+static void sightlines_cases(void) {
+    check(sightlines_sample(1, 0, 1, 1) == UINT64_C(0x08a97b0004e7feab),
+          "no visible pair");
+    check(sightlines_sample(1, 23, 6, 4) == UINT64_C(0x7b647a363cd2ac43),
+          "seven visible pairs");
+    check(sightlines_sample(1, 63, 32, 8) == UINT64_C(0xd8f2e690bb66d535),
+          "forty-six visible pairs");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -2401,4 +2461,10 @@ void test_kernels(void) {
     halftri_cases();
     trimarea_cases();
     skipstop_cases();
+    deckalign_cases();
+    deckruns_cases();
+    cardblocks_cases();
+    flipdeck_cases();
+    gapjoins_cases();
+    sightlines_cases();
 }

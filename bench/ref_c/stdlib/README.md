@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 3,409 workloads in both Blade Dev and Release,
+The first command checks 3,505 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -265,6 +265,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [halftri](halftri.blade) | Incidence counts for triangles with half-integer area |
 | [trimarea](trimarea.blade) | Bounding box areas after dropping each point and ties for the minimum |
 | [skipstop](skipstop.blade) | Walking distance saved by omitting each interior stop on a route |
+| [deckalign](deckalign.blade) | Matches between ranks and positions after each rotation |
+| [deckruns](deckruns.blade) | Passes to collect cards in rank order after each adjacent swap |
+| [cardblocks](cardblocks.blade) | Contiguous blocks of consecutive ranks in any order |
+| [flipdeck](flipdeck.blade) | Prefix reversals to sort a deck by rank |
+| [gapjoins](gapjoins.blade) | Longest empty run as a deck determines which slots to vacate |
+| [sightlines](sightlines.blade) | Visible pairs of cards and the count seen from each position |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1385,6 +1391,49 @@ adds. C walks the route again without that stop. Blade checks each axis
 separately. Excursions outside the interval between neighboring stops
 cost twice the excess. Both also record the original length, the largest
 saving and the number of stops tied for that saving.
+
+The six deck suites use 64 seeds per row. Cards have distinct ranks
+starting at zero. Each new card trades places with a card among the
+last `reach` positions, including its own. C starts with a sorted deck.
+[Blade](deal.blade) builds the permutation one card at a time. Both
+include the resulting deck in the checksum before the following results.
+
+The alignment rows count matches between rank and position for each
+left rotation. C checks each position after each rotation. Blade counts
+how many cards need each shift to reach their own position. Both also
+record the most matches and the smallest shift that attains that count.
+
+The collection rows count left-to-right passes to pick up all cards in
+increasing rank order. C repeats the scans for the original deck and
+for each independent swap of neighboring cards. Blade counts descents
+in the positions of successive ranks. Only a swap of consecutive ranks
+can change the pass count. Both record each count and the minimum.
+
+The block rows count contiguous blocks whose ranks form a consecutive
+set. C tests for a single run of set bits in the rank mask. Blade tracks
+the smallest and largest ranks as the block grows. Since ranks are
+unique, their difference must be one less than the block length. Both
+record counts for lengths two through the deck size and their sum.
+
+The reversal rows place the largest remaining rank at the end of the
+unsorted prefix. C flips the card to the front and then to the end.
+Blade updates the position of each smaller rank under those reversals.
+Both record two prefix lengths per rank down to rank one and the total
+number of flips. Zero marks a skipped flip when the card was already at
+the front or both flips when it was already in place.
+
+The gap rows start with one occupied slot per rank and vacate slots in
+deck order. C rescans all slots after each removal. Blade stores the
+length of each empty run at its endpoints. A newly empty slot joins the
+runs on either side. Both record the longest run after each removal and
+the sum of those lengths.
+
+Two cards are visible to each other if every card between them ranks
+below both. C scans to the right for new record heights up to the first
+taller card. Blade maintains a decreasing stack of ranks. Each new card
+sees all the smaller cards it pops and the first taller card left on the
+stack, if any. Both record how many cards each position sees and the
+number of unordered visible pairs.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

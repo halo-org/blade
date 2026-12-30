@@ -270,6 +270,13 @@ if ! "$compiler" "$@" -std=c11 -pedantic -Wall -Wextra -Werror -O3 -ffunction-se
     "$src/bench_halftri.c" "$src/halftri.c" \
     "$src/bench_trimarea.c" "$src/trimarea.c" \
     "$src/bench_skipstop.c" "$src/skipstop.c" \
+    "$src/deal.c" \
+    "$src/bench_deckalign.c" "$src/deckalign.c" \
+    "$src/bench_deckruns.c" "$src/deckruns.c" \
+    "$src/bench_cardblocks.c" "$src/cardblocks.c" \
+    "$src/bench_flipdeck.c" "$src/flipdeck.c" \
+    "$src/bench_gapjoins.c" "$src/gapjoins.c" \
+    "$src/bench_sightlines.c" "$src/sightlines.c" \
     "$src/tests.c" -lcrypto -o "$d/gcc"; then
     die 'C reference build failed. Check the C compiler and the OpenSSL development headers and libcrypto.'
 fi
@@ -362,6 +369,7 @@ edges="$edges changebags firstbloom"
 edges="$edges peelpoints farwalk"
 edges="$edges midpairs halftri"
 edges="$edges trimarea skipstop"
+decks='deckalign deckruns cardblocks flipdeck gapjoins sightlines'
 
 build_suites() {
     target=$1; shift
@@ -372,7 +380,10 @@ build_suites() {
     for suite in $edges; do
         "$@" --std "$src/metrics.blade" "$src/$suite.blade" -o "$target/$suite"
     done
-    for suite in $suites access $edges; do
+    for suite in $decks; do
+        "$@" --std "$src/metrics.blade" "$src/deal.blade" "$src/$suite.blade" -o "$target/$suite"
+    done
+    for suite in $suites access $edges $decks; do
         "$bin/blade1" verify "$target/$suite"
         "$bin/blade_rel" verify "$target/$suite"
     done

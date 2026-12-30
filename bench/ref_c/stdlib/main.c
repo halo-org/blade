@@ -399,5 +399,11 @@ int main(void) {
     bench_halftri();
     bench_trimarea();
     bench_skipstop();
+    bench_deckalign();
+    bench_deckruns();
+    bench_cardblocks();
+    bench_flipdeck();
+    bench_gapjoins();
+    bench_sightlines();
     return fflush(stdout) != 0;
 }
