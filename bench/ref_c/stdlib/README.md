@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 2,449 workloads in both Blade Dev and Release,
+The first command checks 2,545 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -205,6 +205,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [boxblurs](boxblurs.blade) | Square averages clipped to image edges and a mask of bright pixels |
 | [quadloops](quadloops.blade) | Undirected four-cycles through each vertex, including cycles with chords |
 | [commonseq](commonseq.blade) | Longest common subsequence lengths as the first string grows |
+| [swappairs](swappairs.blade) | Strict inversions contributed by each key and the total number of adjacent swaps |
+| [spinloads](spinloads.blade) | Cyclic window sums, the first maximum and ties, including windows longer than a lap |
+| [editrows](editrows.blade) | Unit edit distances to a target string and its closest prefix |
+| [shoremap](shoremap.blade) | Coastline exposed to open water, excluding the shores of lakes |
+| [palparts](palparts.blade) | Fewest palindromes forming each prefix and the number of optimal partitions |
+| [ropejoins](ropejoins.blade) | Shortest pairs of ropes joined at each step and the total length processed |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -226,9 +232,9 @@ batch table and storage for 101 pairs off the stack. Each interval uses
 1,000,000,000,000 ns. The report restores 64-bit values before
 calculating ratios and medians.
 
-The report collects the last six batches in a separate function to
-keep the launch code within the verifier's per-function limit. It
-checks the rows in the same order as the C driver.
+The report collects the final batches in a helper to keep the launch
+code within the verifier's per-function limit. It checks the rows in
+the same order as the C driver.
 
 The columns ending in `_ns` give median nanoseconds. For byte workloads,
 `_Bps` gives bytes per second at those medians. For other workloads,
@@ -938,6 +944,42 @@ the entire second string. C stores the best length for every pair of
 prefixes. Blade updates one row from right to left. It uses the last
 match for each new byte to leave as much room as possible for earlier
 matches. Unlike a shared run, a subsequence can skip bytes.
+
+For each key, Blade counts earlier keys that are strictly greater.
+C uses a Fenwick tree to count keys at or below the new key and
+subtracts that count from the number of earlier keys. The sum of these
+inversion counts is the minimum number of adjacent swaps needed to
+sort the keys.
+
+Each load window starts at a different site on a ring. Blade repeats
+enough sites to sum each window as a contiguous slice. C subtracts the
+departing load and adds the arriving load. Both record all sums, the
+first start with the greatest sum and the number of starts that tie.
+
+An insertion, deletion or substitution costs one edit. For each prefix
+of the first string, both implementations record its edit distance to
+the second string. They also record the length and distance of the
+closest prefix of the second string, including the empty prefix. Ties
+go to the shortest prefix. Blade updates one row in place. C fills a
+table by columns.
+
+Water connects to the sea through horizontal and vertical neighbors.
+Blade expands a mask from the boundary and checks each side of each
+land cell. C searches from a border of water around the grid. Both
+record the land and sea masks, the number of lake cells and the length
+of coastline. Land edges on the grid boundary count as coastline.
+
+Each palindrome partition splits a prefix into nonempty palindromes.
+Blade compares candidate suffixes with reversed slices. C expands
+around letter and gap centers from left to right. Both record the
+fewest pieces and the number of partitions with that many pieces.
+
+Each rope join costs the sum of the two lengths. To minimize the total,
+both implementations repeatedly join the two shortest ropes. Blade
+sorts the original lengths and takes from the fronts of two queues.
+Joined lengths arrive in nondecreasing order, so the second queue
+needs no sorting. C maintains a min-heap. Both record each pair of
+lengths and the total cost.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

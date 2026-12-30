@@ -339,5 +339,11 @@ int main(void) {
     bench_boxblurs();
     bench_quadloops();
     bench_commonseq();
+    bench_swappairs();
+    bench_spinloads();
+    bench_editrows();
+    bench_shoremap();
+    bench_palparts();
+    bench_ropejoins();
     return fflush(stdout) != 0;
 }
