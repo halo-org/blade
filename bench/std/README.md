@@ -1802,3 +1802,39 @@ Independent Python references split trees at minima, replay reversals,
 step to the next permutation repeatedly, compose permutations and scan
 for the next required value. Both hashlib and libsodium check the digests.
 Neither is needed to run the benchmarks.
+
+## Parenthesis streams
+
+Each `zxparen-<operation>-<n>-<salt>` row processes 64 strings of even
+length `n`. The first six strings have only opens, only closes, alternating
+pairs or two equal runs. Both orders occur for the pairs and runs. The
+sample number, position and salt determine the remaining strings. Each
+sample contributes the SHA-512 digest of its result to the row checksum.
+Positions start at zero. Fields occupy one byte unless noted otherwise.
+
+- `zxparen_mates` stacks unmatched opens. Each close pairs with the most
+  recent pending open, if any. The result records the partner position
+  of every character, with `n` for an unmatched character.
+- `zxparen_repairs` balances the string with the fewest changes of
+  direction. It changes a close if no open is pending and changes an
+  open if half the output characters are already opens. Ties favor
+  keeping the original character at the first difference. The result
+  gives the number of changes followed by the repaired ASCII string.
+- `zxparen_rotations` combines prefix and suffix minima of the running
+  balance. For each left rotation from zero through `n - 1`, the result
+  gives the fewest opens to prepend and closes to append for balance.
+- `zxparen_selections` counts nonempty balanced subsequences of every
+  nonempty prefix. Distinct sets of selected positions count separately.
+  The program updates counts by unmatched depth in place and records
+  the depth-zero count as a little-endian 32-bit integer.
+- `zxparen_windows` records the longest balanced suffix length at each
+  position. A close can extend a preceding balanced region by matching
+  the open just before it. The last two bytes give the start and length
+  of the earliest longest balanced substring, or `n` and zero if none
+  exists.
+
+Independent Python checks search forward for mates, minimize edits over
+all feasible depths, cancel adjacent pairs in rotations and substrings,
+and count selections by their first matched pair. They also cover all
+1,024 strings of length ten. Python and libsodium check the digests and
+are not needed to run the benchmarks.
