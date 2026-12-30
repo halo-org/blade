@@ -485,6 +485,17 @@ def decimal_moves():
                 yield f'mov {reg},{value}', f'movabs {reg},{value:#x}'
 
 
+def unaligned_moves():
+    # Put a word and its complement four bits off the byte boundaries.
+    # Both span three bytes. A nonzero low nibble forces a borrow through
+    # both fields on negation, even when one word is all zeros.
+    for word in range(65536):
+        magnitude = (0x5b << 56) | (word << 36) | ((word ^ 0xffff) << 4) | 7
+        for value in (magnitude, -magnitude):
+            for reg in REGS:
+                yield f'mov {reg},{value:#x}', f'movabs {reg},{value}'
+
+
 def signed_words():
     # Vary every byte of a disp32 against a nonzero background. Pass that
     # same signed word through the immediate encoder in a different radix.
@@ -1152,6 +1163,30 @@ def word_gap_links():
                 yield 'ret', 'ret'
 
 
+def conditional_gap_links():
+    # Six-byte conditional branches put the backward signed-word edge
+    # six bytes before the forward one. Cross the same boundaries with
+    # RIP-relative addresses and interleaved branches in separate bands.
+    gaps = (32762, 32763, 32767, 32768, 65530, 65531, 65535, 65536)
+    for band, gap in enumerate(gaps):
+        yield f'jle end_{band}', f'jle end_{band}'
+        pad = '"' + 'c' * gap + '"'
+        yield f':body_{band} {pad}', f'body_{band}: .fill {gap},1,99'
+        jump = f'jg body_{band}'
+        yield f':end_{band} {jump}', f'end_{band}: {jump}'
+        for i, reg in enumerate(REGS):
+            for j, dst in enumerate(REGS):
+                n = band * 256 + i * 16 + j
+                body = f'body_{band ^ 2}'
+                tail = f'end_{band ^ 4}'
+                yield f':cell_{n} lea {reg},{body}', f'cell_{n}: lea {reg},[rip+{body}]'
+                yield f'lea {dst},{tail}', f'lea {dst},[rip+{tail}]'
+                less = f'jl cell_{n ^ 0x52a}'
+                above = f'jae cell_{n ^ 0x331}'
+                yield less, less
+                yield above, above
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -1346,6 +1381,9 @@ def outside_seed():
                 yield f'cmovae {reg},{mem}'
                 yield f'sets byte ptr {mem}'
                 yield f'popcnt {narrow},{mem}'
+                yield f'cmova {reg},{mem}'
+                yield f'setae byte ptr {mem}'
+                yield f'lzcnt {reg},{mem}'
 
 
 def rejected(asm):
@@ -1433,7 +1471,10 @@ def rejected(asm):
                  f'popcnt {reg},word ptr [{reg}+128]', f'popcnt r9d,[rip+{reg}*4]',
                  f'cmovae {reg},word ptr [{reg}+127]', f'cmovae [{reg}-129],r10',
                  f'sets qword ptr [{reg}+128]', f'sets byte ptr [{reg}+rsp*8]',
-                 f'popcnt r8d,word ptr [{reg}-128]', f'popcnt r8d,[rip+{reg}*8]']
+                 f'popcnt r8d,word ptr [{reg}-128]', f'popcnt r8d,[rip+{reg}*8]',
+                 f'cmova {reg},word ptr [{reg}-128]', f'cmova [{reg}+128],r9',
+                 f'setae dword ptr [{reg}+127]', f'setae byte ptr [{reg}+rsp*4]',
+                 f'lzcnt {reg},dword ptr [{reg}-129]', f'lzcnt r10,[rip+{reg}*2]']
         for value in (-2**31 - 1, 2**31):
             cases.extend([f'mov r9,[{reg}{value:+}]', f'mov [{reg}{value:+}],r9'])
             cases.extend(f'{op} {reg},{value}' for op in (*ALU, 'test'))
@@ -1510,6 +1551,8 @@ def differential(asm):
     assert swapped == 2097152, swapped
     decimal = cross_independent(asm, decimal_moves())
     assert decimal == 2097152, decimal
+    unaligned = cross_independent(asm, unaligned_moves())
+    assert unaligned == 2097152, unaligned
     words = cross_independent(asm, signed_words())
     assert words == 49152, words
     immediates = cross_independent(asm, immediate_bytes())
@@ -1570,18 +1613,20 @@ def differential(asm):
     assert jumps == 7168, jumps
     wide_gaps = cross_check(asm, word_gap_links())
     assert wide_gaps == 10264, wide_gaps
+    conditional = cross_check(asm, conditional_gap_links())
+    assert conditional == 8216, conditional
     relative = fixups + chains + nested + strided + shifts + arithmetic
     relative += variable + products + quotients + links + comparisons + widths
     relative += directions + constants + stacks + payloads + accesses + boundaries
     relative += aliases + extensions + neighbors + padded + backward + gaps + calls + jumps
-    relative += wide_gaps
+    relative += wide_gaps + conditional
     unsupported, malformed = rejected(asm)
-    assert (unsupported, malformed) == (68304, 1211)
+    assert (unsupported, malformed) == (71184, 1253)
     total = len(batch) + 6 + extra + edges + disp8 + sib
     total += alu + extreme + carries + interior + seams + signs + ends + adjacent
     total += alternating + mirrored + nibbles + rotated + gray
     total += lanes + wide + high + split + separated + complements + borrows
-    total += swapped + decimal + words + immediates + widened
+    total += swapped + decimal + unaligned + words + immediates + widened
     print(f'GNU as: exact seed match, {total} instructions, '
           f'{relative} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
