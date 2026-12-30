@@ -1538,6 +1538,39 @@ def resource_limit_forms():
                 yield from marked_forms(module(start + '(stack 32) FOCUS ' + tail), heaps)
 
 
+def layout_header_forms():
+    # LAYOUT ends after its alignment. Resume at an invariant or the
+    # first field, whose offset belongs to the field, not the header.
+    # A completed alias can contain its own array extents.
+    records = ('(struct Pair FOCUS (a T 0) (b T 8))',
+               '(struct Flag FOCUS (inv ok) (bit u8 0))',
+               '(struct Page (open-record) FOCUS (ct T 0))',
+               '(struct View (open-record) FOCUS (inv ready live) (op T 0))')
+    leaves = tuple(f'(layout {size} {align}~)' for size in ('32', '0x80')
+                   for align in ('1', '2', '4', '0x8'))
+    for ty in nested_forms('(ref io.Cell)', ('(array FOCUS 6)', '(mut-slice FOCUS)')):
+        for outer in (ty, f'(slice {ty})'):
+            for record in records:
+                yield from marked_forms(module(f'(type T {outer}) {record}'), leaves)
+
+
+def step_limit_forms():
+    # The closing parenthesis after the step count ends STEPS, not
+    # BOUNDS. Test with and without the preceding heap limit
+    # and vary the continuation after the consecutive closes.
+    signatures = ('(fn fetch () TYPE FOCUS value)',
+                  '(fn run ((x T)) TYPE (ct) FOCUS (spec (ensures ok)) x)',
+                  '(fn save ((v T)) TYPE (uses (read v)) FOCUS (proof (by done)) n)',
+                  '(fn make (generic T) () TYPE (stack-fuel 3) FOCUS (return n))')
+    limits = ('(stack 32)', '(stack 0x80)', '(stack 64) (heap 0)', '(stack 4) (heap 0x40)')
+    leaves = tuple(f'(steps {size}~)' for size in ('0', '1', '0xff', '4096'))
+    for ty in nested_forms('(ref io.Item)', ('(slice FOCUS)', '(array FOCUS 3)')):
+        for signature in signatures:
+            site = module(signature.replace('TYPE', ty))
+            for prefix in limits:
+                yield from marked_forms(site.replace('FOCUS', f'(bounds {prefix} FOCUS)'), leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1561,7 +1594,8 @@ def recovery_boundaries(cli, grammars):
                                      indexed_field_forms(), guard_result_forms(),
                                      array_extent_forms(), attribute_forms(),
                                      slice_element_forms(), budget_forms(),
-                                     resource_limit_forms()):
+                                     resource_limit_forms(), layout_header_forms(),
+                                     step_limit_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1618,7 +1652,7 @@ def recovery_boundaries(cli, grammars):
                         + 256 + 384 + 256 + 320 + 640 + 512 + 512
                         + 512 + 560 + 512 + 512 + 512 + 512 + 512 + 512
                         + 512 + 576 + 512 + 512 + 512 + 512 + 512 + 512
-                        + 512 + 512 + 1024)
+                        + 512 + 512 + 1024 + 512 + 512)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
