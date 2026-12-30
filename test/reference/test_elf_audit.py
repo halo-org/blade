@@ -1187,6 +1187,43 @@ def load_windows(tmp, sources, compiler, mode):
     del image[n:]
     image[:64] = original[:64]
 
+    # BSS has an empty file range exactly at EOF, even at a nonzero
+    # offset within its page. Its virtual extent still occupies a page.
+    base, = struct.unpack_from('<Q', image, 80)
+    size, = struct.unpack_from('<Q', image, 104)
+    after = (base+size+4095) & ~4095
+    assert base >= 4096 and base % 4096 == 0
+    page = (ph+3*56+4096) & ~4095
+    for cut in (0, 1, 7, 8, 63, 64, 119, 120, 2047, 2048, 4094, 4095):
+        image.extend(bytes(page+cut-n))
+        struct.pack_into('<Q', image, 32, ph)
+        struct.pack_into('<H', image, 56, 3)
+        for code, low, high in permutations((ph, ph+56, ph+112)):
+            image[code:code+56] = original[64:120]
+            regions = [(low, base-4096+cut), (high, after+cut)]
+            for header, addr in regions:
+                struct.pack_into('<II6Q', image, header, 1, 6, len(image), addr, addr,
+                                 0, 4096-cut, 4096)
+            refuse(native)
+            tail = image.pop()
+            refuse(elf)
+            image.append(tail)
+            for header, addr in regions:
+                for pos, fmt, value in ((24, '<Q', addr), (header+4, '<I', 5),
+                                        (header+40, '<Q', 0), (header+32, '<Q', 1)):
+                    saved, = struct.unpack_from(fmt, image, pos)
+                    struct.pack_into(fmt, image, pos, value)
+                    refuse(elf)
+                    struct.pack_into(fmt, image, pos, saved)
+            struct.pack_into('<Q', image, low+40, 4097-cut)
+            refuse(elf)
+            struct.pack_into('<Q', image, low+40, 4096-cut)
+            for addr in (after-4096+cut, base-4096+cut):
+                struct.pack_into('<Q', image, high+16, addr)
+                refuse(elf)
+        del image[n:]
+    image[:64] = original[:64]
+
     # Preserve the sum of the two signed displacements, moving the call
     # and jump targets in opposite directions by up to one stub length.
     call, = struct.unpack_from('<i', image, 128)
@@ -1297,7 +1334,7 @@ def independent_controls(tmp):
             result = pool.submit(layout_boundaries, directory, sources, BUILD/'compiler'/compiler, mode)
             checks.append((result, per_layout))
         windows = list(product(subjects, profiles + [('blade_rel', '--internal-release')]))
-        per_window = 120*4 + 11*12*4 + 56*2*7 + 57*2*11 + 64*2*9 + 28*2 + 65 + 12*31
+        per_window = 120*4 + 11*12*4 + 56*2*7 + 57*2*11 + 64*2*9 + 12*6*13 + 28*2 + 65 + 12*31
         for i, (sources, (compiler, mode)) in enumerate(windows):
             directory = tmp/f'windows-{i}'
             directory.mkdir()

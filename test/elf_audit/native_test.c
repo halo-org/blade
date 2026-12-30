@@ -1421,6 +1421,76 @@ static void adjacent_loads(const char *path) {
     control(NULL);
 }
 
+/* Two BSS loads may share the empty file range at EOF. Their virtual
+   pages must still be distinct, including when neither owns a file byte.
+   Place one on either side of RX in every program header order. */
+static unsigned bss_rejected;
+static void bss_pages(const char *path) {
+    static const unsigned cuts[] = {0,1,7,8,2047,2048,4094,4095};
+    size_t n = image.length, ph = (n+7)&~(size_t)7;
+    size_t page = (ph+3*56+4096)&~(size_t)4095;
+    uint64_t base = le(file+80,8), end = base+le(file+104,8);
+    uint64_t next = (end+4095)&~UINT64_C(4095);
+    uint8_t original[64];
+    check(page+4095 <= MAX_FILE && !(base&4095) && base >= 4096,path);
+    memcpy(original,file,sizeof original);
+    memset(file+n,0,page+4095-n);
+    put_field(32,ph,8);
+    put_field(56,3,2);
+    unsigned before = bss_rejected;
+    for (unsigned code = 0; code < 3; ++code)
+    for (unsigned swap = 0; swap < 2; ++swap)
+    for (unsigned i = 0; i < sizeof cuts/sizeof *cuts; ++i) {
+        size_t cut = cuts[i], length = page+cut;
+        size_t data[] = {ph+56*((code+1+swap)%3),ph+56*((code+2-swap)%3)};
+        uint64_t addr[] = {base-4096+cut,next+cut};
+        memcpy(file+ph+56*code,file+64,56);
+        for (unsigned j = 0; j < 2; ++j) {
+            size_t h = data[j];
+            load_header(h,length,length,0);
+            put_field(h+4,6,4);
+            put_field(h+16,addr[j],8);
+            put_field(h+24,addr[j],8);
+            put_field(h+40,4096-cut,8);
+            put_field(h+48,4096,8);
+        }
+        Native out;
+        check(parse(&image,file,length) && image.count == 1,path);
+        check(segment(&image,base) && segment(&image,end-1),path);
+        check(!segment(&image,addr[0]) && !segment(&image,addr[1]),path);
+        check(!audit_native(&image,&out) && !out.pc,path);
+        check(!parse(&image,file,length-1),path); /* empty range beyond EOF */
+        for (unsigned j = 0; j < 2; ++j) {
+            size_t h = data[j];
+            put_field(24,addr[j],8);
+            check(!parse(&image,file,length),path);
+            put_field(24,le(original+24,8),8);
+            put_field(h+4,5,4);
+            check(!parse(&image,file,length),path);
+            put_field(h+4,6,4);
+            put_field(h+40,0,8);
+            check(!parse(&image,file,length),path);
+            put_field(h+40,4096-cut,8);
+            put_field(h+32,1,8);
+            check(!parse(&image,file,length),path);
+            put_field(h+32,0,8);
+        }
+        put_field(data[0]+40,4097-cut,8); /* into first RX page */
+        check(!parse(&image,file,length),path);
+        put_field(data[0]+40,4096-cut,8);
+        put_field(data[1]+16,addr[1]-4096,8); /* last RX page */
+        check(!parse(&image,file,length),path);
+        put_field(data[1]+16,addr[0],8); /* other BSS page */
+        check(!parse(&image,file,length),path);
+        bss_rejected += 13;
+    }
+    check(bss_rejected-before == 6*13*(sizeof cuts/sizeof *cuts),path);
+    rejected += bss_rejected-before;
+    memcpy(file,original,sizeof original);
+    check(parse(&image,file,n),path);
+    control(NULL);
+}
+
 int main(int argc, char **argv) {
     check(argc >= 44,"expected directory or -, compilers, examples, CT cases and benchmarks");
     if (strcmp(argv[1],"-")) directory = argv[1];
@@ -1446,6 +1516,7 @@ int main(int argc, char **argv) {
         split_loads(argv[i]);
         high_page(argv[i]);
         adjacent_loads(argv[i]);
+        bss_pages(argv[i]);
         profile_contracts(argv[i],table,&out,i <= 3);
         if (i == 2) compiler(table);
         if (i == 4) compact(table,out.peak);
@@ -1479,7 +1550,9 @@ int main(int argc, char **argv) {
     check(rel_pairs == 56*images && section_tails == 65*images,"relative and section fields");
     check(section_starts == 48*images,"startup sections");
     check(adjacent_rejected == 29*2*11*images,"adjacent load coverage");
-    check(rejected >= 285000,"native rejection total");
+    check(bss_rejected == 8*6*13*images,"BSS page coverage");
+    check(rejected >= 350000,"native rejection total");
+    printf("bss_rejected=%u%c",bss_rejected,10);
     printf("adjacent_rejected=%u%c",adjacent_rejected,10);
     printf("high_page_rejected=%u%c",high_rejected,10);
     printf("split_loads=%u startup_sections=%u%c",split_rejected,section_starts,10);
