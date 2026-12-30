@@ -150,7 +150,8 @@
     (low-pair u32)
     (bias u64)
     (second-bias u64)
-    (params-map (array u64 66))
+    (params-map (array u32 66))
+    (incoming (array u8 66))
     (pc (array u64 66))
     (epilogues (array u32 64))
     (label (array u64 512))
@@ -411,17 +412,41 @@
     (set! (at a.label j) (^ branch 1))
     true)
 
+  (fn rotate-scan ((a (ref AState)) (target u64) (span u64)) bool
+    (uses (write a))
+    (bounds (stack 104) (steps 1024))
+    (spec
+      (ensures (implies result (== (old span) 20))))
+
+    (when (!= span 20) (return false))
+    (let w (view-as u32 (window a.out.data target span)))
+    (let update (at w 4))
+    (let cursor (& update 31))
+    (when
+      (or
+        (>= (- cursor 8) 23)
+        (!= (& update 0xbfc003ff) (+ 0x11000000 (* cursor 33)))
+        (!= (at w 0) (+ 0xf86049e0 (<< cursor 16)))
+        (!= (& (at w 1) 0xffc003ff) 0xf94001e1)
+        (!= (at w 2) 0xeb01001f))
+      (return false))
+    (set! (at w 3) (at w 0))
+    (set! (at w 0) (at w 1))
+    (set! (at w 1) 0x14000002)
+    (set! (at w 2) update)
+    (set! (at w 4) 0xeb01001f)
+    true)
+
   (fn control-op ((a (ref AState)) (wasm-op u64) (branch u64)) unit
     (uses (write a))
-    (bounds (stack 272) (steps 285696))
+    (bounds (stack 264) (steps 285696))
 
     (let here a.out.used)
-    (let close (< wasm-op WOp.Branch))
-    (let row (- a.depth (+ 1 (select-word close 0 a.arg))))
+    (let row (- a.depth (+ 1 (select-word (< wasm-op WOp.Branch) 0 a.arg))))
     (let target (at a.label row))
     (let code (>> target 32))
-    (let (mut site) (& target 0xffffffff))
-    (when close
+    (let (mut site) (u32 target))
+    (when (< wasm-op WOp.Branch)
       (if (== wasm-op WOp.Else)
         (body
           (set! (at a.label row) (+ here 0x1400000000000000))
@@ -444,27 +469,35 @@
         (patch a.out site (+ code (select-word conditional (<< dist 5) dist)) 4))
       (return unit))
     (when (== wasm-op WOp.Branch)
+      (let inner (+ row 1))
       (when (>= code 0x6b00001f)
         (when (> (- here site) 1048576) (return (fail-op a)))
         (patch a.out site (+ 0x14000000 (delta here site)) 4)
         (put-word a code)
-        (put-word a (+ (at a.label (+ row 1)) (<< (& (delta site here) 524287) 5)))
+        (put-word a (+ (at a.label inner) (<< (& (delta site here) 524287) 5)))
         (set! (at a.label row) 0)
-        (set! (at a.label (+ row 1)) 0)
+        (set! (at a.label inner) 0)
         (return unit))
       (when (== code 0x01000000)
         (set! (at a.label row) (+ 0x0100000000000000 here))
         (return (put-word a site)))
       (when (and (== a.arg 1) (< (- here target) 1048576))
-        (let guard (at a.label (+ row 1)))
-        (let guard-code (>> guard 32))
+        (let guard (at a.label inner))
+        (set! branch (>> guard 32))
         (when
-          (and (== target (& guard 0xffffffff)) (< (- guard-code 0x34000000) 0x2000000))
+          (and
+            (not a.checked)
+            (not a.out.error)
+            (== (+ target 12) (u32 guard))
+            (== (>> branch 24) 0x54)
+            (== (& (ir-word a) 65535) 0x0b0b)
+            (rotate-scan a target (- here target)))
+          (set! (at a.label inner) 0)
+          (return (put-word a (+ 0xffffa0 (^ branch 1)))))
+        (when (and (== target (u32 guard)) (< (- branch 0x34000000) 0x2000000))
           (return
             (put-word a
-              (+
-                (^ guard-code 0x1000000)
-                (<< (& (delta (+ target 4) here) 524287) 5))))))
+              (+ (^ branch 0x1000000) (<< (& (delta (+ target 4) here) 524287) 5))))))
       (return (emit-branch a 0x14000000 target)))
     (when (== target 0)
       (set! (at a.label row) (+ here (<< branch 32)))
@@ -626,31 +659,32 @@
         (return (put-block a.out "34000082 38001401 71000442 54ffffc1")))
       (set! a.copies (+ a.copies 1)))
     (let signature (at a.params-map id))
-    (let n (u64 (& signature 255)))
+    (let n (u64 (u8 signature)))
     (let live (- a.top n))
     (let first-arg (at a.values live))
-    (let (mut dest) live)
-    (when (and (>= signature 512) (> live 10)) (return (fail-op a)))
     (when (== (>> signature 8) 1)
       (if
         (and (== live 1) (< (- (at a.values 0) 4) 27) (== (at a.ir a.cur) WOp.Store32))
         (body
-          (set! dest 0)
           (set! (at a.values 1) 0))
         (body
-          (set! dest (result-register a live)))))
+          (let _ (result-register a live)))))
     (let spill (spill-prefix a live false))
     (when (!= (len a.space) 0) (stack-edge a id (select-word spill (* 16 live) 0)))
     (for i 0 n
       (invariant (<= i n))
-      (to-register a i (select-word (== i 0) first-arg (at a.values (+ live i)))))
+      (let k (select-word (< live (at a.incoming id)) (- n (+ i 1)) i))
+      (to-register a
+        (+ k (at a.incoming id))
+        (select-word (== k 0) first-arg (at a.values (+ live k)))))
 
     (emit-branch a 0x94000000 (at a.pc id))
     (when (>= signature 512)
+      (when (> live 10) (return (fail-op a)))
       (to-register a (+ live 1) 1)
       (set! (at a.values (+ live 1)) (+ live 1))
       (set! (at a.values live) live))
-    (when (>= signature 256) (to-register a dest 0))
+    (when (>= signature 256) (to-register a (at a.values live) 0))
     (let _ (spill-prefix a live true))
     (set! a.top (+ live (>> signature 8))))
 
@@ -1170,7 +1204,7 @@
 
     (set! a.leaf true)
     (set! a.saved 0)
-    (let (mut short-stack) true)
+    (let (mut short-stack) (not a.calls-entry))
     (set! a.top 0)
     (let (mut loops) 0)
     (while (and (< a.cur a.limit) (not a.failed))
@@ -1229,10 +1263,10 @@
       (set! (at a.homes clear) 0))
 
     (set! (at a.saves 0) 30)
-    (when (and short-stack (not a.leaf) (not a.calls-entry))
-      (set! a.leaf true)
+    (when (not a.leaf)
       (when (!= a.mask 0xffffffff) (set! a.mask 0))
-      (set! (at a.choices 0) 0))
+      (set! (at a.choices 0) 0)
+      (set! a.leaf short-stack))
     (let free
       (select-word a.leaf
         (select-word
@@ -1241,7 +1275,7 @@
         (select-word
           (and (== a.entry a.caller) (not a.calls-entry))
           (+ 2 (u64 (== a.second-bias 0))) 0)))
-    (when (or (not a.leaf) (== a.mask 0xffffffff)) (set! a.mask 0))
+    (when (== a.mask 0xffffffff) (set! a.mask 0))
     (for r 0 18
       (invariant (<= r 18))
       (let (mut best) 0)
@@ -1337,25 +1371,29 @@
     (uses (write a))
     (bounds (stack 272) (steps 1048576))
 
+    (let (mut incoming)
+      (select-word (or a.calls-entry (== a.caller a.entry) (< params-n 2)) 0 8))
     (for i 0 params-n
       (invariant (<= i params-n))
+      (when (!= (at a.homes i) (+ 8 i)) (set! incoming 0))
       (when (and (== a.caller a.entry) (!= (& a.align-mask (u8 (<< 1 i))) 0))
         (put-word a 0x5280006c)
         (put-word a (+ 0x0a0c000c (<< i 5)))
         (put-block a.out "3400004c d4200020")))
 
+    (set! (at a.incoming a.caller) incoming)
     (set! a.pair (>= (at a.params-map a.caller) 512))
     (when (== a.saved 1)
       (set! (at a.saves 1) 29)
       (set! a.saved 2))
     (set! a.slot-base (+ 0xb90003e0 (<< a.saved 11)))
-    (let (mut frame) 0)
+    (set! a.frame 0)
     (for slot 0 count
       (invariant (<= slot count))
       (when (and (== (at a.homes slot) 0) (!= (at a.scores slot) 0))
-        (set! frame (+ slot 1))))
+        (set! a.frame (+ slot 1))))
 
-    (set! a.frame (* 16 (/ (+ (* 2 a.saved) frame 3) 4)))
+    (set! a.frame (* 16 (/ (+ (* 2 a.saved) a.frame 3) 4)))
     (when (!= (len a.space) 0)
       (set! (at a.space (+ 4096 a.caller)) a.frame)
       (set! (at a.space (+ 4160 a.caller)) a.frame))
@@ -1369,7 +1407,7 @@
           (body
             (put-word a (+ a.slot-base (<< i 10) (select-word param i 31))))
           (body
-            (to-register a home (select-word param i A64Imm))))))
+            (to-register a home (select-word param (+ incoming i) A64Imm))))))
 
     (when (!= a.mask 0) (to-register a 13 (+ A64Imm a.mask)))
     (for i 0 2
@@ -1560,7 +1598,7 @@
 
     (set! a.limit (- (+ (leb32 a false) a.cur) 1))
     (set! a.caller id)
-    (set! a.arg (& (at a.params-map id) 255))
+    (set! a.arg (u8 (at a.params-map id)))
     (when (!= (pick-byte a) 0)
       (set! a.arg (+ a.arg (pick-byte a)))
       (let _ (pick-byte a))))
@@ -1638,7 +1676,7 @@
     (when a.failed (return unit))
     (set! a.low-pair 0)
     (set! a.split-ready false)
-    (begin-frame a (& (at a.params-map id) 255) count)
+    (begin-frame a (u8 (at a.params-map id)) count)
     (set! a.base-reg 0)
     (set! a.top 0)
     (set! a.branch 0)
@@ -1902,7 +1940,7 @@
 
   (fn emit-linear ((ir (slice u8)) (o (ref Buffer)) (abi (ref Entry))) bool
     (uses (read ir abi) (write o))
-    (bounds (stack 10880) (steps 36028797018963968))
+    (bounds (stack 10688) (steps 36028797018963968))
 
     (let (mut state) (type AState))
     (let a (ref state))
@@ -1941,7 +1979,7 @@
 
       (set! a.scratch-limit 4)
       (let code (view-as u32 (window o.data entry (- o.used entry))))
-      (let words (u64 (len code)))
+      (let words (len code))
       (for ins 0 words
         (invariant (<= ins words))
         (let word (at code ins))
@@ -2121,7 +2159,7 @@
 
   (fn wasm-heights ((ir (slice u8)) (space (mut-slice u64))) bool
     (uses (read ir) (write space))
-    (bounds (stack 10232) (steps 36028797018963968))
+    (bounds (stack 10040) (steps 36028797018963968))
 
     (let (mut state) (type AState))
     (let a (ref state))
@@ -2154,7 +2192,7 @@
           (on (== wasm-op WOp.Call)
             (body
               (let signature (at a.params-map a.arg))
-              (set! a.top (- a.top (& signature 255)))
+              (set! a.top (- a.top (u8 signature)))
               (stack-edge a a.arg (* 4 a.top))
               (set! a.top (+ a.top (>> signature 8)))))
           (body
@@ -2258,8 +2296,7 @@
         (ref ir)
         (select-word elaborated WMode.Checked WMode.Arm)))
     (when (!= code 0) (return code))
-    (when (not (emit-linear (window ir.data 0 ir.used) o abi)) (return 7))
-    0)
+    (select-word (emit-linear (window ir.data 0 ir.used) o abi) 0 7))
 
   (fn effect-image
     ((src (slice u8))
@@ -2274,35 +2311,35 @@
       (ensures (implies (== result 0) (and (not o.error) (<= o.used (len o.data))))))
 
     (let space (view-as u64 (window work 1841152 33792)))
-    (let total (u64 (len space)))
+    (let total (len space))
     (for j 0 total
       (invariant (<= j total))
       (set! (at space j) 0))
 
     (let (mut code) 0)
-    (when wasm
-      (set! code (wasm-checked src nodes (window work 0 792576) o WMode.Checked))
-      (when (!= code 0) (return code))
-      (when (not (wasm-heights (window o.data 0 o.used) space))
-        (diag-header StackError "unsupported checked Wasm stack operation")
-        (return StackError))
-      (return (target-limits src nodes space)))
-    (when
-      (or
-        (!= (at nodes 2 end) 4)
-        (not (equal-bytes (a64-name src (ref (at nodes 3))) "run")))
-      (diag-header 7 "ARM64 effect modules must export only run")
-      (return 7))
-    (let (mut abi) (type Entry))
-    (set! abi.space space)
-    (when (!= (scan-entry src nodes (ref abi)) 1)
-      (diag-header 7 "unsupported ARM64 run signature or Linux option")
-      (return 7))
-    (arm-header work o)
-    (set! code (arm-linear src nodes work o (ref abi) true))
-    (when (== code 7)
-      (diag-header 7
-        "ARM64 effect lowering failed: unsupported ABI or register pressure"))
+    (if wasm
+      (body
+        (set! code (wasm-checked src nodes (window work 0 792576) o WMode.Checked))
+        (when (and (== code 0) (not (wasm-heights (window o.data 0 o.used) space)))
+          (diag-header StackError "unsupported checked Wasm stack operation")
+          (return StackError)))
+      (body
+        (when
+          (or
+            (!= (at nodes 2 end) 4)
+            (not (equal-bytes (a64-name src (ref (at nodes 3))) "run")))
+          (diag-header 7 "ARM64 effect modules must export only run")
+          (return 7))
+        (let (mut abi) (type Entry))
+        (set! abi.space space)
+        (when (!= (scan-entry src nodes (ref abi)) 1)
+          (diag-header 7 "unsupported ARM64 run signature or Linux option")
+          (return 7))
+        (arm-header work o)
+        (set! code (arm-linear src nodes work o (ref abi) true))
+        (when (== code 7)
+          (diag-header 7
+            "ARM64 effect lowering failed: unsupported ABI or register pressure"))))
     (when (!= code 0) (return code))
     (target-limits src nodes space))
 
@@ -2337,10 +2374,9 @@
             "generic declarations and instances are not supported on the ARM64 backend\nunsupported generic form"))))
 
     (arm-header scratch o)
-    (let exports (at nodes 2 end))
     (when
       (and
-        (== exports 4)
+        (== (at nodes 2 end) 4)
         (== (at nodes 4 end) 5)
         (equal-bytes (a64-name src (ref (at nodes 3))) "run"))
       (let (mut abi) (type Entry))
@@ -2361,7 +2397,7 @@
             (== (arm-linear src tree arena o (ref abi) false) 0))
           (arm-error src tree 1
             "ARM64 linear Core lowering failed\nunsupported operation, register pressure, or branch displacement"))))
-    (when (or (!= exports 3) (!= (at nodes 3 end) 4))
+    (when (or (!= (at nodes 2 end) 3) (!= (at nodes 3 end) 4))
       (return
         (arm-error src tree 2
           "ARM64 module must export 'run' (with empty imports) or use empty '(export)'/'(import)' with '(arm64 ...)'\nunexpected export or import list")))
@@ -2404,8 +2440,9 @@
       (le o bits 4)
       (set! cursor (at nodes cursor end)))
 
-    (for j (+ cursor (u64 (!= width 0))) node-count
-      (invariant (<= j node-count))
+    (let first (u64 (+ cursor (u64 (!= width 0)))))
+    (for j first node-count
+      (invariant (<= j node-count) (>= j first))
       (let item (ref (at nodes j)))
       (when (!= item.kind Tok.Integer)
         (return
