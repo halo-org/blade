@@ -40,7 +40,7 @@ freestanding [unikernel](examples/unikernel).
 ## Read a Blade program
 
 Each file defines one module. The word counter exports `app` and imports
-[Host](src/std/system/host.blade). The declaration `(uses Console)` requests
+[Host](std/system/host.blade). The declaration `(uses Console)` requests
 console access. `--std=LinuxHost` supplies `main` and connects the
 console to Linux. The [host tests](test/runner/host.blade) connect it to
 memory buffers instead to simulate short reads and failed writes.
@@ -123,7 +123,7 @@ emit no runtime code.
 
 ### Buffer a stream
 
-[Buffered](src/std/io/buffered.blade) moves bytes without allocating or
+[Buffered](std/io/buffered.blade) moves bytes without allocating or
 calling the host. A cursor records the capacity, not the storage. Supply a
 buffer of 1 to 4096 bytes. Pass the same buffer on each call and use
 `mut-ref` to advance the cursor.
@@ -196,7 +196,7 @@ the other cases already cover the enum.
 Bind fields in declaration order. Skip a field with `_` or use `mut` to
 change a local copy. Patterns can nest. The compiler evaluates the source
 once. To allow direct access from another module, put `(open-record)` after
-the struct name as in [FramePlan](src/std/encoding/frames.blade).
+the struct name as in [FramePlan](std/encoding/frames.blade).
 
 ### Pass a function at compile time
 
@@ -212,7 +212,7 @@ to compare two pairs of timestamps.
 
 The [status tests](test/runner/status_app.blade) check that writing out the
 comparisons produces an identical executable. You can also pass local or
-anonymous functions to generic operations. Here [Seq](src/std/collections/seq.blade)
+anonymous functions to generic operations. Here [Seq](std/collections/seq.blade)
 searches and sorts the rows from the earlier example. The compiler infers
 that `r`, `a` and `b` are rows. The first function captures `target`.
 
@@ -356,7 +356,7 @@ the return value to zero or one. It says nothing about the printed counts.
   exits 6 for unproved exported contracts or struct invariants. Private
   clauses can remain unproved.
 
-The [proof kernel](src/kernel.blade) checks evidence for the conditions the
+The [proof kernel](compiler/verification/kernel.blade) checks evidence for the conditions the
 compiler generates. A proof hint alone does not prove a contract. The
 standard library uses `trust` to declare assumptions about Linux system calls.
 
@@ -416,7 +416,7 @@ build/blade_rel fmt examples/wc.blade
 build/blade_rel check --std examples/wc.blade
 ```
 
-`--std` resolves missing imports from the [catalog](src/std/catalog).
+`--std` resolves missing imports from the [catalog](std/catalog).
 `--std-dir DIR` uses the catalog and relative paths under `DIR`.
 
 A manifest selects files by build mode, target and flags. For example,
@@ -442,7 +442,7 @@ build/blade_rel inspect --describe App.app --std examples/wc.blade
 build/blade_rel inspect --callers App.count --std examples/wc.blade
 build/blade_rel inspect --effects App.app --std examples/wc.blade
 build/blade_rel inspect --affected App.count --std=LinuxHost examples/wc.blade
-build/blade_rel inspect --why-unproved App.app --std-dir src/std examples/wc.blade
+build/blade_rel inspect --why-unproved App.app --std-dir std examples/wc.blade
 build/blade_rel inspect --why-slow App.app --std=LinuxHost examples/wc.blade
 ```
 
@@ -522,7 +522,7 @@ each successfully built mutant with your permissions. This example uses
 the meter client as a test.
 
 ```sh
-build/blade_rel build --std src/lex.blade src/parse.blade src/mutate.blade test/mutation/project.blade -o build/blade-mutate
+build/blade_rel build --std compiler/syntax/lex.blade compiler/syntax/parse.blade compiler/diagnostics/mutate.blade test/mutation/project.blade -o build/blade-mutate
 build/blade-mutate build/blade_rel examples/meter/meter.blade examples/meter/main.blade
 ```
 
@@ -552,7 +552,7 @@ Finding no such sequence does not prove equivalence.
 
 The [bit set example](test/property/model.blade) checks each operation and
 its effect on state against a model. On a mismatch,
-[check-model](src/std/testing/property.blade) removes actions and simplifies
+[check-model](std/testing/property.blade) removes actions and simplifies
 arguments. No single allowed deletion preserves the failure, but a shorter
 trace may exist. E142 reports the reduced trace and a hex seed. Rerun the
 program with that seed. Here seed 2 passes silently.
@@ -597,7 +597,7 @@ recounts the rows and tests invalid inputs. Expect
 ### Read the audit rows
 
 `audit=compiler` counts the compiler alone. `audit=src` includes that same
-compiler plus the standard library except [entry modules](src/std/entry/).
+compiler plus the standard library except [entry modules](std/entry/).
 Do not add the two rows together. Each ratio is proved clauses over total
 clauses, not a count of functions.
 
@@ -646,14 +646,13 @@ steps per second. It reports the median of seven runs after a warmup.
 
 ## Repository guide
 
-- [grammar/](grammar/blade.ebnf) defines the syntax. [src/](src/) contains
-  the compiler and [standard library](src/std/).
+- [grammar/](grammar/blade.ebnf) defines the syntax. [compiler/](compiler/) contains
+  the self-hosted compiler and [std/](std/) contains the standard library.
 - The [test runner](test/runner/) checks [sample programs](test/blade/),
   [proof replay](test/proof/) and [diagnostics](test/runner/diagnostics.cases).
 
-[bootstrap.sh](bootstrap.sh) builds the compiler from [seed/](seed/),
-[lisp/](lisp/) and [boot/](boot/). The first pass ignores proofs and purity.
-The [fixed-point check](boot/fixed.lisp) compares each compiler with its own
+[bootstrap.sh](bootstrap.sh) builds the compiler from [bootstrap/](bootstrap/). The first pass ignores proofs and purity.
+The [fixed-point check](bootstrap/compiler/fixed.lisp) compares each compiler with its own
 rebuild, not Dev with Release. Matching bytes establish reproducibility for
 these builds, not compiler correctness. The sizes below count executable
 bytes, not everything you must trust.

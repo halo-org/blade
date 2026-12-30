@@ -10,14 +10,14 @@ from test_hex0 import build_hex0, run as assemble, write_exe
 
 
 FIXTURES = ROOT / 'test/fixtures'
-SOURCE = ROOT / 'lisp/lisp0.asm'
+SOURCE = ROOT / 'bootstrap/lisp/lisp0.asm'
 
 
 def build(directory):
     directory = Path(directory)
     directory.mkdir(exist_ok=True, parents=True)
     hex0 = build_hex0(directory)
-    asm0 = write_exe(directory / 'asm0', assemble(hex0, (ROOT / 'seed/asm0.hex').read_bytes()))
+    asm0 = write_exe(directory / 'asm0', assemble(hex0, (ROOT / 'bootstrap/assembler/asm0.hex').read_bytes()))
     return write_exe(directory / 'lisp0', assemble(asm0, SOURCE.read_bytes()))
 
 

@@ -27,8 +27,8 @@ check_workspace() {
 # Pass the build directory as a single argument, including embedded spaces.
 build_entry() (
     set +f
-    "$1/blade_rel" build src/lex.blade src/parse.blade src/std/encoding/io.blade \
-        src/std/system/fd_io.blade test/blade/support.blade test/runner/process.blade \
+    "$1/blade_rel" build compiler/syntax/lex.blade compiler/syntax/parse.blade std/encoding/io.blade \
+        std/system/fd_io.blade test/blade/support.blade test/runner/process.blade \
         test/runner/fixtures.blade test/runner/tree.blade test/runner/boot_files.blade \
         test/runner/workspace.blade test/runner/library.blade test/runner/entry/*.blade -o "$2"
 )
@@ -40,7 +40,7 @@ run_entry() {
 
 run_integration() {
     check_workspace
-    "$1" build "$root"/src/std/encoding/io.blade "$root"/src/std/system/fd_io.blade \
+    "$1" build "$root"/std/encoding/io.blade "$root"/std/system/fd_io.blade \
         "$root"/test/blade/support.blade "$root"/test/runner/process.blade \
         "$root"/test/runner/integration/*.blade -o "$d/driver"
     "$d/driver" "$root" "$d" "$@"

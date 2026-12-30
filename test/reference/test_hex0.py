@@ -12,7 +12,7 @@ from time import perf_counter_ns
 
 from native_cli import ROOT, checked, elf, read_exe, workspace
 
-SOURCE = ROOT / "seed/hex0.hex"
+SOURCE = ROOT / "bootstrap/hex/hex0.hex"
 BLOCK = 16384
 
 

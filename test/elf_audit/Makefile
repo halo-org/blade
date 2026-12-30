@@ -24,7 +24,7 @@ TUNED := tuned.c $(CORE)
 PROGRAMS := byte_scan simd_dot quicksort sha256
 IMAGES := $(PROGRAMS:%=$(BUILD)/tuned-%.elf)
 BENCH := ../../bench/blade
-MODULES := $(addprefix ../../src/,lex.blade parse.blade check.blade mir.blade opt.blade x64.blade elf64.blade tval.blade)
+MODULES := ../../compiler/syntax/lex.blade ../../compiler/syntax/parse.blade ../../compiler/analysis/check.blade ../../compiler/optimization/mir.blade ../../compiler/optimization/opt.blade ../../compiler/targets/x64.blade ../../compiler/targets/elf64.blade ../../compiler/verification/tval.blade
 
 .DELETE_ON_ERROR:
 .PHONY: all check test bench sanitize clean tuned-images
@@ -77,8 +77,8 @@ PKG_IMAGES := $(foreach app,linux replay,$(addprefix $(BUILD)/pkg-$(app)-,dev.el
 PROFILES := constants copy_edges counted_loops index_guards register_homes
 PROFILE_IMAGES := $(foreach p,$(PROFILES),$(addprefix $(BUILD)/tier-$(p)-,dev.elf build.elf tuned.elf wide-dev.elf wide-build.elf wide-tuned.elf))
 CT := ../blade/ct/ct_verify
-CT_CORE := ../../src/std/core/ct.blade
-CRYPTO := ../../src/std/crypto
+CT_CORE := ../../std/core/ct.blade
+CRYPTO := ../../std/crypto
 CT_MODULES := $(addprefix ../../,$(shell cut -d'|' -f1 ../runner/ct.modules))
 CT_CASES := public core sha hmac hkdf chacha crypto
 CT_IMAGES := $(foreach c,$(CT_CASES),$(addprefix $(BUILD)/ct-$(c)-,dev.elf rel.elf dev-build.elf rel-build.elf))
@@ -89,7 +89,7 @@ CODEGEN := $(BUILD)/indices.elf $(BUILD)/loops.elf $(BUILD)/loops-wide.elf \
 NATIVE_IMAGES := $(COMPILER)/blade_rel $(COMPILER)/blade1 $(SAMPLES:%=$(BUILD)/%.elf) \
                  $(QUERY_IMAGES) $(CT_IMAGES) $(CHECKED:%=$(BUILD)/bench-%.elf) $(CODEGEN) $(PROFILE_IMAGES) $(OPT_IMAGES) $(PKG_IMAGES)
 APP := ../../examples/status_app
-STD := --std --std-dir ../../src/std
+STD := --std --std-dir ../../std
 
 .PHONY: native-check native-images native-compiler
 native-compiler: | $(BUILD)
@@ -109,7 +109,7 @@ native-images: | $(BUILD)
 	    $(COMPILER)/blade1 --internal-dev "$$@" -o $(BUILD)/pkg-$$name-dev.elf; \
 	    $(COMPILER)/blade_rel build "$$@" -o $(BUILD)/pkg-$$name-build.elf; \
 	    $(COMPILER)/blade_rel --internal-release "$$@" -o $(BUILD)/pkg-$$name-tuned.elf; }; \
-	pkg_build linux --nonfunc --std=LinuxHost --std-dir ../../src/std $(PKG)/app.blade $(PKG)/driver.blade $(PKG)/page.blade $(PKG)/status.blade; \
+	pkg_build linux --nonfunc --std=LinuxHost --std-dir ../../std $(PKG)/app.blade $(PKG)/driver.blade $(PKG)/page.blade $(PKG)/status.blade; \
 	pkg_build replay --nonfunc $(STD) $(PKG)/replay.blade $(PKG)/driver.blade $(PKG)/page.blade $(PKG)/status.blade
 	# Keep the sentinel in a register: immediate half-word stores are outside
 	# the structural subset. The Python check uses the unmodified fixture.

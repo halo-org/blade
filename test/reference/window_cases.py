@@ -229,7 +229,7 @@ def compare_tiers(cli):
     work = cli.exe.parent
     source = work / 'windows.blade'
     source.write_text(WINDOW_SOURCE)
-    compilers = [('boot', work / 'lisp0', ROOT / 'boot/boot.lisp'),
+    compilers = [('boot', work / 'lisp0', ROOT / 'bootstrap/compiler/boot.lisp'),
                  ('dev', work / 'blade1', '--internal-dev'),
                  ('build', cli.exe, 'build'),
                  ('release', cli.exe, '--internal-release')]

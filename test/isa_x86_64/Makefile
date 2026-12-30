@@ -38,9 +38,9 @@ images:
 	    $(INPUT)/blade_rel build "$$@" -o $$dest-build; \
 	    $(INPUT)/blade_rel --internal-release "$$@" -o $$dest-tuned; }; \
 	for p in $(CODEGEN); do profile $$p ../blade/codegen/$$p.blade; done; \
-	profile pkg-linux --nonfunc --std=LinuxHost --std-dir ../../src/std \
+	profile pkg-linux --nonfunc --std=LinuxHost --std-dir ../../std \
 	    $(PKG)/app.blade $(PKG)/driver.blade $(PKG)/page.blade $(PKG)/status.blade; \
-	profile pkg-replay --nonfunc --std --std-dir ../../src/std \
+	profile pkg-replay --nonfunc --std --std-dir ../../std \
 	    $(PKG)/replay.blade $(PKG)/driver.blade $(PKG)/page.blade $(PKG)/status.blade; \
 	for image in $(PROFILES); do \
 	    $(INPUT)/blade1 verify $$image; $(INPUT)/blade_rel verify $$image; \

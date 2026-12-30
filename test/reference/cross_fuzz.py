@@ -1167,7 +1167,8 @@ def check_cross_fuzz(tmp, root):
     work = tmp / 'cross-fuzz'
     work.mkdir()
     (work / 'build').symlink_to(root, target_is_directory=True)
-    (work / 'src').symlink_to(ROOT / 'src', target_is_directory=True)
+    (work / 'std').symlink_to(ROOT / 'std', target_is_directory=True)
+    (work / 'compiler').symlink_to(ROOT / 'compiler', target_is_directory=True)
     checked(root / 'blade_rel', 'build', '--std', 'test/blade/support.blade',
             'test/runner/process.blade', 'test/property/cross_fuzz.blade',
             '-o', work / 'cross', cwd=ROOT)

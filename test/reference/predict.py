@@ -182,8 +182,8 @@ def tag(token):
 
 
 def check_tables(grammar):
-    lex, = forms((ROOT / 'src/lex.blade').read_bytes())
-    parser, = forms((ROOT / 'src/parse.blade').read_bytes())
+    lex, = forms((ROOT / 'compiler/syntax/lex.blade').read_bytes())
+    parser, = forms((ROOT / 'compiler/syntax/parse.blade').read_bytes())
     assert lex[1] == 'Lex' and parser[1] == 'Parse'
     constants = {}
     for decl in (*lex[4:], *parser[4:]):

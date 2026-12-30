@@ -16,7 +16,7 @@ from native_cli import ROOT, checked, forms, read_exe, workspace
 from test_hex0 import bootstrap
 from window_cases import WINDOW_SOURCE, check_windows
 
-SOURCES = sorted((ROOT / 'src').glob('*.blade'))
+SOURCES = sorted((ROOT / 'compiler').glob('*/*.blade'))
 BOUNDS = '(bounds (stack 64) (heap 0) (steps 64))'
 
 
@@ -133,7 +133,7 @@ def binding_cases(tmp, compiler, vm):
           (fn main () u64 {BOUNDS} (return 0)))""")
         for command, status, message in [
                 ([compiler, 'build'], 9, b'error[E003]: dotted local binding'),
-                ([vm, ROOT / 'boot' / 'boot.lisp'], 1, b'dotted local binding')]:
+                ([vm, ROOT / 'bootstrap' / 'compiler' / 'boot.lisp'], 1, b'dotted local binding')]:
             error = checked(*command, app, '-o', out, status=status, error=None)
             assert message in error.stderr, error.stderr
             assert not out.exists() and not out.is_symlink()
@@ -145,7 +145,7 @@ def retired_forms(tmp, compiler, vm):
     def reject(reason, hint):
         for command, status, message in [
                 ([compiler, 'build'], 3, b'error[E003]'),
-                ([vm, ROOT / 'boot' / 'boot.lisp'], 1, reason)]:
+                ([vm, ROOT / 'bootstrap' / 'compiler' / 'boot.lisp'], 1, reason)]:
             error = checked(*command, app, '-o', out, status=status, error=None)
             assert message in error.stderr, error.stderr
             if status == 3 and hint:
@@ -191,7 +191,7 @@ def lookup_cases(tmp, vm):
     app.write_text(f'''(module Consumer (export main) (import Owner) (struct Word (n u8))
         {decls} (fn main () u64 (bounds (stack 256) (steps 65536))
           {checks} (let b (make)) (return (u64 (>> b.value.n 8)))))''')
-    boot = (vm, ROOT / 'boot' / 'boot.lisp', app, lib, '-o', out)
+    boot = (vm, ROOT / 'bootstrap' / 'compiler' / 'boot.lisp', app, lib, '-o', out)
     run(*boot)
     read_exe(out)
     run(out, expected=4)
@@ -754,14 +754,14 @@ def check_replay(tmp, compiler):
             reject_output(status, tmp / 'forbidden', altered, '--internal-' + mode, *program)
 
     # A compiler whose kernel always refuses must not publish the next stage.
-    kernel = ROOT / 'src/kernel.blade'
+    kernel = ROOT / 'compiler/verification/kernel.blade'
     text = kernel.read_text()
     marker = text.index('\n\n', text.index('(fn verify'))
     reject_mutant(kernel, text[:marker] + ' (return false)' + text[marker:], 6, *SOURCES)
 
     # A changed call target, guard, or return sequence must invalidate
     # the projection before accepting the checked fall-through assumption.
-    direct = ROOT / 'src/direct.blade'
+    direct = ROOT / 'compiler/targets/direct.blade'
     text = direct.read_text()
     source = tmp / 'indexed.blade'
     source.write_text(demo('(at "abc" 1)'))
@@ -953,10 +953,10 @@ def witness_cases(work, root):
     # Run the actual witness entry point in a private tree, without starting
     # another bootstrap in the concurrent ./test.sh --cli output directory.
     work.mkdir()
-    for name, path in [('src', ROOT / 'src'), ('test', ROOT / 'test'), ('build', root)]:
+    for name, path in [('compiler', ROOT / 'compiler'), ('std', ROOT / 'std'), ('test', ROOT / 'test'), ('build', root)]:
         (work / name).symlink_to(path, target_is_directory=True)
-    sources = ('src/lex src/parse src/mutate src/std/encoding/io src/std/system/fd_io '
-               'src/std/testing/property_cli test/blade/support test/runner/process '
+    sources = ('compiler/syntax/lex compiler/syntax/parse compiler/diagnostics/mutate std/encoding/io std/system/fd_io '
+               'std/testing/property_cli test/blade/support test/runner/process '
                'test/runner/fixtures test/mutation/witness').split()
     image = work / 'witness'
     compiler = root / 'blade_rel'
@@ -969,8 +969,8 @@ def witness_cases(work, root):
         assert p.stdout == expected.encode(), (args, p.stdout)
 
     # Locate each edit in the original independently of the emitted patch.
-    bytering = (ROOT / 'src/std/collections/bytering.blade').read_text()
-    btree = (ROOT / 'src/std/collections/btree.blade').read_text()
+    bytering = (ROOT / 'std/collections/bytering.blade').read_text()
+    btree = (ROOT / 'std/collections/btree.blade').read_text()
     store = '(set! cursor (+ cursor 1))'
     write = bytering.index(store, bytering.index('(fn copy-in '))
     read = bytering.index(store, bytering.index('(fn copy-out '))
@@ -985,12 +985,12 @@ def witness_cases(work, root):
 
     plus = bytering.index('+ cursor', write)
 
-    ring = (f'fast: SURVIVED 58 src/std/collections/bytering.blade:{location(bytering, read + 1)}:'
+    ring = (f'fast: SURVIVED 58 std/collections/bytering.blade:{location(bytering, read + 1)}:'
             'omit-store (set! cursor (+ cursor 1)) -> <omit>\n')
     fifo = (ring + 'witness seed=0x2 observation=10 original=0 mutant=1 model=0 '
             'initial=empty,capacity:3 trace: push 1 push 0 read 2\n'
             'replay: ./test.sh --witness bytering 58 --replay 2\n')
-    tree = (f'fast: SURVIVED 201 src/std/collections/btree.blade:{location(btree, start)}:'
+    tree = (f'fast: SURVIVED 201 std/collections/btree.blade:{location(btree, start)}:'
             'constant 0 -> 1\n'
             'witness seed=0x2 observation=389 original=7 mutant=8 model=7 initial=empty trace: '
             'put 11=0 put 6=0 put 12=0 put 10=0 put 4=0 put 2=0 put 3=0 put 9=0 put 8=0 '
@@ -999,14 +999,14 @@ def witness_cases(work, root):
     for model, index, expected in [('bytering', '58', fifo), ('btree', '201', tree)]:
         check(model, f'{model} {index}', expected)
         check(model + '-replay', f'{model} {index} --replay 2', expected)
-        src = ROOT / 'src/std/collections' / f'{model}.blade'
+        src = ROOT / 'std/collections' / f'{model}.blade'
         changed = (work / model / 'mutant.blade').read_bytes()
         assert changed == mutants[model].encode()
         assert changed == (work / (model + '-replay') / 'mutant.blade').read_bytes()
         assert forms(changed) == forms(checked(compiler, 'mutate', '--index', index, src).stdout)
     check('miss', 'bytering 58 --replay 1', ring + 'no distinguishing input in seeded search\n', 1)
     check('trap', 'bytering 48',
-          f'fast: SURVIVED 48 src/std/collections/bytering.blade:{location(bytering, plus)}:'
+          f'fast: SURVIVED 48 std/collections/bytering.blade:{location(bytering, plus)}:'
           'arithmetic (+ cursor 1) -> (- cursor 1)\ntrap during property search; no semantic witness\n', 1)
     check('zero', 'bytering 0', '', 1, b'invalid mutation index\n')
     check('bad', 'bytering 58 --replay x', '', 1,
@@ -1017,7 +1017,7 @@ def agent_cli_cases(tmp, root):
     work = tmp / 'agent'
     work.mkdir()
     files = [work / f'{name}.blade' for name in ('app', 'gauge', 'seq')]
-    sources = [APP, GAUGE, (ROOT / 'src/std/collections/seq.blade').read_text()]
+    sources = [APP, GAUGE, (ROOT / 'std/collections/seq.blade').read_text()]
     for path, text in zip(files, sources, strict=True):
         path.write_text(text)
     for compiler in (root / 'blade1', root / 'blade_rel'):
@@ -1035,15 +1035,15 @@ def replay_stages(tmp, root, images, env):
     # only the agreement of two compilers produced by the same seed chain.
     seeds = {name: read_exe(root / name) for name in ('hex0', 'asm0', 'lisp0')}
     for name in ('hex0', 'asm0'):
-        source = ROOT / 'seed' / f'{name}.hex'
+        source = ROOT / 'bootstrap' / ('hex' if name == 'hex0' else 'assembler') / f'{name}.hex'
         assert seeds[name] == bootstrap(source)
         assert checked(root / 'hex0', data=source.read_bytes()).stdout == seeds[name]
-    asm = (ROOT / 'lisp/lisp0.asm').read_bytes()
+    asm = (ROOT / 'bootstrap/lisp/lisp0.asm').read_bytes()
     assert checked(root / 'asm0', data=asm).stdout == seeds['lisp0']
     work = tmp / 'stage replay'
     work.mkdir()
     stage0 = work / 'boot image'
-    run(root / 'lisp0', ROOT / 'boot/boot.lisp', *SOURCES, '-o', stage0, env=env)
+    run(root / 'lisp0', ROOT / 'bootstrap/compiler/boot.lisp', *SOURCES, '-o', stage0, env=env)
     assert read_exe(stage0) == images['blade0']
 
     # Cross every producer with both profiles and every verifier. The
@@ -1087,15 +1087,17 @@ def cold_seed_layouts(tmp, root, images, env):
     # of each byte across a comment, including a 16 KiB read in asm0's
     # input to hex0. Neither source ends with a newline.
     work = tmp / 'seed layouts'
-    seed = work / 'seed'
-    seed.mkdir(parents=True)
+    seed = {'hex0': work / 'bootstrap' / 'hex' / 'hex0.hex',
+            'asm0': work / 'bootstrap' / 'assembler' / 'asm0.hex'}
+    for path in seed.values():
+        path.parent.mkdir(parents=True, exist_ok=True)
     driver = work / 'bootstrap.sh'
     shutil.copy(ROOT / 'bootstrap.sh', driver)
-    for name in ('src', 'boot'):
-        (work / name).symlink_to(ROOT / name)
-    lisp = work / 'lisp' / 'lisp0.asm'
-    lisp.parent.mkdir()
-    original = (ROOT / 'lisp/lisp0.asm').read_bytes()
+    (work / 'compiler').symlink_to(ROOT / 'compiler')
+    (work / 'bootstrap' / 'compiler').symlink_to(ROOT / 'bootstrap' / 'compiler')
+    lisp = work / 'bootstrap' / 'lisp' / 'lisp0.asm'
+    lisp.parent.mkdir(parents=True, exist_ok=True)
+    original = (ROOT / 'bootstrap/lisp/lisp0.asm').read_bytes()
     lisp.write_bytes(original)
     sources = {}
     for name in ('hex0', 'asm0'):
@@ -1106,7 +1108,7 @@ def cold_seed_layouts(tmp, root, images, env):
         if name == 'asm0':
             text = text.replace(';', ';' + 'F' * 16384, 1)
         sources[name] = text.encode('ascii')
-        (seed / f'{name}.hex').write_bytes(sources[name])
+        seed[name].write_bytes(sources[name])
     out = work / 'cold [1]'
     run(driver, out, env=env)
     for name in ('hex0', 'asm0', 'lisp0', *images):
@@ -1116,7 +1118,7 @@ def cold_seed_layouts(tmp, root, images, env):
     # prefix, even an almost complete seed, must not start the next stage.
     rejected = 0
     for name, following in [('hex0', 'asm0'), ('asm0', 'lisp0')]:
-        path = seed / f'{name}.hex'
+        path = seed[name]
         for end, message in [(b'', b'incomplete hex seed\n'), (b'!', b'invalid hex seed\n')]:
             path.write_bytes(sources[name][:-1] + end)
             out = work / f'failed {rejected}'
@@ -1132,7 +1134,7 @@ def cold_seed_layouts(tmp, root, images, env):
     digits = encoded[:-1] + b'#'
     boundary = (len(digits) // 16384 + 2) * 16384
     padded = digits.ljust(boundary - 1, b'F') + b'\n' + encoded[-1:]
-    (seed / 'asm0.hex').write_bytes(padded)
+    seed['asm0'].write_bytes(padded)
     full = original + b'\n#'
     assert len(full) < 2**20
     full = full.ljust(2**20, b'x')
@@ -1175,7 +1177,7 @@ def cold_seed_layouts(tmp, root, images, env):
 def fixed_point_cases(tmp, root, images):
     # Exercise the actual Lisp0 gate independently of the shell driver.
     # A mismatch in any input must suppress the success marker.
-    gate = (root / 'lisp0', ROOT / 'boot/fixed.lisp')
+    gate = (root / 'lisp0', ROOT / 'bootstrap/compiler/fixed.lisp')
     paths = [root / name for name in
              ('blade1', 'blade2', 'blade_rel', 'blade_rel0', 'blade_rel2')]
     assert checked(*gate, *paths).stdout == b'1\n'

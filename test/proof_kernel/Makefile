@@ -11,7 +11,7 @@ FIXTURES := fixtures.h traces.h kernel.h
 BIN := $(OUT)/kernel
 TEST := $(OUT)/test
 PROJECT := $(OUT)/projections
-MODULES := $(addprefix ../../src/,lex.blade parse.blade check.blade mir.blade vcgen.blade kernel.blade)
+MODULES := ../../compiler/syntax/lex.blade ../../compiler/syntax/parse.blade ../../compiler/analysis/check.blade ../../compiler/optimization/mir.blade ../../compiler/verification/vcgen.blade ../../compiler/verification/kernel.blade
 GCC := CONFIG=gcc CC=gcc OPT=-O3
 CLANG := CONFIG=clang CC=clang OPT=-O3
 SAN := CONFIG=sanitize CC=gcc OPT='-O1 -g1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer'

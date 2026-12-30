@@ -27,7 +27,7 @@ if [ -n "$elf" ]; then "$d/profile" "$elf" "$@"; exit 0; fi
 # BLADETV1 has no names. Only label exact self-compiles, in declaration order.
 for mode in dev release; do
     case $mode in dev) image=$bin/blade1 ;; release) image=$cc ;; esac
-    "$cc" --internal-"$mode" src/*.blade -o "$d/self"
+    "$cc" --internal-"$mode" compiler/*/*.blade -o "$d/self"
     cmp "$image" "$d/self" >&2
     "$d/profile" "$image" "$@" >"$d/$mode"
 done

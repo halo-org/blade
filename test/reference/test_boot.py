@@ -10,9 +10,9 @@ from native_cli import ROOT, checked, forms, read_exe, workspace
 from test_lisp0 import build
 from window_cases import WINDOW_SOURCE, check_windows
 
-BOOT = ROOT / 'boot' / 'boot.lisp'
+BOOT = ROOT / 'bootstrap' / 'compiler' / 'boot.lisp'
 PROGRAMS = ROOT / 'test' / 'boot'
-FRONTEND = [ROOT / 'src' / f'{name}.blade' for name in ('arena', 'lex', 'parse', 'fmt')]
+FRONTEND = [ROOT / p for p in ('compiler/driver/arena.blade', 'compiler/syntax/lex.blade', 'compiler/syntax/parse.blade', 'compiler/syntax/fmt.blade')]
 GHOST = {'spec', 'proof', 'meta', 'ct', 'inv', 'invariant', 'decreases', 'assert', 'by'}
 
 

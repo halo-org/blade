@@ -1,4 +1,4 @@
-; lisp0 boot/boot.lisp module.blade ... -o program
+; lisp0 bootstrap/compiler/boot.lisp module.blade ... -o program
 ; Unverified bootstrap only. The input is S1 Core, not arbitrary Lisp code.
 (define second (lambda (x) (car (cdr x))))
 (define rest2 (lambda (x) (cdr (cdr x))))

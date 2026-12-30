@@ -176,7 +176,7 @@ def seeds(tmp):
 
     decoder = write_exe(tmp / 'bootstrap', bootstrap())
     for name in ('hex0', 'asm0'):
-        source = ROOT / 'seed' / (name + '.hex')
+        source = ROOT / 'bootstrap' / ('hex' if name == 'hex0' else 'assembler') / (name + '.hex')
         data = checked(decoder, data=source.read_bytes()).stdout
         assert data == bootstrap(source)
         path = write_exe(tmp / name, data)
@@ -220,7 +220,7 @@ def bootstrap_profiles(tmp):
     # has no BLADETV1 contract and must not be accepted as compiler output.
     directory = BUILD/'compiler'
     seed = directory/'lisp0'
-    rebuilt = checked(tmp/'asm0', data=(ROOT/'lisp/lisp0.asm').read_bytes()).stdout
+    rebuilt = checked(tmp/'asm0', data=(ROOT/'bootstrap/lisp/lisp0.asm').read_bytes()).stdout
     assert read_exe(seed) == rebuilt and len(rebuilt) <= 6143
     audit(seed, '--native', error='native-structure')
     dev, rel = directory/'blade1', directory/'blade_rel'
@@ -1275,7 +1275,7 @@ def independent_controls(tmp):
     wide = tmp/'wide.blade'
     wide.write_text('(module Wide (export) (import) (fn unused () u64 (stack-fuel 1) '
                     '(bounds (stack 32) (steps 8)) (return 0)))\n')
-    json = ['--nonfunc', '--std', '--std-dir', ROOT/'src/std', ROOT/'test/blade/stdlib/std_json.blade']
+    json = ['--nonfunc', '--std', '--std-dir', ROOT/'std', ROOT/'test/blade/stdlib/std_json.blade']
     directories = [[codegen/'register_homes.blade'], json, [*json, wide]]
     with ThreadPoolExecutor(max_workers=10) as pool:
         checks = []

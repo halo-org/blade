@@ -40,15 +40,15 @@ if [ ! -d "$D" ]; then
     for seed in hex0 asm0 lisp0; do : >>"$D/$seed"; done
     chmod +x "$D/hex0" "$D/asm0" "$D/lisp0"
 fi
-decode <seed/hex0.hex >"$D/hex0"
+decode <bootstrap/hex/hex0.hex >"$D/hex0"
 executable "$D/hex0"
-"$D/hex0" < seed/asm0.hex > "$D/asm0"
+"$D/hex0" < bootstrap/assembler/asm0.hex > "$D/asm0"
 executable "$D/asm0"
-"$D/asm0" < lisp/lisp0.asm > "$D/lisp0"
+"$D/asm0" < bootstrap/lisp/lisp0.asm > "$D/lisp0"
 executable "$D/lisp0"
 
-set -- src/*.blade
-"$D/lisp0" boot/boot.lisp "$@" -o "$D/blade0"
+set -- compiler/*/*.blade
+"$D/lisp0" bootstrap/compiler/boot.lisp "$@" -o "$D/blade0"
 executable "$D/blade0"
 
 # Each tier may start its rebuild and verification as soon as its first
@@ -77,6 +77,7 @@ for pid in "$dev" "$release" "$from_dev"; do wait "$pid"; done
 executable "$D/blade2" "$D/blade_rel" "$D/blade_rel2"
 
 # Require the final marker too. Lisp0 accepts an empty program.
-fixed=$("$D/lisp0" boot/fixed.lisp "$D/blade1" "$D/blade2" \
-    "$D/blade_rel" "$D/blade_rel0" "$D/blade_rel2")
+fixed=$("$D/lisp0" bootstrap/compiler/fixed.lisp "$D/blade1" "$D/blade2" \
+    "$D/blade_rel" "$D/blade_rel0" "$D/blade_rel2" "$D/blade")
 [ "$fixed" = 1 ] || { echo 'incomplete fixed-point check' >&2; exit 1; }
+executable "$D/blade"

@@ -3,4 +3,5 @@
 (define release (image 3))
 (if (bytes-eq? release (image 4)) nil (error "blade_rel and blade_rel0 differ"))
 (if (bytes-eq? release (image 5)) nil (error "blade_rel and blade_rel2 differ"))
+(let ((out (argv 6))) (if out (write-file out release) nil))
 (print 1)

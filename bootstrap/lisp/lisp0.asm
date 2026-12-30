@@ -1,4 +1,4 @@
-# Lisp0: x86-64 Linux. Assemble on stdin with seed/asm0.hex.
+# Lisp0: x86-64 Linux. Assemble on stdin with bootstrap/assembler/asm0.hex.
 # Local two-byte branches carry their mnemonic and label in a rel8
 # annotation. After edits check both bytes with the verify_seed suite.
 # Use mod=00 for indirect operands that need no displacement. Byte

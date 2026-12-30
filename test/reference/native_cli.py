@@ -111,7 +111,7 @@ class Blade:
         if self.reader is None:
             reader = self.exe.parent / 'headers'
             reader.unlink(missing_ok=True)
-            modules = [ROOT / 'src' / f'{m}.blade' for m in ('lex', 'parse', 'fmt')]
+            modules = [ROOT / 'compiler' / 'syntax' / f'{m}.blade' for m in ('lex', 'parse', 'fmt')]
             self.run('--internal-release', *modules, ROOT/'test/blade/compiler/headers.blade', '-o', reader)
             self.reader = reader
         with path.open('rb') as src:
