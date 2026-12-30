@@ -2106,3 +2106,46 @@ Independent Python references enumerate bin loads, try every cut into
 consecutive groups, find maximum matchings, assign pads from smallest
 to largest and compare all wall pairs. They check the same inputs,
 result lengths, bytes and digests as the ring benchmarks.
+
+## Vehicles and stops
+
+Each `zyfleet-<operation>-<n>-<salt>` row processes 64 sequences of
+three-bit digits as in the finite-state benchmarks. Positions start at
+zero. Each result field takes one byte. The row starts at one and folds
+in every byte of each SHA-512 digest by XOR followed by multiplication
+by 1,099,511,628,211 modulo 2^64.
+
+- `zyfleet_boarding` tracks a bus with six seats. Passengers leave
+  first. At stop `i`, one to four people then ask to board. The low two
+  bits of the digit give their number minus one.
+  Their trip takes one stop plus the high bit plus `i mod 3` stops.
+  A table of departures tracks occupied seats. Each stop records how
+  many board and how many ride on to the next stop.
+- `zyfleet_lifts` serves floor requests starting at floor three and
+  moving up. It chooses the closest request in its current direction,
+  reversing only when none remain that way. Requests on one floor keep
+  their input order. Each visit records the request index and cumulative
+  distance traveled.
+- `zyfleet_parking` parks each arrival on a ring of `n` spaces. Starting
+  at the digit modulo `n`, it probes clockwise until it finds a free
+  space in the occupancy mask. Each arrival records the assigned space
+  and the number of probes, including the successful one.
+- `zyfleet_platoons` starts a car at each position with speed one plus
+  its digit. Cars cannot pass. A car catching another at or before the
+  finish at `n` joins its group. Scanning back from the finish, a car
+  leads a new group only if its free arrival time exceeds the latest
+  time so far. Cross products avoid rounding. The result lists each
+  car's leader in input order, then the number of groups.
+- `zyfleet_reserves` finds the least fuel needed to complete one lap
+  from each station on a ring. A station supplies its digit in fuel
+  before the next leg costs three units. A forward pass records the
+  worst deficit before each station. A backward pass covers the rest
+  of the route and accounts for fuel carried across station zero.
+
+Independent Python checks track individual riders, sort requests by
+floor, remove free spaces from a list, compare exact arrival fractions
+and test every prefix of each lap. They compare result lengths, bytes
+and SHA-512 digests for the timed rows, eight alternate rows, all 4,096
+four-digit sequences and all 1,024 five-digit sequences over zero,
+three, five and six. Digest checks use Python and libsodium. Neither is
+needed to run the benchmarks.
