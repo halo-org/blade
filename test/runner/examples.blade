@@ -7,6 +7,8 @@
 
   (const bytes-file (slice u8) "src/std/encoding/bytes.blade")
 
+  (const biscuit-guide-blocks u64 3)
+
   (const tuf-guide-blocks u64 3)
 
   (fn audit-app ((s (ref Launch)) (compiler (slice u8)) (files (slice u8))) unit
@@ -449,6 +451,7 @@
             (starts file "examples/artifact_attest/")
             (starts file "examples/dnssec_chain/")
             (starts file "examples/ssh_cert/")
+            (starts file "examples/biscuit_auth/")
             (starts file "examples/tuf_update/")
             (starts file "examples/rpki_validator/")
             (starts file "examples/ocsp_stapler/")
@@ -1630,6 +1633,119 @@
       (replay-fault s cc memory core "signatures" "(return Duplicate)"
         "(return Signature)")
       (replay-fault s cc memory core "fresh" "(return Expired)" "(return Rollback)")
+      (replay-fault s cc memory core "evidence" "(return NoFork)" "(return Shape)")
+      (set! count (+ count 14)))
+
+    (+ count 6))
+
+  (fn biscuit-inputs
+    ((s (ref Launch))
+      (cmd (slice u8))
+      (policy (slice u8))
+      (wire (slice u8))
+      (receipt (slice u8))) u64
+    (uses linux (write s) (read cmd policy wire receipt))
+    (bounds (stack 524288) (heap 268435456) (steps 18446744073709551615))
+
+    (let anchor "@/anchor")
+    (let policy-error (hex-bytes "4241443100000001"))
+    (let frame-error (hex-bytes "4241443100000002"))
+    (let setup (mmap (len policy)))
+    (let _ (append setup 0 policy))
+    (for i 0 (len policy)
+      (store s anchor (window policy 0 i))
+      (denied-frame s cmd wire)
+      (set! (at setup i) (^ (at policy i) 128))
+      (store s anchor setup)
+      (compare-fed s cmd 1 wire policy-error)
+      (set! (at setup i) (at policy i)))
+
+    (store s anchor (join policy "x"))
+    (denied-frame s cmd wire)
+    (store s anchor policy)
+    (let copy (mmap (len wire)))
+    (let _ (append copy 0 wire))
+    (for j 0 (len wire)
+      (denied-frame s cmd (window wire 0 j))
+      (set! (at copy j) (^ (at wire j) 1))
+      (compare-fed s cmd 1 copy frame-error)
+      (set! (at copy j) (at wire j)))
+
+    (denied-frame s cmd (join wire "x"))
+    (compare-fed s cmd 0 wire receipt)
+    (closed-stream s cmd wire)
+    (+ 4 (* 2 (+ (len policy) (len wire)))))
+
+  (fn biscuit-auth ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/biscuit_auth/linux.blade")
+    (let core "examples/biscuit_auth/logic.blade")
+    (let replay "examples/biscuit_auth/replay.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups replay))
+    (app-audit s native "BiscuitAuth" "" 74)
+    (app-audit s memory "BiscuitAuth"
+      "BiscuitAuth.signature BiscuitAuth.grant BiscuitAuth.identity BiscuitAuth.narrow BiscuitAuth.restriction BiscuitAuth.chain BiscuitAuth.fact BiscuitAuth.authorize BiscuitAuth.evidence BiscuitAuth.receipt BiscuitAuth.witness BiscuitAuth.evaluate BiscuitAuthService.serve BiscuitAuthReplay.schedule BiscuitAuthReplay.tamper BiscuitAuthReplay.fragments Ed25519.ed25519-public-key Ed25519.ed25519-verify Ed25519.ed25519-sign Sha256.digest MemHost.mem-in MemHost.mem-out"
+      74)
+    (let (mut count) (app-budgets s "examples/biscuit_auth" entry native memory))
+    (set! count (+ count (tuned-steps s "examples/biscuit_auth" entry native memory)))
+    (need (== count 360) "BiscuitAuth budget controls")
+    (need
+      (== (prefix-lines (load "test/runner/guards.cases") "examples/biscuit_auth/") 118)
+      "BiscuitAuth proof controls")
+    (let build "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+    (reject s (args build (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (store s "@/bad.blade"
+      (changed (load core) "(let (mut denial)" "(let _ (argc)) (let (mut denial)"))
+    (reject s
+      (args build (changed memory core "@/bad.blade")) 56
+      "pure: BiscuitAuth.deny: argc")
+    (let data (load replay))
+    (let anchor (app-vector data "anchor-vector"))
+    (let bundle (app-vector data "bundle-vector"))
+    (let receipt (app-vector data "receipt-vector"))
+    (need
+      (and (== (len anchor) 192) (== (len bundle) 1128) (== (len receipt) 256))
+      "BiscuitAuth vectors")
+    (let pair (app-vector data "pair-vector"))
+    (let conflict (app-vector data "conflict-vector"))
+    (let denied (app-vector data "blocked-vector"))
+    (let single (app-vector data "single-vector"))
+    (let granted (app-vector data "grant-vector"))
+    (let peer (app-vector data "peer-vector"))
+    (let witness (app-vector data "evidence-vector"))
+    (store s "@/biscuit-auth-run" "exec \"$1\" 3<\"$2\"\n")
+    (let cmd "/bin/sh @/biscuit-auth-run @/biscuit-auth @/anchor")
+    (let blocked "/bin/sh @/biscuit-auth-run @/blocked @/anchor")
+    (let (mut modes) (Cursor "dev build tuned"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/biscuit-auth")
+      (set! count (+ count (biscuit-inputs s cmd anchor bundle receipt)))
+      (compare-fed s cmd 0 single granted)
+      (compare-fed s cmd 1 denied (hex-bytes "4241443100000017"))
+      (compare-fed s cmd 2 pair conflict)
+      (compare-fed s cmd 2 peer witness)
+      (blocked-adapter s cc native entry "(read 3 buf)" blocked bundle "" "")
+      (blocked-adapter s cc native entry "(read 0 buf)" blocked bundle "" "")
+      (blocked-adapter s cc native entry "(write 1 msg)" blocked bundle "" "")
+      (validated s cc memory "@/biscuit-auth-replay")
+      (quiet s "@/biscuit-auth-replay" 0)
+      (replay-fault s cc memory core "grant" "(return RootSignature)"
+        "(return ChainSignature)")
+      (replay-fault s cc memory core "identity" "(return Revoked)" "(return Duplicate)")
+      (replay-fault s cc memory core "restriction" "(return WiderQuota)"
+        "(return WiderExpiry)")
+      (replay-fault s cc memory core "authorize" "(return RequestLink)"
+        "(return Scope)")
+      (replay-fault s cc memory core "fact" "(return FactSignature)"
+        "(return FactLink)")
       (replay-fault s cc memory core "evidence" "(return NoFork)" "(return Shape)")
       (set! count (+ count 14)))
 
@@ -3636,6 +3752,8 @@
       "160-byte receipt|768 schedules|Replay exits silently with status 0|HKDF-SHA256|ChaCha20-Poly1305")
     (prepare-guide s "chunk_sync" 3
       "81-byte receipt|512 schedules|Replay exits silently with status 0|Ed25519|SHA-256|LZ77")
+    (prepare-guide s "biscuit_auth" biscuit-guide-blocks
+      "256-byte receipt|1,508 schedules|Replay exits silently with status 0|Ed25519|SHA-256|10,560")
     (prepare-guide s "tuf_update" tuf-guide-blocks
       "224-byte receipt|2,606 schedules|Replay exits silently with status 0|Ed25519|SHA-256|22,142")
     (prepare-guide s "ssh_cert" 3
@@ -3707,6 +3825,8 @@
     (run-guide s "secret_keeper" " 53 4b 45 31 44 33 22 11 88 77 66 55 20 00 00 00\n")
     (run-guide s "chunk_sync"
       " 43 53 50 31 00 00 00 2b 01\n 43 53 4f 31 00 00 00 2b 0f\n")
+    (run-guide s "biscuit_auth"
+      " 41 55 54 31 03 01 01 00\n 42 41 44 31 00 00 00 17\n 4d 49 53 31 03 00 00 00\n")
     (run-guide s "tuf_update"
       " 49 4e 53 31 01 00 00 08\n 44 45 4e 31 00 00 00 15\n 46 52 4b 31 01 00 00 00\n")
     (run-guide s "ssh_cert"
@@ -3779,6 +3899,7 @@
     (set! checks (+ checks (time-authority s)))
     (set! checks (+ checks (secret-keeper s)))
     (set! checks (+ checks (chunk-sync s)))
+    (set! checks (+ checks (biscuit-auth s) biscuit-guide-blocks))
     (set! checks (+ checks (tuf-update s) tuf-guide-blocks))
     (set! checks (+ checks (ssh-cert s)))
     (set! checks (+ checks (rpki-validator s)))
