@@ -2990,6 +2990,69 @@ static bool staggered_turns(Journal *j, unsigned epoch, const unsigned *submit,
     return j->ack <= j->end;
 }
 
+/* The fourth append separates two attempts on each disk. A delayed
+   fifth append fails, but its tick can still make the difference between
+   an early poll and a completed retry of a three-record snapshot. */
+static bool failed_turns(Journal *j, unsigned epoch, const unsigned *submit,
+                         const unsigned *finish, const unsigned *repair,
+                         unsigned drops, unsigned modes, unsigned late, bool bug)
+{
+    static const unsigned fault[] = {IO_ERROR, IO_ERROR|OOM, IO_ERROR|OOM|DROP};
+    static const enum Outcome failure[] = {IO_FAILED, NO_MEMORY, DROPPED};
+    unsigned base = j->end, tag = (epoch+1) << 24;
+    Snapshots b = first_snapshots(j, epoch, submit, finish, modes);
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = repair[(i+epoch)%3];
+        unsigned flags = IO_ERROR|DROP;
+        enum Outcome result;
+        if (b.mode[k] == 3) {
+            flags = 0;
+            b.saved[k] = k+1;
+            b.heard[k] = bug ? 3 : k+1;
+            j->durable = base + votes(b.saved);
+            j->ack = base + votes(b.heard);
+            result = SYNCED;
+        } else if (b.mode[k] == 2) result = IO_FAILED;
+        else if (k < 2) result = SYNC_START;
+        else result = b.mode[k] ? DROPPED : IDLE;
+        record(j, b.disk[k], 2, flags, 0, result);
+    }
+    j->tail[++j->end] = tag+4;
+    record(j, WRITER, 1, 0, tag+4, APPEND);
+    /* A repeated error leaves the first snapshot pending. Laggards
+       that submitted a refresh before write four fail it here. */
+    bool retry[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = finish[(i+epoch)%3];
+        retry[k] = b.mode[k] < 2 && k < 2;
+        if (b.mode[k] == 2) {
+            b.saved[k] = k+1;
+            b.heard[k] = bug ? 4 : k+1;
+            j->durable = base + votes(b.saved);
+            j->ack = base + votes(b.heard);
+            record(j, b.disk[k], 1, 0, 0, SYNCED);
+        } else record(j, b.disk[k], 1, IO_ERROR|DROP, 0, retry[k] ? IO_FAILED : SYNC_START);
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        if (i == late) record(j, WRITER, 1, fault[epoch], tag+5, failure[epoch]);
+        unsigned k = finish[(2-i+epoch)%3], lost = drops & (1u << k);
+        enum Outcome result;
+        if (b.mode[k] == 2) result = SYNC_START;
+        else if (retry[k] && !i && late) result = BACKOFF;
+        else {
+            b.saved[k] = retry[k] ? 3 : 4;
+            if (!lost) b.heard[k] = bug ? 4 : b.saved[k];
+            result = lost ? DROPPED : SYNCED;
+        }
+        j->durable = base + votes(b.saved);
+        j->ack = base + votes(b.heard);
+        record(j, b.disk[k], 1, lost ? DROP : 0, 0, result);
+    }
+    j->end = j->durable;
+    record(j, REBOOT, 1, 0, 0, RECOVER);
+    return j->ack <= j->end;
+}
+
 typedef bool (*Rotation)(Journal *, unsigned, const unsigned *, const unsigned *,
                          const unsigned *, unsigned, unsigned, unsigned, bool);
 
@@ -3084,6 +3147,14 @@ static void staggered_refreshes(void)
     rotations(staggered_turns, stops, "staggered_refreshes", 106275456);
     CHECK(stops[0] == 662328 && stops[1] == 85248);
     CHECK(stops[2] == 77184 && stops[3] == 59976);
+}
+
+static void failed_refreshes(void)
+{
+    unsigned stops[4] = {0};
+    rotations(failed_turns, stops, "failed_refreshes", 88981200);
+    CHECK(stops[0] == 106128 && stops[1] == 410112);
+    CHECK(stops[2] == 250992 && stops[3] == 117504);
 }
 
 /* Certificates and cache outcomes after source reads 0 and 2. */
@@ -3355,6 +3426,7 @@ int main(void)
     TEST(reboot_retries());
     TEST(paired_refreshes());
     TEST(staggered_refreshes());
+    TEST(failed_refreshes());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
