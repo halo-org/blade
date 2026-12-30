@@ -307,4 +307,27 @@ for (const [first, second] of [['#abc', '#0ff'], ['#12f', '?123'],
         publish(next, src, tail, want);
     }
 }
+// Read windows that span two independently published lines. The line
+// break must remain visible when the second publication starts on a
+// new page or when the last byte sits at the end of memory.
+const priorParity = parity;
+for (const [a, b] of [['#f8a', '#3B07fe'], ['#abc', '#9b!'],
+                      ['#gfe', '#123'], ['#1234', '#a0?']]) {
+    for (const split of [out, bytes.length - 8]) {
+        const want = Buffer.from(bytes);
+        for (const [text, dst] of [[a, split - 8], [b, split]]) {
+            const input = Buffer.from(text);
+            input.copy(bytes, p);
+            input.copy(want, p);
+            publish(input, p, dst, want);
+        }
+        for (const n of [4, 5, 7, 8]) {
+            for (let left = 0; left <= n; ++left) {
+                const at = split - left;
+                publish(want.subarray(at, at + n), at, p + 9, want);
+            }
+        }
+    }
+}
+assert.equal(parity - priorParity, 240);
 console.log('effects_demo_v8=' + v8 + ' effects_demo_parity=' + parity + ' effects_demo_traps=' + traps);

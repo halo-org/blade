@@ -260,6 +260,35 @@ for (const hex of ['61', 'c280', 'eda080', 'f48fbfbf']) {
     }
 }
 
+// Publish a result immediately before a resident four-byte suffix. Feed
+// the combined range back across the page and consume that result after
+// the original data. Vary every possible continuation and lead byte.
+const resident = Buffer.from(edge.memory.buffer);
+const shadow = Buffer.from(resident.subarray(src));
+function place(block, at) {
+    block.copy(resident, at);
+    block.copy(shadow, at - src);
+}
+function filter(at, n, to) {
+    const block = shadow.subarray(at - src, at - src + n);
+    reference(block).copy(shadow, to - src);
+    assert.equal(edge.run(at, n, to), width);
+    assert.deepEqual(resident.subarray(src), shadow);
+}
+let readbacks = 0;
+for (let byte = 0; byte < 256; ++byte) {
+    for (const prefix of [Buffer.of(0x61, byte, 0x80), Buffer.of(0xf4, byte, 0x80, 0x80)]) {
+        const at = dst - prefix.length, tail = end - 4 - width;
+        place(prefix, at);
+        place(Buffer.of(0xf0, byte, 0x80, 0x80), end - 4);
+        filter(at, prefix.length, tail);
+        filter(tail, width + 4, dst);
+        filter(at, prefix.length + width, end - width);
+        readbacks += 2;
+    }
+}
+assert.equal(readbacks, 1024);
+
 const input = Buffer.alloc(dst - src);
 for (;;) {
     const n = readSync(process.stdin.fd, input, 0, input.length);
