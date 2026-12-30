@@ -345,5 +345,16 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 1408; n < 1536; ++n) message(input + offset, n);
+    /* Hash a sequence of length-prefixed records containing binary
+       data. Start at every byte alignment and end at every position
+       in two successive blocks, including inside the length fields. */
+    for (unsigned i = 0; i < 54; ++i) {
+        input[32 * i] = 0;
+        input[32 * i + 1] = 30;
+        for (unsigned j = 0; j < 30; ++j)
+            input[32 * i + 2 + j] = (uint8_t)(17 * i + 13 * j);
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 1536; n < 1664; ++n) message(input + offset, n);
     finish_cases();
 }
