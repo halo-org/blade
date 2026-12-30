@@ -15,34 +15,6 @@
 
     (+ base (<< value shift)))
 
-  (fn zero-value ((n u64)) bool
-    (bounds (stack 16) (steps 5))
-    (spec
-      (ensures (== result (old (== n 0)))))
-
-    (== n 0))
-
-  (fn nonzero-value ((n u64)) bool
-    (bounds (stack 16) (steps 5))
-    (spec
-      (ensures (== result (old (!= n 0)))))
-
-    (!= n 0))
-
-  (fn in-span ((x u64) (base u64) (n u64)) bool
-    (bounds (stack 16) (steps 6))
-    (spec
-      (ensures (== result (old (< (- x base) n)))))
-
-    (< (- x base) n))
-
-  (fn bits-equal ((x u64) (mask u64) (expected u64)) bool
-    (bounds (stack 16) (steps 6))
-    (spec
-      (ensures (== result (old (== (& x mask) expected)))))
-
-    (== (& x mask) expected))
-
   (fn select-word ((test bool) (yes u64) (no u64)) u64
     (bounds (stack 16) (steps 7))
 
@@ -102,7 +74,7 @@
     (let node (ref (at nodes i)))
     (let name (a64-name source node))
     (let n (len name))
-    (let arity (- (u64 node.end) (next-index i)))
+    (let arity (- (u64 node.end) (next-pos i)))
     (when (> n 7) (return A64Imm))
     (let rows (/ (len A64) 21))
     (for r 0 rows
@@ -130,8 +102,8 @@
     (uses (write o) (read words))
     (bounds (stack 144) (steps 262144))
 
-    (assert (== (% (+ (len words) 1) 9) 0))
-    (for i 0 (/ (next-index (len words)) 9)
+    (assert (== (% (next-pos (len words)) 9) 0))
+    (for i 0 (/ (next-pos (len words)) 9)
       (le o (read-unsigned (window words (* i 9) 8) 16) 4)))
 
   (fn finish-elf ((o (ref Buffer))) bool
@@ -143,34 +115,45 @@
     (not o.error))
 
   (struct AState
-    (ir (slice u8))
     (out (ref Buffer))
+    (ir (slice u8))
     (cur u64)
+    (limit u64)
+    (arg u64)
     (top u64)
     (depth u64)
+    (branch u64)
+    (predicate u64)
+    (mask u64)
+    (saved u64)
     (frame u64)
-    (count u64)
-    (limit u64)
     (entry u64)
+    (caller u64)
     (scratch-limit u8)
     (memory bool)
     (failed bool)
-    (align-mask u8)
     (checked bool)
     (leaf bool)
     (standalone bool)
-    (caller u64)
     (pair bool)
-    (scan-next u32)
+    (align-mask u8)
+    (count u64)
     (slot-base u64)
-    (arg u64)
-    (saved u64)
-    (branch u64)
     (base-reg u64)
-    (mask u64)
     (table u64)
     (quads u64)
     (loads u64)
+    (base-free bool)
+    (calls-entry bool)
+    (scaled u8)
+    (split-ready bool)
+    (scan-next u32)
+    (scan-load u32)
+    (low-pair u32)
+    (bias u64)
+    (second-bias u64)
+    (copies u64)
+    (space (mut-slice u64))
     (values (array u64 13))
     (homes (array u32 128))
     (scores (array u64 128))
@@ -178,24 +161,13 @@
     (reversed (array bool 66))
     (choices (array u64 2))
     (preloads (array u8 2))
-    (base-free bool)
-    (calls-entry bool)
-    (scaled u8)
-    (split-ready bool)
-    (low-pair u32)
-    (scan-load u32)
-    (bias u64)
-    (second-bias u64)
     (params-map (array u32 66))
     (incoming (array u8 66))
     (pc (array u64 66))
     (epilogues (array u32 64))
     (label (array u64 512))
     (levels (array u32 512))
-    (saves (array u64 13))
-    (predicate u64)
-    (copies u64)
-    (space (mut-slice u64)))
+    (saves (array u64 13)))
 
   (fn fail-op ((a (ref AState))) unit
     (uses (write a))
@@ -220,27 +192,31 @@
     (set! a.cur (+ p 1))
     (at a.ir p))
 
-  (fn previous-index ((i u64)) u64
-    (bounds (stack 16) (steps 5))
+  (fn set-stack-value ((a (ref AState)) (slot u64) (value u64)) unit
+    (uses (write a))
+    (bounds (stack 24) (steps 6))
 
-    (- i 1))
-
-  (fn next-index ((i u64)) u64
-    (bounds (stack 16) (steps 5))
-
-    (+ i 1))
+    (set! (at a.values slot) value))
 
   (fn stack-value ((a (ref AState)) (slot u64)) u64
     (uses (read a))
-    (bounds (stack 16) (steps 8))
+    (bounds (stack 16) (steps 4))
 
     (at a.values slot))
 
   (fn local-home ((a (ref AState)) (slot u64)) u32
     (uses (read a))
-    (bounds (stack 32) (steps 8))
+    (bounds (stack 32) (steps 4))
 
     (at a.homes slot))
+
+  (fn ir-byte ((a (ref AState)) (offset u64)) u64
+    (uses (read a))
+    (bounds (stack 32) (steps 6))
+    (spec
+      (ensures (== result (at a.ir (+ a.cur offset)))))
+
+    (at a.ir (+ a.cur offset)))
 
   (fn ir-word ((a (ref AState))) u64
     (uses (read a))
@@ -265,8 +241,7 @@
       (let b (pick-byte a))
       (set! x (| x (<< (& b 127) (* j 7))))
       (when (< b 128)
-        (when (and signed (>= b 64))
-          (set! x (| x (<< 0xffffffff (* (next-index j) 7)))))
+        (when (and signed (>= b 64)) (set! x (| x (<< 0xffffffff (* (next-pos j) 7)))))
         (return (u32 x))))
 
     (set! a.failed true)
@@ -352,7 +327,7 @@
 
   (fn sync-prefix ((a (ref AState)) (n u64) (home u64)) unit
     (uses (write a))
-    (bounds (stack 176) (steps 9216))
+    (bounds (stack 176) (steps 9152))
 
     (for i 0 n
       (invariant (<= i n))
@@ -363,19 +338,18 @@
 
   (fn result-register ((a (ref AState)) (i u64)) u64
     (uses (write a))
-    (bounds (stack 224) (steps 9279))
+    (bounds (stack 224) (steps 9245))
 
     (let (mut home) 0)
-    (when (and (== i 0) (== (at a.ir a.cur) WOp.Call))
-      (set! home (at a.incoming (at a.ir (+ a.cur 1)))))
-    (when (< (- (at a.ir a.cur) WOp.LocalSet) 2)
-      (set! home (at a.homes (at a.ir (+ a.cur 1)))))
+    (when (and (== i 0) (== (ir-byte a 0) WOp.Call))
+      (set! home (at a.incoming (ir-byte a 1))))
+    (when (< (- (ir-byte a 0) WOp.LocalSet) 2) (set! home (local-home a (ir-byte a 1))))
     (if (== home 0)
       (body
         (set! home i))
       (body
         (sync-prefix a i home)))
-    (set! (at a.values i) home)
+    (set-stack-value a i home)
     home)
 
   (fn vector-stream ((a (ref AState)) (slot u64)) bool
@@ -390,10 +364,8 @@
       (let op (read-op a))
       (when (and (nonzero-value expected) (<= op WOp.Call))
         (cond
-          (on (== op WOp.If) (body (set! depth (next-index depth))))
-          (on (and (== op WOp.End) (> depth 1))
-            (body
-              (set! depth (previous-index depth))))
+          (on (== op WOp.If) (body (set! depth (next-pos depth))))
+          (on (and (== op WOp.End) (> depth 1)) (body (set! depth (prev-pos depth))))
           (body
             (return false))))
       (when (and (in-span op WOp.LocalGet 3) (== a.arg slot))
@@ -429,9 +401,9 @@
 
   (fn local-op ((a (ref AState)) (wasm-op u64)) unit
     (uses (write a))
-    (bounds (stack 248) (steps 11499))
+    (bounds (stack 248) (steps 11455))
 
-    (let (mut home) (at a.homes a.arg))
+    (let (mut home) (local-home a a.arg))
     (let top a.top)
     (let word (add-shifted a.slot-base a.arg 10))
     (when (> home 31)
@@ -443,7 +415,7 @@
       (set! home 31))
     (when (== wasm-op WOp.LocalGet)
       (when (== home 0) (put-fields a (+ word 0x400000) top))
-      (set! (at a.values top) (select-word (== home 0) top home))
+      (set-stack-value a top (select-word (== home 0) top home))
       (set! a.top (+ top 1))
       (return unit))
     (let i (- top 1))
@@ -451,8 +423,8 @@
     (when (== wasm-op WOp.LocalSet) (set! a.top i))
     (when (== home 0) (return (put-fields a word (operand-register a i))))
     (sync-prefix a i home)
-    (to-register a home (at a.values i))
-    (set! (at a.values i) home))
+    (to-register a home (stack-value a i))
+    (set-stack-value a i home))
 
   (fn direct-backedge ((a (ref AState))) bool
     (uses (write a))
@@ -464,7 +436,7 @@
       (for i 0 76
         (invariant (<= i 76))
         (let op (read-op a))
-        (when (and (== op WOp.Branch) (== a.arg (next-index depth)))
+        (when (and (== op WOp.Branch) (== a.arg (next-pos depth)))
           (return
             (and
               (<= depth 2)
@@ -478,7 +450,7 @@
 
   (fn defer-loop-compare ((a (ref AState)) (j u64) (branch u64)) bool
     (uses (write a))
-    (bounds (stack 272) (steps 600095))
+    (bounds (stack 272) (steps 600091))
     (spec
       (ensures
         (implies result (!= (old j) 0))
@@ -498,9 +470,9 @@
     (set! (at a.label j) (^ branch 1))
     true)
 
-  (fn instruction ((words (slice u32)) (pos u64)) u32
+  (fn instruction ((words (slice u32)) (pos u64)) u64
     (uses (read words))
-    (bounds (stack 24) (steps 8))
+    (bounds (stack 24) (steps 4))
 
     (at words pos))
 
@@ -563,7 +535,7 @@
         (patch a.out site (+ code (select-word conditional (<< dist 5) dist)) 4))
       (return unit))
     (when (== wasm-op WOp.Branch)
-      (let inner (next-index row))
+      (let inner (next-pos row))
       (when (>= code 0x3100001f)
         (when (> (- here site) 1048576) (return (fail-op a)))
         (patch a.out site (+ (delta here site) 0x14000000) 4)
@@ -664,7 +636,7 @@
 
   (fn emit-memory ((a (ref AState)) (wasm-op u64)) unit
     (uses (write a))
-    (bounds (stack 336) (steps 14048))
+    (bounds (stack 336) (steps 14024))
 
     (let vector (>= wasm-op 256))
     (let store (and (>= wasm-op WOp.Store32) (!= wasm-op 0x100)))
@@ -681,11 +653,11 @@
     (when store
       (set! a.top (- i 1))
       (set! base 31)
-      (when (!= (at a.values i) A64Imm) (set! base (operand-register a i)))
+      (when (!= (stack-value a i) A64Imm) (set! base (operand-register a i)))
       (return (put-fields a bits base)))
     (let load (+ bits 0x400000))
     (when (or (== wasm-op WOp.LoadF32) vector)
-      (set! (at a.values i) 31)
+      (set-stack-value a i 31)
       (return (put-fields a load i)))
     (let d (result-register a i))
     (when
@@ -767,7 +739,7 @@
         (when (and (== fill 0x1ffffffff) (clear-words A64Imm length))
           (return (put-block a.out "b8004401 71001042 54ffffc1")))
         (return (put-block a.out "34000082 38001401 71000442 54ffffc1")))
-      (set! a.copies (next-index a.copies)))
+      (set! a.copies (next-pos a.copies)))
     (let signature (at a.params-map id))
     (let n (u64 (u8 signature)))
     (let live (- a.top n))
@@ -777,9 +749,9 @@
         (and
           (== live 1)
           (in-span (stack-value a 0) 4 27)
-          (== (at a.ir a.cur) WOp.Store32))
+          (== (ir-byte a 0) WOp.Store32))
         (body
-          (set! (at a.values 1) 0))
+          (set-stack-value a 1 0))
         (body
           (let _ (result-register a live)))))
     (let spill (spill-prefix a live false))
@@ -787,7 +759,7 @@
       (stack-edge a id (select-word spill (* live 16) 0)))
     (for i 0 n
       (invariant (<= i n))
-      (let k (select-word (< live (at a.incoming id)) (- n (next-index i)) i))
+      (let k (select-word (< live (at a.incoming id)) (- n (next-pos i)) i))
       (to-register a
         (+ k (at a.incoming id))
         (select-word (zero-value k) first-arg (stack-value a (+ live k)))))
@@ -795,16 +767,22 @@
     (emit-branch a 0x94000000 (at a.pc id))
     (when (>= signature 512)
       (when (> live 10) (return (fail-op a)))
-      (to-register a (next-index live) 1)
-      (set! (at a.values (next-index live)) (next-index live))
-      (set! (at a.values live) live))
+      (to-register a (next-pos live) 1)
+      (set-stack-value a (next-pos live) (next-pos live))
+      (set-stack-value a live live))
     (when (>= signature 256) (to-register a (stack-value a live) 0))
     (let _ (spill-prefix a live true))
     (set! a.top (+ live (>> signature 8))))
 
+  (struct ConditionalPair
+    (subtract u32)
+    (compare u32)
+    (predicate u32)
+    (select-op u32))
+
   (fn share-pairs ((a (ref AState)) (d u64) (source u64)) bool
     (uses (write a))
-    (bounds (stack 104) (steps 113))
+    (bounds (stack 80) (steps 92))
     (spec
       (ensures
         (implies result (>= (old d) 2))
@@ -820,18 +798,17 @@
         (>= d 8)
         (!= a.out.used a.base-reg))
       (return false))
-    (let w (view-as u32 (window a.out.data (- a.out.used 16) 16)))
-    (let sub (at w 0))
-    (let select-op (at w 3))
+    (let pair
+      (ref (at (view-as ConditionalPair (window a.out.data (- a.out.used 16) 16)) 0)))
     (when
       (or
-        (!= (& sub 0xffff07ff) (+ 0x51000000 (<< source 5) d))
-        (!= (at w 2) (+ (<< d 5) 0x7a411806))
-        (!= (& select-op 0xffe0fc1f) (+ (- d 2) 0x1a809000)))
+        (!= (& pair.subtract 0xffff07ff) (+ 0x51000000 (<< source 5) d))
+        (!= pair.predicate (+ (<< d 5) 0x7a411806))
+        (!= (& pair.select-op 0xffe0fc1f) (+ (- d 2) 0x1a809000)))
       (return false))
-    (set! (at w 0) (+ 0x53017c00 (<< source 5) d))
-    (set! (at w 2) (+ 0x7a401806 (<< d 5) (<< (& sub 0xf800) 5)))
-    (set! (at w 3) (- select-op 0x9000))
+    (set! pair.predicate (+ 0x7a401806 (<< d 5) (<< (& pair.subtract 0xf800) 5)))
+    (set! pair.subtract (+ 0x53017c00 (<< source 5) d))
+    (set! pair.select-op (- pair.select-op 0x9000))
     true)
 
   (fn tag-pair ((a (ref AState)) (base u64) (d u64) (inverse u64) (slot u64)) bool
@@ -854,15 +831,14 @@
     (let prev (- a.out.used 8))
     (set! (at a.out.data prev) (+ (- (at a.out.data prev) 31) (u8 d)))
     (set! d (add-shifted 0x7a400806 d 5))
-    (put-word a
-      (add-shifted (add-shifted d (- (u64 (at a.ir (+ a.cur 12))) base) 16) inverse 12))
-    (put-word a (add-shifted (+ d 4096) (- (u64 (at a.ir (+ a.cur 17))) base) 16))
+    (put-word a (add-shifted (add-shifted d (- (ir-byte a 12) base) 16) inverse 12))
+    (put-word a (add-shifted (+ d 4096) (- (ir-byte a 17) base) 16))
     (advance-ir a 13)
     true)
 
   (fn compare-chain ((a (ref AState)) (op u64)) bool
     (uses (write a))
-    (bounds (stack 432) (steps 15228))
+    (bounds (stack 432) (steps 15128))
 
     (let prefix (ir-word a))
     (when
@@ -881,15 +857,15 @@
         (in-span (u8 (>> prefix 16)) WOp.Equal 10)
         (bits-equal (ir-eight a (- a.cur 8)) 0xc0ffff00ff00ffff 0x28002000206a)
         (==
-          (instruction (view-as u32 a.out.data) (previous-index (/ a.out.used 4)))
+          (instruction (view-as u32 a.out.data) (prev-pos (/ a.out.used 4)))
           (add-shifted (add-shifted 0x11000000 (stack-value a 2) 5) a.arg 10)))
-      (set! (at a.out.data (previous-index a.out.used)) 0x91)
-      (set! (at a.values 2) 2)
+      (set! (at a.out.data (prev-pos a.out.used)) 0x91)
+      (set-stack-value a 2 2)
       (put-word a 0xb86069e2)
       (return true))
     (let slot (& (>> prefix 8) 127))
     (let i (- a.top 2))
-    (let next (next-index i))
+    (let next (next-pos i))
     (let left (stack-value a i))
     (let rhs (- (stack-value a next) A64Imm))
     (let home (local-home a slot))
@@ -919,7 +895,7 @@
       (return true))
     (when (or (>= (+ a.cur 8) a.limit) (>= a.top (select-word a.leaf 8 12)))
       (return false))
-    (let tail (ir-eight a (next-index a.cur)))
+    (let tail (ir-eight a (next-pos a.cur)))
     (let predicate (u8 (>> tail 48)))
     (let (mut invert) (select-word (== predicate WOp.Equal) 1 8))
     (when
@@ -954,13 +930,13 @@
       (and
         (> i 0)
         (bits-equal (ir-word a) 0xffffc0ff 0x72740041)
-        (== (stack-value a (previous-index i)) (previous-index i)))
+        (== (stack-value a (prev-pos i)) (prev-pos i)))
       (set! a.top i)
       (set! a.predicate 0)
       (put-fields a 0x54000040 invert)
       (put-fields a
         (add-shifted 0x32000000 (& (- 32 (>> (ir-word a) 8)) 31) 16)
-        (* (previous-index i) 33))
+        (* (prev-pos i) 33))
       (advance-ir a 4)
       (when
         (and shifted same
@@ -977,7 +953,7 @@
     true)
 
   (fn negative-immediate ((right u64)) bool
-    (bounds (stack 24) (steps 14))
+    (bounds (stack 24) (steps 13))
     (spec
       (ensures
         (implies result (> (old right) 8589930496))
@@ -1014,15 +990,15 @@
 
   (fn compare-op ((a (ref AState)) (op u64)) unit
     (uses (write a))
-    (bounds (stack 360) (steps 27476))
+    (bounds (stack 360) (steps 27419))
 
     (let (mut right) A64Imm)
     (when (!= op WOp.EqZero)
       (set! a.top (- a.top 1))
-      (set! right (at a.values a.top)))
+      (set! right (stack-value a a.top)))
     (let i (- a.top 1))
     (let (mut left) (operand-register a i))
-    (let next (at a.ir a.cur))
+    (let next (ir-byte a 0))
     (let condition (- (u64 (at "001;3<829222222328" (- op WOp.EqZero))) 48))
     (when
       (or
@@ -1057,7 +1033,7 @@
         (set! (at w 1) (+ 0x7a401002 left (<< right 16) (* condition 4)))
         (set! a.top 1)
         (advance-ir a 1)
-        (when (!= (at a.ir a.cur) WOp.If)
+        (when (!= (ir-byte a 0) WOp.If)
           (return
             (put-fields a
               (add-shifted 0x1a9f07e0 (^ condition 1) 12)
@@ -1088,7 +1064,7 @@
     (when (and (> i 0) (== i a.predicate) (in-span next WOp.And 2))
       (advance-ir a 1)
       (set! a.top i)
-      (set! right (at a.values (- a.top 1)))
+      (set! right (stack-value a (- a.top 1)))
       (set! op
         (select-word
           (== next WOp.Or)
@@ -1096,7 +1072,7 @@
           (add-shifted 0x1a8003e0 right 16))))
     (set! a.predicate a.top)
     (when (bits-equal (ir-word a) 0xffff80ff 0x1b720020)
-      (set! right (at a.homes (at a.ir (+ a.cur 1))))
+      (set! right (local-home a (ir-byte a 1)))
       (when (!= right 0)
         (advance-ir a 3)
         (set! a.predicate 0)
@@ -1166,7 +1142,7 @@
       (let i
         (select-word
           (and (zero-value edge) restore)
-          (- a.saved (* (+ pair 1) 2))
+          (- a.saved (* (next-pos pair) 2))
           (* pair 2)))
       (le a.out
         (+
@@ -1175,14 +1151,14 @@
             (select-word restore 0xa8c103e0 0xa9bf03e0)
             (+ 0xa90003e0 (<< (u64 restore) 22) (<< i 15)))
           (at a.saves i)
-          (<< (at a.saves (next-index i)) 10)) 4))
+          (<< (at a.saves (next-pos i)) 10)) 4))
 
     (when (nonzero-value (% a.saved 2))
       (le a.out
         (+ 0xf90003e0
           (<< (u64 restore) 22)
-          (at a.saves (previous-index a.saved))
-          (<< (previous-index a.saved) 10)) 4))
+          (at a.saves (prev-pos a.saved))
+          (<< (prev-pos a.saved) 10)) 4))
     (when (and restore (nonzero-value edge)) (le a.out edge 4)))
 
   (fn emit-results ((a (ref AState))) unit
@@ -1197,8 +1173,9 @@
 
   (fn arm-op ((a (ref AState)) (wasm-op u64)) unit
     (uses (write a))
-    (bounds (stack 568) (steps 2041403))
+    (bounds (stack 568) (steps 2041030))
 
+    (let (mut next) 0)
     (when (or (<= wasm-op WOp.Call) (== wasm-op WOp.RemainderU))
       (set! a.base-reg 0)
       (when (and (not a.leaf) (!= wasm-op WOp.RemainderU)) (set! a.mask 0)))
@@ -1206,19 +1183,20 @@
     (when (< wasm-op WOp.Return)
       (let (mut branch) a.branch)
       (when (or (== wasm-op WOp.If) (== wasm-op WOp.BranchIf))
-        (set! a.top (previous-index a.top))
+        (set! a.top (prev-pos a.top))
         (set! a.branch 0)
         (when (zero-value branch)
           (set! branch (+ (operand-register a a.top) 0x35000000)))
         (when (== wasm-op WOp.If)
+          (set! next (ir-word a))
           (when
             (and
               (zero-value a.top)
               (in-span a.limit a.cur 4096)
               (or
-                (bits-equal (ir-word a) 65535 0x0b0f)
-                (and (== branch 0x34000000) (== (ir-word a) 0x0b0f0041))))
-            (advance-ir a (select-word (== (ir-word a) 0x0b0f0041) 4 2))
+                (bits-equal next 65535 0x0b0f)
+                (and (== branch 0x34000000) (== next 0x0b0f0041))))
+            (advance-ir a (select-word (== next 0x0b0f0041) 4 2))
             (return
               (put-fields a branch
                 (<< (& (delta (at a.epilogues a.caller) a.out.used) 524287) 5))))
@@ -1230,11 +1208,11 @@
             (== wasm-op WOp.If)
             (not a.checked)
             (>= branch 0x54000000)
-            (bits-equal (ir-word a) 0x80ff80ff 0x00210020)
+            (bits-equal next 0x80ff80ff 0x00210020)
             (< (+ a.cur 4) a.limit)
-            (== (at a.ir (+ a.cur 4)) WOp.End))
-          (let from (local-home a (at a.ir (next-index a.cur))))
-          (let to (local-home a (at a.ir (+ a.cur 3))))
+            (== (ir-byte a 4) WOp.End))
+          (let from (local-home a (u8 (>> next 8))))
+          (let to (local-home a (>> next 24)))
           (when (and (nonzero-value from) (nonzero-value to))
             (advance-ir a 5)
             (return
@@ -1247,11 +1225,11 @@
           (select-word
             (== wasm-op WOp.Block) 0x0100000000000000
             (add-shifted a.out.used branch 32)))
-        (set! a.depth (next-index a.depth))
+        (set! a.depth (next-pos a.depth))
         (when
           (and
             (== wasm-op WOp.If)
-            (not (defer-loop-compare a (previous-index a.depth) branch)))
+            (not (defer-loop-compare a (prev-pos a.depth) branch)))
           (put-word a 0))
         (return unit))
       (return (control-op a wasm-op branch)))
@@ -1259,33 +1237,33 @@
       (emit-results a)
       (set! a.top 0)
       (when (and a.pair (nonzero-value a.depth))
-        (set! a.top (at a.levels (previous-index a.depth))))
+        (set! a.top (at a.levels (prev-pos a.depth))))
       (when (zero-value a.frame) (return (put-word a 0xd65f03c0)))
       (return (emit-branch a 0x14000000 (at a.epilogues a.caller))))
     (when (== wasm-op WOp.Call) (return (call-op a a.arg)))
     (when (== wasm-op WOp.Drop)
-      (set! a.top (previous-index a.top))
+      (set! a.top (prev-pos a.top))
       (return unit))
     (when (in-span wasm-op WOp.LocalGet 3) (return (local-op a wasm-op)))
     (when (== wasm-op WOp.Const32)
-      (set! (at a.values a.top) (+ A64Imm a.arg))
-      (set! a.top (next-index a.top))
+      (set-stack-value a a.top (+ A64Imm a.arg))
+      (set! a.top (next-pos a.top))
       (return unit))
     (when a.memory (return (emit-memory a wasm-op)))
     (when (in-span wasm-op WOp.EqZero 18) (return (compare-op a wasm-op)))
-    (let (mut y) (previous-index a.top))
+    (let (mut y) (prev-pos a.top))
     (when (== wasm-op WOp.F32ToBits)
       (return (put-fields a (add-shifted 0x1e260000 y 5) (result-register a y))))
     (when (== wasm-op WOp.BitsToF32)
       (put-fields a (add-shifted 0x1e270000 (operand-register a y) 5) y)
-      (set! (at a.values y) 31)
+      (set-stack-value a y 31)
       (return unit))
     (when (== wasm-op WOp.Select)
       (let i (- y 2))
       (let pair
         (add-shifted
           (<< (operand-register a i) 5)
-          (operand-register a (next-index i)) 16))
+          (operand-register a (next-pos i)) 16))
       (when (zero-value a.branch)
         (put-fields a 0x7100001f (<< (operand-register a y) 5))
         (set! a.branch 1))
@@ -1293,7 +1271,7 @@
         (add-shifted (+ pair 0x1a800000) (& a.branch 15) 12)
         (result-register a i))
       (set! a.branch 0)
-      (set! a.top (next-index i))
+      (set! a.top (next-pos i))
       (return unit))
     (let (mut shift) 0)
     (when
@@ -1302,7 +1280,7 @@
         (>= (stack-value a y) A64Imm)
         (in-span wasm-op WOp.ShiftLeft 5)
         (bits-equal wasm-op 1 0))
-      (let next (at a.ir a.cur))
+      (set! next (ir-byte a 0))
       (when
         (or
           (and (in-span next WOp.Add 2) (!= wasm-op WOp.RotateRight))
@@ -1312,25 +1290,25 @@
             (<< (& (stack-value a y) 31) 10)
             (- (at "00103" (- wasm-op WOp.ShiftLeft)) 48) 22))
         (set! wasm-op next)
-        (set! y (previous-index y))
+        (set! y (prev-pos y))
         (advance-ir a 1)))
-    (let (mut i) (previous-index y))
+    (let (mut i) (prev-pos y))
     (let x (operand-register a i))
     (when (== wasm-op WOp.Multiply)
       (set! shift 0x7c00)
       (when (not a.checked)
-        (if (and (nonzero-value i) (== (at a.ir a.cur) WOp.Add))
+        (if (and (nonzero-value i) (== (ir-byte a 0) WOp.Add))
           (body
-            (set! i (previous-index i))
+            (set! i (prev-pos i))
             (set! shift (<< (operand-register a i) 10))
             (advance-ir a 1))
           (body
             (when (bits-equal (ir-word a) 0xff80ff 0x6a0020)
-              (let addend (local-home a (at a.ir (next-index a.cur))))
+              (let addend (local-home a (ir-byte a 1)))
               (when (nonzero-value addend)
                 (set! shift (<< addend 10))
                 (advance-ir a 3)))))))
-    (set! a.top (next-index i))
+    (set! a.top (next-pos i))
     (let v (stack-value a y))
     (let (mut destination) i)
     (when (< wasm-op WOp.AddF32) (set! destination (result-register a i)))
@@ -1348,7 +1326,7 @@
                 (bits-equal (ir-eight a a.cur) 0xff80ffffffff 0x360041740241)
                 (and
                   (bits-equal (ir-eight a a.cur) 0xff80ff80ffffffff 0x7100410020740241)
-                  (== (at a.ir (+ a.cur 8)) WOp.Store32))))))
+                  (== (ir-byte a 8) WOp.Store32))))))
         (advance-ir a 3)
         (set! a.scaled 4)
         (when (< (& v 31) 2) (set! encoding (- encoding (<< (- 2 (& v 31)) 10)))))
@@ -1425,7 +1403,7 @@
         (when (and (< a.arg 64) (not (at a.reversed a.arg))) (set! short-stack false))
         (when (>= a.arg 64) (set! a.top (- a.top 3))))
       (when (and (== wasm-op WOp.Select) (> loops 0) a.leaf (<= (- a.top 3) 10))
-        (for i (- a.top 3) (previous-index a.top)
+        (for i (- a.top 3) (prev-pos a.top)
           (when
             (and (!= (stack-value a i) (at a.choices 0)) (zero-value (at a.choices 1)))
             (set!
@@ -1434,8 +1412,8 @@
       (when (and (< wasm-op (len StackEffects)) (!= (at StackEffects wasm-op) 57))
         (set! a.top (- (+ a.top 49) (at StackEffects wasm-op))))
       (when (in-span a.top 1 (len a.values))
-        (set!
-          (at a.values (previous-index a.top))
+        (set-stack-value a
+          (prev-pos a.top)
           (select-word (== wasm-op WOp.Const32) (+ A64Imm a.arg) 0)))
       (when (> a.top 8) (set! short-stack false))
       (when (and a.memory (>= a.arg 4096)) (set! a.mask 0xffffffff))
@@ -1446,19 +1424,19 @@
           (== wasm-op WOp.Const32)
           (> loops 0)
           (zero-value a.mask)
-          (in-span (at a.ir a.cur) WOp.And 3))
+          (in-span (ir-byte a 0) WOp.And 3))
         (set! a.mask a.arg))
       (when (in-span wasm-op WOp.Block 3)
         (when (>= a.depth (len a.label)) (return (fail-op a)))
         (set! (at a.label a.depth) loops)
-        (set! a.depth (next-index a.depth))
+        (set! a.depth (next-pos a.depth))
         (set! loops (+ loops (u64 (and (== wasm-op WOp.Loop) (< loops 3))))))
       (when (or (== wasm-op WOp.Else) (== wasm-op WOp.End))
         (for check 0 count
           (invariant (<= check count))
           (when (> (local-home a check) a.depth) (set! (at a.homes check) 0))))
       (when (== wasm-op WOp.End)
-        (set! a.depth (previous-index a.depth))
+        (set! a.depth (prev-pos a.depth))
         (set! loops (at a.label a.depth)))
       (when (in-span wasm-op WOp.LocalGet 3)
         (let (mut rank) (at a.scores a.arg))
@@ -1467,7 +1445,7 @@
             (body
               (set! rank (| rank A64Imm)))
             (body
-              (set! (at a.homes a.arg) (next-index a.depth)))))
+              (set! (at a.homes a.arg) (next-pos a.depth)))))
         (set! (at a.scores a.arg) (add-shifted (+ rank 0x200000000) 1 (* loops 2)))))
 
     (for clear 0 count
@@ -1527,7 +1505,7 @@
             (nonzero-value best)
             (and (not a.checked) (bits-equal a.saved 1 1) (> a.saved 3))))
         (set! (at a.saves a.saved) reg)
-        (set! a.saved (next-index a.saved)))
+        (set! a.saved (next-pos a.saved)))
       (when (zero-value best) (return (reserve-choices a r free)))
       (set! (at a.homes local) reg)))
 
@@ -1566,7 +1544,7 @@
     false)
 
   (fn one-use ((score u64) (home u64)) bool
-    (bounds (stack 24) (steps 18))
+    (bounds (stack 24) (steps 16))
     (spec
       (ensures
         (implies result (!= (old home) 0))
@@ -1578,7 +1556,7 @@
 
   (fn reverse-argument ((signature u64) (b (slice u8))) bool
     (uses (read b))
-    (bounds (stack 152) (steps 538))
+    (bounds (stack 152) (steps 181))
     (spec
       (ensures
         (implies result (== (old signature) 257))
@@ -1611,7 +1589,7 @@
     (for slot 0 count
       (invariant (<= slot count))
       (when (and (zero-value (local-home a slot)) (nonzero-value (at a.scores slot)))
-        (set! a.frame (next-index slot))))
+        (set! a.frame (next-pos slot))))
 
     (set! a.frame (* (/ (+ (* a.saved 2) a.frame 3) 4) 16))
     (when (nonzero-value (len a.space))
@@ -1636,14 +1614,14 @@
         (to-register a (at a.preloads i) (at a.choices i)))))
 
   (fn vector-copy ((length u64)) bool
-    (bounds (stack 24) (steps 13))
+    (bounds (stack 24) (steps 12))
     (spec
       (ensures (== result (or (== length (+ A64Imm 16)) (== length (+ A64Imm 32))))))
 
     (or (== length (+ A64Imm 16)) (== length (+ A64Imm 32))))
 
   (fn clear-words ((value u64) (length u64)) bool
-    (bounds (stack 24) (steps 18))
+    (bounds (stack 24) (steps 17))
     (spec
       (ensures
         (implies result (== (old value) 4294967296))
@@ -1657,6 +1635,8 @@
     (bounds (stack 344) (steps 1048576))
 
     (let w (view-as u32 (window a.out.data 120 120)))
+    (when (not (split-stream w)) (return false))
+    (set! a.out.used (+ a.out.used 4))
     (let edge (& (>> (instruction w 8) 10) 63))
     (when
       (or
@@ -1703,51 +1683,47 @@
 
     true)
 
-  (fn split-stream ((a (ref AState))) bool
-    (uses (write a))
-    (bounds (stack 136) (steps 1024))
+  (fn split-stream ((w (mut-slice u32))) bool
+    (uses (write w))
+    (bounds (stack 128) (steps 1024))
 
-    (let w (view-as u32 (window a.out.data 120 120)))
-    (when (or (!= (at w 2) 0x2a0103f0) (!= (at w 1) 0x8b2041e9)) (return false))
-    (let edge (& (>> (at w 14) 10) 63))
+    (when (or (!= (instruction w 2) 0x2a0103f0) (!= (instruction w 1) 0x8b2041e9))
+      (return false))
+    (let edge (& (>> (instruction w 14) 10) 63))
     (when
       (or
-        (> (+ (& (>> (at w 13) 10) 31) (& (>> (at w 15) 16) 31)) edge)
-        (>= edge (& (>> (at w 18) 9) 62))
-        (>= edge (& (>> (at w 20) 10) 63))
-        (>= edge (& (>> (at w 21) 15) 62))
-        (>= edge (& (>> (at w 24) 10) 63)))
+        (> (+ (& (>> (instruction w 13) 10) 31) (& (>> (instruction w 15) 16) 31)) edge)
+        (>= edge (& (>> (instruction w 18) 9) 62))
+        (>= edge (& (>> (instruction w 20) 10) 63))
+        (>= edge (& (>> (instruction w 21) 15) 62))
+        (>= edge (& (>> (instruction w 24) 10) 63)))
       (return false))
-    (set! (at w 0) 0x8b204069)
-    (set! (at w 1) 0x8b22406a)
+    (let pairs (view-as u64 w))
+    (set! (at pairs 0) 0x8b22406a8b204069)
     (for i 2 7
       (invariant (>= i 2) (<= i 7))
-      (set! (at w i) (at w (+ i 2))))
+      (set! (at w i) (instruction w (+ i 2))))
 
-    (let high (at w 9))
-    (set! (at w 8) (at w 14))
-    (set! (at w 9) 0x540000a8)
-    (set! (at w 10) (at w 13))
-    (set! (at w 11) (at w 15))
-    (set! (at w 12) 0x1a9f87e2)
-    (set! (at w 13) 0x1400000e)
+    (set! (at w 8) (instruction w 14))
+    (set! (at w 10) (instruction w 13))
+    (set! (at w 11) (instruction w 15))
+    (set! (at pairs 6) 0x1400000e1a9f87e2)
     (for j 8 15
       (invariant (>= j 8) (<= j 15))
-      (set! (at w (+ j 6)) (at w (+ j 9))))
+      (set! (at w (+ j 6)) (instruction w (+ j 9))))
 
-    (set! (at w 21) (at w 24))
-    (set! (at w 22) (at w 25))
-    (set! (at w 24) high)
+    (set! (at w 21) (instruction w 24))
+    (set! (at w 22) (instruction w 25))
+    (set! (at w 24) (instruction w 9))
+    (set! (at w 9) 0x540000a8)
     (set! (at w 5) 0x34000321)
     (set! (at w 7) 0x37300228)
     (set! (at w 16) 0x1a9113e2)
     (set! (at w 23) 0x14000004)
     (set! (at w 25) 0x6a0d017f)
-    (set! (at w 27) (at w 26))
+    (set! (at w 27) (instruction w 26))
     (set! (at w 26) 0x1a9113e2)
-    (set! (at w 28) 0x71000421)
-    (set! (at w 29) 0x54fffd21)
-    (set! a.out.used (+ a.out.used 4))
+    (set! (at pairs 14) 0x54fffd2171000421)
     true)
 
   (fn stream-loop ((a (ref AState)) (start u64) (jump bool)) bool
@@ -1823,12 +1799,12 @@
     (for i 0 length
       (invariant (<= i length))
       (let j (- n (+ i 5)))
-      (set! (at w j) (instruction w (- j 1))))
+      (set! (at w j) (instruction w (prev-pos j))))
 
     (if jump
       (body
         (set! (at w 0) (+ src 0x8b2041e0))
-        (set! (at tail 0) (+ (instruction tail 0) 1))
+        (set! (at tail 0) (next-pos (instruction tail 0)))
         (set! (at w (- n 11)) (+ (& (>> (instruction w (- n 10)) 5) 31) 0x373000e0)))
       (body
         (set! (at head 0) (+ (* src 65537) 0x8b0001e0))))
@@ -1881,9 +1857,9 @@
 
   (fn read-body ((a (ref AState)) (id u64)) unit
     (uses (write a))
-    (bounds (stack 128) (steps 1136))
+    (bounds (stack 128) (steps 1134))
 
-    (set! a.limit (previous-index (+ (leb32 a false) a.cur)))
+    (set! a.limit (prev-pos (+ (leb32 a false) a.cur)))
     (set! a.caller id)
     (set! a.arg (u8 (at a.params-map id)))
     (when (nonzero-value (pick-byte a))
@@ -1991,19 +1967,19 @@
         (promote-streams a count))
       (let reverse (and (== wasm-op WOp.Call) (at a.reversed a.arg)))
       (cond
-        (on (and (== wasm-op WOp.And) (== (at a.ir a.cur) WOp.EqZero))
+        (on (and (== wasm-op WOp.And) (== (ir-byte a 0) WOp.EqZero))
           (body
             (let pair
               (add-shifted
                 (<< (operand-register a (- a.top 2)) 5)
-                (operand-register a (previous-index a.top)) 16))
-            (set! a.top (previous-index a.top))
+                (operand-register a (prev-pos a.top)) 16))
+            (set! a.top (prev-pos a.top))
             (advance-ir a 1)
             (let deferred (mask-consumer a 0xffffffffffffffff a.cur (ir-word a)))
             (when (not deferred) (put-fields a 0x6a00001f pair))
             (put-fields a
               (select-word deferred (+ pair 0x0a000000) 0x1a9f17e0)
-              (result-register a (previous-index a.top)))))
+              (result-register a (prev-pos a.top)))))
         (body
           (when (== wasm-op WOp.Select)
             (for i 0 2
@@ -2011,14 +1987,14 @@
               (when (nonzero-value (at a.preloads i))
                 (for k 1 3
                   (invariant (>= k 1) (<= k 3))
-                  (let slot (- a.top (next-index k)))
+                  (let slot (- a.top (next-pos k)))
                   (when (== (stack-value a slot) (at a.choices i))
-                    (set! (at a.values slot) (at a.preloads i)))))))
+                    (set-stack-value a slot (at a.preloads i)))))))
           (when
             (and
               (== wasm-op WOp.Subtract) a.leaf
               (nonzero-value a.mask)
-              (== (at a.ir a.cur) WOp.Const32))
+              (== (ir-byte a 0) WOp.Const32))
             (let (mut resume) a.cur)
             (let _ (read-op a))
             (when (and (== a.arg a.mask) (bits-equal (ir-word a) 65535 0x4571))
@@ -2037,7 +2013,7 @@
             (== wasm-op WOp.LocalGet)
             (reverse-pair (window a.ir (- a.cur 2) (+ (- a.limit a.cur) 3)))))
         (when (not reverse) (advance-ir a 21))
-        (let i (previous-index a.top))
+        (let i (prev-pos a.top))
         (put-fields a
           (add-shifted 0x5ac00800 (operand-register a i) 5)
           (result-register a i)))
@@ -2050,7 +2026,7 @@
       (when
         (and
           (> a.top 8)
-          (or a.leaf (> a.top 12) (== (stack-value a (previous-index a.top)) 31)))
+          (or a.leaf (> a.top 12) (== (stack-value a (prev-pos a.top)) 31)))
         (return (fail-op a))))
 
     (when (or (!= (pick-byte a) WOp.End) (nonzero-value a.depth)) (return (fail-op a)))
@@ -2061,7 +2037,7 @@
         (>= (stack-value a 0) A64Imm)
         (not a.out.error)
         (stream-loop a (at a.pc id) (== a.low-pair a.out.used)))
-      (when (and a.split-ready (split-stream a) (stream-tags a)) (return unit))
+      (when (and a.split-ready (stream-tags a)) (return unit))
       (set! a.out.used (- a.out.used 4)))
     (when (nonzero-value a.top) (emit-results a))
     (set! (at a.epilogues id) a.out.used)
@@ -2069,7 +2045,7 @@
     (put-word a 0xd65f03c0))
 
   (fn table-loop ((quads u64)) bool
-    (bounds (stack 16) (steps 10))
+    (bounds (stack 16) (steps 9))
     (spec
       (ensures (implies result (>= (old quads) 6)) (== result (>= (old quads) 6))))
 
@@ -2084,7 +2060,7 @@
       (invariant (<= i n))
       (put-word a 0)
       (when (bits-equal i 1 1) (put-fields a 0xacff85e0 (<< i 15)))
-      (when (and (bits-equal i 1 0) (== (next-index i) n))
+      (when (and (bits-equal i 1 0) (== (next-pos i) n))
         (put-fields a 0x3d8001e0 (<< i 10)))))
 
   (fn linux-string ((a (ref AState)) (s (slice u8))) bool
@@ -2107,7 +2083,7 @@
           (set! word
             (| word (<< (select-word (and escaped (== b 110)) 10 b) (* (% n 4) 8))))
           (set! escaped false)
-          (set! n (next-index n))
+          (set! n (next-pos n))
           (when (or (== (% n 4) 0) (== (+ i 2) (len s)))
             (to-register a 12 (+ A64Imm word))
             (put-fields a 0xb90001ac (<< (/ (+ n 3) 4) 10))
@@ -2232,7 +2208,7 @@
             (in-span a.arg 1 4095)
             (or (< a.arg 64) (bits-equal a.arg 3 0))
             (< (at freq a.arg) 255))
-          (set! (at freq a.arg) (next-index (at freq a.arg)))
+          (set! (at freq a.arg) (next-pos (at freq a.arg)))
           (when (>= (at freq a.arg) (+ (u8 (< a.arg 64)) 3))
             (when (> (at freq a.arg) (at freq a.bias))
               (set! a.second-bias a.bias)
@@ -2240,7 +2216,7 @@
             (when (and (!= a.arg a.bias) (> (at freq a.arg) (at freq a.second-bias)))
               (set! a.second-bias a.arg)))))
 
-      (set! a.cur (next-index a.limit)))
+      (set! a.cur (next-pos a.limit)))
 
     (when (nonzero-value a.bias) (put-fields a 0x910001ee (<< a.bias 10)))
     (when (nonzero-value a.second-bias)
@@ -2248,7 +2224,7 @@
 
   (fn emit-linear ((ir (slice u8)) (o (ref Buffer)) (abi (ref Entry))) bool
     (uses (read ir abi) (write o))
-    (bounds (stack 10672) (steps 36028797018963968))
+    (bounds (stack 10664) (steps 36028797018963968))
 
     (let (mut state) (type AState))
     (let a (ref state))
@@ -2298,7 +2274,7 @@
             (>= d a.scratch-limit)
             (!= (& word 0x7c000000) 0x14000000)
             (!= (>> word 24) 0x7a))
-          (set! a.scratch-limit (u8 (next-index d))))
+          (set! a.scratch-limit (u8 (next-pos d))))
         (when (and (== (>> word 22) 0xa5) (in-span (& (>> word 10) 31) 4 4))
           (set! a.scratch-limit 8))))
     (for pass 0 2
@@ -2372,11 +2348,11 @@
         (when (>= (+ i 4) node.end) (return false))
         (when
           (equal-bytes
-            (a64-name source (ref (at nodes (next-index i))))
+            (a64-name source (ref (at nodes (next-pos i))))
             (a64-name source (ref (at nodes name))))
           (let field (ref (at nodes (+ i 4))))
           (when (zero-value field.size) (return (== field.flat 4)))
-          (return (== (at source (previous-index (+ field.start field.size))) 52))))
+          (return (== (at source (prev-pos (+ field.start field.size))) 52))))
       (set! i node.end))
 
     false)
@@ -2391,8 +2367,8 @@
       (decreases (- (len nodes) i))
       (let node (ref (at nodes i)))
       (when (or (== node.kind Tok.Meta) (== node.kind Tok.Fn))
-        (when (>= (next-index i) node.end) (return 0))
-        (let name (a64-name source (ref (at nodes (next-index i)))))
+        (when (>= (next-pos i) node.end) (return 0))
+        (let name (a64-name source (ref (at nodes (next-pos i)))))
         (if (== node.kind Tok.Fn)
           (body
             (when (equal-bytes name "run") (set! entry i)))
@@ -2419,7 +2395,7 @@
     (while (< i end)
       (decreases (- end i))
       (when (>= count 4) (return 0))
-      (let k (at nodes (next-index i) kind))
+      (let k (at nodes (next-pos i) kind))
       (when (and (== k Tok.Ref) (word-record source nodes (+ i 2)))
         (set! abi.align-mask (| abi.align-mask (u8 (<< 1 count)))))
       (when (and abi.checked (or (== k Tok.MutSlice) (== k Tok.Slice)))
@@ -2429,9 +2405,9 @@
               (and (nonzero-value count) (or (!= count 2) (!= k Tok.MutSlice)))
               (not (equal-bytes (a64-name source (ref (at nodes (+ i 2)))) "u8"))))
           (return 0))
-        (set! slices (next-index slices))
-        (set! count (next-index count)))
-      (set! count (+ count (parameter-lanes source nodes (next-index i))))
+        (set! slices (next-pos slices))
+        (set! count (next-pos count)))
+      (set! count (+ count (parameter-lanes source nodes (next-pos i))))
       (set! i (at nodes i end)))
 
     (set! abi.pair (and (== count 4) (== slices 2)))
@@ -2460,19 +2436,19 @@
       (when (== (at text i) 10)
         (if (zero-value start)
           (body
-            (set! start (next-index i)))
+            (set! start (next-pos i)))
           (body
             (set! end i)))))
 
     (assert (!= start 0))
-    (diag-header 7 (window text 0 (previous-index start)))
+    (diag-header 7 (window text 0 (prev-pos start)))
     (diag-span (a64-path) source node.start node.size (window text start (- end start)))
-    (when (< end n) (diag-help (window text (next-index end) (- n (next-index end)))))
+    (when (< end n) (diag-help (window text (next-pos end) (- n (next-pos end)))))
     false)
 
   (fn wasm-heights ((ir (slice u8)) (space (mut-slice u64))) bool
     (uses (read ir) (write space))
-    (bounds (stack 10000) (steps 36028797018963968))
+    (bounds (stack 9992) (steps 36028797018963968))
 
     (let (mut state) (type AState))
     (let a (ref state))
@@ -2496,12 +2472,11 @@
         (when (in-span wasm-op WOp.Block 3)
           (when (>= a.depth (len a.levels)) (return false))
           (set! (at a.levels a.depth) a.top)
-          (set! a.depth (next-index a.depth)))
+          (set! a.depth (next-pos a.depth)))
         (when (or (== wasm-op WOp.Else) (== wasm-op WOp.Return))
           (set! a.top 0)
-          (when (nonzero-value a.depth)
-            (set! a.top (at a.levels (previous-index a.depth)))))
-        (when (== wasm-op WOp.End) (set! a.depth (previous-index a.depth)))
+          (when (nonzero-value a.depth) (set! a.top (at a.levels (prev-pos a.depth)))))
+        (when (== wasm-op WOp.End) (set! a.depth (prev-pos a.depth)))
         (when (== wasm-op WOp.Call)
           (let signature (at a.params-map a.arg))
           (set! a.top (- a.top (u8 signature)))
@@ -2529,8 +2504,8 @@
     (while (< cursor (len nodes))
       (decreases (- (len nodes) cursor))
       (when (== (at nodes cursor kind) Tok.Fn)
-        (set! (at names function-count) (next-index cursor))
-        (set! function-count (next-index function-count)))
+        (set! (at names function-count) (next-pos cursor))
+        (set! function-count (next-pos function-count)))
       (set! cursor (at nodes cursor end)))
 
     (let (mut left) function-count)
@@ -2547,8 +2522,7 @@
             (let edge (at space (+ (* i 64) j)))
             (when (nonzero-value edge)
               (when (nonzero-value (at names j)) (set! ready false))
-              (let cost
-                (+ (at space (+ i 4096)) (previous-index edge) (at space (+ j 4160))))
+              (let cost (+ (at space (+ i 4096)) (prev-pos edge) (at space (+ j 4160))))
               (when (> cost peak) (set! peak cost))))
 
           (when ready
@@ -2566,7 +2540,7 @@
               (return StackError))
             (set! (at space (+ i 4160)) peak)
             (set! (at names i) 0)
-            (set! left (previous-index left)))))
+            (set! left (prev-pos left)))))
 
       (when (zero-value left) (return 0))
       (when (== before left)
@@ -2595,7 +2569,7 @@
       (o (ref Buffer))
       (abi (ref Entry))) u64
     (uses linux (read src nodes abi) (write work o))
-    (bounds (stack 121568) (steps 180143985094819845))
+    (bounds (stack 121568) (steps 180143985094819844))
 
     (let (mut ir) (Buffer (window work 0 1032192) 0 false))
     (let code
