@@ -198,6 +198,12 @@
 #include "rankriffle.h"
 #include "deckbalance.h"
 #include "deckorbit.h"
+#include "knockout.h"
+#include "deckpark.h"
+#include "dropwave.h"
+#include "deckmerge.h"
+#include "rankfold.h"
+#include "rankwait.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -2450,6 +2456,60 @@ static void deckorbit_cases(void) {
           "all positions fixed");
 }
 
+static void knockout_cases(void) {
+    check(knockout_sample(1, 0, 1, 1) == UINT64_C(0x08a97b0004e7feab),
+          "champion without a match");
+    check(knockout_sample(1, 1, 6, 5) == UINT64_C(0x7f3576e3a8469db8),
+          "second round bye");
+    check(knockout_sample(1, 63, 32, 1) == UINT64_C(0xb466fd359976678d),
+          "winner plays five rounds");
+}
+
+static void deckpark_cases(void) {
+    check(deckpark_sample(1, 5, 1, 8) == UINT64_C(0x08a97b0004e7feab),
+          "one free slot");
+    check(deckpark_sample(1, 1, 4, 5) == UINT64_C(0xc729ef54c087b9a1),
+          "wrap past two occupied slots");
+    check(deckpark_sample(1, 0, 5, 5) == UINT64_C(0x47709cd0080416cc),
+          "last probe crosses every occupied slot");
+}
+
+static void dropwave_cases(void) {
+    check(dropwave_sample(1, 63, 32, 1) == UINT64_C(0xec3c52280fafa953),
+          "no descents");
+    check(dropwave_sample(1, 0, 6, 5) == UINT64_C(0x5a7e5be80b57958c),
+          "three simultaneous drops");
+    check(dropwave_sample(1, 1, 6, 5) == UINT64_C(0x3e5336f2167828b1),
+          "one drop in each of three waves");
+}
+
+static void deckmerge_cases(void) {
+    check(deckmerge_sample(1, 4, 1, 8) == UINT64_C(0xc5527b8a51d3d2db),
+          "no comparisons");
+    check(deckmerge_sample(1, 63, 32, 1) == UINT64_C(0x3c31be08b29653b9),
+          "left halves exhausted first");
+    check(deckmerge_sample(1, 1, 6, 5) == UINT64_C(0x20aaa9d24f38ea6a),
+          "partial final merge uses five comparisons");
+}
+
+static void rankfold_cases(void) {
+    check(rankfold_sample(1, 63, 32, 1) == UINT64_C(0xc04a4ffc1caa0d60),
+          "best to keep the original order");
+    check(rankfold_sample(1, 1, 6, 5) == UINT64_C(0x8334ca452458cfb3),
+          "shorter of two best reversals");
+    check(rankfold_sample(1, 0, 6, 5) == UINT64_C(0x2f2fe99e9a3d99f0),
+          "reverse the entire deck");
+}
+
+static void rankwait_cases(void) {
+    check(rankwait_sample(1, 4, 1, 8) == UINT64_C(0x08a6160004e51d35),
+          "complete at the first tick");
+    check(rankwait_sample(1, 3, 6, 5) == UINT64_C(0xa8b09401fb22df63),
+          "shortest task at the back");
+    check(rankwait_sample(1, 63, 32, 1) == UINT64_C(0xb0ba8f0a05baa2ab),
+          "longest task finishes at tick 528");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -2665,4 +2725,10 @@ void test_kernels(void) {
     rankriffle_cases();
     deckbalance_cases();
     deckorbit_cases();
+    knockout_cases();
+    deckpark_cases();
+    dropwave_cases();
+    deckmerge_cases();
+    rankfold_cases();
+    rankwait_cases();
 }

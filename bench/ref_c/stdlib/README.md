@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 3,793 workloads in both Blade Dev and Release,
+The first command checks 3,889 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -289,6 +289,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [rankriffle](rankriffle.blade) | Position-weighted scores after repeated riffle shuffles |
 | [deckbalance](deckbalance.blade) | Smallest score difference between two hands for each prefix |
 | [deckorbit](deckorbit.blade) | Distance to the lowest position on each permutation cycle |
+| [knockout](knockout.blade) | Elimination rounds and wins by the champion in a knockout bracket |
+| [deckpark](deckpark.blade) | Distances to free slots around a circular parking lot |
+| [dropwave](dropwave.blade) | Removal rounds for cards below their left neighbors |
+| [deckmerge](deckmerge.blade) | Comparisons on each pass of bottom-up merge sort |
+| [rankfold](rankfold.blade) | Total distance from sorted positions after each possible prefix reversal |
+| [rankwait](rankwait.blade) | Completion times for round-robin jobs with lengths set by rank |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1576,6 +1582,48 @@ lowest position in that cycle. Blade visits starts in increasing order,
 so each new cycle starts at its lowest position. Following the links
 backward gives all distances in the cycle. Both record the distance
 from each position and the maximum distance.
+
+The knockout rows pair neighbors in each round. Higher ranks advance.
+An unpaired card advances without a win. C builds the next round from
+the winners. Blade finds the first opposing block that contains a
+higher rank. Both record the round each card loses, zero for the
+champion and the number of matches the champion wins.
+
+Each card parks in the first free slot clockwise from its preferred
+slot, starting there. For rank `r` and deck size `n` the preferred slot
+is `(r*r + n - 1) % n`. C steps past occupied slots. Blade keeps the
+next free slot for every starting point. Filling a slot redirects all
+its starting points to the next vacancy. Both record each distance
+and the longest distance.
+
+A drop wave removes every card whose immediate left neighbor has a
+higher rank at the start of the wave. C compacts the survivors after
+each wave. Blade finds the nearest higher rank to the left. A card
+falls one wave after the last card between them disappears. Without a
+higher rank to its left, it survives. Both record each card's removal
+wave, zero for survivors and the number of waves that remove cards.
+
+The merge rows count comparisons for run widths 1, 2, 4, 8 and 16 and
+record their sum. C merges sorted runs until one side runs out, then
+copies the rest without comparisons. Blade leaves both runs unsorted.
+The smaller of their two maxima is the last card taken by comparison,
+so the count is the number of cards at or below that rank.
+
+The fold rows reverse each nonempty prefix of the original deck and
+sum the distances between ranks and their new positions. C computes
+each sum directly. In Blade, extending the prefix shifts each previously
+reversed card one slot right. A histogram of original position plus
+rank counts how many of those cards have already reached or passed
+their sorted positions. Their distances grow by one. The others shrink
+by one. Both record all sums and the shortest length attaining the
+minimum.
+
+In the round-robin rows each card needs its rank plus one ticks of
+service. C gives each unfinished card a tick per pass in deck order.
+Blade computes the work before a card's final pass from the deck size
+and rank. Only earlier cards with higher ranks still take a turn ahead
+of it on that pass. Both record completion times in deck order and
+their sum weighted by one-based position.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

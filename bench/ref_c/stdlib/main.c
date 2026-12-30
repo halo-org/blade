@@ -423,5 +423,11 @@ int main(void) {
     bench_rankriffle();
     bench_deckbalance();
     bench_deckorbit();
+    bench_knockout();
+    bench_deckpark();
+    bench_dropwave();
+    bench_deckmerge();
+    bench_rankfold();
+    bench_rankwait();
     return fflush(stdout) != 0;
 }

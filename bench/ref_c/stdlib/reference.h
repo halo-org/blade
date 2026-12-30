@@ -266,6 +266,12 @@ void bench_pairarcs(void);
 void bench_rankriffle(void);
 void bench_deckbalance(void);
 void bench_deckorbit(void);
+void bench_knockout(void);
+void bench_deckpark(void);
+void bench_dropwave(void);
+void bench_deckmerge(void);
+void bench_rankfold(void);
+void bench_rankwait(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,
