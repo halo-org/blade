@@ -50,7 +50,7 @@ census: images
 	$(MAKE) inspect
 
 inspect: $(OUT)/census
-	@set -e; for form in unary alias byte-carry limbs top-byte rotate shift-carry; do \
+	@set -e; for form in unary alias byte-carry limbs top-byte rotate shift-carry feedback; do \
 	    out=$(OUT)/$$form; \
 	    $(OUT)/census --$$form $$out.bin > $$out.s; \
 	    $(AS) --64 -o $$out.o $$out.s; \

@@ -12,11 +12,12 @@ enum { INDEXED_OPERANDS = 8 * 4 * 4 * 8 * 8 * 16, BRANCH_CASES = 2 * INDEXED_OPE
        ALIAS_CASES = 4 * INDEXED_OPERANDS, BYTE_CARRY_CASES = 4 * INDEXED_OPERANDS,
        LIMB_CASES = 4 * INDEXED_OPERANDS, TOP_BYTE_CASES = 4 * INDEXED_OPERANDS,
        ROTATE_CASES = 4 * INDEXED_OPERANDS, SHIFT_CARRY_CASES = 4 * INDEXED_OPERANDS,
+       FEEDBACK_CASES = 4 * INDEXED_OPERANDS,
        SHIFT_BIT_CASES = 8 * 4 * 3 * 8 * 9 * 8 * 3 * 2,
        FLAG_SLOT = 1024, FALLTHROUGH = 0x13572468 };
 typedef struct {
     uint8_t code[40];
-    unsigned count, bit, shift, compare, high, byte_carry;
+    unsigned count, bit, shift, compare, high, byte_carry, set_low;
     unsigned reg, index, scale, width, cc, edge, next, move, size;
     int disp;
     int64_t imm;
@@ -31,6 +32,7 @@ static void indexed_operands(IndexedCase *b, unsigned n)
     static const int disp[] = {-255,-129,-128,-1,0,1,127,128};
     static const int bytes[] = {-128,-127,-1,0,1,15,126,127};
     b->byte_carry = 0;
+    b->set_low = 0;
     b->cc = n % 16;
     n /= 16;
     unsigned value = n % 8;
@@ -106,6 +108,23 @@ static void encode_shift_carry(IndexedCase *b, unsigned n)
     x_imm(&c, n & 1 ? X_SBB : X_ADC, b->width, slot, b->imm);
     b->move = c.n;
     x_set(&c, b->cc, xs(b->reg, b->index, b->scale, b->disp + FLAG_SLOT));
+    if (!x_link(&c)) abort();
+    b->size = c.n;
+}
+
+/* Write the condition into the low byte of its own input. The final
+   full-width operation must use both that byte and the original CF. */
+static void encode_feedback(IndexedCase *b, unsigned n)
+{
+    indexed_operands(b, n / 4);
+    b->set_low = 1;
+    XCode c = x_init(b->code, sizeof b->code, NULL, 0);
+    XRM slot = xs(b->reg, b->index, b->scale, b->disp);
+    x_imm(&c, n & 1 ? X_SUB : X_ADD, b->width, slot, b->imm);
+    b->next = c.n;
+    x_set(&c, b->cc, slot);
+    b->move = c.n;
+    x_imm(&c, n & 2 ? X_SBB : X_ADC, b->width, slot, ~b->imm);
     if (!x_link(&c)) abort();
     b->size = c.n;
 }

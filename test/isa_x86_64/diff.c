@@ -1250,6 +1250,54 @@ static unsigned unary_carries(uint64_t base, int shift)
     return tested;
 }
 
+/* SETcc preserves the carry and overwrites just the low byte. Derive
+   both inputs to the final ADC or SBB from the original word. */
+static unsigned condition_feedback(uint64_t base)
+{
+    uint8_t data[PAGE], want[PAGE];
+    memset(data, 0xb6, PAGE);
+    unsigned tested = 0, taken[4][16] = {{0}}, transfers[4] = {0};
+    for (unsigned i = 0; i < FEEDBACK_CASES; ++i) {
+        IndexedCase b;
+        encode_feedback(&b, i);
+        unsigned sub = i & 1, borrow = (i >> 1) & 1;
+        Sequence seq = {.n = b.size};
+        memcpy(seq.code, b.code, b.size);
+        seq.expected[0] = (sub ? SUB : ADD) + 1;
+        seq.expected[b.next] = SETCC + 1;
+        seq.expected[b.move] = (borrow ? SBB : ADC) + 1;
+        initial.gpr[b.reg] = base + 512;
+        initial.gpr[b.index] = 11;
+        unsigned off = 512 + 11 * b.scale + b.disp;
+        uint64_t sign = UINT64_C(1) << (b.width - 1), mask = sign + (sign - 1);
+        uint64_t edges[] = {0, 1, 15, 16, sign-1, sign, sign+1, mask};
+        uint64_t rhs = (uint64_t)b.imm & mask, other = mask - rhs;
+        for (unsigned in = 0; in < 2; ++in) {
+            initial.rflags = 0x202 | (in ? STATUS : 0);
+            uint64_t lhs = edges[b.edge] ^ (in ? mask : 0);
+            uint64_t word = (sub ? lhs - rhs : lhs + rhs) & mask;
+            unsigned carry = sub ? lhs < rhs : word < lhs;
+            unsigned take = carry_condition(b.cc, sub, lhs, rhs, 0, word, sign);
+            uint64_t mixed = (word & ~UINT64_C(255)) | take;
+            uint64_t z = (borrow ? mixed - other - carry : mixed + other + carry) & mask;
+            memcpy(data + off, &lhs, b.width / 8);
+            memcpy(want, data, PAGE);
+            memcpy(want + off, &z, b.width / 8);
+            if (!check(0, &seq, data) || memcmp(arena, want, PAGE))
+                fail(tested, &seq, "condition feedback");
+            taken[i & 3][b.cc] += take;
+            transfers[i & 3] |= 1u << (2 * in + carry);
+            ++tested;
+        }
+    }
+    for (unsigned pair = 0; pair < 4; ++pair) {
+        if (transfers[pair] != 15) abort();
+        for (unsigned cc = 0; cc < 16; ++cc)
+            if (!taken[pair][cc] || taken[pair][cc] == tested / 64) abort();
+    }
+    return tested;
+}
+
 /* SETcc replaces one half of AX. A 32-bit write to EAX must clear
    the upper half of RAX even when AX sign-extends to a negative number. */
 static unsigned byte_aliases(uint64_t base)
@@ -1699,6 +1747,8 @@ static void differential(unsigned count)
     unsigned shifted = unary_carries(base, 1);
     if (shifted != 2 * SHIFT_CARRY_CASES) abort();
     if (unary != 2 * UNARY_CASES) abort();
+    unsigned feedback = condition_feedback(base);
+    if (feedback != 2 * FEEDBACK_CASES) abort();
     unsigned aliases = byte_aliases(base);
     if (aliases != 2 * ALIAS_CASES) abort();
     unsigned byte_ops = byte_carries(base);
@@ -1710,7 +1760,8 @@ static void differential(unsigned count)
     unsigned rotates = rotated_flags(base);
     if (rotates != 2 * ROTATE_CASES) abort();
     extended += updates + partial + updated + shifts + unary + aliases + byte_ops;
-    extended += limbs + top + rotates + shifted;
+    extended += limbs + top + rotates + shifted + feedback;
+    printf("feedback_sequences=%u\n", feedback);
     printf("shift_carry_sequences=%u\n", shifted);
     printf("rotate_sequences=%u\n", rotates);
     printf("top_byte_sequences=%u\n", top);
