@@ -351,5 +351,11 @@ int main(void) {
     bench_lightmap();
     bench_codeways();
     bench_wirecost();
+    bench_coinmiss();
+    bench_elbows();
+    bench_toleruns();
+    bench_seamcost();
+    bench_ringpicks();
+    bench_orbitlens();
     return fflush(stdout) != 0;
 }

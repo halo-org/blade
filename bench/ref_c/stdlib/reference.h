@@ -194,6 +194,12 @@ void bench_fuelstarts(void);
 void bench_lightmap(void);
 void bench_codeways(void);
 void bench_wirecost(void);
+void bench_coinmiss(void);
+void bench_elbows(void);
+void bench_toleruns(void);
+void bench_seamcost(void);
+void bench_ringpicks(void);
+void bench_orbitlens(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,

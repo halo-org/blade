@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 2,641 workloads in both Blade Dev and Release,
+The first command checks 2,737 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -217,6 +217,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [lightmap](lightmap.blade) | Horizontal and vertical lamp coverage on square grids with walls |
 | [codeways](codeways.blade) | Ways to split decimal prefixes into codes from 1 to 26 without leading zeros |
 | [wirecost](wirecost.blade) | Minimum wiring cost between points at Manhattan distances, including coincident points |
+| [coinmiss](coinmiss.blade) | Smallest positive sum missing from the subsets of a bag of coins |
+| [elbows](elbows.blade) | Right angles formed by marked cells in a row and column |
+| [toleruns](toleruns.blade) | Longest run of good samples within a repair budget |
+| [seamcost](seamcost.blade) | Cheapest paths from the top row of a grid to each bottom cell |
+| [ringpicks](ringpicks.blade) | Maximum reward for nonadjacent seats around a ring with one required gap |
+| [orbitlens](orbitlens.blade) | Tail lengths, periods and cycle entries in a graph with one successor per vertex |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -238,7 +244,7 @@ batch table and storage for 101 pairs off the stack. Each interval uses
 1,000,000,000,000 ns. The report restores 64-bit values before
 calculating ratios and medians.
 
-The report collects the final batches in a helper to keep the launch
+The report collects the final batches in helpers to keep the launch
 code within the verifier's per-function limit. It checks the rows in
 the same order as the C driver.
 
@@ -1024,6 +1030,44 @@ all points. Blade grows a tree by adding the closest point outside it.
 C processes edges by length and joins separate components. Different
 trees can minimize the cost, but the sorted edge lengths agree. Both
 record the coordinates, sorted lengths and total cost.
+
+The coin rows record each coin and the least positive sum that no
+subset can make. Blade sorts the coins and tracks the first missing
+sum. A coin no larger than that sum extends the range of reachable
+sums by its value. C marks reachable sums from largest to smallest
+for each coin so it cannot use the same coin twice.
+
+The elbow rows count triples of marked cells with a right angle at
+the middle cell. Blade multiplies the number of other marks in its
+row by the number in its column. C pairs the two endpoints and tests
+whether the corner is marked. Both record the grid, the count at each
+cell and the total.
+
+The run rows allow a fixed number of bad samples in a run. Blade uses
+the positions of bad samples to find the longest valid suffix of each
+prefix. C advances the start of a window until it meets the budget.
+Both record each sample and suffix length, then the start and length
+of the earliest longest run. An empty run starts at zero.
+
+A seam visits one cell per row from top to bottom. Each step stays in
+the same column or moves one column left or right. Blade adds the cost
+of each cell to the least cost of reaching a predecessor. C enumerates
+complete seams. Both record the grid, the minimum cost at each bottom
+cell and the leftmost cheapest endpoint and its cost.
+
+The ring rows choose seats for maximum reward. Neighbors cannot both
+be chosen, including the first and last seats. Blade leaves each seat
+empty in turn and solves the remaining line of seats by keeping the
+best totals for the previous two prefixes. C enumerates valid subsets
+and updates the total for each seat left empty. Both record the rewards,
+the best total for each gap and the first best gap and its total.
+
+The orbit rows follow successors from each vertex until a vertex
+repeats. Blade marks visited vertices and finds the first occurrence
+of the repeated vertex in the path. C uses two walkers at different
+speeds to locate the cycle. Both record the successors, the tail
+length, period and cycle entry for each start, and the number of
+vertices on cycles.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
