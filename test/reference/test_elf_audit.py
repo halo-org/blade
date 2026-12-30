@@ -988,7 +988,7 @@ def layout_boundaries(tmp, sources, compiler, mode):
         assert result.stdout == reason, (sources, mode, result.stdout)
         rejected += 1
 
-    for region in (range(152), range(stub, table+16), range(end-16, end+1)):
+    for region in (range(168), range(stub, table+16), range(end-16, end+1)):
         for target in region:
             for offset, origin in ((128, 132), (table-4, table), (table, 0)):
                 if offset == 128 and target == stub:
@@ -1116,6 +1116,41 @@ def load_windows(tmp, sources, compiler, mode):
     del image[n:]
     image[:64] = original[:64]
 
+    # Give a copy of the ELF header its own mapping in the last user
+    # page. Try every file suffix in both header orders. The added load
+    # may end exactly at the user limit, but only by zero-filling data.
+    last = (1 << 47)-4096
+    page = (ph+112+8191) & ~8191
+    image.extend(bytes(page-n))
+    image.extend(original[:64])
+    struct.pack_into('<Q', image, 32, ph)
+    struct.pack_into('<H', image, 56, 2)
+    for cut, (code, data) in product(range(64), permutations((ph, ph+56))):
+        image[code:code+56] = original[64:120]
+        addr = last+cut
+        struct.pack_into('<II6Q', image, data, 1, 6, page+cut, addr, addr, 64-cut, 64-cut, 4096)
+        refuse(native)
+        struct.pack_into('<Q', image, 24, addr)
+        refuse(elf)
+        struct.pack_into('<Q', image, 24, entry)
+        struct.pack_into('<I', image, data+4, 7)
+        refuse(elf)
+        struct.pack_into('<I', image, data+4, 5)
+        refuse(native)
+        struct.pack_into('<Q', image, data+40, 4096-cut)
+        refuse(elf)  # executable zero fill
+        struct.pack_into('<I', image, data+4, 6)
+        refuse(native)
+        tail = image.pop()
+        refuse(elf)
+        image.append(tail)
+        struct.pack_into('<Q', image, data+40, 4097-cut)
+        refuse(elf)
+        struct.pack_into('<QQ', image, data+40, 4096-cut, 8192)
+        refuse(elf)
+    del image[n:]
+    image[:64] = original[:64]
+
     # Preserve the sum of the two signed displacements, moving the call
     # and jump targets in opposite directions by up to one stub length.
     call, = struct.unpack_from('<i', image, 128)
@@ -1219,14 +1254,14 @@ def independent_controls(tmp):
             checks.append((result, (152+28+16)*8))
         subjects = samples + directories + [[codegen/'constants.blade'], [codegen/'copy_edges.blade']]
         layouts = list(product(subjects, profiles))
-        per_layout = 4*(152+44+17)-1 + 6 + 6 + 18
+        per_layout = 4*(168+44+17)-1 + 6 + 6 + 18
         for i, (sources, (compiler, mode)) in enumerate(layouts):
             directory = tmp/f'layout-{i}'
             directory.mkdir()
             result = pool.submit(layout_boundaries, directory, sources, BUILD/'compiler'/compiler, mode)
             checks.append((result, per_layout))
         windows = list(product(subjects, profiles + [('blade_rel', '--internal-release')]))
-        per_window = 120*4 + 11*12*4 + 56*2*7 + 28*2 + 65 + 12*31
+        per_window = 120*4 + 11*12*4 + 56*2*7 + 64*2*9 + 28*2 + 65 + 12*31
         for i, (sources, (compiler, mode)) in enumerate(windows):
             directory = tmp/f'windows-{i}'
             directory.mkdir()
@@ -1369,7 +1404,7 @@ def integrity(tmp, seed_rejections):
     total, changed = independent_controls(tmp)
     attempts += total
     rejected += changed
-    assert attempts == rejected and rejected >= 120000
+    assert attempts == rejected and rejected >= 145000
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 
 
