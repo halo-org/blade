@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 2,929 workloads in both Blade Dev and Release,
+The first command checks 3,025 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -235,6 +235,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [cutnodes](cutnodes.blade) | Vertices whose removal increases the number of connected components |
 | [freshspan](freshspan.blade) | Longest suffix without repeated symbols in each prefix |
 | [shortjobs](shortjobs.blade) | Completion order and waiting time under shortest-job-first scheduling |
+| [townhall](townhall.blade) | Minimum total walking distance and all optimal meeting sites |
+| [rectpins](rectpins.blade) | Axis-aligned rectangles and squares with marked corners, grouped by height |
+| [queenview](queenview.blade) | Visible neighbors of each queen along rows, columns and diagonals |
+| [rowcover](rowcover.blade) | Fewest rows and columns covering all marks in each prefix of rows |
+| [hillpaths](hillpaths.blade) | Length and multiplicity of the longest climbs from each grid cell |
+| [drybasins](drybasins.blade) | Spill heights, retained water and flooded area on a height grid |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1154,6 +1160,44 @@ with ties broken by input order. Blade scans unfinished jobs and jumps
 over idle time. C keeps jobs in stable duration order and advances the
 clock one tick at a time when idle. Both record arrivals, durations,
 job IDs in service order, completion times and total waiting time.
+
+Each resident walks along grid lines to a meeting site. C adds the
+Manhattan distances at every candidate. Blade sorts the coordinates
+independently. Each pair of outer coordinates contributes its separation
+when the site lies between them. The two median intervals give every
+optimal site. Both record the residents, the minimum distance sum, the
+first optimal site in x then y order and the number of optimal sites.
+
+For each pair of rows, Blade intersects the column masks. Each pair of
+common columns defines a rectangle. Columns separated by the row gap
+form squares, counted with a shifted intersection. C picks opposite
+corners and tests the others. Both record the row masks and the counts
+by height. Squares contribute to both counts.
+
+Queens block sight beyond the first occupied square in each direction.
+Blade remembers the previous queen on each line and credits both ends
+of a visible pair. C follows each of eight rays until it reaches a queen
+or leaves the board. Both record the board and the number of visible
+neighbors for each queen in row order.
+
+For each choice of rows, Blade counts the columns still needed to cover
+all marks. C finds a maximum matching between rows and columns by
+augmenting it as rows arrive. Its size equals the minimum cover size by
+König's theorem. Both record each row mask and the minimum cover size
+through that row.
+
+A climb may step to any strictly higher orthogonal neighbor. Blade
+processes cells in descending height order. C follows uphill paths
+recursively and caches each result. Both record the heights and, for
+each start, the number of cells on a longest climb and how many climbs
+reach that length. A peak has one climb of length one.
+
+Water escapes along orthogonal paths to the perimeter. A cell's spill
+height is the lowest possible maximum height along such a path. Blade
+starts the interior at the highest possible level and lowers it until
+stable. C starts at the boundary and finalizes the lowest accessible
+cell first. Both record ground and spill heights, total water volume
+and the number of cells retaining water.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

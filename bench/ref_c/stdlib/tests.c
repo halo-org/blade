@@ -144,6 +144,12 @@
 #include "cutnodes.h"
 #include "freshspan.h"
 #include "shortjobs.h"
+#include "townhall.h"
+#include "rectpins.h"
+#include "queenview.h"
+#include "rowcover.h"
+#include "hillpaths.h"
+#include "drybasins.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1904,6 +1910,60 @@ static void shortjobs_cases(void) {
           "single job without waiting");
 }
 
+static void townhall_cases(void) {
+    check(townhall_sample(1, 0, 1, 16) == UINT64_C(0xbdd900c0285687e6),
+          "single resident");
+    check(townhall_sample(1, 63, 24, 1) == UINT64_C(0x756a7d129dd2cb18),
+          "coincident residents");
+    check(townhall_sample(1, 17, 2, 16) == UINT64_C(0xc48b07696f947a6f),
+          "even split");
+}
+
+static void rectpins_cases(void) {
+    check(rectpins_sample(1, 0, 8, 0) == UINT64_C(0xe01e375092a5ac79),
+          "empty grid");
+    check(rectpins_sample(1, 63, 8, 16) == UINT64_C(0xc793403c2c06d131),
+          "all corner sets");
+    check(rectpins_sample(1, 5, 1, 16) == UINT64_C(0x0000000000000000),
+          "one pin");
+}
+
+static void queenview_cases(void) {
+    check(queenview_sample(1, 0, 8, 0) == UINT64_C(0x00000100000001b3),
+          "no pieces");
+    check(queenview_sample(1, 63, 8, 16) == UINT64_C(0x15da690dee151976),
+          "adjacent blockers");
+    check(queenview_sample(1, 7, 1, 16) == UINT64_C(0x0000000000000000),
+          "lone queen");
+}
+
+static void rowcover_cases(void) {
+    check(rowcover_sample(1, 0, 8, 0) == UINT64_C(0x4efe15c813151841),
+          "empty cover");
+    check(rowcover_sample(1, 63, 8, 16) == UINT64_C(0xbde2091358c8ae99),
+          "complete matching");
+    check(rowcover_sample(1, 2, 8, 3) == UINT64_C(0xf91115a659eb7640),
+          "sparse rows");
+}
+
+static void hillpaths_cases(void) {
+    check(hillpaths_sample(1, 0, 8, 1) == UINT64_C(0x7c1e642850a09381),
+          "flat field");
+    check(hillpaths_sample(1, 63, 1, 32) == UINT64_C(0xe139e3007f92bed4),
+          "single peak");
+    check(hillpaths_sample(1, 15, 7, 8) == UINT64_C(0x523f6e694ee0799d),
+          "branching climbs");
+}
+
+static void drybasins_cases(void) {
+    check(drybasins_sample(1, 0, 8, 1) == UINT64_C(0xfae2de5f9147b529),
+          "level ground");
+    check(drybasins_sample(1, 63, 2, 16) == UINT64_C(0xae6ead7ca96e3cad),
+          "only perimeter cells");
+    check(drybasins_sample(1, 14, 8, 16) == UINT64_C(0xaae01128fd1a4302),
+          "deep pools");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -2065,4 +2125,10 @@ void test_kernels(void) {
     cutnodes_cases();
     freshspan_cases();
     shortjobs_cases();
+    townhall_cases();
+    rectpins_cases();
+    queenview_cases();
+    rowcover_cases();
+    hillpaths_cases();
+    drybasins_cases();
 }

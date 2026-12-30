@@ -369,5 +369,11 @@ int main(void) {
     bench_cutnodes();
     bench_freshspan();
     bench_shortjobs();
+    bench_townhall();
+    bench_rectpins();
+    bench_queenview();
+    bench_rowcover();
+    bench_hillpaths();
+    bench_drybasins();
     return fflush(stdout) != 0;
 }
