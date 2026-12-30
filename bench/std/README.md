@@ -2285,3 +2285,57 @@ Independent Python checks search a list of open orders, keep all
 reachable spending and coupon pairs, enumerate tag sets, try every
 choice of rack eviction and extend sets of reachable postage amounts.
 Input coverage and digest checks match the mirror benchmarks.
+
+## Table games
+
+Each `zytable-<operation>-<n>-<salt>` row uses the vehicle benchmarks'
+64 sequences of three-bit digits and SHA-512 checksum scheme. Positions
+start at zero. Result fields take one byte unless noted otherwise.
+
+- `zytable_bowling` scores seven-pin frames. Each roll knocks down as
+  many pins as its digit allows, up to the number still standing. A
+  strike ends the frame after one roll and scores the next two rolls
+  again. Clearing the pins on the second roll scores the next roll
+  again. The result gives the running score after each roll, counting
+  only pins already knocked down.
+- `zytable_boxes` draws the twelve sides of a two-by-two grid of boxes.
+  Horizontal edges come first, then vertical edges, each in row order.
+  Each digit modulo the number of undrawn edges selects one of them in
+  that order. A player who completes a box keeps the turn. Each move
+  records the edge and both players' cumulative box masks. The first
+  player uses the low four bits, with box numbers in row order.
+- `zytable_drops` alternates players on a four-by-four board. The low
+  two bits choose a column. A disc falls to the lowest free cell. A
+  full column costs a turn. The result records the cell in row order
+  from the bottom, or 255 for a full column, and a mask of new lines
+  of four. From low to high the bits mean horizontal, vertical, rising
+  left and rising right. A guard bit between rows prevents wrapping.
+- `zytable_mancala` starts with three seeds in each of three pits per
+  player. Stores at positions three and seven start empty. Each digit
+  modulo three selects a pit on the current side. Sow its seeds in
+  increasing circular order, skipping the other store. Landing in the
+  player's store earns another turn. Landing in an empty pit on that
+  side captures the last seed and the opposite seeds if any are there.
+  Choosing an empty pit passes. Each turn records the landing position
+  or 255 for a pass, then both stores. The final eight counts follow.
+- `zytable_matches` compares every three-digit window with the first.
+  It records exact matches and matches in the wrong position. Sliding
+  frequency counts track the total overlap without reusing any digit.
+- `zytable_melds` groups tiles into equal triples or runs of three
+  consecutive ranks. Each prefix records the most disjoint groups and
+  the largest number of triples at that optimum. Three runs starting
+  at one rank can become three triples. Tracking zero to two starts
+  at each of the previous two ranks therefore suffices.
+- `zytable_slides` moves nonzero tiles left. Equal adjacent ranks merge
+  into the next rank, scanning from the left without merging a new tile
+  again. The result gives all `n` ranks with zeros on the right, then
+  the sum of two to the power of each merged rank in 16 little-endian
+  bits.
+
+Independent Python checks rescore completed frames, track undrawn
+edges and occupied cells, follow each player's sowing path, remove
+matches, search disjoint groups and pair compacted tiles. They compare
+lengths, result bytes and SHA-512 digests on both tiers for the timed
+rows, alternate salts, all octal sequences of lengths three through
+five and all length-twelve sequences over zero and seven. Digest checks
+use both hashlib and libsodium.
