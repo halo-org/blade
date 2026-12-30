@@ -738,6 +738,25 @@ static void reload(uint32_t x, uint32_t y) {
     returns(mixed * (y - mixed), lines / 8);
 }
 
+/* Both the square and the doubling read their own destination.
+   Subtract the doubled value from the live square before returning. */
+static void square_difference(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 8; ++i) {
+        unsigned a = 1 + i % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nsub r0 r%u\nmul r0 r0\n"
+                         "xor r%u r0\nadd r%u r%u\nsub r0 r%u\nret\n",
+                         x, a, y, a, a, a, a, a);
+        check(n > 0 && (size_t)n < sizeof source - pos, "square IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + 4 + 4 * 3 + 1;
+    }
+    exercise(want);
+    uint64_t delta = (uint64_t)x - y, square = delta * delta;
+    returns(square - 2 * (square ^ y), lines / 8);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -926,5 +945,9 @@ int main(int argc, char **argv) {
     reload(65537, 65535);
     reload(INT32_MAX, UINT32_C(1) << 31);
     reload(UINT32_MAX, UINT32_MAX);
+    square_difference(0, UINT32_MAX);
+    square_difference(65537, 65535);
+    square_difference(INT32_MAX, UINT32_C(1) << 31);
+    square_difference(UINT32_MAX, UINT32_MAX);
     finish_cases();
 }

@@ -809,5 +809,27 @@ int main(int argc, char **argv) {
                   ast[tail].end == p->end - 1 && !ast[tail].next, "last atom");
         }
     }
+    /* Each string hides a close after an escaped quote. Unwind the
+       stack with empty strings next to bare atoms, without spaces. */
+    const char opening[] = "(;(\n\"\\\")\"";
+    for (unsigned n = 1; n <= 16; ++n) {
+        size_t width = sizeof opening - 1, start = size - n * (width + 4);
+        memset(source + size - 1024, ' ', 1024);
+        for (unsigned i = 0; i < n; ++i) {
+            memcpy(source + start + i * width, opening, width);
+            memcpy(source + size - 4 * (i + 1), "\"\"x)", 4);
+        }
+        exercise(1024);
+        check(used == 4 * n, "unwind size");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned id = 2 * i + 1, last = used - 2 * i;
+            node *p = ast + id;
+            check(p->start == start + i * width && p->end == size - 4 * i &&
+                  p->first == id + 1 && p->next == (i ? last + 1 : 0), "unwind links");
+            check(p[1].next == id + 2 && ast[last - 1].next == last && !ast[last].next &&
+                  ast[last - 1].end == ast[last].start && ast[last].end == p->end - 1,
+                  "unwind siblings");
+        }
+    }
     finish_cases();
 }

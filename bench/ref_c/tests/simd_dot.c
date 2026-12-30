@@ -489,5 +489,16 @@ int main(int argc, char **argv) {
             exercise(odd ? sign * 0x1p-22f : 0.0f);
         }
     }
+    /* At a large exponent, add one and a half units in the last
+       place. Both sums round to the same even endpoint. Cancel the
+       starting value one lane later to recover the rounded increment. */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int odd = 0; odd < 2; ++odd) {
+            a[7] = sign * (0x1p120f + odd * 0x1p97f);
+            a[middle + 7] = sign * 0x1.8p97f;
+            a[count - lanes + 8] = -a[7];
+            exercise(sign * (odd ? 0x1p97f : 0x1p98f));
+        }
+    }
     finish_cases();
 }

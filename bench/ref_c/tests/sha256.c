@@ -387,5 +387,11 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 1920; n < 2048; ++n) message(input + offset, n);
+    /* Start and end inside fixed-width lines, spanning every final
+       block length on messages of at least 2048 bytes. */
+    for (unsigned i = 0; i < 224; ++i)
+        check(snprintf((char *)input + 10 * i, 11, "row %05u\n", i) == 10, "line length");
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 2048; n < 2176; ++n) message(input + offset, n);
     finish_cases();
 }

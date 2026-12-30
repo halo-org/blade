@@ -699,5 +699,26 @@ int main(int argc, char **argv) {
         feed(range, sizeof range);
         verify(align + edges + w * 64 + range[0], 49);
     }
+    /* Mark the beginning of each run of at least three delimiters.
+       Include runs that cross the ends of the circular mask. */
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + edges + w * 64 + w % 16;
+        p[0] = 0;
+        memcpy(p + 17, "0,1:2;3\"", 8);
+        p[41] = 255;
+        uint32_t twice = w | (w << 16);
+        for (unsigned j = 0; j < 16; ++j) {
+            unsigned bits = twice >> ((j + 15) % 16) & 15;
+            p[1 + j] = w & (1u << j) ? hits[j] : misses[j];
+            p[25 + j] = bits == 14 ? hits[j] : hits[j] | 128;
+        }
+    }
+    memset(flags, 0xff, sizeof flags);
+    run();
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 16, 40};
+        feed(range, sizeof range);
+        verify(align + edges + w * 64 + range[0], 42);
+    }
     finish_cases();
 }

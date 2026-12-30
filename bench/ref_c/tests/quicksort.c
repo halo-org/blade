@@ -568,5 +568,22 @@ int main(int argc, char **argv) {
         }
         compare_window(4, 33, 39);
     }
+    /* The three quarter samples lie just below the sign bit. The C
+       pivot uses the ends instead, where both keys are above it. */
+    for (unsigned word = 0; word < 177147; ++word) {
+        uint64_t *a = data + 3;
+        data[0] = data[37] = UINT64_MAX;
+        data[1] = data[38] = 0;
+        data[2] = data[39] = split;
+        for (unsigned i = 0; i < 34; ++i) a[i] = split;
+        a[0] = a[33] = split + 1;
+        a[9] = a[17] = a[25] = split - 1;
+        unsigned digits = word;
+        for (unsigned j = 0; j < 11; ++j) {
+            a[2 * j + 2] = split - 1 + digits % 3;
+            digits /= 3;
+        }
+        compare_window(3, 34, 40);
+    }
     finish_cases();
 }
