@@ -196,19 +196,14 @@ def check_tables(grammar):
     assert heads[:65] == sorted(heads[:65]) and heads[65] == "inv" and all(len(h) < 15 for h in heads)
     assert constants['Heads'] == ''.join(h.ljust(15) for h in heads)
     slots = ['~']*256
-    split = heads.index("mut")
-    for i, word in enumerate(heads[:split]):
+    for i, word in enumerate(heads):
         second = word[1] if len(word) > 1 else word[0]
-        h = (91*len(word)+((79*ord(word[0])) ^ (41*ord(second)) ^ ord(word[-1]))) & 255
+        h = (125*len(word)+((41*ord(word[0])) ^ (52*ord(second)) ^ (190*ord(word[-1])))) & 255
         assert slots[h] == '~'
-        slots[h] = chr(40+i)
-    assert constants['Slots'] == ''.join(slots).replace(chr(92), chr(92)*2)
-    extra = ['~']*32
-    for i, word in enumerate(heads[split:]):
-        h = (len(word)+((2*ord(word[0])) ^ (15*ord(word[1])) ^ ord(word[-1]))) & 31
-        assert extra[h] == '~'
-        extra[h] = chr(65+i)
-    assert constants['ExtraSlots'] == ''.join(extra)
+        slots[h] = chr(33+i)
+    escaped = ''.join(slots).replace(chr(92), chr(92)*2).replace('"', chr(92) + '"')
+    assert constants['Slots'] == escaped
+    assert 'ExtraSlots' not in constants
     assert int(constants['BadToken']) == len(grammar.terms)
     kinds, = [d for d in lex[4:] if d[:2] == ('enum', 'Tok')]
     assert kinds[2] == 'u32'
