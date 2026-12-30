@@ -1283,7 +1283,13 @@
         (if (null? (cdr (cdr x))) (branch-on (car (cdr x)) (not yes) #f) (fail "bad not arity" x))
         (if (= (car x) 'and) (short-circuit (cdr x) yes #f)
           (if (= (car x) 'or) (short-circuit (cdr x) yes #t)
-            (branch-test yes (dispatch x (assq (car x) (vector-ref ops (symbol-slot (car x))))))))))
+            ; A direct bool call leaves ZF set exactly when it returns
+            ; false. Builtin expressions do not follow the call ABI.
+            (if (set! cc (assq (car x) (vector-ref ops (symbol-slot (car x)))))
+              (branch-test yes ((cdr cc) x))
+              (if (= (set! cc (dispatch x #f)) 'bool)
+                (jump (if yes 0x850f 0x840f) 6)
+                (branch-test yes cc)))))))
     (if (symbol? x) (test-name x (assq x env) yes) (branch-test yes (expr x))))))
 ; Compare frame scalars in place. The sign-extended imm8 has the
 ; same value for either signedness, so the left type still selects CC.
@@ -1611,8 +1617,11 @@
               (set! pc (store-le! (if (> pc limit) (grow 1) image) pc 0x50 1))) nil)
           (set! pc (store-le! (if (> pc limit) (grow 5) image) pc 0xe8 5))
           (set! calls (cons pc (cons p calls)))
-          ; RET imm16 discards the arguments unless their total exceeds 16 bits.
-          (if (> (car (cdr p)) 65535) (immediate 0xc48348 0xc48148 (car (cdr p))) nil)
+          ; RET imm16 preserves ZF. When the argument bytes do not
+          ; fit, ADD RSP in the caller clobbers ZF. Restore it for bool.
+          (if (> (car (cdr p)) 65535)
+            (begin (immediate 0xc48348 0xc48148 (car (cdr p)))
+              (if (= x 'bool) (test x) nil)) nil)
           (if (= x 'bool) (set! value-end pc) nil) x)
         (construct-value x p))))))
 (define expr (lambda (x)
@@ -1696,7 +1705,13 @@
 (define return-value (lambda (x)
   (if (if zero-result (= x zero-result) #f)
     (return-zero)
-    (begin (typed result-type x)
+    (begin
+      ; LEAVE, RET and jumps to a shared epilogue preserve flags.
+      ; XOR EAX,EAX in return-zero sets ZF. For true, follow XOR with
+      ; INC RAX to produce 1 and clear ZF. Keep RAX for value callers.
+      (if (= result-type 'bool)
+        (if (= x 'true) (le 0xc0ff48c031 5) (test (typed result-type x)))
+        (typed result-type x))
       (if (if (pair? result-type) (assq (car result-type) aggregates) #f)
         (begin
           ; PUSH the hidden destination, then POP RDI as in store.
