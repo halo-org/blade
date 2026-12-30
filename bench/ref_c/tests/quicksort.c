@@ -464,5 +464,23 @@ int main(int argc, char **argv) {
         }
         compare_range(35);
     }
+    /* The outer samples choose the largest key. The quarter samples
+       choose zero, so Blade's strict partition is empty. Vary each
+       remaining pair between the two orders of the extreme keys and
+       a pair straddling the unsigned midpoint. */
+    for (unsigned word = 0; word < 177147; ++word) {
+        data[1] = data[27] = UINT64_MAX;
+        data[8] = data[20] = 0;
+        data[14] = split;
+        unsigned digits = word;
+        for (unsigned j = 2; j < 14; ++j) {
+            if (j == 8) continue;
+            unsigned side = digits % 3;
+            data[j] = side == 0 ? 0 : side == 1 ? UINT64_MAX : split - j;
+            data[28 - j] = side == 0 ? UINT64_MAX : side == 1 ? 0 : split + j;
+            digits /= 3;
+        }
+        compare_range(27);
+    }
     finish_cases();
 }

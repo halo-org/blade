@@ -585,5 +585,28 @@ int main(int argc, char **argv) {
         feed(range, sizeof range);
         verify(align + edges + w * 64 + range[0], 43);
     }
+    /* Place the running parity of each delimiter mask 29 bytes
+       later. A hit toggles the parity until the next hit, even
+       when they lie on opposite sides of a word boundary. */
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + edges + w * 64 + w % 16;
+        p[0] = 0;
+        memcpy(p + 17, hits + 2, 13);
+        p[46] = ';';
+        unsigned parity = 0;
+        for (unsigned j = 0; j < 16; ++j) {
+            unsigned bit = w >> j & 1;
+            parity ^= bit;
+            p[1 + j] = bit ? hits[j] : misses[j];
+            p[30 + j] = parity ? hits[j] : hits[j] | 128;
+        }
+    }
+    memset(flags, 0xff, sizeof flags);
+    run();
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 16, 45};
+        feed(range, sizeof range);
+        verify(align + edges + w * 64 + range[0], 47);
+    }
     finish_cases();
 }

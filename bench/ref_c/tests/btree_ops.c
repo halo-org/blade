@@ -751,6 +751,31 @@ static void widen_gaps(unsigned n, int reverse) {
     finish_trace();
 }
 
+/* Replace every key by its high-bit twin. Alternate removals at
+   the ends of the original range and probe both versions before
+   draining the new range in reverse insertion order of the originals. */
+static void toggle_high(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t high = UINT32_C(1) << 31, mask = reverse ? UINT32_MAX : 0;
+    for (unsigned i = 0; i < n; ++i) command(add, mask ^ (i + 1), 0);
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t key = mask ^ (i % 2 ? n - i / 2 : i / 2 + 1);
+        uint32_t twin = key ^ high;
+        command(add, twin, 0);
+        command(drop, key, key);
+        command(probe, twin, twin);
+        command(probe, key, 0);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "high-bit replacement");
+    for (unsigned i = n; i > 0; --i) {
+        uint32_t twin = mask ^ high ^ i;
+        command(drop, twin, twin);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -871,6 +896,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         widen_gaps(domains[i], 0);
         widen_gaps(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        toggle_high(domains[i], 0);
+        toggle_high(domains[i], 1);
     }
     finish_cases();
 }
