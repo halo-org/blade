@@ -36,6 +36,20 @@
   (struct Argument
     (text (slice u8)))
 
+  (fn address ((text (slice u8))) u64
+    (uses (read text))
+    (bounds (stack 64) (steps 19))
+
+    (let (mut arg) (type (array Argument 1)))
+    (set! (at arg 0 text) text)
+    (at (view-as u64 arg) 0))
+
+  (fn arg-text ((index u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 40) (steps 4))
+
+    (argv index))
+
   (fn invalid ((why (slice u8))) u64
     (uses linux (read why))
     (bounds (stack 160) (steps 200))
@@ -45,10 +59,11 @@
 
   (fn parse-option ((s (slice u8)) (hex bool)) u64
     (uses (read s))
-    (bounds (stack 64) (steps 1536))
+    (bounds (stack 64) (steps 864))
 
     (let n (len s))
-    (when (or (== n 0) (> n 16) (and (not hex) (> n 8))) (return 0))
+    (when (> n 16) (return 0))
+    (when (or (== n 0) (and (not hex) (> n 8))) (return 0))
     (let (mut v) 0)
     (for i 0 n
       (invariant (<= i n) (<= i 16))
@@ -62,7 +77,7 @@
 
   (fn options ((r (ref Run)) (bench bool)) u64
     (uses linux (write r))
-    (bounds (stack 392) (steps 137438953472))
+    (bounds (stack 368) (steps 2147483648))
 
     (when (> (argc) 256) (return (invalid "too many arguments (maximum is 256)")))
     (set! r.forward (argc))
@@ -71,36 +86,37 @@
     (let (mut directory) false)
     (while (< i (argc))
       (decreases (- (argc) i))
-      (let flag (argv i))
+      (let flag (arg-text i))
       (set! i (+ i 1))
+      (let (mut value) "")
+      (when (< i (argc)) (set! value (arg-text i)))
       (cond
-        (on (equal-bytes flag "--")
+        (on (matches-word flag "--")
           (body
             (set! r.forward i)
             (set! i (argc))))
-        (on (equal-bytes flag "-o")
+        (on (matches-word flag "-o")
           (body
             (when (nonzero-word r.output) (return (invalid "duplicate -o")))
-            (when (or (>= i (argc)) (== (len (argv i)) 0) (equal-bytes (argv i) "--"))
+            (when (or (== (len value) 0) (matches-word value "--"))
               (return (invalid "expected a path after -o")))
             (set! r.output i)
             (set! i (+ i 1))))
-        (on (and (not bench) (equal-bytes flag "--replay"))
+        (on (and (not bench) (matches-word flag "--replay"))
           (body
             (when (nonzero-word r.replay) (return (invalid "duplicate --replay")))
-            (when (or (>= i (argc)) (== (parse-option (argv i) true) 0))
+            (when (== (parse-option value true) 0)
               (return (invalid "expected --replay HEX with 1 to 16 hex digits")))
             (set! r.replay i)
             (set! i (+ i 1))))
         (on
           (or
-            (and bench (equal-bytes flag "--trials"))
-            (and (not bench) (equal-bytes flag "--mutant")))
+            (and bench (matches-word flag "--trials"))
+            (and (not bench) (matches-word flag "--mutant")))
           (body
             (when (or (nonzero-word r.trials) (nonzero-word r.mutant))
               (return (invalid "duplicate run option")))
-            (let (mut choice) 0)
-            (when (< i (argc)) (set! choice (parse-option (argv i) false)))
+            (let choice (parse-option value false))
             (when (zero-word choice)
               (return (invalid "expected a positive trial count or mutation index")))
             (if bench
@@ -114,24 +130,20 @@
         (body
           (when
             (or
-              (and (>= (len flag) 9) (equal-bytes (window flag 0 9) "--target="))
+              (and (>= (len flag) 9) (matches-word (window flag 0 9) "--target="))
               (and
                 (>= (len flag) 14)
-                (equal-bytes (window flag 0 14) "--certificate=")))
+                (matches-word (window flag 0 14) "--certificate=")))
             (return
               (invalid "test and bench require a native build without a certificate")))
-          (when
-            (and
-              (> (len flag) 0)
-              (== (at flag 0) 45)
-              (or (< (len flag) 2) (!= (at flag 1) 45)))
+          (let dash (and (> (len flag) 0) (== (at flag 0) 45)))
+          (when (and dash (or (< (len flag) 2) (!= (at flag 1) 45)))
             (return (invalid "unknown run option")))
           (when (>= r.count (len r.inputs))
             (return (invalid "too many build arguments")))
-          (when (equal-bytes flag "--manifest") (set! manifest true))
-          (when (or directory (and (> (len flag) 0) (== (at flag 0) 45)))
-            (set! r.first (+ r.count 1)))
-          (set! directory (equal-bytes flag "--std-dir"))
+          (when (matches-word flag "--manifest") (set! manifest true))
+          (when (or directory dash) (set! r.first (+ r.count 1)))
+          (set! directory (matches-word flag "--std-dir"))
           (set! (at r.inputs r.count) (- i 1))
           (set! r.count (+ r.count 1)))))
 
@@ -141,7 +153,7 @@
     (when (and bench (zero-word r.trials)) (set! r.trials 5))
     (when (nonzero-word r.output)
       (for j 0 r.count
-        (when (equal-bytes (argv (at r.inputs j)) (argv r.output))
+        (when (equal-bytes (arg-text (at r.inputs j)) (arg-text r.output))
           (return (invalid "output path must not match an input file")))))
     0)
 
@@ -188,9 +200,9 @@
     (uses linux (read path) (syscall unlink-at))
     (bounds (stack 272) (steps 2048))
 
-    (let rc (i64 (syscall3 263 Cwd (ptr path) (* (u64 directory) 512))))
-    (when (or (== rc 0) (== (neg-errno rc) 2)) (return status))
-    (let code (io-error path "could not remove temporary file" (neg-errno rc)))
+    (let err (neg-errno (i64 (syscall3 263 Cwd (ptr path) (* (u64 directory) 512)))))
+    (when (or (== err 0) (== err 2)) (return status))
+    (let code (io-error path "could not remove temporary file" err))
     (when (zero-word status) (return code))
     status)
 
@@ -211,21 +223,14 @@
 
     2)
 
-  (fn launch ((args (slice Argument)) (out i64)) u64
+  (fn launch ((path (slice u8)) (pointers (slice u64)) (out i64)) u64
     (uses linux
-      (read args)
+      (read path pointers)
       (syscall clone-child)
       (syscall execute-file)
       (syscall redirect))
-    (bounds (stack 2520) (steps 524288))
+    (bounds (stack 392) (steps 262144))
 
-    (let path (at args 0 text))
-    (let (mut pointers) (type (array u64 258)))
-    (let words (view-as u64 args))
-    (for i 0 (len args)
-      (set! (at pointers i) (at words (* 2 i))))
-
-    (set! (at pointers (len args)) 0)
     (let pid (i64 (syscall5 56 17 0 0 0 0)))
     (when (< pid 0) (return (io-error path "could not start child" (neg-errno pid))))
     (when (== pid 0)
@@ -242,36 +247,37 @@
 
   (fn build-image ((r (ref Run)) (image (slice u8)) (mutant (slice u8))) u64
     (uses linux (read r image mutant))
-    (bounds (stack 3664) (steps 1048576))
+    (bounds (stack 1040) (steps 524288))
 
-    (let (mut args) (type (array Argument 66)))
-    (set! (at args 0 text) Compiler)
-    (set! (at args 1 text) "build")
+    (let (mut args) (type (array u64 67)))
+    (set! (at args 0) (address Compiler))
+    (set! (at args 1) (address "build"))
     (for i 0 r.count
       (let arg (at r.inputs i))
-      (set! (at args (+ i 2) text) (argv arg))
-      (when (== arg r.changed) (set! (at args (+ i 2) text) mutant)))
+      (let (mut value) (arg-text arg))
+      (when (== arg r.changed) (set! value mutant))
+      (set! (at args (+ i 2)) (address value)))
 
-    (set! (at args (+ r.count 2) text) "-o")
-    (set! (at args (+ r.count 3) text) image)
-    (launch (window args 0 (+ r.count 4)) 1))
+    (set! (at args (+ r.count 2)) (address "-o"))
+    (set! (at args (+ r.count 3)) (address image))
+    (launch Compiler args 1))
 
   (fn execute ((r (ref Run)) (image (slice u8)) (out i64)) u64
     (uses linux (read r image))
-    (bounds (stack 6736) (steps 1048576))
+    (bounds (stack 2568) (steps 524288))
 
-    (let (mut args) (type (array Argument 257)))
-    (set! (at args 0 text) image)
+    (let (mut args) (type (array u64 258)))
+    (set! (at args 0) (address image))
     (let (mut n) 1)
     (when (nonzero-word r.replay)
-      (set! (at args 1 text) "--replay")
-      (set! (at args 2 text) (argv r.replay))
+      (set! (at args 1) (address "--replay"))
+      (set! (at args 2) (address (arg-text r.replay)))
       (set! n 3))
     (for i r.forward (argc)
-      (set! (at args n text) (argv i))
+      (set! (at args n) (address (arg-text i)))
       (set! n (+ n 1)))
 
-    (launch (window args 0 n) out))
+    (launch image args out))
 
   (fn prepare-mutant ((r (ref Run)) (path (slice u8))) u64
     (uses linux (write r) (read path))
@@ -297,7 +303,7 @@
     (let (mut number) r.mutant)
     (for i r.first r.count
       (let arg (at r.inputs i))
-      (let file (argv arg))
+      (let file (arg-text arg))
       (let n (read-source file input 0))
       (when (== n (len input)) (return 3))
       (let source (window input 0 n))
@@ -342,18 +348,18 @@
         (and
           (== (at output (- i 1)) 32)
           (or
-            (equal-bytes (window output (- i 10) 10) " --replay ")
-            (equal-bytes (window output (- i 8) 8) " --seed ")))
-        (let (mut n) 0)
-        (while (and (< (+ i n) (len output)) (> (at output (+ i n)) 32) (< n 17))
-          (decreases (- 17 n))
-          (set! n (+ n 1)))
+            (matches-word (window output (- i 10) 10) " --replay ")
+            (matches-word (window output (- i 8) 8) " --seed ")))
+        (let (mut stop) i)
+        (while (and (< stop (len output)) (> (at output stop) 32) (< (- stop i) 17))
+          (decreases (- (len output) stop))
+          (set! stop (+ stop 1)))
 
-        (let hex (window output i n))
+        (let hex (window output i (- stop i)))
         (when (!= (parse-option hex true) 0)
           (diag-write "replay: blade test")
           (for j 0 r.count
-            (replay-arg (argv (at r.inputs j))))
+            (replay-arg (arg-text (at r.inputs j))))
 
           (diag-write " --mutant ")
           (write-u64 r.mutant)
@@ -364,19 +370,19 @@
             (and
               (< (+ first 1) (argc))
               (or
-                (equal-bytes (argv first) "--replay")
-                (equal-bytes (argv first) "--seed")))
+                (matches-word (arg-text first) "--replay")
+                (matches-word (arg-text first) "--seed")))
             (set! first (+ first 2)))
           (when (< first (argc))
             (diag-write " --")
             (for j first (argc)
-              (replay-arg (argv j))))
+              (replay-arg (arg-text j))))
           (return (diag-write "\n"))))))
 
   (fn test-mutant
     ((r (ref Run)) (image (slice u8)) (log (slice u8)) (scratch (mut-slice u8))) u64
     (uses linux (read r image log) (write scratch))
-    (bounds (stack 6920) (steps 281474976710656))
+    (bounds (stack 2752) (steps 281474976710656))
 
     (let fd (openat Cwd log 193 384))
     (when (< fd 0)
@@ -385,7 +391,7 @@
     (let _ (close fd))
     (let size
       (describe-mutation
-        (argv r.changed) r.source
+        (arg-text r.changed) r.source
         (ref r.site) r.mutant
         (classify-mutation 0 status) scratch))
     (diag-write (window scratch 0 size))
@@ -411,7 +417,7 @@
 
   (fn benchmark ((r (ref Run)) (image (slice u8)) (code u64)) u64
     (uses linux (read r image))
-    (bounds (stack 15192) (steps 4294967296))
+    (bounds (stack 11024) (steps 4294967296))
 
     (let sink (openat Cwd "/dev/null" 1 0))
     (when (< sink 0)
@@ -481,7 +487,7 @@
 
   (fn run-command ((bench bool)) u64
     (uses linux)
-    (bounds (stack 19168) (heap 35987456) (steps 720857827671474176))
+    (bounds (stack 19168) (heap 35987456) (steps 720857557088534528))
     (spec
       (ensures (<= result 255) (implies (== result 0) (ran-verified-image bench))))
 
@@ -489,7 +495,7 @@
     (let r (ref run))
     (when (!= (options r bench) 0) (return 1))
     (when (and (nonzero-word r.output) (zero-word r.mutant))
-      (return (u8 (run-image r (argv r.output) "" ""))))
+      (return (u8 (run-image r (arg-text r.output) "" ""))))
     (let (mut folder) (type (array u8 32)))
     (let (mut bin) (type (array u8 48)))
     (let (mut src) (type (array u8 48)))
@@ -499,7 +505,7 @@
     (let (mut image) (temp-path dir "/image" bin))
     (let mutant (temp-path dir "/mutant.blade" src))
     (let log (temp-path dir "/stdout" buf))
-    (when (nonzero-word r.output) (set! image (argv r.output)))
+    (when (nonzero-word r.output) (set! image (arg-text r.output)))
     (let (mut code) (run-image r image mutant log))
     (when (zero-word r.output) (set! code (cleanup image false code)))
     (when (nonzero-word r.mutant)
