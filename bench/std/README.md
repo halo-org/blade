@@ -2801,3 +2801,40 @@ Independent Python checks use recursive sifting, rebuild the search tree
 by most recent access, memoize subtrees by weight sequence and split
 child lists before recursive insertion. Input coverage, result framing
 and digest checks match the fair choices.
+
+## Line layout and glyph order
+
+Each `zztype-<operation>-<n>-<salt>` row uses the same inputs and
+checksum scheme as the fair choices. Positions start at zero. Fields
+occupy one byte except for the line break cost. These are small layout
+models, not rules for any particular language or font.
+
+- `zztype_breaks` fits words into lines of width 12. Each word has
+  width one plus its digit. Adjacent words on a line need one space.
+  Minimize the sum of cubed unused widths on all but the last line.
+  The last line costs 25 for a single word and zero otherwise. On ties,
+  prefer the later break at the first difference. Record the total cost
+  in two little-endian bytes, then the cumulative word count after each
+  line. The search stores the best first break for each suffix.
+- `zztype_forms` joins neighboring glyphs, skipping sevens when looking
+  for neighbors. A digit in `2..5` joins the next if the next is one or
+  in `3..5`. Record four times the digit plus one for a join to the left
+  and two for a join to the right. Combine adjacent four and five into
+  a single glyph with base 32 and only the two outer join flags. Sevens
+  stay in the output and prevent this combination.
+- `zztype_justify` puts all words on one line with the same word widths
+  and minimum spaces as the line break model. Add `5 + (W % 11)` spaces,
+  where `W` is the sum of word widths. Weight each gap by one plus the
+  absolute difference of adjacent widths. Give each gap its proportional
+  share rounded down, then give one extra space to each of the largest
+  remainders until none remain. Earlier gaps win ties. Record the start
+  of every word and the position just past the line.
+- `zztype_levels` takes each digit as an embedding level. For thresholds
+  seven down to one, reverse each maximal run with levels at or above the
+  threshold. Record the original positions in display order. The benchmark
+  computes ranks directly. A pair changes order once per threshold up to
+  the lowest level between the two positions, including both endpoints.
+
+Independent Python checks optimize prefixes, link consecutive non-seven
+positions, sort gap remainders and reverse runs. Input coverage, result
+framing and digest checks match the fair choices.
