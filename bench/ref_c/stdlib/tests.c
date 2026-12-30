@@ -120,6 +120,12 @@
 #include "shoremap.h"
 #include "palparts.h"
 #include "ropejoins.h"
+#include "nextkeys.h"
+#include "majorities.h"
+#include "fuelstarts.h"
+#include "lightmap.h"
+#include "codeways.h"
+#include "wirecost.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1656,6 +1662,60 @@ static void ropejoins_cases(void) {
           "mixed length joins");
 }
 
+static void nextkeys_cases(void) {
+    check(nextkeys_sample(1, 0, 4, 2) == UINT64_C(0xfc0b675b0113b3d5),
+          "one distinct permutation");
+    check(nextkeys_sample(1, 1, 4, 2) == UINT64_C(0xefc654e63224693d),
+          "six permutations before the key repeats");
+    check(nextkeys_sample(1, 2, 5, 4) == UINT64_C(0x96dd845022c99bf8),
+          "successor changes the first byte and reorders the suffix");
+}
+
+static void majorities_cases(void) {
+    check(majorities_sample(1, 0, 7, 0) == UINT64_C(0x8869e71cff526c06),
+          "plurality below half is not a majority");
+    check(majorities_sample(1, 2, 7, 6) == UINT64_C(0x7004e985a7b724e5),
+          "majority lost to a tie and regained on the next vote");
+    check(majorities_sample(1, 4, 96, 12) == UINT64_C(0x2765146c15bd7dd3),
+          "every prefix has a unanimous vote");
+}
+
+static void fuelstarts_cases(void) {
+    check(fuelstarts_sample(1, 0, 64, 0) == UINT64_C(0xd66f1f0c712ed3a2),
+          "all 64 stations allow an empty start");
+    check(fuelstarts_sample(1, 1, 5, 2) == UINT64_C(0x22b58f1bfa976be8),
+          "starting at the first station needs one unit");
+    check(fuelstarts_sample(1, 1, 5, 8) == UINT64_C(0x9fb3b435cd5e4f34),
+          "a net deficit rules out every empty start");
+}
+
+static void lightmap_cases(void) {
+    check(lightmap_sample(1, 0, 3, 0) == UINT64_C(0x71076d727b4c3cb5),
+          "three lamps in one column light every cell");
+    check(lightmap_sample(1, 1, 3, 7) == UINT64_C(0xcced722eb5a0984e),
+          "no lights on a grid with walls");
+    check(lightmap_sample(1, 1, 4, 10) == UINT64_C(0x18c0f2161b8d7d8d),
+          "walls isolate a single lamp");
+}
+
+static void codeways_cases(void) {
+    check(codeways_sample(1, 0, 7, 2) == UINT64_C(0x7f132d7f25bb9d49),
+          "leading zero invalidates the whole string");
+    check(codeways_sample(1, 1, 7, 2) == UINT64_C(0xce675fabde526f99),
+          "final zero forces a two-digit code");
+    check(codeways_sample(1, 1, 8, 10) == UINT64_C(0x3e42225806762bfa),
+          "zero following nine leaves no valid split");
+}
+
+static void wirecost_cases(void) {
+    check(wirecost_sample(1, 0, 4, 2) == UINT64_C(0xf54383a05ace38b1),
+          "all points coincide");
+    check(wirecost_sample(1, 1, 4, 2) == UINT64_C(0xd717e4796814947d),
+          "two zero-length edges and one link between groups");
+    check(wirecost_sample(1, 0, 4, 5) == UINT64_C(0x5275757a1a2504e6),
+          "two edges tie for the greatest length");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1793,4 +1853,10 @@ void test_kernels(void) {
     shoremap_cases();
     palparts_cases();
     ropejoins_cases();
+    nextkeys_cases();
+    majorities_cases();
+    fuelstarts_cases();
+    lightmap_cases();
+    codeways_cases();
+    wirecost_cases();
 }

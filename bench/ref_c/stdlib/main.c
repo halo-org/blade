@@ -345,5 +345,11 @@ int main(void) {
     bench_shoremap();
     bench_palparts();
     bench_ropejoins();
+    bench_nextkeys();
+    bench_majorities();
+    bench_fuelstarts();
+    bench_lightmap();
+    bench_codeways();
+    bench_wirecost();
     return fflush(stdout) != 0;
 }
