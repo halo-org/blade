@@ -1764,3 +1764,41 @@ Independent Python references cover the first remaining square with a
 pair, recurse on sets of free rows or columns, compare queen coordinates
 and count shortest paths one distance at a time. Both hashlib and
 libsodium check the digests. Neither is needed to run the benchmarks.
+
+## Permutation order and rearrangements
+
+Each `zxorder-<operation>-<n>-<salt>` row processes 64 permutations of
+zero through `n - 1`. The first four are the identity, a reversal, a
+one-place left rotation and a swap of each adjacent pair. The remaining
+samples use a backward shuffle with the sample number and salt choosing
+the swap partners. Each operation folds the SHA-512 digest of each result
+into the row checksum. Each field is one byte except for the rank.
+
+- `zxorder_cartesian` maintains the right spine of the minimum Cartesian
+  tree as it appends each value. In each subtree the smallest value is
+  the root. Earlier positions go to its left and later ones to its right.
+  Each position records its parent index and depth. The root records `n`
+  and zero.
+- `zxorder_flips` sorts by prefix reversal. It places each remaining
+  maximum at the end of the unsorted prefix, first bringing it to the
+  front if necessary. The result gives the number of reversals followed
+  by their lengths in execution order.
+- `zxorder_jumps` counts smaller values to the right to compute the
+  zero-based lexicographic rank. It advances the rank by `n + 1`, wrapping
+  modulo `n!`, then selects unused values to recover the permutation at
+  that rank. The result gives the original rank as a little-endian 64-bit
+  integer followed by the new permutation.
+- `zxorder_orbits` decomposes the permutation into cycles. Each position
+  records the least index in its cycle, the cycle length and the index
+  reached after applying the permutation `n * n + 1` times.
+- `zxorder_rounds` counts left-to-right scans needed to collect all values
+  in increasing order. A new scan starts when a value precedes its
+  predecessor. At each position `j` the program swaps the entries at `j`
+  and `p[j]`. It updates only the predecessor pairs touching a moved
+  value. The result gives the initial scan count and the count after
+  each swap, including swaps that leave the permutation unchanged.
+
+Independent Python references split trees at minima, replay reversals,
+step to the next permutation repeatedly, compose permutations and scan
+for the next required value. Both hashlib and libsodium check the digests.
+Neither is needed to run the benchmarks.
