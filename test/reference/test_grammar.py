@@ -1622,6 +1622,32 @@ def typed_value_forms():
     yield from continuations(sites, ('(type (array T 3) FOCUS)', '(if ready FOCUS n)'), leaves)
 
 
+def contracted_lambda_forms():
+    # Both the spec and the proof can contain local functions. Resume
+    # after a nested result, not at another proof step or postcondition.
+    # Vary which contract still has siblings to parse after this close.
+    sites = tuple(function(site) for site in (
+        '(apply FOCUS n)', '(fold FOCUS start bytes)', '(compose before FOCUS)',
+        '(let next FOCUS) (return (next n))', '(set! (at table i fnptr) FOCUS) n',
+        '(return (if enabled FOCUS skip))', '(cond (on ready start) FOCUS)',
+        '(match op (case A FOCUS) (case B other))',
+        '(fn outer (x) (body (let g FOCUS) (g x))) n',
+        '(handle call (with E (op get () T FOCUS) (op stop () T n)))'))
+    sites += tuple(function(slots=slot) for slot in (
+        '(spec (requires (valid FOCUS) active) (ensures done))',
+        '(spec (ensures (agrees result FOCUS) done))',
+        '(proof (show (ready FOCUS)) (by init))',
+        '(proof (by apply FOCUS arg))', '(proof (assert (safe FOCUS)) (show done))',
+        '(proof (decreases (size FOCUS)))'))
+    layers = ('(fn step (x) (spec (ensures FOCUS)) x)', '(fn (x) FOCUS)',
+              '(fn (x) (proof (show FOCUS)) x)', '(apply FOCUS n)')
+    leaves = tuple(f'(fn {params} (spec {spec}) (proof {proof}) (body (use x) x)~)'
+                   for params in ('(x)', 'keep ((x (ref T)))')
+                   for spec in ('(ensures ok)', '(requires ok) (ensures ok done)')
+                   for proof in ('(by keep x)', '(assert ok) (show done)'))
+    yield from continuations(sites, layers, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1647,7 +1673,7 @@ def recovery_boundaries(cli, grammars):
                                      slice_element_forms(), budget_forms(),
                                      resource_limit_forms(), layout_header_forms(),
                                      step_limit_forms(), reference_head_forms(),
-                                     typed_value_forms()):
+                                     typed_value_forms(), contracted_lambda_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1704,7 +1730,7 @@ def recovery_boundaries(cli, grammars):
                         + 256 + 384 + 256 + 320 + 640 + 512 + 512
                         + 512 + 560 + 512 + 512 + 512 + 512 + 512 + 512
                         + 512 + 576 + 512 + 512 + 512 + 512 + 512 + 512
-                        + 512 + 512 + 1024 + 512 + 512 + 1024 + 1024)
+                        + 512 + 512 + 1024 + 512 + 512 + 1024 + 1024 + 1024)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
