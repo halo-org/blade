@@ -217,6 +217,8 @@ def kernel_commands(work, root, sim, name, *native):
     node = which('node')
     if node:
         runner = ROOT / 'test/runner/fixtures/targets/target.mjs'
+        if name == 'pivot':
+            runner = base / 'batch.mjs'
         commands.append(('wasm32', (node, runner, work / 'wasm32')))
     return commands
 
@@ -738,6 +740,7 @@ def check_forwarding(work, root, sim, name, rows, model, width, header, counts, 
     consumer.write_text(client.replace('(export run)', exports))
     commands = kernel_commands(work, root, sim, name, sender, consumer)
     runs = traps = 0
+    packets, replies = bytearray(), bytearray()
     for seed in range(limit):
         for outcome, words in rows(seed):
             data = pack(f'<{width}I', *words)
@@ -748,11 +751,19 @@ def check_forwarding(work, root, sim, name, rows, model, width, header, counts, 
                 if not expected:
                     status = {'native': 255, 'arm64': 67 if outcome == 'bounds' else 65,
                               'wasm32': 67}[target]
-                actual = checked(*command, data=packet, status=status).stdout
-                assert actual == expected, (name, target, outcome, seed, words,
-                                            actual.hex(), expected.hex())
+                if name == 'pivot' and target == 'wasm32':
+                    packets += packet
+                    replies.append(status)
+                    replies += expected
+                    batch = command
+                else:
+                    actual = checked(*command, data=packet, status=status).stdout
+                    assert actual == expected, (name, target, outcome, seed, words,
+                                                actual.hex(), expected.hex())
                 runs += status == 0
                 traps += status != 0
+    if packets:
+        assert checked(*batch, data=packets).stdout == replies, name
     assert (runs, traps) == tuple(n * len(commands) for n in counts)
     print(f'{name}_runs={runs} {name}_traps={traps}')
 
