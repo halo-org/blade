@@ -2025,3 +2025,47 @@ Independent Python checks rotate all six faces, jump to each point's
 last visit, flood the cells between edges, search neighboring positions
 for each knot and count crossings of horizontal edges. They cover the
 same inputs, result bytes and digest checks as the word benchmarks.
+
+## Positions on a ring
+
+Each `zxwheel-<operation>-<n>-<salt>` row uses the same 64 sequences of
+three-bit digits and SHA-512 checksum scheme as the finite-state
+benchmarks. The `n` digits occupy positions numbered clockwise from zero.
+Fields wider than one byte use little-endian order.
+
+- `zxwheel_balance` starts each position with `n` times its digit in units
+  of stock. It equalizes stock with the fewest unit moves between
+  neighbors. Clockwise flows equal prefix sums of the initial surpluses
+  minus a common offset. The lower median of those sums is the smallest
+  offset that minimizes total movement. The result gives each outgoing
+  clockwise flow plus 256, then total movement, all in 16 bits. The
+  bias covers any flow because a run of k positions has at most
+  `7 * k * (n - k)` surplus units, at most 252 for these sizes.
+- `zxwheel_draws` removes positions from a doubly linked ring. Starting
+  at zero, take one to four steps as given by the low two bits plus
+  one. Move clockwise for digits below four and counterclockwise for
+  the others. Remove the position reached and resume at its clockwise
+  successor. The result lists the removed positions in order, one byte
+  each.
+- `zxwheel_hubs` places two distinct hubs. Each digit gives the demand
+  at its position. Each unit costs its distance along the ring to the
+  nearer hub. For each first hub the result gives the minimum total cost
+  and the lowest second hub index attaining it, one byte each.
+- `zxwheel_phases` reflects position `i` to `(s - i) mod n`. For each
+  phase `s` it records the sum of squared differences between original
+  and reflected digits in 16 bits. A final byte gives the first phase
+  with minimum error. Maximizing the sum of products finds that phase
+  because reflection preserves the sum of squares.
+- `zxwheel_traffic` treats seven as a wall, other odd digits as cars and
+  even digits as gaps. At each of `n` ticks all cars with a gap ahead
+  move one position clockwise at once. Each tick records the new car
+  positions in a 16-bit mask and the number of moves in one byte.
+  Bit zero denotes position zero.
+
+Independent Python checks try starting flows from -252 to 252,
+delete from a list, expand outward from both hubs, compare reflected
+values directly and update a copy of the road. They compare individual
+result lengths, bytes and SHA-512 digests for the timed inputs, eight
+other salts, all 4,096 four-digit sequences and all 1,024 five-digit
+sequences over zero, three, five and six. Digest checks use Python and
+libsodium. Neither is needed to run the benchmarks.
