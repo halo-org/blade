@@ -681,6 +681,25 @@ static void masked_sum(uint32_t x, uint32_t y) {
     returns((uint64_t)(x ^ y) * ((uint64_t)x + y) - (uint64_t)y * y, lines / 10);
 }
 
+/* XOR a possibly wrapped difference with the product, then scale by
+   the sum. Keep both original inputs live until the last addition. */
+static void mixed_difference(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 10; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 2) % 7, c = 1 + (i + 6) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmov r%u %u\nmov r%u %u\nsub r0 r%u\n"
+                         "mul r%u r%u\nxor r0 r%u\nadd r%u r%u\nmul r0 r%u\nret\n",
+                         x, a, y, b, y, c, x, a, b, c, b, a, c, a);
+        check(n > 0 && (size_t)n < sizeof source - pos, "mixed difference IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + (c < 5 ? 5 : 6) + 3 * 3 + 2 * 4 + 1;
+    }
+    exercise(want);
+    uint64_t left = x, right = y;
+    returns(((left - right) ^ (left * right)) * (left + right), lines / 10);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -857,5 +876,9 @@ int main(int argc, char **argv) {
     masked_sum(65537, 65535);
     masked_sum(INT32_MAX, UINT32_C(1) << 31);
     masked_sum(UINT32_MAX, UINT32_MAX);
+    mixed_difference(0, UINT32_MAX);
+    mixed_difference(65537, 65535);
+    mixed_difference(INT32_MAX, UINT32_C(1) << 31);
+    mixed_difference(UINT32_MAX, UINT32_MAX);
     finish_cases();
 }

@@ -898,6 +898,38 @@ static void fixed_or(clause *f) {
     }
 }
 
+/* Test implication between the two output columns. It agrees with
+   x1 (or its inverse) somewhere unless every row differs. */
+static void fixed_implication(clause *f) {
+    for (int a = 0; a < 16; ++a) {
+        for (int b = 0; b < 16; ++b) {
+            for (int flip = 0; flip < 2; ++flip) {
+                int n = 0;
+                for (int pair = 0; pair < 4; ++pair) {
+                    f[n++] = forbid(pair + 4 * (1 - ((a >> pair) & 1)), 2);
+                    f[n++] = forbid(pair + 4 * (1 - ((b >> pair) & 1)), 3);
+                }
+                for (int row = 0; row < 8; ++row) {
+                    int implies = !(row & 2) || (row & 4);
+                    if (((row & 1) ^ flip) == implies) continue;
+                    clause c = forbid(row, 3);
+                    c.lit[0] += 2; /* Use x1, x2 and x3. */
+                    c.lit[1] += 2;
+                    f[n++] = c;
+                }
+                int possible = ((15 ^ a) | b) != (flip ? 12 : 3);
+                exercise(f, n, possible);
+                if (possible) {
+                    const int *v = states[0].value;
+                    int pair = v[0] + 2 * v[1];
+                    check(v[2] == ((a >> pair) & 1) && v[3] == ((b >> pair) & 1) &&
+                          (v[1] ^ flip) == (!v[2] || v[3]), "implication witness");
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -966,5 +998,6 @@ int main(int argc, char **argv) {
     single_vote(f);
     fixed_and(f);
     fixed_or(f);
+    fixed_implication(f);
     finish_cases();
 }

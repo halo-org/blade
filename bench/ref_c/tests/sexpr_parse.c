@@ -740,5 +740,29 @@ int main(int argc, char **argv) {
                   !p[6].next && p[6].end + 1 == p[0].end, "empty siblings after quote");
         }
     }
+    /* A comment hides an opening delimiter between two nonempty
+       lists. Check that the last empty sibling belongs to the parent. */
+    const char hidden_open[] = "((a);(\n(\"x\" b)())";
+    for (unsigned n = 1; n <= 16; ++n) {
+        size_t width = sizeof hidden_open - 1, start = size - n * width;
+        memset(source + size - 1024, ' ', 1024);
+        for (unsigned i = 0; i < n; ++i)
+            memcpy(source + start + i * width, hidden_open, width);
+        exercise(1024);
+        check(used == 7 * n, "comment-separated siblings");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned id = i * 7 + 1;
+            size_t pos = start + i * width;
+            node *p = ast + id;
+            check(p[0].start == pos && p[0].end == pos + width && p[0].first == id + 1 &&
+                  p[0].next == (i + 1 < n ? id + 7 : 0), "forest after comment");
+            check(p[1].first == id + 2 && p[1].next == id + 3 && !p[2].next &&
+                  p[3].start == pos + 7 && p[3].first == id + 4 && p[3].next == id + 6,
+                  "list after hidden opening delimiter");
+            check(p[4].start == pos + 8 && p[4].end == pos + 11 && p[4].next == id + 5 &&
+                  !p[5].next && p[6].start == p[3].end && !p[6].next && !p[6].first,
+                  "quoted and empty sibling spans");
+        }
+    }
     finish_cases();
 }

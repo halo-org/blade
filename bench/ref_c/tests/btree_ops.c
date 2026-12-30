@@ -802,6 +802,33 @@ static void fill_neighbors(unsigned n, int reverse) {
     finish_trace();
 }
 
+/* Empty one parity of a sparse tree at a time. Check that a new key
+   in each hole is still visible after deleting the opposite parity. */
+static void stagger(unsigned n, unsigned first) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t base = (UINT32_C(1) << 31) - 2 * n;
+    for (unsigned i = 0; i < n; ++i) command(add, base + 4 * i, 0);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        unsigned parity = first ^ pass;
+        for (unsigned i = parity; i < n; i += 2) {
+            uint32_t key = base + 4 * i;
+            command(drop, key, key);
+            command(drop, key, 0);
+        }
+        for (unsigned i = parity; i < n; i += 2)
+            command(add, base + 4 * i + 1 + parity, 0);
+        int height = 0;
+        check(validate(root, 0, UINT32_MAX, 1, &height) == n, "staggered keys");
+    }
+    for (unsigned i = n; i > 0; --i) {
+        uint32_t key = base + 4 * (i - 1) + 1 + (i - 1) % 2;
+        command(probe, key, key);
+        command(drop, key, key);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -930,6 +957,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         fill_neighbors(domains[i], 0);
         fill_neighbors(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        stagger(domains[i], 0);
+        stagger(domains[i], 1);
     }
     finish_cases();
 }
