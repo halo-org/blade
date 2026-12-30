@@ -3029,6 +3029,108 @@ static void check_double_overflow(void) {
     printf("double_overflow=%zu double_rejected=%zu\n",valid,negatives-before);
 }
 
+/* Seven swaps use a single guard for both live values at each join.
+   Resolve on the guard before propagating the two saved inputs. Neither
+   value can be dropped: the exit requires the pair, not just one lane. */
+static void check_guarded_swaps(void) {
+    enum { states=16, start=6, span=15, exit_at=start+14*span };
+    size_t before=negatives, models=0, valid=0;
+    for (uint32_t truth=0; truth<POS(states); ++truth) {
+        Goal g={.atoms=MAX,.hyps=31,.goal={POS(31),0}};
+        uint8_t p[exit_at+10]={HYP,0,SAVE,HYP,1,SAVE};
+        for (unsigned i=0; i<MAX; ++i) g.atom[i].op=PROP;
+        for (unsigned i=0; i<2; ++i) g.hyp[i]=(Clause){POS(i)&truth,POS(i)&~truth};
+        for (unsigned i=2; i<states; ++i) {
+            unsigned row=2*i-2, pivot=states+i/2-1;
+            uint32_t result=POS(i), guard=POS(pivot);
+            for (unsigned arm=0; arm<2; ++arm) {
+                uint32_t source=POS((i-2)^arm);
+                g.hyp[row+arm]=(Clause){(result&truth)|(source&~truth)|(arm ? 0 : guard),
+                                        (result&~truth)|(source&truth)|(arm ? guard : 0)};
+            }
+            uint8_t join[]={LOAD,i-2,LOAD,(i-2)^1,HYP,row,HYP,row+1,RES,pivot,
+                            RUP,3,1,i | (result&truth ? 0 : NEG),SAVE};
+            memcpy(p+start+(i-2)*span,join,sizeof join);
+        }
+        uint32_t pair=POS(14)|POS(15);
+        g.hyp[30]=(Clause){POS(31)|(pair&~truth),pair&truth};
+        uint8_t leave[]={LOAD,14,LOAD,15,HYP,30,RUP,3,1,31};
+        memcpy(p+exit_at,leave,sizeof leave);
+        CHECK(VERIFY(g,p)==106);
+        ++valid;
+        /* Select the damaged arm. Pass that lane through unchanged at
+           every later join. Its sibling stays true under the shared guard. */
+        for (unsigned row=0; row<g.hyps; ++row) {
+            uint32_t witness=truth;
+            if (row<30) {
+                unsigned state=row<2 ? row : 1+row/2;
+                for (unsigned i=state; i<states; i+=2) witness^=POS(i);
+                if (row>=2 && row%2) witness|=POS(states+state/2-1);
+            }
+            CHECK(!holds(g.goal,witness));
+            Clause h=g.hyp[row];
+            for (uint32_t m=h.pos|h.neg; m; m&=m-1) {
+                uint32_t flip=m&-m;
+                g.hyp[row]=(Clause){h.pos^flip,h.neg^flip};
+                for (unsigned k=0; k<g.hyps; ++k) CHECK(holds(g.hyp[k],witness));
+                REJECT(g,p);
+                ++models;
+                g.hyp[row]=h;
+            }
+        }
+        for (unsigned j=start; j<exit_at; j+=span)
+            BAD_FIELDS(g,p,EDIT(p[j+1],p[j+3]),EDIT(p[j+3],p[j+1]),
+                       EDIT(p[j+5],p[j+7]),EDIT(p[j+7],p[j+5]),
+                       EDIT(p[j+9],p[j+9]+1),EDIT(p[j+13],p[j+13]^NEG));
+        BAD_FIELDS(g,p,EDIT(p[exit_at+1],15),EDIT(p[exit_at+3],14));
+        CHECK(VERIFY(g,p)==106);
+    }
+    CHECK(valid==65536 && models==89*valid && negatives-before==175*valid);
+    printf("guarded_swaps=%zu swap_models=%zu swap_join_rejected=%zu\n",
+           valid,models,negatives-before);
+}
+
+/* Sorting each pair of bits with AND and OR preserves the full sum
+   and every carry. Use sparse and dense masks, including both ends of
+   the word. The last safe input for the smaller addend separates flags. */
+static void check_sorted_addends(void) {
+    size_t before=negatives, valid=0;
+    for (unsigned i=0; i<64; ++i)
+    for (unsigned j=i+1; j<64; ++j)
+    for (unsigned dense=0; dense<2; ++dense) {
+        uint64_t pair=(UINT64_C(1)<<i)|(UINT64_C(1)<<j), c=dense ? ~pair : pair;
+        Goal g={.words=7,.atoms=2,.goal={1,0},
+            .word={VAR(0),{.op=CONST,.constant=c},WORD(OR,0,1),WORD(AND,0,1),
+                   WORD(ADD,2,3),{.op=CONST,.constant=c},WORD(ADD,0,5)},
+            .atom={ATOM(WORD_EQ,4,6),ATOM(FLAG_EQ,4,6)}};
+        const uint8_t sum[]={BLAST,0,9}, flag[]={BLAST,1,9};
+        CHECK(VERIFY(g,sum)==1);
+        g.goal.pos=2;
+        CHECK(VERIFY(g,flag)==1);
+        ++valid;
+        for (unsigned bit=0; bit<64; ++bit) {
+            uint64_t d=c^(UINT64_C(1)<<bit), x=~(c<d ? c : d);
+            uint64_t a=x|c, b=x&c;
+            CHECK(a+b!=x+d && (a+b<a)!=(x+d<x));
+            g.word[5].constant=d;
+            g.goal.pos=1;
+            REJECT(g,sum);
+            g.goal.pos=2;
+            REJECT(g,flag);
+        }
+        /* At x=~c, aliasing the first AND input to c changes zero
+           to c and forces a carry from the all-ones OR result. */
+        g.word[5].constant=c;
+        uint64_t x=~c, a=x|c;
+        CHECK(a+(x&c)==x+c && a+c<a && a+c!=x+c);
+        BAD_FIELDS(g,flag,EDIT(g.word[3].a,1));
+        g.goal.pos=1;
+        BAD_FIELDS(g,sum,EDIT(g.word[3].a,1));
+    }
+    CHECK(valid==4032 && negatives-before==130*valid);
+    printf("sorted_addends=%zu sorted_rejected=%zu\n",valid,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -3119,7 +3221,9 @@ int main(int argc, char **argv) {
     check_complement_overflow();
     check_early_exits();
     check_double_overflow();
-    CHECK(negatives>=52000000);
+    check_guarded_swaps();
+    check_sorted_addends();
+    CHECK(negatives>=64000000);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
