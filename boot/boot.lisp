@@ -1681,7 +1681,9 @@
       (if (if (pair? xs) (if (null? (cdr xs))
             (if (pair? (car xs)) (= (car (car xs)) 'return) #f) #f) #f)
         (return-value (car (cdr (car xs)))) (sequence xs))
-      (rel no)))))
+      ; Resolve a single open branch here. Compound and frozen exits
+      ; still need the general fixup walk.
+      (if (= no pending) (settle (car no) (- pc (car no))) (rel no))))))
 (define then-body (lambda (x no) (block (third x)) (else-body x no (jump 0xe9 5))))
 (stmt 'if (lambda (x) (then-body x (branch-on (car (cdr x)) #f #f))))
 ; Reserve the backedge first. Resolving the exit can shorten the loop
@@ -1759,43 +1761,50 @@
     (if (= (head t) 'enum) nil (error "expected enum"))
     (bind-value '$match t)
     (cases (rest3 t) (rest2 x) nil) (set! env saved))))
-; Only an unrecognized statement can be a final expression. Erased
-; forms preserve the return marker of the previous statement.
-(define slow-statement (lambda (x prev tail k handler)
-  (if handler (begin ((cdr handler) x) k)
-    (if (assq k erased-statements) prev
-      (if tail (begin (return-value x) 'return)
-        (if (if k (assq (dispatch x (assq k (vector-ref ops (symbol-slot k)))) '((unit) (never))) (= x 'unit))
-          'unit (fail "unused call result" k)))))))
-; Pass the current form and its head alongside the remaining body.
-; Frequent forms leave k unchanged. Only the final form of the outer
-; body may return implicitly.
-(define statement (lambda (x k xs prev outer)
+; Erased forms after an explicit return must not trigger a default
+; epilogue. Skip them there instead of passing the previous statement
+; through every step. A later real statement still needs lowering.
+(define skip-erased (lambda (xs)
+  (if (pair? (car xs))
+    (if (assq (car (car xs)) erased-statements)
+      (if (pair? (cdr xs)) (skip-erased (cdr xs)) nil) xs) xs)))
+(define effect-statement (lambda (x k)
+  (if (if k (assq (dispatch x (assq k (vector-ref ops (symbol-slot k)))) '((unit) (never))) (= x 'unit))
+    nil (fail "unused call result" k))))
+; Nested bodies carry the environment to restore, even if it is nil.
+; Only the function body passes #f and can return a final expression.
+; Leave k equal to return for either kind of terminal return.
+(define statement (lambda (x k xs outer)
   (if (= k 'let) (let-value (car (cdr x)) (car (cdr (cdr x))))
     (if (= k 'when) (when-arm (cdr (cdr x)) pending (branch-on (car (cdr x)) #f #f))
       (if (= k 'set!)
         (assign (car (cdr x)) (car (cdr (cdr x)))
           (if (symbol? (car (cdr x))) (assq (car (cdr x)) env) #f))
-        (if (= k 'return) (return-value (car (cdr x)))
-          (set! k (slow-statement x prev (if outer (null? xs) #f) k (assq k statements)))))))
-  (if (null? xs) (= k 'return)
-    (statement (car xs) (if (pair? (car xs)) (car (car xs)) #f) (cdr xs) k outer))))
+        (if (= k 'return)
+          (begin (return-value (car (cdr x)))
+            (if (pair? xs) (set! xs (skip-erased xs)) nil))
+          (if (set! k (assq k statements)) ((cdr k) x)
+            (if (if (pair? x) (assq (car x) erased-statements) #f) nil
+              (if (if outer #f (null? xs)) (begin (return-value x) (set! k 'return))
+                (effect-statement x (if (pair? x) (car x) #f)))))))))
+  (if (null? xs) (if outer (set! env outer) (= k 'return))
+    (statement (car xs) (if (pair? (car xs)) (car (car xs)) #f) (cdr xs) outer))))
 ; Only block accepts an empty body.
-(define body (lambda (xs prev outer)
-  (statement (car xs) (if (pair? (car xs)) (car (car xs)) #f) (cdr xs) prev outer)))
+(define body (lambda (xs outer)
+  (statement (car xs) (if (pair? (car xs)) (car (car xs)) #f) (cdr xs) outer)))
 (define restore-env (lambda (saved result) (set! env saved) result))
 (define sequence (lambda (xs)
   (if (null? xs) (error "missing statement")
     (if (pair? (car xs))
       (if (assq (car (car xs)) '((invariant) (decreases))) (sequence (cdr xs))
-        (restore-env env (statement (car xs) (car (car xs)) (cdr xs) #f #f)))
+        (statement (car xs) (car (car xs)) (cdr xs) env))
       (if (assq (car xs) '((invariant) (decreases))) (sequence (cdr xs))
-        (restore-env env (body xs #f #f)))))))
+        (body xs env))))))
 (define block (lambda (x)
   (if (not (= (car x) 'body)) (error "expected body") nil)
-  (if (null? (cdr x)) #f (restore-env env (body (cdr x) #f #f)))))
+  (if (null? (cdr x)) #f (body (cdr x) env))))
 (define emit-body (lambda (result size)
-  (if (body (cdr result) #f #t) nil (return-zero))
+  (if (body (cdr result) #f) nil (return-zero))
   (store-le! image size (- 0 frame-offset) 4)
   ; Only the signature is needed for later calls. Drop the lowered body
   ; so a collection does not copy it along with the remaining syntax.
