@@ -1272,6 +1272,54 @@ static unsigned byte_aliases(uint64_t base)
     return tested;
 }
 
+/* Start CF opposite the comparison's borrow. Check the arithmetic result,
+   the preserved source byte and the condition stored away from the input. */
+static unsigned byte_carries(uint64_t base)
+{
+    static const uint8_t edges[] = {0,1,15,16,127,128,129,255};
+    uint8_t data[PAGE], want[PAGE];
+    memset(data, 0xbc, PAGE);
+    unsigned tested = 0, taken[4][16] = {{0}};
+    for (unsigned i = 0; i < BYTE_CARRY_CASES; ++i) {
+        IndexedCase b;
+        encode_byte_carry(&b, i);
+        unsigned sub = i & 1, shift = b.high * 8;
+        Sequence seq = {.n = b.size};
+        memcpy(seq.code, b.code, b.size);
+        seq.expected[0] = CMP + 1;
+        seq.expected[b.next] = (sub ? SBB : ADC) + 1;
+        seq.expected[b.move] = SETCC + 1;
+        initial.gpr[b.reg] = base + 512;
+        initial.gpr[b.index] = 23;
+        unsigned off = 512 + 23 * b.scale + b.disp;
+        uint64_t mask = UINT64_MAX >> (64 - b.width);
+        uint64_t threshold = (uint64_t)b.imm & mask;
+        unsigned rhs = (uint8_t)b.imm;
+        uint64_t saved = UINT64_C(0xa55af00dcafe0000) | (rhs << (8 - shift));
+        for (unsigned alt = 0; alt < 2; ++alt) {
+            unsigned lhs = edges[b.edge] ^ (alt ? 255u : 0u);
+            initial.gpr[RAX] = saved | (lhs << shift);
+            uint64_t probe = alt ? (threshold - 1) & mask : threshold;
+            unsigned borrow = probe < threshold;
+            initial.rflags = 0x202 | (borrow ? 0 : STATUS);
+            unsigned z = (sub ? lhs - rhs - borrow : lhs + rhs + borrow) & 255;
+            unsigned take = carry_condition(b.cc, sub, lhs, rhs, borrow, z, 128);
+            memcpy(data + off, &probe, b.width / 8);
+            memcpy(want, data, PAGE);
+            want[off + FLAG_SLOT] = take;
+            if (!check(0, &seq, data) || memcmp(arena, want, PAGE) ||
+                actual.gpr[RAX] != (saved | (z << shift)))
+                fail(tested, &seq, "byte carry");
+            taken[i & 3][b.cc] += take;
+            ++tested;
+        }
+    }
+    for (unsigned pair = 0; pair < 4; ++pair)
+    for (unsigned cc = 0; cc < 16; ++cc)
+        if (!taken[pair][cc] || taken[pair][cc] == tested / 64) abort();
+    return tested;
+}
+
 /* Compare the signed and unsigned conditions after a partial flag write.
    For each encoding use both a boundary word and its bitwise complement. */
 static unsigned partial_flags(uint64_t base)
@@ -1477,7 +1525,10 @@ static void differential(unsigned count)
     if (unary != 2 * UNARY_CASES) abort();
     unsigned aliases = byte_aliases(base);
     if (aliases != 2 * ALIAS_CASES) abort();
-    extended += updates + partial + updated + shifts + unary + aliases;
+    unsigned byte_ops = byte_carries(base);
+    if (byte_ops != 2 * BYTE_CARRY_CASES) abort();
+    extended += updates + partial + updated + shifts + unary + aliases + byte_ops;
+    printf("byte_carry_sequences=%u\n", byte_ops);
     printf("byte_alias_sequences=%u\n", aliases);
     printf("unary_carry_sequences=%u\n", unary);
     printf("shifted_bit_sequences=%u\n", shifts);
