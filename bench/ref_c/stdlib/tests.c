@@ -114,6 +114,12 @@
 #include "boxblurs.h"
 #include "quadloops.h"
 #include "commonseq.h"
+#include "swappairs.h"
+#include "spinloads.h"
+#include "editrows.h"
+#include "shoremap.h"
+#include "palparts.h"
+#include "ropejoins.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1596,6 +1602,60 @@ static void commonseq_cases(void) {
           "multiple alignments");
 }
 
+static void swappairs_cases(void) {
+    check(swappairs_sample(1, 7, 1, 8) == UINT64_C(0x3ca25d002257f6ad),
+          "no earlier keys");
+    check(swappairs_sample(1, 12, 64, 1) == UINT64_C(0x86957827a64ae7b3),
+          "ties are not inversions");
+    check(swappairs_sample(1, 23, 31, 256) == UINT64_C(0xd719a115845ae14b),
+          "wide unordered keys");
+}
+
+static void spinloads_cases(void) {
+    check(spinloads_sample(1, 1, 1, 17) == UINT64_C(0x0ad05c9c2cdd9794),
+          "repeated laps at one site");
+    check(spinloads_sample(1, 63, 17, 17) == UINT64_C(0xfc0132d7e71cd774),
+          "all starts tie for a full lap");
+    check(spinloads_sample(1, 37, 64, 1) == UINT64_C(0x32c8edd8a989dc42),
+          "single site windows");
+}
+
+static void editrows_cases(void) {
+    check(editrows_sample(1, 9, 32, 1) == UINT64_C(0x1db40dc111ac0f81),
+          "identical repeated bytes");
+    check(editrows_sample(1, 4, 1, 256) == UINT64_C(0x23576c910e7ee612),
+          "one substitution");
+    check(editrows_sample(1, 37, 23, 3) == UINT64_C(0x0b639939eb42ed27),
+          "competing alignments");
+}
+
+static void shoremap_cases(void) {
+    check(shoremap_sample(1, 1, 8, 0) == UINT64_C(0x575bd8f7a4e244c4),
+          "empty sea");
+    check(shoremap_sample(1, 3, 8, 16) == UINT64_C(0xc00a87ef5394507e),
+          "solid island");
+    check(shoremap_sample(1, 0, 8, 12) == UINT64_C(0x9406405632198f17),
+          "inland water");
+}
+
+static void palparts_cases(void) {
+    check(palparts_sample(1, 0, 40, 1) == UINT64_C(0x0fffd6f9662ab031),
+          "single palindrome");
+    check(palparts_sample(1, 19, 1, 256) == UINT64_C(0x55aac2015284c2a1),
+          "one letter partition");
+    check(palparts_sample(1, 1, 17, 2) == UINT64_C(0xd4f448e0d5d02c25),
+          "multiple minimum partitions");
+}
+
+static void ropejoins_cases(void) {
+    check(ropejoins_sample(1, 11, 1, 9) == UINT64_C(0x001b300000171948),
+          "nothing to join");
+    check(ropejoins_sample(1, 6, 64, 1) == UINT64_C(0xc63fb2776ec7641b),
+          "uniform lengths");
+    check(ropejoins_sample(1, 51, 29, 128) == UINT64_C(0x98777c4a8a5b8447),
+          "mixed length joins");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1727,4 +1787,10 @@ void test_kernels(void) {
     boxblurs_cases();
     quadloops_cases();
     commonseq_cases();
+    swappairs_cases();
+    spinloads_cases();
+    editrows_cases();
+    shoremap_cases();
+    palparts_cases();
+    ropejoins_cases();
 }
