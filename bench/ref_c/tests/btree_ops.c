@@ -624,6 +624,27 @@ static void mirror_keys(unsigned n, int reverse) {
     finish_trace();
 }
 
+/* Close the gaps in a sparse run, moving the smallest key first so
+   no destination still holds a source. Reflecting the keys reverses
+   both traversal order and the direction of each move. */
+static void squeeze(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t mask = reverse ? UINT32_MAX : 0;
+    for (unsigned i = 1; i <= n; ++i) command(add, mask ^ (4 * i), 0);
+    for (unsigned i = 1; i <= n; ++i) {
+        uint32_t src = mask ^ (4 * i), dst = mask ^ i;
+        command(drop, src, src);
+        command(probe, dst, 0);
+        command(add, dst, 0);
+        command(drop, src, 0);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "compacted keys");
+    for (unsigned i = n; i; --i) command(drop, mask ^ i, mask ^ i);
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -724,6 +745,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         mirror_keys(domains[i], 0);
         mirror_keys(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        squeeze(domains[i], 0);
+        squeeze(domains[i], 1);
     }
     finish_cases();
 }

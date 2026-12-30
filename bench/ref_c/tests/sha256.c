@@ -284,5 +284,16 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 960; n < 1024; ++n) message(input + offset, n);
+    /* A tab and a newline separate fixed-width text fields. Include
+       every offset and final block length across a 1 KiB message. */
+    for (unsigned i = 0; i < 128; ++i) {
+        uint8_t *record = input + 9 * i;
+        memcpy(record, "000\tdata\n", 9);
+        record[0] += i / 100;
+        record[1] += i / 10 % 10;
+        record[2] += i % 10;
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 1024; n < 1088; ++n) message(input + offset, n);
     finish_cases();
 }

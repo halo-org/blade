@@ -570,5 +570,29 @@ int main(int argc, char **argv) {
                   "quoted children");
         }
     }
+    /* Alternate an empty list with a nonempty sibling at top level.
+       The quoted semicolon stays in the first child. A real comment
+       then hides two would-be closes before an empty final child. */
+    const char top_pairs[] = "()(\";\";))\n())";
+    for (unsigned n = 1; n <= 16; ++n) {
+        size_t width = sizeof top_pairs - 1, start = size - n * width;
+        memset(source + size - 1024, '\n', 1024);
+        for (unsigned i = 0; i < n; ++i)
+            memcpy(source + start + i * width, top_pairs, width);
+        exercise(1024);
+        check(used == 4 * n, "top-level pairs");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned id = 4 * i + 1;
+            size_t pos = start + i * width;
+            node empty = ast[id], list = ast[id + 1], last = ast[id + 3];
+            check(empty.start == pos && empty.end == pos + 2 && !empty.first &&
+                  empty.next == id + 1, "empty left sibling");
+            check(list.start == empty.end && list.end == pos + width &&
+                  list.first == id + 2 && list.next == (i + 1 < n ? id + 4 : 0),
+                  "nonempty right sibling");
+            check(ast[id + 2].next == id + 3 && last.end + 1 == list.end &&
+                  !last.first && !last.next, "final empty child");
+        }
+    }
     finish_cases();
 }
