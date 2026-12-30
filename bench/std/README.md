@@ -2339,3 +2339,53 @@ lengths, result bytes and SHA-512 digests on both tiers for the timed
 rows, alternate salts, all octal sequences of lengths three through
 five and all length-twelve sequences over zero and seven. Digest checks
 use both hashlib and libsodium.
+
+## Processor and interconnect traces
+
+Each `zytrace-<operation>-<n>-<salt>` row uses the table games' digit
+sequences and checksum scheme. These are deterministic models, not
+measurements of the host processor. Indices and cycles start at zero.
+Each result field takes one byte.
+
+- `zytrace_banks` sends all reads together to two memory banks, one
+  for even addresses and one for odd. Each bank broadcasts one address
+  per cycle in order of first request. Each lane records the service
+  cycle and the index of the first lane to request its address.
+- `zytrace_branches` predicts four branches with separate two-bit
+  histories and four shared saturating counters. The low input bit is
+  the outcome and the upper two identify the branch. XOR of the branch
+  and its history selects the counter. Histories start at zero, newest
+  bit low. Counters start at one and predict taken at two or three.
+  Each event records the counter index, prediction and updated count.
+- `zytrace_coherence` follows one cache line across four cores. The low
+  bits select the core and the high bit requests a write. The first
+  result byte gives the bus action: no request, read, read for ownership
+  or upgrade as zero through three. Bit two flags a writeback from a
+  different core. The second byte packs two bits per core, core zero
+  first in the low bits. Invalid, shared, exclusive and modified are
+  zero through three. All cores start invalid.
+- `zytrace_fabric` routes batches of up to eight packets. Input port `i`
+  starts on wire `i`. Each stage replaces the next wire bit with the
+  corresponding destination bit, low bit first. The lowest input port
+  wins a conflict. A dropped packet keeps its earlier reservations. Each
+  packet records the first blocked stage and wire, or stage three and
+  the destination on success.
+- `zytrace_forwarding` reads two bytes at the address in the low two
+  bits. If the high bit is set, event `i` then writes `2i + 1` and
+  `2i + 2` there. Memory starts at zero. A store commits three events
+  later, before the read. Each byte uses the youngest overlapping store
+  still pending, if any. The result records both bytes and a two-bit
+  mask of forwarded bytes, low address first.
+- `zytrace_renames` dispatches two instructions per cycle. The low two
+  bits select destination `d`. A fast instruction reads registers `d + 1`
+  and `d` and takes one cycle. A set high bit selects a three-cycle
+  instruction reading `d + 1` and `d + 2`. Register numbers wrap at four.
+  Execution starts when both sources are ready. Up to two instructions
+  retire in order per cycle. Each result gives the last writer of each
+  source (one-based, zero for the initial value), then the start, finish
+  and retirement cycles.
+
+Independent Python checks group requests by bank, keep branch histories,
+track a set of cache readers, resolve conflicts stage by stage, timestamp
+memory bytes and search backward for register producers. Input coverage,
+framing and digest checks match the table games.
