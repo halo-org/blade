@@ -1384,6 +1384,51 @@ def borrow_forms():
             yield from marked_forms(site, leaves)
 
 
+def indexed_field_forms():
+    # AT accepts an optional field after the index, in a place as well
+    # as in a value. Once the field is present, a second name can only
+    # belong to the parent after the close.
+    sites = tuple(function(site) for site in (
+        '(set! FOCUS replacement) n', '(set! (at FOCUS j flag) ready) n',
+        '(read FOCUS n)', '(swap other FOCUS)', '(store ptr FOCUS count)',
+        '(let entry FOCUS) (visit entry)', '(set! dest FOCUS) n',
+        '(at FOCUS i)', '(at records FOCUS payload)', '(ref FOCUS)',
+        '(mut-ref FOCUS)', '(if valid FOCUS fallback)', '(return FOCUS)',
+        '(match FOCUS (case Some n) (case _ zero))',
+        '(for i start FOCUS (step i)) n', '(while FOCUS (advance)) n'))
+    for index in nested_forms('(slot n)', ('(at links FOCUS next)', '(+ FOCUS offset)')):
+        leaves = (f'(at table {index} key~)', f'(at (lookup n) {index} value~)',
+                  f'(at (at rows {index} cells) j data~)',
+                  f'(at (window items start size) (- end {index}) state~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
+def guard_result_forms():
+    # An ON arm ends after its result, even when that result contains
+    # another COND. Resume at a sibling arm or at the fallback value.
+    sites = tuple(function(site) for site in (
+        '(cond FOCUS default)', '(cond (on empty zero) FOCUS n)',
+        '(cond (on first start) FOCUS (on ready first) other)',
+        '(cond (on done last) FOCUS (on found key) missing)',
+        '(let choice (cond FOCUS initial)) (use choice)',
+        '(set! dest (cond FOCUS (on ok result) fail)) n',
+        '(if ready (cond FOCUS n) backup)', '(return (cond FOCUS y))',
+        '(at rows (cond FOCUS (on prior prev) current) code)',
+        '(for i (cond FOCUS start) end (step i)) n',
+        '(while (cond FOCUS active) (advance)) n',
+        '(cond (on (cond FOCUS valid) yes) no)',
+        '(cond (on open (cond FOCUS (on late y) z)) closed)',
+        '(match k (case A (cond FOCUS a)) (case _ b))',
+        '(fn choose (x) (cond FOCUS x)) n',
+        '(handle (cond FOCUS value) (with E (op get () T n)))'))
+    for value in nested_forms('(choose n)', ('(cond (on live FOCUS) n)', '(next FOCUS)')):
+        leaves = (f'(on visible {value}~)', f'(on (ready n) (body (step) {value})~)',
+                  f'(on {value} (select n)~)', f'(on (not {value}) (if ready x y)~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1403,7 +1448,8 @@ def recovery_boundaries(cli, grammars):
                                      snapshot_forms(), comptime_forms(),
                                      negation_forms(), shift_forms(),
                                      quotient_forms(), comparison_forms(),
-                                     difference_forms(), borrow_forms()):
+                                     difference_forms(), borrow_forms(),
+                                     indexed_field_forms(), guard_result_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1459,7 +1505,7 @@ def recovery_boundaries(cli, grammars):
                         + 384 + 256 + 320 + 256 + 256 + 384 + 256 + 256 + 384
                         + 256 + 384 + 256 + 320 + 640 + 512 + 512
                         + 512 + 560 + 512 + 512 + 512 + 512 + 512 + 512
-                        + 512 + 576 + 512 + 512)
+                        + 512 + 576 + 512 + 512 + 512 + 512)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
