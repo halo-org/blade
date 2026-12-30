@@ -226,6 +226,58 @@ def check_tags(vm, temp):
     errors(vm, source, {'invalid syntax': [r'"\x"', r'"\x0"', r'"\xfg"', r'"\xG1"']})
 
 
+def check_dispatch(vm, temp):
+    source = temp / 'dispatch.lisp'
+    check = program_checker(vm, source)
+    # Exercise the shared numeric entry with both direct and tail calls.
+    # Compare in both directions and at equality across the sign boundary.
+    lo, hi = -(1 << 62), (1 << 62) - 1
+    program = ['(define apply2 (lambda (f x y) (f x y)))']
+    expected = []
+    for x, y in ((lo, hi), (hi, lo), (lo, lo), (hi, hi)):
+        for op, value in (('<', x < y), ('>', x > y), ('<=', x <= y), ('>=', x >= y)):
+            program.append(f'(print ({op} {x} {y})) (print (apply2 {op} {x} {y}))')
+            expected.append(('#t\n' if value else '#f\n') * 2)
+    for op, x, y, value in (('+', lo, hi, -1), ('-', lo, -1, lo + 1),
+                            ('*', lo, 1, lo), ('/', -17, 5, -3), ('%', -17, 5, -2)):
+        program.append(f'(print ({op} {x} {y})) (print (apply2 {op} {x} {y}))')
+        expected.append(f'{value}\n' * 2)
+    check('\n'.join(program), ''.join(expected))
+    errors(vm, source, {
+        'wrong type': [f'((if #t {op} +) {args})' for op in '+ - * / % < > <= >='.split()
+                       for args in ('#f 0', '1 nil', "'a 'b")] +
+                      [f'((lambda (f) (f)) {v})' for v in ('nil', '#f', '#t', '0', "'if")],
+        'invalid syntax': [f'(print {name})' for name in ('quote', 'define', 'lambda', 'set!')],
+        'arithmetic error': [f'(- {lo} 1)', f'(* {lo} -1)', f'((if #t / +) {lo} -1)'],
+    })
+
+    # Retain a boxed pair and a vector across collection. Local pair tests
+    # either return a boolean or consume a branch before the closure reads it.
+    check('''
+        (define probe (lambda (x) (if (pair? x) (car x) 'miss)))
+        (define test (lambda (x) (pair? x)))
+        (define saved (let ((x (cons 7 9)) (v (vector 2)))
+          (lambda (y) (begin (vector-set! v 1 x) (set! x y) v))))
+        (gc) (print (saved 'next)) (gc) (print (saved nil))
+        (print (probe -4611686018427387904)) (print (probe nil))
+        (print (probe (vector 0))) (print (probe '(match)))
+        (print (test 0x1400000)) (print (test (cons nil nil)))
+    ''', '#(0 (7 . 9))\n#(0 next)\nmiss\nmiss\nmiss\nmatch\n#f\n#t\n')
+
+    # Cross every reset and shared prefix in the reordered builtin stream.
+    check('''
+        (let ((run gc) (size vector-len) (same eq?) (equal ==) (make make-bytes)
+              (copy bytes-copy!) (name symbol->bytes) (slot symbol-slot)
+              (put store-le!) (find assq) (all read-all-from-bytes) (one read-s1))
+          (let ((buf (make 9)))
+            (print (run)) (print (size (vector 0))) (print (bytes-ref buf 8))
+            (print (copy buf 0 (name 'abc))) (print (put buf 3 0x6564 2))
+            (print (bytes-slice buf 0 5)) (print (equal (slot 'abc) (slot (read "abc"))))
+            (print (same (car (find 'b (all "(a 1) (b 2)"))) 'b))
+            (print (one "1234567890123456"))))
+    ''', '#t\n0\n0\n3\n5\nabcde\n#t\n#t\n(@1234567890123456)\n')
+
+
 def check_primitive_arities(vm, temp):
     # This inventory is independent of the VM's opcode order. A literal
     # call is checked while compiling, even in an untaken branch. Passing
@@ -605,7 +657,7 @@ def test(temp):
     print(f'lisp0_binary_bytes={vm.stat().st_size}')
     asm = SOURCE.read_bytes()
     check_handlers(temp / 'asm0', asm, vm.read_bytes())
-    assert vm.stat().st_size <= 5099
+    assert vm.stat().st_size <= 5049
     print(f'lisp0_asm_lines={len(asm.splitlines())}')
     size = b'16777216  # bytes per semispace'
     assert asm.count(size) == 1, 'missing semispace sizing instruction'
@@ -614,6 +666,7 @@ def test(temp):
         read_exe(exe)
         check_programs(exe, temp)
         check_tags(exe, temp)
+        check_dispatch(exe, temp)
         check_primitive_arities(exe, temp)
         check_tail_frames(exe, temp)
         check_read_file(exe, temp)
