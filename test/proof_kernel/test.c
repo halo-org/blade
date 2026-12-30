@@ -2929,6 +2929,106 @@ static void check_complement_overflow(void) {
     printf("complement_sums=%zu complement_rejected=%zu\n",valid,negatives-before);
 }
 
+/* Fifteen guarded calls can either leave the loop or pass control to
+   the next body. Learn each return as an implication, not a unit: the
+   outermost input is unavailable until the last propagation. */
+static void check_early_exits(void) {
+    enum { levels=15, span=12, end=3+levels*span };
+    size_t before=negatives, valid=0, models=0;
+    for (uint32_t signs=0; signs<POS(levels); ++signs) {
+        uint32_t done=POS(31), activations=POS(16)-1;
+        uint32_t truth=signs | ((signs&1) ? POS(15) : 0) | ((signs&2) ? done : 0);
+        unsigned exit_lit=31 | (done&truth ? 0 : NEG);
+        Goal g={.atoms=MAX,.hyps=MAX,.goal={done&truth,done&~truth}};
+        uint8_t p[end+8]={HYP,31,SAVE};
+        for (unsigned i=0; i<MAX; ++i) g.atom[i].op=PROP;
+        g.hyp[0]=(Clause){1&truth,1&~truth};
+        g.hyp[31]=(Clause){(done&truth)|(POS(15)&~truth),(done&~truth)|(POS(15)&truth)};
+        for (unsigned i=levels; i--;) {
+            uint32_t arg=POS(i), next=POS(i+1), guard=POS(i+16);
+            unsigned row=2*i+1, slot=levels-i-1;
+            g.hyp[row]=(Clause){(arg&~truth)|(done&truth)|guard,(arg&truth)|(done&~truth)};
+            g.hyp[row+1]=(Clause){(arg&~truth)|(next&truth),(arg&truth)|(next&~truth)|guard};
+            uint8_t join[]={HYP,row,HYP,row+1,LOAD,slot,RUP,3,2,
+                            i | (arg&truth ? NEG : 0),exit_lit,SAVE};
+            memcpy(p+3+slot*span,join,sizeof join);
+        }
+        uint8_t leave[]={HYP,0,LOAD,levels,RUP,2,1,exit_lit};
+        memcpy(p+end,leave,sizeof leave);
+        CHECK(VERIFY(g,p)==80);
+        ++valid;
+        /* Reach the damaged edge, take it, and falsify all later inputs
+           plus the exit. Every polarity edit now has a countermodel. */
+        for (unsigned row=0; row<MAX; ++row) {
+            unsigned reached=(row+1)/2;
+            uint32_t guards=done-POS(16);
+            if (row%2 && row<31) guards^=POS(16+row/2);
+            uint32_t suffix=activations&~(POS(reached)-1);
+            uint32_t witness=(truth^suffix^done)|guards;
+            CHECK(!holds(g.goal,witness));
+            Clause h=g.hyp[row];
+            for (uint32_t m=h.pos|h.neg; m; m&=m-1) {
+                uint32_t flip=m&-m;
+                g.hyp[row]=(Clause){h.pos^flip,h.neg^flip};
+                for (unsigned k=0; k<MAX; ++k) CHECK(holds(g.hyp[k],witness));
+                REJECT(g,p);
+                ++models;
+                g.hyp[row]=h;
+            }
+        }
+        /* Neither arm can be omitted. The saved return must refer to
+           the next input, and both literals must survive the join. */
+        for (unsigned j=3; j<end; j+=span)
+            BAD_FIELDS(g,p,EDIT(p[j+1],p[j+3]),EDIT(p[j+3],p[j+1]),
+                       EDIT(p[j+5],p[j+5]+1),EDIT(p[j+3],31),
+                       EDIT(p[j+9],p[j+9]+1),EDIT(p[j+9],p[j+9]^NEG),
+                       EDIT(p[j+10],p[j+10]^NEG),EDIT(p[j+10],p[j+9]));
+        BAD_FIELDS(g,p,EDIT(p[end+1],1),EDIT(p[end+3],levels-1));
+        CHECK(VERIFY(g,p)==80);
+    }
+    CHECK(valid==32768 && models==93*valid && negatives-before==215*valid);
+    printf("early_exits=%zu exit_models=%zu exit_rejected=%zu\n",valid,models,negatives-before);
+}
+
+/* Doubling and adding a word to itself agree on the result and on
+   overflow. A changed bit at 63 only affects overflow. Any lower bit
+   affects the result but leaves the two terminal carries equal, even
+   with independent intermediate carries. Input zero witnesses both. */
+static void check_double_overflow(void) {
+    size_t before=negatives, valid=0;
+    for (unsigned i=0; i<64; ++i)
+    for (unsigned j=i; j<64; ++j) {
+        uint64_t c=(UINT64_C(1)<<i)|(UINT64_C(1)<<j);
+        Goal g={.words=7,.atoms=2,.goal={1,0},
+            .word={VAR(0),{.op=CONST,.constant=c},WORD(XOR,0,1),WORD(ADD,2,2),
+                   {.op=CONST,.constant=c},WORD(XOR,0,4),WORD(DOUBLE,5,0)},
+            .atom={ATOM(WORD_EQ,3,6),ATOM(FLAG_EQ,3,6)}};
+        const uint8_t value[]={BLAST,0,9}, flag[]={BLAST,1,15};
+        CHECK(VERIFY(g,value)==1);
+        g.goal.pos=2;
+        CHECK(VERIFY(g,flag)==1);
+        ++valid;
+        for (unsigned bit=0; bit<64; ++bit) {
+            uint64_t d=c^(UINT64_C(1)<<bit);
+            g.word[4].constant=d;
+            g.goal.pos=1;
+            if (bit==63) {
+                CHECK(c+c==(d<<1) && VERIFY(g,value)==1);
+                CHECK((c+c<c)!=(d>>63));
+                g.goal.pos=2;
+                REJECT(g,flag);
+            } else {
+                CHECK(c+c!=(d<<1));
+                REJECT(g,value);
+                g.goal.pos=2;
+                CHECK((c+c<c)==(d>>63) && VERIFY(g,flag)==1);
+            }
+        }
+    }
+    CHECK(valid==2080 && negatives-before==64*valid);
+    printf("double_overflow=%zu double_rejected=%zu\n",valid,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -3017,7 +3117,9 @@ int main(int argc, char **argv) {
     check_swapped_bounds();
     check_call_exits();
     check_complement_overflow();
-    CHECK(negatives>=45000000);
+    check_early_exits();
+    check_double_overflow();
+    CHECK(negatives>=52000000);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
