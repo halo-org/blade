@@ -345,15 +345,15 @@ events instead of hoping the operating system produces the right failure.
 
 ### Suspend a request and answer it later
 
-An operation can also return control to a scheduler. The caller doesn't
-need a second, asynchronous version of every function. Only the handler
-chooses whether to answer immediately or suspend. This is what it means
-for an effectful function to be **uncolored**.
+The function `fetch` declares `(uses Bus)`. It calls `Bus.ask` and uses
+the reply on the next line, whether the reply arrives now or later.
+That's what **uncolored** means: you don't write a separate asynchronous
+version of `fetch` or its callers.
 
-In this example, `fetch` asks a bus for a number and combines the reply
-with its original seed using bitwise exclusive-or (`^`). `sync` answers
-immediately. `step` uses `escape` to return the request to its caller and
-`resume` to continue when the caller supplies a reply.
+Here `sync` answers immediately. In `step`, the handler uses `escape`
+to return the request to a scheduler. The scheduler calls `step` again
+with the reply. In either case `fetch` combines the reply with the
+original seed using bitwise exclusive-or (`^`).
 
 ```blade
 (module Job
@@ -389,7 +389,9 @@ immediately. `step` uses `escape` to return the request to its caller and
     (let request (step (mut-ref frame) 6))
     (assert (== request 13))
     (assert (== frame.pc 1))
+    (assert (== frame.live 6))
     (let value (step (mut-ref frame) 46))
+    (assert (== value 40))
     (assert (== value (sync 6)))
     (assert (== frame.pc 16))
     0))
@@ -404,30 +406,58 @@ Follow the two calls to `step`:
    continues just after `Bus.ask`. Both versions return 40. The frame now
    has `pc` equal to 16, which means complete.
 
-Each suspension is **one-shot**. A reply consumes it. Trying to resume a
-completed frame traps. A scheduler can keep one frame per task and choose
-which to resume next. A test can replay that choice and the replies in a
-fixed order, even when many requests are outstanding.
+Each suspension is **one-shot**. A reply consumes it. Resuming a
+completed frame traps. Give each task its own frame so a scheduler
+can choose which task gets the next reply.
 
-For example, the asynchronous benchmark interleaves 16 tasks under 259
-schedules, including partial transfers and retries. One negative test gives
-all tasks the same frame by mistake. Starting with 320 events, the test
-reduces the failure to just two. Run task 5, then task 9. Task 9 picks up
-where task 5 left off instead of starting its own request.
-
-The zero-cost property has a specific scope. A synchronous handler uses
-direct calls. For a suspending handler, Blade flattens the supported calls
-into one state machine with a caller-owned frame. Resuming takes O(1)
-dispatch rather than walking a chain of waiting functions. It needs no
-heap allocation or background runtime. Saving values and doing the work
-after the reply still take time.
+Blade compiles `sync` to direct calls. In `step`, the form
+`(resume f reply (handle ...))` tells Blade to flatten nested calls into
+one state machine. Dispatching on `pc` takes O(1) time. **Zero-cost**
+here means the task needs only its caller-owned frame between calls,
+not a suspended stack, heap allocation or background scheduler. Saving
+values and processing a reply still take time.
 
 Use straight-line scalar operations, named calls and counted loops, with
 at most 15 suspension sites per task. Keep only scalar values across a
-suspension, not borrowed buffers. The frame needs enough `live` storage
-for the busiest site. Use a fixed array for several values. The same
-`blade build --nonfunc` and `blade verify` checks apply to the resulting
-native program.
+suspension, not borrowed buffers. Give `live` enough slots for the busiest
+site. Use a fixed array for several values.
+
+### Replay a schedule and measure the work
+
+A [larger bus example](test/blade/effects/suspend.fixture) checks 32
+interleaved tasks against synchronous calls. Audit that example, then
+inspect and run the [benchmark tasks](bench/async/effects.blade) with a
+[deterministic scheduler](bench/async/dst.blade):
+
+```sh
+blade audit --strict --nonfunc test/blade/effects/suspend.fixture
+blade cost --std bench/async/effects.blade bench/async/dst.blade
+blade test --nonfunc --std bench/async/effects.blade bench/async/dst.blade
+```
+
+Look for `bounds [proved] (heap 0)` under `Suspend.step` in the audit and
+`(charged 0)` in the heap field of `AsyncTasks.resume-echo` in the cost
+report.
+
+The test interleaves 16 tasks under 259 schedules, including partial
+transfers and retries. It also deliberately shares a frame between
+tasks. The output `events=320->2 replay=5,9` shows how a failing schedule
+shrinks to two events: task 9 resumes task 5's request instead of
+starting its own.
+
+For an optional comparison with [C](bench/async/reference.c) compiled
+with GCC `-O3`, run [./bench/async/run.sh](bench/async/run.sh) with
+`--check` to verify the checksums or `--trials 7` to time seven runs.
+Timings require GNU `readelf` as well as GCC and include setup and
+checksum work.
+
+- The `effects`, [`manual`](bench/async/manual.blade) and `gcc` rows
+  report median nanoseconds per resume in a 128-task in-memory scheduler
+  and per 16-byte socket round trip using `epoll`.
+- Compare `uring-effects` with `uring-manual` when both are available.
+  These Blade variants batch 32 echoes with `io_uring`. Comparing either
+  with `gcc` changes the I/O method too. If ring setup is unavailable,
+  the script still checks an [in-memory model](bench/async/ring.blade).
 
 ## Verification without theater
 
@@ -772,7 +802,8 @@ programs with [C implementations](bench/ref_c/).
 | [test/](test/) | Language tests, property tests, negative cases and the test runner. |
 
 See the [grammar](grammar/blade.ebnf) for the syntax and [check.sh](check.sh)
-for repository checks. Run `./test.sh --cli` to check the [commands](test/runner/readme.commands)
-and compile and run the [nine language tour snippets together](test/runner/readme.template).
-The [test script](test.sh) rebuilds from the seeds. Expect diagnostics from
-intentional failures and a final `PASS`.
+for repository checks. The command `./test.sh --cli` checks the
+[commands](test/runner/readme.commands) and runs the
+[nine language tour snippets](test/runner/readme.template) and the
+standalone `Job` program. The [test script](test.sh) rebuilds from the
+seeds. Expect diagnostics from intentional failures and a final `PASS`.
