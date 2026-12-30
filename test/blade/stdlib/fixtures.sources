@@ -1,0 +1,1101 @@
+::library_controls.blade
+(module LibraryControls
+  (export main)
+  (import NativeTest Linux Ring Slab Sort Ct Sha256 Reference)
+
+  (axiom copy-out (nr 1) (args fd address size) (pre mapping-owned))
+
+  (axiom copy-in (nr 0) (args fd address size) (pre mapping-owned))
+
+  (const Top u64 0xffffffffffffffff)
+
+  (fn random ((seed (ref u64))) u64
+    (uses (write seed))
+    (bounds (stack 128) (steps 256))
+
+    (let v (ref-window seed))
+    (let n (at v 0))
+    (let a (^ n (<< n 13)))
+    (let b (^ a (>> a 7)))
+    (let x (^ b (<< b 17)))
+    (set! (at v 0) x)
+    (return x))
+
+  (fn mappings ((s (ref Score)) (name (slice u8))) unit
+    (uses linux (syscall copy-out) (syscall copy-in) (write s) (read name))
+    (bounds (stack 65536) (heap 20480) (steps 1073741824))
+
+    (let (mut buf) (type (array u8 8193)))
+    (let (mut path) (type (array u8 4096)))
+    (for i 0 (len name)
+      (set! (at path i) (at name i)))
+
+    (let cwd (sub64 0 100))
+    (let sizes (u32s 1 4095 4096 8193))
+    (for i 0 4
+      (let n (at sizes i))
+      (let addr (payload (mmap n) Ok))
+      (expect s (and (> addr 0) (== (% addr 4096) 0)) 19)
+      (let file (payload (openat cwd path 577 384) Ok))
+      (expect s (== (syscall3 1 file addr n) n) 49)
+      (for j 0 n
+        (set! (at buf j) 90))
+
+      (expect s (== (payload (write file buf n) Ok) n) 50)
+      (expect s (== (payload (close file) Ok) 0) 51)
+      (let input (payload (openat cwd path 0 0) Ok))
+      (expect s (== (payload (read input buf n) Ok) n) 52)
+      (for j 0 n
+        (expect s (== (at buf j) 0) 53))
+
+      (expect s (== (syscall3 0 input addr n) n) 54)
+      (expect s (== (payload (close input) Ok) 0) 55)
+      (let output (payload (openat cwd path 513 384) Ok))
+      (expect s (== (syscall3 1 output addr n) n) 56)
+      (expect s (== (payload (close output) Ok) 0) 57)
+      (let check-fd (payload (openat cwd path 0 0) Ok))
+      (expect s (== (payload (read check-fd buf n) Ok) n) 58)
+      (for j 0 n
+        (expect s (== (at buf j) 90) 59))
+
+      (expect s (== (payload (close check-fd) Ok) 0) 60)
+      (expect s (== (payload (munmap addr n) Ok) 0) 20))
+
+    (return unit))
+
+  (fn invalid-arguments ((s (ref Score))) unit
+    (uses linux (write s))
+    (bounds (stack 4096) (steps 1048576))
+
+    (let (mut dest) (type (array u8 1)))
+    (expect s (== (payload (mmap 0) Err) 22) 61)
+    (expect s (== (payload (munmap 1 1) Err) 22) 62)
+    (expect s (== (payload (read Top (window dest 0 1) 2) Err) 22) 63)
+    (expect s (== (payload (write Top (window dest 0 1) 2) Err) 22) 64)
+    (expect s (== (payload (openat Top "" 0 0) Err) 22) 65)
+    (expect s (== (payload (openat Top "abc" 0 0) Err) 22) 66)
+    (return unit))
+
+  (fn linux-controls ((s (ref Score)) (name (slice u8))) unit
+    (uses linux (write s) (read name))
+    (bounds (stack 4096) (heap 20480) (steps 10485760))
+
+    (for e 1 4096
+      (expect s (== (payload (decode (sub64 0 e)) Err) e) 10))
+
+    (let valid (- Top 4095))
+    (expect s (== (payload (decode valid) Ok) valid) 11)
+    (let (mut path) (type (array u8 4096)))
+    (let (mut dest) (type (array u8 32)))
+    (let (mut source) (type (array u8 11)))
+    (for i 0 (len name)
+      (set! (at path i) (at name i)))
+
+    (for i 0 32
+      (set! (at dest i) 88))
+
+    (for i 0 5
+      (set! (at source i) (at "blade" i))
+      (set! (at source (+ i 6)) (at "linux" i)))
+
+    (let cwd (sub64 0 100))
+    (let fd (payload (openat cwd path 193 384) Ok))
+    (expect s (== (payload (write fd source 11) Ok) 11) 12)
+    (expect s (== (payload (close fd) Ok) 0) 13)
+    (let rd (payload (openat cwd path 0 0) Ok))
+    (expect s (== (payload (read rd dest 32) Ok) 11) 14)
+    (expect s (same source (window dest 0 11)) 15)
+    (for i 11 32
+      (expect s (== (at dest i) 88) 16))
+
+    (expect s (== (payload (read rd dest 1) Ok) 0) 17)
+    (expect s (== (payload (close rd) Ok) 0) 18)
+    (invalid-arguments s)
+    (expect s (== (payload (read Top (window dest 0 1) 1) Err) 9) 67)
+    (return unit))
+
+  (fn pages ((s (mut-ref Score)) (seed (mut-ref u64))) unit
+    (uses linux)
+    (bounds (stack 1024) (steps 4194304))
+
+    (let (mut slab) (type Slab (slab_init)))
+    (let used (mut-ref slab))
+    (let (mut mask) (type u64 0))
+    (for i 0 64
+      (let page (payload (slab_alloc used) Allocated))
+      (expect s (== page i) 21)
+      (set! mask (| mask (<< 1 i)))
+      (let bits (slab_bitmap used))
+      (expect s (== bits mask) 22))
+
+    (let extra (slab_alloc used))
+    (expect s (is extra Full) 23)
+    (let invalid (slab_free used 65))
+    (expect s (not invalid) 24)
+    (for i 0 128
+      (let slot (& (random seed) 63))
+      (let released (slab_free used slot))
+      (expect s released 25)
+      (let remaining (slab_bitmap used))
+      (expect s (== remaining (^ Top (<< 1 slot))) 26)
+      (let new-page (payload (slab_alloc used) Allocated))
+      (expect s (== new-page slot) 27)
+      (let full (slab_bitmap used))
+      (expect s (== full Top) 28))
+
+    (return unit))
+
+  (fn fifo ((s (mut-ref Score)) (seed (mut-ref u64))) unit
+    (uses linux)
+    (bounds (stack 16384) (steps 4294967296))
+
+    (for head 0 64
+      (for n 0 65
+        (let (mut queue) (type Ring (ring_init)))
+        (let fill (mut-ref queue))
+        (for i 0 head
+          (assert (push fill i))
+          (assert (== (payload (pop fill) Value) i)))
+
+        (for j 0 n
+          (assert (push fill (% (+ head j) 64))))
+
+        (let (mut saved) (type Ring queue))
+        (let current (mut-ref queue))
+        (let before (mut-ref saved))
+        (let inserted (push current Top))
+        (expect s (== inserted (< n 64)) 29)
+        (if (== n 64)
+          (body
+            (for i 0 64
+              (let same-entry (== (ring_at current i) (ring_at before i)))
+              (expect s same-entry 30)))
+          (body
+            (let tail (ring_at current n))
+            (expect s (== tail Top) 31)))
+        (let length (ring_len current))
+        (expect s (== length (select (< n 64) (+ n 1) n)) 68)
+        (for j 0 n
+          (let value (ring_at current j))
+          (expect s (== value (% (+ head j) 64)) 69))
+
+        (let original (ring_len before))
+        (expect s (== original n) 71)
+        (let entry (pop before))
+        (for j 1 n
+          (let shifted (ring_at before (- j 1)))
+          (expect s (== shifted (% (+ head j) 64)) 70))
+
+        (let length-after (ring_len current))
+        (expect s (== length-after (select (< n 64) (+ n 1) n)) 72)
+        (if (== n 0)
+          (body
+            (expect s (is entry Empty) 32)
+            (let empty (ring_len before))
+            (expect s (== empty 0) 33))
+          (body
+            (expect s (== (payload entry Value) head) 34)
+            (let left (ring_len before))
+            (expect s (== left (- n 1)) 35)))))
+
+    (let (mut stream) (type Ring (ring_init)))
+    (let r (mut-ref stream))
+    (let (mut refq) (type (array u64 1024)))
+    (let (mut first) (type u64 0))
+    (let (mut end) (type u64 0))
+    (for i 0 1024
+      (let size (- end first))
+      (if (== (& (random seed) 1) 1)
+        (body
+          (let v (random seed))
+          (let accepted (push r v))
+          (expect s (== accepted (< size 64)) 36)
+          (when (< size 64)
+            (set! (at refq end) v)
+            (set! end (+ end 1))))
+        (body
+          (let value (pop r))
+          (if (== size 0)
+            (body
+              (expect s (is value Empty) 37))
+            (body
+              (expect s (== (payload value Value) (at refq first)) 38)
+              (set! first (+ first 1))))))
+      (let size-after (ring_len r))
+      (expect s (== size-after (- end first)) 39)
+      (for j first end
+        (let actual (ring_at r (- j first)))
+        (expect s (== (at refq j) actual) 40)))
+
+    (return unit))
+
+  (fn words ((s (ref Score)) (seed (ref u64))) unit
+    (uses linux (write s seed))
+    (bounds (stack 1024) (steps 4194304))
+
+    (let (mut sample) (type (array u64 30)))
+    (set! (at sample 1) 1)
+    (set! (at sample 2) Top)
+    (set! (at sample 3) (- Top 1))
+    (set! (at sample 4) 0x8000000000000000)
+    (set! (at sample 5) 0x7fffffffffffffff)
+    (for i 6 30
+      (set! (at sample i) (random seed)))
+
+    (for i 0 30
+      (for j 0 30
+        (let x (at sample i))
+        (let y (at sample j))
+        (expect s (== (ct_min_u64 x y) (select (< x y) x y)) 41)
+        (expect s (== (ct_max_u64 x y) (select (> x y) x y)) 42)
+        (expect s (== (ct_select_u64 0 x y) y) 43)
+        (expect s (== (ct_select_u64 1 x y) x) 44)))
+
+    (return unit))
+
+  (fn sorted-case ((s (ref Score)) (a (mut-slice u32))) unit
+    (uses linux (write s a))
+    (bounds (stack 32768) (steps 1073741824))
+
+    (let (mut refsort) (type (array u32 1024)))
+    (for i 0 (len a)
+      (let val (at a i))
+      (let (mut j) (type u64 i))
+      (while (and (> j 0) (> (at refsort (- j 1)) val))
+        (set! (at refsort j) (at refsort (- j 1)))
+        (set! j (- j 1)))
+
+      (set! (at refsort j) val))
+
+    (quicksort a)
+    (for i 0 (len a)
+      (expect s (== (at refsort i) (at a i)) 45))
+
+    (for k 0 5
+      (let (mut v) (type u32 (u32 k)))
+      (when (== k 4) (set! v 0xffffffff))
+      (let (mut pos) (type u64 0))
+      (while (and (< pos (len a)) (!= (at a pos) v))
+        (set! pos (+ pos 1)))
+
+      (expect s (== (binary_search a v) pos) 46))
+
+    (return unit))
+
+  (fn sorts ((s (ref Score)) (seed (ref u64))) unit
+    (uses linux (write s seed))
+    (bounds (stack 65536) (steps 4398046511104))
+
+    (let (mut a) (type (array u32 1024)))
+    (let (mut count) (type u64 1))
+    (for n 0 7
+      (for sample 0 count
+        (let (mut v) (type u64 sample))
+        (for i 0 n
+          (set! (at a i) (% v 3))
+          (set! v (/ v 3)))
+
+        (sorted-case s (window a 0 n)))
+
+      (set! count (* count 3)))
+
+    (for i 0 128
+      (set! (at a i) i))
+
+    (sorted-case s (window a 0 128))
+    (for i 0 128
+      (set! (at a i) (- 128 i)))
+
+    (sorted-case s (window a 0 128))
+    (for i 0 1024
+      (set! (at a i) 3))
+
+    (sorted-case s a)
+    (for i 0 1024
+      (set! (at a i) (u32 (random seed))))
+
+    (sorted-case s a)
+    (return unit))
+
+  (fn blocks ((s (ref Score)) (seed (ref u64))) unit
+    (uses linux (write s seed))
+    (bounds (stack 8192) (steps 1073741824))
+
+    (let (mut state) (type (array u32 8)))
+    (let (mut expected) (type (array u32 8)))
+    (let (mut block) (type (array u8 64)))
+    (for i 0 64
+      (expect s (== (at expected-k i) (at K i)) 71))
+
+    (for pass 0 8
+      (for i 0 8
+        (let value (u32 (random seed)))
+        (set! (at state i) value)
+        (set! (at expected i) value))
+
+      (for i 0 64
+        (set! (at block i) (u8 (random seed))))
+
+      (reference-block expected K block)
+      (compress state block)
+      (for i 0 8
+        (expect s (== (at expected i) (at state i)) 47)))
+
+    (return unit))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 131072) (heap 20480) (steps 1125899906842624))
+
+    (let (mut score) (type Score))
+    (let s (mut-ref score))
+    (let (mut seed) (type u64 103))
+    (when (== (argc) 1)
+      (let _ (exit_group 298)))
+    (when (== (argc) 2)
+      (words s (mut-ref seed))
+      (return 0))
+    (when (== (argc) 4)
+      (invalid-arguments s)
+      (return 0))
+    (linux-controls s (argv 1))
+    (mappings s (argv 2))
+    (words s (mut-ref seed))
+    (pages s (mut-ref seed))
+    (fifo s (mut-ref seed))
+    (sorts s (mut-ref seed))
+    (blocks s (mut-ref seed))
+    (report s.checks)
+    (return 0)))
+::library_monitor.blade
+(module LibraryMonitor
+  (export main)
+  (import Lex Parse NativeTest ContractSource)
+
+  (fn slot ((f Source) (p u64) (name (slice u8))) u64
+    (uses (read f name))
+    (bounds (stack 1024) (steps 1073741824))
+
+    (let (mut i) (type u64 (+ p 1)))
+    (while (< i (end f p))
+      (when
+        (or
+          (and (== (kind f i) Tok.Body) (same name "body"))
+          (and (is-head (kind f i)) (same name (word f i))))
+        (return i))
+      (set! i (end f i)))
+
+    (return 0))
+
+  (fn convention ((f Source) (clause u64)) unit
+    (uses linux (read f))
+    (bounds (stack 4096) (steps 1048576))
+
+    (when (== (end f clause) (+ clause 4))
+      (need
+        (and
+          (same (word f clause) "disjoint")
+          (same (word f (+ clause 1)) "state")
+          (same (word f (+ clause 2)) "block")
+          (same (word f (+ clause 3)) "rounds")) "separate SHA buffers")
+      (return unit))
+    (need (== (end f clause) (+ clause 3)) "ghost convention")
+    (let x (word f (+ clause 1)))
+    (let y (word f (+ clause 2)))
+    (if (same (word f clause) "public")
+      (body
+        (need
+          (and
+            (same x "len")
+            (or (or (same y "x") (same y "y")) (or (same y "input") (same y "prefix"))))
+          "public length"))
+      (body
+        (need
+          (or
+            (and (same x "state") (same y "block"))
+            (and (or (same x "input") (same x "prefix")) (same y "out")))
+          "separate buffers")))
+    (return unit))
+
+  (fn emit ((f Source) (node u64) (ghost bool)) unit
+    (uses linux (read f))
+    (bounds (stack 131072) (steps 4294967296))
+
+    (let name (word f node))
+    (text " ")
+    (when (not (is-head (kind f node))) (return (text name)))
+    (let (mut i) (type u64 (+ node 1)))
+    (when ghost
+      (when (same name "old")
+        (need (same (word f i) "a") "snapshot operand")
+        (return (text "ghost-copy")))
+      (when (same name "prefix_eq")
+        (need (and (same (word f i) "x") (same (word f (+ i 1)) "y")) "prefix operands")
+        (text "(<=")
+        (emit f (+ i 2) true)
+        (return (text " mismatch)")))
+      (when (and (same name "==") (same (word f i) "rounds"))
+        (need
+          (and (== (end f node) (+ node 3)) (same (word f (+ i 1)) "K"))
+          "round constants")
+        (return (text "(matches-k rounds K)")))
+      (when (same name "sha256.schedule_prefix")
+        (need (same (word f (+ i 1)) "block") "schedule input")
+        (text "(schedule history")
+        (emit f i false)
+        (emit f (+ i 2) false)
+        (return (text ")")))
+      (when (same name "sha256.round_state")
+        (need
+          (and (same (word f i) "state") (same (word f (+ i 1)) "w"))
+          "state and schedule")
+        (text "(round-matches history")
+        (for arg (+ i 2) (end f node)
+          (emit f arg false))
+
+        (return (text ")"))))
+    (let implicit (and (== (kind f node) Tok.Body) (== (at f.tree node size) 0)))
+    (when (not implicit)
+      (text "(")
+      (when (!= (kind f node) Tok.Params) (text name)))
+    (when (and ghost (same name "partition")) (text " expected"))
+    (while (< i (end f node))
+      (emit f i ghost)
+      (set! i (end f i)))
+
+    (when (not implicit) (text ")"))
+    unit)
+
+  (fn checks ((f Source) (owner u64) (name (slice u8))) unit
+    (uses linux (read f name))
+    (bounds (stack 262144) (steps 1099511627776))
+
+    (let pre (same name "requires"))
+    (let clauses (slot f owner name))
+    (when (== clauses 0) (return (need pre "missing loop invariant")))
+    (let (mut j) (type u64 (+ clauses 1)))
+    (while (< j (end f clauses))
+      (let op (word f j))
+      (if (and pre (or (same op "public") (same op "disjoint")))
+        (body
+          (convention f j))
+        (body
+          (text (select pre " (when (not" " (assert"))
+          (emit f j true)
+          (text (select pre ") (let _ (exit-group 89)))" ")"))))
+      (set! j (end f j)))
+
+    (return unit))
+
+  (fn statements ((f Source) (body-id u64) (post (slice u8))) unit
+    (uses linux (read f post))
+    (bounds (stack 524288) (steps 1125899906842624))
+
+    (let (mut i) (type u64 (+ body-id 1)))
+    (while (< i (end f body-id))
+      (let k (kind f i))
+      (let p (+ i 1))
+      (cond
+        (on (== k Tok.For)
+          (body
+            (let start (+ p 1))
+            (let stop (end f start))
+            (text " (for")
+            (emit f p false)
+            (emit f start false)
+            (text " (+ 1")
+            (emit f stop false)
+            (text ")")
+            (checks f i "invariant")
+            (text " (when (<")
+            (emit f p false)
+            (emit f stop false)
+            (text ")")
+            (statements f (slot f i "body") post)
+            (text "))")))
+        (on (== k Tok.While)
+          (body
+            (let dec (slot f i "decreases"))
+            (need (!= dec 0) "missing measure")
+            (checks f i "invariant")
+            (text " (while")
+            (emit f p false)
+            (text " (let before-")
+            (report i)
+            (emit f (+ 1 dec) true)
+            (text ")")
+            (statements f (slot f i "body") post)
+            (text " (assert (<")
+            (emit f (+ 1 dec) true)
+            (text " before-")
+            (report i)
+            (text "))")
+            (checks f i "invariant")
+            (text ")")))
+        (on (or (== k Tok.If) (== k Tok.When))
+          (body
+            (text " (")
+            (text (word f i))
+            (emit f p false)
+            (let (mut j) (type u64 (end f p)))
+            (while (< j (end f i))
+              (when (== k Tok.If) (text " (body"))
+              (statements f j post)
+              (when (== k Tok.If) (text ")"))
+              (set! j (end f j)))
+
+            (text ")")))
+        (body
+          (when (and (!= (len post) 0) (same (word f i) "return")) (text post))
+          (emit f i false)))
+      (set! i (end f i)))
+
+    (return unit))
+
+  (fn instrument ((f Source) (d u64)) unit
+    (uses linux (read f))
+    (bounds (stack 1048576) (steps 1152921504606846976))
+
+    (let name (word f (+ d 1)))
+    (let b (slot f d "body"))
+    (let spec (slot f d "spec"))
+    (need (and (!= spec 0) (== (end f spec) b)) name)
+    (text " (fn")
+    (let (mut j) (type u64 (+ d 1)))
+    (while (< j b)
+      (emit f j false)
+      (set! j (end f j)))
+
+    (checks f spec "requires")
+    (let (mut post) (type (slice u8) ""))
+    (when (same name "sort")
+      (text " (let original-length (len a))")
+      (set! post
+        " (assert (== (len a) original-length)) (assert (<= (* (len a) 2) 2048)) (assert (sort_window ghost-copy a 0 (len a) (len a) (len a)))"))
+    (when (same name "split-range")
+      (text " (let (mut expected) (type (array T 1024))) (copy-keys a expected)")
+      (set! post
+        " (assert (sort_window ghost-copy a span.lo span.lo span.hi span.hi))"))
+    (when (!= (len post) 0)
+      (text " (let (mut ghost-copy) (type (array T 1024))) (copy-keys a ghost-copy)"))
+    (when (same name "ct_eq_bytes") (text " (let mismatch (first-change x y))"))
+    (when (or (same name "compress") (same name "compress-block"))
+      (text
+        " (let (mut history) (type (array u32 584))) (let (mut expected) (type (array u32 8))) (snapshot state expected) (capture expected K block history)")
+      (set! post " (for index 0 8 (assert (== (at state index) (at expected index))))"))
+    (statements f b post)
+    (return (text ")\n")))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 2097152) (heap 4194304) (steps 4611686018427387904))
+
+    (let raw (load (argv 1) 65536))
+    (let ts (view-as Token (mmap 786432)))
+    (let ns (view-as Node (mmap 1310720)))
+    (let nn (parse (window ts 0 (lex raw ts)) ns))
+    (need (> nn 0) (argv 1))
+    (let f (Source raw (window ns 0 nn)))
+    (text "(module ")
+    (text (word f 1))
+    (let exports (+ 2 (u64 (== (kind f 2) Tok.Pure))))
+    (emit f exports false)
+    (text " (import Predicates Reference)\n")
+    (let (mut i) (type u64 (end f (end f exports))))
+    (while (< i nn)
+      (if (== (kind f i) Tok.Fn)
+        (body
+          (instrument f i))
+        (body
+          (emit f i false)))
+      (set! i (end f i)))
+
+    (when (same (word f 1) "Sort")
+      (let predicates (load "test/blade/stdlib/library_predicates.blade" 65536))
+      (let count (parse (window ts 0 (lex predicates ts)) ns))
+      (need (> count 0) "sort predicates")
+      (let p (Source predicates (window ns 0 count)))
+      (set! i (end p (end p 2)))
+      (while (< i count)
+        (when (and (== (kind p i) Tok.Fn) (== (kind p (+ i 2)) Tok.Generic))
+          (emit p i false))
+        (set! i (end p i))))
+    (text ")\n")
+    (return 0)))
+::library_reference.blade
+(module Reference
+  (export capture reference-block sha256 expected-k)
+  (import)
+
+  (const expected-k
+    (array u32 64)
+    (u32s 0x428a2f98 0x71374491 0xb5c0fbcf 0xe9b5dba5 0x3956c25b 0x59f111f1 0x923f82a4
+      0xab1c5ed5 0xd807aa98 0x12835b01 0x243185be 0x550c7dc3 0x72be5d74 0x80deb1fe
+      0x9bdc06a7 0xc19bf174 0xe49b69c1 0xefbe4786 0x0fc19dc6 0x240ca1cc 0x2de92c6f
+      0x4a7484aa 0x5cb0a9dc 0x76f988da 0x983e5152 0xa831c66d 0xb00327c8 0xbf597fc7
+      0xc6e00bf3 0xd5a79147 0x06ca6351 0x14292967 0x27b70a85 0x2e1b2138 0x4d2c6dfc
+      0x53380d13 0x650a7354 0x766a0abb 0x81c2c92e 0x92722c85 0xa2bfe8a1 0xa81a664b
+      0xc24b8b70 0xc76c51a3 0xd192e819 0xd6990624 0xf40e3585 0x106aa070 0x19a4c116
+      0x1e376c08 0x2748774c 0x34b0bcb5 0x391c0cb3 0x4ed8aa4a 0x5b9cca4f 0x682e6ff3
+      0x748f82ee 0x78a5636f 0x84c87814 0x8cc70208 0x90befffa 0xa4506ceb 0xbef9a3f7
+      0xc67178f2))
+
+  (fn rot ((x u32) (n u64)) u32
+    (bounds (stack 40) (steps 32))
+
+    (return (u32 (| (>> (u64 x) n) (<< (u64 x) (- 32 n))))))
+
+  (fn capture
+    ((state (mut-slice u32))
+      (k (slice u32))
+      (block (slice u8))
+      (history (mut-slice u32))) unit
+    (uses (write state history) (read k block))
+    (bounds (stack 544) (steps 65536))
+
+    (let (mut w) (type (array u32 64)))
+    (for i 0 16
+      (invariant (<= i 16))
+      (let j (* 4 i))
+      (set!
+        (at w i)
+        (|
+          (| (<< (u32 (at block j)) 24) (<< (u32 (at block (+ j 1))) 16))
+          (| (<< (u32 (at block (+ j 2))) 8) (u32 (at block (+ j 3)))))))
+
+    (for i 16 64
+      (invariant (<= i 64))
+      (let x (at w (- i 15)))
+      (let y (at w (- i 2)))
+      (let s0 (^ (rot x 7) (^ (rot x 18) (>> x 3))))
+      (let s1 (^ (rot y 17) (^ (rot y 19) (>> y 10))))
+      (set!
+        (at w i)
+        (u32 (+ (+ (u64 (at w (- i 16))) s0) (+ (u64 (at w (- i 7))) s1)))))
+
+    (for j 0 64
+      (set! (at history j) (at w j)))
+
+    (let (mut a) (type u32 (at state 0)))
+    (let (mut b) (type u32 (at state 1)))
+    (let (mut c) (type u32 (at state 2)))
+    (let (mut d) (type u32 (at state 3)))
+    (let (mut e) (type u32 (at state 4)))
+    (let (mut f) (type u32 (at state 5)))
+    (let (mut g) (type u32 (at state 6)))
+    (let (mut h) (type u32 (at state 7)))
+    (for i 0 64
+      (invariant (<= i 64))
+      (set! (at history (+ (* i 8) 64)) a)
+      (set! (at history (+ (* i 8) 65)) b)
+      (set! (at history (+ (* i 8) 66)) c)
+      (set! (at history (+ (* i 8) 67)) d)
+      (set! (at history (+ (* i 8) 68)) e)
+      (set! (at history (+ (* i 8) 69)) f)
+      (set! (at history (+ (* i 8) 70)) g)
+      (set! (at history (+ (* i 8) 71)) h)
+      (let sigma1 (^ (rot e 6) (^ (rot e 11) (rot e 25))))
+      (let choose (^ g (& e (^ f g))))
+      (let t1 (+ (+ (+ (u64 h) sigma1) choose) (+ (u64 (at k i)) (at w i))))
+      (let sigma0 (^ (rot a 2) (^ (rot a 13) (rot a 22))))
+      (let majority (| (& a b) (& c (^ a b))))
+      (let t2 (+ (u64 sigma0) majority))
+      (set! h g)
+      (set! g f)
+      (set! f e)
+      (set! e (u32 (+ t1 d)))
+      (set! d c)
+      (set! c b)
+      (set! b a)
+      (set! a (u32 (+ t1 t2))))
+
+    (set! (at history 576) a)
+    (set! (at history 577) b)
+    (set! (at history 578) c)
+    (set! (at history 579) d)
+    (set! (at history 580) e)
+    (set! (at history 581) f)
+    (set! (at history 582) g)
+    (set! (at history 583) h)
+    (set! (at state 0) (u32 (+ (u64 (at state 0)) a)))
+    (set! (at state 1) (u32 (+ (u64 (at state 1)) b)))
+    (set! (at state 2) (u32 (+ (u64 (at state 2)) c)))
+    (set! (at state 3) (u32 (+ (u64 (at state 3)) d)))
+    (set! (at state 4) (u32 (+ (u64 (at state 4)) e)))
+    (set! (at state 5) (u32 (+ (u64 (at state 5)) f)))
+    (set! (at state 6) (u32 (+ (u64 (at state 6)) g)))
+    (set! (at state 7) (u32 (+ (u64 (at state 7)) h)))
+    (return unit))
+
+  (fn reference-block ((state (mut-slice u32)) (k (slice u32)) (block (slice u8))) unit
+    (uses (write state) (read k block))
+    (bounds (stack 4096) (steps 131072))
+
+    (let (mut history) (type (array u32 584)))
+    (capture state k block history)
+    (return unit))
+
+  (fn sha256 ((input (slice u8)) (out (mut-slice u8))) unit
+    (uses (read input) (write out))
+    (bounds (stack 8192) (steps 34359738368))
+    (spec
+      (requires (<= (len input) 16777216) (== (len out) 32) (disjoint input out))
+      (ensures (== out (sha256.digest input))))
+
+    (let (mut state) (type (array u32 8)))
+    (set! (at state 0) 0x6a09e667)
+    (set! (at state 1) 0xbb67ae85)
+    (set! (at state 2) 0x3c6ef372)
+    (set! (at state 3) 0xa54ff53a)
+    (set! (at state 4) 0x510e527f)
+    (set! (at state 5) 0x9b05688c)
+    (set! (at state 6) 0x1f83d9ab)
+    (set! (at state 7) 0x5be0cd19)
+    (let n (len input))
+    (let full (/ n 64))
+    (let tail (% n 64))
+    (for i 0 full
+      (invariant (<= (* i 64) n))
+      (reference-block state expected-k (window input (* i 64) 64)))
+
+    (let (mut block) (type (array u8 128)))
+    (let (mut size) (type u64 64))
+    (when (>= tail 56) (set! size 128))
+    (for j 0 tail
+      (invariant (<= j tail))
+      (set! (at block j) (at input (+ (* full 64) j))))
+
+    (set! (at block tail) 128)
+    (for j (+ tail 1) (- size 8)
+      (invariant (< j size))
+      (set! (at block j) 0))
+
+    (for i 0 8
+      (invariant (<= i 8))
+      (set! (at block (- (- size 1) i)) (u8 (>> (* n 8) (* i 8)))))
+
+    (reference-block state expected-k (window block 0 64))
+    (when (== size 128) (reference-block state expected-k (window block 64 64)))
+    (for i 0 32
+      (invariant (<= i 32))
+      (set! (at out i) (u8 (>> (at state (/ i 4)) (* 8 (- 3 (% i 4)))))))
+
+    (return unit)))
+::library_trace.blade
+(module LibraryTrace
+  (export main)
+  (import NativeTest Ct Sha256 Reference)
+
+  (const lengths
+    (array u64 17)
+    (items 0 1 3 55 56 57 63 64 65 119 120 127 128 129 257 4096 65536))
+
+  (const sizes (array u64 7) (items 0 1 7 64 255 1024 65536))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 262144) (steps 1099511627776))
+
+    (let mode (argv 1))
+    (let (mut a) (type (array u8 65536)))
+    (let (mut b) (type (array u8 65536)))
+    (let (mut seed) (type u64 103))
+    (when (not (same mode "zero"))
+      (for i 0 65536
+        (set! seed (+ (* seed 1664525) 1013904223))
+        (set! (at a i) (u8 (>> seed 16)))
+        (set! (at b i) (at a i))))
+    (when (or (same mode "zero") (same mode "noise"))
+      (let (mut got) (type (array u8 32)))
+      (let (mut expected) (type (array u8 32)))
+      (for i 0 (len lengths)
+        (let input (window a 0 (at lengths i)))
+        (digest input got)
+        (sha256 input expected)
+        (assert (same got expected)))
+
+      (return 0))
+    (for i 0 (len sizes)
+      (let n (at sizes i))
+      (let change (and (> n 0) (not (same mode "equal"))))
+      (let (mut pos) (type u64 0))
+      (when change
+        (when (same mode "middle") (set! pos (/ n 2)))
+        (when (same mode "last") (set! pos (- n 1)))
+        (set! (at b pos) (^ (at a pos) 255)))
+      (assert (== (ct_eq_bytes (window a 0 n) (window b 0 n)) (u64 (not change))))
+      (when change (set! (at b pos) (at a pos))))
+
+    (return 0)))
+::seq_loops.blade
+(module Sample
+  (export main)
+  (import ByteSort)
+
+  (fn exercise ((xs (slice u8)) (cutoff u8) (matches u64) (first u64) (expected u64))
+    unit
+    (assert (== (count-if xs cutoff) matches))
+    (assert (== (find-index xs cutoff) first))
+    (assert (== (any xs cutoff) (> matches 0)))
+    (assert (== (all xs cutoff) (== matches (len xs))))
+    (let (mut kept) (type (array u8 17)))
+    (let (mut mapped) (type (array u8 17)))
+    (set! (at kept matches) 201)
+    (set! (at mapped matches) 202)
+    (let count (filter-into xs kept cutoff))
+    (assert (== count matches))
+    (let selected (window kept 0 count))
+    (let size (u64 (map-into selected mapped)))
+    (assert (== size matches))
+    (let values (window mapped 0 size))
+    (let sum (sum-values values 0))
+    (assert (== sum expected))
+    (let fused (sum-next selected 0))
+    (assert (== fused sum))
+    (sort-by values)
+    (assert (<= size 16))
+    (for i 1 size
+      (assert (<= (at values (- i 1)) (at values i))))
+
+    (assert (== (at kept matches) 201))
+    (assert (== (at mapped matches) 202))
+    (return unit))
+
+  (fn main () u64
+    (spec
+      (ensures (== result 0)))
+
+    (exercise "" 0 0 0 0)
+    (exercise "a" 96 1 0 98)
+    (exercise "abcde" 122 0 5 0)
+    (exercise "abcde" 99 2 3 203)
+    (exercise "adcbd" 98 3 1 302)
+    (exercise "dcba" 0 4 0 398)
+    (exercise "abcdefghijklmnop" 96 16 0 1688)
+    (exercise "ponmlkjihgfedcba" 104 8 0 876)
+    (exercise "aZaZaZaZaZaZaZaZ" 90 8 0 784)
+    (exercise "aaaaaaaaaaaaaaab" 97 1 15 99)
+    (exercise "zzzzzzzzzzzzzzzz" 122 0 16 0)
+    (return 0))
+
+  (fn count-if ((xs (slice u8)) (limit u8)) u64
+    (assert (<= (len xs) 65536))
+    (let (mut count) (type u64 0))
+    (for i 0 65536
+      (when (== i (len xs)) (return count))
+      (set! count (+ count (u64 (> (at xs i) limit)))))
+
+    (return count))
+
+  (fn find-index ((xs (slice u8)) (limit u8)) u64
+    (let n (len xs))
+    (assert (<= n 65536))
+    (for i 0 n
+      (when (> (at xs i) limit) (return i)))
+
+    (return n))
+
+  (fn any ((xs (slice u8)) (limit u8)) bool
+    (let n (len xs))
+    (assert (<= n 65536))
+    (for i 0 n
+      (when (> (at xs i) limit) (return true)))
+
+    (return false))
+
+  (fn all ((xs (slice u8)) (limit u8)) bool
+    (let n (len xs))
+    (assert (<= n 65536))
+    (for i 0 n
+      (when (not (> (at xs i) limit)) (return false)))
+
+    (return true))
+
+  (fn filter-into ((xs (slice u8)) (out (mut-slice u8)) (limit u8)) u64
+    (assert (<= (len xs) 65536))
+    (assert (<= (len xs) (len out)))
+    (let (mut count) (type u64 0))
+    (for i 0 65536
+      (when (== i (len xs)) (return count))
+      (when (> (at xs i) limit)
+        (set! (at out count) (at xs i))
+        (set! count (+ count 1))))
+
+    (return count))
+
+  (fn map-into ((xs (slice u8)) (out (mut-slice u8))) u64
+    (let n (len xs))
+    (assert (<= n 65536))
+    (assert (<= n (len out)))
+    (for i 0 n
+      (set! (at out i) (+ (at xs i) 1)))
+
+    (return n))
+
+  (fn sum-values ((xs (slice u8)) (first u64)) u64
+    (let n (len xs))
+    (assert (<= n 65536))
+    (let (mut total) (type u64 first))
+    (for i 0 n
+      (set! total (+ total (u64 (at xs i)))))
+
+    (return total))
+
+  (fn sum-next ((xs (slice u8)) (first u64)) u64
+    (let n (len xs))
+    (assert (<= n 65536))
+    (let (mut total) (type u64 first))
+    (for i 0 n
+      (set! total (+ total (u64 (u8 (+ (at xs i) 1))))))
+
+    (return total)))
+::std_option.blade
+(module OptionTests
+  (export main port-or flag-or bias-or offset-or)
+  (import Option)
+
+  (instance Port Option u16)
+
+  (instance present is-some Port)
+
+  (instance missing is-none Port)
+
+  (instance port-or unwrap-or Port u16)
+
+  (instance Flag Option bool)
+
+  (instance flag-or unwrap-or Flag bool)
+
+  (instance Bias Option i8)
+
+  (instance bias-or unwrap-or Bias i8)
+
+  (instance Offset Option i32)
+
+  (instance offset-or unwrap-or Offset i32)
+
+  (fn main () u64
+    (spec
+      (ensures (== result 0)))
+
+    (let absent (Port.None))
+    (let zero (Port.Some 0))
+    (let high (Port.Some 65535))
+    (assert (and (missing absent) (not (present absent))))
+    (assert (and (present zero) (not (missing zero))))
+    (assert (== (port-or absent 443) 443))
+    (assert (== (port-or zero 443) 0))
+    (assert (== (port-or high 80) 65535))
+    (assert (not (flag-or (Flag.Some false) true)))
+    (assert (flag-or (Flag.Some true) false))
+    (assert (flag-or (Flag.None) true))
+    (let bias (Bias.Some (i8 0x80)))
+    (assert (== (i64 (bias-or bias 1)) (i64 0xffffffffffffff80)))
+    (assert (== (i64 (bias-or (Bias.None) (i8 0xff))) (i64 0xffffffffffffffff)))
+    (let offset (Offset.Some (i32 0x80000000)))
+    (assert (== (i64 (offset-or offset 1)) (i64 0xffffffff80000000)))
+    (assert (== (offset-or (Offset.None) 0x7fffffff) 0x7fffffff))
+    (return 0)))
+::std_result.blade
+(module ResultTests
+  (export main offset-or delta-or balance-or flag-or)
+  (import Result)
+
+  (instance Offset Result u32 u64)
+
+  (instance valid is-ok Offset)
+
+  (instance failed is-err Offset)
+
+  (instance offset-or value-or Offset u32)
+
+  (instance Delta Result i16 bool)
+
+  (instance delta-or value-or Delta i16)
+
+  (instance Balance Result i64 i32)
+
+  (instance balance-or value-or Balance i64)
+
+  (instance Flag Result bool i8)
+
+  (instance flag-or value-or Flag bool)
+
+  (fn main () u64
+    (spec
+      (ensures (== result 0)))
+
+    (let start (Offset.Ok 0))
+    (let last (Offset.Ok 0xffffffff))
+    (let error (Offset.Err 0x8000000000000001))
+    (assert (and (valid start) (not (failed start))))
+    (assert (and (failed error) (not (valid error))))
+    (assert (== (offset-or start 1) 0))
+    (assert (== (offset-or last 1) 0xffffffff))
+    (assert (== (offset-or error 1) 1))
+    (assert (== (payload error Offset.Err) 0x8000000000000001))
+    (let delta (Delta.Ok (i16 0x8000)))
+    (assert (== (i64 (delta-or delta 1)) (i64 0xffffffffffff8000)))
+    (assert
+      (== (i64 (delta-or (Delta.Err true) (i16 0xffff))) (i64 0xffffffffffffffff)))
+    (let low (Balance.Ok (i64 0x8000000000000000)))
+    (assert (== (balance-or low 1) (i64 0x8000000000000000)))
+    (assert (== (balance-or (Balance.Err 0) 0x7fffffffffffffff) 0x7fffffffffffffff))
+    (assert (not (flag-or (Flag.Ok false) true)))
+    (assert (flag-or (Flag.Ok true) false))
+    (let denied (Flag.Err (i8 0x80)))
+    (assert (flag-or denied true))
+    (assert (== (i64 (payload denied Flag.Err)) (i64 0xffffffffffffff80)))
+    (return 0)))
+::timer_layout.blade
+(module TimerLayout
+  (export check-heap exhaustion)
+  (import Timers)
+
+  (const Forever u64 0xffffffffffffffff)
+
+  (const One u64 1)
+
+  (fn exhaustion () unit
+    (bounds (stack 3552) (heap 0) (steps 84664))
+
+    (let (mut timers) (type TimerQueue (timer-init)))
+    (let q (mut-ref timers))
+    (for i 0 63
+      (assert (!= (schedule q i i) 0)))
+
+    (set! q.serial 0x03fffffffffffffe)
+    (let last (schedule q 0 63))
+    (assert (== last Forever))
+    (assert (cancel q last))
+    (assert (== (schedule q 0 0) 0))
+    (assert (== q.count 63))
+    (assert (not (cancel q last)))
+    (return unit))
+
+  (fn check-heap ((q (ref TimerQueue))) unit
+    (uses (read q))
+    (bounds (stack 104) (heap 0) (steps 6796))
+
+    (assert (<= q.count q.allocated))
+    (assert (<= q.allocated 64))
+    (let (mut seen) (type u64 0))
+    (for i 0 64
+      (when (>= i q.allocated) (return unit))
+      (let slot (at q.order i))
+      (assert (< slot q.allocated))
+      (let bit (<< One slot))
+      (assert (== (& seen bit) 0))
+      (set! seen (| seen bit))
+      (let id (at q.handles slot))
+      (assert (== (!= id 0) (< i q.count)))
+      (when (< i q.count)
+        (assert (== (& id 63) slot))
+        (assert (== (at q.position slot) i))
+        (when (> i 0)
+          (let parent (at q.order (>> (- i 1) 1)))
+          (let x (at q.deadlines parent))
+          (let y (at q.deadlines slot))
+          (assert (or (< x y) (and (== x y) (< (at q.handles parent) id)))))))
+
+    (return unit)))
