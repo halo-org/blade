@@ -822,11 +822,22 @@
       (set! pc (store-le! (if (> pc limit) (grow (car (cdr op))) image) pc
         (car op) (car (cdr op)))))
     (begin (indexed t #f) (load t))) t))
+; A small index into a fixed array can fold the scale into a field
+; displacement. Check against the same 32-bit count used by unpack.
+; Keep unscaled byte accesses and dynamic indices on the guarded path.
+(define scaled-index? (lambda (t i)
+  (if (if (pair? t) (= (car t) 'array) #f)
+    (if (if (< i (third t)) (< (third t) 4294967296) #f)
+      (if (assq (second t) widths) (> (width (second t)) 1) #f) #f) #f)))
 ; Keep the full form for field diagnostics. Start with the base expression
 ; in t and replace it with the sequence type, then the element type.
 (define indexed-place (lambda (x value t i operand)
   (set! t (if (if operand (symbol? t) #f) (identifier t 'index (assq t env)) (expr t)))
   (if (if (pair? t) (assq (car t) references) #f) (set! t (car (cdr t))) nil)
+  (if (if (number? operand) (if (null? (rest3 x)) (scaled-index? t operand) #f) #f)
+    (read-field value (second t) (* operand (width (second t))))
+    (guarded-place x value t i operand))))
+(define guarded-place (lambda (x value t i operand)
   (if operand
     (begin
       ; Capture the slice directly in RCX and RDX. Simple indices only use RAX.
