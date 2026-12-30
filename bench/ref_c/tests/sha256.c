@@ -313,5 +313,16 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 1152; n < 1216; ++n) message(input + offset, n);
+    /* NUL-terminated four-byte characters. Vary both ends of the
+       message through every byte of a character and block. */
+    for (unsigned i = 0; i < 269; ++i) {
+        input[5 * i] = 0xf0;
+        input[5 * i + 1] = 0x9f;
+        input[5 * i + 2] = 0x80 | (i >> 6);
+        input[5 * i + 3] = 0x80 | (i & 63);
+        input[5 * i + 4] = 0;
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 1216; n < 1280; ++n) message(input + offset, n);
     finish_cases();
 }

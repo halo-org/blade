@@ -696,6 +696,34 @@ static void slide_pair(unsigned n, int reverse) {
     finish_trace();
 }
 
+/* Place two keys in each 1024-key band. Their offsets approach one
+   another then cross. Remove the smaller offset first in every band
+   and drain the remaining keys in reverse order. */
+static void fold_pairs(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t mask = reverse ? UINT32_MAX : 0;
+    uint32_t base = UINT32_C(1) << 30;
+    for (unsigned i = 0; i < n; ++i) command(add, mask ^ (base + 1024 * i + i), 0);
+    for (unsigned i = n; i-- > 0;)
+        command(add, mask ^ (base + 1024 * i + 1023 - i), 0);
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned offset = i < 512 ? i : 1023 - i;
+        uint32_t key = mask ^ (base + 1024 * i + offset);
+        command(drop, key, key);
+        command(probe, key, 0);
+        command(probe, key ^ 1023, key ^ 1023);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "folded pairs");
+    for (unsigned i = n; i-- > 0;) {
+        unsigned offset = i < 512 ? 1023 - i : i;
+        uint32_t key = mask ^ (base + 1024 * i + offset);
+        command(drop, key, key);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -808,6 +836,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         slide_pair(domains[i], 0);
         slide_pair(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        fold_pairs(domains[i], 0);
+        fold_pairs(domains[i], 1);
     }
     finish_cases();
 }
