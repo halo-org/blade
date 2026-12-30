@@ -445,5 +445,17 @@ int main(int argc, char **argv) {
             exercise(odd ? sign * 0x1p-23f : 0.0f);
         }
     }
+    /* Just above 2^25 the spacing is four. An increment of six
+       rounds up or down depending on the low bit of the starting
+       significand. Cancel the starting value one lane later. */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int odd = 0; odd < 2; ++odd) {
+            a[7] = sign * (0x1p25f + 4 * odd);
+            a[middle + 7] = sign * 6;
+            a[count - lanes + 7] = 0;
+            a[count - lanes + 8] = -a[7];
+            exercise(sign * (odd ? 4.0f : 8.0f));
+        }
+    }
     finish_cases();
 }

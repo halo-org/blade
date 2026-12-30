@@ -482,5 +482,24 @@ int main(int argc, char **argv) {
         }
         compare_range(27);
     }
+    /* Give C a zero pivot and Blade an all-ones pivot. Independently
+       vary eleven pairs between copies of either pivot and two keys
+       on opposite sides of the unsigned midpoint. */
+    for (unsigned word = 0; word < 177147; ++word) {
+        data[1] = data[29] = 0;
+        data[8] = data[22] = UINT64_MAX;
+        data[14] = UINT64_MAX - 1;
+        data[15] = split;
+        data[16] = 1;
+        unsigned digits = word;
+        for (unsigned j = 2; j < 14; ++j) {
+            if (j == 8) continue;
+            unsigned side = digits % 3;
+            data[j] = side == 0 ? 0 : side == 1 ? UINT64_MAX : split - j;
+            data[30 - j] = side == 0 ? 0 : side == 1 ? UINT64_MAX : split + j;
+            digits /= 3;
+        }
+        compare_range(29);
+    }
     finish_cases();
 }

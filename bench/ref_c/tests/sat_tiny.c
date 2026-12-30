@@ -867,6 +867,37 @@ static void fixed_and(clause *f) {
     }
 }
 
+/* The high input bit is one in rows 2 and 3 of each two-input
+   table. Compare that mask or its inverse to the union of outputs. */
+static void fixed_or(clause *f) {
+    for (int a = 0; a < 16; ++a) {
+        for (int b = 0; b < 16; ++b) {
+            for (int flip = 0; flip < 2; ++flip) {
+                int n = 0;
+                for (int pair = 0; pair < 4; ++pair) {
+                    f[n++] = forbid(pair + 4 * (1 - ((a >> pair) & 1)), 2);
+                    f[n++] = forbid(pair + 4 * (1 - ((b >> pair) & 1)), 3);
+                }
+                for (int row = 0; row < 8; ++row) {
+                    if (((row & 1) ^ flip) == (row >= 2)) continue;
+                    clause c = forbid(row, 3);
+                    c.lit[0] += 2; /* Map the three bits to x1, x2, x3. */
+                    c.lit[1] += 2;
+                    f[n++] = c;
+                }
+                int possible = (a | b) != (flip ? 12 : 3);
+                exercise(f, n, possible);
+                if (possible) {
+                    const int *v = states[0].value;
+                    int pair = v[0] + 2 * v[1];
+                    check(v[2] == ((a >> pair) & 1) && v[3] == ((b >> pair) & 1) &&
+                          (v[1] ^ flip) == (v[2] | v[3]), "fixed disjunction witness");
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -934,5 +965,6 @@ int main(int argc, char **argv) {
     guarded_order(f);
     single_vote(f);
     fixed_and(f);
+    fixed_or(f);
     finish_cases();
 }

@@ -776,6 +776,32 @@ static void toggle_high(unsigned n, int reverse) {
     finish_trace();
 }
 
+/* Replace each key with its immediate neighbor across the unsigned
+   midpoint. Insert before dropping the old key, alternating the two
+   ends, then drain from the opposite direction. */
+static void fill_neighbors(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t base = (UINT32_C(1) << 31) - n;
+    for (unsigned i = 0; i < n; ++i) command(add, base + 2 * i + reverse, 0);
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned j = i % 2 ? n - 1 - i / 2 : i / 2;
+        uint32_t old = base + 2 * j + reverse;
+        uint32_t next = base + 2 * j + !reverse;
+        command(add, next, 0);
+        command(drop, old, old);
+        command(add, next, next);
+        command(probe, old, 0);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "neighbor replacements");
+    for (unsigned i = n; i > 0; --i) {
+        uint32_t key = base + 2 * (i - 1) + !reverse;
+        command(drop, key, key);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -900,6 +926,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         toggle_high(domains[i], 0);
         toggle_high(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        fill_neighbors(domains[i], 0);
+        fill_neighbors(domains[i], 1);
     }
     finish_cases();
 }

@@ -716,5 +716,29 @@ int main(int argc, char **argv) {
                   p[5].end + 1 == p[4].end && !p[5].next, "siblings after comment");
         }
     }
+    /* Parentheses in a quoted item and a comment do not change
+       nesting. Check both empty siblings around the second string. */
+    const char quoted_siblings[] = "(a(\"()\")();)\n\";\"())";
+    for (unsigned n = 1; n <= 16; ++n) {
+        size_t width = sizeof quoted_siblings - 1, start = size - n * width;
+        memset(source + size - 1024, ' ', 1024);
+        for (unsigned i = 0; i < n; ++i)
+            memcpy(source + start + i * width, quoted_siblings, width);
+        exercise(1024);
+        check(used == 7 * n, "nested sibling count");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned id = i * 7 + 1;
+            size_t pos = start + i * width;
+            node *p = ast + id;
+            check(p[0].start == pos && p[0].end == pos + width && p[0].first == id + 1 &&
+                  p[0].next == (i + 1 < n ? id + 7 : 0), "sibling forest links");
+            check(p[1].next == id + 2 && p[2].first == id + 3 && p[2].next == id + 4 &&
+                  p[3].start == pos + 3 && p[3].end == pos + 7 && !p[3].next,
+                  "quoted list delimiters");
+            check(!p[4].first && p[4].next == id + 5 && p[5].start == pos + 13 &&
+                  p[5].end == p[6].start && p[5].next == id + 6 && !p[6].first &&
+                  !p[6].next && p[6].end + 1 == p[0].end, "empty siblings after quote");
+        }
+    }
     finish_cases();
 }
