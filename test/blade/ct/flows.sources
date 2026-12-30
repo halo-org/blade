@@ -1,0 +1,78 @@
+::ct_verify_mux.blade
+(module FlowMux
+  (export Pulse gap combine)
+  (import Ct)
+
+  (struct Pulse (open-record)
+    (amount u64)
+    (peer u64))
+
+  (fn gap ((x u64) (y u64)) u64
+    (ct)
+    (bounds (stack 256) (steps 512))
+
+    (return (- (ct_max_u64 x y) (ct_min_u64 x y))))
+
+  (fn combine ((x u64) (y u64) (z u64)) u64
+    (ct)
+    (bounds (stack 512) (steps 2048))
+
+    (let v (ct_select_u64 (& z 1) x y))
+    (return (& 65535 (+ (* 13 v) (* 19 (gap x y)) (^ z y))))))
+::ct_verify_flows.blade
+(module FlowCarrier
+  (export route)
+  (import FlowMux LabelGate Ct)
+
+  (fn extract ((data (slice u8)) (ticks (slice Pulse))) u64
+    (ct)
+    (uses (read data ticks))
+    (bounds (stack 4096) (steps 1000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64) (!= (len ticks) 16)) (return 0))
+    (let mid (>> n 1))
+    (return (u64 (at data mid))))
+
+  (fn route ((data (slice u8)) (rows (slice Pulse))) u64
+    (ct)
+    (uses (read data rows))
+    (bounds (stack 8192) (steps 2500000))
+
+    (let width (len data))
+    (when (or (== width 0) (!= (len rows) 20)) (return 0))
+    (let ticks (window rows 2 16))
+    (let raw (+ (extract data ticks) (* 73 (u64 (at data (/ width 7))))))
+    (let value raw)
+    (return (consume value width data))))
+::ct_verify_feed.blade
+(module LabelFeed
+  (export feed)
+  (import FlowMux FlowCarrier Ct)
+
+  (fn feed ((data (slice u8))) u64
+    (uses (read data))
+    (bounds (stack 32768) (steps 4000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64)) (return 1))
+    (let (mut rows) (type (array Pulse 32)))
+    (let start (+ 4 (& n 7)))
+    (let (mut waiting) (type u64 0))
+    (for i 0 8
+      (let x (u64 (at data (% (+ (* i 3) (/ n 3)) n))))
+      (let y (u64 (at data (- n (+ 1 (% (* i 5) n))))))
+      (let arrival (+ x (& 63 (+ (* i 29) n))))
+      (let capacity (+ (& 127 (^ y (* i 41))) 49))
+      (let available (+ arrival waiting))
+      (let sent (ct_min_u64 available capacity))
+      (set! waiting (- available sent))
+      (set! (at rows (+ start i)) (Pulse waiting sent)))
+
+    (for i 0 8
+      (let stage (at rows (+ start i)))
+      (set! (at rows (+ start 8 i)) (Pulse stage.peer stage.amount)))
+
+    (let outer (window rows 2 30))
+    (let view (window outer (- start 4) 20))
+    (return (route data view))))
