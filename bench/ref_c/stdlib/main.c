@@ -363,5 +363,11 @@ int main(void) {
     bench_wildhits();
     bench_stockfees();
     bench_onebreak();
+    bench_turnruns();
+    bench_triswap();
+    bench_burstlast();
+    bench_cutnodes();
+    bench_freshspan();
+    bench_shortjobs();
     return fflush(stdout) != 0;
 }

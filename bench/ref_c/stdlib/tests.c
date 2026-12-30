@@ -138,6 +138,12 @@
 #include "wildhits.h"
 #include "stockfees.h"
 #include "onebreak.h"
+#include "turnruns.h"
+#include "triswap.h"
+#include "burstlast.h"
+#include "cutnodes.h"
+#include "freshspan.h"
+#include "shortjobs.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1840,6 +1846,64 @@ static void onebreak_cases(void) {
           "tied transition points");
 }
 
+static void turnruns_cases(void) {
+    check(turnruns_sample(1, 0, 1, 1) == UINT64_C(0x08a6160004e51d35),
+          "one level");
+    check(turnruns_sample(1, 63, 13, 1) == UINT64_C(0xb9c126d86cf2f7e5),
+          "flat signal");
+    check(turnruns_sample(1, 17, 12, 2) == UINT64_C(0xee969e90abeffe32),
+          "binary runs with ties");
+}
+
+static void triswap_cases(void) {
+    check(triswap_sample(1, 1, 3, 4) == UINT64_C(0x1152f40009cff9f0),
+          "left rotation of three colors");
+    check(triswap_sample(1, 16, 3, 12) == UINT64_C(0xdfec9c19029e4f24),
+          "right rotation of three colors");
+    check(triswap_sample(1, 63, 10, 16) == UINT64_C(0x30b961f8212a420b),
+          "single color");
+    check(triswap_sample(1, 0, 10, 0) == UINT64_C(0x74dc8307eaafcc29),
+          "two colors");
+}
+
+static void burstlast_cases(void) {
+    check(burstlast_sample(1, 3, 6, 7) == UINT64_C(0x7c48136d1d1a221d),
+          "both ends can burst last");
+    check(burstlast_sample(1, 63, 9, 1) == UINT64_C(0x30bacef8212cae42),
+          "all positions tie at zero");
+    check(burstlast_sample(1, 17, 1, 29) == UINT64_C(0x81cc3800497b0ab8),
+          "unit neighbors");
+}
+
+static void cutnodes_cases(void) {
+    check(cutnodes_sample(1, 1, 5, 5) == UINT64_C(0x7692f1b5c796833b),
+          "path with three cut vertices");
+    check(cutnodes_sample(1, 11, 5, 5) == UINT64_C(0xad3e31ecebcea5fa),
+          "isolated vertex and path");
+    check(cutnodes_sample(1, 0, 11, 0) == UINT64_C(0x737e1c5859abc1f6),
+          "edgeless graph");
+    check(cutnodes_sample(1, 63, 11, 16) == UINT64_C(0x544fe7b943acedc7),
+          "complete graph");
+}
+
+static void freshspan_cases(void) {
+    check(freshspan_sample(1, 0, 64, 1) == UINT64_C(0x3801ab593ffd2b4d),
+          "all 64 ends tie");
+    check(freshspan_sample(1, 1, 1, 26) == UINT64_C(0x96ff568db4ac686c),
+          "singleton span");
+    check(freshspan_sample(1, 63, 64, 11) == UINT64_C(0xd74987744a44cc06),
+          "sliding past repeated symbols");
+}
+
+static void shortjobs_cases(void) {
+    check(shortjobs_sample(1, 0, 33, 1) == UINT64_C(0xef2e9b350369c327),
+          "simultaneous jobs with tied durations");
+    check(shortjobs_sample(1, 63, 4, 127) == UINT64_C(0x857ef9f17dd1b669),
+          "idle gaps between jobs");
+    check(shortjobs_sample(1, 1, 1, 127) == UINT64_C(0x1881bbdc87132019),
+          "single job without waiting");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1995,4 +2059,10 @@ void test_kernels(void) {
     wildhits_cases();
     stockfees_cases();
     onebreak_cases();
+    turnruns_cases();
+    triswap_cases();
+    burstlast_cases();
+    cutnodes_cases();
+    freshspan_cases();
+    shortjobs_cases();
 }
