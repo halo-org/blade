@@ -205,6 +205,66 @@
       (and (same pending.data "all") (== (- counts.controls start) 16))
       "erasure literal coverage"))
 
+  (fn passing-triples
+    ((s (ref Launch))
+      (cmd (slice u8))
+      (erased bool)
+      (n u64)
+      (text (slice u8))
+      (counts (ref Counts))) unit
+    (uses linux (write s counts) (read cmd text))
+    (bounds (stack 163840) (heap 1048576) (steps 18446744073709551615))
+
+    (let (mut input) (type (array u8 1536)))
+    (let (mut used) 0)
+    (for a 1 9
+      (for b 1 9
+        (for c 1 9
+          (when (or erased (and (!= n a) (!= n b) (!= n c)))
+            (set! (at input used) a)
+            (set! (at input (+ used 1)) b)
+            (set! (at input (+ used 2)) c)
+            (set! used (+ used 3))))))
+
+    (let rows (/ used 3))
+    (need (== rows (select (or erased (== n 9)) 512 343)) "passing guard triples")
+    (feed s cmd (window input 0 used) (+ n 10))
+    (let stride (+ 3 (len text)))
+    (require s
+      (and (== (len s.errors) 0) (== (len s.output) (* rows stride)))
+      "guard batch length")
+    (for i 0 rows
+      (let record (window s.output (* i stride) stride))
+      (require s
+        (and
+          (same (window input (* i 3) 3) (window record 0 3))
+          (same (rest record 3) text)) "erased guard or literal changed")
+      (set! counts.controls (+ counts.controls 1)))
+
+    (set! counts.runs (+ counts.runs 1)))
+
+  (fn first-trap
+    ((s (ref Launch))
+      (cmd (slice u8))
+      (n u64)
+      (mask u64)
+      (reverse bool)
+      (prefix (slice u8))
+      (complete (slice u8))) unit
+    (uses linux (write s) (read cmd prefix complete))
+    (bounds (stack 163840) (heap 8388608) (steps 18446744073709551615))
+
+    (let (mut input) (type (array u8 9)))
+    (for i 0 3
+      (set! (at input i) (+ n i 1))
+      (let bit (select reverse (- 2 i) i))
+      (set! (at input (+ i 3)) (select (== (& mask (<< 1 bit)) 0) (+ n i 4) n))
+      (set! (at input (+ i 6)) (+ n i 7)))
+
+    (let expected
+      (join (window input 0 3) (join complete (join (window input 3 3) prefix))))
+    (return (compare-fed s cmd 255 input expected)))
+
   (fn staged-guards
     ((s (ref Launch)) (mode (slice u8)) (legacy bool) (counts (ref Counts))) unit
     (uses linux (write s counts) (read mode))
@@ -221,52 +281,45 @@
       (let third (join second (binary "22290a")))
       (let all (join third "(proof (by simp))\n"))
       (let (mut reference) (type (slice u8) ""))
-      (let digits "1234567")
-      (let (mut seen) (type (array u8 343)))
-      (for swap 0 343
-        (let left (window digits (/ swap 49) 1))
-        (let right (window digits (% (/ swap 7) 7) 1))
-        (let last (window digits (% swap 7) 1))
-        (let index
-          (- (+ (* (decimal left) 49) (* (decimal right) 7) (decimal last)) 57))
-        (need (== (at seen index) 0) "repeated guard triple")
-        (set! (at seen index) 1)
-        (let pair (replacement (replacement source "$a" left) "$b" right))
-        (save (path s "@/guarded") (replacement pair "$c" last))
+      (for order 0 2
+        (let reverse (== order 1))
+        (let left (select reverse "2" "0"))
+        (let right (select reverse "0" "2"))
+        (save
+          (path s "@/guarded")
+          (replacement (replacement source "$a" left) "$c" right))
         (execute s (args project "erase @/guarded") 0)
         (save (path s "@/projected") s.output)
         (let erased (build s mode "@/projected" "@/clean"))
-        (when (> swap 0)
+        (when reverse
           (need (same reference erased) "reordered guards survived erasure"))
         (set! reference erased)
         (let live (build s mode "@/guarded" "@/live"))
         (need (== (same live erased) legacy) head)
         (let (mut suffix) "")
-        (for n 1 9
-          (let status (+ 10 n))
-          (let ok
-            (or legacy
-              (and (!= n (decimal left)) (!= n (decimal right)) (!= n (decimal last)))))
-          (let prefix
-            (select
-              (== n (decimal left)) first
-              (select (== n (decimal right)) second third)))
-          (compare-fed s (join "@/clean" suffix) status "" all)
-          (compare-fed s
-            (join "@/live" suffix)
-            (select ok status (u64 255)) ""
-            (select ok all prefix))
-          (set! suffix (join suffix " x"))
-          (set! counts.runs (+ counts.runs 2)))
+        (for n 1 10
+          (let cmd (join "@/live" suffix))
+          (when (not reverse)
+            (passing-triples s (join "@/clean" suffix) true n all counts)
+            (passing-triples s cmd legacy n all counts))
+          (when (and (not legacy) (< n 9))
+            (for mask 1 8
+              (let prefix
+                (select
+                  (!= (& mask 1) 0) first
+                  (select (!= (& mask 2) 0) second third)))
+              (first-trap s cmd n mask reverse prefix all)
+              (set! counts.controls (+ counts.controls 1))
+              (set! counts.runs (+ counts.runs 1))))
+          (set! suffix (join suffix " x")))
 
-        (set! counts.images (+ counts.images 2))
-        (set! counts.controls (+ counts.controls 1)))
+        (set! counts.images (+ counts.images 2))))
 
-      (for j 0 343
-        (need (== (at seen j) 1) "guard permutations")))
-
+    (let live-rows (select legacy (* 9 512) (+ (* 8 343) 512 (* 2 8 7))))
     (need
-      (and (same pending.data "all") (== (- counts.controls start) (* 8 343)))
+      (and
+        (same pending.data "all")
+        (== (- counts.controls start) (* 8 (+ (* 9 512) live-rows))))
       "staged guard coverage"))
 
   (fn compare-images ((s (ref Launch)) (mode (slice u8)) (counts (ref Counts))) unit
