@@ -484,16 +484,20 @@
   (if (assq t load-ops)
     (set! pc (store-le! (if (> pc limit) (grow 2) image) pc 0xc085 2))
     (set! pc (store-le! (if (> pc limit) (grow 3) image) pc 0xc08548 3))) t))
+; A bool load zero-extends one byte. TEST EAX and SETNE AL normalize
+; even a noncanonical byte in place. Other inputs can have high bits
+; set, so test all of RAX and clear those bits afterwards.
+(define truth (lambda (from)
+  (if (= pc value-end) nil
+    (begin
+      (if (= from 'bool) (le 0xc0950fc085 5)
+        ; TEST RAX,RAX; SETNE AL; MOVZX EAX,AL
+        (set! pc (bytes-copy! (if (> pc code-limit) (grow 9) image) pc
+          "\x48\x85\xc0\x0f\x95\xc0\x0f\xb6\xc0")))
+      (set! value-end pc))) 'bool))
 (define cast (lambda (t)
   (if (= t 'u64) t
-    (begin
-      (if (= t 'bool)
-        (if (= pc value-end) nil
-          (begin ; TEST RAX,RAX; SETNE AL; MOVZX EAX,AL
-            (set! pc (bytes-copy! (if (> pc code-limit) (grow 9) image) pc
-              "\x48\x85\xc0\x0f\x95\xc0\x0f\xb6\xc0"))
-            (set! value-end pc)))
-        (narrow (assq t load-ops))) t))))
+    (if (= t 'bool) (truth #f) (begin (narrow (assq t load-ops)) t)))))
 (define scalar-load (lambda (p) (if p (packed (cdr p)) (le 0x008b48 3))))
 (define load (lambda (t)
   (if (= t 'u64) (le 0x008b48 3)
@@ -938,7 +942,7 @@
 ; Identity needs no conversion except for bool: a loaded byte may still
 ; need normalization even when its declared type is bool.
 (define convert (lambda (t from)
-  (if (= t from) (if (= t 'bool) (cast t) t)
+  (if (= t from) (if (= t 'bool) (truth from) t)
     (if (if (pair? t) (assq (car t) aggregates) #f)
       ; Both slice kinds already have the same two-word representation.
       (if (if (assq (car t) slices) (if (pair? from) (assq (car from) slices) #f) #f) t
@@ -1312,7 +1316,7 @@
 ; In value position materialize only the selected result. The short
 ; circuit skips the RHS entirely, including any side effects.
 (define logical (lambda (x skip end)
-  (expr x) (cast 'bool)
+  (truth (expr x))
   ; Skip xor eax,eax and optional mov al,1.
   (set! pc (store-le! (if (> pc limit) (grow 2) image) pc (if skip 0x04eb 0x02eb) 2))
   (rel end) (literal (if skip 1 0)) (set! value-end pc) 'bool))
@@ -1514,17 +1518,21 @@
   ; A sign-extended arithmetic immediate must stay nonnegative.
   (if (if (number? b)
         (if (< b 0) #f (if (< b 2147483648) (set! entry (assq op immediate-ops)) #f)) #f)
-    (begin
-      (if (null? (cdr entry))
+    (if (null? (cdr entry))
+      (begin
         (if (= op '*) (scale 0xc06b48 b) (add-offset (if (= op '+) b (- 0 b))))
-        (immediate (second entry) (third entry) b))
-      (if (= t 'u64) t (cast t)))
+        (if (= t 'u64) t (cast t)))
+      ; The bitwise operators preserve extension when the immediate
+      ; fits. A signed mask must not set the sign bit.
+      (begin (immediate (second entry) (third entry) b)
+        (if (fits-literal t b) t (cast t))))
     ; Use SHL/SAR/SHR imm8 only when the literal is within the operand width.
     (if (if (assq op '((<<) (>>))) (if (small b) (< b (* 8 (width t))) #f) #f)
       (begin
         (set! pc (store-le! (if (> pc limit) (grow 4) image) pc
           (+ (if (= op '<<) 0xe0c148 (if (signed t) 0xf8c148 0xe8c148)) (* b 0x1000000)) 4))
-        (if (= t 'u64) t (cast t)))
+        ; Right shifts preserve extension. A bool still needs normalization.
+        (if (if (= op '>>) (not (= t 'bool)) (= t 'u64)) t (cast t)))
       (begin (set! entry (assq op math-ops))
         (if (if entry (symbol? b) #f) (frame-math op t b entry (assq b env))
           (arithmetic op (rhs t b (simple-operand b literal-rhs) op) entry)))))))
