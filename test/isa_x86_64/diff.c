@@ -1132,6 +1132,19 @@ static unsigned indexed_branches(uint64_t base)
     return tested;
 }
 
+static unsigned carry_condition(unsigned cc, unsigned sub, uint64_t lhs,
+                                uint64_t rhs, unsigned in, uint64_t z, uint64_t sign)
+{
+    uint64_t mask = sign + (sign - 1);
+    unsigned cf = sub ? lhs < rhs || (in && lhs == rhs)
+                      : lhs > mask - rhs || (in && lhs == mask - rhs);
+    unsigned of = !!((lhs ^ z) & (sub ? lhs ^ rhs : ~(lhs ^ rhs)) & sign);
+    unsigned sf = !!(z & sign), zf = !z, even = 1;
+    for (unsigned bit = 0; bit < 8; ++bit) even ^= (z >> bit) & 1;
+    unsigned cond[] = {of,cf,zf,cf | zf,sf,even,sf ^ of,(sf ^ of) | zf};
+    return cond[cc / 2] ^ (cc & 1);
+}
+
 /* Choose the unadjusted result rather than an arbitrary input. Toggling
    CF then takes the same memory word across a known boundary. Check both
    the bytes changed by ADC/SBB and the flag byte written by SETcc. */
@@ -1160,14 +1173,8 @@ static unsigned indexed_carries(uint64_t base)
         for (unsigned in = 0; in < 2; ++in) {
             initial.rflags = 0x202 | (in ? STATUS : 0);
             uint64_t z = (sub ? edge - in : edge + in) & mask;
-            unsigned cf = sub ? lhs < rhs || (in && lhs == rhs)
-                              : lhs > mask - rhs || (in && lhs == mask - rhs);
-            unsigned of = !!((lhs ^ z) & (sub ? lhs ^ rhs : ~(lhs ^ rhs)) & sign);
-            unsigned sf = !!(z & sign), zf = !z, even = 1;
-            for (unsigned bit = 0; bit < 8; ++bit) even ^= (z >> bit) & 1;
-            unsigned cond[] = {of,cf,zf,cf | zf,sf,even,sf ^ of,(sf ^ of) | zf};
             memcpy(want + off, &z, b.width / 8);
-            want[off + FLAG_SLOT] = cond[b.cc / 2] ^ (b.cc & 1);
+            want[off + FLAG_SLOT] = carry_condition(b.cc, sub, lhs, rhs, in, z, sign);
             if (!check(0, &seq, data) || memcmp(arena, want, PAGE))
                 fail(tested, &seq, "indexed carry");
             taken[b.cc] += want[off + FLAG_SLOT];
@@ -1176,6 +1183,51 @@ static unsigned indexed_carries(uint64_t base)
     }
     for (unsigned cc = 0; cc < LENGTH(taken); ++cc)
         if (!taken[cc] || taken[cc] == tested / 16) abort();
+    return tested;
+}
+
+/* Chain two read-modify-writes. Check the final word and condition
+   byte without relying on either the native or modeled flags. */
+static unsigned unary_carries(uint64_t base)
+{
+    uint8_t data[PAGE], want[PAGE];
+    memset(data, 0x96, PAGE);
+    unsigned tested = 0, taken[4][16] = {{0}};
+    for (unsigned i = 0; i < UNARY_CASES; ++i) {
+        IndexedCase b;
+        encode_unary(&b, i);
+        unsigned neg = i & 2, sub = i & 1;
+        Sequence seq = {.n = b.size};
+        memcpy(seq.code, b.code, b.size);
+        seq.expected[0] = (neg ? NEG : NOT) + 1;
+        seq.expected[b.next] = (sub ? SBB : ADC) + 1;
+        seq.expected[b.move] = SETCC + 1;
+        initial.gpr[b.reg] = base + 512;
+        initial.gpr[b.index] = 13;
+        unsigned off = 512 + 13 * b.scale + b.disp;
+        uint64_t sign = UINT64_C(1) << (b.width - 1), mask = sign + (sign - 1);
+        uint64_t edges[] = {0, 1, 15, 16, sign-1, sign, sign+1, mask};
+        uint64_t rhs = (uint64_t)b.imm & mask;
+        for (unsigned in = 0; in < 2; ++in) {
+            initial.rflags = 0x202 | (in ? STATUS : 0);
+            uint64_t a = edges[b.edge] ^ (in ? mask : 0);
+            uint64_t lhs = (neg ? -a : ~a) & mask;
+            unsigned carry = neg ? a != 0 : in;
+            uint64_t z = (sub ? lhs - rhs - carry : lhs + rhs + carry) & mask;
+            unsigned take = carry_condition(b.cc, sub, lhs, rhs, carry, z, sign);
+            memcpy(data + off, &a, b.width / 8);
+            memcpy(want, data, PAGE);
+            memcpy(want + off, &z, b.width / 8);
+            want[off + FLAG_SLOT] = take;
+            if (!check(0, &seq, data) || memcmp(arena, want, PAGE))
+                fail(tested, &seq, "unary carry chain");
+            taken[i & 3][b.cc] += take;
+            ++tested;
+        }
+    }
+    for (unsigned pair = 0; pair < 4; ++pair)
+    for (unsigned cc = 0; cc < 16; ++cc)
+        if (!taken[pair][cc] || taken[pair][cc] == tested / 64) abort();
     return tested;
 }
 
@@ -1380,7 +1432,10 @@ static void differential(unsigned count)
     if (updated != 2 * SELECT_CASES) abort();
     unsigned shifts = shifted_bits(base);
     if (shifts != 2 * SHIFT_BIT_CASES) abort();
-    extended += updates + partial + updated + shifts;
+    unsigned unary = unary_carries(base);
+    if (unary != 2 * UNARY_CASES) abort();
+    extended += updates + partial + updated + shifts + unary;
+    printf("unary_carry_sequences=%u\n", unary);
     printf("shifted_bit_sequences=%u\n", shifts);
     printf("updated_select_sequences=%u\n", updated);
     printf("partial_flag_sequences=%u\n", partial);

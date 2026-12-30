@@ -50,6 +50,10 @@ census: images
 	$(MAKE) inspect
 
 inspect: $(OUT)/census
+	$(OUT)/census --unary $(OUT)/unary.bin > $(OUT)/unary.s
+	$(AS) --64 -o $(OUT)/unary.o $(OUT)/unary.s
+	objcopy -j .text -O binary $(OUT)/unary.o $(OUT)/unary-as.bin
+	cmp $(OUT)/unary.bin $(OUT)/unary-as.bin
 	$(OUT)/census $(OUT)/code.bin $(INPUT)/lisp0 $(INPUT)/blade1 $(INPUT)/blade_rel $(ELFS) $(PROFILES)
 	LC_ALL=C $(OBJDUMP) -D -z -w --no-show-raw-insn -b binary -m i386:x86-64 -Mintel \
 	    $(OUT)/code.bin > $(OUT)/listing
