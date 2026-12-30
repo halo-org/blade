@@ -1,0 +1,144 @@
+(module AsyncBench
+  (export main)
+  (import AsyncTasks Reactor Frames FdIo NativeHost Host)
+
+  (axiom wait-batch
+    (nr 232)
+    (args ep events count timeout)
+    (pre (writable events (* count 12)))
+    (post (or (negative_errno rax 1 4095) (returned_events events rax))))
+
+  (fn fold ((hash u64) (word u64)) u64
+    (bounds (stack 24) (heap 0) (steps 7))
+
+    (* (^ hash word) 1099511628211))
+
+  (fn pipeline () u64
+    (let (mut tasks) (type (array Request 128)))
+    (let (mut mail) (type (array u64 128)))
+    (for i 0 128
+      (set! (at mail i) (* (+ i 1) 0x9e3779b97f4a7d)))
+
+    (for turn 0 131072
+      (let stride (+ (* turn 2) 1))
+      (for i 0 64
+        (let slot (& (+ (* i stride) turn) 127))
+        (let partner (^ slot 1))
+        (set!
+          (at mail slot)
+          (resume-request (mut-ref (at tasks slot)) (at mail partner)))))
+
+    (let (mut hash) (type u64 1))
+    (for i 0 128
+      (set! hash (fold hash (at mail i))))
+
+    hash)
+
+  (struct Ready (layout 12 4)
+    (flags u32 0)
+    (token u32 4)
+    (high u32 8))
+
+  (fn poll ((ep u64) (events (array Ready 32))) u64
+    (uses (syscall wait-batch) (write events))
+    (bounds (stack 64) (heap 0) (steps 11))
+
+    (syscall4 232 ep (ptr (view-as u8 events)) 32 1000))
+
+  (struct Channel
+    (pair StreamPair)
+    (frame Echo)
+    (packet (array u64 2))
+    (remaining u64))
+
+  (fn connect ((ep u64) (slot u64) (ch (mut-ref Channel))) unit
+    (uses linux (write ch))
+    (bounds (stack 168) (heap 0) (steps 178))
+
+    (let pair (reactor-pair))
+    (assert (< pair.server 0x80000000))
+    (let token (u32 (* slot 2)))
+    (assert (== (reactor-watch ep pair.server token FrameAction.Read true) 0))
+    (assert (== (reactor-watch ep pair.client (+ token 1) FrameAction.Read true) 0))
+    (set! ch.pair pair)
+    (set! ch.remaining 1024)
+    (set! (at ch.packet 0) ch.remaining)
+    (set! (at ch.packet 1) slot)
+    (assert (== (write pair.client ch.packet) 16))
+    unit)
+
+  (fn dispatch ((ch (mut-ref Channel)) (client bool)) unit
+    (uses linux (write ch))
+
+    (assert (> ch.remaining 0))
+    (let fd (select client ch.pair.client ch.pair.server))
+    (assert (== (read fd ch.packet) 16))
+    (assert (== (at ch.packet 0) ch.remaining))
+    (let word (^ (at ch.packet 0) (at ch.packet 1)))
+    (let next (resume-echo (mut-ref ch.frame) word))
+    (assert (== (!= next 0) client))
+    (when (!= next 0)
+      (set! ch.remaining (- ch.remaining 1))
+      (set! (at ch.packet 0) ch.remaining)
+      (set! (at ch.packet 1) next)
+      (when (== ch.remaining 0) (return unit)))
+    (assert (== (write fd ch.packet) 16))
+    unit)
+
+  (fn echo () u64
+    (uses linux (syscall wait-batch))
+
+    (let ep (reactor-open))
+    (assert (< ep 0x80000000))
+    (let (mut tasks) (type (array Channel 33)))
+    (for i 1 33
+      (connect ep i (mut-ref (at tasks i))))
+
+    (let (mut events) (type (array Ready 32)))
+    (let (mut count) (type u64 0))
+    (let (mut cursor) (type u64 0))
+    (for event 0 65536
+      (when (== cursor count)
+        (set! count (poll ep events))
+        (assert (and (> count 0) (<= count 32)))
+        (set! cursor 0))
+      (let token (at events cursor token))
+      (let slot (>> token 1))
+      (assert (and (> slot 0) (<= slot 32)))
+      (assert (== (at events cursor flags) 1))
+      (assert (== (at events cursor high) 0))
+      (dispatch (mut-ref (at tasks slot)) (!= (& token 1) 0))
+      (set! cursor (+ cursor 1)))
+
+    (assert (== cursor count))
+    (let (mut hash) (type u64 1))
+    (for i 1 33
+      (let ch (ref (at tasks i)))
+      (assert (== ch.remaining 0))
+      (assert (== (close ch.pair.client) 0))
+      (assert (== (close ch.pair.server) 0))
+      (set! hash (fold hash (at ch.packet 1))))
+
+    (assert (== (close ep) 0))
+    hash)
+
+  (fn main () u64
+    (uses linux (syscall wait-batch))
+    (spec
+      (ensures (== result 0)))
+
+    (let start (linux-ns))
+    (let requests (pipeline))
+    (let middle (linux-ns))
+    (let replies (echo))
+    (let end (linux-ns))
+    (assert (and (> middle start) (> end middle) (!= end ClockFailed)))
+    (assert (write-hex 1 requests))
+    (assert (write-str 1 " "))
+    (assert (write-u64 1 (- middle start)))
+    (assert (write-str 1 " "))
+    (assert (write-hex 1 replies))
+    (assert (write-str 1 " "))
+    (assert (write-u64 1 (- end middle)))
+    (assert (write-line 1 ""))
+    0))
