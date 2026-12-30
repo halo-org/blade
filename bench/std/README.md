@@ -1499,3 +1499,45 @@ Independent Python references wrap the hull one edge at a time, count
 reduced directions, search for neighbors from each point, match square
 diagonals in a set and count repeated minima on the grid. Both hashlib
 and libsodium check the digests. Neither is needed to run the benchmarks.
+
+## Scheduling and covering intervals
+
+Each `zspan-<operation>-<n>-<span>` row times 64 samples of 1 to 32
+intervals on a timeline of 1 to 16 ticks. Intervals include the start
+and exclude the stop. Each covers at least one tick. The samples mix
+unit intervals, nested intervals, gaps and arbitrary endpoints. Equal
+intervals have distinct indices. Weights range from 1 through 15.
+The high four bits of each interval store the first covered tick and
+the low four bits store the last covered tick.
+
+Results use one byte per field unless noted. Ticks and indices start at
+zero. Each sample hashes its result bytes with SHA-512. Starting at one,
+the row checksum XORs in each digest byte in order and multiplies by
+1099511628211 modulo 2^64 after each XOR.
+
+- `zspan_assign` assigns at most one interval to each tick. Among the
+  unassigned intervals covering that tick, it takes the earliest stop,
+  breaking ties by lowest index. A bitmap tracks prior assignments.
+  The result gives the number served, then one index per tick or `n` for
+  an idle tick.
+- `zspan_bridge` extends coverage from each end of the timeline. At the
+  first uncovered tick it chooses the farthest reachable endpoint.
+  For each tick it records the minimum numbers of intervals needed to
+  cover the prefix and suffix including that tick. Zero means impossible.
+- `zspan_gains` finds a maximum-weight set of disjoint intervals in
+  every prefix of the timeline. It compares the previous optimum with
+  taking each interval ending at the current boundary. Each tick records
+  the best weight and the fewest intervals achieving it.
+- `zspan_points` selects the last tick of the first interval that would
+  otherwise end without a selected tick. This gives a minimum set of
+  ticks meeting all intervals. It records the size of the set and the
+  first selected tick in each interval, in input order.
+- `zspan_rooms` sorts by start and input index, then assigns the lowest
+  free room. An interval can reuse a room as soon as the previous one
+  stops. The result records the room count, checked against the peak
+  number in use, and each interval's room in input order.
+
+Independent Python references use deadline and room queues, solve each
+coverage direction by prefix costs and search schedules and tick sets
+recursively. Both hashlib and libsodium check the result digests. Neither
+is needed to run the benchmarks.
