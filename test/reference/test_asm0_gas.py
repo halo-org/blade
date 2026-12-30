@@ -377,6 +377,19 @@ def gray_displacements():
                 yield from lane_operands(disp, lane)
 
 
+def shifted_displacements():
+    # Repeat byte two at an odd bit offset in the low word. A one
+    # immediately below the copy marks the shift even for a zero byte.
+    # Both signs of the high byte require disp32, independent of the
+    # sign bits in either copy.
+    for high in (0x19, -0x19):
+        for lane in range(256):
+            for shift in (1, 3, 5, 7):
+                low = (lane << shift) | (1 << (shift - 1))
+                disp = (high << 24) | (lane << 16) | low
+                yield from lane_operands(disp, lane)
+
+
 def move_lanes():
     # Walk a changed byte through every lane of two nonuniform constants.
     # A write to a 32-bit register zeroes its high half. Every 64-bit
@@ -1225,6 +1238,28 @@ def address_gap_links():
                 yield f'pop {dst}', f'pop {dst}'
 
 
+def stack_gap_links():
+    # A PUSH and POP add two to four bytes to the gap depending on
+    # the register banks. This puts the backward CALL on either side
+    # of -128 and the forward JMP on either side of +127 without
+    # changing the padding. Always request a near JMP from GAS.
+    for band, gap in enumerate((119, 120, 124, 125)):
+        pad = '"' + 's' * gap + '"'
+        for i, reg in enumerate(REGS):
+            for j, dst in enumerate(REGS):
+                n = band * 256 + i * 16 + j
+                other = n ^ 0x388
+                yield f'jmp tail_{n}', f'{{disp32}} jmp tail_{n}'
+                yield f':head_{n} push {reg}', f'head_{n}: push {reg}'
+                yield pad, f'.fill {gap},1,115'
+                yield f'pop {dst}', f'pop {dst}'
+                yield f':tail_{n} call head_{n}', f'tail_{n}: call head_{n}'
+                yield f'lea {reg},tail_{other}', f'lea {reg},[rip+tail_{other}]'
+                yield f'lea {dst},head_{other}', f'lea {dst},[rip+head_{other}]'
+                jump = f'js head_{other}'
+                yield jump, jump
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -1577,6 +1612,8 @@ def differential(asm):
     assert rotated == 1310720, rotated
     gray = cross_independent(asm, gray_displacements())
     assert gray == 1966080, gray
+    shifted = cross_independent(asm, shifted_displacements())
+    assert shifted == 2621440, shifted
     lanes = cross_independent(asm, move_lanes())
     assert lanes == 48960, lanes
     wide = cross_independent(asm, wide_moves())
@@ -1663,16 +1700,18 @@ def differential(asm):
     assert conditional == 8216, conditional
     addresses = cross_check(asm, address_gap_links())
     assert addresses == 12312, addresses
+    stack_gaps = cross_check(asm, stack_gap_links())
+    assert stack_gaps == 8192, stack_gaps
     relative = fixups + chains + nested + strided + shifts + arithmetic
     relative += variable + products + quotients + links + comparisons + widths
     relative += directions + constants + stacks + payloads + accesses + boundaries
     relative += aliases + extensions + neighbors + padded + backward + gaps + calls + jumps
-    relative += wide_gaps + conditional + addresses
+    relative += wide_gaps + conditional + addresses + stack_gaps
     unsupported, malformed = rejected(asm)
     assert (unsupported, malformed) == (74064, 1295)
     total = len(batch) + 6 + extra + edges + disp8 + sib
     total += alu + extreme + carries + interior + seams + signs + ends + adjacent
-    total += alternating + mirrored + nibbles + rotated + gray
+    total += alternating + mirrored + nibbles + rotated + gray + shifted
     total += lanes + wide + high + split + separated + complements + borrows
     total += swapped + decimal + unaligned + extended + words + immediates + widened
     print(f'GNU as: exact seed match, {total} instructions, '
