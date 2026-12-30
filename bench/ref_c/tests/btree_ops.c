@@ -724,6 +724,33 @@ static void fold_pairs(unsigned n, int reverse) {
     finish_trace();
 }
 
+/* Replace alternate middle keys by the low or high end of their
+   three-key interval. Probe both the abandoned middle and the unused
+   end, then drain even and odd intervals separately. */
+static void widen_gaps(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t mask = reverse ? UINT32_MAX : 0;
+    for (unsigned i = 0; i < n; ++i) command(add, mask ^ (3 * i + 2), 0);
+    for (unsigned i = n; i-- > 0;) {
+        uint32_t mid = mask ^ (3 * i + 2);
+        uint32_t left = mask ^ (3 * i + 1), right = mask ^ (3 * i + 3);
+        command(add, i % 2 ? right : left, 0);
+        command(drop, mid, mid);
+        command(probe, mid, 0);
+        command(probe, i % 2 ? left : right, 0);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "shifted intervals");
+    for (unsigned parity = 0; parity < 2; ++parity) {
+        for (unsigned i = parity; i < n; i += 2) {
+            uint32_t key = mask ^ (3 * i + 1 + 2 * parity);
+            command(drop, key, key);
+        }
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -840,6 +867,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         fold_pairs(domains[i], 0);
         fold_pairs(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        widen_gaps(domains[i], 0);
+        widen_gaps(domains[i], 1);
     }
     finish_cases();
 }

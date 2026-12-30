@@ -665,5 +665,32 @@ int main(int argc, char **argv) {
                   "adjacent string and atom");
         }
     }
+    /* An escaped quote keeps the first semicolon inside the string.
+       The second semicolon hides a close between the list and the
+       next string. Neither string needs a space before a list. */
+    const char hidden_close[] = "(\"a\\\";\"(u);)\n\"(\"())";
+    for (unsigned n = 1; n <= 16; ++n) {
+        size_t width = sizeof hidden_close - 1, start = size - n * width;
+        memset(source + size - 1024, ' ', 1024);
+        for (unsigned i = 0; i < n; ++i)
+            memcpy(source + start + i * width, hidden_close, width);
+        exercise(1024);
+        check(used == 6 * n, "string and list count");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned id = 6 * i + 1;
+            size_t pos = start + i * width;
+            node *p = ast + id;
+            check(p[0].start == pos && p[0].end == pos + width && p[0].first == id + 1 &&
+                  p[0].next == (i + 1 < n ? id + 6 : 0), "forest links");
+            check(p[1].start == pos + 1 && p[1].end == pos + 7 && p[1].next == id + 2 &&
+                  p[2].start == p[1].end && p[2].first == id + 3 && p[2].next == id + 4,
+                  "list after escaped quote");
+            check(p[3].end == pos + 9 && !p[3].next && p[2].end == pos + 10 &&
+                  p[4].start == pos + 13 && p[4].end == pos + 16 && p[4].next == id + 5,
+                  "comment between siblings");
+            check(p[5].start == p[4].end && !p[5].first && !p[5].next &&
+                  p[5].end + 1 == p[0].end, "final empty list");
+        }
+    }
     finish_cases();
 }

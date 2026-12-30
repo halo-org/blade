@@ -419,5 +419,19 @@ int main(int argc, char **argv) {
         b[7] = 0x1.8p-23f;
         exercise(sign * 3 * FLT_TRUE_MIN);
     }
+    /* Just below one, the spacing is half that above one. Round a
+       subtraction by half or three halves of this smaller spacing,
+       then cancel the unit in the same lane. */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        a[7] = sign;
+        b[7] = 1;
+        a[middle + 7] = -sign * 0x1p-12f;
+        a[count - lanes + 7] = -sign;
+        b[count - lanes + 7] = 1;
+        b[middle + 7] = 0x1p-13f;
+        exercise(0.0f);
+        b[middle + 7] = 0x1.8p-12f;
+        exercise(-sign * 0x1p-23f);
+    }
     finish_cases();
 }

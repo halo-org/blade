@@ -324,5 +324,16 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 1216; n < 1280; ++n) message(input + offset, n);
+    /* Store the same counter in both byte orders. Start inside either
+       copy and sweep two complete blocks of end offsets. */
+    for (unsigned i = 0; i < 184; ++i) {
+        uint32_t value = UINT32_C(0x7fffffa0) + i;
+        for (unsigned j = 0; j < 4; ++j) {
+            input[8 * i + j] = value >> (8 * j);
+            input[8 * i + 7 - j] = value >> (8 * j);
+        }
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 1280; n < 1408; ++n) message(input + offset, n);
     finish_cases();
 }
