@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 4,193 workloads in both Blade Dev and Release,
+The first command checks 4,289 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -314,6 +314,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [pulsepaths](pulsepaths.blade) | Minimum tolls and counts of optimal paths with jumps of length one to three |
 | [pulserain](pulserain.blade) | Trapped water volume after each terrain step |
 | [pulsewords](pulsewords.blade) | Distinct and single-occurrence words by length |
+| [pulsetraffic](pulsetraffic.blade) | Last move of each space when cars advance in parallel |
+| [pulseholds](pulseholds.blade) | Highest load sustained for each duration and number of best windows |
+| [pulseunique](pulseunique.blade) | Count and total length of distinct nonempty subsequences per prefix |
+| [pulseruns](pulseruns.blade) | Fewest flips and number of closest signals for each exact run count |
+| [pulseperms](pulseperms.blade) | Permutations matching a prescribed pattern of rises and falls |
+| [pulsesource](pulsesource.blade) | Source counts for intervals observed through adjacent ORs |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1778,6 +1784,51 @@ trie and counts visits to each node. Blade compares pairs of suffixes
 from the end of the signal. A word is new if its length exceeds every
 match with an earlier suffix. It occurs once if it also exceeds every
 match with a later suffix.
+
+In the traffic rows a one is a car and a zero is a space. Each round
+moves every car with a space immediately ahead one step right. C swaps
+all such pairs in parallel. Blade visits spaces from left to right.
+A space to the right of any cars needs one round per car it passes and
+must finish at least one round after the preceding space. The larger
+bound gives its last move. Both record that round for each space, or
+zero if it never moves, then total swaps and rounds with movement.
+
+The hold rows measure load as the number of ones among the current bit
+and up to four preceding bits. For each window width both record the
+highest minimum load and the number of windows attaining it. C keeps a
+deque of candidate minima for each width. Blade tries each load threshold
+from zero to five. A qualifying run ending at a position contributes one
+window for every width up to the length of the run.
+
+The unique rows count distinct nonempty subsequences of each prefix
+and sum their lengths. Different selections of positions that spell
+the same word count once. C builds only the earliest embedding of each
+word by extending to the first available copy of each bit. Blade groups
+words by their last bit. Appending the current bit to every previous
+word, including the empty word, replaces the group ending in that bit.
+
+The run rows specify an exact number of maximal constant runs, from one
+to the signal length. Both record the fewest bit flips needed and how
+many distinct signals attain that minimum. C tries every start of the
+last run. Blade appends one target bit at a time, comparing the cost of
+extending a run with the cost of starting one. Ties add the counts.
+
+The permutation rows read a zero as a rise and a one as a fall. For
+each nonempty prefix of length k, both count permutations of k + 1
+items with exactly those comparisons, modulo 2⁶⁴. Blade groups the
+permutations by final rank and sums the eligible ranks for each new
+item. C splits at each required fall, chooses which items come before
+it and puts the rest in increasing order. It subtracts the arrangements
+where the join rises instead.
+
+The source rows treat each observed bit as the OR of two adjacent
+source bits. For each length k both sum the number of possible sources
+of length k + 1 over all observed intervals of length k. C extends
+sources by their last bit. Blade splits at observed zeros, which force
+both source bits to zero. A run of r ones forbids adjacent source zeros.
+With zero, one or two endpoints forced to zero, the counts are the
+Fibonacci numbers at indices r + 3, r + 1 and r − 1, starting with
+F(0) = 0 and F(1) = 1.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

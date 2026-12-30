@@ -223,6 +223,12 @@
 #include "pulsepaths.h"
 #include "pulserain.h"
 #include "pulsewords.h"
+#include "pulsetraffic.h"
+#include "pulseholds.h"
+#include "pulseunique.h"
+#include "pulseruns.h"
+#include "pulseperms.h"
+#include "pulsesource.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -2734,6 +2740,72 @@ static void pulsewords_cases(void) {
           "all five length-four words are different");
 }
 
+static void pulsetraffic_cases(void) {
+    check(pulsetraffic_sample(1, 0, 1, 1) == UINT64_C(0x9ffaac085635bc91),
+          "a stationary space");
+    check(pulsetraffic_sample(1, 1, 32, 15) == UINT64_C(0x38596bc28fd738c9),
+          "no spaces to move into");
+    check(pulsetraffic_sample(1, 3, 10, 7) == UINT64_C(0x7b326813b7e835bb),
+          "parallel swaps on alternating bits");
+    check(pulsetraffic_sample(1, 63, 32, 9) == UINT64_C(0x1c5a795f44df2d6e),
+          "queues merge before clearing");
+}
+
+static void pulseholds_cases(void) {
+    check(pulseholds_sample(1, 0, 32, 1) == UINT64_C(0xf3ddc30c867ffb61),
+          "all windows tie at zero");
+    check(pulseholds_sample(1, 1, 5, 15) == UINT64_C(0xc2ac7869e03a832e),
+          "shift register fills on the last sample");
+    check(pulseholds_sample(1, 2, 11, 2) == UINT64_C(0xfbbfa6ab61e3f7c0),
+          "alternating window levels");
+    check(pulseholds_sample(1, 63, 32, 14) == UINT64_C(0x6aba9d01d20464e8),
+          "tied long holds");
+}
+
+static void pulseunique_cases(void) {
+    check(pulseunique_sample(1, 1, 1, 1) == UINT64_C(0x000365000002e176),
+          "one nonempty subsequence");
+    check(pulseunique_sample(1, 0, 32, 1) == UINT64_C(0x0601d1b04864b951),
+          "one distinct word per length");
+    check(pulseunique_sample(1, 3, 12, 5) == UINT64_C(0x066de2b96e382455),
+          "alternating extensions");
+    check(pulseunique_sample(1, 63, 32, 9) == UINT64_C(0x6836b30d60351b96),
+          "repeated words of mixed lengths");
+}
+
+static void pulseruns_cases(void) {
+    check(pulseruns_sample(1, 0, 1, 15) == UINT64_C(0x08a97a0004e7fcf8),
+          "one run without edits");
+    check(pulseruns_sample(1, 1, 8, 9) == UINT64_C(0xdf68c47860d0c63c),
+          "two closest alternating targets");
+    check(pulseruns_sample(1, 2, 7, 1) == UINT64_C(0xab89903f9ce60aff),
+          "seven runs already present");
+    check(pulseruns_sample(1, 63, 32, 9) == UINT64_C(0x80e086b2e97062d1),
+          "ties across different run boundaries");
+}
+
+static void pulseperms_cases(void) {
+    check(pulseperms_sample(1, 1, 32, 2) == UINT64_C(0x3f61a84c831c4941),
+          "a strictly decreasing permutation");
+    check(pulseperms_sample(1, 0, 32, 14) == UINT64_C(0x3af96a2af3917d21),
+          "a strictly increasing permutation");
+    check(pulseperms_sample(1, 2, 4, 5) == UINT64_C(0xd7a556a0e9fc9423),
+          "sixteen alternating permutations");
+    check(pulseperms_sample(1, 3, 32, 1) == UINT64_C(0x3be308fced9cb697),
+          "alternating counts wrap at 64 bits");
+}
+
+static void pulsesource_cases(void) {
+    check(pulsesource_sample(1, 0, 32, 1) == UINT64_C(0x1ef1037dcda3cc01),
+          "unique dark source per interval");
+    check(pulsesource_sample(1, 1, 7, 15) == UINT64_C(0x31631348817be7b3),
+          "no adjacent dark sites");
+    check(pulsesource_sample(1, 2, 3, 7) == UINT64_C(0xfb3db40889301b7f),
+          "impossible isolated light between zeros");
+    check(pulsesource_sample(1, 63, 32, 9) == UINT64_C(0x7f4f7f75cab2f07e),
+          "independent runs between forced endpoints");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -2974,4 +3046,10 @@ void test_kernels(void) {
     pulsepaths_cases();
     pulserain_cases();
     pulsewords_cases();
+    pulsetraffic_cases();
+    pulseholds_cases();
+    pulseunique_cases();
+    pulseruns_cases();
+    pulseperms_cases();
+    pulsesource_cases();
 }

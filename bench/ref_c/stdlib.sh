@@ -321,6 +321,12 @@ if ! "$compiler" "$@" -std=c11 -pedantic -Wall -Wextra -Werror -O3 -ffunction-se
     "$src/bench_pulsepaths.c" "$src/pulsepaths.c" \
     "$src/bench_pulserain.c" "$src/pulserain.c" \
     "$src/bench_pulsewords.c" "$src/pulsewords.c" \
+    "$src/bench_pulsetraffic.c" "$src/pulsetraffic.c" \
+    "$src/bench_pulseholds.c" "$src/pulseholds.c" \
+    "$src/bench_pulseunique.c" "$src/pulseunique.c" \
+    "$src/bench_pulseruns.c" "$src/pulseruns.c" \
+    "$src/bench_pulseperms.c" "$src/pulseperms.c" \
+    "$src/bench_pulsesource.c" "$src/pulsesource.c" \
     "$src/tests.c" -lcrypto -o "$d/gcc"; then
     die 'C reference build failed. Check the C compiler and the OpenSSL development headers and libcrypto.'
 fi
@@ -421,6 +427,7 @@ decks="$decks knockout deckpark dropwave deckmerge rankfold rankwait"
 pulses='pulsepairs pulsegaps pulsegroup pulseedits pulsetaps pulseways pulsevote'
 pulses="$pulses pulsebalance pulsefill pulsepack pulsebands pulseranks pulsequeue"
 pulses="$pulses pulsemirror pulsecover pulsebrackets pulsepaths pulserain pulsewords"
+pulses="$pulses pulsetraffic pulseholds pulseunique pulseruns pulseperms pulsesource"
 
 build_suites() {
     target=$1; shift
