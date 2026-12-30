@@ -1625,6 +1625,79 @@ static void full_table(const char *path) {
     control(NULL);
 }
 
+/* Alternate two-byte RX mappings and zero-filled pages up to the
+   address ceiling. Read the program headers in either direction.
+   Non-executable rows occupy pages but not slots in the RX array. */
+static unsigned mixed_rejected;
+static void mixed_pages(const char *path) {
+    const uint64_t bottom = (UINT64_C(1)<<47) - MAX_PH*4096;
+    size_t n = image.length, ph = (n+7)&~(size_t)7, length = ph+56*MAX_PH;
+    uint8_t original[64];
+    check(length <= MAX_FILE,path);
+    memcpy(original,file,sizeof original);
+    memset(file+n,0,length-n);
+    put_field(32,ph,8);
+    put_field(56,MAX_PH,2);
+    unsigned before = mixed_rejected;
+    for (unsigned reverse = 0; reverse < 2; ++reverse) {
+        size_t row[MAX_PH];
+        for (unsigned i = 0; i < MAX_PH; ++i) {
+            size_t h = ph+56*(reverse ? MAX_PH-1-i : i);
+            row[i] = h;
+            uint64_t page = bottom+4096*i;
+            if (i%2) {
+                load_header(h,0,0,page);
+                put_field(h+4,6,4);
+                put_field(h+40,4096,8);
+            } else load_header(h,i,i+2,page);
+            put_field(h+48,4096,8);
+        }
+        for (unsigned i = 0; i < MAX_PH; i += 2)
+        for (unsigned edge = 0; edge < 2; ++edge) {
+            uint64_t page = bottom+4096*i, data = page+4096, start = page+i;
+            size_t rx = row[i], bss = row[i+1];
+            put_field(24,start+edge,8);
+            Native out;
+            check(parse(&image,file,length) && image.count == MAX_PH/2,path);
+            const Segment *s = segment(&image,image.entry);
+            check(s && s->off == i && s->size == 2 && s->va == start,path);
+            check(!segment(&image,data) && !segment(&image,data+4095),path);
+            check(!audit_native(&image,&out) && !out.pc,path);
+            put_field(24,edge ? start+2 : start-1,8);
+            check(!parse(&image,file,length),path);
+            put_field(24,edge ? data+4095 : data,8);
+            check(!parse(&image,file,length),path);
+            put_field(24,start+edge,8);
+            /* One extra byte overlaps the next page or exceeds the ceiling. */
+            put_field(bss+40,4097,8);
+            check(!parse(&image,file,length),path);
+            put_field(bss+40,0,8);
+            check(!parse(&image,file,length),path);
+            put_field(bss+40,4096,8);
+            put_field(bss+4,5,4);
+            check(!parse(&image,file,length),path);
+            put_field(bss+4,6,4);
+            put_field(bss+16,page,8);
+            check(!parse(&image,file,length),path);
+            put_field(bss+16,data,8);
+            for (unsigned field = 32; field <= 40; field += 8) {
+                put_field(rx+field,3,8);
+                check(!parse(&image,file,length),path);
+                put_field(rx+field,2,8);
+            }
+            put_field(rx+4,4,4);
+            check(!parse(&image,file,length),path);
+            put_field(rx+4,5,4);
+            mixed_rejected += 10;
+        }
+    }
+    check(mixed_rejected-before == 2*MAX_PH*10,path);
+    rejected += mixed_rejected-before;
+    memcpy(file,original,sizeof original);
+    check(parse(&image,file,n),path);
+    control(NULL);
+}
+
 int main(int argc, char **argv) {
     check(argc >= 44,"expected directory or -, compilers, examples, CT cases and benchmarks");
     if (strcmp(argv[1],"-")) directory = argv[1];
@@ -1653,6 +1726,7 @@ int main(int argc, char **argv) {
         bss_pages(argv[i]);
         entry_islands(argv[i]);
         full_table(argv[i]);
+        mixed_pages(argv[i]);
         profile_contracts(argv[i],table,&out,i <= 3);
         if (i == 2) compiler(table);
         if (i == 4) compact(table,out.peak);
@@ -1689,7 +1763,9 @@ int main(int argc, char **argv) {
     check(bss_rejected == 8*6*13*images,"BSS page coverage");
     check(island_rejected == 9*6*12*images,"entry island coverage");
     check(full_rejected == 12*MAX_PH*images,"full RX table coverage");
-    check(rejected >= 500000,"native rejection total");
+    check(mixed_rejected == 20*MAX_PH*images,"mixed page coverage");
+    check(rejected >= 570000,"native rejection total");
+    printf("mixed_page_rejected=%u%c",mixed_rejected,10);
     printf("full_table_rejected=%u%c",full_rejected,10);
     printf("island_rejected=%u%c",island_rejected,10);
     printf("bss_rejected=%u%c",bss_rejected,10);

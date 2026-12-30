@@ -1313,6 +1313,40 @@ def load_windows(tmp, sources, compiler, mode):
         del image[n:]
         image[:64] = original[:64]
 
+    # Alternate two-byte code and empty file ranges. The last data
+    # page ends exactly at the address ceiling. Exercise both ends of
+    # each mapping in increasing and decreasing program header order.
+    for reverse in (False, True):
+        image.extend(bytes(ph-n + 64*56))
+        struct.pack_into('<Q', image, 32, ph)
+        struct.pack_into('<H', image, 56, 64)
+        rows = list(range(ph, ph+64*56, 56))
+        if reverse:
+            rows.reverse()
+        pages = [(1 << 47) - (64-i)*4096 for i in range(64)]
+        for i, (h, page) in enumerate(zip(rows, pages, strict=True)):
+            off, size, mem, flags = (0, 0, 4096, 6) if i%2 else (i, 2, 2, 5)
+            struct.pack_into('<II6Q', image, h, 1, flags, off, page+off, page+off,
+                             size, mem, 4096)
+        for i, edge in product(range(0, 64, 2), (0, 1)):
+            rx, bss = rows[i:i+2]
+            page, data = pages[i:i+2]
+            start = page+i
+            struct.pack_into('<Q', image, 24, start+edge)
+            refuse(native)
+            for h, key, size, bad in ((0, 24, 8, start+2 if edge else start-1),
+                                      (0, 24, 8, data+4095 if edge else data),
+                                      (bss, 40, 8, 4097), (bss, 40, 8, 0),
+                                      (bss, 4, 4, 5), (bss, 16, 8, page),
+                                      (rx, 32, 8, 3), (rx, 40, 8, 3), (rx, 4, 4, 4)):
+                field = slice(h+key, h+key+size)
+                saved = image[field]
+                image[field] = bad.to_bytes(size, 'little')
+                refuse(elf)
+                image[field] = saved
+        del image[n:]
+        image[:64] = original[:64]
+
     # Preserve the sum of the two signed displacements, moving the call
     # and jump targets in opposite directions by up to one stub length.
     call, = struct.unpack_from('<i', image, 128)
@@ -1424,7 +1458,7 @@ def independent_controls(tmp):
             checks.append((result, per_layout))
         windows = list(product(subjects, profiles + [('blade_rel', '--internal-release')]))
         per_window = 120*4 + 11*12*4 + 56*2*7 + 57*2*11 + 64*2*9 + 12*6*13 + 16*6*12
-        per_window += 2*64*12 + 28*2 + 65 + 12*31
+        per_window += 2*64*12 + 2*64*10 + 28*2 + 65 + 12*31
         for i, (sources, (compiler, mode)) in enumerate(windows):
             directory = tmp/f'windows-{i}'
             directory.mkdir()
@@ -1567,7 +1601,7 @@ def integrity(tmp, seed_rejections):
     total, changed = independent_controls(tmp)
     attempts += total
     rejected += changed
-    assert attempts == rejected and rejected >= 278000
+    assert attempts == rejected and rejected >= 320000
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 
 
