@@ -21,6 +21,12 @@
     (when test (return yes))
     no)
 
+  (fn arm-end ((nodes (slice Node)) (i u64)) u32
+    (uses (read nodes))
+    (bounds (stack 24) (steps 4))
+
+    (at nodes i end))
+
   (fn a64-name ((src (slice u8)) (node (ref Node))) (slice u8)
     (uses (read src node))
     (bounds (stack 56) (steps 6))
@@ -73,17 +79,19 @@
 
     (let node (ref (at nodes i)))
     (let name (a64-name source node))
-    (let n (len name))
     (let arity (- (u64 node.end) (next-pos i)))
-    (when (> n 7) (return A64Imm))
-    (let rows (/ (len A64) 21))
+    (when (> (len name) 7) (return A64Imm))
+    (let table A64)
+    (let rows (/ (len table) 21))
     (for r 0 rows
       (invariant (<= r rows))
       (let row (* r 21))
-      (let start (+ row 13))
-      (when (and (== (at A64 (+ start n)) 32) (matches-word name (window A64 start n)))
-        (when (!= arity (- (at A64 (+ row 8)) 48)) (return A64Imm))
-        (let (mut bits) (read-unsigned (window A64 row 8) 16))
+      (when
+        (and
+          (== (at table (+ row 13 (len name))) 32)
+          (matches-word name (window table (+ row 13) (len name))))
+        (when (!= arity (- (at table (+ row 8)) 48)) (return A64Imm))
+        (let (mut bits) (read-unsigned (window table row 8) 16))
         (for k 0 arity
           (invariant (<= k arity))
           (let arg (ref (at nodes (+ i 1 k))))
@@ -91,7 +99,7 @@
           (set! bits
             (| bits
               (a64-field
-                (at A64 (+ row 9 k))
+                (at table (+ row 9 k))
                 (read-unsigned (a64-name source arg) 10) pc count))))
 
         (return bits)))
@@ -401,21 +409,21 @@
 
   (fn local-op ((a (ref AState)) (wasm-op u64)) unit
     (uses (write a))
-    (bounds (stack 248) (steps 11455))
+    (bounds (stack 248) (steps 11444))
 
     (let (mut home) (local-home a a.arg))
     (let top a.top)
     (let word (add-shifted a.slot-base a.arg 10))
     (when (> home 31)
-      (when (!= (ir-word a) 0xfd)
-        (advance-ir a 5)
-        (return unit))
+      (when (!= (ir-word a) 0xfd) (return (advance-ir a 5)))
       (advance-ir a 4)
       (put-fields a (add-shifted 0x3cc10400 (& home 31) 5) top)
       (set! home 31))
     (when (== wasm-op WOp.LocalGet)
-      (when (== home 0) (put-fields a (+ word 0x400000) top))
-      (set-stack-value a top (select-word (== home 0) top home))
+      (when (== home 0)
+        (put-fields a (+ word 0x400000) top)
+        (set! home top))
+      (set-stack-value a top home)
       (set! a.top (+ top 1))
       (return unit))
     (let i (- top 1))
@@ -476,30 +484,33 @@
 
     (at words pos))
 
+  (struct ScanLoop
+    (words (array u32 5)))
+
   (fn rotate-scan ((a (ref AState)) (target u64) (span u64)) bool
     (uses (write a))
-    (bounds (stack 104) (steps 130))
+    (bounds (stack 96) (steps 130))
     (spec
       (ensures (implies result (== (old span) 20))))
 
     (when (!= span 20) (return false))
-    (let w (view-as u32 (window a.out.data target span)))
-    (let cursor (& (at w 4) 31))
+    (let scan (ref (at (view-as ScanLoop (window a.out.data target span)) 0)))
+    (let cursor (& (at scan.words 4) 31))
     (when
       (or
         (>= (- cursor 8) 23)
-        (!= (& (at w 4) 0xbfc003ff) (+ (* cursor 33) 0x11000000))
-        (!= (at w 0) (+ (<< cursor 16) 0xf86049e0))
-        (!= (& (at w 1) 0xffc003ff) 0xf94001e1)
-        (!= (at w 2) 0xeb01001f))
+        (!= (& (at scan.words 4) 0xbfc003ff) (+ (* cursor 33) 0x11000000))
+        (!= (at scan.words 0) (+ (<< cursor 16) 0xf86049e0))
+        (!= (& (at scan.words 1) 0xffc003ff) 0xf94001e1)
+        (!= (at scan.words 2) 0xeb01001f))
       (return false))
-    (let keep (u64 (or (!= target a.scan-next) (!= (at w 1) a.scan-load))))
-    (set! a.scan-load (at w 1))
-    (set! (at w (+ keep 2)) (at w 0))
-    (set! (at w 0) (at w 1))
-    (set! (at w keep) 0x14000002)
-    (set! (at w (+ keep 1)) (at w 4))
-    (set! (at w (+ keep 3)) 0xeb01001f)
+    (let keep (u64 (or (!= target a.scan-next) (!= (at scan.words 1) a.scan-load))))
+    (set! a.scan-load (at scan.words 1))
+    (set! (at scan.words (+ keep 2)) (at scan.words 0))
+    (set! (at scan.words 0) (at scan.words 1))
+    (set! (at scan.words keep) 0x14000002)
+    (set! (at scan.words (+ keep 1)) (at scan.words 4))
+    (set! (at scan.words (+ keep 3)) 0xeb01001f)
     (when (== keep 0) (set! a.out.used (- a.out.used 4)))
     true)
 
@@ -722,9 +733,10 @@
 
         (set! a.top 0)
         (when (and copy (vector-copy length))
-          (when (== length (+ A64Imm 32))
-            (return (put-block a.out "ad400420 ad000400")))
-          (return (put-block a.out "3dc00020 3d800000")))
+          (return
+            (le a.out
+              (select-word
+                (== length (+ A64Imm 32)) 0xad000400ad400420 0x3d8000003dc00020) 8)))
         (to-register a 2 length)
         (when copy
           (return
@@ -1173,12 +1185,13 @@
 
   (fn arm-op ((a (ref AState)) (wasm-op u64)) unit
     (uses (write a))
-    (bounds (stack 568) (steps 2041030))
+    (bounds (stack 568) (steps 2041017))
 
     (let (mut next) 0)
-    (when (or (<= wasm-op WOp.Call) (== wasm-op WOp.RemainderU))
+    (when (<= wasm-op WOp.Call)
       (set! a.base-reg 0)
-      (when (and (not a.leaf) (!= wasm-op WOp.RemainderU)) (set! a.mask 0)))
+      (when (not a.leaf) (set! a.mask 0)))
+    (when (== wasm-op WOp.RemainderU) (set! a.base-reg 0))
     (when (== wasm-op WOp.Trap) (return (put-word a 0xd4200000)))
     (when (< wasm-op WOp.Return)
       (let (mut branch) a.branch)
@@ -1256,8 +1269,7 @@
       (return (put-fields a (add-shifted 0x1e260000 y 5) (result-register a y))))
     (when (== wasm-op WOp.BitsToF32)
       (put-fields a (add-shifted 0x1e270000 (operand-register a y) 5) y)
-      (set-stack-value a y 31)
-      (return unit))
+      (return (set-stack-value a y 31)))
     (when (== wasm-op WOp.Select)
       (let i (- y 2))
       (let pair
@@ -1577,7 +1589,7 @@
       (when (and (== a.caller a.entry) (nonzero-value (& a.align-mask (u8 (<< 1 i)))))
         (put-word a 0x5280006c)
         (put-fields a 0x0a0c000c (<< i 5))
-        (put-block a.out "3400004c d4200020")))
+        (le a.out 0xd42000203400004c 8)))
 
     (set! (at a.incoming a.caller) incoming)
     (set! a.pair (>= (at a.params-map a.caller) 512))
@@ -1630,44 +1642,47 @@
     (when (or (!= value 4294967296) (<= length 4294967296)) (return false))
     (== (& length 3) 0))
 
+  (struct StreamWindow
+    (words (array u32 30)))
+
   (fn stream-tags ((a (ref AState))) bool
     (uses (write a))
-    (bounds (stack 344) (steps 1048576))
+    (bounds (stack 336) (steps 1048576))
 
-    (let w (view-as u32 (window a.out.data 120 120)))
-    (when (not (split-stream w)) (return false))
+    (let stream (ref (at (view-as StreamWindow (window a.out.data 120 120)) 0)))
+    (when (not (split-stream stream)) (return false))
     (set! a.out.used (+ a.out.used 4))
-    (let edge (& (>> (instruction w 8) 10) 63))
+    (let edge (& (>> (at stream.words 8) 10) 63))
     (when
       (or
         (< edge 32)
         (!= a.count 1)
         (>= (stack-value a 0) (+ A64Imm 65536))
-        (!= (instruction w 14) 0x53017d04)
-        (!= (instruction w 19) 0x54000041)
-        (!= (instruction w 22) 0x1a820182)
-        (!= (& (instruction w 3) 0xffe0001f) 0x52800011)
-        (!= (& (instruction w 4) 0xffe0001f) 0x5280000c)
-        (!= (& (instruction w 20) 0xffe0ffff) 0x32000042))
+        (!= (at stream.words 14) 0x53017d04)
+        (!= (at stream.words 19) 0x54000041)
+        (!= (at stream.words 22) 0x1a820182)
+        (!= (& (at stream.words 3) 0xffe0001f) 0x52800011)
+        (!= (& (at stream.words 4) 0xffe0001f) 0x5280000c)
+        (!= (& (at stream.words 20) 0xffe0ffff) 0x32000042))
       (return false))
-    (let group (& (>> (instruction w 15) 10) 31))
-    (let single (& (>> (instruction w 17) 10) 63))
-    (let pair (& (>> (instruction w 18) 16) 31))
-    (let bit (<< 1 (& (- 0 (>> (instruction w 20) 16)) 31)))
-    (let tag (& (>> (instruction w 21) 10) 63))
-    (let choice (>> (instruction w 3) 5))
-    (let other (>> (instruction w 4) 5))
+    (let group (& (>> (at stream.words 15) 10) 31))
+    (let single (& (>> (at stream.words 17) 10) 63))
+    (let pair (& (>> (at stream.words 18) 16) 31))
+    (let bit (<< 1 (& (- 0 (>> (at stream.words 20) 16)) 31)))
+    (let tag (& (>> (at stream.words 21) 10) 63))
+    (let choice (>> (at stream.words 3) 5))
+    (let other (>> (at stream.words 4) 5))
     (set! a.out.used 136)
     (put-block a.out "9c0002e0 9c000341 34000261 38401528 37300168")
-    (set! (at w 9) (add-shifted 0x71000104 edge 10))
-    (set! (at w 12) (instruction w 11))
-    (set! (at w 11) (instruction w 10))
-    (set! (at w 10) 0x540000a8)
-    (set! (at w 19) (instruction w 24))
-    (set! (at w 24) 0x54fffde1)
+    (set! (at stream.words 9) (add-shifted 0x71000104 edge 10))
+    (set! (at stream.words 12) (at stream.words 11))
+    (set! (at stream.words 11) (at stream.words 10))
+    (set! (at stream.words 10) 0x540000a8)
+    (set! (at stream.words 19) (at stream.words 24))
+    (set! (at stream.words 24) 0x54fffde1)
     (for j 0 4
       (invariant (<= j 4))
-      (set! (at w (+ j 20)) (instruction w (+ j 25))))
+      (set! (at stream.words (+ j 20)) (at stream.words (+ j 25))))
 
     (set! a.out.used 172)
     (put-block a.out "1a9f87e2 14000008 1e270082 0e022002 1e260042 14000004")
@@ -1683,46 +1698,48 @@
 
     true)
 
-  (fn split-stream ((w (mut-slice u32))) bool
-    (uses (write w))
-    (bounds (stack 128) (steps 1024))
+  (fn split-stream ((stream (ref StreamWindow))) bool
+    (uses (write stream))
+    (bounds (stack 112) (steps 1024))
 
-    (when (or (!= (instruction w 2) 0x2a0103f0) (!= (instruction w 1) 0x8b2041e9))
+    (when (or (!= (at stream.words 2) 0x2a0103f0) (!= (at stream.words 1) 0x8b2041e9))
       (return false))
-    (let edge (& (>> (instruction w 14) 10) 63))
+    (let edge (& (>> (at stream.words 14) 10) 63))
     (when
       (or
-        (> (+ (& (>> (instruction w 13) 10) 31) (& (>> (instruction w 15) 16) 31)) edge)
-        (>= edge (& (>> (instruction w 18) 9) 62))
-        (>= edge (& (>> (instruction w 20) 10) 63))
-        (>= edge (& (>> (instruction w 21) 15) 62))
-        (>= edge (& (>> (instruction w 24) 10) 63)))
+        (>
+          (+ (& (>> (at stream.words 13) 10) 31) (& (>> (at stream.words 15) 16) 31))
+          edge)
+        (>= edge (& (>> (at stream.words 18) 9) 62))
+        (>= edge (& (>> (at stream.words 20) 10) 63))
+        (>= edge (& (>> (at stream.words 21) 15) 62))
+        (>= edge (& (>> (at stream.words 24) 10) 63)))
       (return false))
-    (let pairs (view-as u64 w))
+    (let pairs (view-as u64 stream.words))
     (set! (at pairs 0) 0x8b22406a8b204069)
     (for i 2 7
       (invariant (>= i 2) (<= i 7))
-      (set! (at w i) (instruction w (+ i 2))))
+      (set! (at stream.words i) (at stream.words (+ i 2))))
 
-    (set! (at w 8) (instruction w 14))
-    (set! (at w 10) (instruction w 13))
-    (set! (at w 11) (instruction w 15))
+    (set! (at stream.words 8) (at stream.words 14))
+    (set! (at stream.words 10) (at stream.words 13))
+    (set! (at stream.words 11) (at stream.words 15))
     (set! (at pairs 6) 0x1400000e1a9f87e2)
     (for j 8 15
       (invariant (>= j 8) (<= j 15))
-      (set! (at w (+ j 6)) (instruction w (+ j 9))))
+      (set! (at stream.words (+ j 6)) (at stream.words (+ j 9))))
 
-    (set! (at w 21) (instruction w 24))
-    (set! (at w 22) (instruction w 25))
-    (set! (at w 24) (instruction w 9))
-    (set! (at w 9) 0x540000a8)
-    (set! (at w 5) 0x34000321)
-    (set! (at w 7) 0x37300228)
-    (set! (at w 16) 0x1a9113e2)
-    (set! (at w 23) 0x14000004)
-    (set! (at w 25) 0x6a0d017f)
-    (set! (at w 27) (instruction w 26))
-    (set! (at w 26) 0x1a9113e2)
+    (set! (at stream.words 21) (at stream.words 24))
+    (set! (at stream.words 22) (at stream.words 25))
+    (set! (at stream.words 24) (at stream.words 9))
+    (set! (at stream.words 9) 0x540000a8)
+    (set! (at stream.words 5) 0x34000321)
+    (set! (at stream.words 7) 0x37300228)
+    (set! (at stream.words 16) 0x1a9113e2)
+    (set! (at stream.words 23) 0x14000004)
+    (set! (at stream.words 25) 0x6a0d017f)
+    (set! (at stream.words 27) (at stream.words 26))
+    (set! (at stream.words 26) 0x1a9113e2)
     (set! (at pairs 14) 0x54fffd2171000421)
     true)
 
@@ -1892,11 +1909,10 @@
     (set! (at w 3) (- pair 0x400000))
     (set! a.out.used (- a.out.used 8)))
 
-  (fn walk-words ((a (ref AState))) unit
+  (fn walk-words ((a (ref AState)) (r u64)) unit
     (uses (write a))
     (bounds (stack 152) (steps 16384))
 
-    (let r (& a.branch 31))
     (let start (at a.label (- a.depth 1)))
     (let w (view-as u32 (window a.out.data (- start 4) (- (+ a.out.used 4) start))))
     (let n (- (len w) 2))
@@ -1909,7 +1925,8 @@
         (== d 12)
         (!= (at w (+ n 1)) (+ (* r 33) 0x11001000)))
       (return unit))
-    (if (== (at w 1) (+ (<< r 16) 0x8b0001cc))
+    (let second (at w 1))
+    (if (== second (+ (<< r 16) 0x8b0001cc))
       (body
         (for i 1 n
           (invariant (>= i 1) (<= i n))
@@ -1924,7 +1941,7 @@
 
         (set! (at w n) (+ d 0xb8004580)))
       (body
-        (let base (& (>> (at w 1) 5) 31))
+        (let base (& (>> second 5) 31))
         (when
           (or
             (!= n 4)
@@ -1932,7 +1949,7 @@
             (== r base)
             (== base 12)
             (!= (at w 0) (+ r 0x52800000))
-            (!= (at w 1) (+ 0x0b000000 (<< r 16) (<< base 5) d))
+            (!= second (+ 0x0b000000 (<< r 16) (<< base 5) d))
             (!= (at w 2) (+ (* d 65537) 0xb86049e0))
             (!= (at w 3) (+ (* d 33) 0x5ac00800)))
           (return unit))
@@ -2006,7 +2023,7 @@
       (when a.out.error (return (fail-op a)))
       (when (and (== wasm-op WOp.Store32) (zero-value a.top) (nonzero-value a.base-reg))
         (pair-updates a))
-      (when (== (>> a.branch 24) 54) (walk-words a))
+      (when (== (>> a.branch 24) 54) (walk-words a (& a.branch 31)))
       (when
         (or reverse
           (and
@@ -2150,7 +2167,7 @@
         (set! a.loads a.out.used)
         (if (table-loop quads)
           (body
-            (put-block a.out "00000000 aa0f03ed")
+            (le a.out 0xaa0f03ed00000000 8)
             (to-register a 8 (+ A64Imm quads))
             (put-block a.out "3cc10580 3c8105a0 71000508 54ffffa1"))
           (body
@@ -2184,12 +2201,11 @@
     (literal (slice u8))
     (space (mut-slice u64)))
 
-  (fn field-base ((a (ref AState))) unit
+  (fn field-base ((a (ref AState)) (n u64)) unit
     (uses (write a))
     (bounds (stack 216) (steps 1099511627776))
 
     (let freq (view-as u8 a.label))
-    (let n (u64 a.count))
     (for i 0 n
       (invariant (<= i n))
       (set! (at a.index i) a.cur)
@@ -2208,12 +2224,13 @@
             (in-span a.arg 1 4095)
             (or (< a.arg 64) (bits-equal a.arg 3 0))
             (< (at freq a.arg) 255))
-          (set! (at freq a.arg) (next-pos (at freq a.arg)))
-          (when (>= (at freq a.arg) (+ (u8 (< a.arg 64)) 3))
-            (when (> (at freq a.arg) (at freq a.bias))
+          (let score (next-pos (at freq a.arg)))
+          (set! (at freq a.arg) score)
+          (when (>= score (+ (u8 (< a.arg 64)) 3))
+            (when (> score (at freq a.bias))
               (set! a.second-bias a.bias)
               (set! a.bias a.arg))
-            (when (and (!= a.arg a.bias) (> (at freq a.arg) (at freq a.second-bias)))
+            (when (and (!= a.arg a.bias) (> score (at freq a.second-bias)))
               (set! a.second-bias a.arg)))))
 
       (set! a.cur (next-pos a.limit)))
@@ -2237,7 +2254,7 @@
       (not (and (linear-header a abi.process abi.pair) (linux-string a abi.literal)))
       (return false))
     (set! a.calls-entry (or abi.process abi.checked))
-    (field-base a)
+    (field-base a a.count)
     (let functions (u64 a.count))
     (for def 0 functions
       (invariant (<= def functions))
@@ -2390,7 +2407,7 @@
     (when (zero-value entry) (return 0))
     (let (mut count) 0)
     (let (mut slices) 0)
-    (let end (at nodes (+ entry 2) end))
+    (let end (arm-end nodes (+ entry 2)))
     (set! i (+ entry 3))
     (while (< i end)
       (decreases (- end i))
@@ -2408,7 +2425,7 @@
         (set! slices (next-pos slices))
         (set! count (next-pos count)))
       (set! count (+ count (parameter-lanes source nodes (next-pos i))))
-      (set! i (at nodes i end)))
+      (set! i (arm-end nodes i)))
 
     (set! abi.pair (and (== count 4) (== slices 2)))
     (u64 (or abi.pair (== count 3))))
@@ -2500,13 +2517,13 @@
 
     (let (mut names) (type (array u64 64)))
     (let (mut function-count) 0)
-    (let (mut cursor) (u64 (at nodes (at nodes 2 end) end)))
+    (let (mut cursor) (u64 (arm-end nodes (arm-end nodes 2))))
     (while (< cursor (len nodes))
       (decreases (- (len nodes) cursor))
       (when (== (at nodes cursor kind) Tok.Fn)
         (set! (at names function-count) (next-pos cursor))
         (set! function-count (next-pos function-count)))
-      (set! cursor (at nodes cursor end)))
+      (set! cursor (arm-end nodes cursor)))
 
     (let (mut left) function-count)
     (for pass 0 function-count
@@ -2609,7 +2626,7 @@
       (body
         (when
           (or
-            (!= (at nodes 2 end) 4)
+            (!= (arm-end nodes 2) 4)
             (not (equal-bytes (a64-name src (ref (at nodes 3))) "run")))
           (diag-header 7 "ARM64 effect modules must export only run")
           (return 7))
@@ -2653,7 +2670,7 @@
     (let nodes (view-as Node (window work 393216 655360)))
     (when (nonzero-value (portable-tree (a64-path) src (view-as Token scratch) nodes 7))
       (return false))
-    (let node-count (u64 (at nodes 0 end)))
+    (let node-count (u64 (arm-end nodes 0)))
     (let tree (window nodes 0 node-count))
     (when (<= node-count 6)
       (return
@@ -2670,8 +2687,8 @@
     (arm-header scratch o)
     (when
       (and
-        (== (at nodes 2 end) 4)
-        (== (at nodes 4 end) 5)
+        (== (arm-end nodes 2) 4)
+        (== (arm-end nodes 4) 5)
         (equal-bytes (a64-name src (ref (at nodes 3))) "run"))
       (let (mut abi) (type Entry))
       (let entry (scan-entry src tree (ref abi)))
@@ -2691,11 +2708,11 @@
             (zero-value (arm-linear src tree arena o (ref abi))))
           (arm-error src tree 1
             "ARM64 linear Core lowering failed\nunsupported operation, register pressure, or branch displacement"))))
-    (when (or (!= (at nodes 2 end) 3) (!= (at nodes 3 end) 4))
+    (when (or (!= (arm-end nodes 2) 3) (!= (arm-end nodes 3) 4))
       (return
         (arm-error src tree 2
           "ARM64 module must export 'run' (with empty imports) or use empty '(export)'/'(import)' with '(arm64 ...)'\nunexpected export or import list")))
-    (when (or (!= (at nodes 4 end) node-count) (!= (at nodes 4 kind) Tok.Meta))
+    (when (or (!= (arm-end nodes 4) node-count) (!= (at nodes 4 kind) Tok.Meta))
       (return
         (arm-error src tree 4
           "expected a single '(arm64 ...)' block in ARM64 assembly module\nexpected '(arm64 ...)'")))
@@ -2732,7 +2749,7 @@
           (arm-error src tree cursor
             "invalid ARM64 instruction, register, immediate, or branch target\ncannot encode instruction\ncheck mnemonic spelling, register index (0..31), immediate range, and branch target")))
       (le o bits 4)
-      (set! cursor (at nodes cursor end)))
+      (set! cursor (arm-end nodes cursor)))
 
     (let first (u64 (+ cursor (u64 (nonzero-value width)))))
     (for j first node-count
