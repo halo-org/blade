@@ -1,10 +1,11 @@
 #include "dst.h"
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static unsigned checks;
+static uint64_t checks;
 #define CHECK(x) do { \
     ++checks; \
     if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } \
@@ -2571,10 +2572,91 @@ static bool rotation_epoch(Journal *j, unsigned epoch, const unsigned *submit,
     return j->ack <= j->end;
 }
 
-static void rotating_partitions(void)
+/* Retry all three snapshots, then give a failed writer another chance
+   between two repair passes. A second I/O error renews the two-tick
+   backoff. Even an unsuccessful append advances its clock, but only a
+   successful one can force a fresh submission instead of a lost reply. */
+static bool writer_epoch(Journal *j, unsigned epoch, const unsigned *submit,
+                         const unsigned *finish, const unsigned *repair,
+                         unsigned faults, unsigned modes, unsigned late, bool bug)
+{
+    static const unsigned fault[] = {IO_ERROR, IO_ERROR|OOM, IO_ERROR|OOM|DROP};
+    static const enum Outcome failure[] = {IO_FAILED, NO_MEMORY, DROPPED};
+    unsigned base = j->end, tag = (epoch+1) << 24;
+    unsigned disk[3], saved[3] = {0}, heard[3] = {0}, pending[3] = {0};
+    for (unsigned k = 0; k < 3; ++k) {
+        disk[k] = SYNC_A + submit[(k+epoch)%3];
+        j->tail[++j->end] = tag+k+1;
+        record(j, WRITER, 1, 0, tag+k+1, APPEND);
+        j->ack = base;
+        record(j, disk[k], 1, 0, 0, SYNC_START);
+    }
+    unsigned blocked = 3;
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = finish[(i+epoch)%3];
+        unsigned mode = ((modes >> (2*k)) + epoch) % 4;
+        static const unsigned retry[] = {0,IO_ERROR|DROP,DROP,0};
+        static const enum Outcome result[] = {BACKOFF,IO_FAILED,DROPPED,SYNCED};
+        record(j, disk[k], 1, IO_ERROR, 0, IO_FAILED);
+        if (mode >= 2) saved[k] = k+1;
+        if (mode == 3) heard[k] = bug ? 3 : k+1;
+        if (mode == 1 && i == 2 && late) blocked = k;
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[k], mode+1, retry[mode], 0, result[mode]);
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        if (i == 2*late) {
+            bool failed = faults & (1u << epoch);
+            if (!failed) j->tail[++j->end] = tag+4;
+            record(j, WRITER, 1, failed ? fault[epoch] : 0, tag+4, failed ? failure[epoch] : APPEND);
+        }
+        unsigned k = repair[(i+epoch)%3], current = j->end-base;
+        enum Outcome result;
+        if (!i && k == blocked) {
+            result = BACKOFF;
+            pending[k] = k+1;
+        } else if (!saved[k]) {
+            saved[k] = k+1;
+            heard[k] = bug ? current : saved[k];
+            result = SYNCED;
+        } else if (saved[k] < current) {
+            pending[k] = current;
+            result = SYNC_START;
+        } else if (!heard[k]) {
+            heard[k] = saved[k];
+            result = SYNCED;
+        } else result = IDLE;
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[k], 1, 0, 0, result);
+    }
+    /* A blocked retry can now overreport the latest write. A second
+       snapshot can only cover the tail seen during the first pass. */
+    j->tail[++j->end] = tag+5;
+    record(j, WRITER, 1, 0, tag+5, APPEND);
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = repair[(2-i+epoch)%3];
+        if (pending[k]) {
+            heard[k] = bug && !saved[k] ? j->end-base : pending[k];
+            saved[k] = pending[k];
+        }
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[k], 1, 0, 0, pending[k] ? SYNCED : SYNC_START);
+    }
+    j->end = j->durable;
+    record(j, REBOOT, 1, 0, 0, RECOVER);
+    return j->ack <= j->end;
+}
+
+typedef bool (*Rotation)(Journal *, unsigned, const unsigned *, const unsigned *,
+                         const unsigned *, unsigned, unsigned, unsigned, bool);
+
+static void rotations(Rotation epoch, unsigned stops[4], const char *name, unsigned expected)
 {
     _Static_assert(3*21 <= STEPS, "three rotations");
-    unsigned cases = 0, events = 0, stops[4] = {0};
+    unsigned cases = 0, events = 0;
     for (unsigned submit = 0; submit < 6; ++submit)
     for (unsigned finish = 0; finish < 6; ++finish)
     for (unsigned repair = 0; repair < 6; ++repair)
@@ -2586,8 +2668,8 @@ static void rotating_partitions(void)
             Journal *j = &plans[bug];
             unsigned stop = 0;
             for (unsigned i = 0; i < 3; ++i)
-                if (!rotation_epoch(j, i, permutations[submit], permutations[finish],
-                                    permutations[repair], partition, modes, (races >> i)&1, bug)) {
+                if (!epoch(j, i, permutations[submit], permutations[finish],
+                           permutations[repair], partition, modes, (races >> i)&1, bug)) {
                     stop = i+1;
                     break;
                 }
@@ -2601,13 +2683,27 @@ static void rotating_partitions(void)
         }
         ++cases;
     }
+    CHECK(cases == 884736 && events == expected);
+    printf("%s=%u events=%u surviving=%u losses=%u,%u,%u\n",
+           name, cases, events, stops[0], stops[1], stops[2], stops[3]);
+}
+
+static void rotating_partitions(void)
+{
+    unsigned stops[4] = {0};
+    rotations(rotation_epoch, stops, "rotating_partitions", 101606400);
     /* The mutant loses exactly when two replies claim five records
        but fewer than two completed snapshots started after write five. */
-    CHECK(cases == 884736 && events == 101606400);
     CHECK(stops[0] == 442368 && stops[1] == 165888);
     CHECK(stops[2] == 138240 && stops[3] == 138240);
-    printf("rotating_partitions=%u events=%u surviving=%u losses=%u,%u,%u\n",
-           cases, events, stops[0], stops[1], stops[2], stops[3]);
+}
+
+static void writer_retries(void)
+{
+    unsigned stops[4] = {0};
+    rotations(writer_epoch, stops, "writer_retries", 95339664);
+    CHECK(stops[0] == 212964 && stops[1] == 287232);
+    CHECK(stops[2] == 193968 && stops[3] == 190572);
 }
 
 /* Certificates and cache outcomes after source reads 0 and 2. */
@@ -2873,6 +2969,7 @@ int main(void)
     TEST(paired_renewals());
     TEST(skewed_retries());
     TEST(rotating_partitions());
+    TEST(writer_retries());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
@@ -2885,5 +2982,5 @@ int main(void)
     TEST(regression(WAL));
     TEST(regression(CACHE));
     TEST(corpus());
-    printf("tests_passed=%u checks=%u\n", passed, checks);
+    printf("tests_passed=%u checks=%" PRIu64 "\n", passed, checks);
 }
