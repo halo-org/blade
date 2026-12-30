@@ -1132,6 +1132,15 @@ static unsigned indexed_branches(uint64_t base)
     return tested;
 }
 
+static unsigned status_condition(unsigned cc, uint64_t z, uint64_t sign,
+                                 unsigned cf, unsigned of)
+{
+    unsigned sf = !!(z & sign), zf = !z, even = 1;
+    for (unsigned bit = 0; bit < 8; ++bit) even ^= (z >> bit) & 1;
+    unsigned cond[] = {of,cf,zf,cf | zf,sf,even,sf ^ of,(sf ^ of) | zf};
+    return cond[cc / 2] ^ (cc & 1);
+}
+
 static unsigned carry_condition(unsigned cc, unsigned sub, uint64_t lhs,
                                 uint64_t rhs, unsigned in, uint64_t z, uint64_t sign)
 {
@@ -1139,10 +1148,7 @@ static unsigned carry_condition(unsigned cc, unsigned sub, uint64_t lhs,
     unsigned cf = sub ? lhs < rhs || (in && lhs == rhs)
                       : lhs > mask - rhs || (in && lhs == mask - rhs);
     unsigned of = !!((lhs ^ z) & (sub ? lhs ^ rhs : ~(lhs ^ rhs)) & sign);
-    unsigned sf = !!(z & sign), zf = !z, even = 1;
-    for (unsigned bit = 0; bit < 8; ++bit) even ^= (z >> bit) & 1;
-    unsigned cond[] = {of,cf,zf,cf | zf,sf,even,sf ^ of,(sf ^ of) | zf};
-    return cond[cc / 2] ^ (cc & 1);
+    return status_condition(cc, z, sign, cf, of);
 }
 
 /* Choose the unadjusted result rather than an arbitrary input. Toggling
@@ -1375,10 +1381,7 @@ static unsigned step_condition(unsigned cc, unsigned dec, uint64_t a,
                                uint64_t z, uint64_t sign, unsigned cf)
 {
     unsigned of = a == (dec ? sign : sign - 1);
-    unsigned sf = !!(z & sign), zf = !z, even = 1;
-    for (unsigned bit = 0; bit < 8; ++bit) even ^= (z >> bit) & 1;
-    unsigned cond[] = {of,cf,zf,cf | zf,sf,even,sf ^ of,(sf ^ of) | zf};
-    return cond[cc / 2] ^ (cc & 1);
+    return status_condition(cc, z, sign, cf, of);
 }
 
 /* Choose the intermediate word so its high byte straddles the signed
@@ -1427,6 +1430,55 @@ static unsigned top_byte_flags(uint64_t base)
     }
     for (unsigned pair = 0; pair < 4; ++pair) {
         if (flags[pair] != 15) abort();
+        for (unsigned cc = 0; cc < 16; ++cc)
+            if (!taken[pair][cc] || taken[pair][cc] == tested / 64) abort();
+    }
+    return tested;
+}
+
+/* Rotate toward either end of the word. The bit that leaves that end
+   becomes CF, and OF records a change of sign. SETcc must still read
+   sign, zero and parity from the word before the rotation. */
+static unsigned rotated_flags(uint64_t base)
+{
+    uint8_t data[PAGE], want[PAGE];
+    memset(data, 0x39, PAGE);
+    unsigned tested = 0, taken[4][16] = {{0}}, flags[4] = {0};
+    for (unsigned i = 0; i < ROTATE_CASES; ++i) {
+        IndexedCase b;
+        encode_rotate(&b, i);
+        unsigned sub = i & 1, right = i & 2, bytes = b.width / 8;
+        Sequence seq = {.n = b.size};
+        memcpy(seq.code, b.code, b.size);
+        seq.expected[0] = (sub ? SBB : ADC) + 1;
+        seq.expected[b.next] = (right ? ROR : ROL) + 1;
+        seq.expected[b.move] = SETCC + 1;
+        initial.gpr[b.reg] = base + 512;
+        initial.gpr[b.index] = 29;
+        unsigned off = 512 + 29 * b.scale + b.disp;
+        uint64_t sign = UINT64_C(1) << (b.width - 1), mask = sign + (sign - 1);
+        uint64_t edges[] = {0, 1, sign/2, sign-1, sign, sign+1, mask-1, mask};
+        uint64_t edge = edges[b.edge], rhs = (uint64_t)b.imm & mask;
+        uint64_t lhs = (sub ? edge + rhs : edge - rhs) & mask;
+        memcpy(data + off, &lhs, bytes);
+        memcpy(want, data, PAGE);
+        for (unsigned in = 0; in < 2; ++in) {
+            initial.rflags = 0x202 | (in ? STATUS : 0);
+            uint64_t word = (sub ? edge - in : edge + in) & mask;
+            unsigned cf = right ? word & 1 : !!(word & sign);
+            uint64_t z = right ? word / 2 + cf * sign : (2 * word + cf) & mask;
+            unsigned of = !!((word ^ z) & sign);
+            memcpy(want + off, &z, bytes);
+            want[off + FLAG_SLOT] = status_condition(b.cc, word, sign, cf, of);
+            if (!check(0, &seq, data) || memcmp(arena, want, PAGE))
+                fail(tested, &seq, "rotated flags");
+            flags[i & 3] |= 1u << (4 * in + 2 * cf + of);
+            taken[i & 3][b.cc] += want[off + FLAG_SLOT];
+            ++tested;
+        }
+    }
+    for (unsigned pair = 0; pair < 4; ++pair) {
+        if (flags[pair] != 255) abort();
         for (unsigned cc = 0; cc < 16; ++cc)
             if (!taken[pair][cc] || taken[pair][cc] == tested / 64) abort();
     }
@@ -1640,7 +1692,10 @@ static void differential(unsigned count)
     if (limbs != 2 * LIMB_CASES) abort();
     unsigned top = top_byte_flags(base);
     if (top != 2 * TOP_BYTE_CASES) abort();
-    extended += updates + partial + updated + shifts + unary + aliases + byte_ops + limbs + top;
+    unsigned rotates = rotated_flags(base);
+    if (rotates != 2 * ROTATE_CASES) abort();
+    extended += updates + partial + updated + shifts + unary + aliases + byte_ops + limbs + top + rotates;
+    printf("rotate_sequences=%u\n", rotates);
     printf("top_byte_sequences=%u\n", top);
     printf("limb_sequences=%u\n", limbs);
     printf("byte_carry_sequences=%u\n", byte_ops);

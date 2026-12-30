@@ -11,6 +11,7 @@ enum { INDEXED_OPERANDS = 8 * 4 * 4 * 8 * 8 * 16, BRANCH_CASES = 2 * INDEXED_OPE
        SELECT_CASES = 3 * INDEXED_OPERANDS, UNARY_CASES = 4 * INDEXED_OPERANDS,
        ALIAS_CASES = 4 * INDEXED_OPERANDS, BYTE_CARRY_CASES = 4 * INDEXED_OPERANDS,
        LIMB_CASES = 4 * INDEXED_OPERANDS, TOP_BYTE_CASES = 4 * INDEXED_OPERANDS,
+       ROTATE_CASES = 4 * INDEXED_OPERANDS,
        SHIFT_BIT_CASES = 8 * 4 * 3 * 8 * 9 * 8 * 3 * 2,
        FLAG_SLOT = 1024, FALLTHROUGH = 0x13572468 };
 typedef struct {
@@ -155,6 +156,22 @@ static void encode_top_byte(IndexedCase *b, unsigned n)
     b->next = c.n;
     x_unary(&c, n & 2 ? X_DEC : X_INC, 8,
             xs(b->reg, b->index, b->scale, b->disp + (int)b->width / 8 - 1));
+    b->move = c.n;
+    x_set(&c, b->cc, xs(b->reg, b->index, b->scale, b->disp + FLAG_SLOT));
+    if (!x_link(&c)) abort();
+    b->size = c.n;
+}
+
+/* A one-bit rotate defines CF and OF but preserves the other status
+   flags from the preceding indexed arithmetic operation. */
+static void encode_rotate(IndexedCase *b, unsigned n)
+{
+    indexed_operands(b, n / 4);
+    XCode c = x_init(b->code, sizeof b->code, NULL, 0);
+    XRM slot = xs(b->reg, b->index, b->scale, b->disp);
+    x_imm(&c, n & 1 ? X_SBB : X_ADC, b->width, slot, b->imm);
+    b->next = c.n;
+    x_shift(&c, n & 2 ? X_ROR : X_ROL, b->width, slot, 1);
     b->move = c.n;
     x_set(&c, b->cc, xs(b->reg, b->index, b->scale, b->disp + FLAG_SLOT));
     if (!x_link(&c)) abort();
