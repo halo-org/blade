@@ -2366,6 +2366,133 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     assert.deepEqual([ready - beforePairs, pairEarly, pairLate, shortPairs], [3744, 256, 96, 50]);
     console.log(JSON.stringify({pair_returns: ready - beforePairs, pair_early: pairEarly,
         pair_after: pairLate, pair_short: shortPairs}));
+
+    // A comparison may feed an early return, or survive two loop writes
+    // before a fault. Check odd and even masks and both paths at 31.
+    const beforeGuards = ready;
+    let guardEarly = 0, guardLate = 0;
+    for (const [tag, op, take] of tails.slice(0, 6)) {
+        for (const loop of [false, true]) {
+            const name = 'guard-' + tag + (loop ? '-loop' : '-early');
+            const mask = loop ? 62 : 29;
+            exerciseTail(name, loop ? 119 : 91,
+                `(let v (u32 (${op} (at src 0) 31)))
+    ${loop ? '(for i 0 2 (set! (at dst i) (+ n (u32 i))))' : ''}
+    (when (== v 0) (return (${loop ? '%' : '/'} n (at src 1))))
+    (set! (at dst 0) v)
+    (return (+ v (^ v ${mask})))`, (word, n, d, dest) => {
+                    if (loop) wire(n, n + 1).copy(dest);
+                    if (take(word)) {
+                        wire(1).copy(dest);
+                        return 1 + (1 ^ mask);
+                    }
+                    if (d) return loop ? n % d : Math.floor(n / d);
+                    if (loop) ++guardLate; else ++guardEarly;
+                    return null;
+                });
+        }
+    }
+
+    // The first comparison lowers to eqz. Keep a second test when its
+    // input is an arbitrary word, even when both paths return a tiny sum.
+    for (const [tag, op, apply] of [
+        ['zero', '==', x => Number(!x)], ['nonzero', '!=', x => Number(!!x)],
+        ['sum', '+', x => x], ['difference', '-', x => x],
+    ]) {
+        exerciseTail('guard-' + tag, 91,
+            `(let v (u32 (${op} (at src 0) 0)))
+    (when (== v 0) (return (- (at src 1) n)))
+    (set! (at dst 1) v)
+    (return (+ v (^ v 25)))`, (word, n, d, dest) => {
+                const v = apply(word);
+                if (!v) return d - n;
+                wire(v).copy(dest, 4);
+                return v + (v ^ 25);
+            });
+    }
+    assert.deepEqual([ready - beforeGuards, guardEarly, guardLate], [3904, 96, 96]);
+    console.log(JSON.stringify({guard_returns: ready - beforeGuards, guard_early: guardEarly,
+        guard_late: guardLate}));
+
+    // The quotient is zero for every bounded dividend here. Its two
+    // intermediate words are dead, but a failed remainder must still
+    // precede a short second read. Full-width values can wrap to zero.
+    const beforeDead = ready;
+    let discardTraps = 0, discardShort = 0;
+    for (const [tag, expr, apply, limit] of [
+        ['remainder', '(% (at src 0) n)', (x, n) => n ? x % n : null, 67],
+        ['test', '(u32 (<= (at src 0) n))', (x, n) => Number(x <= n), 60],
+        ['shift', '(>> (at src 0) (& n 31))', (x, n) => x >>> n, 69],
+        ['word', '(^ (at src 0) n)', (x, n) => (x ^ n) >>> 0, 66],
+    ]) {
+        const {run, heap} = exerciseTail('discard-' + tag, limit,
+            `(let v ${expr})
+    (let ignored (at src 1))
+    (return (/ v (+ v 1)))`, (word, n) => {
+                const v = apply(word, n);
+                if (v !== null && v !== 0xffffffff) return 0;
+                ++discardTraps;
+                return null;
+            });
+        const p = heap.length - 4;
+        heap.writeUInt32LE(0xffffffff, p);
+        const before = Buffer.from(heap);
+        for (const n of [0, 1, 31, 0xffffffff]) {
+            const first = tag === 'remainder' && !n;
+            assert.throws(() => run(p, n, 7), first ? /remainder by zero/ : /out of bounds/);
+            assert.deepEqual(heap, before);
+            ++discardShort;
+        }
+    }
+    assert.deepEqual([ready - beforeDead, discardTraps, discardShort], [936, 88, 16]);
+    console.log(JSON.stringify({discard_returns: ready - beforeDead,
+        discard_traps: discardTraps, discard_short: discardShort}));
+
+    // The explicit linear-memory trap has no x86 intrinsic. Exercise the
+    // complementary guard directly on ARM and V8, including a double eqz.
+    let inversePassed = 0, inverseFailed = 0;
+    for (const [tag, op, take] of [...tails.slice(0, 6), ['zero', '==', x => !x]]) {
+        const name = 'inverse-' + tag, file = join(dir, name + '.blade');
+        const zero = tag === 'zero';
+        writeFileSync(file, `(module Inverse
+  (export run)
+  (import)
+  (linear-memory)
+  (fn run ((p u32) (n u32) (out u32)) u32
+    (uses)
+    (bounds (stack 256) (steps 8192))
+    (let v (u32 (${op} (load32 p 0) ${zero ? 0 : 'n'})))
+    (when (== v 0) (trap))
+    (store32 out 0 41)
+    (return (+ v (^ v 60)))))`);
+        const {host, bytes, run, memory} = portable(file, name, false, true);
+        execFileSync(validator, [join(dir, name + '.wasm')]);
+        assert(bytes <= (zero ? 69 : 72), name + ': redundant zero test');
+        const heap = Buffer.from(memory.buffer);
+        for (const word of edges) {
+            const input = wire(7, 31, 19, 4, 19, 4, word);
+            heap.fill(0xa5);
+            heap.writeUInt32LE(word, 7);
+            const after = Buffer.from(heap);
+            if (take(word)) {
+                compare(host, input, wire(62, 41));
+                assert.equal(run(7, 31, 19), 62);
+                wire(41).copy(after, 19);
+                ++inversePassed;
+            } else {
+                compare(host, input, Buffer.alloc(0), 65);
+                assert.throws(() => run(7, 31, 19), /unreachable/);
+                ++inverseFailed;
+            }
+            assert.deepEqual(heap, after);
+            const shortOut = heap.length - 3;
+            assert.throws(() => run(7, 31, shortOut), take(word) ? /out of bounds/ : /unreachable/);
+            assert.deepEqual(heap, after);
+        }
+    }
+    assert.deepEqual([inversePassed, inverseFailed], [25, 31]);
+    console.log(JSON.stringify({inverse_returns: inversePassed, inverse_traps: inverseFailed,
+        inverse_short: inversePassed + inverseFailed}));
 }
 
 // Use checked slices to force the same out-of-range access on all three
