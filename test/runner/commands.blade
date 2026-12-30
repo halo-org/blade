@@ -317,7 +317,6 @@
       "@/guide")
     (verify-both s "@/guide" 0)
     (quiet s "@/guide" 0)
-    (need (has doc "`1 2 10`") "README word count")
     (return (+ blocks programs files (guide-commands s shell))))
 
   (fn covered ((remaining (ref Cursor)) (cmd (slice u8))) unit
@@ -339,6 +338,7 @@
     (build-image s (join "build/" build) "@/blade-mutate")
     (verify-both s "@/blade-mutate" 0)
     (execute s (args "@/blade-mutate" meter) 0)
+    (require s (has s.output "(test-killed (mutation 3 ") "extra tick not caught")
     (require s (has s.output "(summary (mutants 9) (survived 0))") "meter mutations")
     (fixtures s "test/mutation/external.sources")
     (let before (read-file s "@/ext-rate.blade"))
@@ -368,6 +368,19 @@
     (stderr-has s "usage: blade-mutate COMPILER SOURCE TEST")
     (return 14))
 
+  (fn board-input ((post bool) (end (slice u8))) (slice u8)
+    (uses linux (read end))
+    (bounds (stack 16384) (heap 4194304) (steps 144115188075855872))
+
+    (let host (join end (join "Host: demo" end)))
+    (let get (join "GET /status HTTP/1.1" (join host end)))
+    (when (not post) (return get))
+    (let header (join "POST /status HTTP/1.1" host))
+    (let kind (join "Content-Type: application/json" end))
+    (let size (join "Content-Length: 16" (join end end)))
+    (let body (join "{\"message\":\"ok\"}" get))
+    (return (join (join header kind) (join size body))))
+
   (fn guide-commands ((s (ref Launch)) (shell (slice u8))) u64
     (uses linux (write s) (read shell))
     (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
@@ -388,6 +401,14 @@
       (let run (if (starts cmd "blade ") (join "build/" staged) staged))
       (cond
         (on (== (len expected) 0) (quiet s run 0))
+        (on (starts expected "^")
+          (body
+            (let (mut failure) (Cursor (rest expected 1)))
+            (let status (decimal (next-item (ref failure))))
+            (execute s run status)
+            (stderr-has s failure.data)
+            (when (starts cmd "blade audit --strict ")
+              (stderr-has s "(disjoint out message)"))))
         (on (starts expected "!")
           (body
             (execute s run 1)
@@ -397,35 +418,47 @@
         (body
           (execute s run 0)
           (require s (has s.output expected) expected)))
+      (when (starts cmd "blade audit --status --nonfunc examples/meter/")
+        (require s (has s.output "ensures [proved] (unchanged meter)") "meter read")
+        (require s
+          (has s.output "ensures [unproved] (== result (< (value (old meter)) 100))")
+          "meter update proof status"))
+      (when (starts cmd "blade audit --status --nonfunc --std=LinuxHost ")
+        (require s
+          (has s.output "ensures [proved] (implies result (!= (len message) 0))")
+          "nonempty status")
+        (require s
+          (has s.output (join expected "\n  invariant [proved] (<= i n)"))
+          "status loop"))
       (when (starts cmd "blade mutate --index ")
         (write-file s "@/guide-mutant.blade" s.output))
       (set! n (+ n 1)))
 
-    (need (>= n 42) "missing README commands")
-    (covered todo
-      "printf 'GET /status HTTP/1.1\\r\\nHost: demo\\r\\n\\r\\n' | build/status")
-    (let crlf (hex-bytes "0d0a"))
-    (let request
-      (join "GET /status HTTP/1.1" (join crlf (join "Host: demo" (join crlf crlf)))))
-    (feed s "@/guide-status" request 0)
-    (require s
-      (and
-        (starts s.output "HTTP/1.1 404 Not Found")
-        (finishes s.output "Not Found")
-        (== (len s.errors) 0)) "empty status board")
-    (let wc "blade build --nonfunc --std=LinuxHost")
-    (covered todo (args wc "examples/wc.blade -o build/wc"))
-    (covered todo "blade verify build/wc")
-    (covered todo "printf 'red green\\n' | build/wc")
-    (covered todo "printf 'red\\rgreen\\n' | build/wc")
-    (build-image s (args (join "build/" wc) "examples/wc.blade") "@/guide-wc")
-    (verify-both s "@/guide-wc" 0)
-    (let input (join "red" (join (hex-bytes "0d") "green\n")))
-    (compare-fed s "@/guide-wc" 0 "red green\n" "1 2 10\n")
-    (compare-fed s "@/guide-wc" 0 input "1 2 10\n")
-    (build-image s (args (join "build/" wc) "@/guide-mutant.blade") "@/guide-mutant")
-    (compare-fed s "@/guide-mutant" 0 "red green\n" "1 2 10\n")
-    (compare-fed s "@/guide-mutant" 0 input "1 1 10\n")
+    (need (>= n 48) "missing README commands")
+    (for batch 0 2
+      (let post (== batch 1))
+      (let text (board-input post "\\r\\n"))
+      (covered todo (join "printf '" (join text "' | build/status")))
+      (feed s "@/guide-status" (board-input post (hex-bytes "0d0a")) 0)
+      (require s (== (len s.errors) 0) "status board diagnostics")
+      (if post
+        (body
+          (let ok "HTTP/1.1 200 OK")
+          (let json "{\"message\":\"ok\",\"stale\":false}")
+          (require s
+            (and
+              (starts s.output ok)
+              (has s.output (join json ok))
+              (finishes s.output json)) "posted status not returned"))
+        (require s
+          (and
+            (starts s.output "HTTP/1.1 404 Not Found")
+            (finishes s.output "Not Found")) "empty status board")))
+
+    (build-image s "build/blade build @/guide-mutant.blade examples/meter/main.blade"
+      "@/guide-mutant")
+    (verify-both s "@/guide-mutant" 0)
+    (quiet s "@/guide-mutant" 255)
     (let bits "blade build --nonfunc --std test/property/model.blade")
     (covered todo (args bits "-o build/bits"))
     (covered todo "build/bits --seed 2")
@@ -445,22 +478,21 @@
       "@/guide-probe")
     (fresh s (path s "@/guide.btv"))
     (quiet s "@/guide-probe" 0)
-    (let trace "blade trace --std=LinuxHost examples/wc.blade")
-    (covered todo (args trace "-o build/wc-trace"))
+    (let trace "blade trace examples/meter/meter.blade examples/meter/main.blade")
+    (covered todo (args trace "-o build/meter-trace"))
     (build-image s (join "build/" trace) "@/guide-trace")
     (let session "blade session examples/meter/meter.blade examples/meter/main.blade")
     (covered todo
-      (args "printf '(build)\\n(build)\\n(quit)\\n' |"
-        (args session "-o build/counter")))
+      (args "printf '(build)\\n(build)\\n(quit)\\n' |" (args session "-o build/meter")))
     (let meter (join "build/" session))
     (compare-fed s
-      (args meter "-o @/guide-counter") 0 "(build)\n(build)\n(quit)\n"
+      (args meter "-o @/guide-meter") 0 "(build)\n(build)\n(quit)\n"
       "(ok rebuilt)\n(ok unchanged)\n")
-    (verify-both s "@/guide-counter" 0)
-    (quiet s "@/guide-counter" 0)
+    (verify-both s "@/guide-meter" 0)
+    (quiet s "@/guide-meter" 0)
     (let mutations (project-mutations s todo))
     (need (same pending.data "\n") pending.data)
-    (return (+ n 14 mutations)))
+    (return (+ n 11 mutations)))
 
   (const graph-inputs (slice u8) "@/root @/inc @/twice @/seed")
 
