@@ -1347,6 +1347,36 @@ def load_windows(tmp, sources, compiler, mode):
         del image[n:]
         image[:64] = original[:64]
 
+    # The entry is the first byte in the second RX page. A data page
+    # immediately precedes the first RX page. Leave room in the file for
+    # a page-congruent but misaligned alternative executable offset.
+    cross_ph = max(8192+64, ph)
+    image.extend(bytes(cross_ph+112-n))
+    struct.pack_into('<Q', image, 32, cross_ph)
+    struct.pack_into('<H', image, 56, 2)
+    cuts = (1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 23, 31, 32, 33, 47, 63)
+    for cut, shift, (rx, data) in product(cuts, (13, 21, 32), permutations((cross_ph, cross_ph+56))):
+        align = 1 << shift
+        bias = (1 << 47) - align
+        off = 4096-cut
+        start = bias+off
+        struct.pack_into('<Q', image, 24, bias+4096)
+        struct.pack_into('<II6Q', image, rx, 1, 5, off, start, start, 64, 64, align)
+        struct.pack_into('<II6Q', image, data, 1, 6, 0, bias-4096, bias-4096, 1, 4096, 4096)
+        refuse(native)
+        for key, width, value in ((24, 8, start-1), (24, 8, start+64),
+                                  (data+16, 8, bias), (data+16, 8, bias+4096),
+                                  (data+40, 8, 4097), (data+48, 8, 8192), (data+4, 4, 5),
+                                  (rx+8, 8, off+4096), (rx+40, 8, 63), (rx+40, 8, 65),
+                                  (rx+4, 4, 6), (rx+48, 8, 2*align), (rx+48, 8, align+4096)):
+            field = slice(key, key+width)
+            saved = image[field]
+            image[field] = value.to_bytes(width, 'little')
+            refuse(elf)
+            image[field] = saved
+    del image[n:]
+    image[:64] = original[:64]
+
     # Preserve the sum of the two signed displacements, moving the call
     # and jump targets in opposite directions by up to one stub length.
     call, = struct.unpack_from('<i', image, 128)
@@ -1458,7 +1488,7 @@ def independent_controls(tmp):
             checks.append((result, per_layout))
         windows = list(product(subjects, profiles + [('blade_rel', '--internal-release')]))
         per_window = 120*4 + 11*12*4 + 56*2*7 + 57*2*11 + 64*2*9 + 12*6*13 + 16*6*12
-        per_window += 2*64*12 + 2*64*10 + 28*2 + 65 + 12*31
+        per_window += 2*64*12 + 2*64*10 + 16*3*2*14 + 28*2 + 65 + 12*31
         for i, (sources, (compiler, mode)) in enumerate(windows):
             directory = tmp/f'windows-{i}'
             directory.mkdir()
@@ -1601,7 +1631,7 @@ def integrity(tmp, seed_rejections):
     total, changed = independent_controls(tmp)
     attempts += total
     rejected += changed
-    assert attempts == rejected and rejected >= 320000
+    assert attempts == rejected and rejected >= 355000
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 
 

@@ -1698,6 +1698,66 @@ static void mixed_pages(const char *path) {
     control(NULL);
 }
 
+/* A small RX range straddles a page boundary. The preceding data
+   mapping ends at the first page, not the first executable byte.
+   Page congruence alone does not imply the larger load alignment. */
+static unsigned crossing_rejected;
+static void crossing_loads(const char *path) {
+    static const unsigned cuts[] = {1,2,3,4,7,8,9,15,16,17,23,31,32,33,47,63};
+    static const unsigned powers[] = {13,21,32};
+    size_t n = image.length, ph = (n+7)&~(size_t)7;
+    if (ph < 8256) ph = 8256;
+    size_t length = ph+112;
+    uint8_t original[64];
+    check(length <= MAX_FILE,path);
+    memcpy(original,file,sizeof original);
+    memset(file+n,0,length-n);
+    put_field(32,ph,8);
+    put_field(56,2,2);
+    unsigned before = crossing_rejected;
+    for (unsigned swap = 0; swap < 2; ++swap)
+    for (unsigned i = 0; i < sizeof cuts/sizeof *cuts; ++i)
+    for (unsigned j = 0; j < sizeof powers/sizeof *powers; ++j) {
+        size_t rx = ph+56*swap, data = ph+56*(1-swap), off = 4096-cuts[i];
+        uint64_t align = UINT64_C(1)<<powers[j], bias = (UINT64_C(1)<<47)-align;
+        uint64_t start = bias+off, entry = bias+4096;
+        load_header(rx,off,off+64,bias);
+        put_field(rx+48,align,8);
+        load_header(data,0,1,bias-4096);
+        put_field(data+4,6,4);
+        put_field(data+40,4096,8);
+        put_field(data+48,4096,8);
+        put_field(24,entry,8);
+        Native out;
+        check(parse(&image,file,length) && image.count == 1,path);
+        const Segment *s = segment(&image,entry);
+        check(s && s->va == start && s->off == off && s->size == 64,path);
+        check(segment(&image,entry-1) == s && segment(&image,start+63) == s,path);
+        check(!segment(&image,start-1) && !segment(&image,start+64),path);
+        check(!audit_native(&image,&out) && !out.pc,path);
+        ++crossing_rejected;
+        struct { size_t field; unsigned width; uint64_t value; } edits[] = {
+            {24,8,start-1},{24,8,start+64},
+            {data+16,8,bias},{data+16,8,entry},{data+40,8,4097},
+            {data+48,8,8192},{data+4,4,5},
+            {rx+8,8,off+4096},{rx+40,8,63},{rx+40,8,65},{rx+4,4,6},
+            {rx+48,8,2*align},{rx+48,8,align+4096}
+        };
+        for (unsigned k = 0; k < sizeof edits/sizeof *edits; ++k) {
+            uint64_t saved = le(file+edits[k].field,edits[k].width);
+            put_field(edits[k].field,edits[k].value,edits[k].width);
+            check(!parse(&image,file,length),path);
+            put_field(edits[k].field,saved,edits[k].width);
+            ++crossing_rejected;
+        }
+    }
+    check(crossing_rejected-before == 2*16*3*14,path);
+    rejected += crossing_rejected-before;
+    memcpy(file,original,sizeof original);
+    check(parse(&image,file,n),path);
+    control(NULL);
+}
+
 int main(int argc, char **argv) {
     check(argc >= 44,"expected directory or -, compilers, examples, CT cases and benchmarks");
     if (strcmp(argv[1],"-")) directory = argv[1];
@@ -1727,6 +1787,7 @@ int main(int argc, char **argv) {
         entry_islands(argv[i]);
         full_table(argv[i]);
         mixed_pages(argv[i]);
+        crossing_loads(argv[i]);
         profile_contracts(argv[i],table,&out,i <= 3);
         if (i == 2) compiler(table);
         if (i == 4) compact(table,out.peak);
@@ -1764,7 +1825,9 @@ int main(int argc, char **argv) {
     check(island_rejected == 9*6*12*images,"entry island coverage");
     check(full_rejected == 12*MAX_PH*images,"full RX table coverage");
     check(mixed_rejected == 20*MAX_PH*images,"mixed page coverage");
-    check(rejected >= 570000,"native rejection total");
+    check(crossing_rejected == 2*16*3*14*images,"straddling load coverage");
+    printf("crossing_load_rejected=%u\n",crossing_rejected);
+    check(rejected >= 700000,"native rejection total");
     printf("mixed_page_rejected=%u%c",mixed_rejected,10);
     printf("full_table_rejected=%u%c",full_rejected,10);
     printf("island_rejected=%u%c",island_rejected,10);
