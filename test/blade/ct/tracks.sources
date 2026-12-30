@@ -1,0 +1,68 @@
+::ct_verify_mux.blade
+(module TrackMux
+  (export Fare gap)
+  (import Ct)
+
+  (struct Fare (open-record)
+    (cost u64))
+
+  (fn gap ((a u64) (b u64)) u64
+    (ct)
+    (bounds (stack 256) (steps 512))
+
+    (return (- (ct_max_u64 a b) (ct_min_u64 a b)))))
+::ct_verify_tracks.blade
+(module TrackCarrier
+  (export route)
+  (import TrackMux LabelGate Ct)
+
+  (fn extract ((data (slice u8)) (fares (slice Fare))) u64
+    (ct)
+    (uses (read data fares))
+    (bounds (stack 4096) (steps 1000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64) (!= (len fares) 16)) (return 0))
+    (let mid (>> n 1))
+    (return (u64 (at data mid))))
+
+  (fn route ((data (slice u8)) (rows (slice Fare))) u64
+    (ct)
+    (uses (read data rows))
+    (bounds (stack 8192) (steps 2500000))
+
+    (let width (len data))
+    (when (or (== width 0) (!= (len rows) 21)) (return 0))
+    (let fares (window rows 2 16))
+    (let raw (+ (extract data fares) (* 61 (u64 (at data (/ width 6))))))
+    (let value raw)
+    (return (consume value width data))))
+::ct_verify_feed.blade
+(module LabelFeed
+  (export feed)
+  (import TrackCarrier TrackMux Ct)
+
+  (fn feed ((data (slice u8))) u64
+    (uses (read data))
+    (bounds (stack 32768) (steps 4000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64)) (return 1))
+    (let (mut book) (type (array Fare 32)))
+    (let base (+ 4 (& n 7)))
+    (let (mut red) (type u64 0))
+    (let (mut blue) (type u64 0))
+    (for i 0 8
+      (let x (u64 (at data (% (+ (* i 7) (/ n 4)) n))))
+      (let a (+ 1 (& (+ x (* i 11) (* n 5)) 63)))
+      (let b (+ 1 (& (+ (* x 3) (* i 23) (* n 7)) 63)))
+      (let toll (+ 3 (% (+ (* i 9) n) 17)))
+      (let to-red (+ a (ct_min_u64 red (+ blue toll))))
+      (let to-blue (+ b (ct_min_u64 blue (+ red toll))))
+      (set! (at book (+ base i)) (Fare to-red))
+      (set! (at book (+ base i 8)) (Fare to-blue))
+      (set! red to-red)
+      (set! blue to-blue))
+
+    (let outer (window book 2 30))
+    (return (route data (window outer (- base 4) 21)))))
