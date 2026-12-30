@@ -3326,6 +3326,55 @@ static void check_circular_premises(void) {
            valid,models,negatives-before);
 }
 
+/* A choice starts one of two independent paths. Each implication
+   advances by two atoms, so the last pair must contain a true literal.
+   Test whether a third literal can excuse any one of these steps. */
+static void check_optional_edges(void) {
+    enum { atoms=16, rows=atoms-1 };
+    size_t before=negatives, valid=0, models=0;
+    for (uint32_t flipped=0; flipped<POS(atoms); ++flipped) {
+        uint32_t ends=POS(atoms-2)|POS(atoms-1);
+        Goal g={.atoms=atoms,.hyps=rows,.goal={ends&~flipped,ends&flipped}};
+        g.hyp[0]=(Clause){3&~flipped,3&flipped};
+        for (unsigned i=0; i<atoms; ++i) g.atom[i].op=PROP;
+        for (unsigned i=0; i<atoms-2; ++i) {
+            uint32_t from=POS(i), to=POS(i+2);
+            g.hyp[i+1]=(Clause){(from&flipped)|(to&~flipped),(from&~flipped)|(to&flipped)};
+        }
+        uint8_t p[2*rows+5];
+        for (unsigned i=0; i<rows; ++i) {
+            p[2*i]=HYP;
+            p[2*i+1]=rows-1-i;
+        }
+        uint8_t prove[]={RUP,rows,2,(atoms-2) | (flipped&POS(atoms-2) ? NEG : 0),
+                                    (atoms-1) | (flipped&POS(atoms-1) ? NEG : 0)};
+        memcpy(p+2*rows,prove,sizeof prove);
+        CHECK(VERIFY(g,p)==rows+1);
+        ++valid;
+        for (unsigned i=0; i<atoms-2; ++i) {
+            /* Follow just one path through the source of the edited edge.
+               Choose the extra literal's sign to satisfy the new clause. */
+            uint32_t witness=flipped;
+            for (unsigned j=i%2; j<=i; j+=2) witness^=POS(j);
+            Clause old=g.hyp[i+1];
+            CHECK(!holds(old,witness) && !holds(g.goal,witness));
+            for (unsigned j=0; j<atoms; ++j) {
+                if (j==i || j==i+2) continue;
+                uint32_t extra=POS(j);
+                g.hyp[i+1]=(Clause){old.pos|(extra&witness),old.neg|(extra&~witness)};
+                for (unsigned row=0; row<rows; ++row) CHECK(holds(g.hyp[row],witness));
+                REJECT(g,p);
+                ++models;
+            }
+            g.hyp[i+1]=old;
+        }
+        CHECK(VERIFY(g,p)==rows+1);
+    }
+    CHECK(valid==65536 && models==14*14*valid && negatives-before==models);
+    printf("optional_paths=%zu optional_models=%zu optional_rejected=%zu%c",
+           valid,models,negatives-before,10);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -3421,7 +3470,8 @@ int main(int argc, char **argv) {
     check_merge_exits();
     check_predicate_transport();
     check_circular_premises();
-    CHECK(negatives>=100000000);
+    check_optional_edges();
+    CHECK(negatives>=112000000);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
