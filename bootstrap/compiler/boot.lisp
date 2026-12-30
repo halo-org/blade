@@ -1892,13 +1892,19 @@
       (cons (car args) (sources (cdr args)))))))
 (define files (sources (command 1)))
 (if output nil (begin (set! output (car files)) (set! files (cdr files))))
-; Let read-s1 use the free heap before allocating per-module declaration
-; indexes. Keep file order, discarding each source bytevector immediately.
-(define prepare (lambda (ms) (each prepare-module ms) ms))
+; read-s1 reserves 48 bytes per input byte. Read from the end so the
+; large backend modules see a mostly empty heap. Drop ghost clauses
+; before reading the next file, but keep the original list order for
+; registration, type resolution and code generation.
 (define read-modules (lambda (xs)
-  (if (null? xs) nil
-    (cons (prepare (read-s1 (read-file (car xs)))) (read-modules (cdr xs))))))
-(each (lambda (ms) (each register-module ms)) (read-modules files))
+  (if (pair? xs)
+    (begin
+      (read-modules (cdr xs))
+      (set-car! xs (read-s1 (read-file (car xs))))
+      (each prepare-module (car xs))) nil)))
+(read-modules files)
+(each (lambda (ms) (each register-module ms)) files)
+(set! files nil)
 (define finish-type (lambda (t)
   (if (= (car t) 'enum) (layout-enum t)
     (begin (arrange t (third t)) (finish-layout t (assq t inferred))))))
