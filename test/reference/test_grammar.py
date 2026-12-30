@@ -1270,6 +1270,44 @@ def comptime_forms():
             yield from marked_forms(site, leaves)
 
 
+def negation_forms():
+    # NOT takes one expression. A second predicate can continue the
+    # enclosing conjunction, invariant or proof, but not the negation.
+    sites = tuple(function(site) for site in (
+        '(if FOCUS yes no)', '(cond (on FOCUS yes) no)', '(when FOCUS (go)) n',
+        '(while FOCUS (step)) n', '(while active (invariant ok FOCUS) (step)) n',
+        '(for i 0 n (invariant FOCUS ready) (use i)) n',
+        '(and ok FOCUS done)', '(or FOCUS more)', '(assert FOCUS) n',
+        '(return (if done FOCUS true))', '(let paused FOCUS) paused',
+        '(fn test (v) (not FOCUS)) n'))
+    sites += (function(slots='(spec (requires FOCUS ok) (ensures ready))'),
+              function(slots='(spec (ensures ok FOCUS))'),
+              function(slots='(proof (by exclude FOCUS n) (show done))'),
+              module('(struct Flag (inv FOCUS ready) (bit bool))'))
+    for pred in nested_forms('(blocked n)', ('(or closed FOCUS)', '(not FOCUS)')):
+        leaves = (f'(not {pred}~)', f'(not (== {pred} false)~)',
+                  f'(not (if done false {pred})~)', f'(not (and ok {pred} ready)~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
+def shift_forms():
+    # Unlike AND and OR, shifts cannot consume a third operand. Vary
+    # the subtree on each side and resume at an outer operand or close.
+    sites = tuple(function(site) for site in (
+        '(+ FOCUS 1 n)', '(* n FOCUS)', '(& n FOCUS mask)', '(| FOCUS 3)',
+        '(^ n 1 FOCUS)', '(- n FOCUS)', '(>> FOCUS n)', '(<< n FOCUS)',
+        '(at data FOCUS code)', '(set! (at data n code) FOCUS) n',
+        '(for i FOCUS n (use i)) n', '(return FOCUS)',
+        '(let bits FOCUS) (consume bits)', '(if valid n FOCUS)',
+        '(combine n FOCUS other)', '(match v (case Bit FOCUS) (case _ n))'))
+    for value in nested_forms('(packed n)', ('(& FOCUS mask)', '(| tag FOCUS)')):
+        leaves = (f'(<< {value} width~)', f'(>> {value} (- bits width)~)',
+                  f'(<< word (& {value} 31)~)', f'(>> word (% {value} 64)~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1286,7 +1324,8 @@ def recovery_boundaries(cli, grammars):
                                      update_forms(), initializer_forms(), assertion_forms(),
                                      conditional_forms(), show_forms(),
                                      length_forms(), return_forms(),
-                                     snapshot_forms(), comptime_forms()):
+                                     snapshot_forms(), comptime_forms(),
+                                     negation_forms(), shift_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1341,7 +1380,7 @@ def recovery_boundaries(cli, grammars):
                         + 384 + 320 + 352 + 448 + 432 + 432 + 384 + 384 + 512 + 384
                         + 384 + 256 + 320 + 256 + 256 + 384 + 256 + 256 + 384
                         + 256 + 384 + 256 + 320 + 640 + 512 + 512
-                        + 512 + 560 + 512 + 512 + 512 + 512)
+                        + 512 + 560 + 512 + 512 + 512 + 512 + 512 + 512)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
