@@ -2804,6 +2804,63 @@ static bool reply_epoch(Journal *j, unsigned epoch, const unsigned *submit,
     return j->ack <= j->end;
 }
 
+/* Reboot with some writes still in flight. Poll the last disk before
+   overwriting any discarded suffix: repair clears both the pending I/O
+   and any unreported completion. Only this poll tells the client about
+   the repaired prefix. A second crash tests the new snapshots alone. */
+static bool reboot_epoch(Journal *j, unsigned epoch, const unsigned *submit,
+                         const unsigned *finish, const unsigned *repair,
+                         unsigned drops, unsigned modes, unsigned race, bool bug)
+{
+    static const unsigned faults[] = {0, DROP, IO_ERROR, IO_ERROR|DROP};
+    static const enum Outcome results[] = {SYNCED, DROPPED, IO_FAILED, IO_FAILED};
+    unsigned disk[3], order[3], mode[3], cutoff[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        disk[i] = SYNC_A + submit[(i+epoch)%3];
+        order[i] = finish[(i+epoch)%3];
+        mode[i] = ((modes >> (2*i)) + epoch) % 4;
+    }
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        unsigned base = j->end, tag = ((epoch+1) << 24) + 2*pass;
+        unsigned saved[3] = {0}, heard[3] = {0};
+        j->tail[++j->end] = tag+1;
+        record(j, WRITER, 1, 0, tag+1, APPEND);
+        j->ack = base;
+        for (unsigned i = 0; i < 3; ++i) {
+            unsigned k = pass ? repair[(i+epoch)%3] : i;
+            cutoff[k] = j->end-base;
+            record(j, disk[k], 1, 0, 0, SYNC_START);
+            if (i == (pass ? 2-race : race)) {
+                j->tail[++j->end] = tag+2;
+                record(j, WRITER, 1, 0, tag+2, APPEND);
+            }
+        }
+        /* The second pass fails the last two submissions to finish.
+           Retry them in reverse order, so only the first retry can be
+           one tick short of its deadline. */
+        for (unsigned i = 0; i < (pass ? 5u : 3u); ++i) {
+            unsigned k = order[i < 3 ? i : 5-i];
+            unsigned outcome = mode[k];
+            if (pass) outcome = i == 1 || i == 2 ? 2 : (drops >> k)&1;
+            bool early = i == 3 && mode[k] == 3;
+            if (!early && outcome < 2) saved[k] = cutoff[k];
+            if (!early && !outcome) heard[k] = bug && i >= 3 ? 2 : cutoff[k];
+            j->durable = base + votes(saved);
+            j->ack = base + votes(heard);
+            record(j, disk[k], i == 3 && !early ? 2 : 1, faults[outcome], 0,
+                   early ? BACKOFF : results[outcome]);
+        }
+        j->end = j->durable;
+        record(j, REBOOT, 1, 0, 0, RECOVER);
+        if (!pass) {
+            CHECK(j->ack <= j->end);
+            j->ack = j->end;
+            record(j, disk[order[2]], 1, IO_ERROR|DROP, 0, IDLE);
+        }
+    }
+    return j->ack <= j->end;
+}
+
 typedef bool (*Rotation)(Journal *, unsigned, const unsigned *, const unsigned *,
                          const unsigned *, unsigned, unsigned, unsigned, bool);
 
@@ -2874,6 +2931,14 @@ static void reply_retries(void)
     rotations(reply_epoch, stops, "reply_retries", 104993784);
     CHECK(stops[0] == 601392 && stops[1] == 111360);
     CHECK(stops[2] == 85992 && stops[3] == 85992);
+}
+
+static void reboot_retries(void)
+{
+    unsigned stops[4] = {0};
+    rotations(reboot_epoch, stops, "reboot_retries", 100741536);
+    CHECK(stops[0] == 504756 && stops[1] == 202752);
+    CHECK(stops[2] == 105696 && stops[3] == 71532);
 }
 
 /* Certificates and cache outcomes after source reads 0 and 2. */
@@ -3142,6 +3207,7 @@ int main(void)
     TEST(writer_retries());
     TEST(batch_retries());
     TEST(reply_retries());
+    TEST(reboot_retries());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
