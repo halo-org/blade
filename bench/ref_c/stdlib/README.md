@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 3,601 workloads in both Blade Dev and Release,
+The first command checks 3,697 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -277,6 +277,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [sortcuts](sortcuts.blade) | Independently sortable blocks of each prefix |
 | [ranktrios](ranktrios.blade) | Frequencies of all six relative orders of three cards |
 | [drawring](drawring.blade) | Shortest rotations to draw ranks in order |
+| [bubblework](bubblework.blade) | Adjacent swaps on each pass of bubble sort |
+| [stackdeal](stackdeal.blade) | Output order after one pass through a decreasing stack |
+| [cardmex](cardmex.blade) | Sums of the smallest missing rank by window length |
+| [rankleaps](rankleaps.blade) | Shortest paths to rank zero with jumps set by the current card |
+| [tradegain](tradegain.blade) | Most inversions removed by one exchange from each position |
+| [deckends](deckends.blade) | Fewest moves to either end needed to sort each set of low ranks |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1478,6 +1484,48 @@ C walks a circular list in both directions. Blade counts surviving cards
 before the target in the original order and tracks the front by index.
 Both record twice each distance plus one for a backward rotation, then
 the sum of the distances.
+
+The bubble sort rows record the swap count for each left-to-right pass
+and the total. C swaps adjacent cards. Blade counts how many larger
+cards precede each card. A card moves left once per pass until all those
+larger cards have passed it. A histogram gives the number still moving
+on each pass, including zero for the last pass.
+
+The stack rows pop all smaller cards before pushing the next card.
+Blade maintains the stack and empties it after the last card. C splits
+at the largest rank, which empties the stack on arrival and comes out
+last. It processes the left and right parts recursively. Both record the
+output order and the number of ranks in their sorted positions.
+
+The missing rank rows find the smallest nonnegative rank absent from
+each contiguous window. C tracks the first missing rank as each window
+grows. Blade counts windows covering all ranks from zero through each
+successive rank. A window missing rank three but containing zero, one
+and two contributes once for each of those three ranks. Both record
+the sum for each window length and the overall sum.
+
+A leap moves left or right by the rank at the current position without
+leaving the deck. C searches from each starting position in breadth-first
+order. Blade works backward from rank zero, finding all positions one
+leap from the previous distance level. Both record the minimum leap
+counts and the number of positions that can reach zero. The deck size
+marks an unreachable goal.
+
+The trade rows try one exchange with a card to the right. C counts
+inversions by insertion sort after each exchange. Swapping an inverted
+pair removes one inversion plus two for every intervening card ranked
+between the pair. Blade counts those cards. For each left position both
+record the greatest reduction and the first partner that achieves it,
+using the position itself if no exchange helps. Both also record the
+least number of inversions left after at most one exchange.
+
+The end moves rows restrict the deck to ranks zero through each possible
+upper rank. A move takes a card to the front or back. Untouched cards
+must form an increasing sequence of consecutive ranks in the original
+deck. C tries each first untouched rank and scans for successive ranks.
+Blade finds the longest increasing run of positions in rank order. Both
+record the minimum number of moves to sort each restricted deck and
+the sum of these counts.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

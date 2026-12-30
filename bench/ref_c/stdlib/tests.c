@@ -186,6 +186,12 @@
 #include "sortcuts.h"
 #include "ranktrios.h"
 #include "drawring.h"
+#include "bubblework.h"
+#include "stackdeal.h"
+#include "cardmex.h"
+#include "rankleaps.h"
+#include "tradegain.h"
+#include "deckends.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -2330,6 +2336,60 @@ static void drawring_cases(void) {
           "rotate eleven steps across eight removals");
 }
 
+static void bubblework_cases(void) {
+    check(bubblework_sample(1, 4, 1, 3) == UINT64_C(0x08a97b0004e7feab),
+          "singleton pass");
+    check(bubblework_sample(1, 0, 6, 5) == UINT64_C(0x76548964f90b28aa),
+          "last rank crosses four larger cards");
+    check(bubblework_sample(1, 63, 32, 1) == UINT64_C(0xec3c52280fafa953),
+          "already sorted deck");
+}
+
+static void stackdeal_cases(void) {
+    check(stackdeal_sample(1, 9, 1, 1) == UINT64_C(0x08a97a0004e7fcf8),
+          "single pop");
+    check(stackdeal_sample(1, 4, 6, 5) == UINT64_C(0xe9dfaa628e268434),
+          "only the maximum lands in place");
+    check(stackdeal_sample(1, 2, 6, 5) == UINT64_C(0x2bb2996fdbb67c34),
+          "multiple stack releases");
+}
+
+static void cardmex_cases(void) {
+    check(cardmex_sample(1, 1, 1, 8) == UINT64_C(0x08a6160004e51d35),
+          "zero alone");
+    check(cardmex_sample(1, 0, 6, 5) == UINT64_C(0x212f305949d964d8),
+          "one at the opposite end from zero");
+    check(cardmex_sample(1, 4, 6, 5) == UINT64_C(0x23a2baf6b9c885f0),
+          "contiguous low ranks");
+}
+
+static void rankleaps_cases(void) {
+    check(rankleaps_sample(1, 17, 1, 1) == UINT64_C(0x08a97a0004e7fcf8),
+          "zero moves from the goal");
+    check(rankleaps_sample(1, 1, 6, 5) == UINT64_C(0x7dcccad2462628b1),
+          "all cards can reach zero");
+    check(rankleaps_sample(1, 3, 6, 5) == UINT64_C(0x9b1f883ff4ffea51),
+          "only zero can reach itself");
+}
+
+static void tradegain_cases(void) {
+    check(tradegain_sample(1, 63, 32, 1) == UINT64_C(0x9f70474400b30ed3),
+          "no improving trade");
+    check(tradegain_sample(1, 1, 6, 5) == UINT64_C(0xec8bb92507c83cd0),
+          "earliest tied partner");
+    check(tradegain_sample(1, 3, 6, 5) == UINT64_C(0x874e360331ba6717),
+          "remove seven inversions");
+}
+
+static void deckends_cases(void) {
+    check(deckends_sample(1, 0, 1, 1) == UINT64_C(0x08a97b0004e7feab),
+          "one card stays put");
+    check(deckends_sample(1, 4, 6, 5) == UINT64_C(0x30881306782e88f4),
+          "three low ranks stay together");
+    check(deckends_sample(1, 7, 6, 5) == UINT64_C(0xff20aadde72a062e),
+          "preserved interval changes");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -2533,4 +2593,10 @@ void test_kernels(void) {
     sortcuts_cases();
     ranktrios_cases();
     drawring_cases();
+    bubblework_cases();
+    stackdeal_cases();
+    cardmex_cases();
+    rankleaps_cases();
+    tradegain_cases();
+    deckends_cases();
 }

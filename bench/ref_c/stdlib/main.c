@@ -411,5 +411,11 @@ int main(void) {
     bench_sortcuts();
     bench_ranktrios();
     bench_drawring();
+    bench_bubblework();
+    bench_stackdeal();
+    bench_cardmex();
+    bench_rankleaps();
+    bench_tradegain();
+    bench_deckends();
     return fflush(stdout) != 0;
 }
