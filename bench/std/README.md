@@ -1686,3 +1686,43 @@ by searching from each unvisited cell, fill lakes before measuring the
 coast, relax surface heights until stable and test lines of sight against
 each intervening cell. Both hashlib and libsodium check the digests.
 Neither is needed to run the benchmarks.
+
+## Job completion and machine loads
+
+Each `zwork-<operation>-<n>-<ticks>` row processes 64 lists of `n` jobs.
+Each job has a duration from 1 to `ticks` and some operations use a
+second value in the same range. Lists include constant times, opposite
+ramps, alternating extremes and equal pairs. Job indices start at zero.
+Results use one byte per index or count and little-endian 16-bit integers
+for times, including weighted times. Each operation folds the SHA-512
+digest of each result into the row checksum.
+
+- `zwork_batches` runs consecutive jobs together. A batch takes a setup
+  time of 2 to 9 ticks plus its longest duration. Capacity ranges from
+  1 to 8 jobs. Each prefix records the least total time and the shortest
+  final batch achieving it, measured in jobs.
+- `zwork_flow` passes every job through two machines in the same order.
+  Each machine processes one job at a time. To minimize the last finish
+  time, jobs no slower on the first machine go first in increasing order
+  of first duration. The rest follow in decreasing order of second
+  duration. Ties keep input order. Each record gives the job index and
+  finish time on the second machine.
+- `zwork_promises` visits jobs by deadline, breaking ties by index. The
+  deadline is three times the job index plus the second value. When a
+  job would finish late, the scheduler drops a longest job from the
+  current set. Each prefix records the newly considered index, maximum
+  number of jobs that can finish on time and total time of the kept jobs.
+- `zwork_scales` splits each prefix across two identical machines. A
+  bitmap tracks reachable loads on one machine. The largest load at or
+  below half the total gives the best split. Each prefix records the
+  heavier load and the difference between the loads.
+- `zwork_weights` minimizes the sum of weighted finish times on a single
+  machine. It ranks jobs by increasing duration divided by weight, using
+  cross products and breaking ties by index. Each record gives the job
+  index and finish time multiplied by its weight, the second value.
+
+Independent Python references extend batches forward, sort by machine
+times or exact ratios, compute least completion times by job count and
+track attainable loads with sets. For lists up to six jobs they also
+check both ordering rules against every permutation. Both hashlib and
+libsodium check the digests. Neither is needed to run the benchmarks.
