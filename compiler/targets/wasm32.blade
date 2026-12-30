@@ -431,10 +431,10 @@
     (bounds (stack 176) (steps 268435456))
 
     (when output.error (return unit))
+    (when (zero-value prefix) (set! width 1))
     (let end output.used)
     (let size (type u64 (- end (+ size-offset WFormat.SectionReservation))))
-    (let n (+ size width))
-    (let extra (+ (prev-pos width) (>= n 128) (>= n 16384)))
+    (let extra (+ (prev-pos width) (>= (+ size width) 128) (>= (+ size width) 16384)))
     (when (nonzero-value extra)
       (le output 0 extra)
       (when output.error (return unit))
@@ -443,17 +443,10 @@
         (let from (- (prev-pos end) i))
         (set-code-byte output.data (+ from extra) (code-byte output.data from))))
     (set! output.used size-offset)
-    (emit-immediate output BareLEB n)
-    (le output prefix width)
+    (emit-immediate output BareLEB (+ size width))
+    (le output
+      (choose-word (== width 1) prefix (| WSeq.LocalWordGroup (<< prefix 8))) width)
     (set! output.used (+ end extra)))
-
-  (fn close-body ((o (ref Buffer)) (size u64) (locals u64)) unit
-    (uses (write o))
-    (bounds (stack 232) (steps 268435491))
-
-    (close-section o size
-      (choose-word (== locals 0) 0 (| WSeq.LocalWordGroup (<< locals 8)))
-      (choose-word (== locals 0) 1 3)))
 
   (fn has-data ((c (ref Wasm)) (d u64)) bool
     (uses (read c))
@@ -1221,11 +1214,13 @@
         (when seen (byte output WOp.Or))
         (set! seen true))))
 
-  (fn dispatch-effect ((c (ref Wasm)) (id u64)) unit
+  (fn dispatch-effect ((c (ref Wasm)) (id u64)) u64
     (uses linux (write c))
     (bounds (stack 760) (steps 35184372088832))
 
+    (emit-immediate c.out WOp.Call id)
     (let f (ref (at c.procs id)))
+    (when (or (> f.result WType.Word) (!= f.results 2)) (return f.result))
     (let mask (node-mark c f.node))
     (let propagate (& mask c.exits))
     (let tag (bind-slot c 0 WType.Word))
@@ -1254,7 +1249,8 @@
 
     (when (!= f.result WType.Unit) (local-get c.out payload))
     (set! c.top tag)
-    (set! c.barrier c.out.used))
+    (set! c.barrier c.out.used)
+    f.result)
 
   (fn enum-value ((c (ref Wasm)) (name (slice u8)) (variant (slice u8))) u64
     (uses (read c name variant))
@@ -1621,7 +1617,8 @@
       (choose-word (either want WType.LowByte WType.LaneByte) WType.Word want))
     (let store (either k Tok.Set Tok.Put))
     (let place (+ i (== k Tok.Set)))
-    (let indexed (and (kind-is c place Tok.Field) (kind-is c (next-pos place) Tok.At)))
+    (let (mut indexed)
+      (and (kind-is c place Tok.Field) (kind-is c (next-pos place) Tok.At)))
     (when (or (and (== k Tok.Field) (not indexed)) (either k Tok.Name Tok.Bytes))
       (let _ (emit-value c i expected))
       (return unit))
@@ -1689,10 +1686,7 @@
       (when (== id c.count)
         (when (and (== want WType.LaneByte) (== (>> code 16) WOp.And)) (return unit))
         (return (emit-intrinsic o code offset)))
-      (emit-immediate o WOp.Call id)
-      (set! ty (at c.procs id result))
-      (when (and (<= ty WType.Word) (== (at c.procs id results) 2))
-        (dispatch-effect c id))
+      (set! ty (dispatch-effect c id))
       (when (!= expected ty)
         (require-portable c key (and (== expected WType.Unit) (== ty WType.Word)))
         (byte o WOp.Drop))
@@ -1707,6 +1701,7 @@
     (let b (next-node c a))
     (let length (== k Tok.Len))
     (when (or (== k Tok.At) indexed store length)
+      (when address (set! indexed true))
       (when length (require-portable c i (or c.checked c.elaborated)))
       (let head (kind-is c a Tok.Head))
       (cond
@@ -1738,7 +1733,7 @@
           (set! ty
             (emit-value c a (choose-word store WType.WriteBase WType.ReadBase)))))
       (when (>= ty LocalBase)
-        (require-portable c place (not (or indexed address)))
+        (require-portable c place (not indexed))
         (set! key (- ty LocalBase))
         (when (not (kind-is c b Tok.Integer))
           (emit-expression c b WType.Word)
@@ -1753,7 +1748,7 @@
         (fixed-index c key b store)
         (set! c.top saved)
         (return unit))
-      (require-portable c i (== (or indexed address) (>= ty RecordSlices)))
+      (require-portable c i (== indexed (>= ty RecordSlices)))
       (if
         (and (not c.elaborated) (nonzero-value ty) (not head) (kind-is c b Tok.Integer))
         (body
@@ -1777,7 +1772,7 @@
             (le o TrapAtOrAbove 5)
             (local-get o (prev-pos c.top))
             (set! c.top saved))
-          (if (or indexed address)
+          (if indexed
             (body
               (set! key (>> (- ty RecordSlices) 1))
               (if address
@@ -2199,9 +2194,9 @@
       (return false))
     (set-code-byte c.out.data (prev-pos start) WFormat.WordType)
     (set! c.out.used (- mid 7))
-    (emit-span c.out c.out.data (- mid 5) 2)
+    (emit-range c.out c.out.data (- mid 5) (- mid 3))
     (emit-range c.out c.out.data mid (- last 7))
-    (emit-span c.out c.out.data (- last 5) 2)
+    (emit-range c.out c.out.data (- last 5) (- last 3))
     (byte c.out WOp.End)
     (le c.out (>> key 8) 2)
     (le c.out (>> key 40) 3)
@@ -2549,12 +2544,6 @@
       (invariant (<= k (len s)))
       (byte o (code-byte s k))))
 
-  (fn emit-span ((o (ref Buffer)) (b (slice u8)) (start u64) (n u64)) unit
-    (uses (write o) (read b))
-    (bounds (stack 128) (steps 67108872))
-
-    (emit-bytes o (window b start n)))
-
   (fn emit-range ((o (ref Buffer)) (b (slice u8)) (start u64) (end u64)) unit
     (uses (write o) (read b))
     (bounds (stack 128) (steps 67108874))
@@ -2781,8 +2770,8 @@
     (let base (code-byte b 1))
     (let n (load-run (view-as LoadSlot b) base))
     (when (< n 2) (return 0))
-    (let body (* n WWidth.LoadBinding))
-    (let stores (read-loop b body base))
+    (let (mut pos) (* n WWidth.LoadBinding))
+    (let stores (read-loop b pos base))
     (let end (+ stores (* n WWidth.UpdateWord)))
     (when (or (zero-value stores) (> end (len b))) (return 0))
     (for store 0 n
@@ -2798,16 +2787,20 @@
           (!= (>> (packed-word b (+ update 5)) 40) (| (<< off 16) WOp.Store32)))
         (return 0)))
 
+    (set! pos 0)
     (for load 0 n
       (invariant (<= load n))
       (local-get o base)
-      (emit-span o b (* load WWidth.LoadBinding) 5)
-      (emit-immediate o WOp.LocalTee (code-byte b (+ (* load WWidth.LoadBinding) 6))))
+      (emit-range o b pos (+ pos 5))
+      (emit-immediate o WOp.LocalTee (code-byte b (+ pos 6)))
+      (set! pos (+ pos WWidth.LoadBinding)))
 
-    (emit-range o b body stores)
+    (emit-range o b pos stores)
+    (set! pos end)
     (for lane 0 n
       (invariant (<= lane n))
-      (emit-span o b (- (- end (* lane WWidth.UpdateWord)) 6) 6))
+      (emit-range o b (- pos 6) pos)
+      (set! pos (- pos WWidth.UpdateWord)))
 
     end)
 
@@ -3043,7 +3036,7 @@
             (!= (>> (packed-word b (next-pos q)) 32) 0x0b004004))
           (return 0))
         (emit-immediate o WOp.Loop WFormat.EmptyBlock)
-        (emit-span o b q 9)
+        (emit-range o b q (+ q 9))
         (emit-range o b 9 p)
         (le o BranchBack 4)
         (return (+ q 9)))
@@ -3124,7 +3117,7 @@
     (emit-immediate o WOp.If WFormat.EmptyBlock)
     (while (nonzero-value tail)
       (decreases (- (len b) p))
-      (when (nonzero-value p) (emit-span o b p 7))
+      (when (nonzero-value p) (emit-range o b p (+ p 7)))
       (emit-immediate o WOp.Loop WFormat.EmptyBlock)
       (emit-range o b (+ p WWidth.SpanHeader) tail)
       (emit-immediate o WOp.LocalTee index)
@@ -3308,6 +3301,7 @@
     (top u64)
     (written u64)
     (zero u64)
+    (arity u8)
     (caller u8)
     (index u8)
     (results u8)
@@ -3366,7 +3360,6 @@
 
   (struct WCall
     (base u16)
-    (arity u16)
     (after u16)
     (back1 u16)
     (back2 u16)
@@ -3384,7 +3377,7 @@
     (bounds (stack 280) (steps 134217728))
 
     (let (mut p) d.start)
-    (let arity (type u64 site.arity))
+    (let arity (type u64 d.arity))
     (let fetch
       (and (== arity 2) (either (code-byte b site.back1) WOp.Load32 WOp.Load8)))
     (let last (choose-word fetch site.back2 site.back1))
@@ -3445,7 +3438,7 @@
 
     (when
       (and
-        (== site.arity 2)
+        (== d.arity 2)
         (== (+ d.start 6) d.end)
         (== (u32 (>> (packed-word b (- d.end 8)) 16)) 0x01200020)
         (word-binary (code-byte b (fourth-pos d.start))))
@@ -3476,7 +3469,7 @@
           (branch-tail b site.after WLabel.LoopLabel))))
     (let (mut args) (type (array u64 2)))
     (let (mut p) (bind-arguments o b d site args))
-    (for k site.arity d.top
+    (for k d.arity d.top
       (when (nonzero-value (& d.zero (local-bit k)))
         (const-word o 0)
         (emit-immediate o WOp.LocalSet (+ k site.base))))
@@ -3505,7 +3498,7 @@
           (body
             (let k (operand-byte b p))
             (let (mut slot) (+ (u64 site.base) k))
-            (when (< k site.arity) (set! slot (at args k)))
+            (when (< k d.arity) (set! slot (at args k)))
             (when
               (and
                 (not site.block)
@@ -4329,7 +4322,7 @@
     (let (mut p) d.start)
     (let (mut site) (type WCall))
     (set! site.base d.top)
-    (let arity (type u64 (at c.procs j arity)))
+    (let arity (u64 d.arity))
     (let (mut peak) arity)
     (while (< p d.end)
       (decreases (- d.end p))
@@ -4340,7 +4333,6 @@
           (let f (ref (at links id)))
           (if f.expand
             (body
-              (set! site.arity (at c.procs id arity))
               (set! site.after q)
               (set! site.tail (== (at c.procs j result) (at c.procs id result)))
               (for i q d.end
@@ -4441,7 +4433,7 @@
       (when (nonzero-value p)
         (set! p (successor-quotient o start p))
         (let _ (finish-words c o start arity p))))
-    (close-body o (- start WFormat.SectionReservation) (- peak arity)))
+    (close-section o (- start WFormat.SectionReservation) (- peak arity) 3))
 
   (fn inline-calls ((c (ref Wasm)) (start u64) (exports u64)) unit
     (uses (write c))
@@ -4473,6 +4465,7 @@
         (set! f.expand true)
         (set! exports (| exports (local-bit caller))))
       (set! f.index count)
+      (set! f.arity d.arity)
       (set! f.results d.results)
       (when (not f.expand)
         (set! count (next-pos count))
@@ -4588,7 +4581,7 @@
       (byte o WOp.End)
       (when (and c.compact-memory (not o.error))
         (compact-body c (+ size WFormat.SectionReservation)))
-      (close-body o size (- c.peak procedure.arity)))
+      (close-section o size (- c.peak procedure.arity) 3))
 
     (close-section o code function-count 1)
     (when (and c.compact-memory (not o.error))
