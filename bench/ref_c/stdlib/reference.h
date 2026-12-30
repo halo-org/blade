@@ -176,6 +176,12 @@ void bench_gridways(void);
 void bench_ringlife(void);
 void bench_movefront(void);
 void bench_zigrows(void);
+void bench_teamgap(void);
+void bench_linecover(void);
+void bench_pricebars(void);
+void bench_boxblurs(void);
+void bench_quadloops(void);
+void bench_commonseq(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,

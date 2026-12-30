@@ -108,6 +108,12 @@
 #include "ringlife.h"
 #include "movefront.h"
 #include "zigrows.h"
+#include "teamgap.h"
+#include "linecover.h"
+#include "pricebars.h"
+#include "boxblurs.h"
+#include "quadloops.h"
+#include "commonseq.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1536,6 +1542,60 @@ static void zigrows_cases(void) {
           "empty rows after a short input");
 }
 
+static void teamgap_cases(void) {
+    check(teamgap_sample(1, 0, 1, 1) == UINT64_C(0x08a97a0004e7fcf8),
+          "single team member");
+    check(teamgap_sample(1, 11, 4, 7) == UINT64_C(0xd81d67ec23998ab1),
+          "too few candidates");
+    check(teamgap_sample(1, 31, 64, 64) == UINT64_C(0xf4fc1dea59fcb209),
+          "entire roster");
+}
+
+static void linecover_cases(void) {
+    check(linecover_sample(1, 0, 1, 1) == UINT64_C(0x00000100000001b3),
+          "one stop");
+    check(linecover_sample(1, 10, 4, 12) == UINT64_C(0x9754960851509f5c),
+          "one interval reaches past the end");
+    check(linecover_sample(1, 63, 64, 64) == UINT64_C(0x27ce5a7cca9d2cb0),
+          "full line coverage");
+}
+
+static void pricebars_cases(void) {
+    check(pricebars_sample(1, 45, 64, 1) == UINT64_C(0x391674d200713e6e),
+          "one flat span");
+    check(pricebars_sample(1, 11, 1, 256) == UINT64_C(0x07fefb0acb9f8f18),
+          "first quote");
+    check(pricebars_sample(1, 17, 53, 5) == UINT64_C(0x8fe62f65f894a2f5),
+          "repeated levels");
+}
+
+static void boxblurs_cases(void) {
+    check(boxblurs_sample(1, 8, 1, 0) == UINT64_C(0x2d471e02eea452bd),
+          "one pixel");
+    check(boxblurs_sample(1, 18, 8, 0) == UINT64_C(0x2689bbee30247f1f),
+          "identity filter");
+    check(boxblurs_sample(1, 51, 8, 7) == UINT64_C(0x95dbabe995ea056e),
+          "full image average");
+}
+
+static void quadloops_cases(void) {
+    check(quadloops_sample(1, 37, 15, 0) == UINT64_C(0xb4335c3acad212fb),
+          "no edges");
+    check(quadloops_sample(1, 1, 4, 16) == UINT64_C(0xa06796ce0b0ad91e),
+          "three cycles on four vertices");
+    check(quadloops_sample(1, 0, 15, 16) == UINT64_C(0x57bb6d5efacb395c),
+          "all cycles present");
+}
+
+static void commonseq_cases(void) {
+    check(commonseq_sample(1, 43, 48, 1) == UINT64_C(0x174b91bfb215a171),
+          "all prefixes match");
+    check(commonseq_sample(1, 5, 1, 8) == UINT64_C(0x000d9800000b8ca4),
+          "singleton strings");
+    check(commonseq_sample(1, 29, 32, 5) == UINT64_C(0xf2d9ce2217c76291),
+          "multiple alignments");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1661,4 +1721,10 @@ void test_kernels(void) {
     ringlife_cases();
     movefront_cases();
     zigrows_cases();
+    teamgap_cases();
+    linecover_cases();
+    pricebars_cases();
+    boxblurs_cases();
+    quadloops_cases();
+    commonseq_cases();
 }

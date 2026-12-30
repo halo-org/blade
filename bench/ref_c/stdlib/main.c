@@ -333,5 +333,11 @@ int main(void) {
     bench_ringlife();
     bench_movefront();
     bench_zigrows();
+    bench_teamgap();
+    bench_linecover();
+    bench_pricebars();
+    bench_boxblurs();
+    bench_quadloops();
+    bench_commonseq();
     return fflush(stdout) != 0;
 }
