@@ -5,12 +5,12 @@ x86-64 Linux. You control where data lives, how much memory a function
 can use and which parts of a program can talk to the outside world.
 Blade compiles to standalone executables without a garbage collector.
 
-Suppose you want to make a word counter faster by reading larger chunks.
-You need to know whether a word split across two reads still counts once,
-whether the buffer fits on the stack and whether the change actually saves
-time. Blade gives you one tool to test the split, check the stack budget
-and time the result. The optimized executable you measure goes through the
-same machine-code checks as the one you ship.
+The HTTP [status board](examples/status_app) stores a message in 32
+bytes. What happens on byte 33? What if the clock runs backwards?
+You can check the proof of the length limits and replay 1,024 cases
+without sockets, including short reads, truncated writes and clock
+faults. The board needs no heap allocation. You can verify its stack
+peak against a fixed budget in the x86-64 executable itself.
 
 The compiler is written in Blade. You can build it from a small machine-code
 seed without installing a compiler, linker, package manager or proof solver.
@@ -29,73 +29,83 @@ The [bootstrap script](bootstrap.sh) produces **build/blade**. It needs only
 `/bin/sh`, `mkdir` and `chmod`. The bootstrap can finish in under half a
 second on a fast machine. The time depends on your hardware and system load.
 
-Build and run [FizzBuzz](examples/fizzbuzz.blade):
+Start with a [meter](examples/meter/meter.blade) that stops at 100.
+Its [client](examples/meter/main.blade) ticks 100 times, tries once more
+and checks that the count stays at 100.
 
 ```sh
-blade build --nonfunc --std=LinuxHost examples/fizzbuzz.blade -o build/fizzbuzz
-build/fizzbuzz
-blade verify build/fizzbuzz
+blade build --nonfunc examples/meter/meter.blade examples/meter/main.blade -o build/meter
+build/meter
+blade verify build/meter
 ```
 
-You should see 100 lines starting with `1`, `2`, `Fizz`, `4` and `Buzz`.
-Line 15 is `FizzBuzz`. The program asks for a console. `--std=LinuxHost`
-connects it to standard input and output. `--nonfunc` checks resource limits
-such as stack space. `verify` repeats the machine-code checks without the
-source. It prints nothing on success. It doesn't check the text on line 15.
+All three commands are silent on success. `--nonfunc` checks resource
+limits and struct invariants. Running the program checks its assertions.
+`verify` repeats the machine-code checks on the executable alone. It
+doesn't check that the meter stopped at 100.
 
-Now inspect the cost of FizzBuzz and try a small program that checks its
-own results, the [meter](examples/meter/main.blade):
+To build, verify and run in one step, use `test`. To time repeated runs,
+use `bench`:
 
 ```sh
-blade cost --std=LinuxHost examples/fizzbuzz.blade
 blade test --nonfunc examples/meter/meter.blade examples/meter/main.blade
 blade bench --nonfunc --trials 3 examples/meter/meter.blade examples/meter/main.blade
 ```
 
-Look for `App.app` in the cost report. Its heap budget is zero. The meter
-test should pass silently. The benchmark prints the code size and the
-median and minimum elapsed times in milliseconds. For a program this small,
-much of the time goes into starting the process.
+The benchmark prints the code size and the median and minimum elapsed
+times in milliseconds. For a program this small, much of the time goes
+into starting the process.
 
 ## Language tour
 
 ### Read a function
 
-A Blade expression puts the operation first. `(+ x 1)` adds one to `x`.
-Nested expressions use the same rule. `(== (% n 3) 0)` asks whether the
-remainder after dividing `n` by three is zero. These parenthesized forms
-are called S-expressions.
+The [status board](examples/status_app/status.blade) has room for 32
+bytes of text. Before reading `save-card`, predict what happens if a
+client sends an empty message, exactly 32 bytes or 33 bytes.
 
-In `(fn app () u64 ...)`, `app` is the function name, `()` is an empty
-parameter list and `u64` is the result type, an unsigned 64-bit integer.
-Write each parameter as `(name Type)`. The last expression gives the result.
-Use `return` to exit early.
-
-Each file defines one module. The [word counter](examples/wc.blade) starts
-with `(module App ...)`. It imports `Host` for console access and exports
-`app`. Other modules can call `app` but not its private helper `count`.
-
-Here is the loop in `count`. It reads `size` bytes from `data` and updates
-`c`, the running counts. `for` includes its lower bound and excludes its
-upper bound. The `invariant` states a condition that must hold throughout
-the loop.
+Blade puts the operation first. `(len message)` gives the number of bytes
+and `(> n 32)` tests whether `n` exceeds 32. These parenthesized forms are
+called S-expressions. A function starts with `fn`, a name, a list of
+`(name Type)` parameters and a result type. Here `message` is a slice of
+bytes (`u8`), `now` is an unsigned 64-bit timestamp (`u64`) and the result
+is a boolean (`bool`).
 
 ```lisp
-(for i 0 size
-  (invariant (<= i size))
-  (let b (at data i))
-  (set! c.lines (+ c.lines (u64 (== b 10))))
-  (let inside (and (!= b 32) (or (< b 9) (> b 13))))
-  (set! c.words (+ c.words (u64 (and inside (not c.inside)))))
-  (set! c.inside inside))
+(fn save-card ((book (mut-ref Board)) (message (slice u8)) (now u64)) bool
+  (bounds (stack 56) (heap 0) (steps 520))
+  (spec
+    (ensures
+      (implies result (!= (len message) 0))
+      (implies result (<= (len message) 32))))
+
+  (let n (len message))
+  (when (== n 0) (return false))
+  (when (> n 32) (return false))
+  (for i 0 n
+    (invariant (<= i n))
+    (set! (at book.text i) (at message i)))
+
+  (assert (<= n 32))
+  (set! book.size n)
+  (set! book.saved now)
+  true)
 ```
 
-`let` names a value. `at` reads an element. `set!` changes a field. A byte
-is inside a word unless it's a space (32) or one of the whitespace bytes
-9 through 13. Converting a boolean to `u64` gives one for true and zero for
-false. So `words` increases only when the previous byte was outside a word.
-The caller keeps `c.inside` between reads. Splitting `green` between `gr`
-and `een` still gives one word.
+- `let` names the length `n`. If either `when` condition holds, `return`
+  exits early. An empty message and a 33-byte message both leave the old
+  status intact and return `false`.
+- `for` includes its lower bound and excludes its upper bound. For 32
+  bytes it visits indices 0 through 31. `at` selects an element and
+  `set!` copies a byte into the board. The loop invariant `(<= i n)`
+  also holds when the loop ends.
+- After the copy, `save-card` records the length and timestamp. Its last
+  expression, `true`, gives the result. Both `ensures` clauses say what
+  follows from success: the message contains at least one byte and at
+  most 32. Neither promises that the bytes were copied correctly.
+
+Each file defines one module. `Status` exports `session`, not `save-card`.
+Other modules can run a session but can't bypass it to update the board.
 
 ### Choose storage and borrow it
 
@@ -112,9 +122,10 @@ with eight zeroed rows. The first write changes just one field.
 ```
 
 To let a function use storage without copying it, pass a **loan**. Use
-`ref` for a shared read and `mut-ref` for an exclusive update. For a range
-of elements, use `slice` or `mut-slice`. A slice describes existing storage.
-The caller still owns the buffer.
+`ref` for a shared read and `mut-ref` for an exclusive update. A `slice`
+borrows a range of elements for reading. Use `mut-slice` to write them.
+That's why `save-card` takes a `mut-ref` to the board but only a `slice`
+of message bytes. The caller owns both buffers.
 
 The [meter module](examples/meter/meter.blade) exports the type `Meter` but
 keeps its fields private. It declares `(inv (<= self.ticks 100))`. This
@@ -152,12 +163,14 @@ Blade infer the limits.
 unknown or excessive costs. To find where the budget goes, run:
 
 ```sh
-blade cost --std=LinuxHost examples/wc.blade
+blade cost examples/meter/meter.blade examples/meter/main.blade
 ```
 
-Follow `via` to the largest contributing call. `repeat` accounts for loops.
-`charged` uses a callee's stated limits when available. `inferred` uses its
-body. A tighter limit on a helper can leave more room for its caller.
+Find `Meters.tick`. Compare its stack `bound` of 24 bytes with its
+`peak`. It charges zero heap bytes and 15 steps. Now look at `Count.main`.
+The `via` in its step report points to `Meters.tick` with `(repeat 100)`
+for the loop. `charged` uses a callee's stated limits when available.
+`inferred` uses its body.
 
 ### Choose and unpack values
 
@@ -463,29 +476,39 @@ checksum work.
 
 ### Ask what was proved
 
-A specification (`spec`) states what a caller must supply (`requires`) and
-what the function promises in return (`ensures`). For example, the word
-counter promises to return a status no greater than one. Check that promise,
-then include resource limits:
+A specification (`spec`) states what a caller must supply (`requires`)
+and what the function promises in return (`ensures`). Use `--status` to
+see which clauses Blade proved. Add `--nonfunc` on a complete native
+program to check resource budgets too.
 
 ```sh
-blade audit --strict --std=LinuxHost examples/wc.blade
-blade audit --strict --nonfunc --std=LinuxHost examples/wc.blade
+blade audit --status --nonfunc examples/meter/meter.blade examples/meter/main.blade
+blade audit --status --nonfunc --std=LinuxHost examples/status_app/page.blade examples/status_app/status.blade examples/status_app/driver.blade examples/status_app/app.blade
 ```
 
-`ensures [proved] (<= result 1)` covers the exit status. It says nothing
-about the number of words printed. A proof covers the stated condition
-under its assumptions, including any explicit `trust` declarations. A test
-covers only the inputs it ran.
+- Blade proves that a new meter starts at zero, `(== result (Meter 0))`,
+  and that reading it leaves it alone, `(unchanged meter)`. Both
+  postconditions of `Meters.tick` are `[unproved]`. That means the proof
+  is missing, not that Blade found a counterexample.
+- Under `Status.save-card`, look for two `ensures [proved]` lines and
+  `invariant [proved] (<= i n)`. Both `Status.save-card` and `App.app`
+  have proved stack, heap and step limits. Other clauses remain open.
 
-- `--status` lists proof results and tolerates missing imports. Use it to
-  explore a module. An `[unproved]` clause lacks proof, not necessarily a
-  counterexample.
-- `--strict` requires all imports and checks concrete function bodies. It
-  exits with status 6 for an unproved exported contract or struct invariant.
-  A private clause can still be unproved.
-- Add `--nonfunc` to either report for a complete native program to check
-  budgets too. Without this flag, the audit leaves bounds unproved.
+To reject unproved exported contracts, use `--strict`. This command
+**should exit with status 6**:
+
+```sh
+blade audit --strict --nonfunc --std=LinuxHost examples/status_app/page.blade examples/status_app/status.blade examples/status_app/driver.blade examples/status_app/app.blade
+```
+
+Look for `E006` in [page.blade](examples/status_app/page.blade). Blade
+lacks a proof for `(disjoint out message)`, the requirement that the
+output and message don't overlap. Unlike `--status`, `--strict` also
+requires all imports and rejects unproved exported struct invariants.
+Private clauses can still be unproved.
+
+A proof covers the stated clause under its assumptions, including any
+explicit `trust` declarations. A test covers only the inputs it ran.
 
 ### Run a specification and shrink a failure
 
@@ -544,19 +567,27 @@ the [negative cases](test/mutation/negative_models.cases) include this exact
 boundary error and a sort that misses the final element. They check that a
 test or proof still rejects each broken implementation.
 
-To find change numbers for your own code, list the sites in source order.
-Keep the files in the same order when testing. `--all` adds byte ranges and
-replacements. `--index` prints the changed module.
+Try the same idea on the meter. List the sites in source order. `--all`
+adds byte ranges and replacements. `--index` prints the changed module.
+Keep the files in the same order when testing.
 
 ```sh
-blade mutate examples/wc.blade
-blade mutate --all examples/wc.blade
-blade mutate --index 11 examples/wc.blade
+blade mutate examples/meter/meter.blade
+blade mutate --all examples/meter/meter.blade
+blade mutate --index 3 examples/meter/meter.blade
 ```
 
-Site 11 changes `(> b 13)` to `(>= b 13)`. An ordinary space still separates
-words. A carriage return no longer does. The word counter example below
-checks both cases.
+Site 3 changes `(>= meter.ticks 100)` to `(> meter.ticks 100)`. At 100
+the guard now lets the count reach 101. Try the changed meter with
+invariant checking on:
+
+```sh
+blade test --mutant 3 --nonfunc examples/meter/meter.blade examples/meter/main.blade
+```
+
+Expect **exit status 6** and `Unproved VC: struct invariant tick`. The
+compiler rejects the change before the client runs. Would the client's
+assertions catch the same bug on their own?
 
 To test every site in one file, build the [campaign runner](test/mutation/project.blade).
 Pass the path of the compiler, the file to change and the test program.
@@ -567,9 +598,11 @@ blade build --std compiler/syntax/lex.blade compiler/syntax/parse.blade compiler
 blade-mutate build/blade examples/meter/meter.blade examples/meter/main.blade
 ```
 
-The runner checks that the original passes before testing changes. The meter
-client catches all nine. Tests should return zero for success and one for
-failure. The runner doesn't compare printed output.
+The runner first checks the original, then builds each change without
+`--nonfunc`. Look for `test-killed` on mutation 3. This time the client
+runs and catches the extra tick. It catches all nine changes.
+Tests should return zero for success and one for failure. The runner
+doesn't compare printed output.
 
 ## Command-line reference
 
@@ -607,8 +640,8 @@ files and the output. Keep inputs and outputs separate.
 
 ```sh
 blade --help
-blade fmt examples/wc.blade
-blade check --std examples/wc.blade
+blade fmt examples/meter/meter.blade
+blade check examples/meter/meter.blade examples/meter/main.blade
 ```
 
 For `test` and `bench`, put program arguments after `--`. Use `-o` to keep
@@ -622,25 +655,33 @@ proving anything. For queries, supply the module and declaration name and
 the files needed to resolve imports.
 
 ```sh
-blade inspect examples/wc.blade
-blade inspect --describe App.app --std examples/wc.blade
-blade inspect --callers App.count --std examples/wc.blade
-blade inspect --effects App.app --std examples/wc.blade
-blade inspect --affected App.count --std=LinuxHost examples/wc.blade
-blade inspect --why-unproved App.app --std-dir std examples/wc.blade
-blade inspect --why-slow App.app --std=LinuxHost examples/wc.blade
+blade inspect examples/meter/meter.blade
+blade inspect --describe Meters.tick examples/meter/meter.blade
+blade inspect --callers Meters.tick examples/meter/meter.blade examples/meter/main.blade
+blade inspect --affected Meters.tick examples/meter/meter.blade examples/meter/main.blade
+blade inspect --why-slow Count.main examples/meter/meter.blade examples/meter/main.blade
 ```
 
-- `--describe` shows a declaration with its contract or a constant's value.
-- `--callers` lists direct callers. Here `App.count-input` calls `App.count`.
-- `--effects` shows declared operations and reachable reads and writes.
-- `--affected` follows uses back to exports. Changing `App.count` affects
-  `App.app` and `LinuxHost.main`. Query a module to follow imports instead.
-- `--why-unproved` explains gaps in the evidence. Here `open-effect` means
-  the console has no handler. The command loads the standard library but
-  doesn't select `LinuxHost`.
-- `--why-slow` reports code size, stack peaks, loop information and other
-  static costs for a complete native program. It doesn't measure time.
+- `--describe` shows a declaration and its contract or a constant's value.
+- `--callers` lists direct callers. Here `Count.main` calls `Meters.tick`.
+- `--affected` follows uses back to exports. Changing `tick` affects both
+  `Meters.tick` and `Count.main`. Query a module to follow imports instead.
+- `--why-slow` reports static costs, not elapsed time. Look for the code
+  size in bytes, the stack peak and the 100 loop iterations. This build
+  of `Count.main` has no register spills or bounds checks.
+
+To see how far an effect reaches, ask about the status board:
+
+```sh
+blade inspect --effects StatusDriver.drive --std examples/status_app/page.blade examples/status_app/status.blade examples/status_app/driver.blade
+blade inspect --why-unproved App.app --std-dir std examples/status_app/page.blade examples/status_app/status.blade examples/status_app/driver.blade examples/status_app/app.blade
+```
+
+- `--effects` shows that the driver uses `Console` and reaches `Clock`
+  and `Store` through `Status.batch`.
+- `--why-unproved` explains gaps in the evidence. Here `open-effect`
+  means the console has no handler. The command loads the standard
+  library but doesn't select `LinuxHost`.
 
 ### Check several configurations or repeat a build
 
@@ -658,7 +699,7 @@ For an editor or build worker, keep a compiler process open. Give `session`
 explicit files and a fixed output path. Send one request per line:
 
 ```sh
-printf '(build)\n(build)\n(quit)\n' | blade session examples/meter/meter.blade examples/meter/main.blade -o build/counter
+printf '(build)\n(build)\n(quit)\n' | blade session examples/meter/meter.blade examples/meter/main.blade -o build/meter
 ```
 
 Expect `(ok rebuilt)` followed by `(ok unchanged)`. Blade can reuse work
@@ -667,41 +708,19 @@ and writes the executable again.
 
 ## Five examples to explore
 
-### 1. FizzBuzz: print a sequence
+### 1. Meter: test the last tick
 
-Run [FizzBuzz](examples/fizzbuzz.blade) in one command. Compare the first
-15 lines with the `cond` in `app`. Numbers divisible by both three and five
-must reach the first branch.
-
-```sh
-blade test --nonfunc --std=LinuxHost examples/fizzbuzz.blade
-```
-
-### 2. Word counter: process a stream
-
-[wc](examples/wc.blade) reads in chunks and prints newline, word and byte
-counts. Both inputs should print `1 2 10`. The mutant from site 11 would
-print `1 1 10` for the second input.
+Which of the [client's assertions](examples/meter/main.blade) catches the
+extra tick? Run just site 3 without `--nonfunc`:
 
 ```sh
-blade build --nonfunc --std=LinuxHost examples/wc.blade -o build/wc
-printf 'red green\n' | build/wc
-printf 'red\rgreen\n' | build/wc
-blade verify build/wc
+blade test --mutant 3 examples/meter/meter.blade examples/meter/main.blade
 ```
 
-### 3. Meter: protect a record across modules
+Expect `test_killed 3` and **exit status 255**. The assertion that the
+next `tick` must fail trips before the client can read the new count.
 
-Compare the [public operations](examples/meter/meter.blade) with the
-[client's assertions](examples/meter/main.blade). The initial count of
-zero has a proof. Check which promises about later updates still rely on
-tests.
-
-```sh
-blade audit --status --nonfunc examples/meter/meter.blade examples/meter/main.blade
-```
-
-### 4. Status board: swap the handler
+### 2. Status board: save and retrieve a message
 
 Build the Linux version of the [status board](examples/status_app) from
 the same page, session and driver as the replay. The last input is now
@@ -719,6 +738,42 @@ Ask for the status before anyone posts a message. Expect `404 Not Found`.
 ```sh
 printf 'GET /status HTTP/1.1\r\nHost: demo\r\n\r\n' | build/status
 ```
+
+Now post `ok` and fetch it in the **same batch**. The board lives only
+for one run. Both responses should say `200 OK` and contain the JSON
+`{"message":"ok","stale":false}`.
+
+```sh
+printf 'POST /status HTTP/1.1\r\nHost: demo\r\nContent-Type: application/json\r\nContent-Length: 16\r\n\r\n{"message":"ok"}GET /status HTTP/1.1\r\nHost: demo\r\n\r\n' | build/status
+```
+
+### 3. Suspending tasks: compare two implementations
+
+Run the same 259 schedules with [handwritten tasks](bench/async/manual.blade)
+in place of [suspending effects](bench/async/effects.blade). Compare the
+checksum and the two-event replay with the earlier run.
+
+```sh
+blade test --nonfunc --std bench/async/manual.blade bench/async/dst.blade
+```
+
+### 4. FizzBuzz: print a sequence
+
+[FizzBuzz](examples/fizzbuzz.blade) asks for a console. `--std=LinuxHost`
+connects it to standard input and output. Run the executable or use
+`test` to build, verify and run in one step.
+
+```sh
+blade build --nonfunc --std=LinuxHost examples/fizzbuzz.blade -o build/fizzbuzz
+build/fizzbuzz
+blade verify build/fizzbuzz
+blade cost --std=LinuxHost examples/fizzbuzz.blade
+blade test --nonfunc --std=LinuxHost examples/fizzbuzz.blade
+```
+
+Look for 100 lines starting with `1`, `2`, `Fizz`, `4` and `Buzz`.
+Why is line 15 `FizzBuzz`? Compare the order of the branches in `cond`.
+The cost report shows a zero heap budget for `App.app`.
 
 ### 5. Unikernel: create a freestanding image
 
@@ -767,7 +822,7 @@ the native checks. Use `trace` only for diagnostics.
 
 ```sh
 blade build --certificate=build/probe.btv test/blade/nonfunc/entry.blade -o build/probe
-blade trace --std=LinuxHost examples/wc.blade -o build/wc-trace
+blade trace examples/meter/meter.blade examples/meter/main.blade -o build/meter-trace
 ```
 
 ### Independent checks
@@ -797,7 +852,7 @@ programs with [C implementations](bench/ref_c/).
 | [bootstrap/](bootstrap/) | Machine-code seeds and the first compiler. |
 | [compiler/](compiler/) | The self-hosted compiler, command-line tools and verification code. |
 | [std/](std/) | Standard library modules for collections, I/O, encodings and tests. |
-| [examples/](examples/) | The five programs above. |
+| [examples/](examples/) | Meter, the status board, FizzBuzz and the unikernel. |
 | [bench/](bench/) | Performance workloads, size reports and measurement tools. |
 | [test/](test/) | Language tests, property tests, negative cases and the test runner. |
 
