@@ -999,6 +999,26 @@
     (need (and (== checks 576) (== controls 4608)) "freight projection permutations")
     (ParityTotals checks controls))
 
+  (fn permute-tail ((slots (mut-slice u64)) (first u64) (rank u64)) unit
+    (uses linux (write slots))
+    (bounds (stack 16384) (steps 65536))
+
+    (need (< first (len slots)) "projection permutation start")
+    (for i 0 (len slots)
+      (set! (at slots i) i))
+
+    (let (mut code) rank)
+    (for i first (- (len slots) 1)
+      (let choices (- (len slots) i))
+      (let j (+ i (% code choices)))
+      (set! code (/ code choices))
+      (let temp (at slots j))
+      (set! (at slots j) (at slots i))
+      (set! (at slots i) temp))
+
+    (need (== code 0) "projection permutation rank")
+    (return unit))
+
   (fn lot-projections ((s (ref Launch)) (odd bool)) ParityTotals
     (uses linux (write s))
     (bounds (stack 196608) (heap 268435456) (steps 18446744073709551615))
@@ -1029,19 +1049,7 @@
     (let (mut controls) (type u64 0))
     (for rank 0 60
       (let (mut slots) (type (array u64 5)))
-      (for i 0 5
-        (set! (at slots i) i))
-
-      (let (mut code) (+ (* rank 2) (u64 odd)))
-      (for i 0 4
-        (let choices (- 5 i))
-        (let j (+ i (% code choices)))
-        (set! code (/ code choices))
-        (let temp (at slots j))
-        (set! (at slots j) (at slots i))
-        (set! (at slots i) temp))
-
-      (need (== code 0) "lot permutation rank")
+      (permute-tail slots 0 (+ (* rank 2) (u64 odd)))
       (for lost 0 (len masks)
         (let mask (u64 (at masks lost)))
         (let missing (number lost))
@@ -1101,6 +1109,92 @@
 
     (need (and (== checks 1440) (== controls 4320)) "lot claim permutations")
     (ParityTotals checks controls))
+
+  (fn trip-projections ((s (ref Launch)) (lost u64)) ParityTotals
+    (uses linux (write s))
+    (bounds (stack 196608) (heap 268435456) (steps 18446744073709551615))
+
+    (let (mut orders) (type (array Cursor 24)))
+    (vault-orders "@/subject" "test/blade/nonfunc/boarding.blade" orders)
+    (let source (load "test/blade/strict_corpus/transit.blade"))
+    (let (mut proved) (type (array Cursor 6)))
+    (let (mut wrong) (type (array Cursor 6)))
+    (set! (at proved 0 data) "(== result.origin (old source))")
+    (set! (at proved 1 data) "(== result.via (old hub))")
+    (set! (at proved 2 data) "(== result.destination (old finish))")
+    (set! (at proved 3 data) "(== result.depart (old start))")
+    (set! (at proved 4 data) "(== result.arrive (old stop))")
+    (set! (at proved 5 data) "(== result.zone (old fare))")
+    (set! (at wrong 0 data) "(== result.origin (old finish))")
+    (set! (at wrong 1 data) "(== result.via (old start))")
+    (set! (at wrong 2 data) "(== result.destination (old fare))")
+    (set! (at wrong 3 data) "(== result.depart (old stop))")
+    (set! (at wrong 4 data) "(== result.arrive (old source))")
+    (set! (at wrong 5 data) "(== result.zone (old hub))")
+    (let start (find source (at proved 0 data)))
+    (let stop (+ (find source (at proved 5 data)) (len (at proved 5 data))))
+    (need (and (< start stop) (< stop (len source))) "trip projection group")
+    (let prefix (window source 0 start))
+    (let suffix (rest source stop))
+    (let masks (u32s 0 1 10 52))
+    (let mask (u64 (at masks lost)))
+    (let missing (number lost))
+    (let summary
+      (args
+        (join "proved_clauses=" (number (- 44 lost)))
+        (args
+          (join "unproved_clauses=" missing)
+          (args (join "unproved_export_clauses=" missing) "unproved_bounds=48"))))
+    (let (mut failures) (type (array u64 6)))
+    (let (mut count) (type u64 0))
+    (for rank 0 30
+      (let (mut slots) (type (array u64 6)))
+      (permute-tail slots 1 (+ (* rank 4) lost))
+      (for rotation 0 6
+        (let (mut text) prefix)
+        (let (mut failed) (type (slice u8) ""))
+        (let (mut lines) (type (array Cursor 6)))
+        (let (mut block) (type (slice u8) ""))
+        (for i 0 6
+          (let slot (at slots (% (+ rotation i) 6)))
+          (let fault (!= (& mask (<< (u64 1) slot)) 0))
+          (let clause (select fault (at wrong slot data) (at proved slot data)))
+          (let label (select fault "  ensures [unproved] " "  ensures [proved] "))
+          (set! (at lines i data) (join label clause))
+          (set! block (join block (join (at lines i data) "\n")))
+          (when (and fault (== (len failed) 0))
+            (set! failed clause)
+            (set! (at failures i) (+ 1 (at failures i))))
+          (when (!= i 0)
+            (let sep (select (== (% (+ slot rotation i) 3) 0) "\n        " " "))
+            (set! text (join text sep)))
+          (set! text (join text clause)))
+
+        (set! text (join text suffix))
+        (save (path s "@/subject") text)
+        (let location (first-failure s text failed))
+        (let diagnostic
+          (join "error[E006]: unproved exported 'ensures' clause\n"
+            (join location "\n")))
+        (for i 0 (len orders)
+          (let files (at orders i data))
+          (let status (projection-audit s files (> lost 0)))
+          (require s (and (exact-line status summary) (has status block)) files)
+          (ordered-claims s status "export fn Transit.trip" lines)
+          (replayed status "export fn Transit.move"
+            "  requires [proved] (disjoint outbound b)")
+          (replayed status "private fn Boarding.board-index"
+            "  ensures [proved] (== result index)")
+          (when (> lost 0) (require s (== (find s.errors diagnostic) 0) location))
+          (set! count (+ count 1)))))
+
+    (let expected (u32s 0 0 0 0 0 0 30 30 30 30 30 30 60 50 36 24 10 0 90 50 28 12 0 0))
+    (for i 0 6
+      (need
+        (== (at failures i) (at expected (+ (* 6 lost) i))) "first failed trip claim"))
+
+    (need (== count 4320) "trip claim rotations")
+    (if (== lost 0) (ParityTotals count 0) (ParityTotals 0 count)))
 
   (fn routebook-slot ((index u64) (flips u64) (permutation u64)) u64
     (bounds (stack 64) (steps 256))
@@ -1375,6 +1469,10 @@
     (when (same name "pallet-late") (return (freight-projections s true)))
     (when (same name "lot-even") (return (lot-projections s false)))
     (when (same name "lot-odd") (return (lot-projections s true)))
+    (when (same name "trip-valid") (return (trip-projections s 0)))
+    (when (same name "trip-one") (return (trip-projections s 1)))
+    (when (same name "trip-two") (return (trip-projections s 2)))
+    (when (same name "trip-three") (return (trip-projections s 3)))
     (need (same name "routebook") name)
     (return (routebook-projections s)))
 
@@ -1442,6 +1540,8 @@
     (ordered-pair s (ref ordered) "projections" "stock-forward" "stock-reverse")
     (ordered-pair s (ref ordered) "projections" "pallet-early" "pallet-late")
     (ordered-pair s (ref ordered) "projections" "lot-even" "lot-odd")
+    (ordered-pair s (ref ordered) "projections" "trip-valid" "trip-one")
+    (ordered-pair s (ref ordered) "projections" "trip-two" "trip-three")
     (set! checks (+ checks 16 12 ordered.checks))
     (set! controls (+ controls ordered.controls))
     (let extra (predicates s))
