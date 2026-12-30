@@ -578,6 +578,96 @@
 
     (return stats))
 
+  (fn recover
+    ((code (slice Inst))
+      (goals (slice VC))
+      (cert (mut-slice u64))
+      (scratch (mut-slice u64))) Probes
+    (uses (read code goals) (write cert scratch))
+    (bounds (stack 32768) (steps 18446744073709551615))
+
+    (let (mut table) (type (array CacheEntry 64)))
+    (let (mut data) (type (array u8 192)))
+    (let (mut proof) (type (array u64 4)))
+    (assert (== (solve code goals 1 cert scratch) 4))
+    (for j 0 4
+      (assert (< (at cert j) 256))
+      (set! (at proof j) (at cert j)))
+
+    (for i 0 64
+      (set! (at table i root) (+ 31 (* 9 i)))
+      (set! (at table i hit) true)
+      (set! (at table i index) 72)
+      (set! (at table i records) data))
+
+    (let (mut stats) (type Probes))
+    (let sentinel 0xdd11aa22)
+    (for width 1 65
+      (let rows (window table 0 width))
+      (for slot 0 width
+        (let root (at rows slot root))
+        (let start (+ 72 (% (+ width (* 5 slot)) 8)))
+        (let bytes (window data 0 (+ start 74 32)))
+        (set! (at rows slot records) bytes)
+        (let middle (+ start 34))
+        (for j 0 4
+          (set! (at bytes (+ middle 2 j)) (u8 (at proof j))))
+
+        (for trial 0 257
+          (let clean (== trial 256))
+          (let rotated (% (+ (* trial 73) slot 17) 256))
+          (for side 0 2
+            (let pos (+ start (* side 40)))
+            (set! (at bytes pos) 4)
+            (set! (at bytes (+ pos 1)) 128)
+            (let words (view-as u64 (window bytes (+ pos 2) 32)))
+            (for j 0 4
+              (set! (at words j) (at proof j)))
+
+            (when (not clean)
+              (let bit (select (== side 0) trial rotated))
+              (let index (+ pos 2 (/ bit 8)))
+              (set! (at bytes index) (^ (at bytes index) (u8 (<< 1 (% bit 8)))))))
+
+          (set! (at rows slot index) start)
+          (set! (at rows 0 last-row) (u8 (- width (+ slot 1))))
+          (for frame 0 3
+            (let before (at rows slot index))
+            (for j 0 5
+              (set! (at cert j) sentinel))
+
+            (when (== frame 1)
+              (assert (== before middle))
+              (let tag (view-as u16 (window bytes middle 2)))
+              (set! (at tag 0) (u16 (+ 4097 trial (<< (& trial 1) 15))))
+              (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+              (assert (== (at rows slot index) middle))
+              (for j 0 5
+                (assert (== (at cert j) sentinel)))
+
+              (set! stats.rejects (+ stats.rejects 1))
+              (set! (at tag 0) 4))
+            (let n (cache-search rows root code goals 1 cert scratch))
+            (assert (and (== n 4) (== (at cert 4) sentinel)))
+            (assert (== (at rows 0 last-row) slot))
+            (assert (== (at rows slot index) (+ before (select (== frame 1) 6 34))))
+            (let bad (and (not clean) (!= frame 1)))
+            (let bit (select (== frame 0) trial rotated))
+            (for j 0 4
+              (let mask
+                (select (and bad (== j (/ bit 64))) (<< (u64 1) (% bit 64)) (u64 0)))
+              (assert (== (at cert j) (^ (at proof j) mask))))
+
+            (assert (== (verify code goals 1 cert n scratch) (not bad)))
+            (when bad (set! stats.flips (+ stats.flips 1)))
+            (when clean (set! stats.hits (+ stats.hits 1)))))
+
+        (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+        (assert (== (at rows slot index) (+ start 74)))
+        (set! stats.rejects (+ stats.rejects 1))))
+
+    (return stats))
+
   (fn reseal () u64
     (uses linux)
     (bounds (stack 4096) (steps 8589934592))
@@ -609,6 +699,7 @@
     (when (== (argc) 2)
       (let stream
         (cond
+          (on (same (argv 1) "recover") (recover code goals cert scratch))
           (on (same (argv 1) "refill") (refill code goals cert scratch))
           (on (same (argv 1) "mirror") (mirrored code goals cert scratch))
           (on (same (argv 1) "retry") (retry code goals cert scratch))
