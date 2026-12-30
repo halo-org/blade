@@ -1429,6 +1429,50 @@ def guard_result_forms():
             yield from marked_forms(site, leaves)
 
 
+def array_extent_forms():
+    # An array ends after its extent. The next integer may be the
+    # size of an outer array, a field offset or a constant initializer.
+    # A nested element type must not move the diagnostic into that type.
+    sites = tuple(module(site) for site in (
+        '(type Row FOCUS)', '(type Grid (array FOCUS 32))',
+        '(const mask FOCUS 0)', '(struct Header (layout 128 8) (keys FOCUS 24))',
+        '(struct Frame (items FOCUS) (count u32))',
+        '(enum Packet u8 (Data 3 FOCUS) (End 4))',
+        '(fn get ((table FOCUS) (n u64)) T n)',
+        '(fn fetch (generic T (needs read () FOCUS)) () T x)',
+        '(fn rows () FOCUS (uses linux) (load))',
+        '(effect Log (op save ((row FOCUS)) unit (uses (read row))))',
+        '(effect Storage (op read () FOCUS) (op reset () unit))'))
+    sites += tuple(function(site) for site in (
+        '(let data (type FOCUS 1)) n', '(type (mut-slice FOCUS) (view data))',
+        '(apply (fn ((items FOCUS) (index T)) index) table n)',
+        '(handle n (with E (op get () FOCUS (fetch))))',
+        '(return (type (array FOCUS 8)))'))
+    for ty in nested_forms('(ref Key)', ('(slice FOCUS)', '(array FOCUS 17)')):
+        leaves = (f'(array {ty} 1~)', f'(array (slice {ty}) 0x20~)',
+                  f'(array (mut-slice {ty}) 64~)', f'(array (array {ty} 4) 8~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
+def attribute_forms():
+    # Attribute heads also serve as parameter labels. After a nested
+    # result type the same head takes no argument, one integer or one
+    # name. Only a close may resume the signature or start the body.
+    signatures = ('(fn run PARAMS TYPE FOCUS 0)',
+                  '(fn copy PARAMS TYPE FOCUS (uses) n)',
+                  '(fn get PARAMS TYPE FOCUS (spec (ensures true)) n)',
+                  '(fn make PARAMS TYPE FOCUS (bounds (stack 32) (steps 50)) value)')
+    params = ('()', '((ct T))', '((intrinsic T))', '((stack-fuel T))')
+    leaves = ('(ct~)', '(stack-fuel 3~)', '(intrinsic split-lt-u64~)',
+              '(intrinsic sha256-block~)')
+    for ty in nested_forms('(mut-ref Item)', ('(array FOCUS 9)', '(mut-slice FOCUS)')):
+        for signature in signatures:
+            site = module(signature.replace('TYPE', ty))
+            for group in params:
+                yield from marked_forms(site.replace('PARAMS', group), leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1449,7 +1493,8 @@ def recovery_boundaries(cli, grammars):
                                      negation_forms(), shift_forms(),
                                      quotient_forms(), comparison_forms(),
                                      difference_forms(), borrow_forms(),
-                                     indexed_field_forms(), guard_result_forms()):
+                                     indexed_field_forms(), guard_result_forms(),
+                                     array_extent_forms(), attribute_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1505,7 +1550,7 @@ def recovery_boundaries(cli, grammars):
                         + 384 + 256 + 320 + 256 + 256 + 384 + 256 + 256 + 384
                         + 256 + 384 + 256 + 320 + 640 + 512 + 512
                         + 512 + 560 + 512 + 512 + 512 + 512 + 512 + 512
-                        + 512 + 576 + 512 + 512 + 512 + 512)
+                        + 512 + 576 + 512 + 512 + 512 + 512 + 512 + 512)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
