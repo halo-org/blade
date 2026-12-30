@@ -844,7 +844,7 @@
 
   (fn converted-value ((c (ref Driver)) (id u64) (t u64) (store-only bool)) unit
     (uses (write c))
-    (bounds (stack 190056) (steps 288230376151711744))
+    (bounds (stack 185976) (steps 288230376151711744))
 
     (when
       (and
@@ -911,64 +911,27 @@
         (or (== (shape base) 2) (shared-source c source))
         (+ 0x200000 (elem packed)) packed)))
 
-  (fn indexed-string ((c (ref Driver)) (id u64) (init u64)) bool
-    (uses (read c))
-    (bounds (stack 80) (steps 33554432))
-
-    (when
-      (or (other-tag c init Tok.Bytes) (!= (at c.nodes (- id 1) flat) ImmutableBinding))
-      (return false))
-    (for i (+ init 1) (next c c.current)
-      (when
-        (and
-          (== (at c.symbol id) (at c.symbol i))
-          (neither (at c.nodes (- i 1) kind) Tok.At Tok.Len))
-        (return false)))
-
-    (return true))
-
-  (fn bind-string ((c (ref Driver)) (id u64) (init u64)) bool
-    (uses (write c))
-    (bounds (stack 1264) (steps 35184372088832))
-
-    (let r (home c id))
-    (when
-      (or
-        (is-zero r) c.matches c.effects c.trace
-        (not (indexed-string c id init))
-        (not (unmarked c)))
-      (return false))
-    (let addr (string-address c init true))
-    (let size (- (+ 0x400000 c.out.used) addr))
-    (reg-literal c.out 0 addr)
-    (mov c.out r 0)
-    (activate c r)
-    (set! c.held-word (| (<< c.out.used 32) r))
-    (local c id (+ 0x400002 (<< size 24)) (<< r 32))
-    (set! (at c.locals (- c.top 1) shared) true)
-    (return true))
-
   (const ElementHome u64 1)
 
-  (fn element-only ((c (ref Driver)) (id u64) (init u64)) bool
+  (fn direct-elements ((c (ref Driver)) (id u64) (init u64) (literal bool)) bool
     (uses (read c))
-    (bounds (stack 72) (steps 67108864))
+    (bounds (stack 80) (steps 67108864))
 
-    (when
-      (or
-        (!= (& c.held-word 0xffff0000) SingleSlice)
-        (!= (at c.nodes (- id 1) kind) Tok.Let)
-        (!= (at c.nodes (- id 1) flat) ImmutableBinding))
-      (return false))
+    (when (!= (at c.nodes (- id 1) flat) ImmutableBinding) (return false))
     (for i (next c init) (next c c.current)
       (when (== (at c.symbol id) (at c.symbol i))
-        (when
-          (or
-            (neither (at c.nodes (- i 1) kind) Tok.At Tok.Put)
-            (!= (at c.nodes (+ i 1) kind) Tok.Integer)
-            (!= (at c.nodes (+ i 1) size) 1)
-            (!= (at c.source (at c.nodes (+ i 1) start)) 48))
-          (return false))))
+        (let access (at c.nodes (- i 1) kind))
+        (if literal
+          (body
+            (when (neither access Tok.At Tok.Len) (return false)))
+          (body
+            (when
+              (or
+                (neither access Tok.At Tok.Put)
+                (!= (at c.nodes (+ i 1) kind) Tok.Integer)
+                (!= (at c.nodes (+ i 1) size) 1)
+                (!= (at c.source (at c.nodes (+ i 1) start)) 48))
+              (return false))))))
 
     (return true))
 
@@ -984,7 +947,9 @@
       (and clean c.tuned
         (== (shape t) 3)
         (nonzero init)
-        (element-only c id init)
+        (== (& c.held-word 0xffff0000) SingleSlice)
+        (tagged c (- id 1) Tok.Let)
+        (direct-elements c id init false)
         (peel-slice c init true))
       (set! pos ElementHome))
     (when
@@ -993,7 +958,10 @@
         (and
           (is-zero pos)
           (aggregate-value t)
-          (not (and clean (indexed-string c id init)))))
+          (not
+            (and clean
+              (tagged c init Tok.Bytes)
+              (or (== (shape t) 4) (direct-elements c id init true))))))
       (if (is-zero init)
         (body
           (set! pos (fresh-object c (type-width c t))))
@@ -1032,7 +1000,10 @@
           (mov c.out r 0)
           (when clean (set! c.held-word (| (<< c.out.used 32) r)))))
       (activate c r))
-    (let shared (and (== (shape t) 1) (shared-source c init)))
+    (let shared
+      (or
+        (and (== (shape t) 1) (shared-source c init))
+        (and (== (shape t) 4) (tagged c init Tok.Bytes))))
     (local c id t (| pos (<< r 32)))
     (set! (at c.locals (- c.top 1) shared) shared))
 
@@ -1710,7 +1681,7 @@
 
   (fn place ((c (ref Driver)) (id u64) (reading bool)) u64
     (uses (write c))
-    (bounds (stack 190128) (steps 288230376151711744))
+    (bounds (stack 186048) (steps 288230376151711744))
 
     (let k (kind c id))
     (when (== k Tok.Name)
@@ -1739,9 +1710,9 @@
       (set! ty (read-location c base true 0 true)))
     (when (is-zero ty) (set! ty (expression c base)))
     (when (== k 29) (return (field-slot c id ty idx reading)))
-    (when (neither k Tok.At Tok.Put) (die c id 26))
+    (reject-if c id 26 (neither k Tok.At Tok.Put))
     (when (== (shape ty) 2)
-      (when (== k Tok.Put) (die c base 43))
+      (reject-if c base 43 (== k Tok.Put))
       (mark-shared c id))
     (let item (elem ty))
     (when (literal-offset c id ty idx reading 0 0) (return item))
@@ -1838,7 +1809,7 @@
     (set! row.ty ty)
     (return ty))
 
-  (fn string-address ((c (ref Driver)) (id u64) (raw bool)) u64
+  (fn emit-string ((c (ref Driver)) (id u64) (raw bool)) u64
     (uses (write c))
     (bounds (stack 312) (steps 8589934592))
 
@@ -1887,17 +1858,20 @@
         (bind o skip)))
     (let address (+ first 0x400000))
     (when (nonzero bucket)
-      (let row (ref (at c.values bucket)))
-      (set! row.lo id)
-      (set! row.hi address))
+      (set! (at c.values bucket lo) id)
+      (set! (at c.values bucket hi) address))
     (when (nonzero (len c.string-log)) (note-string c id false))
+    (when raw
+      (let size (- o.used first))
+      (reg-literal o 0 address)
+      (return size))
     (return address))
 
   (fn string-value ((c (ref Driver)) (id u64) (push bool)) u64
     (uses (write c))
     (bounds (stack 360) (steps 8589936807))
 
-    (let addr (string-address c id false))
+    (let addr (emit-string c id false))
     (mark-site c 8)
     (if push
       (body
@@ -2681,7 +2655,7 @@
 
   (fn arith ((c (ref Driver)) (id u64) (k u64) (flags bool)) u64
     (uses (write c))
-    (bounds (stack 190208) (steps 288230376151711744))
+    (bounds (stack 186128) (steps 288230376151711744))
 
     (let (mut a) (child id))
     (let (mut b) (next c a))
@@ -2813,7 +2787,7 @@
     (when (or (== t 13) (== (shape t) 5))
       (when (!= t rhs) (die-type c id 28 "mismatched float/vector operands" t rhs))
       (let (mut scalar) (select-word (== k 5) 0x5c (select-word (== k 3) 0x59 0x58)))
-      (when (outside k 3 6) (die c id 28))
+      (reject-if c id 28 (outside k 3 6))
       (when (== t 13)
         (when (== k 6)
           (le o 0x7fffffffc1f7 6)
@@ -2823,7 +2797,7 @@
         (byte o scalar)
         (le o 0xc07e0f66c1 5)
         (return t))
-      (when (== k 6) (die c id 28))
+      (reject-if c id 28 (== k 6))
       (fixed o "0f1000 0f104810 0f1011 0f105910")
       (le24 o (+ 0xc2000f (<< scalar 8)))
       (le24 o (+ 0xcb000f (<< scalar 8)))
@@ -2902,7 +2876,7 @@
 
   (fn argument ((c (ref Driver)) (id u64) (t u64)) unit
     (uses (write c))
-    (bounds (stack 190152) (steps 288230376151711744))
+    (bounds (stack 186072) (steps 288230376151711744))
 
     (let o c.out)
     (let scalar (numeric (u32 t)))
@@ -3660,7 +3634,7 @@
 
   (fn invoke ((c (ref Driver)) (d u64) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 190368) (steps 288230376151711744))
+    (bounds (stack 186288) (steps 288230376151711744))
 
     (let o c.out)
     (when (is-zero d)
@@ -3729,12 +3703,7 @@
           (body
             (emit-imm c (u32 action) (>> action 32)))
           (body
-            (load-op o t)
-            (if (== action 1)
-              (body
-                (byte o 0))
-              (body
-                (offset o 0 (- action 1))))))
+            (at-offset o (- action 1) t true)))
         (return t)))
     (let (mut bytes) (type u64))
     (while (< p ret)
@@ -3771,12 +3740,7 @@
         (body
           (le o 0x595959 (>> bytes 3)))
         (body
-          (if (< bytes 128)
-            (body
-              (le24-byte o 0xc48348 bytes))
-            (body
-              (le24 o 0xc48148)
-              (le32 o bytes))))))
+          (emit-imm c 0xc48348 bytes))))
     (when (nonzero c.tags) (fx-dispatch c d))
     (return t))
 
@@ -3961,7 +3925,7 @@
 
   (fn apply ((c (ref Driver)) (id u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 190544) (steps 288230376151711744))
+    (bounds (stack 186448) (steps 288230376151711744))
 
     (let o c.out)
     (let a (child id))
@@ -4002,7 +3966,7 @@
 
   (fn builtin ((c (ref Driver)) (id u64) (end u64) (s (slice u8))) u64
     (uses (write c) (read s))
-    (bounds (stack 190416) (steps 288230376151711744))
+    (bounds (stack 186320) (steps 288230376151711744))
 
     (let o c.out)
     (let a (child id))
@@ -4238,10 +4202,7 @@
         (byte o 0x50))
       (when
         (and c.tuned (not reading) (not opening) (tagged c b Tok.Bytes) (unmarked c))
-        (let address (string-address c b true))
-        (let n (- (+ 0x400000 o.used) address))
-        (reg-literal o 0 address)
-        (reg-literal o 2 n)
+        (reg-literal o 2 (emit-string c b true))
         (le32 o 0x5fc68948)
         (syscall o 1)
         (return 9))
@@ -4307,7 +4268,7 @@
   (fn value-block ((c (ref Driver)) (id u64)) u64
     (stack-fuel 1)
     (uses (write c))
-    (bounds (stack 190976) (steps 288230376151711744))
+    (bounds (stack 186880) (steps 288230376151711744))
 
     (let saved c.top)
     (let caller c.spills)
@@ -4378,14 +4339,14 @@
 
   (fn condition ((c (ref Driver)) (id u64)) unit
     (uses (write c))
-    (bounds (stack 190048) (steps 288230376151711744))
+    (bounds (stack 185968) (steps 288230376151711744))
 
     (let ty (expression c id))
     (when (!= ty 1) (die-type c id 45 "condition must have type 'bool'" 1 ty)))
 
   (fn false-chain ((c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 190088) (steps 288230376151711744))
+    (bounds (stack 186008) (steps 288230376151711744))
 
     (let test (child id))
     (when (not c.traced) (return (branch-if c test false 0)))
@@ -4396,7 +4357,7 @@
 
   (fn value-if ((c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 190392) (steps 288230376151711744))
+    (bounds (stack 186312) (steps 288230376151711744))
 
     (let test (child id))
     (let yes (next c test))
@@ -4435,7 +4396,7 @@
   (fn expression ((c (ref Driver)) (id u64)) u64
     (stack-fuel 1)
     (uses (write c))
-    (bounds (stack 190736) (steps 288230376151711744))
+    (bounds (stack 186640) (steps 288230376151711744))
 
     (let k (expression-kind c id))
     (let a (child id))
@@ -4668,7 +4629,7 @@
 
   (fn assign ((c (ref Driver)) (a u64) (v u64)) unit
     (uses (write c))
-    (bounds (stack 190272) (steps 288230376151711744))
+    (bounds (stack 186192) (steps 288230376151711744))
 
     (when (tagged c a Tok.Name)
       (let index (find-slot c a))
@@ -5695,7 +5656,7 @@
   (fn branch-if ((c (ref Driver)) (id u64) (yes bool) (chain u64)) u64
     (stack-fuel 1)
     (uses (write c))
-    (bounds (stack 190320) (steps 288230376151711744))
+    (bounds (stack 186240) (steps 288230376151711744))
 
     (let k (expression-kind c id))
     (let a (child id))
@@ -5943,7 +5904,7 @@
 
   (fn statement ((c (ref Driver)) (id u64)) unit
     (uses (write c))
-    (bounds (stack 190896) (steps 288230376151711744))
+    (bounds (stack 186800) (steps 288230376151711744))
 
     (let o c.out)
     (let k (kind c id))
@@ -5958,8 +5919,14 @@
       (return unit))
     (when (== k Tok.Let)
       (when
-        (and (tagged c b Tok.Bytes) (not (discard-binding c id)) (bind-string c a b))
-        (return unit))
+        (and c.tuned
+          (tagged c b Tok.Bytes)
+          (not (or c.matches c.effects c.trace))
+          (nonzero (home c a))
+          (not (discard-binding c id))
+          (unmarked c)
+          (direct-elements c a b true))
+        (return (initialize c a (+ 0x400002 (<< (emit-string c b true) 24)) b)))
       (let t (expression c b))
       (when (discard-binding c id) (return unit))
       (let (mut nominal) (type u64))
@@ -6401,7 +6368,7 @@
   (fn block ((c (ref Driver)) (id u64) (resume u64) (parent-loop u64)) unit
     (stack-fuel 1)
     (uses (write c))
-    (bounds (stack 191000) (steps 288230376151711744))
+    (bounds (stack 186904) (steps 288230376151711744))
 
     (reject-if c id 41 (other-tag c id Tok.Body))
     (when (and (== (at c.nodes id flat) Destination.Tail) (neither c.result-type 10 14))
@@ -6578,7 +6545,7 @@
 
   (fn function ((c (ref Driver)) (d u64) (small bool)) unit
     (uses (write c))
-    (bounds (stack 190480) (steps 576460752303423488))
+    (bounds (stack 186400) (steps 576460752303423488))
 
     (let o c.out)
     (set! c.current d)
@@ -6864,7 +6831,7 @@
 
   (fn emit-functions ((c (ref Driver)) (first u64) (stop u64)) bool
     (uses linux (write c))
-    (bounds (stack 190576) (steps 612489549322387456))
+    (bounds (stack 186496) (steps 612489549322387456))
 
     (for j first stop
       (invariant (<= j c.globals))
@@ -6900,7 +6867,7 @@
 
   (fn emit-core ((c (ref Driver)) (checking bool) (pages (mut-slice u8))) bool
     (uses linux (write c pages))
-    (bounds (stack 191088) (steps 648518346341351424))
+    (bounds (stack 187008) (steps 648518346341351424))
 
     (let o c.out)
     (set! c.sites 0)
@@ -7003,7 +6970,7 @@
 
   (fn emit-wide ((c (ref Driver))) bool
     (uses linux (write c))
-    (bounds (stack 191264) (steps 720575940379279360))
+    (bounds (stack 187184) (steps 720575940379279360))
     (spec
       (requires c.tuned (== (len c.relocs) 1048576))
       (ensures (not c.tuned)))
@@ -7288,7 +7255,7 @@
 
   (fn emit-fragments ((c (ref Driver)) (pages (mut-slice u8))) bool
     (uses linux (write c pages))
-    (bounds (stack 190968) (steps 630503947831869440))
+    (bounds (stack 186888) (steps 630503947831869440))
 
     (let (mut archive) (type Archive))
     (let a (ref archive))
@@ -7816,7 +7783,7 @@
       (costing bool)
       (resources bool)) u64
     (uses linux (write c))
-    (bounds (stack 191736) (steps 5764607523034234880))
+    (bounds (stack 187656) (steps 5764607523034234880))
 
     (let o c.out)
     (let (mut space) (type Workspace (Workspace (view-as u8 c.values) 0)))
