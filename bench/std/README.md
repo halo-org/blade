@@ -2697,3 +2697,36 @@ Rows and threads start at zero. Fields take one byte unless noted.
 Independent Python checks split repeated bit strings, compare complete
 thread histories, enumerate weft masks and build all pedal unions.
 Input coverage, result framing and digest checks match the fair choices.
+
+## Train schedules and fares
+
+Each `zzrail-<operation>-<n>-<salt>` row uses the same inputs and
+checksum scheme as the fair choices. Positions start at zero. Each
+position contributes the following bytes in input order.
+
+- `zzrail_braking` gives the greatest possible speed at each marker.
+  The speed limit is one plus the digit. The train starts at rest one
+  marker before the first and stops one marker after the last. Speed
+  can rise by two or fall by one per marker. A forward pass limits
+  acceleration. A backward pass leaves enough room to brake.
+- `zzrail_fares` gives the lowest cost to cover all days from this day
+  onward, then the number of optimal plans as a little-endian 16-bit
+  count. Buy a ticket on the first uncovered day. A single day costs
+  one plus its digit. Three days cost ten and six days cost sixteen.
+  A pass can extend past the last day.
+- `zzrail_transfers` gives the latest departure on each leg and the
+  wait before the next departure or the final deadline at tick 144.
+  For digit `d`, trains depart every `d + 2` ticks from tick zero. Travel
+  takes `1 + (d mod 3)` ticks. An arrival can connect
+  to a departure at the same tick.
+- `zzrail_tunnel` gives each train's earliest entry and exit ticks.
+  Train `i` arrives at tick `2i`. The high bit gives the direction and
+  the low two bits add to a crossing time of two ticks. Entry and exit
+  each follow strict arrival order. Two trains can share the tunnel in
+  one direction. An exit frees a place immediately, but the opposite
+  direction must wait two ticks after the last exit.
+
+Independent Python checks apply each marker's limit at every position,
+enumerate ticket plans, search start times using forward connections
+and try tunnel entries one tick at a time. Input coverage, result
+framing and digest checks match the fair choices.
