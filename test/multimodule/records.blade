@@ -845,6 +845,90 @@
 
     (return stats))
 
+  (fn retag
+    ((code (slice Inst))
+      (goals (slice VC))
+      (cert (mut-slice u64))
+      (scratch (mut-slice u64))) Probes
+    (uses (read code goals) (write cert scratch))
+    (bounds (stack 32768) (steps 18446744073709551615))
+
+    (let (mut table) (type (array CacheEntry 64)))
+    (let (mut data) (type (array u8 224)))
+    (let (mut proof) (type (array u64 4)))
+    (assert (== (solve code goals 1 cert scratch) 4))
+    (for j 0 4
+      (assert (< (at cert j) 256))
+      (set! (at proof j) (at cert j)))
+
+    (for i 0 64
+      (set! (at table i root) (+ 1 (* 31 i)))
+      (set! (at table i hit) true)
+      (set! (at table i index) 72)
+      (set! (at table i records) data))
+
+    (let (mut stats) (type Probes))
+    (let sentinel 0xc55c3aa3)
+    (for width 1 65
+      (let rows (window table 0 width))
+      (for slot 0 width
+        (let start (+ 72 (% (+ width (* 5 slot)) 8)))
+        (let root (at rows slot root))
+        (let compact (% (+ slot (* 2 width)) 4))
+        (set! (at rows slot index) start)
+        (for frame 0 4
+          (let wide (!= frame compact))
+          (let pos (at rows slot index))
+          (let end (+ pos (select wide 34 6)))
+          (let span (select wide 256 32))
+          (let tag (view-as u16 (window data pos 2)))
+          (set! (at rows slot records) (window data 0 (+ end 32)))
+          (for trial 0 (+ span 1)
+            (let bad (< trial span))
+            (let bit (% (+ (* trial 71) slot frame) span))
+            (let lane (/ bit (select wide 64 8)))
+            (let mask (select bad (<< (u64 1) (% bit (select wide 64 8))) (u64 0)))
+            (for j 0 4
+              (let value (^ (at proof j) (select (== lane j) mask (u64 0))))
+              (if wide
+                (body
+                  (set! (at (view-as u64 (window data (+ pos 2) 32)) j) value))
+                (body
+                  (set! (at data (+ pos 2 j)) value))))
+
+            (for j 0 5
+              (set! (at cert j) sentinel))
+
+            (let left (- span trial))
+            (let count (select (< left 3) (- 4097 left) (+ trial (select wide 33 1))))
+            (set! (at tag 0) (u16 (+ count (select wide 0 32768))))
+            (set! (at rows slot index) pos)
+            (set! (at rows 0 last-row) (u8 width))
+            (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+            (assert (and (== (at rows slot index) pos) (== (at rows 0 last-row) slot)))
+            (for j 0 5
+              (assert (== (at cert j) sentinel)))
+
+            (set! stats.rejects (+ stats.rejects 1))
+            (set! (at tag 0) (select wide 32772 4))
+            (let n (cache-search rows root code goals 1 cert scratch))
+            (assert (and (== n 4) (== (at cert 4) sentinel)))
+            (assert (and (== (at rows slot index) end) (== (at rows 0 last-row) slot)))
+            (for j 0 4
+              (let diff (select (== lane j) mask (u64 0)))
+              (assert (== (at cert j) (^ (at proof j) diff))))
+
+            (assert (== (verify code goals 1 cert n scratch) (not bad)))
+            (if bad
+              (body
+                (set! stats.flips (+ stats.flips 1)))
+              (body
+                (set! stats.hits (+ stats.hits 1))))))
+
+        (assert (== (at rows slot index) (+ start 108)))))
+
+    (return stats))
+
   (fn reseal () u64
     (uses linux)
     (bounds (stack 4096) (steps 8589934592))
@@ -876,6 +960,7 @@
     (when (== (argc) 2)
       (let stream
         (cond
+          (on (same (argv 1) "retag") (retag code goals cert scratch))
           (on (same (argv 1) "gaps") (gaps code goals cert scratch))
           (on (same (argv 1) "triplets") (triplets code goals cert scratch))
           (on (same (argv 1) "recover") (recover code goals cert scratch))
