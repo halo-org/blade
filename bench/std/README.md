@@ -1647,3 +1647,42 @@ Independent Python references compare prefix sums, enumerate suffixes,
 find missing values by set subtraction and cut where the two sides
 have disjoint sets of values. Both hashlib and libsodium check the
 digests. Neither is needed to run the benchmarks.
+
+## Water and visibility on square maps
+
+Each `zwater-<operation>-<n>-<levels>` row processes 64 maps of `n` by `n`
+cells. Heights range from zero through `levels - 1`. The maps include
+concentric steps, checkerboards, ramps and flat ground. Cells must share
+an edge to be neighbors. Cell indices start at zero in row order. Results
+use one byte per field except for the coastline length. Each operation
+folds the SHA-512 digest of each result into the row checksum.
+
+- `zwater_basins` routes one unit of water from each cell to its lowest
+  strictly lower neighbor. Ties favor the lower index. A cell without a
+  lower neighbor keeps the water. An uphill pass finds the final sink
+  for each cell. A downhill pass counts units passing through or ending
+  at each cell, including its own unit. Each cell records its sink index
+  and count.
+- `zwater_coasts` floods cells at or below each water level in ascending
+  order. A queue finds the flooded cells connected to the map boundary.
+  Each level records the area outside that sea, including inland lakes,
+  and the coastline length as a little-endian 16-bit integer. The length
+  counts edges of land against the sea or the outside of the map.
+- `zwater_filling` fills depressions until water can escape to the map
+  boundary. A queue with one bucket per height expands from the lowest
+  available surface. Each cell records its surface height and water depth.
+- `zwater_horizons` counts visible cells looking north, east, south and
+  west from each cell. A cell is visible if its slope strictly exceeds
+  every nearer slope in that direction. Adding 16 to all slopes lets
+  the scan compare them with unsigned products.
+- `zwater_islands` adds land one height at a time from highest to lowest.
+  It joins adjacent regions by attaching the smaller tree to the larger
+  one. Each link at least doubles the size of the attached region, so
+  at most seven links lead to the root on a map of up to 144 cells.
+  Each height records the number of regions and the largest area.
+
+Independent Python references follow individual water paths, find regions
+by searching from each unvisited cell, fill lakes before measuring the
+coast, relax surface heights until stable and test lines of sight against
+each intervening cell. Both hashlib and libsodium check the digests.
+Neither is needed to run the benchmarks.
