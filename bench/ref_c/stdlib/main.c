@@ -436,5 +436,11 @@ int main(void) {
     bench_pulsetaps();
     bench_pulseways();
     bench_pulsevote();
+    bench_pulsebalance();
+    bench_pulsefill();
+    bench_pulsepack();
+    bench_pulsebands();
+    bench_pulseranks();
+    bench_pulsequeue();
     return fflush(stdout) != 0;
 }

@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 4,001 workloads in both Blade Dev and Release,
+The first command checks 4,097 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -302,6 +302,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [pulsetaps](pulsetaps.blade) | Fixed-width toggles to clear a line of bits |
 | [pulseways](pulseways.blade) | Alternating subsequences by length and final bit |
 | [pulsevote](pulsevote.blade) | Synchronous majority updates around a ring |
+| [pulsebalance](pulsebalance.blade) | Balanced intervals ending at each position and the first longest one |
+| [pulsefill](pulsefill.blade) | Lit sites and connected runs as pulses spread around a ring |
+| [pulsepack](pulsepack.blade) | Largest nonadjacent selections of set bits and their multiplicity |
+| [pulsebands](pulsebands.blade) | Counts and total lengths of intervals by number of set bits |
+| [pulseranks](pulseranks.blade) | Lexicographic rank and multiplicity of every cyclic rotation |
+| [pulsequeue](pulsequeue.blade) | Waits, peak backlog and unused service slots in a FIFO |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -325,7 +331,8 @@ calculating ratios and medians.
 
 The report collects the final batches in helpers to keep the launch
 code within the verifier's per-function limit. It checks the rows in
-the same order as the C driver.
+the same order as the C driver. It builds the report in a single
+1 MiB buffer and publishes it only after all rows pass.
 
 The columns ending in `_ns` give median nanoseconds. For byte workloads,
 `_Bps` gives bytes per second at those medians. For other workloads,
@@ -1682,6 +1689,49 @@ which bits change. A bit that matches a neighbor stays fixed, so only
 changing bits with two changing neighbors flip again. For a signal of
 `n` bits, both record the mask after each of `n` rounds, then the last
 round with a change or zero for an initially stable signal.
+
+A balanced interval contains equal numbers of zeros and ones. At each
+position C scans backward for every balanced interval ending there.
+Blade counts earlier prefixes with the same excess of ones over zeros.
+Both record the count and longest length at each position, then the
+first position with the greatest length, or zero if none balance.
+
+The fill rows spread light to both neighbors at each step. C rotates a
+bit mask in each direction and takes the union with the original mask.
+Blade groups the dark gaps by length. Each step removes up to two dark
+sites per gap. When the ring has both light and dark sites, the number of
+remaining gaps equals the number of lit runs. Both record the lit
+population and run count before each step. A full ring counts as one
+run.
+
+The packing rows select as many set bits as possible without selecting
+neighbors on a line. C compares taking and skipping the last position,
+adding the counts on ties. Blade treats runs of ones independently.
+An odd run has one largest selection. A run of length 2k has k + 1
+ways to select k bits. Both record the best size and number of choices
+for every nonempty prefix, counting the empty selection once.
+
+The bands rows group nonempty intervals by how many ones they contain.
+C extends each interval one bit at a time. Blade groups prefix lengths
+by the number of ones seen so far. Pairing groups k apart gives all
+intervals containing k ones. Within one group of m consecutive prefix
+lengths, the sum of distances is (m³ − m) / 6. Both record the interval
+count and total length for each k from zero to the number of ones.
+
+The rank rows compare rotations starting at every position. C scans
+backward over two laps for each relative offset, remembering which bit
+wins at the next mismatch. Blade compares packed words with the first
+bit in the most significant position. Both record how many rotations
+are strictly smaller and how many are equal, including the rotation
+itself.
+
+In the queue rows a one adds a request and a zero serves the oldest
+pending request. C keeps a FIFO. Blade lists arrival and service times
+separately. The greatest excess of earlier service slots over arrivals
+counts the slots that went unused before each arrival. Skipping those
+slots gives the service time by rank. Both record waits in arrival
+order, using the signal length for requests still pending, then the
+peak queue length and the total number of unused slots.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

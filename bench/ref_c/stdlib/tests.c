@@ -211,6 +211,12 @@
 #include "pulsetaps.h"
 #include "pulseways.h"
 #include "pulsevote.h"
+#include "pulsebalance.h"
+#include "pulsefill.h"
+#include "pulsepack.h"
+#include "pulsebands.h"
+#include "pulseranks.h"
+#include "pulsequeue.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -2590,6 +2596,72 @@ static void pulsevote_cases(void) {
           "isolated pulse disappears in the first round");
 }
 
+static void pulsebalance_cases(void) {
+    check(pulsebalance_sample(1, 0, 1, 1) == UINT64_C(0x9ffaac085635bc91),
+          "one zero has no balanced suffix");
+    check(pulsebalance_sample(1, 1, 32, 15) == UINT64_C(0x82db71a601531893),
+          "no balanced suffix in thirty-two ones");
+    check(pulsebalance_sample(1, 2, 6, 2) == UINT64_C(0xd531b2b5e6925b16),
+          "three balanced suffixes at the last position");
+    check(pulsebalance_sample(1, 47, 8, 6) == UINT64_C(0xf1952ac3f0c04bdb),
+          "the last six bits balance");
+}
+
+static void pulsefill_cases(void) {
+    check(pulsefill_sample(1, 0, 1, 1) == UINT64_C(0x08a97b0004e7feab),
+          "the empty ring stays dark");
+    check(pulsefill_sample(1, 1, 32, 15) == UINT64_C(0x0dfe267b973c6a21),
+          "a full ring is one run");
+    check(pulsefill_sample(1, 2, 6, 2) == UINT64_C(0xd9e8ec9ae32279d5),
+          "three gaps close in one round");
+    check(pulsefill_sample(1, 47, 8, 6) == UINT64_C(0x0ec50f5ebe740f8d),
+          "two runs merge before the last gap closes");
+}
+
+static void pulsepack_cases(void) {
+    check(pulsepack_sample(1, 0, 1, 1) == UINT64_C(0x08a97a0004e7fcf8),
+          "the empty selection is unique");
+    check(pulsepack_sample(1, 1, 32, 15) == UINT64_C(0xaf543bf3c1259a81),
+          "seventeen ways to pick sixteen ones");
+    check(pulsepack_sample(1, 2, 6, 2) == UINT64_C(0x5a11f7faf31c93b5),
+          "the isolated ones are all required");
+    check(pulsepack_sample(1, 47, 8, 6) == UINT64_C(0x698895a8814095c8),
+          "either of the last two pulses can be chosen");
+}
+
+static void pulsebands_cases(void) {
+    check(pulsebands_sample(1, 0, 1, 1) == UINT64_C(0x08a6160004e51d35),
+          "one interval with no set bits");
+    check(pulsebands_sample(1, 1, 32, 15) == UINT64_C(0x67a40a061bf225a9),
+          "thirty-one length-two intervals with two ones");
+    check(pulsebands_sample(1, 2, 6, 2) == UINT64_C(0xab57fda417fe211f),
+          "two intervals hold all three pulses");
+    check(pulsebands_sample(1, 47, 8, 6) == UINT64_C(0x03c44e8fc196d07c),
+          "nine empty intervals span fourteen positions");
+}
+
+static void pulseranks_cases(void) {
+    check(pulseranks_sample(1, 0, 1, 1) == UINT64_C(0x08a97a0004e7fcf8),
+          "one rotation including itself");
+    check(pulseranks_sample(1, 1, 32, 15) == UINT64_C(0x262271a91abbbda1),
+          "all thirty-two rotations tie");
+    check(pulseranks_sample(1, 2, 6, 2) == UINT64_C(0x9c78bc15c9475131),
+          "two groups of three equal rotations");
+    check(pulseranks_sample(1, 47, 8, 6) == UINT64_C(0x8ba732a1f0828318),
+          "the initial rotation is the unique minimum");
+}
+
+static void pulsequeue_cases(void) {
+    check(pulsequeue_sample(1, 0, 1, 1) == UINT64_C(0x08a97a0004e7fcf8),
+          "an idle slot and no arrivals");
+    check(pulsequeue_sample(1, 1, 32, 15) == UINT64_C(0x87ee0f1efa1ec829),
+          "all thirty-two arrivals remain queued");
+    check(pulsequeue_sample(1, 2, 6, 2) == UINT64_C(0xb5dd49ecd824359c),
+          "one idle slot and one pending arrival");
+    check(pulsequeue_sample(1, 47, 8, 6) == UINT64_C(0xb226dbb61fd7ed31),
+          "four idle slots and two queued arrivals");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -2818,4 +2890,10 @@ void test_kernels(void) {
     pulsetaps_cases();
     pulseways_cases();
     pulsevote_cases();
+    pulsebalance_cases();
+    pulsefill_cases();
+    pulsepack_cases();
+    pulsebands_cases();
+    pulseranks_cases();
+    pulsequeue_cases();
 }
