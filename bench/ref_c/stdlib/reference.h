@@ -260,6 +260,12 @@ void bench_cardmex(void);
 void bench_rankleaps(void);
 void bench_tradegain(void);
 void bench_deckends(void);
+void bench_deckfloor(void);
+void bench_trickplay(void);
+void bench_pairarcs(void);
+void bench_rankriffle(void);
+void bench_deckbalance(void);
+void bench_deckorbit(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,

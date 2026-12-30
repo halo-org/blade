@@ -289,6 +289,12 @@ if ! "$compiler" "$@" -std=c11 -pedantic -Wall -Wextra -Werror -O3 -ffunction-se
     "$src/bench_rankleaps.c" "$src/rankleaps.c" \
     "$src/bench_tradegain.c" "$src/tradegain.c" \
     "$src/bench_deckends.c" "$src/deckends.c" \
+    "$src/bench_deckfloor.c" "$src/deckfloor.c" \
+    "$src/bench_trickplay.c" "$src/trickplay.c" \
+    "$src/bench_pairarcs.c" "$src/pairarcs.c" \
+    "$src/bench_rankriffle.c" "$src/rankriffle.c" \
+    "$src/bench_deckbalance.c" "$src/deckbalance.c" \
+    "$src/bench_deckorbit.c" "$src/deckorbit.c" \
     "$src/tests.c" -lcrypto -o "$d/gcc"; then
     die 'C reference build failed. Check the C compiler and the OpenSSL development headers and libcrypto.'
 fi
@@ -384,6 +390,7 @@ edges="$edges trimarea skipstop"
 decks='deckalign deckruns cardblocks flipdeck gapjoins sightlines'
 decks="$decks rollcost rangetree swapsort sortcuts ranktrios drawring"
 decks="$decks bubblework stackdeal cardmex rankleaps tradegain deckends"
+decks="$decks deckfloor trickplay pairarcs rankriffle deckbalance deckorbit"
 
 build_suites() {
     target=$1; shift

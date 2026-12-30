@@ -192,6 +192,12 @@
 #include "rankleaps.h"
 #include "tradegain.h"
 #include "deckends.h"
+#include "deckfloor.h"
+#include "trickplay.h"
+#include "pairarcs.h"
+#include "rankriffle.h"
+#include "deckbalance.h"
+#include "deckorbit.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -2390,6 +2396,60 @@ static void deckends_cases(void) {
           "preserved interval changes");
 }
 
+static void deckfloor_cases(void) {
+    check(deckfloor_sample(1, 4, 1, 8) == UINT64_C(0x08a97b0004e7feab),
+          "one window");
+    check(deckfloor_sample(1, 0, 6, 5) == UINT64_C(0x00cfa9e1712ef3fe),
+          "floor drops by one at each width");
+    check(deckfloor_sample(1, 2, 6, 5) == UINT64_C(0xa549546757a19e26),
+          "the third and fourth widths tie");
+}
+
+static void trickplay_cases(void) {
+    check(trickplay_sample(1, 4, 1, 8) == UINT64_C(0x000366000002e329),
+          "no tricks to play");
+    check(trickplay_sample(1, 1, 6, 5) == UINT64_C(0x45ee63cb7a9c2618),
+          "win twice then discard");
+    check(trickplay_sample(1, 3, 6, 5) == UINT64_C(0xcd50095289979093),
+          "win every trick");
+}
+
+static void pairarcs_cases(void) {
+    check(pairarcs_sample(1, 4, 1, 8) == UINT64_C(0x08a97b0004e7feab),
+          "unpaired middle rank");
+    check(pairarcs_sample(1, 0, 6, 5) == UINT64_C(0x887c406a0bdac758),
+          "one pair crosses");
+    check(pairarcs_sample(1, 1, 6, 5) == UINT64_C(0x74522f2fb82e3794),
+          "two consecutive arcs each cross one later arc");
+}
+
+static void rankriffle_cases(void) {
+    check(rankriffle_sample(1, 4, 1, 8) == UINT64_C(0x08a97b0004e7feab),
+          "stationary singleton");
+    check(rankriffle_sample(1, 0, 6, 5) == UINT64_C(0xf22b79b55274c412),
+          "three-round cycle");
+    check(rankriffle_sample(1, 0, 7, 6) == UINT64_C(0xea7188ff51df8270),
+          "odd right half has one extra card");
+}
+
+static void deckbalance_cases(void) {
+    check(deckbalance_sample(1, 4, 1, 8) == UINT64_C(0x08a6160004e51d35),
+          "single point cannot be split");
+    check(deckbalance_sample(1, 2, 6, 5) == UINT64_C(0x02dfb16e7bb8ddc2),
+          "three exact balances");
+    check(deckbalance_sample(1, 63, 32, 8) == UINT64_C(0x208d8ed396ac72c9),
+          "full deck reaches the fifth score word");
+}
+
+static void deckorbit_cases(void) {
+    check(deckorbit_sample(1, 4, 1, 8) == UINT64_C(0x08a97b0004e7feab),
+          "one fixed point");
+    check(deckorbit_sample(1, 2, 6, 5) == UINT64_C(0xafc88cde877bd9da),
+          "six positions in one cycle");
+    check(deckorbit_sample(1, 63, 32, 1) == UINT64_C(0xec3c52280fafa953),
+          "all positions fixed");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -2599,4 +2659,10 @@ void test_kernels(void) {
     rankleaps_cases();
     tradegain_cases();
     deckends_cases();
+    deckfloor_cases();
+    trickplay_cases();
+    pairarcs_cases();
+    rankriffle_cases();
+    deckbalance_cases();
+    deckorbit_cases();
 }

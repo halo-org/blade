@@ -417,5 +417,11 @@ int main(void) {
     bench_rankleaps();
     bench_tradegain();
     bench_deckends();
+    bench_deckfloor();
+    bench_trickplay();
+    bench_pairarcs();
+    bench_rankriffle();
+    bench_deckbalance();
+    bench_deckorbit();
     return fflush(stdout) != 0;
 }

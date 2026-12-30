@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 3,697 workloads in both Blade Dev and Release,
+The first command checks 3,793 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -283,6 +283,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [rankleaps](rankleaps.blade) | Shortest paths to rank zero with jumps set by the current card |
 | [tradegain](tradegain.blade) | Most inversions removed by one exchange from each position |
 | [deckends](deckends.blade) | Fewest moves to either end needed to sort each set of low ranks |
+| [deckfloor](deckfloor.blade) | Highest minimum rank among all windows of each width |
+| [trickplay](trickplay.blade) | Lowest winning card or lowest discard against each target |
+| [pairarcs](pairarcs.blade) | Crossings between arcs joining complementary ranks |
+| [rankriffle](rankriffle.blade) | Position-weighted scores after repeated riffle shuffles |
+| [deckbalance](deckbalance.blade) | Smallest score difference between two hands for each prefix |
+| [deckorbit](deckorbit.blade) | Distance to the lowest position on each permutation cycle |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1526,6 +1532,50 @@ deck. C tries each first untouched rank and scans for successive ranks.
 Blade finds the longest increasing run of positions in rank order. Both
 record the minimum number of moves to sort each restricted deck and
 the sum of these counts.
+
+The floor of a window is its lowest rank. C extends each window one
+card at a time and updates the best floor for that width. Blade finds
+how far each card can extend in either direction before meeting a lower
+rank. A floor attainable at one width also works for all shorter widths
+that keep the card. Both record the highest floor for each width and
+the sum of those floors.
+
+In trick play the first half of the deck is our hand. The second half
+sets the targets in order. Skip the middle card of an odd deck. Play the
+lowest rank that beats the target, or discard the lowest rank if none
+can win. C removes each play from a sorted hand. Blade searches a table
+of available ranks above the target before falling back to the lowest
+rank. Both record each play and the number of wins.
+
+The arc rows pair the highest rank with the lowest, the next highest
+with the next lowest and so on. An odd deck leaves one rank unpaired.
+Two arcs cross if their endpoints alternate. C counts later openings
+still unmatched when each arc closes. Blade maps positions to partners
+and counts positions inside the arc with a partner beyond its end.
+Both record the crossings at the earlier opening position, zeros at
+all other positions and the total.
+
+A riffle interleaves the two halves starting with the right half, which
+gets the extra card if the deck size is odd. C shuffles the deck once
+per round. Blade follows each card through all rounds and adds its rank
+times its one-based position to each round's score. Both record one
+score per round and the highest score after as many rounds as cards.
+
+The balance rows split each prefix into two hands with scores as close
+as possible. Each card scores its rank plus one. C tries assignments
+recursively, starting with the lighter hand. If the remaining points
+cannot close the gap, they all go to the lighter hand. Blade tracks
+reachable scores in a bit set and selects the highest score at most
+half the total. Five words suffice because the full deck scores at
+most 528. Both record the minimum difference for each prefix and the
+sum of these differences.
+
+In the orbit rows each position points to the position numbered by its
+rank. C follows the links from each start to find the distance to the
+lowest position in that cycle. Blade visits starts in increasing order,
+so each new cycle starts at its lowest position. Following the links
+backward gives all distances in the cycle. Both record the distance
+from each position and the maximum distance.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
