@@ -253,8 +253,7 @@
         (body
           (le24 o 0x048d48)))
       (when (== w 1) (return (byte o 8)))
-      (when (== w 2) (return (byte o 0x48)))
-      (return (byte o (select-word (== w 4) 0x88 0xc8))))
+      (return (byte o (select-word (== w 2) 0x48 (select-word (== w 4) 0x88 0xc8)))))
     (advance o w c.tuned)
     (when reading
       (let _ (load o item))))
@@ -304,41 +303,49 @@
 
     (when invalid (die c id status)))
 
-  (fn small-guard ((c (ref Driver)) (id u64) (n u64)) unit
+  (fn fixed-guard ((c (ref Driver)) (id u64) (n u64)) unit
     (uses linux (write c))
     (bounds (stack 1032) (steps 2199023255552))
 
     (let o c.out)
     (let start o.used)
-    (le24-byte o 0xf98348 n)
-    (trap-edge c 0x830f)
+    (if (< n 128)
+      (body
+        (le24-byte o 0xf98348 n)
+        (trap-edge c 0x830f))
+      (body
+        (le24 o 0xf98148)
+        (le32 o n)
+        (guard o 0x830f)))
     (when
       (or
-        (wrong-size o start 10)
-        (>= n 128)
-        (wrong-bytes o start 3 0xf98348)
-        (wrong-bytes o (+ start 3) 1 n)
-        (wrong-bytes o (+ start 4) 2 0x830f)
+        (wrong-size o start (select-word (< n 128) 10 13))
+        (wrong-bytes o start 3 (select-word (< n 128) 0xf98348 0xf98148))
+        (wrong-bytes o (+ start 3) (select-word (< n 128) 1 4) n)
+        (wrong-bytes o (- o.used 6) 2 0x830f)
         (wrong-target o o.used 141))
       (die c id 8)))
 
+  (fn wrong-scale ((o (ref Buffer)) (width u64)) bool
+    (uses (read o))
+    (bounds (stack 192) (steps 512))
+
+    (let sib (read-le o (- o.used 1) 1))
+    (return (or (!= (& sib 63) 8) (!= (<< 1 (>> sib 6)) width))))
+
   (fn reg-guard ((c (ref Driver)) (id u64) (ty u64)) unit
     (uses (write c))
-    (bounds (stack 1264) (steps 8796093022208))
+    (bounds (stack 1256) (steps 8796093022208))
 
     (let o c.out)
     (let w (type-width c (elem ty)))
     (when (== (shape ty) 4)
       (let start o.used)
-      (small-guard c id (>> ty 24))
+      (reject-if c id 8 (>= (>> ty 24) 128))
+      (fixed-guard c id (>> ty 24))
       (advance o w false)
       (reject-if c id 8 (wrong-size o start 14))
-      (let sib (read-le o (+ start 13) 1))
-      (reject-if c id 8
-        (or
-          (wrong-bytes o (+ start 10) 3 0x048d48)
-          (!= (& sib 63) 8)
-          (!= (<< 1 (>> sib 6)) w)))
+      (reject-if c id 8 (or (wrong-bytes o (+ start 10) 3 0x048d48) (wrong-scale o w)))
       (return unit))
     (if (== w 1)
       (body
@@ -346,17 +353,15 @@
         (le32 o 0x08483b48)
         (trap-edge c 0x830f)
         (let direct (and c.frame-ops c.release (not c.trace)))
-        (if direct
-          (body
-            (le o 0xc80148008b48 6))
-          (body
-            (le o 0x9148080348 5)))
+        (le o (select-word direct 0xc80148008b48 0x9148080348) (+ 5 (u64 direct)))
         (reject-if c id 8
           (or
             (wrong-size o start (+ 15 (u64 direct)))
             (wrong-bytes o start 6 0x830f08483b48)
-            (and direct (wrong-bytes o (+ start 10) 6 0xc80148008b48))
-            (and (not direct) (wrong-bytes o (+ start 10) 5 0x9148080348))
+            (wrong-bytes o
+              (+ start 10)
+              (+ 5 (u64 direct))
+              (select-word direct 0xc80148008b48 0x9148080348))
             (wrong-target o (+ start 10) 141))))
       (body
         (byte-pair o 0xb2 w)
@@ -392,7 +397,7 @@
 
   (fn inline-index ((c (ref Driver)) (id u64) (ty u64) (fast bool) (fuse bool)) bool
     (uses linux (write c))
-    (bounds (stack 1336) (steps 17592186044416))
+    (bounds (stack 1320) (steps 17592186044416))
 
     (when
       (or
@@ -424,23 +429,20 @@
     (when fuse
       (scaled-address c (elem ty) true)
       (reject-if c id 8 o.error)
-      (let sib (read-le o (- o.used 1) 1))
-      (reject-if c id 8 (or (!= (& sib 63) 8) (!= (<< 1 (>> sib 6)) width)))
+      (reject-if c id 8 (wrong-scale o width))
       (return true))
     (let pos o.used)
     (advance o width false)
-    (reject-if c id 8 o.error)
-    (if (one-of width 2 4 8)
-      (body
-        (reject-if c id 8 (!= o.used (+ pos 4)))
-        (let sib (read-le o (+ pos 3) 1))
-        (reject-if c id 8
+    (reject-if c id 8
+      (or o.error
+        (and
+          (one-of width 2 4 8)
           (or
+            (!= o.used (+ pos 4))
             (wrong-bytes o pos 3 0x048d48)
-            (!= (& sib 63) 8)
-            (!= (<< 1 (>> sib 6)) width))))
-      (body
-        (reject-if c id 8
+            (wrong-scale o width)))
+        (and
+          (not (one-of width 2 4 8))
           (or
             (!= o.used (+ pos (select-word (== width 1) 3 7)))
             (wrong-bytes o (- o.used 3) 3 0xc80148)
@@ -449,68 +451,55 @@
 
   (fn guard-index ((c (ref Driver)) (id u64) (ty u64) (fast bool)) unit
     (uses linux (write c))
-    (bounds (stack 1352) (steps 281474976710656))
+    (bounds (stack 1336) (steps 281474976710656))
 
     (let o c.out)
-    (if fast
-      (body
-        (if c.tuned
-          (body
-            (let pos o.used)
-            (le24 o 0xd13948)
-            (trap-edge c 0x830f)
-            (reject-if c id 8
-              (or
-                (wrong-size o pos 9)
-                (wrong-bytes o pos 5 0x830fd13948)
-                (wrong-target o o.used 141))))
-          (body
-            (reg-guard c id ty))))
-      (body
-        (byte o 0x59)
-        (let stride (type-width c (elem ty)))
-        (let setup (- o.used 1))
-        (when (not c.tuned)
-          (reject-if c id 8 (>= stride 4294967296))
-          (if (< stride 128)
-            (body
-              (le24 o (| 0x5e006a (<< stride 8))))
-            (body
-              (byte o 0xbe)
-              (le32 o stride))))
-        (let site o.used)
-        (mark-site c 1)
-        (rel o (branch o 0xe8) 153)
+    (when (and fast (not c.tuned)) (return (reg-guard c id ty)))
+    (when fast
+      (let pos o.used)
+      (le24 o 0xd13948)
+      (trap-edge c 0x830f)
+      (return
         (reject-if c id 8
           (or
-            (wrong-size o site 5)
-            (wrong-bytes o site 1 0xe8)
-            (wrong-target o o.used 153)))
-        (if c.tuned
-          (body
-            (reject-if c id 8
-              (or (wrong-bytes o setup 1 0x59) (wrong-bytes o 166 2 0xc357))))
-          (body
-            (if (< stride 128)
-              (body
-                (reject-if c id 8
-                  (wrong-bytes o setup 4 (| 0x5e006a59 (<< stride 16)))))
-              (body
-                (reject-if c id 8
-                  (or
-                    (wrong-bytes o setup 2 0xbe59)
-                    (wrong-bytes o (+ setup 2) 4 stride)))))
-            (reject-if c id 8
-              (or
-                (wrong-bytes o 166 7 0xc80148ceaf0f48)
-                (wrong-bytes o 173 2 0xc357)))))
-        (let pos 154)
-        (reject-if c id 8
+            (wrong-size o pos 9)
+            (wrong-bytes o pos 5 0x830fd13948)
+            (wrong-target o o.used 141)))))
+    (byte o 0x59)
+    (let stride (type-width c (elem ty)))
+    (let setup (- o.used 1))
+    (when (not c.tuned)
+      (reject-if c id 8 (>= stride 4294967296))
+      (if (< stride 128)
+        (body
+          (le24 o (| 0x5e006a (<< stride 8))))
+        (body
+          (byte o 0xbe)
+          (le32 o stride))))
+    (let site o.used)
+    (mark-site c 1)
+    (rel o (branch o 0xe8) 153)
+    (reject-if c id 8
+      (or
+        (wrong-size o site 5)
+        (wrong-bytes o site 1 0xe8)
+        (wrong-target o o.used 153)))
+    (reject-if c id 8
+      (or
+        (and c.tuned (or (wrong-bytes o setup 1 0x59) (wrong-bytes o 166 2 0xc357)))
+        (and
+          (not c.tuned)
           (or
-            (wrong-bytes o 153 1 0x5f)
-            (wrong-bytes o pos 3 0x5a9148)
-            (wrong-bytes o (+ pos 3) 5 0x830fd13948)
-            (wrong-target o 166 141))))))
+            (and (< stride 128) (wrong-bytes o setup 4 (| 0x5e006a59 (<< stride 16))))
+            (and
+              (>= stride 128)
+              (or (wrong-bytes o setup 2 0xbe59) (wrong-bytes o (+ setup 2) 4 stride)))
+            (wrong-bytes o 166 7 0xc80148ceaf0f48)
+            (wrong-bytes o 173 2 0xc357)))
+        (wrong-bytes o 153 1 0x5f)
+        (wrong-bytes o 154 3 0x5a9148)
+        (wrong-bytes o 157 5 0x830fd13948)
+        (wrong-target o 166 141))))
 
   (fn checked-access ((c (ref Driver)) (guards u32)) unit
     (uses (write c))
@@ -630,31 +619,26 @@
 
     (return (frame-op o 0x8d48 5 pos)))
 
-  (fn clear-object ((c (ref Driver)) (pos u64) (n u64)) unit
-    (uses (write c))
-    (bounds (stack 208) (steps 4096))
-
-    (let o c.out)
-    (if (and c.tuned (> n 32) (>= pos 0xffffff80))
-      (body
-        (address o pos)
-        (le24 o 0xc78948))
-      (body
-        (frame-op o 0x8d48 0x3d pos)))
-    (when (and (<= n 32) (is-zero (& n 7)))
-      (le16 o 0xc031)
-      (return (le o 0xab48ab48ab48ab48 (>> n 2))))
-    (le24 o 0xb9c031)
-    (le32 o n)
-    (return (le16 o 0xaaf3)))
-
-  (fn fresh-object ((c (ref Driver)) (size u64)) u64
+  (fn fresh-object ((c (ref Driver)) (n u64)) u64
     (uses (write c))
     (bounds (stack 1056) (steps 2199023259661))
 
-    (let off (reserve c size))
-    (clear-object c off size)
-    (return off))
+    (let pos (reserve c n))
+    (if (and c.tuned (> n 32) (>= pos 0xffffff80))
+      (body
+        (address c.out pos)
+        (le24 c.out 0xc78948))
+      (body
+        (frame-op c.out 0x8d48 0x3d pos)))
+    (le16 c.out 0xc031)
+    (if (and (<= n 32) (is-zero (& n 7)))
+      (body
+        (le c.out 0xab48ab48ab48ab48 (>> n 2)))
+      (body
+        (byte c.out 0xb9)
+        (le32 c.out n)
+        (le16 c.out 0xaaf3)))
+    (return pos))
 
   (fn literal ((c (ref Driver)) (n u64)) unit
     (uses (write c))
@@ -853,18 +837,18 @@
 
     (let _ (unpack c id (location c id true) false)))
 
-  (fn convert ((c (ref Driver)) (t u64) (from u64) (id u64) (store-only bool)) u64
+  (fn convert ((c (ref Driver)) (t u64) (from u64) (id u64) (store-only bool)) unit
     (uses (write c))
     (bounds (stack 1104) (steps 8796093022208))
 
     (when (or (== t from) (and (== from 14) (either (kind c id) Tok.If Tok.Body)))
-      (return t))
+      (return unit))
     (when (and (descriptor t) (== (elem t) (elem from)))
       (when (== (shape from) 4)
         (when (and (== (shape t) 3) (shared-source c id)) (die c id 43))
         (let _ (pack c id (unpack c id from false)))
-        (return t))
-      (when (and (== (shape t) 2) (descriptor from)) (return t)))
+        (return unit))
+      (when (and (== (shape t) 2) (descriptor from)) (return unit)))
     (when
       (or
         (either t 1 10)
@@ -874,10 +858,10 @@
         (>= t 256)
         (>= from 256))
       (die-type c id 21 "type mismatch" t from))
-    (when store-only (return t))
-    (return (cast-value c.out t)))
+    (when (not store-only)
+      (let _ (cast-value c.out t))))
 
-  (fn converted-value ((c (ref Driver)) (id u64) (t u64) (store-only bool)) u64
+  (fn converted-value ((c (ref Driver)) (id u64) (t u64) (store-only bool)) unit
     (uses (write c))
     (bounds (stack 190056) (steps 288230376151711744))
 
@@ -886,8 +870,7 @@
         (between t ValueType.U8 ValueType.U32)
         (tagged c id Tok.Integer)
         (<= (number c id) (maximum (u32 t))))
-      (literal c (number c id))
-      (return t))
+      (return (literal c (number c id))))
     (return (convert c t (expression c id) id store-only)))
 
   (fn local-projection ((c (ref Driver)) (id u64)) u64
@@ -1549,24 +1532,6 @@
         (le c.out 0xc86348f8d1d02999 8)))
     (return true))
 
-  (fn fixed-guard ((c (ref Driver)) (id u64) (n u64)) unit
-    (uses linux (write c))
-    (bounds (stack 1032) (steps 2199023255552))
-
-    (let o c.out)
-    (let pc o.used)
-    (le24 o 0xf98148)
-    (le32 o n)
-    (guard o 0x830f)
-    (when
-      (or
-        (wrong-size o pc 13)
-        (wrong-bytes o pc 3 0xf98148)
-        (wrong-bytes o (+ pc 3) 4 n)
-        (wrong-bytes o (+ pc 7) 2 0x830f)
-        (wrong-target o o.used 141))
-      (die c id 8)))
-
   (fn fixed-access ((c (ref Driver)) (id u64) (writing bool)) u64
     (uses linux (write c))
     (bounds (stack 2008) (steps 4503599627370496))
@@ -1608,15 +1573,10 @@
         (offset o 8 (number c (last-child c key))))
       (body
         (when (not (field-subscript c id)) (return 0))))
-    (if (< (>> t 24) 128)
-      (body
-        (small-guard c id (>> t 24)))
-      (body
-        (fixed-guard c id (>> t 24))))
+    (fixed-guard c id (>> t 24))
     (guard-site c id)
     (index-witness c id writing false)
-    (let (mut op) (select-word (== item 8) 0x6348 0x8b40))
-    (when writing (set! op 0x8d48))
+    (let op (select-word writing 0x8d48 (select-word (== item 8) 0x6348 0x8b40)))
     (le16 o (+ op (>> r 3)))
     (let sib (+ 0x88 (& r 7)))
     (if (< off 128)
@@ -1845,9 +1805,9 @@
         (not fresh)
         (unmarked c)
         (or (descriptor ty) (and (either (shape ty) 4 5) (< (>> ty 24) 0x80000000))))
-      (cond
-        (on (descriptor ty) (body (descriptor-guard c id)))
-        (on (< (>> ty 24) 128) (body (small-guard c id (>> ty 24))))
+      (if (descriptor ty)
+        (body
+          (descriptor-guard c id))
         (body
           (fixed-guard c id (>> ty 24))))
       (guard-site c id)
@@ -2061,8 +2021,7 @@
     (bounds (stack 1072) (steps 4398046511104))
 
     (let o c.out)
-    (let (mut op) (select-word (== k 3) 0x59 0x58))
-    (when (== k 5) (set! op 0x5c))
+    (let (mut op) (select-word (== k 5) 0x5c (select-word (== k 3) 0x59 0x58)))
     (when (outside k 3 6) (die c id 28))
     (when (== t 13)
       (when (== k 6)
@@ -2083,13 +2042,11 @@
 
   (fn back-edge ((c (ref Driver)) (top u64) (op u64)) unit
     (uses (write c))
-    (bounds (stack 200) (steps 4096))
+    (bounds (stack 192) (steps 4096))
 
     (let o c.out)
     (when (and c.tuned (<= o.used (+ top 126)))
-      (let (mut small) 0xeb)
-      (when (!= op 0xe9) (set! small (- (>> op 8) 16)))
-      (byte o small)
+      (byte o (select-word (== op 0xe9) 0xeb (- (>> op 8) 16)))
       (return (byte o (- (+ top 255) o.used))))
     (return (rel o (jump c op) top)))
 
@@ -2953,7 +2910,7 @@
     (when (and (not c.tuned) (== t 1) (either k Tok.True Tok.False))
       (return (le16 o (select-word (== k Tok.True) 0x016a 0x006a))))
     (when (and scalar (push-integer c id)) (return unit))
-    (let _ (converted-value c id t false))
+    (converted-value c id t false)
     (return (byte o 0x50)))
 
   (fn checked-call ((c (ref Driver)) (d u64)) u64
@@ -3443,7 +3400,7 @@
           (!= t 5)
           (or (other-tag c arg Tok.Integer) (> (number c arg) (maximum (u32 t)))))
         (die-type c arg 21 "enum payload literal out of range" t from)))
-    (let _ (convert c t from arg true))
+    (convert c t from arg true)
     (return (store c t pos arg)))
 
   (fn compare-tag ((o (ref Buffer)) (tag u64)) unit
@@ -3685,8 +3642,7 @@
     (let field (field-id c owner-id (>> keys 32)))
     (when (!= (emission-type c (child field)) t) (return 0))
     (let off (number c (last-child c field)))
-    (when (>= off 128) (return 0))
-    (return (+ off 1)))
+    (return (select-word (< off 128) (+ off 1) 0)))
 
   (fn invoke ((c (ref Driver)) (d u64) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
@@ -3725,7 +3681,7 @@
         (let dest (+ off (number c (last-child c f))))
         (let ft (emission-type c (child f)))
         (when (not (and c.inline-guards c.frame-ops (zero-scalar c arg ft)))
-          (let _ (converted-value c arg ft true))
+          (converted-value c arg ft true)
           (store c ft dest arg))
         (set! f (next c f))
         (set! arg (next c arg)))
@@ -3754,7 +3710,7 @@
       (and c.release (not c.trace) (not c.effects) (< arg end) (== (next c arg) end))
       (let action (leaf-action c p ret t))
       (when (nonzero action)
-        (let _ (converted-value c arg (emission-type c (child p)) false))
+        (converted-value c arg (emission-type c (child p)) false)
         (if (> action 128)
           (body
             (emit-imm c (u32 action) (>> action 32)))
@@ -4093,7 +4049,7 @@
                 (and (is-zero nr) (== (shape ty) 2))
                 (!= (unpack c (child x) ty false) 2))))
           (body
-            (let _ (converted-value c x 5 false))))
+            (converted-value c x 5 false)))
         (push-value c)
         (set! x (next c x)))
 
@@ -4101,7 +4057,7 @@
       (return (raw-syscall o n nr)))
     (when (or (equal s "not64") (equal s "not32"))
       (arity c id end 1)
-      (let _ (converted-value c a 5 false))
+      (converted-value c a 5 false)
       (when (equal s "not32")
         (le16 o 0xd0f7)
         (return 4))
@@ -4109,11 +4065,11 @@
       (return 5))
     (when (equal s "add32")
       (when (>= b end) (die-arity c id 0 34 2 end))
-      (let _ (converted-value c a 4 false))
+      (converted-value c a 4 false)
       (while (< b end)
         (decreases (- end b))
         (push-value c)
-        (let _ (converted-value c b 4 false))
+        (converted-value c b 4 false)
         (prefix-pop c 1)
         (le24 o 0xc80159)
         (set! b (next c b)))
@@ -4121,9 +4077,9 @@
       (return 4))
     (when (or (equal s "sub64") (equal s "ror32"))
       (arity c id end 2)
-      (let _ (converted-value c a 5 false))
+      (converted-value c a 5 false)
       (push-value c)
-      (let _ (converted-value c b 5 false))
+      (converted-value c b 5 false)
       (prefix-pop c 1)
       (le o (select-word c.tuned 0x58c18948 0x589148) (+ 3 (u64 c.tuned)))
       (when (equal s "sub64")
@@ -4141,7 +4097,7 @@
       (trap-edge c 0x820f)
       (le16 o 0x5052)
       (prefix-push c 2)
-      (let _ (converted-value c b 5 false))
+      (converted-value c b 5 false)
       (prefix-pop c 2)
       (indexed c id 2 false false false)
       (le32 o 0xc80f008b)
@@ -4323,7 +4279,7 @@
     (when (equal s "clock_gettime")
       (arity c id end 2)
       (when (not (push-integer c a))
-        (let _ (converted-value c a 5 false))
+        (converted-value c a 5 false)
         (byte o 0x50))
       (prefix-push c 1)
       (let buf (expression c b))
@@ -4524,7 +4480,8 @@
         (body
           (reject-if c v 38
             (and (neither (kind c v) Tok.Bytes Tok.True) (other-tag c v Tok.False)))))
-      (return (converted-value c v ty false)))
+      (converted-value c v ty false)
+      (return ty))
     (when (== k Tok.Integer)
       (literal c (number c id))
       (return 11))
@@ -4753,13 +4710,13 @@
             (le16 o 0xff48)
             (return (offset o 5 slot.pos))))
         (when (and (not c.tuned) (or (not (aggregate-value t)) (>= slot.pos 1048576)))
-          (let _ (converted-value c v t true))
+          (converted-value c v t true)
           (store c t slot.pos v)
           (when (and c.inline-guards c.frame-ops (is-zero c.tags) (either t 5 9))
             (set! c.held-word (| (<< o.used 32) slot.pos)))
           (return unit))
         (when (and (nonzero r) (not (aggregate-value t)))
-          (let _ (converted-value c v t false))
+          (converted-value c v t false)
           (return (mov o r 0)))))
     (when (and c.tuned (field-store c a v)) (return unit))
     (let t (place c a false))
@@ -4781,7 +4738,7 @@
     (when (leaf-store c t v 0 0) (return unit))
     (byte c.out 0x50)
     (prefix-push c 1)
-    (let _ (converted-value c v t true))
+    (converted-value c v t true)
     (prefix-pop c 1)
     (return (store c t 0 v)))
 
@@ -4858,8 +4815,7 @@
                 (when (other-tag c i Tok.Integer) (return true))
                 (if (== pos (+ start 1))
                   (body
-                    (let (mut expected) literal-value)
-                    (when (!= ch 35) (set! expected (- ch 48)))
+                    (let expected (select-word (== ch 35) literal-value (- ch 48)))
                     (when (!= (number c i) expected) (return true)))
                   (body
                     (set! slot (- (at s (+ start 1)) 65))
@@ -5173,8 +5129,7 @@
     (le32 o n)
     (fixed o "4889c1 4889d0")
     (let top o.used)
-    (let (mut width) (select-word (is-zero (& n 1)) 2 1))
-    (when (is-zero (& n 7)) (set! width 8))
+    (let width (select-word (is-zero (& n 7)) 8 (select-word (is-zero (& n 1)) 2 1)))
     (for i 0 width
       (when (nonzero i) (mov o 0 2))
       (fixed o "0fb640")
@@ -6103,7 +6058,7 @@
               (between t 2 9)
               (> (number c init) (maximum (u32 t))))
             (die-type c init 21 "initializer literal out of range" t 11))
-          (let _ (converted-value c init t (not c.tuned)))
+          (converted-value c init t (not c.tuned))
           (initialize c a t init)))
       (when c.matches (set! (at c.locals (- c.top 1) nominal) (nominal-type c b)))
       (return unit))
@@ -6135,7 +6090,7 @@
       (let value (next c b))
       (when (leaf-store c t value 0 0) (return unit))
       (push-value c)
-      (let _ (converted-value c value t true))
+      (converted-value c value t true)
       (prefix-pop c 1)
       (return (store c t 0 value)))
     (when (== k Tok.Call)
@@ -6152,13 +6107,13 @@
       (let actual (expression c a))
       (when (and (!= answer actual) (or (!= actual 11) (outside answer 2 9)))
         (fx-error c a id "escape type differs from handle result"))
-      (let _ (convert c answer actual a false))
+      (convert c answer actual a false)
       (le o (| 0xba (<< (u64 tag) 8)) 5)
       (finish-frame c c.saves)
       (return unit))
     (when (== k Tok.Return)
       (let t c.result-type)
-      (let _ (converted-value c a t false))
+      (converted-value c a t false)
       (when (aggregate-value t)
         (le32 o 0x5f1075ff)
         (copy-object c (type-width c t) true)
