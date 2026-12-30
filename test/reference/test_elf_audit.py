@@ -1270,6 +1270,49 @@ def load_windows(tmp, sources, compiler, mode):
     del image[n:]
     image[:64] = original[:64]
 
+    # Use all 64 program headers for single-byte RX loads. Move the PC
+    # through every slot in the ELF header, then through the startup
+    # window. Header order and address order differ by an odd stride.
+    for start in (0, 88):
+        image.extend(bytes(ph-n + 64*56))
+        struct.pack_into('<Q', image, 32, ph)
+        struct.pack_into('<H', image, 56, 64)
+        headers = [ph+56*(17*i % 64) for i in range(64)]
+        for i, h in enumerate(headers):
+            executable(h, start+i, start+i+1, (2+i) << 21)
+        for i, h in enumerate(headers):
+            off, bias = start+i, (2+i) << 21
+            pc = bias+off
+            struct.pack_into('<Q', image, 24, pc)
+            refuse(native)
+            end = image.pop()
+            refuse(elf)
+            image.append(end)
+            image.extend(bytes(56))  # the extra PT_NULL fits, but exceeds the limit
+            struct.pack_into('<H', image, 56, 65)
+            refuse(elf)
+            struct.pack_into('<H', image, 56, 64)
+            del image[-56:]
+            for addr in (pc-1, pc+1):
+                struct.pack_into('<Q', image, 24, addr)
+                refuse(elf)
+            struct.pack_into('<Q', image, 24, pc)
+            for kind, flags in ((1, 4), (1, 7), (0, 5)):
+                struct.pack_into('<II', image, h, kind, flags)
+                refuse(elf)
+            struct.pack_into('<II', image, h, 1, 5)
+            j = i ^ 32
+            peer, other = start+j, (2+j) << 21
+            executable(headers[j], off, off+1, other)
+            refuse(elf)
+            executable(headers[j], peer, peer+1, bias)
+            for flags in (4, 5, 6):
+                struct.pack_into('<I', image, headers[j]+4, flags)
+                refuse(elf)
+            executable(headers[j], peer, peer+1, other)
+        del image[n:]
+        image[:64] = original[:64]
+
     # Preserve the sum of the two signed displacements, moving the call
     # and jump targets in opposite directions by up to one stub length.
     call, = struct.unpack_from('<i', image, 128)
@@ -1380,7 +1423,8 @@ def independent_controls(tmp):
             result = pool.submit(layout_boundaries, directory, sources, BUILD/'compiler'/compiler, mode)
             checks.append((result, per_layout))
         windows = list(product(subjects, profiles + [('blade_rel', '--internal-release')]))
-        per_window = 120*4 + 11*12*4 + 56*2*7 + 57*2*11 + 64*2*9 + 12*6*13 + 16*6*12 + 28*2 + 65 + 12*31
+        per_window = 120*4 + 11*12*4 + 56*2*7 + 57*2*11 + 64*2*9 + 12*6*13 + 16*6*12
+        per_window += 2*64*12 + 28*2 + 65 + 12*31
         for i, (sources, (compiler, mode)) in enumerate(windows):
             directory = tmp/f'windows-{i}'
             directory.mkdir()
@@ -1523,7 +1567,7 @@ def integrity(tmp, seed_rejections):
     total, changed = independent_controls(tmp)
     attempts += total
     rejected += changed
-    assert attempts == rejected and rejected >= 242000
+    assert attempts == rejected and rejected >= 278000
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 
 

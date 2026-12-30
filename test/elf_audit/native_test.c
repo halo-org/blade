@@ -1561,6 +1561,70 @@ static void entry_islands(const char *path) {
     control(NULL);
 }
 
+/* Fill the RX table with one byte per page. Permuting the headers
+   separates file order from scan order. A collision with a distant
+   row must fail regardless of which of the two loads comes first. */
+static unsigned full_rejected;
+static void full_table(const char *path) {
+    size_t n = image.length, ph = (n+7)&~(size_t)7, length = ph+56*MAX_PH;
+    size_t header[MAX_PH];
+    uint8_t original[64];
+    check(n >= 88+MAX_PH && length+56 <= MAX_FILE,path);
+    memcpy(original,file,sizeof original);
+    memset(file+n,0,length+56-n);
+    put_field(32,ph,8);
+    put_field(56,MAX_PH,2);
+    for (unsigned i = 0; i < MAX_PH; ++i) {
+        header[i] = ph+56*((17*i)%MAX_PH);
+        load_header(header[i],88+i,89+i,(2+i)<<21);
+    }
+    unsigned before = full_rejected;
+    for (unsigned i = 0; i < MAX_PH; ++i) {
+        unsigned j = (i+MAX_PH/2)%MAX_PH;
+        size_t off = 88+i, peer = 88+j, bias = (2+i)<<21, other = (2+j)<<21;
+        size_t entry = bias+off;
+        put_field(24,entry,8);
+        Native out;
+        check(parse(&image,file,length) && image.count == MAX_PH,path);
+        const Segment *s = segment(&image,entry);
+        check(s && s->off == off && s->size == 1 && s->va == entry,path);
+        check(!audit_native(&image,&out) && !out.pc,path);
+        check(!parse(&image,file,length-1),path);
+        put_field(56,MAX_PH+1,2); /* A complete but unused extra header. */
+        check(!parse(&image,file,length+56),path);
+        put_field(56,MAX_PH,2);
+        full_rejected += 3;
+        for (unsigned k = 0; k < 2; ++k) {
+            put_field(24,k ? entry+1 : entry-1,8);
+            check(!parse(&image,file,length),path);
+            put_field(24,entry,8);
+            put_field(header[i]+4,k ? 4 : 7,4);
+            check(!parse(&image,file,length),path);
+            put_field(header[i]+4,5,4);
+            full_rejected += 2;
+        }
+        put_field(header[i],0,4);
+        check(!parse(&image,file,length),path);
+        put_field(header[i],1,4);
+        /* First share only the file byte, then only the virtual page. */
+        load_header(header[j],off,off+1,other);
+        check(!parse(&image,file,length),path);
+        full_rejected += 2;
+        load_header(header[j],peer,peer+1,bias);
+        for (unsigned flags = 4; flags <= 6; ++flags) {
+            put_field(header[j]+4,flags,4);
+            check(!parse(&image,file,length),path);
+            ++full_rejected;
+        }
+        load_header(header[j],peer,peer+1,other);
+    }
+    check(full_rejected-before == 12*MAX_PH,path);
+    rejected += full_rejected-before;
+    memcpy(file,original,sizeof original);
+    check(parse(&image,file,n),path);
+    control(NULL);
+}
+
 int main(int argc, char **argv) {
     check(argc >= 44,"expected directory or -, compilers, examples, CT cases and benchmarks");
     if (strcmp(argv[1],"-")) directory = argv[1];
@@ -1588,6 +1652,7 @@ int main(int argc, char **argv) {
         adjacent_loads(argv[i]);
         bss_pages(argv[i]);
         entry_islands(argv[i]);
+        full_table(argv[i]);
         profile_contracts(argv[i],table,&out,i <= 3);
         if (i == 2) compiler(table);
         if (i == 4) compact(table,out.peak);
@@ -1623,7 +1688,9 @@ int main(int argc, char **argv) {
     check(adjacent_rejected == 29*2*11*images,"adjacent load coverage");
     check(bss_rejected == 8*6*13*images,"BSS page coverage");
     check(island_rejected == 9*6*12*images,"entry island coverage");
-    check(rejected >= 420000,"native rejection total");
+    check(full_rejected == 12*MAX_PH*images,"full RX table coverage");
+    check(rejected >= 500000,"native rejection total");
+    printf("full_table_rejected=%u%c",full_rejected,10);
     printf("island_rejected=%u%c",island_rejected,10);
     printf("bss_rejected=%u%c",bss_rejected,10);
     printf("adjacent_rejected=%u%c",adjacent_rejected,10);
