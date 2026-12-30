@@ -900,6 +900,28 @@ static void close_gaps(unsigned n, int reverse) {
     finish_trace();
 }
 
+/* Take alternating ends of the original interval and insert the
+   replacements in descending order above it. This moves the insertion
+   point through the tree while keeping the number of live keys fixed. */
+static void transplant(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    for (unsigned i = 1; i <= n; ++i) command(add, i, 0);
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t old = i % 2 ? n - i / 2 : 1 + i / 2;
+        if (reverse) old = n + 1 - old;
+        uint32_t key = 2 * n - i;
+        command(drop, old, old);
+        command(add, key, 0);
+        command(probe, old, 0);
+        command(probe, key, key);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "transplant count");
+    for (unsigned i = 1; i <= n; ++i) command(drop, n + i, n + i);
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -1044,6 +1066,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         close_gaps(domains[i], 0);
         close_gaps(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        transplant(domains[i], 0);
+        transplant(domains[i], 1);
     }
     finish_cases();
 }

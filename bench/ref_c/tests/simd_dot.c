@@ -500,5 +500,16 @@ int main(int argc, char **argv) {
             exercise(sign * (odd ? 0x1p97f : 0x1p98f));
         }
     }
+    /* Products with 1.5 land halfway between floats. Cancel 1.5 in
+       a different lane to observe rounding to either even neighbor. */
+    a[middle + 7] = 0;
+    b[7] = 1.5f;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int i = 0; i < 2; ++i) {
+            a[7] = sign * (1.0f + (2 * i + 1) * 0x1p-23f);
+            a[count - lanes + 8] = -sign * 1.5f;
+            exercise(sign * (i ? 0x1p-21f : 0x1p-22f));
+        }
+    }
     finish_cases();
 }

@@ -720,5 +720,26 @@ int main(int argc, char **argv) {
         feed(range, sizeof range);
         verify(align + edges + w * 64 + range[0], 42);
     }
+    /* Mark both bytes in gaps of exactly two misses between hits.
+       Rotate across the seam and mix ASCII and high-bit lookalikes. */
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + edges + w * 64 + w % 16;
+        p[0] = 255;
+        memcpy(p + 17, "(x);y", 5);
+        p[38] = ':';
+        uint32_t twice = w | (w << 16);
+        for (unsigned j = 0; j < 16; ++j) {
+            unsigned bits = twice >> ((j + 14) % 16) & 31;
+            p[1 + j] = w & (1u << j) ? hits[j] : misses[j];
+            p[22 + j] = (bits & 15) == 9 || (bits >> 1) == 9 ? hits[j] : hits[j] | 128;
+        }
+    }
+    memset(flags, 0xff, sizeof flags);
+    run();
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 16, 37};
+        feed(range, sizeof range);
+        verify(align + edges + w * 64 + range[0], 39);
+    }
     finish_cases();
 }

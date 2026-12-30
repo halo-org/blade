@@ -831,5 +831,24 @@ int main(int argc, char **argv) {
                   "unwind siblings");
         }
     }
+    /* Open every list before the first atom. At each close, hide an
+       opener in a string and a closer in a CRLF-terminated comment. */
+    const char closing[] = "\";(\";)\r\nz)";
+    for (unsigned n = 1; n <= 16; ++n) {
+        size_t width = sizeof closing - 1, start = size - n * (1 + width);
+        memset(source + size - 1024, ' ', 1024);
+        memset(source + start, '(', n);
+        for (unsigned i = 1; i <= n; ++i) memcpy(source + size - i * width, closing, width);
+        exercise(1024);
+        check(used == 3 * n, "closing size");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned last = used - 2 * i;
+            node *p = ast + i + 1;
+            check(p->start == start + i && p->end == size - i * width &&
+                  p->first == i + 2 && p->next == (i ? last + 1 : 0), "closing links");
+            check(ast[last - 1].start == p->end - width && ast[last - 1].next == last &&
+                  ast[last].end == p->end - 1 && !ast[last].next, "closing siblings");
+        }
+    }
     finish_cases();
 }

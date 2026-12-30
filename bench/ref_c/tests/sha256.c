@@ -393,5 +393,17 @@ int main(int argc, char **argv) {
         check(snprintf((char *)input + 10 * i, 11, "row %05u\n", i) == 10, "line length");
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 2048; n < 2176; ++n) message(input + offset, n);
+    /* Six-byte records with a four-byte UTF-8 scalar between ASCII
+       brackets. Both ends can split a scalar or abut a bracket. */
+    for (unsigned i = 0; i < 395; ++i) {
+        input[6 * i] = '[';
+        input[6 * i + 1] = 0xf0;
+        input[6 * i + 2] = 0x90;
+        input[6 * i + 3] = (uint8_t)(0x80 + i / 64);
+        input[6 * i + 4] = (uint8_t)(0x80 + i % 64);
+        input[6 * i + 5] = ']';
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 2176; n < 2304; ++n) message(input + offset, n);
     finish_cases();
 }

@@ -585,5 +585,22 @@ int main(int argc, char **argv) {
         }
         compare_window(3, 34, 40);
     }
+    /* Each mirrored pair straddles the sign boundary. Blade samples
+       one such pair and the center key, so the first partition leaves
+       17 and 18 keys, both above the insertion limit. */
+    for (unsigned word = 0; word < 177147; ++word) {
+        uint64_t *a = data + 5;
+        for (unsigned i = 0; i < 5; ++i) data[i] = UINT64_MAX - i;
+        for (unsigned i = 0; i < 3; ++i) data[40 + i] = i;
+        unsigned digits = word;
+        for (unsigned j = 0; j < 17; ++j) {
+            unsigned digit = digits % 3;
+            a[j] = digit == 0 ? split - 1 : digit == 1 ? split : 0;
+            a[34 - j] = ~a[j];
+            digits /= 3;
+        }
+        a[17] = split;
+        compare_window(5, 35, 43);
+    }
     finish_cases();
 }

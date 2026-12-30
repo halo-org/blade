@@ -757,6 +757,25 @@ static void square_difference(uint32_t x, uint32_t y) {
     returns(square - 2 * (square ^ y), lines / 8);
 }
 
+/* Reverse the multiplication operands on the second product.
+   Both destinations need their old value and the updated source. */
+static void product_chain(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 8; ++i) {
+        unsigned a = 1 + i % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmul r%u r0\nadd r0 r%u\n"
+                         "xor r%u r0\nmul r0 r%u\nsub r0 r%u\nret\n",
+                         x, a, y, a, a, a, a, a);
+        check(n > 0 && (size_t)n < sizeof source - pos, "product chain overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + 2 * 4 + 3 * 3 + 1;
+    }
+    exercise(want);
+    uint64_t product = (uint64_t)x * y, sum = product + x;
+    returns((sum - 1) * (sum ^ product), lines / 8);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -949,5 +968,9 @@ int main(int argc, char **argv) {
     square_difference(65537, 65535);
     square_difference(INT32_MAX, UINT32_C(1) << 31);
     square_difference(UINT32_MAX, UINT32_MAX);
+    product_chain(1, UINT32_MAX);
+    product_chain(65537, 65535);
+    product_chain(INT32_MAX, UINT32_C(1) << 31);
+    product_chain(UINT32_MAX, UINT32_MAX);
     finish_cases();
 }
