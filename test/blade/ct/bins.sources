@@ -1,0 +1,79 @@
+::ct_verify_mux.blade
+(module BinMux
+  (export Bucket difference blend)
+  (import Ct)
+
+  (struct Bucket (open-record)
+    (mass u64)
+    (hits u64))
+
+  (fn difference ((x u64) (y u64)) u64
+    (ct)
+    (bounds (stack 256) (steps 512))
+
+    (return (- (ct_max_u64 x y) (ct_min_u64 x y))))
+
+  (fn blend ((x u64) (y u64) (tag u64)) u64
+    (ct)
+    (bounds (stack 512) (steps 2048))
+
+    (let heavy (ct_select_u64 (& (>> tag 1) 1) x y))
+    (return (& 65535 (+ (* 29 heavy) (* 7 (difference x y)) tag)))))
+::ct_verify_bins.blade
+(module BinCarrier
+  (export route)
+  (import BinMux LabelGate Ct)
+
+  (fn extract ((data (slice u8)) (bins (slice Bucket))) u64
+    (ct)
+    (uses (read data bins))
+    (bounds (stack 4096) (steps 1000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64) (!= (len bins) 16)) (return 0))
+    (let mid (>> n 1))
+    (return (u64 (at data mid))))
+
+  (fn route ((data (slice u8)) (rows (slice Bucket))) u64
+    (ct)
+    (uses (read data rows))
+    (bounds (stack 8192) (steps 2500000))
+
+    (let width (len data))
+    (when (or (== width 0) (!= (len rows) 20)) (return 0))
+    (let bins (window rows 2 16))
+    (let raw (+ (extract data bins) (* 67 (u64 (at data (/ width 5))))))
+    (let value raw)
+    (return (consume value width data))))
+::ct_verify_feed.blade
+(module LabelFeed
+  (export feed)
+  (import BinMux BinCarrier Ct)
+
+  (fn feed ((data (slice u8))) u64
+    (uses (read data))
+    (bounds (stack 32768) (steps 4000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64)) (return 1))
+    (let (mut rows) (type (array Bucket 32)))
+    (let start (+ 4 (& n 7)))
+    (for i 0 12
+      (let x (u64 (at data (% (+ (* i 5) (/ n 2)) n))))
+      (let y (u64 (at data (- n (+ 1 (% (* i 7) n))))))
+      (let bucket (& 7 (^ (>> x 2) y (+ n (* 3 i)))))
+      (let weight (+ x (* 3 y) (* 11 i)))
+      (for j 0 8
+        (let hit (u64 (== j bucket)))
+        (let pos (+ start j))
+        (let prior (at rows pos))
+        (let mass (+ prior.mass (ct_select_u64 hit weight 0)))
+        (set! (at rows pos) (Bucket mass (+ prior.hits hit)))))
+
+    (for j 0 8
+      (let row (at rows (+ start j)))
+      (set! (at rows (+ start 8 j)) (Bucket row.hits row.mass)))
+
+    (let outer (window rows 2 30))
+    (let view (window outer (- start 4) 20))
+    (return (route data view))))
