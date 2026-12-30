@@ -594,7 +594,7 @@ def test(temp):
     print(f'lisp0_binary_bytes={vm.stat().st_size}')
     asm = SOURCE.read_bytes()
     check_handlers(temp / 'asm0', asm, vm.read_bytes())
-    assert vm.stat().st_size <= 5199
+    assert vm.stat().st_size <= 5149
     print(f'lisp0_asm_lines={len(asm.splitlines())}')
     size = b'16777216  # bytes per semispace'
     assert asm.count(size) == 1, 'missing semispace sizing instruction'
