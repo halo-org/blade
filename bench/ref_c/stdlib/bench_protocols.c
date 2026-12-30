@@ -22,11 +22,6 @@ static void hkdf(const EVP_MD *md, const uint8_t *key, int key_size,
     EVP_PKEY_CTX_free(ctx);
 }
 
-void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,
-                    const uint8_t *info, int len, uint8_t *out, size_t size) {
-    hkdf(EVP_sha256(), key, n, salt, info, len, out, size);
-}
-
 enum operation { mac, expand, pbkdf2 };
 
 static void protocol(const char *name, unsigned count, const EVP_MD *md,

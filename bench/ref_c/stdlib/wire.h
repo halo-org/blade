@@ -38,11 +38,4 @@ struct uri {
 };
 int uri_path(const char *text, struct uri *uri);
 
-
-size_t dns_expand(const uint8_t *src, size_t n, size_t at, uint8_t name[255], size_t *size);
-size_t dns_question(const uint8_t *name, size_t n, uint16_t type, uint8_t *out, size_t cap);
-size_t decode_uri(const char *src, uint8_t *out, size_t cap);
-size_t csv_quote(const uint8_t *src, size_t n, int last, uint8_t *out, size_t cap);
-size_t resp_array(int value, uint8_t *out, size_t cap);
-size_t cbor_integer(unsigned major, uint64_t arg, uint8_t *out, size_t cap);
 #endif

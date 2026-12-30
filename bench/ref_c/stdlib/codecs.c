@@ -84,20 +84,17 @@ void init_tables(void) {
     }
 }
 
-static uint32_t crc(uint32_t v, const uint8_t *s, size_t n, const uint32_t table[256]) {
+static uint32_t crc(const uint8_t *s, size_t n, const uint32_t table[256]) {
+    uint32_t v = UINT32_MAX;
     for (size_t i = 0; i < n; ++i) v = table[(uint8_t)(v ^ s[i])] ^ (v >> 8);
-    return v;
+    return ~v;
 }
 
-uint64_t crc32_ieee(const uint8_t *s, size_t n) { return ~crc(UINT32_MAX, s, n, ieee); }
-uint64_t crc32c(const uint8_t *s, size_t n) { return ~crc(UINT32_MAX, s, n, castagnoli); }
+uint64_t crc32_ieee(const uint8_t *s, size_t n) { return crc(s, n, ieee); }
+uint64_t crc32c(const uint8_t *s, size_t n) { return crc(s, n, castagnoli); }
 
-uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n) {
-    return crc(state, s, n, castagnoli);
-}
-
-uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n) {
-    uint32_t a = state & 65535, b = state >> 16;
+uint64_t adler32(const uint8_t *s, size_t n) {
+    uint32_t a = 1, b = 0;
     while (n) {
         size_t chunk = n < 2048 ? n : 2048;
         for (size_t i = 0; i < chunk; ++i) {
@@ -110,8 +107,6 @@ uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n) {
     }
     return a | b << 16;
 }
-
-uint64_t adler32(const uint8_t *s, size_t n) { return adler_update(1, s, n); }
 
 uint64_t fnv1a64(const uint8_t *s, size_t n) {
     uint64_t h = UINT64_C(14695981039346656037);

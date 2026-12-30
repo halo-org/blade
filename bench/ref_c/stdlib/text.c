@@ -1,41 +1,28 @@
 #include "wire.h"
 
-/* The profile accepts only minimal definite-length encodings and requires
-   map keys to be strictly increasing in encoded byte order. */
+/* Definite-length CBOR subset for the integer array, text and map cases.
+   Return the number of bytes consumed by exactly one item, or zero. */
 static size_t item(const uint8_t *s, size_t n, unsigned depth) {
-    if (!n) return 0;
-    unsigned kind = s[0] >> 5, code = s[0] & 31;
-    size_t pos = 1;
-    uint64_t arg = code;
-    if (code >= 24) {
-        static const uint64_t minimum[] = {24, 256, 65536, UINT64_C(1) << 32};
-        if (code > 27) return 0;
-        size_t width = 1u << (code - 24);
-        if (n <= width) return 0;
-        arg = 0;
-        for (size_t i = 0; i < width; ++i) arg = arg*256 + s[pos++];
-        if (arg < minimum[code - 24]) return 0;
-    }
+    if (!n || depth > 16) return 0;
+    unsigned kind = s[0] >> 5;
+    size_t arg = s[0] & 31, pos = 1;
+    if (arg == 24) {
+        if (n < 2 || s[1] < 24) return 0;
+        arg = s[1];
+        pos = 2;
+    } else if (arg == 25) {
+        if (n < 3 || !s[1]) return 0;
+        arg = s[1]*256u + s[2];
+        pos = 3;
+    } else if (arg > 25) return 0;
     if (kind <= 1) return pos;
     if (kind <= 3) {
         if (arg > n - pos || (kind == 3 && scalar_count(s + pos, arg) == SIZE_MAX)) return 0;
         return pos + arg;
     }
-    if (kind == 7) return arg >= 20 && arg <= 22 ? pos : 0;
-    if (kind == 6 || depth >= 32 || arg > (n - pos)/(kind == 5 ? 2 : 1)) return 0;
-    size_t previous = 0, width = 0;
+    if (kind > 5) return 0;
+    if (kind == 5) arg *= 2;
     for (size_t i = 0; i < arg; ++i) {
-        if (kind == 5) {
-            size_t key = item(s + pos, n - pos, depth + 1);
-            if (!key) return 0;
-            if (width) {
-                int cmp = memcmp(s + previous, s + pos, width < key ? width : key);
-                if (cmp > 0 || (!cmp && width >= key)) return 0;
-            }
-            previous = pos;
-            width = key;
-            pos += key;
-        }
         size_t used = item(s + pos, n - pos, depth + 1);
         if (!used) return 0;
         pos += used;
@@ -44,7 +31,7 @@ static size_t item(const uint8_t *s, size_t n, unsigned depth) {
 }
 
 int cbor_valid(const uint8_t *s, size_t n) {
-    return n && n <= 1048576 && item(s, n, 0) == n;
+    return n && item(s, n, 0) == n;
 }
 
 struct sink { uint8_t *data; size_t cap, used; };
