@@ -1,0 +1,96 @@
+(module Relay
+  (pure)
+  (export main)
+  (import Rpc)
+
+  (fn offered ((t Transition) (expected (slice u8)) (pos u64)) unit
+    (uses (read t expected))
+    (bounds (stack 88) (heap 0) (steps 1389))
+
+    (let cursor (payload t.state Sending))
+    (let chunk (payload t.action Write))
+    (let end (+ 1 (u64 (at expected 0))))
+    (assert (and (== cursor.pos pos) (== cursor.end end)))
+    (assert (and (< pos end) (== (len chunk) (- end pos))))
+    (for i 0 64
+      (when (< i (len chunk)) (assert (== (at chunk i) (at expected (+ pos i))))))
+
+    unit)
+
+  (fn relay ((n u64) (cut u64) (early bool)) unit
+    (bounds (stack 3512) (heap 0) (steps 41187))
+
+    (assert (and (> cut 0) (< cut n) (< n 64)))
+    (let (mut left) (type (array u8 64)))
+    (let (mut right) (type (array u8 64)))
+    (let (mut wire) (type (array u8 64)))
+    (for i 0 64
+      (set! (at left i) 83)
+      (set! (at right i) 175)
+      (set! (at wire i) (u8 (+ n (* 31 i) (* cut i)))))
+
+    (let head (tick (Header) (Bytes (window wire 0 1)) left))
+    (let load (tick head.state (Bytes (window wire 1 n)) left))
+    (let start (tick load.state (Timer) left))
+    (offered start wire 0)
+    (let header (window (payload start.action Write) 0 1))
+    (let accept (tick (Header) (Bytes header) right))
+    (assert (== (payload accept.action Read) n))
+    (let body (tick start.state (Sent 1) left))
+    (offered body wire 1)
+    (let first (window (payload body.action Write) 0 cut))
+    (let part (tick accept.state (Bytes first) right))
+    (let remaining (- n cut))
+    (let offset (+ cut 1))
+    (let cursor (payload part.state Receiving))
+    (assert (and (== cursor.pos offset) (== cursor.end (+ n 1))))
+    (assert (== (payload part.action Read) remaining))
+    (let tail (tick body.state (Sent cut) left))
+    (offered tail wire offset)
+    (when early
+      (let premature (tick part.state (Timer) right))
+      (assert (and (is premature.action Close) (is premature.state Closed))))
+    (for i 0 64
+      (assert (== (at right i) (select (< i offset) (at wire i) (u8 175)))))
+
+    (let rest (payload tail.action Write))
+    (let full (tick part.state (Bytes rest) right))
+    (assert (and (is full.action Wait) (== (payload full.state Delay) (+ 1 n))))
+    (let reply (tick full.state (Timer) right))
+    (offered reply wire 0)
+    (when (not early)
+      (let stale (tick tail.state (Bytes (payload reply.action Write)) left))
+      (assert (and (is stale.action Close) (is stale.state Closed))))
+    (offered tail wire offset)
+    (let done (tick tail.state (Sent remaining) left))
+    (assert (and (is done.action Ready) (is done.state Done)))
+    (let packet (payload reply.action Write))
+    (let next (tick (Header) (Bytes (window packet 0 1)) left))
+    (let prefix (tick next.state (Bytes (window packet 1 remaining)) left))
+    (assert (== (payload prefix.action Read) cut))
+    (let ack (tick reply.state (Sent (+ remaining 1)) right))
+    (offered ack wire (+ remaining 1))
+    (let finish (tick prefix.state (Bytes (payload ack.action Write)) left))
+    (assert (and (is finish.action Wait) (== (payload finish.state Delay) (+ 1 n))))
+    (let final (tick ack.state (Sent cut) right))
+    (assert (and (is final.action Ready) (is final.state Done)))
+    (let echo (tick finish.state (Timer) left))
+    (offered echo wire 0)
+    (for i 0 64
+      (assert (== (at left i) (select (<= i n) (at wire i) (u8 83))))
+      (assert (== (at right i) (select (<= i n) (at wire i) (u8 175)))))
+
+    unit)
+
+  (fn main () u64
+    (bounds (stack 3568) (heap 0) (steps 316723164))
+    (spec
+      (ensures (== result 0)))
+
+    (for n 2 64
+      (for cut 1 63
+        (when (< cut n)
+          (relay n cut true)
+          (relay n cut false))))
+
+    0))
