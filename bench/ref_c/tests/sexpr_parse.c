@@ -692,5 +692,29 @@ int main(int argc, char **argv) {
                   p[5].end + 1 == p[0].end, "final empty list");
         }
     }
+    /* A carriage return does not end a comment. Skip the close
+       before the newline, then read a quoted semicolon and a list
+       without intervening whitespace. */
+    const char hidden_cr[] = "(a();\r)\n\";\"(\"x\"))";
+    for (unsigned n = 1; n <= 16; ++n) {
+        size_t width = sizeof hidden_cr - 1, start = size - n * width;
+        memset(source + size - 1024, ' ', 1024);
+        for (unsigned i = 0; i < n; ++i)
+            memcpy(source + start + i * width, hidden_cr, width);
+        exercise(1024);
+        check(used == 6 * n, "comment forest size");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned id = 6 * i + 1;
+            size_t pos = start + i * width;
+            node *p = ast + id;
+            check(p[0].start == pos && p[0].end == pos + width && p[0].first == id + 1 &&
+                  p[0].next == (i + 1 < n ? id + 6 : 0), "outer list links");
+            check(p[1].end == pos + 2 && p[1].next == id + 2 && !p[2].first &&
+                  p[2].end == pos + 4 && p[2].next == id + 3, "empty list after atom");
+            check(p[3].start == pos + 8 && p[3].end == pos + 11 && p[3].next == id + 4 &&
+                  p[4].start == p[3].end && p[4].first == id + 5 && !p[4].next &&
+                  p[5].end + 1 == p[4].end && !p[5].next, "siblings after comment");
+        }
+    }
     finish_cases();
 }

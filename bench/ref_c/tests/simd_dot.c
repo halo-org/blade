@@ -433,5 +433,17 @@ int main(int argc, char **argv) {
         b[middle + 7] = 0x1.8p-12f;
         exercise(-sign * 0x1p-23f);
     }
+    /* Add half an ulp twice in one lane. An even starting value
+       absorbs both increments. An odd one keeps only the first.
+       Cancel the starting value in the next reduction lane. */
+    b[7] = b[middle + 7] = b[count - lanes + 7] = b[count - lanes + 8] = 1;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int odd = 0; odd < 2; ++odd) {
+            a[7] = sign * (1 + odd * 0x1p-23f);
+            a[middle + 7] = a[count - lanes + 7] = sign * 0x1p-24f;
+            a[count - lanes + 8] = -a[7];
+            exercise(odd ? sign * 0x1p-23f : 0.0f);
+        }
+    }
     finish_cases();
 }

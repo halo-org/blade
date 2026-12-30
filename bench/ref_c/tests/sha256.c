@@ -335,5 +335,15 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 1280; n < 1408; ++n) message(input + offset, n);
+    /* Alternate a single set bit with its complement in each byte
+       pair. Move the bit through all eight positions while the last
+       block crosses both padding boundaries at every alignment. */
+    for (unsigned i = 0; i < 800; ++i) {
+        uint8_t bit = 1u << ((i + i / 8) % 8);
+        input[2 * i] = bit;
+        input[2 * i + 1] = (uint8_t)~bit;
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 1408; n < 1536; ++n) message(input + offset, n);
     finish_cases();
 }

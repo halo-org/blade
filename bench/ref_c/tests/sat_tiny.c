@@ -834,6 +834,39 @@ static void single_vote(clause *f) {
     }
 }
 
+/* Require the conjunction of both table outputs to equal the low
+   input bit, or its inverse. The mask of low input bits is 1010.
+   Intersecting the tables and XORing with that mask gives all rows
+   where the two sides disagree. */
+static void fixed_and(clause *f) {
+    for (int a = 0; a < 16; ++a) {
+        for (int b = 0; b < 16; ++b) {
+            int different = (a & b) ^ 10;
+            for (int flip = 0; flip < 2; ++flip) {
+                int n = 0;
+                for (int pair = 0; pair < 4; ++pair) {
+                    f[n++] = forbid(pair + 4 * (1 - ((a >> pair) & 1)), 2);
+                    f[n++] = forbid(pair + 4 * (1 - ((b >> pair) & 1)), 3);
+                }
+                for (int row = 0; row < 8; ++row) {
+                    if (((row & 1) ^ flip) == (row >= 6)) continue;
+                    clause c = forbid(row, 3);
+                    c.lit[1] += 2; /* Compare x0 with x2 AND x3. */
+                    f[n++] = c;
+                }
+                int possible = flip ? different != 0 : different != 15;
+                exercise(f, n, possible);
+                if (possible) {
+                    const int *v = states[0].value;
+                    int pair = v[0] + 2 * v[1];
+                    check(v[2] == ((a >> pair) & 1) && v[3] == ((b >> pair) & 1) &&
+                          (v[0] ^ flip) == (v[2] & v[3]), "fixed conjunction witness");
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -900,5 +933,6 @@ int main(int argc, char **argv) {
     compare_tables(f);
     guarded_order(f);
     single_vote(f);
+    fixed_and(f);
     finish_cases();
 }
