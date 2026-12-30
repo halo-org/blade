@@ -439,6 +439,18 @@ def ripple_displacements():
                 yield from lane_operands(disp, lane)
 
 
+def borrow_displacements():
+    # Subtract the lane from its shifted copy. For nonzero lanes this
+    # borrows across the byte boundary. Flip the two low sign bits
+    # independently while leaving the original lane in byte two.
+    for high in (0x49, -0x49):
+        for lane in range(256):
+            word = (lane << 8) - lane
+            for flip in (0, 0x80, 0x8000, 0x8080):
+                disp = (high << 24) | (lane << 16) | (word ^ flip)
+                yield from lane_operands(disp, lane)
+
+
 def move_lanes():
     # Walk a changed byte through every lane of two nonuniform constants.
     # A write to a 32-bit register zeroes its high half. Every 64-bit
@@ -1400,6 +1412,27 @@ def byte_gap_links():
                     yield jump, jump
 
 
+def flag_gap_links():
+    # Let just the SIB byte push a forward LEA from 127 to 128 or
+    # a backward JNE from -128 to -129. Keep the TEST operand widths
+    # independent of the local gap and cross bands in both directions.
+    for band, disp in enumerate((-32768, -1, 1, 32767)):
+        for edge, distance in enumerate((122, 127)):
+            gap = distance - (4 if -128 <= disp < 128 else 7)
+            for i, base in enumerate(REGS):
+                for j, reg in enumerate(REGS):
+                    n = band * 512 + edge * 256 + i * 16 + j
+                    other = n ^ 0x5b6
+                    mem = f'[{base}{disp:+}]'
+                    yield f'lea {reg},tail_{n}', f'lea {reg},[rip+tail_{n}]'
+                    yield f':head_{n} test {mem},{reg}', f'head_{n}: test {reg},{mem}'
+                    yield '"' + 't' * gap + '"', f'.fill {gap},1,116'
+                    yield f':tail_{n} jne head_{n}', f'tail_{n}: {{disp32}} jne head_{n}'
+                    call = f'call tail_{other}'
+                    yield call, call
+                    yield f'lea {base},head_{other}', f'lea {base},[rip+head_{other}]'
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -1762,6 +1795,8 @@ def differential(asm):
     assert zigzag == 2621440, zigzag
     ripple = cross_independent(asm, ripple_displacements())
     assert ripple == 2621440, ripple
+    borrow = cross_independent(asm, borrow_displacements())
+    assert borrow == 2621440, borrow
     lanes = cross_independent(asm, move_lanes())
     assert lanes == 48960, lanes
     wide = cross_independent(asm, wide_moves())
@@ -1858,18 +1893,20 @@ def differential(asm):
     assert shift_gaps == 12288, shift_gaps
     byte_gaps = cross_check(asm, byte_gap_links())
     assert byte_gaps == 12288, byte_gaps
+    flag_gaps = cross_check(asm, flag_gap_links())
+    assert flag_gaps == 12288, flag_gaps
     relative = fixups + chains + nested + strided + shifts + arithmetic
     relative += variable + products + quotients + links + comparisons + widths
     relative += directions + constants + stacks + payloads + accesses + boundaries
     relative += aliases + extensions + neighbors + padded + backward + gaps + calls + jumps
     relative += wide_gaps + conditional + addresses + stack_gaps + memory_gaps
-    relative += immediate_gaps + shift_gaps + byte_gaps
+    relative += immediate_gaps + shift_gaps + byte_gaps + flag_gaps
     unsupported, malformed = rejected(asm)
     assert (unsupported, malformed) == (74064, 1295)
     total = len(batch) + 6 + extra + edges + disp8 + sib
     total += alu + extreme + carries + interior + seams + signs + ends + adjacent
     total += alternating + mirrored + nibbles + rotated + gray
-    total += shifted + spread + packed + zigzag + ripple
+    total += shifted + spread + packed + zigzag + ripple + borrow
     total += lanes + wide + high + split + separated + complements + borrows
     total += swapped + decimal + unaligned + extended + words + immediates + widened
     print(f'GNU as: exact seed match, {total} instructions, '
