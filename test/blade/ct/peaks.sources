@@ -1,0 +1,76 @@
+::ct_verify_mux.blade
+(module PeakMux
+  (export Podium spread favor)
+  (import Ct)
+
+  (struct Podium (open-record)
+    (first u64)
+    (second u64))
+
+  (fn spread ((left u64) (right u64)) u64
+    (ct)
+    (bounds (stack 256) (steps 512))
+
+    (return (- (ct_max_u64 left right) (ct_min_u64 left right))))
+
+  (fn favor ((x u64) (y u64) (flag u64)) u64
+    (ct)
+    (bounds (stack 512) (steps 2048))
+
+    (let ahead (ct_select_u64 (& flag 1) x y))
+    (return (& 65535 (+ (* 41 ahead) (* 11 (spread x y)) flag)))))
+::ct_verify_peaks.blade
+(module PeakCarrier
+  (export route)
+  (import PeakMux LabelGate Ct)
+
+  (fn extract ((data (slice u8)) (rounds (slice Podium))) u64
+    (ct)
+    (uses (read data rounds))
+    (bounds (stack 4096) (steps 1000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64) (!= (len rounds) 16)) (return 0))
+    (let mid (>> n 1))
+    (return (u64 (at data mid))))
+
+  (fn route ((data (slice u8)) (rows (slice Podium))) u64
+    (ct)
+    (uses (read data rows))
+    (bounds (stack 8192) (steps 2500000))
+
+    (let width (len data))
+    (when (or (== width 0) (!= (len rows) 20)) (return 0))
+    (let rounds (window rows 2 16))
+    (let raw (+ (extract data rounds) (* 79 (u64 (at data (/ width 9))))))
+    (let value raw)
+    (return (consume value width data))))
+::ct_verify_feed.blade
+(module LabelFeed
+  (export feed)
+  (import PeakMux PeakCarrier Ct)
+
+  (fn feed ((data (slice u8))) u64
+    (uses (read data))
+    (bounds (stack 32768) (steps 4000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64)) (return 1))
+    (let (mut rows) (type (array Podium 32)))
+    (let start (+ 4 (& n 7)))
+    (let (mut best) (type u64 (& 63 (u64 (at data (- n 1))))))
+    (let (mut next) (type u64 0))
+    (for i 0 8
+      (let sample (u64 (at data (% (+ (* i 5) (>> n 1)) n))))
+      (let score (& 63 (+ sample (* (+ i 1) (+ i n)))))
+      (set! next (ct_max_u64 next (ct_min_u64 best score)))
+      (set! best (ct_max_u64 best score))
+      (set! (at rows (+ start i)) (Podium best next)))
+
+    (for i 0 8
+      (let stage (at rows (+ start i)))
+      (set! (at rows (+ start 8 i)) (Podium stage.second stage.first)))
+
+    (let outer (window rows 2 30))
+    (let view (window outer (- start 4) 20))
+    (return (route data view))))
