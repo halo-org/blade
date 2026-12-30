@@ -1468,3 +1468,34 @@ Independent Python references rebuild boxes after each deletion, search
 chains recursively, use dot products for angles, solve for intersection
 parameters and scan all pairs for Manhattan distances. Both hashlib
 and libsodium check the digests. Neither is needed to run the benchmarks.
+
+## Hulls, alignments and neighborhoods
+
+These rows use the same points, labels and checksums as the point set
+benchmarks. Only the convex hull changes the output order.
+
+- `yzone_hulls` sorts the coordinates and builds two monotone paths.
+  Removing each non-left turn drops collinear points inside an edge.
+  The result lists distinct hull vertices counterclockwise from the
+  lexicographically smallest point. A collinear set yields its two
+  endpoints, or a single point if all coordinates coincide.
+- `yzone_lines` finds the largest number of input points on a line
+  through each point. Two distinct positions determine the line.
+  Repeated positions count toward the total, even when all coincide.
+- `yzone_nearest` compares each unordered pair once. For each point it
+  records the squared Euclidean distance to the nearest other point
+  as a little-endian 16-bit integer, followed by the lowest index at
+  that distance. A singleton records distance zero and index `n`.
+- `yzone_squares` uses a bitmap to test the other three corners of
+  each axis-aligned square with the current point at the lower left.
+  It records the number of distinct side lengths and the largest,
+  both zero when no square fits.
+- `yzone_voronoi` assigns each grid location to the closest point by
+  squared Euclidean distance, breaking ties by lowest index. Each
+  point records unique wins and wins by tie-break as two little-endian
+  16-bit counts. Their sum over all points must equal the grid area.
+
+Independent Python references wrap the hull one edge at a time, count
+reduced directions, search for neighbors from each point, match square
+diagonals in a set and count repeated minima on the grid. Both hashlib
+and libsodium check the digests. Neither is needed to run the benchmarks.
