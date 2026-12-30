@@ -3431,12 +3431,100 @@
     (let small (select (< n low) n low))
     (return (+ (* small 31) (* 9 (cluster-gap n low)) (/ raw 128))))
 
+  (fn filter-value ((source (slice u8)) (data (slice u8))) u64
+    (uses linux (read source data))
+    (bounds (stack 2048) (steps 1099511627776))
+
+    (let n (len data))
+    (let (mut fast) (type u64 128))
+    (let (mut slow) (type u64 128))
+    (let (mut acc) (type u64 0))
+    (for i 0 8
+      (let j (% (+ (/ n 3) (* 5 i)) n))
+      (let x (% (+ (* 11 n) (* 7 i) (u64 (at data j))) 256))
+      (let prev fast)
+      (let last slow)
+      (set! fast (/ (+ prev (* 3 x) 2) 4))
+      (set! slow (/ (+ x (* 3 last) 2) 4))
+      (let gap (cluster-gap fast slow))
+      (cond
+        (on (same source "carrier-filter-fast") (body (set! acc fast)))
+        (on (same source "carrier-filter-slow") (body (set! acc slow)))
+        (on (same source "carrier-filter-spread") (body (set! acc gap)))
+        (on (same source "carrier-filter-offset")
+          (body
+            (when (== i (% (/ n 2) 8)) (set! acc (+ acc fast)))
+            (when (== i (% (+ (/ n 2) 5) 8)) (set! acc (+ acc slow)))))
+        (on (same source "carrier-filter-baseline") (body (set! acc (+ acc slow))))
+        (on (same source "carrier-filter-responsive") (body (set! acc (+ acc fast))))
+        (on (same source "carrier-filter-distance") (body (set! acc (+ acc gap))))
+        (on (same source "carrier-filter-energy") (body (set! acc (+ acc (* gap gap)))))
+        (on (same source "carrier-filter-correlation")
+          (body
+            (set! acc (+ acc (* fast slow)))))
+        (on (same source "carrier-filter-weighted")
+          (body
+            (set! acc (+ acc (* gap (+ i 1))))))
+        (on (same source "carrier-filter-peak")
+          (body
+            (when (> gap acc) (set! acc gap))))
+        (on (same source "carrier-filter-floor")
+          (body
+            (when (or (== i 0) (< gap acc)) (set! acc gap))))
+        (on (same source "carrier-filter-ahead")
+          (body
+            (when (> fast slow) (set! acc (+ acc (<< 1 i))))))
+        (on (same source "carrier-filter-wide")
+          (body
+            (when (> gap 31) (set! acc (+ acc (<< 1 i))))))
+        (on (same source "carrier-filter-rising")
+          (body
+            (when (> fast prev) (set! acc (+ acc (<< 1 i))))))
+        (on (same source "carrier-filter-variation")
+          (body
+            (set! acc (+ acc (cluster-gap last slow)))))
+        (on (same source "carrier-filter-phase")
+          (body
+            (when (> i 0) (set! acc (+ acc (* prev slow))))))
+        (body
+          (need (same source "carrier-filter-blend") source)
+          (set! acc (+ (* 3 acc) fast fast slow)))))
+
+    (return acc))
+
+  (fn filter-transport ((name (slice u8)) (raw u64) (n u64)) u64
+    (uses linux (read name))
+    (bounds (stack 512) (steps 1099511627776))
+
+    (when (same name "scale") (return (+ (* 7 (% raw 1024)) (* 29 (/ raw 1024)) n)))
+    (when (same name "sweep")
+      (let (mut result) (type u64 n))
+      (for i 0 4
+        (set! result (+ (* 11 result) (% raw 256)))
+        (set! raw (/ raw 256)))
+
+      (return result))
+    (when (same name "toggle")
+      (when (== (% n 3) 0) (return (+ (* 3 n) (^ n raw))))
+      (return (+ n (* 7 raw))))
+    (need (same name "clamp") name)
+    (let low (% raw 512))
+    (let small (select (< low n) low n))
+    (let large (select (< low n) n low))
+    (return (+ (/ raw 512) (* small 26) (* large 11))))
+
   (fn transported-value ((name (slice u8)) (data (slice u8))) u64
     (uses linux (read name data))
     (bounds (stack 2048) (steps 2199023255552))
 
     (let (mut parts) (Cursor name))
     (let source (split (ref parts) 46))
+    (when (has source "carrier-filter-")
+      (let pivot (u64 (at data (/ (len data) 7))))
+      (return
+        (filter-transport parts.data
+          (+ (* 71 pivot) (filter-value source data))
+          (len data))))
     (when (has source "carrier-track-")
       (let pivot (u64 (at data (/ (len data) 6))))
       (return

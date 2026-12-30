@@ -1,0 +1,65 @@
+::ct_verify_mux.blade
+(module FilterMux
+  (export Reading gap)
+  (import Ct)
+
+  (struct Reading (open-record)
+    (value u64))
+
+  (fn gap ((a u64) (b u64)) u64
+    (ct)
+    (bounds (stack 256) (steps 512))
+
+    (return (- (ct_max_u64 a b) (ct_min_u64 a b)))))
+::ct_verify_filters.blade
+(module FilterCarrier
+  (export route)
+  (import FilterMux LabelGate Ct)
+
+  (fn extract ((data (slice u8)) (samples (slice Reading))) u64
+    (ct)
+    (uses (read data samples))
+    (bounds (stack 4096) (steps 1000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64) (!= (len samples) 16)) (return 0))
+    (let mid (>> n 1))
+    (return (u64 (at data mid))))
+
+  (fn route ((data (slice u8)) (rows (slice Reading))) u64
+    (ct)
+    (uses (read data rows))
+    (bounds (stack 8192) (steps 2500000))
+
+    (let width (len data))
+    (when (or (== width 0) (!= (len rows) 21)) (return 0))
+    (let samples (window rows 3 16))
+    (let raw (+ (extract data samples) (* 71 (u64 (at data (/ width 7))))))
+    (let value raw)
+    (return (consume value width data))))
+::ct_verify_feed.blade
+(module LabelFeed
+  (export feed)
+  (import FilterCarrier FilterMux)
+
+  (fn feed ((data (slice u8))) u64
+    (uses (read data))
+    (bounds (stack 32768) (steps 4000000))
+
+    (let n (len data))
+    (when (or (== n 0) (> n 64)) (return 1))
+    (let (mut history) (type (array Reading 32)))
+    (let start (+ 5 (& n 7)))
+    (let (mut fast) (type u64 128))
+    (let (mut slow) (type u64 128))
+    (for i 0 8
+      (let input (u64 (at data (% (+ (* i 5) (/ n 3)) n))))
+      (let x (& 255 (+ input (* n 11) (* i 7))))
+      (set! fast (>> (+ (* 3 x) fast 2) 2))
+      (set! slow (>> (+ (* 3 slow) x 2) 2))
+      (let index (+ start (* 2 i)))
+      (set! (at history index) (Reading fast))
+      (set! (at history (+ index 1)) (Reading slow)))
+
+    (let outer (window history 2 30))
+    (return (route data (window outer (- start 5) 21)))))
