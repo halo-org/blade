@@ -13,7 +13,8 @@
     (expr u64)
     (reads u64)
     (live u64)
-    (state u64)
+    (state u32)
+    (suspends bool)
     (test u64)
     (request u64)
     (limit u64)
@@ -42,7 +43,8 @@
     (scalar u64)
     (single bool)
     (capacity u64)
-    (bound u64))
+    (bound u64)
+    (prefetched u64))
 
   (fn require-task ((c (ref Driver)) (id u64) (ok bool)) unit
     (uses linux (read c))
@@ -50,7 +52,7 @@
 
     (when (not ok)
       (fx-error c id 0
-        "expected straight-line scalar task, named calls and counted loops")))
+        "expected straight-line scalar task: uniform u32 or u64, named calls and literal loop limits")))
 
   (fn fresh ((c (ref Driver)) (m (ref Machine)) (x u64)) u64
     (uses linux (write c m))
@@ -97,7 +99,7 @@
     (bounds (stack 1096) (steps 36028797018963968))
 
     (let first (u64 c.count))
-    (fx-copy c x (next c x))
+    (copy c x)
     (let stop (u64 c.count))
     (assert (<= stop 262144))
     (for i first stop
@@ -120,19 +122,20 @@
               (== (primitive (word c (after-second c d))) m.scalar)))))
       (when (== k Tok.Name)
         (let j (lookup c m mask i))
-        (when (== j 0)
-          (let global (find-decl c i))
-          (require-task c i
-            (or
-              (and (same c i m.reply) (> x m.reply) (< x (next c (+ m.reply 1))))
-              (and
-                (not (same c i m.reply))
-                (not (same c i (- m.reply 1)))
-                (kind-is c global Tok.Const)
-                (== (primitive (word c (+ global 2))) m.scalar)))))
-        (when (!= j 0)
-          (set! r.reads (| r.reads (<< 1 j)))
-          (copy-token c i i (at m.key j) (+ i 1)))))
+        (if (== j 0)
+          (body
+            (let global (find-decl c i))
+            (require-task c i
+              (or
+                (and (same c i m.reply) (> x m.reply) (< x (next c (+ m.reply 1))))
+                (and
+                  (not (same c i m.reply))
+                  (not (same c i (- m.reply 1)))
+                  (kind-is c global Tok.Const)
+                  (== (primitive (word c (+ global 2))) m.scalar)))))
+          (body
+            (set! r.reads (| r.reads (<< 1 j)))
+            (copy-token c i i (at m.key j) (+ i 1))))))
 
     first)
 
@@ -161,24 +164,22 @@
 
   (fn flatten ((c (ref Driver)) (m (ref Machine)) (root u64)) unit
     (uses linux (write c m))
-    (bounds (stack 2968) (steps 72057594037927936))
+    (bounds (stack 2960) (steps 72057594037927936))
 
     (let (mut path) (type (array Scope 32)))
     (let (mut top) (type u64 1))
-    (let (mut inside) false)
+    (let (mut header) (type u64))
     (set! (at path top) (Scope root (next c root) 0 0 0))
     (for tick 0 384
       (invariant (<= tick 384))
       (let s (ref (at path top)))
       (let i s.ip)
-      (let loop s.loop)
       (let mask s.names)
       (if (== i s.stop)
         (body
-          (when (!= loop 0)
-            (set! inside false)
-            (let end (action c m root))
-            (set! (at m.code end back) loop))
+          (when (!= s.loop 0)
+            (set! header 0)
+            (set! (at m.code (action c m root) back) s.loop))
           (set! top (- top 1))
           (when (== top 0) (return unit)))
         (body
@@ -206,7 +207,7 @@
                 (and
                   (in-triple k Tok.Return Tok.When Tok.Escape)
                   (or (== k Tok.When) (== s.ip s.stop))
-                  (== loop 0)))))
+                  (== s.loop 0)))))
           (let d (target c x))
           (when (== i root) (require-task c x (!= d 0)))
           (cond
@@ -247,19 +248,20 @@
                   (Scope (+ (last-child c d) 1) (next c d) names dest 0))))
             (on (== k Tok.For)
               (body
+                (let lo (+ i 2))
+                (let hi (+ i 3))
                 (require-task c i
                   (and
                     (< top 31)
-                    (not inside)
+                    (== header 0)
                     (== m.scalar 5)
-                    (kind-is c (+ i 2) Tok.Integer)
-                    (kind-is c (+ i 3) Tok.Integer)))
-                (when (< (number c (+ i 2)) (number c (+ i 3)))
-                  (set! inside true)
-                  (let header (action c m i))
+                    (kind-is c lo Tok.Integer)
+                    (kind-is c hi Tok.Integer)))
+                (when (< (number c lo) (number c hi))
+                  (set! header (action c m i))
                   (set! (at m.code header dest) dest)
-                  (set! (at m.code header expr) (+ i 2))
-                  (set! (at m.code header limit) (+ i 3))
+                  (set! (at m.code header expr) lo)
+                  (set! (at m.code header limit) hi)
                   (set! top (+ top 1))
                   (set! (at path top) (Scope (+ x 1) (next c x) s.names 0 header)))
                 (set! s.names mask)))
@@ -283,10 +285,12 @@
                     (set! r.expr (capture c m r mask (+ s.ip 1)))
                     (set! s.ip s.stop))
                   (set! r.request (capture c m r mask (+ escape-site 1)))
+                  (when (and (!= header 0) (== r.test 0))
+                    (set! (at m.code header suspends) true))
                   (set! m.states (+ m.states 1))
                   (when (>= m.states Done)
                     (fx-error c i root "at most 15 suspension sites per task"))
-                  (set! r.state m.states)
+                  (set! r.state (u32 m.states))
                   (set! (at m.start m.states) row))
                 (body
                   (set! r.expr (capture c m r mask x)))))))))
@@ -351,7 +355,7 @@
 
     (let (mut index) (type u64))
     (for j 1 64
-      (invariant (<= j 64))
+      (invariant (>= j 1) (<= j 64))
       (when (!= (& live (<< 1 j)) 0)
         (when (>= index m.capacity)
           (fx-error c (at m.source j) 0 "insufficient live frame slots"))
@@ -359,14 +363,11 @@
         (when load
           (let _ (define c m j)))
         (let place c.count)
-        (if load
-          (body
-            (when (not m.single)
-              (let _ (fx-append c m.live Tok.At))))
-          (body
-            (let (mut op) (type u64 Tok.Put))
-            (when m.single (set! op Tok.Set))
-            (let _ (fx-append c m.live op))))
+        (when (not (and load m.single))
+          (let (mut op) (type u64 Tok.Put))
+          (when m.single (set! op Tok.Set))
+          (when load (set! op Tok.At))
+          (let _ (fx-append c m.live op)))
         (copy c m.live)
         (when (not m.single) (literal c m.live index))
         (when (not load) (copy c (at m.key j)))
@@ -390,13 +391,11 @@
     (uses linux (write c m))
     (bounds (stack 1160) (steps 144115188075855872))
 
-    (set! m.bound 0)
+    (set! m.bound m.prefetched)
     (let start (at m.start state))
     (let (mut i) (type u64 start))
     (when (== i 0) (set! i 1))
     (let (mut loop) (type u64))
-    (let (mut block) (type u64))
-    (let (mut restart) false)
     (let (mut skip) false)
     (for tick 0 256
       (invariant (<= tick 256))
@@ -411,36 +410,49 @@
           (body
             (if (== loop 0)
               (body
-                (set! i r.back)
-                (set! restart true))
+                (set! i r.back))
               (body
-                (finish-form c block)
+                (finish-form c (+ loop 4))
                 (finish-form c loop)
                 (set! loop 0)
                 (set! skip false)))))
         (on (!= r.limit 0)
           (body
             (let name (at m.key j))
-            (when restart
+            (when (<= i start)
               (let h (define c m j))
               (let add (fx-append c name Tok.Add))
               (copy c name)
               (literal c name 1)
               (finish-form c add)
               (finish-form c h)
-              (set! x name)
-              (set! restart false))
-            (set! loop (fx-append c name Tok.For))
-            (copy c name)
-            (copy c x)
-            (copy c r.limit)
-            (set! block (fx-append c name Tok.Body))))
+              (set! x name))
+            (cond
+              (on (not r.suspends)
+                (body
+                  (set! loop (fx-append c name Tok.For))
+                  (copy c name)
+                  (copy c x)
+                  (copy c r.limit)))
+              (on (<= i start)
+                (body
+                  (set! loop (fx-append c name Tok.When))
+                  (let cmp (fx-append c name Tok.Lt))
+                  (copy c name)
+                  (copy c r.limit)
+                  (finish-form c cmp)))
+              (body
+                (let h (define c m j))
+                (copy c x)
+                (finish-form c h)))
+            (when (!= loop 0)
+              (let _ (fx-append c name Tok.Body)))))
         (body
           (when (not skip)
             (when (!= r.state 0)
               (if resumed
                 (body
-                  (transfer c m r.live true)
+                  (when (!= m.bound r.live) (transfer c m r.live true))
                   (set! x m.reply))
                 (body
                   (let h c.count)
@@ -481,7 +493,7 @@
 
   (fn lower ((c (ref Driver)) (d u64) (x u64)) u64
     (uses linux (write c))
-    (bounds (stack 14312) (steps 288230376151711744))
+    (bounds (stack 14152) (steps 288230376151711744))
 
     (let (mut storage) (type Machine))
     (let m (ref storage))
@@ -528,42 +540,29 @@
     (let code c.count)
     (fx-copy c d (- x 1))
     (let body-node (- c.count 1))
-    (let (mut splits) (type (array u64 16)))
+    (when (> m.states 1)
+      (transfer c m (at m.code (at m.start 1) live) true)
+      (set! m.prefetched m.bound))
     (let end (u64 (+ m.states 1)))
     (assert (<= end 16))
-    (for state 0 end
-      (invariant (<= state end))
-      (let close (at splits state))
-      (when (!= close 0)
-        (finish-form c (+ close 4))
-        (finish-form c close))
-      (for bit 0 5
-        (invariant (<= bit 5))
-        (let width (>> Done bit))
-        (let mid (+ state width))
-        (let guard (== bit 0))
-        (when
-          (or
-            (and guard (== state 0))
-            (and (not guard) (<= mid m.states) (== (% state (* 2 width)) 0)))
-          (let test (fx-append c x Tok.When))
-          (let cmp (fx-append c x Tok.Lt))
-          (copy c m.pc)
-          (if guard
-            (body
-              (literal c x (+ m.states 1))
-              (set! (at c.nodes test kind) Tok.Assert))
-            (body
-              (literal c x mid)))
-          (finish-form c cmp)
-          (if guard
-            (body
-              (finish-form c test))
-            (body
-              (set! (at splits mid) test)
-              (let _ (fx-append c x Tok.Body))))))
-
-      (suffix c m state))
+    (for index 0 end
+      (invariant (<= index end))
+      (let state (% (+ index 1) end))
+      (let test (fx-append c x Tok.When))
+      (let cmp (fx-append c x Tok.Eq))
+      (copy c m.pc)
+      (literal c x state)
+      (finish-form c cmp)
+      (if (== state 0)
+        (body
+          (set! (at c.nodes test kind) Tok.Assert)
+          (finish-form c test)
+          (suffix c m state))
+        (body
+          (let block (fx-append c x Tok.Body))
+          (suffix c m state)
+          (finish-form c block)
+          (finish-form c test))))
 
     (finish-form c body-node)
     (finish-form c code)
@@ -571,7 +570,7 @@
 
   (fn lower-resumptions ((c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 14416) (steps 576460752303423488))
+    (bounds (stack 14256) (steps 576460752303423488))
     (spec
       (ensures (== c.globals (old c.globals)) (>= c.count (old c.count))))
 

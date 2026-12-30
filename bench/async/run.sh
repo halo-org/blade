@@ -79,7 +79,7 @@ for engine in $engines; do
     build_engine driver "$engine"
     case $engine in
         manual) check_resume request 32 49; check_resume echo 24 26 ;;
-        effects) check_resume request 120 961318; check_resume echo 120 36959 ;;
+        effects) check_resume request 64 146; check_resume echo 72 142 ;;
     esac
 done
 
