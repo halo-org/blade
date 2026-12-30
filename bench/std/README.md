@@ -1398,3 +1398,36 @@ Independent Python references compare paths to the root, sort child
 orders, count components after removing each candidate centroid and
 run breadth-first searches. Both hashlib and libsodium check the result
 digests. Neither is needed to run the benchmarks.
+
+## Tree decompositions and selections
+
+Each row times 64 operations on the same trees as the tree path
+benchmarks. The label format and checksum method are the same.
+
+- `yyard_heavy` extends a chain through the child with the largest
+  subtree, breaking ties by the lowest vertex number. Other children
+  start new chains. Each vertex records its chain head and its distance
+  from the head.
+- `yyard_independent` selects a maximum-weight set of vertices with no
+  adjacent pair. A reverse scan scores each subtree with and without its
+  root. A forward scan reconstructs the choices, skipping the root on a
+  tie. The result holds a little-endian 16-bit total and a byte per
+  vertex indicating membership.
+- `yyard_matching` visits vertices in descending order, pairing each with
+  its parent if both are free. The selected parents cover every edge.
+  The program checks that the cover has as many vertices as the matching
+  has edges, so no larger matching exists. The result gives each vertex's
+  partner or the vertex count if unpaired.
+- `yyard_removals` removes the lowest-numbered leaf at each step. A byte
+  search finds degree one. The XOR of the remaining neighbors then gives
+  the leaf's sole neighbor. The result lists these pairs followed by the
+  last vertex.
+- `yyard_shapes` groups subtrees by shape, ignoring child order. Each
+  vertex counts children of each known shape. Equal count vectors share
+  an identifier, assigned on first encounter in descending vertex order.
+
+Independent Python references follow the largest subtrees recursively,
+compare selections of children and grandchildren, solve matching by
+subtree, remove leaves from neighbor sets and compare nested tuples.
+Both hashlib and libsodium check the result digests. Neither is needed
+to run the benchmarks.
