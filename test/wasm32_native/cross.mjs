@@ -2500,6 +2500,43 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     console.log(JSON.stringify({complement_returns: ready - beforeComplement, complement_wraps: wrapped,
         complement_late: afterStore, complement_priority: exact}));
 
+    // Both sides of the XOR carry offsets. Check cancellation, a signed
+    // one-byte immediate at either limit, and sums that need two bytes.
+    const beforeBiasPairs = ready;
+    let biasWraps = 0, biasPriority = 0;
+    for (const left of [0, 1, 7, 63]) for (const sign of ['+', '-']) {
+        for (const right of [62, 63, 64, 0xffffffff]) {
+            const delta = sign === '+' ? right : -right;
+            const label = 'bias-pair-' + left + (sign === '+' ? '-add-' : '-sub-') + right;
+            const bias = (left + delta + 1) | 0;
+            // n + 64 is encoded as n - (-64). Subtracting one more
+            // from that immediate would change its sign on truncation.
+            const limit = delta === 64 ? 75 : !bias ? 68 : bias < -64 || bias > 63 ? 72 : 71;
+            const {run, heap} = exerciseTail(label, limit,
+                `(let v (^ (+ (at src 0) ${left}) (${sign} n ${right})))
+    (let ignored (at dst 1))
+    (return (/ v (+ v 1)))`, (word, n) => {
+                    if (((word + left) ^ (n + delta)) !== -1) return 0;
+                    ++biasWraps;
+                    return null;
+                });
+            for (const n of edges) {
+                const wrap = ~((n + delta) >>> 0) - left;
+                wire(wrap).copy(heap, 7);
+                const snapshot = Buffer.from(heap);
+                assert.throws(() => run(7, n, heap.length - 8), /divide by zero/);
+                assert.throws(() => run(7, n, heap.length - 7), /out of bounds/);
+                assert.deepEqual(heap, snapshot);
+                wire(wrap + 1).copy(heap, 7);
+                assert.equal(run(7, n, heap.length - 8), 0);
+                ++biasPriority;
+            }
+        }
+    }
+    assert.deepEqual([ready - beforeBiasPairs, biasWraps, biasPriority], [8072, 120, 256]);
+    console.log(JSON.stringify({bias_pair_returns: ready - beforeBiasPairs,
+        bias_pair_wraps: biasWraps, bias_pair_priority: biasPriority}));
+
     // A signed LEB grows at 2^6, 2^13, 2^20 and 2^27. Only at the
     // boundary is the preceding integer a mask for this remainder.
     const beforeMasks = ready;
