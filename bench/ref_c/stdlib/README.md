@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 2,737 workloads in both Blade Dev and Release,
+The first command checks 2,833 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -223,6 +223,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [seamcost](seamcost.blade) | Cheapest paths from the top row of a grid to each bottom cell |
 | [ringpicks](ringpicks.blade) | Maximum reward for nonadjacent seats around a ring with one required gap |
 | [orbitlens](orbitlens.blade) | Tail lengths, periods and cycle entries in a graph with one successor per vertex |
+| [boatloads](boatloads.blade) | Fewest two-seat boats for passengers under a weight limit |
+| [bookslots](bookslots.blade) | Best reward by deadline for nonoverlapping bookings |
+| [tileways](tileways.blade) | Domino tilings of each prefix of a two-row strip with blocked cells |
+| [wildhits](wildhits.blade) | Overlapping matches of patterns with single-symbol wildcards |
+| [stockfees](stockfees.blade) | Best realized profit after each price with a fee per sale |
+| [onebreak](onebreak.blade) | Fewest bit flips to put zeros before ones and the number of optimal splits |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1068,6 +1074,44 @@ of the repeated vertex in the path. C uses two walkers at different
 speeds to locate the cycle. Both record the successors, the tail
 length, period and cycle entry for each start, and the number of
 vertices on cycles.
+
+Each boat holds at most two passengers. Blade sorts the weights and
+pairs the heaviest remaining passenger with the lightest if they fit.
+C counts passengers by weight. For each threshold above half the limit,
+it compares the number at or above that weight with the number light
+enough to join them. The greatest shortage counts heavy passengers who
+must ride alone. The rest can pair up except for one passenger if the
+remaining count is odd. Both record the weights and the minimum number
+of boats.
+
+Bookings may touch at their endpoints. Blade considers each finish time
+in order and adds each booking's reward to the best score at its start.
+C checks subsets for overlapping slots using bitmaps. Both record the
+bookings, the best reward by each deadline and the earliest time the
+final reward is attainable.
+
+The tiling rows record blocked cells and the number of complete tilings
+up to each column. Blade tracks which cells in the next column already
+contain half a horizontal domino. C tries each placement at the first
+uncovered cell. A fully blocked strip has one tiling, the empty one.
+
+A wildcard matches exactly one of four symbols. Blade advances all
+matching pattern prefixes together using one mask per symbol. C checks
+the pattern at every possible start. Both record the pattern, the input
+symbols and the mask and count of match endpoints.
+
+The trading rows allow at most one share at a time. Blade tracks the
+best balance with and without a share. It offsets the first balance by
+64 so it can represent a purchase before the first sale. C tracks the
+break-even price and charges a fee only once for a continuing rise.
+Both record each price, the best realized profit to date and the first
+day the final profit was possible.
+
+The bit rows split each prefix into zeros followed by ones. Either part
+may be empty. C counts wrong bits on each side of every possible split.
+Blade tracks the minimum difference between ones and zeros to the left
+of the split. Adding the total zeros gives the number of flips. Both
+record each bit, the minimum flips and how many splits attain it.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
