@@ -1,0 +1,1364 @@
+(module Direct
+  (export build-core Portable)
+  (import Arena Cache Check Diag DirectAudit DirectCodegen DirectContext DirectEffects
+    DirectFragments DirectGenerics DirectImage DirectPatterns DirectProof
+    DirectProviders DirectQuery DirectRegisters DirectResources DirectSources Fmt Lex
+    Manifest Mir Parse Session TVal Vcgen X64)
+
+  (fn check-layout ((c (ref Driver)) (record u64)) bool
+    (uses linux (write c))
+    (bounds (stack 1832) (steps 1125899906842624))
+
+    (let size (number c (third-index record)))
+    (let align (number c (+ record 4)))
+    (when (outside size 1 65536)
+      (die-layout c record
+        (third-index record) "struct size must be between 1 and 65536 bytes" size 65536
+        true ""))
+    (when (or (outside align 1 8) (nonzero-word (& align (- align 1))))
+      (die-layout c record
+        (+ record 4) "struct alignment must be 1, 2, 4, or 8" align 0 false ""))
+    (when (nonzero-word (% size align))
+      (die-layout c record
+        (third-index record) "struct size is not a multiple of alignment" size align
+        true "round struct size up to a multiple of its alignment"))
+    (when (not (invariant-fields c.source c.nodes record))
+      (die-layout c record
+        (+ record 5) "struct invariant references an undeclared field" 0 0 false
+        "only fields declared on 'self' may appear in '(inv ...)'"))
+    (let (mut member) (members c record))
+    (let (mut end) (type u64))
+    (while (< member (next c record))
+      (decreases (- (next c record) member))
+      (let offset (number c (last-child c member)))
+      (let member-type (resolve-type c (next-index member)))
+      (let width (type-width c member-type))
+      (let alignment (record-align c member-type))
+      (when (< offset end)
+        (die-layout c record member "field offset overlaps previous field" offset end
+          true "increase this field's offset to at least the previous field's end"))
+      (when (> offset size)
+        (die-layout c record member "field offset exceeds declared struct size" offset
+          size true "increase the struct size in '(layout SIZE ALIGN)'"))
+      (prove-arithmetic c member 4 (- size offset) width)
+      (when (!= (field-id c record member) member)
+        (die-layout c record member "duplicate struct field" 0 0 false
+          "give each field a distinct name"))
+      (when (or (outside alignment 1 align) (nonzero-word (% offset alignment)))
+        (die-layout c record member "misaligned struct field" offset alignment true
+          "align both the field offset and the struct to the field type"))
+      (set! end (+ offset width))
+      (set! member (next c member)))
+
+    (return true))
+
+  (fn needs-mask ((c (ref Driver))) bool
+    (uses (read c))
+    (bounds (stack 1240) (steps 9007199254740992))
+
+    (when
+      (or
+        (nonzero-word c.tags)
+        (zero-word c.entry)
+        (nonzero-word (machine-policy c c.entry)))
+      (return false))
+    (for j 0 c.globals
+      (let declaration (at c.decl j))
+      (when (and (kind-is c declaration Tok.Fn) (wide-sha c declaration))
+        (return true)))
+
+    (return false))
+
+  (fn first-input ((c (ref Driver)) (n u64)) u64
+    (uses linux (write c))
+    (bounds (stack 288) (steps 34359738368))
+
+    (for i 2 n
+      (invariant (<= i n))
+      (let flag (argv i))
+      (let (mut duplicate) false)
+      (cond
+        (on (equal flag "--invariants")
+          (body
+            (set! duplicate c.invariants)
+            (set! c.invariants true)))
+        (on (equal flag "--nonfunc")
+          (body
+            (set! duplicate c.strict)
+            (set! c.strict true)))
+        (on
+          (or
+            (equal flag "--cache")
+            (and (>= (len flag) 8) (equal (window flag 0 8) "--cache=")))
+          (body
+            (set! duplicate c.caching)
+            (when (not duplicate)
+              (when (<= (len flag) 8)
+                (explain-cli "expected --cache=DIR with a nonempty directory path")
+                (return (+ n 1)))
+              (set! c.cache-dir (window flag 8 (- (len flag) 8)))
+              (set! c.caching true))))
+        (body
+          (return i)))
+      (when duplicate
+        (explain-cli-arg "duplicate option " flag)
+        (return (+ n 1))))
+
+    (return n))
+
+  (struct Inputs
+    (first u64)
+    (stop u64)
+    (manifest bool)
+    (directory (slice u8)))
+
+  (fn long-option ((option (slice u8))) bool
+    (uses (read option))
+    (bounds (stack 32) (steps 128))
+
+    (return (and (>= (len option) 2) (== (at option 0) 45) (== (at option 1) 45))))
+
+  (fn input-options
+    ((c (ref Driver)) (inputs (ref Inputs)) (worker bool) (query bool) (costing bool))
+    bool
+    (uses linux (write c inputs))
+    (bounds (stack 368) (steps 34359738368))
+
+    (let (mut first) (type u64 inputs.first))
+    (let stop inputs.stop)
+    (let (mut directory) "")
+    (when (not c.syntax-only)
+      (for option 0 2
+        (when (< first stop)
+          (let flag (argv first))
+          (if (equal flag "--std-dir")
+            (body
+              (when (nonzero-word (len directory))
+                (explain-cli "duplicate --std-dir")
+                (return false))
+              (set! first (+ first 1))
+              (when (< first stop) (set! directory (argv first)))
+              (when (or (zero-word (len directory)) (long-option directory))
+                (explain-cli "expected a directory after --std-dir")
+                (return false))
+              (set! first (+ first 1)))
+            (body
+              (when (zero-word c.std)
+                (when (equal flag "--std") (set! c.std 1))
+                (when (equal flag "--std=LinuxHost") (set! c.std 2))
+                (when (equal flag "--std=Replay") (set! c.std 3))
+                (when (nonzero-word c.std) (set! first (+ first 1))))))))
+
+      (when (and (zero-word c.std) (nonzero-word (len directory))) (set! c.std 1)))
+    (when (>= first stop)
+      (when (== first stop) (explain-cli "no input files specified"))
+      (return false))
+    (let manifest (equal (argv first) "--manifest"))
+    (when (and manifest (nonzero-word c.std))
+      (explain-cli "--std and --manifest are mutually exclusive")
+      (return false))
+    (when (and worker (or manifest (nonzero-word c.std) c.caching))
+      (explain-cli "session requires explicit files and no --cache")
+      (return false))
+    (when (and query manifest)
+      (explain-cli "semantic inspection expects source files, not a manifest")
+      (return false))
+    (when (not manifest)
+      (for i first stop
+        (let flag (argv i))
+        (when
+          (or
+            (long-option flag)
+            (and (or query costing) (> (len flag) 0) (== (at flag 0) 45)))
+          (explain-cli-arg "unknown option " flag)
+          (return false))))
+    (set! inputs.first first)
+    (set! inputs.manifest manifest)
+    (set! inputs.directory directory)
+    (return true))
+
+  (fn catalog-path ((directory (slice u8)) (buffer (mut-slice u8))) (slice u8)
+    (uses (read directory) (write buffer))
+    (bounds (stack 120) (steps 2097152))
+    (spec
+      (requires (== (len buffer) 4096) (disjoint directory buffer))
+      (ensures (< (len result) 4096)))
+
+    (let length (len directory))
+    (when (zero-word length) (return "std/catalog"))
+    (let (mut suffix) "/catalog")
+    (when (== (at directory (- length 1)) 47) (set! suffix "catalog"))
+    (when (>= length (- (len buffer) (len suffix))) (return ""))
+    (for i 0 length
+      (set! (at buffer i) (at directory i)))
+
+    (for i 0 (len suffix)
+      (set! (at buffer (+ length i)) (at suffix i)))
+
+    (let size (+ length (len suffix)))
+    (set! (at buffer size) 0)
+    (return (window buffer 0 size)))
+
+  (fn select-profile ((c (ref Driver))) unit
+    (uses linux (write c))
+    (bounds (stack 1368) (steps 18014398509481984))
+
+    (for j 0 c.globals
+      (invariant (<= j c.globals))
+      (let declaration (at c.decl j))
+      (when (kind-is c declaration Tok.Fn)
+        (when (nonzero-word (& (machine-policy c declaration) 7))
+          (set! c.extensions (needs-mask c))
+          (set! c.release-gate "recursion")
+          (return unit))
+        (when (zero-word (slot c declaration Tok.Bounds))
+          (set! c.extensions (needs-mask c))
+          (set! c.release-gate "inferred-bounds")
+          (return unit))
+        (let metadata (next c (after-second c declaration)))
+        (when (kind-is c metadata 39)
+          (for tag (next-index metadata) (next c metadata)
+            (invariant (<= tag (next c metadata)))
+            (when (equal (word c tag) "intrinsic") (set! c.extensions true))))))
+
+    (let (mut skip) (type u64))
+    (for i 1 c.count
+      (invariant (<= i c.count))
+      (let tag (kind c i))
+      (when (and (>= i skip) (== tag Tok.Generic)) (set! skip (next c i)))
+      (when
+        (or c.extensions
+          (nonzero-word c.tags)
+          (and (>= i skip) (either tag Tok.For Tok.While)))
+        (set! c.tuned true)
+        (return unit)))
+
+    (set! c.release-gate "no-loop-or-intrinsic"))
+
+  (fn cache-profile ((c (ref Driver)) (checked bool)) u8
+    (uses (read c))
+    (bounds (stack 32) (steps 256))
+
+    (when (not c.release) (return 0))
+    (when c.trace (return 2))
+    (when c.tuned (return (u8 (+ 6 (+ (* 2 (u64 checked)) (u64 c.extensions))))))
+    (when c.extensions (return (u8 (+ 10 (u64 checked)))))
+    (when checked (return 3))
+    (return 1))
+
+  (fn assemble ((c (ref Driver)) (checked (mut-slice u64)) (pages (mut-slice u8))) bool
+    (uses linux (write c checked pages))
+    (bounds (stack 260184) (steps 1224979098644774912))
+
+    (set! c.inline-guards (and (not c.tuned) c.release (not c.trace)))
+    (let checking (nonzero-word (len checked)))
+    (let (mut root) c.entry)
+    (when (and (not checking) (zero-word root))
+      (diag-header 4 "missing entry point function 'main'")
+      (diag-help "define and export '(fn main () u64 ...)' in one of the input modules")
+      (return false))
+    (when (nonzero-word root)
+      (when
+        (or
+          (!= (after-second c root) (third-index root))
+          (!= (resolve-type c (third-index root)) 5))
+        (diag-header 4 "invalid signature for entry point 'main'")
+        (diag-node c
+          (next-index root) "entry point must take no parameters and return 'u64'")
+        (diag-help "use '(fn main () u64 (bounds ...) ...)'")
+        (return false))
+      (when (not (contains c (second-index (owner c root)) (next-index root)))
+        (diag-header 4 "entry point 'main' must be exported")
+        (diag-node c (next-index root) "'main' is not listed in module '(export ...)'")
+        (diag-node-sec c (second-index (owner c root)) "add 'main' to this export list")
+        (diag-help "add 'main' to '(export ...)'")
+        (return false)))
+    (when (nonzero-word c.pure-roots) (check-pure c checked))
+    (let reusable (and (nonzero-word (len c.tapes)) (nonzero-word (len pages))))
+    (when (not (and reusable (transfer-layouts c (type-pages pages) true)))
+      (check-types c)
+      (when
+        (and reusable (not c.inferred) (== c.size (at c.files (- c.file-count 1) end)))
+        (let _ (transfer-layouts c (type-pages pages) false))))
+    (when (and c.inferred (not checking))
+      (set! c.strict true)
+      (for i 0 (len c.tapes)
+        (set! (at c.tapes i complete) false))
+
+      (set! c.tapes (window c.tapes 0 0)))
+    (when c.strict (check-limits c))
+    (preflight c)
+    (for j 0 c.globals
+      (invariant (<= j c.globals))
+      (let declaration (at c.decl j))
+      (when (and (kind-is c declaration Tok.Struct) (not (check-layout c declaration)))
+        (die c declaration 42)))
+
+    (when (or (nonzero-word c.tags) c.invariants c.strict) (inv-pass c))
+    (when (and c.effects (not checking))
+      (for j 0 c.globals
+        (let declaration (at c.decl j))
+        (when (== (at c.nodes declaration flat) 0x40000001) (set! (at c.decl j) 0)))
+
+      (set! root (fx-entry c root))
+      (set! c.entry root))
+    (when checking (set! root 0))
+    (return (emit-core c root pages)))
+
+  (fn emit-wide ((c (ref Driver))) bool
+    (uses linux (write c))
+    (bounds (stack 184664) (steps 720575940379279360))
+    (spec
+      (requires c.tuned (== (len c.relocs) 1048576))
+      (ensures (not c.tuned)))
+
+    (set! c.tuned false)
+    (set! c.extensions (needs-mask c))
+    (set! c.links 0)
+    (set! c.fresh 0)
+    (set! c.prefix 0)
+    (for i 0 c.tags
+      (set! (at c.catches i jumps) 0))
+
+    (set! c.out.used 0)
+    (let tags (view-as u64 (window c.relocs 0 524288)))
+    (for i 0 (len tags)
+      (set! (at tags i) 0))
+
+    (let memo c.memo)
+    (set! c.memo (window memo 0 0))
+    (let emitted (emit-core c c.entry (window c.relocs 0 0)))
+    (set! c.memo memo)
+    (return emitted))
+
+  (fn start-report ((c (ref Driver)) (marks (mut-slice u8))) unit
+    (uses (write c marks))
+    (bounds (stack 80) (steps 8388608))
+    (spec
+      (requires (<= c.count (len marks)))
+      (ensures (== (len c.evidence) c.count)))
+
+    (set! c.evidence (window marks 0 c.count))
+    (for i 0 c.count
+      (set! (at marks i) 0)))
+
+  (fn finish-audit ((c (ref Driver)) (report bool) (manifest bool) (verified bool)) u64
+    (uses linux (write c))
+    (bounds (stack 6096) (steps 432345566375055744))
+
+    (let o c.out)
+    (when report (emit-clauses c verified))
+    (let report-end o.used)
+    (for i 0 c.count
+      (set! (at c.pc i) 0))
+
+    (let (mut m) (type u64 1))
+    (while (and (< m c.count) (== (kind c m) Tok.Module))
+      (decreases (- c.count m))
+      (when (not (public-view c m))
+        (let _ (exit-group 4)))
+      (set! m (next c m)))
+
+    (when (and report (not manifest)) (set! o.used report-end))
+    (return (send-output c)))
+
+  (fn inspect-row
+    ((c (ref Driver))
+      (p (ref Plan))
+      (tokens (mut-slice Token))
+      (table (ref Predictor))
+      (marks (mut-slice u8))
+      (report bool)
+      (first u64)) u64
+    (uses linux (read table) (write c tokens marks p))
+    (bounds (stack 260560) (steps 2131680369529894042))
+
+    (let o c.out)
+    (set! c.web (equal p.target "wasm32"))
+    (set! c.trace (equal p.mode "trace"))
+    (set! c.release (not (equal p.mode "dev")))
+    (let (mut count) (type u64 p.count))
+    (when (== count 0) (set! count (- (argc) first)))
+    (when (not (load-inputs c tokens table p first count)) (return 3))
+    (when c.templates (inspect-instances c report))
+    (let query (equal (argv 1) "inspect"))
+    (let inspection (window (view-as u64 tokens) 196608 (* 2 (len c.decl))))
+    (let original (window inspection (len c.decl) c.globals))
+    (when query
+      (for j 0 c.globals
+        (set! (at original j) (at c.decl j))))
+    (when (not (prepare-modules c tokens true)) (return 4))
+    (when report (start-report c marks))
+    (let checked (window inspection 0 (len c.decl)))
+    (when (not (assemble c checked (window c.relocs 0 0)))
+      (when o.error (diag-header 4 "native code generation failed during inspection"))
+      (when (!= p.count 0) (diag-write "Manifest check failed\n"))
+      (return 4))
+    (set! o.used 0)
+    (when query (return (inspect-query c original (argv 2) (argv 3))))
+    (when (> (- p.stop p.start) 1)
+      (let (mut module-id) (type u64 1))
+      (while (and (< module-id c.count) (== (kind c module-id) Tok.Module))
+        (decreases (- c.count module-id))
+        (when (not (compatible-exports c p module-id))
+          (let _ (exit-group 4)))
+        (set! module-id (next c module-id))))
+    (when (equal (argv 1) "audit")
+      (when (!= p.count 0) (show-row p o))
+      (when (!= c.pure-roots 0)
+        (for i 0 c.file-count
+          (let bit (<< (u64 1) i))
+          (when (!= (& c.pure-roots bit) 0)
+            (text o "pure ")
+            (text o (word c (+ (at c.files i root) 1)))
+            (for j 0 c.globals
+              (when (!= (& (at checked j) bit) 0)
+                (let d (at c.decl j))
+                (byte o 32)
+                (text o (word c (+ (owner c d) 1)))
+                (byte o 46)
+                (text o (word c (+ d 1)))))
+
+            (byte o 10))))
+      (return (finish-audit c report (!= p.count 0) false)))
+    (return 0))
+
+  (struct Portable (open-record)
+    (source (slice u8))
+    (nodes (slice Node))
+    (work (mut-slice u8)))
+
+  (fn portable-copy
+    ((c (ref Driver)) (out (mut-slice Node)) (position u64) (start u64) (end u64)) u64
+    (uses linux (write c out))
+    (bounds (stack 1304) (steps 72057594037927936))
+
+    (when (> (- end start) (- (len out) position))
+      (fx-error c start 0 "specialized module exceeds target node limit"))
+    (for i start end
+      (let (mut node) (at c.nodes i))
+      (when (and (kind-is c start Tok.Fn) (not (is-head node.kind)))
+        (set! node.end (next-index i)))
+      (set! node.end (+ position (- node.end (u32 start))))
+      (when (== node.kind Tok.Enum) (set! (at c.pc i) position))
+      (when
+        (and (== node.kind Tok.Let) (>= (at c.nodes (next-index i) flat) 0x80000000))
+        (set! node.flat (at c.pc node.flat))
+        (set! (at c.pc (at c.symbol (next-index i))) (+ position (- i start))))
+      (when (== node.kind Tok.On)
+        (set! node.flat (at c.pc (at c.symbol (next-index i)))))
+      (when (and (== node.kind Tok.Comptime) (>= node.flat FoldedTable))
+        (set! node.start (- node.flat FoldedTable)))
+      (when
+        (and
+          (or c.templates (>= node.flat PatternBinder))
+          (either node.kind Tok.Head Tok.Name)
+          (outside node.flat 0x40000000 0x7fffffff)
+          (!= (at c.symbol i) (intern c i node.start node.size)))
+        (let (mut spelling) (Buffer c.source c.size false))
+        (show-count (ref spelling) "$local" (at c.symbol i))
+        (when spelling.error (fx-error c i 0 "target symbol limit exceeded"))
+        (set! node.start c.size)
+        (set! node.size (- spelling.used c.size))
+        (set! c.size spelling.used))
+      (when
+        (and c.effects
+          (or
+            (== node.kind Tok.Head)
+            (and (== node.kind Tok.Name) (kind-is c (- i 1) Tok.Call)))
+          (== (& node.flat 0xfffff000) 0x40000000))
+        (let name (ref (at c.nodes (next-index (find-decl c i)))))
+        (set! node.start name.start)
+        (set! node.size name.size))
+      (when
+        (and
+          (== node.kind Tok.Escape)
+          (kind-is c start Tok.Fn)
+          (>= i (last-child c start)))
+        (let answer-type (at c.catches (- node.flat 1) answer))
+        (when (not (in-triple answer-type 10 1 4))
+          (fx-error c i 0 "portable escape requires unit, bool or u32"))
+        (when (== answer-type 10) (set! node.flat (| node.flat 256))))
+      (set! (at out (+ position (- i start))) node))
+
+    (return (+ position (- end start))))
+
+  (fn portable-view
+    ((c (ref Driver))
+      (tokens (mut-slice Token))
+      (table (ref Predictor))
+      (view (ref Portable))) u64
+    (uses linux (read table) (write c tokens view))
+    (bounds (stack 260592) (steps 2305843009213693952))
+
+    (set! c.buffered true)
+    (set! c.strict true)
+    (set! c.invariants true)
+    (for j 0 (len view.source)
+      (set! (at c.source j) (at view.source j)))
+
+    (set! (at c.files 0 end) (len view.source))
+    (when (not (load-module c (argv 3) tokens table)) (return 3))
+    (let imports (next c 3))
+    (when (or (nonzero-word c.entry) (!= (next c imports) (next-index imports)))
+      (fx-error c 1 0
+        "checked features and effects require a single freestanding module without main or imports"))
+    (for i 1 c.count
+      (when (kind-is c i 59)
+        (let (mut parameter) (next-index i))
+        (while (< parameter (next c i))
+          (decreases (- (next c i) parameter))
+          (when (and (kind-is c parameter Tok.Name) (fx-reserved (word c parameter)))
+            (fx-error c parameter 0
+              "host capabilities are unavailable in checked target builds"))
+          (set! parameter (next c parameter))))
+      (when (kind-is c i 39)
+        (let topic (word c (next-index i)))
+        (when
+          (or (equal topic "linear-memory") (equal topic "arm64") (equal topic "ct"))
+          (fx-error c i 0 "unsupported target metadata in checked target builds"))))
+
+    (when c.templates (instantiate c))
+    (when
+      (or
+        (not (prepare-modules c tokens false))
+        (not (assemble c (window c.scratch 0 4096) (window c.relocs 0 0))))
+      (return 4))
+    (for j 0 c.globals
+      (let declaration (at c.decl j))
+      (when
+        (and
+          (kind-is c declaration Tok.Fn)
+          (nonzero-word (& (at c.nodes declaration flat) 0x50000000)))
+        (fx-spelling c (next-index declaration) "$concrete" (+ j 1))))
+
+    (let data (view-as u8 c.values))
+    (let out (view-as Node (window data 0 1310720)))
+    (let (mut i) (next c imports))
+    (let (mut position) (portable-copy c out 0 1 i))
+    (while (< i (next c 1))
+      (decreases (- (next c 1) i))
+      (let tag (kind c i))
+      (when (and (neither tag Tok.Fn Tok.Effect) (neither tag Tok.Instance Tok.Generic))
+        (set! position (portable-copy c out position i (next c i))))
+      (set! i (next c i)))
+
+    (for j 0 c.globals
+      (let declaration (at c.decl j))
+      (when
+        (and
+          (kind-is c declaration Tok.Fn)
+          (!= (at c.nodes declaration flat) 0x40000001))
+        (let first position)
+        (set! position (portable-copy c out position declaration (next c declaration)))
+        (set! (at out first flat) 0)
+        (when c.effects (set! (at out first flat) (at c.flow declaration)))
+        (let limits (slot c declaration Tok.Bounds))
+        (when (zero-word limits)
+          (fx-error c declaration 0 "checked targets require explicit bounds"))
+        (let cap (number c (second-index limits)))
+        (set! (at out (next-index first) flat) (u32 cap))
+        (when (> cap 4294967295) (set! (at out (next-index first) flat) 4294967295))))
+
+    (set! (at out 0 end) position)
+    (set! view.nodes (window out 0 position))
+    (set! view.source (window c.source 0 c.size))
+    (set! view.work (window data 1310720 7077888))
+    (set! c.out.used 0)
+    (return 0))
+
+  (struct SavedTree
+    (base u64)
+    (length u64)
+    (root u64)
+    (count u64)
+    (peak u64)
+    (marker u64)
+    (globals u64)
+    (entry u64)
+    (unit-name u64)
+    (exclusive u64)
+    (process-args bool)
+    (matches bool)
+    (effects bool)
+    (folding bool)
+    (same bool)
+    (stable bool)
+    (signature u64))
+
+  (struct Revision
+    (source (mut-slice u8))
+    (prior (mut-slice Node))
+    (fresh (mut-slice Node))
+    (tapes (mut-slice ProofTape))
+    (trees (mut-slice SavedTree))
+    (pages (mut-slice u8))
+    (profile u64)
+    (moving bool)
+    (indexed bool)
+    (retained u64)
+    (prior-count u64)
+    (audited bool)
+    (seen bool)
+    (changed bool))
+
+  (fn drop-index ((c (ref Driver)) (revision (ref Revision)) (cut u64)) unit
+    (uses (write c revision))
+    (bounds (stack 1200) (steps 1099511627776))
+
+    (set! revision.retained 0)
+    (if (zero-word cut)
+      (body
+        (erase-bytes (view-as u8 c.names)))
+      (body
+        (for i 0 (len c.names)
+          (when (>= (at c.names i id) cut) (set! (at c.names i id) 0)))))
+    (return
+      (erase-bytes (view-as u8 (window c.symbol cut (- revision.prior-count cut))))))
+
+  (fn reset-workspace ((c (ref Driver)) (revision (ref Revision))) unit
+    (uses (write c revision))
+    (bounds (stack 1344) (steps 2199023255552))
+
+    (let count revision.prior-count)
+    (if revision.indexed
+      (body
+        (set! revision.retained (len revision.trees)))
+      (body
+        (drop-index c revision 0)))
+    (erase-bytes (view-as u8 (window c.binding 0 count)))
+    (erase-bytes (view-as u8 (window c.pc 0 count)))
+    (return (erase-bytes (view-as u8 (window c.values 0 count)))))
+
+  (struct Workspace
+    (data (mut-slice u8))
+    (used u64))
+
+  (fn take-space ((w (ref Workspace)) (size u64)) (mut-slice u8)
+    (uses (write w))
+    (bounds (stack 72) (steps 128))
+    (spec
+      (requires (<= w.used (len w.data)) (<= size (- (len w.data) w.used)))
+      (ensures
+        (== result (window w.data (old w.used) size))
+        (== w.used (+ (old w.used) size))))
+
+    (let bytes (window w.data w.used size))
+    (set! w.used (+ w.used size))
+    (return bytes))
+
+  (fn fresh-workspace ((c (ref Driver))) (mut-slice Token)
+    (uses linux (trust Arena.mmap) (write c))
+    (bounds (stack 760) (heap 26337280) (steps 1099511627776))
+
+    (let (mut workspace) (type Workspace))
+    (let w (ref workspace))
+    (set! w.data (mmap 26333500))
+    (when (or (!= (len w.data) 26333500) (zero-word (len c.out.data)))
+      (return (view-as Token (window w.data 0 0))))
+    (set! c.source (take-space w 2097152))
+    (set! c.files (view-as SourceFile (take-space w 4096)))
+    (set! c.nodes (view-as Node (take-space w 5242880)))
+    (set! c.module-id (view-as u32 (take-space w 1048576)))
+    (set! c.symbol (view-as u32 (take-space w 1048576)))
+    (set! c.binding (view-as u32 (take-space w 1048576)))
+    (set! c.names (view-as NameKey (take-space w 1048576)))
+    (set! c.decl (view-as u32 (take-space w 16384)))
+    (set! c.pc (view-as u64 (take-space w 2097152)))
+    (set! c.locals (view-as Local (take-space w 32768)))
+    (set! c.cert (view-as u64 (take-space w 32768)))
+    (set! c.scratch (view-as u64 (take-space w 32768)))
+    (set! c.values (view-as ProofSpan (take-space w 8388608)))
+    (set! c.relocs (take-space w 1048576))
+    (let tokens (view-as Token (take-space w 3145728)))
+    (set! c.proof-code (view-as Inst (take-space w 216)))
+    (set! c.goals (view-as VC (take-space w 100)))
+    (set! c.calls (view-as Fixup (link-space tokens)))
+    (return tokens))
+
+  (fn refresh-inputs ((c (ref Driver)) (revision (ref Revision)) (first u64) (stop u64))
+    bool
+    (uses linux (write c revision))
+    (bounds (stack 448) (steps 4398046511104))
+
+    (let (mut base) (type u64))
+    (set! revision.changed false)
+    (for i first stop
+      (let path (argv i))
+      (let end (read-source path c.source base))
+      (when (>= end (len c.source)) (return false))
+      (let file-index (- i first))
+      (set! (at c.files file-index) (SourceFile path base end 0 0))
+      (let prior (ref (at revision.trees file-index)))
+      (set! prior.same
+        (and revision.seen
+          (same-bytes
+            (window c.source base (- end base))
+            (window revision.source prior.base prior.length))))
+      (when (not prior.same) (set! revision.changed true))
+      (set! base end))
+
+    (return true))
+
+  (fn opaque-body ((nodes (slice Node)) (bytes (slice u8)) (declaration u64)) u64
+    (uses (read nodes bytes))
+    (bounds (stack 128) (steps 268435456))
+
+    (let end (at nodes declaration end))
+    (when (>= (second-index declaration) end) (return end))
+    (let result-id (at nodes (second-index declaration) end))
+    (when (>= result-id end) (return end))
+    (let return-type (ref (at nodes result-id)))
+    (when
+      (or
+        (== return-type.kind Tok.Vec)
+        (equal (window bytes return-type.start return-type.size) "u8"))
+      (return end))
+    (let (mut i) (+ declaration 1))
+    (while (< i end)
+      (decreases (- end i))
+      (let stop (at nodes i end))
+      (when
+        (and
+          (== stop end)
+          (== (at nodes i kind) Tok.Body)
+          (< (+ i 1) end)
+          (!= (at nodes (+ i 1) kind) Tok.Return))
+        (return i))
+      (set! i stop))
+
+    (return end))
+
+  (fn interface-token ((tag u32) (opaque bool)) u64
+    (bounds (stack 16) (steps 256))
+
+    (when opaque
+      (when (<= tag 14) (return 256))
+      (when (== tag Tok.Integer) (return 257))
+      (when (== tag Tok.Bytes) (return 258))
+      (when (or (== tag Tok.True) (== tag Tok.False)) (return 259)))
+    (return tag))
+
+  (fn module-stamp ((nodes (slice Node)) (bytes (slice u8))) u64
+    (uses (read nodes bytes))
+    (bounds (stack 240) (steps 1099511627776))
+
+    (let (mut key) (type u64 1))
+    (let (mut start) (type u64))
+    (let (mut stop) (type u64))
+    (for i 0 (len nodes)
+      (let node (ref (at nodes i)))
+      (when (== node.kind Tok.Fn)
+        (set! start (opaque-body nodes bytes i))
+        (set! stop node.end))
+      (let tag (interface-token node.kind (and (> i start) (< i stop))))
+      (set! key (+ (* key 33) tag (<< (u64 node.end) 16)))
+      (when (< tag 256)
+        (for j node.start (+ node.start node.size)
+          (set! key (+ (* key 33) (at bytes j))))))
+
+    (return key))
+
+  (fn same-interface
+    ((nodes (slice Node))
+      (bytes (slice u8))
+      (prior (slice Node))
+      (old-bytes (slice u8))) bool
+    (uses (read nodes bytes prior old-bytes))
+    (bounds (stack 264) (steps 1099511627776))
+
+    (let (mut start) (type u64))
+    (let (mut stop) (type u64))
+    (for i 0 (len nodes)
+      (let node (ref (at nodes i)))
+      (let old (ref (at prior i)))
+      (when
+        (or
+          (!= node.end old.end)
+          (and
+            (!= node.flat old.flat)
+            (or
+              (zero-word node.size)
+              (zero-word old.size)
+              (zero-word node.flat)
+              (zero-word old.flat)
+              (>= node.flat 0x1000000)
+              (>= old.flat 0x1000000))))
+        (return false))
+      (when (== node.kind Tok.Fn)
+        (set! start (opaque-body nodes bytes i))
+        (set! stop node.end))
+      (let opaque (and (> i start) (< i stop)))
+      (let k (interface-token node.kind opaque))
+      (when
+        (or
+          (!= k (interface-token old.kind opaque))
+          (and
+            (< k 256)
+            (not
+              (same-bytes
+                (window bytes node.start node.size)
+                (window old-bytes old.start old.size)))))
+        (return false)))
+
+    (return true))
+
+  (fn revision-file
+    ((c (ref Driver))
+      (tokens (mut-slice Token))
+      (table (ref Predictor))
+      (revision (ref Revision))) bool
+    (uses linux (read table) (write c tokens revision))
+    (bounds (stack 20672) (steps 4503599627370496))
+
+    (let file-index c.file-count)
+    (let row (ref (at c.files file-index)))
+    (let tree (ref (at revision.trees file-index)))
+    (let start c.count)
+    (let base c.size)
+    (let ready (and tree.same (<= (+ start tree.peak) (len c.nodes))))
+    (let absolute (and ready (< file-index revision.retained) (== base tree.base)))
+    (if ready
+      (body
+        (set! row.root start)
+        (set! row.marker tree.marker)
+        (when (nonzero-word tree.marker)
+          (set! c.pure-roots (| c.pure-roots (<< 1 file-index))))
+        (let (mut store) revision.prior)
+        (when absolute (set! store revision.fresh))
+        (let old (view-as u8 (window store tree.root tree.count)))
+        (copy-snapshot (view-as u8 (window c.nodes start tree.count)) old (len old))
+        (set! c.count (+ start tree.count))
+        (set! c.size row.end)
+        (set! c.file-count (+ file-index 1)))
+      (body
+        (let effects c.effects)
+        (let folding c.folding)
+        (set! c.effects false)
+        (set! c.folding false)
+        (set! tree.peak (ingest c row.path tokens table true))
+        (when (== 0 tree.peak) (return false))
+        (set! tree.effects c.effects)
+        (set! tree.folding c.folding)
+        (set! c.effects effects)
+        (set! c.folding folding)
+        (when (not (prepare-module c start true)) (return false))))
+    (set! c.effects (or c.effects tree.effects))
+    (set! c.folding (or c.folding tree.folding))
+    (let size (- c.count start))
+    (set! tree.stable tree.same)
+    (when (not tree.same)
+      (when (and revision.indexed (== size tree.count) (== tree.marker row.marker))
+        (let local-tree (window c.nodes start size))
+        (let prior (window revision.prior tree.root size))
+        (let bytes (window c.source base (- c.size base)))
+        (let old (window revision.source tree.base tree.length))
+        (let key (module-stamp local-tree bytes))
+        (when (zero-word tree.signature) (set! tree.signature (module-stamp prior old)))
+        (set! tree.stable
+          (and (== key tree.signature) (same-interface local-tree bytes prior old)))
+        (set! tree.signature key))
+      (when (not tree.stable) (set! tree.signature 0)))
+    (when (and (< file-index revision.retained) (not tree.stable))
+      (drop-index c revision start))
+    (set! tree.marker row.marker)
+    (set! tree.base base)
+    (set! tree.length (- c.size base))
+    (when (and (not revision.moving) (!= size tree.count))
+      (set! revision.moving true)
+      (let prefix (view-as u8 (window revision.prior 0 start)))
+      (copy-snapshot (view-as u8 revision.fresh) prefix (len prefix)))
+    (set! tree.root start)
+    (set! tree.count size)
+    (when (> size tree.peak) (set! tree.peak size))
+    (when (or revision.moving (not tree.same))
+      (let local-tree (view-as u8 (window c.nodes start size)))
+      (let (mut snapshot) revision.prior)
+      (when revision.moving (set! snapshot revision.fresh))
+      (copy-snapshot
+        (view-as u8 (window snapshot start size)) local-tree
+        (len local-tree)))
+    (when (< file-index revision.retained)
+      (when (not absolute)
+        (for i start c.count
+          (let node (ref (at c.nodes i)))
+          (set! node.start (+ base node.start))
+          (set! node.end (+ start node.end)))
+
+        (let indexed (view-as u8 (window c.nodes start size)))
+        (copy-snapshot
+          (view-as u8 (window revision.fresh start size)) indexed
+          (len indexed)))
+      (set! c.globals tree.globals)
+      (set! c.entry tree.entry)
+      (set! c.unit-name tree.unit-name)
+      (set! c.process-args tree.process-args)
+      (set! c.exclusive-modules tree.exclusive)
+      (set! c.matches tree.matches)
+      (return true))
+    (index-module c start base)
+    (when (not (declare-file c start)) (return false))
+    (set! tree.globals c.globals)
+    (set! tree.entry c.entry)
+    (set! tree.unit-name c.unit-name)
+    (set! tree.process-args c.process-args)
+    (set! tree.exclusive c.exclusive-modules)
+    (set! tree.matches c.matches)
+    (return true))
+
+  (fn rebuild
+    ((c (ref Driver))
+      (revision (ref Revision))
+      (tokens (mut-slice Token))
+      (table (ref Predictor))
+      (count u64)
+      (work (mut-slice u8))) u64
+    (uses linux (read table) (write c revision tokens work))
+    (bounds (stack 260600) (steps 5044031582654955520))
+
+    (set! c.out.used 0)
+    (set! c.buffered true)
+    (for i 0 count
+      (when (not (revision-file c tokens table revision)) (return 3)))
+
+    (set! c.buffered false)
+    (copy-snapshot revision.source c.source c.size)
+    (when revision.moving
+      (let old revision.prior)
+      (set! revision.prior revision.fresh)
+      (set! revision.fresh old)
+      (set! revision.moving false))
+    (set! revision.seen true)
+    (set! revision.indexed (not (or c.effects c.templates c.folding)))
+    (when (and revision.indexed (== revision.retained 0))
+      (let snapshot (view-as u8 (window c.nodes 0 c.count)))
+      (copy-snapshot (view-as u8 revision.fresh) snapshot (len snapshot)))
+    (when c.templates (instantiate c))
+    (when (not (prepare-modules c tokens false)) (return 4))
+    (select-profile c)
+    (when (and (not c.effects) (> c.file-count 1))
+      (index-visibility c
+        (window (view-as u8 tokens) 0 262144)
+        (view-as u64 (window (view-as u8 tokens) 1310720 512))))
+    (if
+      (or c.effects c.templates c.folding c.invariants c.strict
+        (!= c.tags 0)
+        (<= count 1))
+      (body
+        (for i 0 count
+          (set! (at revision.tapes i complete) false)))
+      (body
+        (let profile
+          (+
+            (u64 (cache-profile c true))
+            (* 16 (u64 c.matches))
+            (* 32 (u64 c.process-args))))
+        (let (mut dirty) 0)
+        (let (mut bodies) 0)
+        (for i 0 count
+          (set! (at revision.tapes i archive) (not c.tuned))
+          (let bit (<< (u64 1) i))
+          (when (not (at revision.trees i same)) (set! bodies (| bodies bit)))
+          (when
+            (or
+              (!= revision.profile profile)
+              (not (at revision.trees i stable))
+              (and c.tuned (not (at revision.trees i same))))
+            (set! dirty (| dirty bit))))
+
+        (set! revision.profile profile)
+        (set! c.tapes revision.tapes)
+        (begin-tapes c.tapes c.import-masks dirty bodies)))
+    (when (or (!= revision.retained count) (== (len c.tapes) 0))
+      (set! (at (type-pages revision.pages) 0) 0))
+    (set! (at (view-as u64 c.relocs) 0) 0)
+    (when (not (assemble c (window c.scratch 0 0) revision.pages)) (return 4))
+    (let o c.out)
+    (set! revision.audited (and c.tuned (audit-native (window o.data 0 o.used) work)))
+    (when (and c.tuned (not revision.audited))
+      (when (not (emit-wide c)) (return 4)))
+    (when c.inferred
+      (set! revision.audited false)
+      (let peaks (view-as StackPeak (window (view-as u8 c.values) 2424832 65536)))
+      (when (not (infer-stacks c work peaks)) (return 8)))
+    (return 0))
+
+  (fn publish-revision
+    ((c (ref Driver))
+      (revision (ref Revision))
+      (tokens (mut-slice Token))
+      (table (ref Predictor))
+      (first u64)
+      (stop u64)
+      (work (mut-slice u8))) u64
+    (uses linux (trust Session.linux-io) (read table) (write c revision tokens work))
+    (bounds (stack 260744) (steps 5620498932548244620))
+
+    (let o c.out)
+    (when (not (refresh-inputs c revision first stop)) (return 3))
+    (let (mut reply) (type (slice u8) "(ok unchanged)\n"))
+    (when revision.changed
+      (set! reply "(ok rebuilt)\n")
+      (when revision.seen (reset-workspace c revision))
+      (let status (rebuild c revision tokens table (- stop first) work))
+      (when (!= status 0) (return status))
+      (set! revision.prior-count c.count)
+      (let (mut spill) (type u64 (+ 1 (<< 1 StringPoolBits))))
+      (when (> o.used 65536) (set! spill 32768))
+      (when (< c.count spill) (set! revision.prior-count spill))
+      (when (or c.inferred c.templates c.effects c.folding)
+        (set! revision.prior-count (len c.values))))
+    (when
+      (not
+        (or
+          (and revision.changed revision.audited)
+          (audit-native (window o.data 0 o.used) work)))
+      (diag-header 8 "session native verification failed")
+      (return 8))
+    (let status-code (save (argv (+ stop 1)) o 493 "could not write output file"))
+    (when (!= status-code 0) (return status-code))
+    (when (!= (write-all 1 reply) 0) (return 2))
+    (return 0))
+
+  (fn serve
+    ((seed Driver)
+      (tokens (mut-slice Token))
+      (table (ref Predictor))
+      (first u64)
+      (stop u64)
+      (memory (mut-slice u8))) u64
+    (uses linux (trust Session.linux-io) (read table) (write tokens memory seed))
+    (bounds (stack 262064) (heap 0) (steps 5620498932900576785))
+
+    (let (mut prior) (type Revision))
+    (let revision (ref prior))
+    (set! revision.source (window memory 0 2097152))
+    (set! revision.prior (view-as Node (window memory 2097152 5242880)))
+    (set! revision.fresh (view-as Node (window memory 7340032 5242880)))
+    (let count (- stop first))
+    (set! revision.trees
+      (window (view-as SavedTree (window memory 12582912 8192)) 0 count))
+    (set! revision.tapes
+      (window (view-as ProofTape (window memory 15020032 4096)) 0 count))
+    (set! revision.pages (window memory 15024128 3670016))
+    (let storage (view-as u64 (window memory 18694144 14860288)))
+    (let capacity (/ (len storage) count))
+    (for i 0 count
+      (set! (at revision.tapes i words) (window storage (* i capacity) capacity)))
+
+    (let work (window memory 12591104 2424832))
+    (while true
+      (let command (read-command))
+      (when (== command 0) (return 0))
+      (when (!= command 1)
+        (explain-cli "expected (build) or (quit) followed by a newline")
+        (return 1))
+      (let (mut state) (type Driver seed))
+      (let status (publish-revision (ref state) revision tokens table first stop work))
+      (when (!= status 0) (return status)))
+
+    (return 0))
+
+  (fn read-plan
+    ((plan (ref Plan))
+      (inputs (ref Inputs))
+      (tokens (mut-slice Token))
+      (table (ref Predictor))
+      (workspace (ref Workspace))
+      (source-only bool)
+      (inspect bool)) u64
+    (uses linux (write plan tokens workspace) (read inputs table))
+    (bounds (stack 21136) (steps 864691128455135232))
+
+    (let (mut spec) (type Driver))
+    (set! spec.source (take-space workspace 65536))
+    (set! spec.nodes (view-as Node (take-space workspace 327680)))
+    (if inputs.manifest
+      (body
+        (set! plan.file (argv (+ inputs.first 1))))
+      (body
+        (set! plan.file (catalog-path inputs.directory (take-space workspace 4096)))
+        (when (== (len plan.file) 0)
+          (explain-cli "--std-dir catalog path is too long")
+          (return 1))))
+    (when (and (not source-only) (equal plan.file (argv (+ inputs.stop 1))))
+      (explain-cli-arg "output path must not match an input file: " plan.file)
+      (return 1))
+    (when (== 0 (ingest (ref spec) plan.file tokens table false))
+      (diag-write "Invalid manifest: ")
+      (write-line plan.file)
+      (return 3))
+    (set! plan.source (window spec.source 0 spec.size))
+    (set! plan.tree (window spec.nodes 0 spec.count))
+    (set! plan.paths (take-space workspace 262144))
+    (set! plan.files (view-as Provider (take-space workspace 2560)))
+    (when (not inputs.manifest)
+      (plan-catalog plan)
+      (return 0))
+    (set! plan.rows (view-as u64 (take-space workspace 64)))
+    (set! plan.selected (view-as Provider (take-space workspace 2560)))
+    (set! plan.headers (take-space workspace 2880))
+    (plan-rows plan inputs.first inputs.stop inspect)
+    (return 0))
+
+  (fn verify-output
+    ((c (ref Driver))
+      (n u64)
+      (source-only bool)
+      (profiling bool)
+      (costing bool)
+      (resources bool)) u64
+    (uses linux (write c))
+    (bounds (stack 185136) (steps 5764607523034234880))
+
+    (let o c.out)
+    (let (mut space) (type Workspace (Workspace (view-as u8 c.values) 0)))
+    (let memory (take-space (ref space) 2424832))
+    (let peaks (view-as StackPeak (take-space (ref space) 65536)))
+    (let (mut fallback) (type (array u64 6)))
+    (let (mut image) (type (slice u8) (window o.data 0 o.used)))
+    (when (and c.tuned (not (audit-native image memory)))
+      (when profiling
+        (let _ (audit-diagnose image memory (window fallback 0 5)))
+        (when (!= (at fallback 4) 0)
+          (set! (at fallback 5) (read-le o (at fallback 4) 4))))
+      (when (not (emit-wide c)) (return 4))
+      (set! image (window o.data 0 o.used)))
+    (let measured
+      (or (not (or profiling costing c.inferred)) (infer-stacks c memory peaks)))
+    (when (not (and measured (audit-native image memory)))
+      (let (mut info) (type (array u64 4)))
+      (let reason (audit-diagnose image memory info))
+      (when (== reason 0)
+        (diag-header 8 "could not match stack peaks to emitted functions")
+        (return 8))
+      (let (mut path) (type (slice u8) "<cost>"))
+      (when profiling (set! path "<why-slow>"))
+      (when resources (set! path "<audit>"))
+      (when (not source-only) (set! path (argv (+ n 1))))
+      (explain-verify path info)
+      (when (between reason 7 10)
+        (let (mut fi) 0)
+        (for di 0 c.globals
+          (let d (at c.decl di))
+          (when (== (kind c d) Tok.Fn)
+            (when (== fi (at info 1))
+              (if (== reason 9)
+                (body
+                  (diag-node c (next-index d) "function in the call cycle"))
+                (body
+                  (diag-node c
+                    (next-index d) "native verification failed for this function")))
+              (when (== reason 10)
+                (let limit (slot c d Tok.Bounds))
+                (when (nonzero-word limit)
+                  (diag-node-sec c (second-index limit) "declared stack ceiling"))))
+            (set! fi (+ fi 1)))))
+      (return 8))
+    (when profiling
+      (return (profile-report c (argv 3) peaks fallback (read-le o (- o.used 16) 8))))
+    (when costing (return (cost-report c peaks)))
+    (return 0))
+
+  (fn build-core
+    ((input-count u64)
+      (mode (slice u8))
+      (source-only bool)
+      (o (ref Buffer))
+      (view (ref Portable))) u64
+    (uses linux (read mode) (write o view) (trust Arena.mmap))
+    (bounds (stack 298704) (heap 60825600) (steps 17147991190124048684))
+    (spec
+      (requires (<= input-count 64) (== o.used 0) (<= (len view.source) 1048576))
+      (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
+
+    (let (mut inputs) (type Inputs))
+    (set! inputs.first (- (argc) input-count))
+    (set! inputs.stop (argc))
+    (let query (equal mode "inspect"))
+    (let resources (and (== inputs.first 4) (equal mode "audit")))
+    (let costing (equal mode "cost"))
+    (let profiling (and query (equal (argv 2) "--why-slow")))
+    (let inspect (and source-only (not (or costing profiling resources))))
+    (let worker (equal mode "session"))
+    (let checked (or worker profiling costing resources (equal mode "build")))
+    (let (mut state) (type Driver))
+    (let c (ref state))
+    (set! c.strict (or costing resources))
+    (set! c.trace (equal mode "trace"))
+    (set! c.release (or checked (equal mode "--internal-release") c.trace))
+    (set! c.syntax-only (or (equal mode "core") (equal mode "fmt")))
+    (set! c.out o)
+    (set! c.count 1)
+    (let tokens (fresh-workspace c))
+    (when (== (len tokens) 0) (return 9))
+    (let predictor (make-predictor))
+    (let table (ref predictor))
+    (when (!= (len view.source) 0) (return (portable-view c tokens table view)))
+    (let report
+      (or resources (== inputs.first 3) (and query (equal (argv 2) "--why-unproved"))))
+    (set! c.strict-audit (and report (equal (argv 2) "--strict")))
+    (when (not source-only)
+      (set! inputs.first (first-input c input-count))
+      (set! inputs.stop input-count))
+    (when (not (input-options c (ref inputs) worker query costing)) (return 1))
+    (let first inputs.first)
+    (let stop inputs.stop)
+    (let manifest inputs.manifest)
+    (let (mut plan) (type Plan))
+    (let plan-ref (ref plan))
+    (let (mut count) (type u64 (- stop first)))
+    (let (mut selection) (type (slice u8) ""))
+    (when (or manifest (!= c.std 0))
+      (when (and manifest (< count 3))
+        (explain-cli
+          "expected --manifest FILE --row NAME (check and audit also accept --all-rows)")
+        (return 1))
+      (let (mut plan-storage) (type Workspace))
+      (let w (ref plan-storage))
+      (set! w.data (mmap 925568))
+      (when (!= (len w.data) 925568) (return 9))
+      (let plan-code
+        (read-plan plan-ref (ref inputs) tokens table w source-only inspect))
+      (when (!= plan-code 0) (return plan-code))
+      (when manifest
+        (when inspect
+          (let marks (take-space w 262144))
+          (let (mut status) (type u64 0))
+          (for i plan-ref.start plan-ref.stop
+            (select-row plan-ref i true mode)
+            (let (mut row) (type Driver state))
+            (let code (inspect-row (ref row) plan-ref tokens table marks report 0))
+            (when (!= code 0)
+              (when (!= code 6)
+                (diag-write "Manifest row: ")
+                (write-line plan-ref.name)
+                (return code))
+              (set! c.strict-audit false)
+              (set! status code))
+            (when (< (+ i 1) plan-ref.stop) (clear-row (ref row))))
+
+          (return status))
+        (select-row plan-ref plan-ref.start false mode)
+        (set! count plan-ref.count)
+        (when c.caching
+          (let key (take-space w 68))
+          (sha256 plan-ref.source (window key 0 32))
+          (sha256 plan-ref.file (window key 32 32))
+          (set! (at key 64) 1)
+          (set! (at key 65) plan-ref.start)
+          (set! (at key 66) (u8 c.strict))
+          (set! (at key 67) (u8 c.invariants))
+          (let digest (take-space w 32))
+          (sha256 key digest)
+          (set! selection digest))))
+    (when c.caching
+      (let slots (view-as CacheEntry (mmap 6144)))
+      (when (< (len slots) 64) (return 9))
+      (set! c.memo (window slots 0 64)))
+    (when inspect
+      (when (or query (!= c.std 0) c.strict-audit)
+        (return (inspect-row c plan-ref tokens table (view-as u8 tokens) report first)))
+      (return (inspect-files c tokens table first)))
+    (let (mut memory) (type (mut-slice u8)))
+    (when (or worker costing profiling c.caching)
+      (set! memory (mmap 33554432))
+      (when (< (len memory) 33554432) (return 9)))
+    (when worker (return (serve state tokens table first stop memory)))
+    (when (not (load-inputs c tokens table plan-ref first count)) (return 3))
+    (when c.caching (set! c.memo (window c.memo 0 c.file-count)))
+    (when c.templates (inspect-instances c resources))
+    (when (not (prepare-modules c tokens false)) (return 4))
+    (when (and c.release (not c.trace)) (select-profile c))
+    (when resources (start-report c (window (view-as u8 tokens) 1572864 262144)))
+    (when profiling (set! c.profiles (view-as FrameProfile (window memory 0 4194304))))
+    (when costing
+      (let (mut parts) (type Workspace (Workspace memory 0)))
+      (set! c.costs (view-as FunctionCost (take-space (ref parts) 18874368)))
+      (set! c.charges (view-as CallCharge (take-space (ref parts) 8388608)))
+      (set! c.loops (view-as LoopCharge (take-space (ref parts) 4194304))))
+    (when c.caching
+      (when
+        (not
+          (cache-prepare c.memo c.cache-dir c.nodes c.symbol c.source
+            (cache-profile c checked) c.count c.templates selection c.pure-roots
+            (u8
+              (+
+                (+ (u64 c.strict) (* 2 (u64 c.invariants)))
+                (+ (* 4 (u64 c.effects)) (* 8 (u64 c.folding))))) memory))
+        (return 8)))
+    (when (and (not c.effects) (> c.file-count 1))
+      (index-visibility c
+        (window (view-as u8 tokens) 0 262144)
+        (view-as u64 (window (view-as u8 tokens) 1310720 512))))
+    (when (not (assemble c (window c.scratch 0 0) (window c.relocs 0 0))) (return 4))
+    (when (or checked c.inferred)
+      (let code (verify-output c input-count source-only profiling costing resources))
+      (when (or (!= code 0) profiling costing) (return code))
+      (when resources
+        (set! o.used 0)
+        (when manifest (show-row plan-ref o))
+        (return (finish-audit c true manifest true))))
+    (when c.caching
+      (when (not (cache-finish c.memo c.cache-dir)) (return 8)))
+    (return 0))
+
+  (fn inspect-files
+    ((c (ref Driver)) (tokens (mut-slice Token)) (table (ref Predictor)) (first u64))
+    u64
+    (uses linux (read table) (write c tokens))
+    (bounds (stack 261032) (steps 2305843009213693952))
+
+    (let o c.out)
+    (let mode (argv 1))
+    (let format (equal mode "fmt"))
+    (let core (equal mode "core"))
+    (let view (equal mode "audit"))
+    (when (and format (!= (argc) 3))
+      (explain-cli "'fmt' expects exactly one input file")
+      (return 1))
+    (for i first (argc)
+      (invariant (<= i (argc)))
+      (let start c.count)
+      (let base c.size)
+      (when (== 0 (ingest c (argv i) tokens table (not format))) (return 3))
+      (if format
+        (body
+          (let size
+            (fmt (window c.source 0 c.size) (window c.nodes 1 (- c.count 1)) o.data))
+          (when (zero-word size) (return 9))
+          (set! o.used size)
+          (return (send-output c)))
+        (body
+          (if view
+            (body
+              (when (not (prepare-module c start (== first 3))) (return 9))
+              (index-module c start base))
+            (body
+              (when (not (core-source c (argv i) start base)) (return 4))
+              (set! c.count 1)
+              (when core
+                (set! c.size 0)
+                (set! c.file-count 0)))))))
+
+    (when (and (or c.folding c.effects (nonzero-word c.pure-roots)) (not core))
+      (clear-row c)
+      (set! c.buffered true)
+      (set! c.file-count 0)
+      (set! c.count 1)
+      (set! c.size 0)
+      (set! c.matches false)
+      (let (mut plan) (type Plan))
+      (return
+        (inspect-row c (ref plan) tokens table (view-as u8 tokens) (== first 3) first)))
+    (when view
+      (let (mut m) 1)
+      (while (< m c.count)
+        (decreases (- c.count m))
+        (when (not (public-view c m))
+          (let _ (exit-group 4)))
+        (set! m (next c m)))
+
+      (when (== first 3) (return (clause-view c)))
+      (return (send-output c)))
+    (return 0)))
