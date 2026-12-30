@@ -2069,3 +2069,40 @@ result lengths, bytes and SHA-512 digests for the timed inputs, eight
 other salts, all 4,096 four-digit sequences and all 1,024 five-digit
 sequences over zero, three, five and six. Digest checks use Python and
 libsodium. Neither is needed to run the benchmarks.
+
+## Packing and load limits
+
+Each `zycargo-<operation>-<n>-<salt>` row adds one to each digit of the
+ring benchmarks to give sizes from one to eight. Results use one byte
+per field and the same SHA-512 checksum scheme. Prefixes appear in
+increasing order of length.
+
+- `zycargo_bins` packs each nonempty prefix into as few bins of capacity
+  eight as possible. Items can go in any order. The result gives the bin
+  count and the smallest load an optimal packing can leave in its last
+  bin. For each subset the program tries every possible last item. One
+  byte holds the count in the high four bits and the last load in the
+  low four bits, so a single comparison handles both objectives.
+- `zycargo_convoy` splits the items in order among one to `n` trucks. For
+  each truck count it records the smallest possible maximum load. A
+  trial load limit fills each truck with the longest prefix that fits.
+  This minimizes the number of trucks needed. The total load is at
+  most 96, so seven binary search steps suffice.
+- `zycargo_fleet` allows at most two items per boat in any order. For
+  each capacity from eight through 16 it records the fewest boats
+  needed. The heaviest remaining item travels with the lightest if
+  they fit. Otherwise it has to travel alone.
+- `zycargo_padding` gives every item on a ring at least one pad. A
+  larger item must have more pads than either smaller neighbor. Two
+  passes from a smallest item, one in each direction, give the minimum
+  number of pads for each item in input order.
+- `zycargo_tanks` uses the sizes as wall heights at unit intervals. For
+  each prefix of at least two walls the result gives the largest area
+  between two walls, their separation times the shorter height. The
+  search starts at the ends and drops a shorter wall at each step.
+  Keeping that wall and reducing the distance cannot improve the area.
+
+Independent Python references enumerate bin loads, try every cut into
+consecutive groups, find maximum matchings, assign pads from smallest
+to largest and compare all wall pairs. They check the same inputs,
+result lengths, bytes and digests as the ring benchmarks.
