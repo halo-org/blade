@@ -126,6 +126,12 @@
 #include "lightmap.h"
 #include "codeways.h"
 #include "wirecost.h"
+#include "coinmiss.h"
+#include "elbows.h"
+#include "toleruns.h"
+#include "seamcost.h"
+#include "ringpicks.h"
+#include "orbitlens.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1716,6 +1722,62 @@ static void wirecost_cases(void) {
           "two edges tie for the greatest length");
 }
 
+static void coinmiss_cases(void) {
+    check(coinmiss_sample(1, 0, 4, 2) == UINT64_C(0x775bc2902e2f7a40),
+          "four twos cannot make one");
+    check(coinmiss_sample(1, 1, 4, 2) == UINT64_C(0x48a59c10b1593906),
+          "two ones and two twos cover every sum through six");
+    check(coinmiss_sample(1, 1, 4, 5) == UINT64_C(0xfd42d4299b6f93ec),
+          "two is missing between one and three");
+}
+
+static void elbows_cases(void) {
+    check(elbows_sample(1, 0, 3, 1) == UINT64_C(0x4ed743f86cd83673),
+          "two marks on one row make no right angles");
+    check(elbows_sample(1, 1, 3, 13) == UINT64_C(0xfcc7aa96d6e14550),
+          "four right angles at each of nine marked cells");
+    check(elbows_sample(1, 2, 3, 8) == UINT64_C(0x7e9edeb7aa52e7ce),
+          "two unmarked cells leave sixteen right angles");
+}
+
+static void toleruns_cases(void) {
+    check(toleruns_sample(1, 2, 1, 0) == UINT64_C(0x9ffaac085635bc91),
+          "an empty best run starts at offset zero");
+    check(toleruns_sample(1, 0, 8, 0) == UINT64_C(0xc584205c50ae0813),
+          "longest unbroken run starts at offset two");
+    check(toleruns_sample(1, 2, 8, 1) == UINT64_C(0x76c8b021505cf4e7),
+          "one repair gives a run of six starting at offset one");
+    check(toleruns_sample(1, 3, 8, 6) == UINT64_C(0xef89d715f9a20080),
+          "every gap fits within the repair budget");
+}
+
+static void seamcost_cases(void) {
+    check(seamcost_sample(1, 0, 3, 2) == UINT64_C(0x67cfaa7025e25670),
+          "each bottom cell costs two to reach");
+    check(seamcost_sample(1, 1, 3, 5) == UINT64_C(0xe826ec0e80281e80),
+          "the cheapest seam ends in the middle column");
+    check(seamcost_sample(1, 0, 1, 1) == UINT64_C(0x9ffaac085635bc91),
+          "one cell of zero cost");
+}
+
+static void ringpicks_cases(void) {
+    check(ringpicks_sample(1, 0, 3, 2) == UINT64_C(0x5e19c8798fe3b76c),
+          "three adjacent seats permit only one pick");
+    check(ringpicks_sample(1, 0, 6, 5) == UINT64_C(0x0b95c0f6f02da424),
+          "three possible gaps tie at seven points");
+    check(ringpicks_sample(1, 0, 6, 1) == UINT64_C(0x017180cfd8ae0759),
+          "all rewards are zero");
+}
+
+static void orbitlens_cases(void) {
+    check(orbitlens_sample(1, 0, 4, 2) == UINT64_C(0x2764642e0cba279f),
+          "all vertices lie on a single four-cycle");
+    check(orbitlens_sample(1, 1, 4, 2) == UINT64_C(0x99a075a5284975c1),
+          "two fixed points each have one incoming tail");
+    check(orbitlens_sample(1, 3, 6, 11) == UINT64_C(0x70cd14a237d56a01),
+          "all paths reach the same fixed point");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1859,4 +1921,10 @@ void test_kernels(void) {
     lightmap_cases();
     codeways_cases();
     wirecost_cases();
+    coinmiss_cases();
+    elbows_cases();
+    toleruns_cases();
+    seamcost_cases();
+    ringpicks_cases();
+    orbitlens_cases();
 }
