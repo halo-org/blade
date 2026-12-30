@@ -1,5 +1,5 @@
 (module CtCases
-  (export ct-suite verify-cell verify-matrix verify-replay verify-vectors)
+  (export ct-suite verify-cell verify-matrix preflight verify-replay verify-vectors)
   (import Process NativeTest Fixtures Workspace LibraryCases CryptoCases CryptoTrace)
 
   (const entry (slice u8) "test/blade/ct/ct_verify_entry.blade")
@@ -1153,20 +1153,58 @@
     (set! t.verified (+ t.verified verified))
     (return pairs))
 
+  (fn preflight ((s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (let (mut counts) (type Totals))
+    (let t (ref counts))
+    (let job (load (path s "@/job")))
+    (let (mut traces) (type u64 0))
+    (cond
+      (on (same job "base")
+        (body
+          (examples s t)
+          (libraries s t "build/blade_rel --internal-dev")
+          (libraries s t "build/blade_rel --internal-release")
+          (closures s t)
+          (guarded-sha s t)))
+      (on (same job "arguments") (body (argument-matrix s t)))
+      (body
+        (need (or (same job "labels") (same job "pipeline")) job)
+        (set! traces (labels s t (same job "pipeline")))))
+    (let _ (write 1 (join job " ")))
+    (report t.modules)
+    (metric " " t.verified)
+    (metric " " t.rejected)
+    (metric " " t.refused)
+    (let _ (write 1 " "))
+    (report traces)
+    (let _ (write 1 "\n"))
+    (return unit))
+
+  (fn preflight-report ((t (ref Totals)) (reports (ref Cursor)) (job (slice u8))) u64
+    (uses linux (write t reports) (read job))
+    (bounds (stack 8192) (steps 8796093022208))
+
+    (let (mut row) (Cursor (split reports 10)))
+    (need (same (next-item (ref row)) job) job)
+    (let modules (decimal (next-item (ref row))))
+    (need (== modules (select (same job "base") 10 0)) job)
+    (set! t.modules (+ t.modules modules))
+    (set! t.verified (+ t.verified (decimal (next-item (ref row)))))
+    (set! t.rejected (+ t.rejected (decimal (next-item (ref row)))))
+    (set! t.refused (+ t.refused (decimal (next-item (ref row)))))
+    (let traces (decimal (next-item (ref row))))
+    (need (== (len row.data) 0) job)
+    (return traces))
+
   (fn ct-suite ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
     (let (mut counts) (type Totals))
     (let t (ref counts))
-    (examples s t)
-    (libraries s t "build/blade_rel --internal-dev")
-    (libraries s t "build/blade_rel --internal-release")
-    (closures s t)
-    (guarded-sha s t)
-    (need
-      (and (== t.verified 72) (== t.rejected 144) (== t.modules 10) (== t.refused 98))
-      "CT coverage")
     (fixtures s "test/blade/ct/labels.sources")
     (canonical s "@/ct_verify_labels_runner.blade")
     (build-image s
@@ -1182,15 +1220,29 @@
       (directory dir)
       (link "../label-runner" (join dir "/label-runner")))
 
-    (let pairs (labels s t false))
+    (save (path s "@/a/job") "base")
+    (save (path s "@/b/job") "labels")
+    (save (path s "@/c/job") "pipeline")
+    (save (path s "@/d/job") "arguments")
+    (let (mut jobs) (batch-output s "preflight" "@/a @/b" "@/c @/d"))
+    (let base (preflight-report t (ref jobs) "base"))
+    (need
+      (and
+        (== t.verified 72)
+        (== t.rejected 144)
+        (== t.modules 10)
+        (== t.refused 98)
+        (== base 0)) "CT coverage")
+    (let pairs (preflight-report t (ref jobs) "labels"))
     (need
       (and (== t.verified 200) (== t.rejected 208) (== t.refused 162) (== pairs 768))
       "CT label coverage")
-    (let extra (labels s t true))
+    (let extra (preflight-report t (ref jobs) "pipeline"))
     (need
       (and (== t.verified 392) (== t.rejected 304) (== t.refused 258) (== extra 3648))
       "CT pipeline coverage")
-    (argument-matrix s t)
+    (let args-traced (preflight-report t (ref jobs) "arguments"))
+    (need (and (== args-traced 0) (== (len jobs.data) 0)) "unexpected preflight report")
     (need
       (and (== t.verified 440) (== t.rejected 328) (== t.refused 282))
       "CT argument-role coverage")
