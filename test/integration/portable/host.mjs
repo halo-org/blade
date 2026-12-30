@@ -235,6 +235,31 @@ for (const hex of ['c280', 'e0a080', 'ed9fbf', 'f0908080', 'f48fbfbf']) {
     }
 }
 
+// Reuse the tail of a failed store as input. Only the bytes that fit
+// can replace the previous suffix. Feed this mixed block back across
+// the page, then retry the original request with enough room.
+for (const hex of ['61', 'c280', 'eda080', 'f48fbfbf']) {
+    const block = Buffer.from(hex, 'hex');
+    const digest = reference(block);
+    const data = Buffer.from(edge.memory.buffer);
+    const at = dst - 1, tail = end - 4;
+    for (let room = 0; room < width; ++room) {
+        block.copy(data, at);
+        Buffer.from('f0908080', 'hex').copy(data, tail);
+        const want = Buffer.from(data.subarray(src));
+        digest.copy(want, end - room - src, 0, room);
+        assert.throws(() => edge.run(at, block.length, end - room), WebAssembly.RuntimeError);
+        assert.deepEqual(data.subarray(src), want);
+        const next = at - width;
+        reference(want.subarray(tail - src)).copy(want, next - src);
+        assert.equal(edge.run(tail, 4, next), width);
+        assert.deepEqual(data.subarray(src), want);
+        digest.copy(want, end - width - src);
+        assert.equal(edge.run(at, block.length, end - width), width);
+        assert.deepEqual(data.subarray(src), want);
+    }
+}
+
 const input = Buffer.alloc(dst - src);
 for (;;) {
     const n = readSync(process.stdin.fd, input, 0, input.length);

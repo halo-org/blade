@@ -278,4 +278,33 @@ for (const text of ['#fa30Bd', '#12!45g', '?0f5bd2', '#bA9']) {
         ++v8;
     }
 }
+// Preserve a published line at the end of memory across a short-store
+// trap. Read the old line back before retrying the failed replacement.
+// A leaked prefix could turn a valid color into a different valid color.
+function publish(input, at, dst, want) {
+    const line = Buffer.from(reference(input));
+    const code = Number(line[0] === 33);
+    line.copy(want, dst);
+    assert.equal(run(at, input.length, dst), code);
+    assert.deepEqual(bytes.subarray(p), want.subarray(p));
+    simulate(input, at, dst, line, code);
+    ++v8;
+}
+for (const [first, second] of [['#abc', '#0ff'], ['#12f', '?123'],
+                               ['#0gg', '#Bf9'], ['#aa012!', '#1!0']]) {
+    const src = out - 2, tail = bytes.length - 8;
+    const old = Buffer.from(first), next = Buffer.from(second);
+    for (let room = 1; room < 8; ++room) {
+        old.copy(bytes, src);
+        const want = Buffer.from(bytes);
+        publish(old, src, tail, want);
+        next.copy(bytes, src);
+        next.copy(want, src);
+        assert.throws(() => run(src, next.length, bytes.length - room), WebAssembly.RuntimeError);
+        assert.deepEqual(bytes.subarray(p), want.subarray(p));
+        ++traps;
+        publish(want.subarray(tail), tail, src - 8, want);
+        publish(next, src, tail, want);
+    }
+}
 console.log('effects_demo_v8=' + v8 + ' effects_demo_parity=' + parity + ' effects_demo_traps=' + traps);
