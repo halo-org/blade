@@ -357,5 +357,11 @@ int main(void) {
     bench_seamcost();
     bench_ringpicks();
     bench_orbitlens();
+    bench_boatloads();
+    bench_bookslots();
+    bench_tileways();
+    bench_wildhits();
+    bench_stockfees();
+    bench_onebreak();
     return fflush(stdout) != 0;
 }

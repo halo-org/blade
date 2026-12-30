@@ -132,6 +132,12 @@
 #include "seamcost.h"
 #include "ringpicks.h"
 #include "orbitlens.h"
+#include "boatloads.h"
+#include "bookslots.h"
+#include "tileways.h"
+#include "wildhits.h"
+#include "stockfees.h"
+#include "onebreak.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1778,6 +1784,62 @@ static void orbitlens_cases(void) {
           "all paths reach the same fixed point");
 }
 
+static void boatloads_cases(void) {
+    check(boatloads_sample(1, 0, 1, 1) == UINT64_C(0x00000100000001b3),
+          "one passenger");
+    check(boatloads_sample(1, 17, 48, 1) == UINT64_C(0xbc733e1d5232cff3),
+          "no compatible pair");
+    check(boatloads_sample(1, 63, 13, 2) == UINT64_C(0x3e97603fc317fea4),
+          "odd passenger count");
+}
+
+static void bookslots_cases(void) {
+    check(bookslots_sample(1, 7, 1, 13) == UINT64_C(0x73b41d49564d352c),
+          "single booking");
+    check(bookslots_sample(1, 0, 11, 1) == UINT64_C(0xfc2e8776fa232d9c),
+          "touching bookings");
+    check(bookslots_sample(1, 14, 11, 13) == UINT64_C(0xeee3eb88314cd86c),
+          "competing rewards");
+}
+
+static void tileways_cases(void) {
+    check(tileways_sample(1, 1, 1, 0) == UINT64_C(0x000365000002e176),
+          "one vertical tile");
+    check(tileways_sample(1, 31, 16, 0) == UINT64_C(0x8908f60db48d44b0),
+          "full strip");
+    check(tileways_sample(1, 63, 16, 16) == UINT64_C(0x786c00503959770a),
+          "all cells blocked");
+    check(tileways_sample(1, 0, 7, 6) == UINT64_C(0x697f8c1b2399ec95),
+          "isolated cell");
+}
+
+static void wildhits_cases(void) {
+    check(wildhits_sample(1, 12, 1, 9) == UINT64_C(0x26bd07031f28e66b),
+          "pattern longer than text");
+    check(wildhits_sample(1, 0, 64, 1) == UINT64_C(0x0425dff54ad4fa1c),
+          "wildcard at every end");
+    check(wildhits_sample(1, 2, 64, 3) == UINT64_C(0xe63f43cbe1fb4f42),
+          "overlapping pattern hits");
+}
+
+static void stockfees_cases(void) {
+    check(stockfees_sample(1, 1, 1, 0) == UINT64_C(0x709b3f003fc7eeaf),
+          "no day to sell");
+    check(stockfees_sample(1, 11, 64, 63) == UINT64_C(0xd7b234b26522ab7b),
+          "fee exceeds every gain");
+    check(stockfees_sample(1, 48, 39, 0) == UINT64_C(0xd9a407677d0a1448),
+          "collect every rise");
+}
+
+static void onebreak_cases(void) {
+    check(onebreak_sample(1, 10, 64, 0) == UINT64_C(0x2472e7fcffd8e041),
+          "all zeros");
+    check(onebreak_sample(1, 40, 64, 16) == UINT64_C(0x3dd2acdced349f01),
+          "all ones");
+    check(onebreak_sample(1, 3, 9, 8) == UINT64_C(0x08465e417971197e),
+          "tied transition points");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1927,4 +1989,10 @@ void test_kernels(void) {
     seamcost_cases();
     ringpicks_cases();
     orbitlens_cases();
+    boatloads_cases();
+    bookslots_cases();
+    tileways_cases();
+    wildhits_cases();
+    stockfees_cases();
+    onebreak_cases();
 }
