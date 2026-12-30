@@ -1726,3 +1726,41 @@ times or exact ratios, compute least completion times by job count and
 track attainable loads with sets. For lists up to six jobs they also
 check both ordering rules against every permutation. Both hashlib and
 libsodium check the digests. Neither is needed to run the benchmarks.
+
+## Placements and paths on square boards
+
+Each `zxboard-<operation>-<n>-<density>` row uses 64 boards of `n` by `n`
+squares. The first four have all squares open, none open, just the main
+diagonal open and a checkerboard open. The others open a square when its
+generated value from 0 to 15 is below `density`. A closed square cannot
+hold a piece and does not block attacks. The checksum folds the SHA-512
+digest of each board's result. Counts use little-endian 64-bit integers
+unless specified otherwise.
+
+- `zxboard_dominoes` counts tilings of every prefix of whole rows with
+  horizontal and vertical dominoes. A sliding bitmap tracks reservations
+  in the next `n` squares. At the end of a row only the empty bitmap
+  counts toward that prefix. An empty board has one tiling.
+- `zxboard_kings` lists row masks with no adjacent kings. For each mask
+  it combines the best placements in compatible preceding rows. Each row
+  records the maximum number of nonattacking kings through that row as
+  one byte and the number of placements attaining it.
+- `zxboard_knights` searches from the first open square in row order.
+  Each square records one plus the fewest moves to reach it as one byte
+  and the number of shortest paths. Both fields are zero for closed or
+  unreachable squares.
+- `zxboard_queens` places one queen per row and counts legal placements
+  through each row as 16-bit integers. The search tries a placement once
+  and backtracks once per nonfinal prefix. On an open 8 by 8 board it
+  tries 2,056 placements, including 92 complete ones. With the final
+  return this takes 4,021 turns. Smaller boards and closing squares can
+  only remove branches.
+- `zxboard_rooks` counts placements by occupied columns. Visiting masks
+  in descending order prevents two rooks from using the same row. Each
+  row records the maximum number of nonattacking rooks through that row
+  as one byte and the number of placements attaining it.
+
+Independent Python references cover the first remaining square with a
+pair, recurse on sets of free rows or columns, compare queen coordinates
+and count shortest paths one distance at a time. Both hashlib and
+libsodium check the digests. Neither is needed to run the benchmarks.
