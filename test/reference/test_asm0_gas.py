@@ -463,6 +463,19 @@ def square_displacements():
                 yield from lane_operands(disp, lane)
 
 
+def complementary_rotations():
+    # The low word has complementary bytes, so no rotation shorter
+    # than sixteen bits leaves it unchanged. Keep the source lane
+    # intact above it to distinguish rotations of different words.
+    for high in (0x3b, -0x3b):
+        for lane in range(256):
+            word = (lane << 8) | (lane ^ 255)
+            for bits in (1, 4, 8, 12):
+                low = ((word << bits) | (word >> (16 - bits))) & 0xffff
+                disp = (high << 24) | (lane << 16) | low
+                yield from lane_operands(disp, lane)
+
+
 def move_lanes():
     # Walk a changed byte through every lane of two nonuniform constants.
     # A write to a 32-bit register zeroes its high half. Every 64-bit
@@ -1467,6 +1480,29 @@ def xor_gap_links():
                     yield f'lea {reg},out_{other}', f'lea {reg},[rip+out_{other}]'
 
 
+def subtraction_gap_links():
+    # The forward branch skips the pad and SUB, while the backward
+    # call spans five more bytes. A SIB takes one of these distances
+    # just outside rel8. Link each cell to the opposite operand order,
+    # register banks and displacement width in another band.
+    for band, disp in enumerate((-129, -128, 127, 128)):
+        for store in range(2):
+            for i, base in enumerate(REGS):
+                mem = f'[{base}{disp:+}]'
+                for j, reg in enumerate(REGS):
+                    n = band * 512 + store * 256 + i * 16 + j
+                    other = n ^ 0x5cb
+                    gap = (123 if j & 1 else 127) - (4 if -128 <= disp < 128 else 7)
+                    pad = '"' + 's' * gap + '"'
+                    op = f'sub {mem},{reg}' if store else f'sub {reg},{mem}'
+                    yield f'jge end_{n}', f'{{disp32}} jge end_{n}'
+                    yield f':start_{n} {pad}', f'start_{n}: .fill {gap},1,115'
+                    yield op, op
+                    yield f':end_{n} call start_{n}', f'end_{n}: call start_{n}'
+                    yield f'lea {base},start_{other}', f'lea {base},[rip+start_{other}]'
+                    yield f'jl end_{other}', f'{{disp32}} jl end_{other}'
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -1833,6 +1869,8 @@ def differential(asm):
     assert borrow == 2621440, borrow
     square = cross_independent(asm, square_displacements())
     assert square == 2621440, square
+    complementary = cross_independent(asm, complementary_rotations())
+    assert complementary == 2621440, complementary
     lanes = cross_independent(asm, move_lanes())
     assert lanes == 48960, lanes
     wide = cross_independent(asm, wide_moves())
@@ -1933,18 +1971,22 @@ def differential(asm):
     assert flag_gaps == 12288, flag_gaps
     xor_gaps = cross_check(asm, xor_gap_links())
     assert xor_gaps == 12288, xor_gaps
+    subtraction_gaps = cross_check(asm, subtraction_gap_links())
+    assert subtraction_gaps == 12288, subtraction_gaps
     relative = fixups + chains + nested + strided + shifts + arithmetic
     relative += variable + products + quotients + links + comparisons + widths
     relative += directions + constants + stacks + payloads + accesses + boundaries
     relative += aliases + extensions + neighbors + padded + backward + gaps + calls + jumps
     relative += wide_gaps + conditional + addresses + stack_gaps + memory_gaps
     relative += immediate_gaps + shift_gaps + byte_gaps + flag_gaps + xor_gaps
+    relative += subtraction_gaps
     unsupported, malformed = rejected(asm)
     assert (unsupported, malformed) == (74064, 1295)
     total = len(batch) + 6 + extra + edges + disp8 + sib
     total += alu + extreme + carries + interior + seams + signs + ends + adjacent
     total += alternating + mirrored + nibbles + rotated + gray
     total += shifted + spread + packed + zigzag + ripple + borrow + square
+    total += complementary
     total += lanes + wide + high + split + separated + complements + borrows
     total += swapped + decimal + unaligned + extended + words + immediates + widened
     print(f'GNU as: exact seed match, {total} instructions, '
