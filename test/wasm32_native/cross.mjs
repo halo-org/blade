@@ -2500,6 +2500,77 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     console.log(JSON.stringify({complement_returns: ready - beforeComplement, complement_wraps: wrapped,
         complement_late: afterStore, complement_priority: exact}));
 
+    // A signed LEB grows at 2^6, 2^13, 2^20 and 2^27. Only at the
+    // boundary is the preceding integer a mask for this remainder.
+    const beforeMasks = ready;
+    let maskEarly = 0, maskLate = 0, maskPriority = 0, maskWrap = 0;
+    for (const [width, divisor] of [64, 8192, 1048576, 134217728].entries()) {
+        for (const delta of [-1, 0, 1]) {
+            const d = divisor + delta;
+            const {run, heap} = exerciseTail('mask-rem-' + d, 59 + width + Number(delta > 0),
+                `(return (% (at src 0) ${d}))`, word => word % d);
+            for (const word of [d - 1, d, d + 1, d * 2, d * 2 + 1]) {
+                heap.writeUInt32LE(word, 7);
+                assert.equal(run(7, 1, 17) >>> 0, word % d);
+            }
+        }
+        const {run, heap} = exerciseTail('mask-store-' + divisor, 77 + width,
+            `(let v (% (/ (at src 0) n) ${divisor}))
+    (set! (at dst 0) v)
+    (return (/ v (at src 1)))`, (word, n, d, dest) => {
+                if (!n) { ++maskEarly; return null; }
+                const v = Math.floor(word / n) % divisor;
+                dest.writeUInt32LE(v);
+                if (!d) { ++maskLate; return null; }
+                return Math.floor(v / d);
+            });
+        // With the second input word inaccessible, only a successful
+        // dividend may reach the store before the later load traps.
+        const short = heap.length - 4;
+        for (const n of [0, 1, 31]) {
+            heap.fill(0xa5);
+            heap.writeUInt32LE(0xffffffff, short);
+            const expected = Buffer.from(heap);
+            if (n) expected.writeUInt32LE(Math.floor(0xffffffff / n) % divisor, 17);
+            assert.throws(() => run(short, n, 17), n ? /out of bounds/ : /divide by zero/);
+            assert.deepEqual(heap, expected);
+            ++maskPriority;
+        }
+        // A remainder cannot reach all ones; the successor quotient is
+        // zero, but neither the dividend nor the intervening read is dead.
+        for (const early of [false, true]) {
+            const x = early ? '(% (at src 0) n)' : '(at src 0)';
+            const result = exerciseTail('mask-tail-' + divisor + '-' + early, early ? 67 : 60,
+                `(let v (% ${x} ${divisor}))
+    (let ignored (at src 1))
+    (return (/ v (+ v 1)))`, (word, n) => {
+                    if (early && !n) { ++maskEarly; return null; }
+                    return 0;
+                });
+            for (const n of [0, 1]) {
+                assert.throws(() => result.run(short, n, 17),
+                    early && !n ? /remainder by zero/ : /out of bounds/);
+                ++maskPriority;
+            }
+        }
+    }
+    // Neither -1 nor a multi-instruction expression starting with a
+    // constant proves the high bits clear. Both can leave all bits set.
+    for (const constant of [false, true]) {
+        const mask = constant ? '4294967295' : '(+ 4294967294 n)';
+        exerciseTail('mask-wrap-' + constant, constant ? 66 : 69,
+            `(let v (& (at src 0) ${mask}))
+    (let ignored (at src 1))
+    (return (/ v (+ v 1)))`, (word, n) => {
+                const v = (word & (constant ? 0xffffffff : 0xfffffffe + n)) >>> 0;
+                if (v === 0xffffffff) { ++maskWrap; return null; }
+                return 0;
+            });
+    }
+assert.deepEqual([ready - beforeMasks, maskEarly, maskLate, maskWrap, maskPriority], [6008, 512, 96, 40, 28]);
+    console.log(JSON.stringify({mask_returns: ready - beforeMasks, mask_early: maskEarly,
+        mask_late: maskLate, mask_wrap: maskWrap, mask_priority: maskPriority}));
+
     // The explicit linear-memory trap has no x86 intrinsic. Exercise the
     // complementary guard directly on ARM and V8, including a double eqz.
     let inversePassed = 0, inverseFailed = 0;
