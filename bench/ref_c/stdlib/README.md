@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 4,481 workloads in both Blade Dev and Release,
+The first command checks 4,577 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -332,6 +332,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [pulsebursts](pulsebursts.blade) | Partitions into pieces with odd numbers of ones and total piece count |
 | [pulsetowers](pulsetowers.blade) | Visible earlier towers and visible ties at each height |
 | [pulsespray](pulsespray.blade) | Fewest nozzles covering each prefix |
+| [pulseparts](pulseparts.blade) | Partitions with one set bit per block and the sum of their cut positions |
+| [pulsedistance](pulsedistance.blade) | Hamming distance and position-weighted distance across pairs of windows |
+| [pulselanes](pulselanes.blade) | Minimum numbers of alternating lanes starting with each bit |
+| [pulsemissing](pulsemissing.blade) | Shortest missing subsequences and how many have that length |
+| [pulseresidue](pulseresidue.blade) | Binary suffixes divisible by seven and their longest length |
+| [pulsecycles](pulsecycles.blade) | Minimum swaps and longest cycle in a stable binary sort |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1929,6 +1935,50 @@ even beyond the prefix. C tries each nozzle covering the final site
 and looks up the cost of covering the remaining prefix. Blade picks
 the nozzle reaching farthest right from the first uncovered site.
 Replacing any other nozzle covering that site preserves coverage.
+
+The parts rows cut each prefix into blocks with exactly one set bit
+apiece. Both count partitions and sum all internal cut positions,
+measured in bits from the start. C chooses one cut independently in
+each gap between consecutive ones. Blade accumulates possible final
+cuts and commits them at the next one. A prefix of zeros has no valid
+partition.
+
+The distance rows compare every unordered pair of windows of the same
+width, including overlapping windows. For each width both record the
+total number of mismatches and the sum of their one-based positions
+within the windows. C compares pairs by XOR. Blade visits one column
+at a time and multiplies the number of ones by the number of zeros.
+
+The lanes rows assign each arriving bit to a lane whose bits must
+alternate. C uses the first compatible lane or opens another. Both
+record how many lanes start with zero and how many start with one after
+each arrival. Each lane starting with one can account for at most one
+excess one, and a lane starting with zero cannot contribute any. Blade
+tracks the greatest excess of each bit so far. The two bounds are tight
+because a new lane opens only when all lanes end in the arriving bit.
+
+The missing rows find the shortest binary words that do not occur as
+subsequences of each prefix. Both report their length and count. C counts
+distinct subsequences by length until the count falls short of all binary
+words of that length. Blade groups missing words by their final bit. When
+that bit arrives, a word in its group is missing exactly when the part
+before its final bit was missing before the arrival.
+
+The residue rows interpret suffixes of each prefix as binary integers,
+most significant bit first. Leading zeros count toward the length. Both
+report how many nonempty suffixes are divisible by seven and the length
+of the longest one, or zero if none qualify. C prepends bits to build
+each suffix. Blade divides each prefix value by two modulo seven once
+per bit of its length. Two normalized values agree exactly when the
+intervening bits represent a multiple of seven. The first matching
+prefix gives the longest suffix.
+
+The cycles rows stably sort each prefix with zeros first. Equal bits
+retain their original order. C sorts position labels and counts the
+swaps needed to restore each cycle of labels to its original order.
+Blade calculates destinations from the ranks of the two bits and joins
+positions into connected components. A cycle of size k needs k − 1
+swaps. Both record the minimum total swaps and the largest cycle size.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

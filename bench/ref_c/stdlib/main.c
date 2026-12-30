@@ -466,5 +466,11 @@ int main(void) {
     bench_pulsebursts();
     bench_pulsetowers();
     bench_pulsespray();
+    bench_pulseparts();
+    bench_pulsedistance();
+    bench_pulselanes();
+    bench_pulsemissing();
+    bench_pulseresidue();
+    bench_pulsecycles();
     return fflush(stdout) != 0;
 }

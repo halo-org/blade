@@ -241,6 +241,12 @@
 #include "pulsebursts.h"
 #include "pulsetowers.h"
 #include "pulsespray.h"
+#include "pulseparts.h"
+#include "pulsedistance.h"
+#include "pulselanes.h"
+#include "pulsemissing.h"
+#include "pulseresidue.h"
+#include "pulsecycles.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -2950,6 +2956,72 @@ static void pulsespray_cases(void) {
           "isolated dry sites require local spray");
 }
 
+static void pulseparts_cases(void) {
+    check(pulseparts_sample(1, 0, 7, 5) == UINT64_C(0x897c124a56424b23),
+          "no partition without a one");
+    check(pulseparts_sample(1, 1, 32, 5) == UINT64_C(0x3af7dfebbee9f221),
+          "every gap is forced");
+    check(pulseparts_sample(1, 2, 9, 14) == UINT64_C(0x6817589f7371453f),
+          "two choices per internal gap");
+    check(pulseparts_sample(1, 63, 32, 5) == UINT64_C(0x7aad5b56a9d0cff2),
+          "variable gap offsets");
+}
+
+static void pulsedistance_cases(void) {
+    check(pulsedistance_sample(1, 1, 32, 2) == UINT64_C(0x640f97231a7c5da1),
+          "all windows identical");
+    check(pulsedistance_sample(1, 0, 1, 14) == UINT64_C(0x08a97b0004e7feab),
+          "no pair of windows");
+    check(pulsedistance_sample(1, 2, 8, 2) == UINT64_C(0xda4b294dea16b2c1),
+          "opposite phases differ everywhere");
+    check(pulsedistance_sample(1, 63, 32, 9) == UINT64_C(0xd85de5fb15f6cbc3),
+          "weighted differences in overlapping windows");
+}
+
+static void pulselanes_cases(void) {
+    check(pulselanes_sample(1, 0, 32, 5) == UINT64_C(0x9e0041b7dece6d61),
+          "all lanes start with zero");
+    check(pulselanes_sample(1, 1, 32, 2) == UINT64_C(0x235ab270ddf29741),
+          "all lanes start with one");
+    check(pulselanes_sample(1, 2, 32, 5) == UINT64_C(0x53daf66bb1afd541),
+          "one reusable lane");
+    check(pulselanes_sample(1, 63, 32, 9) == UINT64_C(0x66553e34b151ad86),
+          "opposing excesses");
+}
+
+static void pulsemissing_cases(void) {
+    check(pulsemissing_sample(1, 0, 1, 2) == UINT64_C(0x08a6160004e51d35),
+          "missing single one");
+    check(pulsemissing_sample(1, 1, 32, 14) == UINT64_C(0x94d55d20516be5e1),
+          "missing single zero");
+    check(pulsemissing_sample(1, 2, 32, 2) == UINT64_C(0x7febcddcd7fcc921),
+          "all words through length sixteen");
+    check(pulsemissing_sample(1, 63, 32, 9) == UINT64_C(0x1d521c29fa2f3fa7),
+          "tied shortest absent words");
+}
+
+static void pulseresidue_cases(void) {
+    check(pulseresidue_sample(1, 0, 32, 5) == UINT64_C(0xd3e0c64f4cbde381),
+          "all zero suffixes");
+    check(pulseresidue_sample(1, 1, 32, 5) == UINT64_C(0x4f8bbaa54882afc5),
+          "one runs divisible every third bit");
+    check(pulseresidue_sample(1, 2, 3, 5) == UINT64_C(0x445a745cfa50e93e),
+          "single zero after a remainder change");
+    check(pulseresidue_sample(1, 63, 32, 9) == UINT64_C(0x2a1da382d5214625),
+          "multiple equal normalized residues");
+}
+
+static void pulsecycles_cases(void) {
+    check(pulsecycles_sample(1, 0, 32, 1) == UINT64_C(0x3037419c1ee8ce01),
+          "identity has singleton cycles");
+    check(pulsecycles_sample(1, 3, 2, 14) == UINT64_C(0x08a6130004e5181c),
+          "one transposition");
+    check(pulsecycles_sample(1, 2, 13, 2) == UINT64_C(0x968a1afa6e3b599c),
+          "stable order with repeated bits");
+    check(pulsecycles_sample(1, 63, 32, 9) == UINT64_C(0x87b3460763ff6b1f),
+          "distinct components in a stable partition");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -3208,4 +3280,10 @@ void test_kernels(void) {
     pulsebursts_cases();
     pulsetowers_cases();
     pulsespray_cases();
+    pulseparts_cases();
+    pulsedistance_cases();
+    pulselanes_cases();
+    pulsemissing_cases();
+    pulseresidue_cases();
+    pulsecycles_cases();
 }

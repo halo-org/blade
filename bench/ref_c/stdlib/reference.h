@@ -309,6 +309,12 @@ void bench_pulsevanish(void);
 void bench_pulsebursts(void);
 void bench_pulsetowers(void);
 void bench_pulsespray(void);
+void bench_pulseparts(void);
+void bench_pulsedistance(void);
+void bench_pulselanes(void);
+void bench_pulsemissing(void);
+void bench_pulseresidue(void);
+void bench_pulsecycles(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,
