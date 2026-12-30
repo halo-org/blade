@@ -9,6 +9,7 @@ tool=async cpu=${CPU:-auto} trials=7
 usage() {
     echo 'Usage: bench/async/run.sh [--check | --trials N]'
     echo 'Check both workloads once, or run 1..101 trials (default 7) after warmup.'
+    echo 'First check 259 schedules and replay the two-event shared-frame witness.'
     echo 'Timings include setup and checksum, not output. CPU defaults to auto.'
     echo 'One pipeline op resumes one of 128 tasks. One echo op round-trips'
     echo 'a 16-byte frame over one of 32 nonblocking Unix socketpairs.'
@@ -34,17 +35,23 @@ check_workspace 'build/async.XXXXXXXX'
 
 # Each engine implements AsyncTasks; use the same scheduler and I/O driver.
 # Driver functions depending on the frame layout infer exact bounds per build.
-engines=manual
-for engine in $engines; do
-    set -- --std "$src/$engine.blade" "$src/driver.blade"
-    "$cc" build --nonfunc "$@" -o "$d/$engine"
-    "$cc" verify "$d/$engine"
+build_engine() {
+    output=$d/$2
+    set -- --std "$src/$engine.blade" "$src/$1.blade"
+    "$cc" build --nonfunc "$@" -o "$output"
+    "$cc" verify "$output"
     "$cc" cost "$@" >"$d/cost"
-    grep -Eq '^\(cost AsyncBench\.main .*\(heap \(bound (0|inferred)\) \(charged 0\) \(inferred 0\)' "$d/cost" ||
+    grep -Eq '^\(cost Async(Bench|Dst)\.main .*\(heap \(bound (0|inferred)\) \(charged 0\) \(inferred 0\)' "$d/cost" ||
         die "$engine: expected zero heap"
-    if grep -Eq '^\(cost Async(Tasks|Bench)\..*\(spare [1-9]' "$d/cost"; then
+    if grep -Eq '^\(cost Async(Tasks|Bench|Dst)\..*\(spare [1-9]' "$d/cost"; then
         die "$engine: expected exact bounds"
     fi
+}
+engines=manual
+for engine in $engines; do
+    build_engine dst "$engine-dst"
+    "$d/$engine-dst" >"$d/dst"
+    build_engine driver "$engine"
 done
 gcc -std=c11 -O3 -Wall -Wextra -Werror -pedantic "$src/reference.c" -o "$d/gcc"
 if [ "$trials" -gt 0 ]; then
@@ -75,7 +82,8 @@ while [ "$trial" -le "$trials" ]; do
     set -- "$@" "$1"; shift
     trial=$((trial + 1))
 done
-echo "checksums pipeline=0x$requests echo=0x$replies ($engines gcc)" >"$d/result"
+cat "$d/dst" >"$d/result"
+echo "checksums pipeline=0x$requests echo=0x$replies ($engines gcc)" >>"$d/result"
 if [ "$trials" -eq 0 ]; then cat "$d/result"; exit 0; fi
 
 median_ns() {

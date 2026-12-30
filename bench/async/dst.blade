@@ -1,0 +1,168 @@
+(module AsyncDst
+  (export main)
+  (import AsyncTasks Generators FdIo)
+
+  (enum Schedule u8
+    (Forward 0)
+    (Reverse 1)
+    (RoundRobin 2)
+    (Shuffled 3)
+    (Fragmented 4))
+
+  (struct Task
+    (request Request)
+    (echo Echo)
+    (word u64)
+    (phase u64)
+    (round u64)
+    (received u64)
+    (bytes u64)
+    (fragments u64))
+
+  (fn schedule ((order (mut-slice u8)) (mode Schedule) (random (mut-ref Generator))) u64
+    (uses (write order random))
+
+    (let per-task (select (== mode Schedule.Fragmented) (u64 36) (u64 20)))
+    (let n (u64 (* 16 per-task)))
+    (assert (<= n 576))
+    (for i 0 n
+      (let slot (/ i per-task))
+      (set! (at order i) (u8 (select (== mode Schedule.Reverse) (- 15 slot) slot)))
+      (when (== mode Schedule.RoundRobin) (set! (at order i) (u8 (& i 15))))
+      (when (>= mode Schedule.Shuffled)
+        (let draw (% (next-u64 random) (+ i 1)))
+        (let old (at order draw))
+        (set! (at order draw) (u8 slot))
+        (set! (at order i) old)))
+
+    n)
+
+  (fn transfer ((task (mut-ref Task)) (draw u64)) bool
+    (let part (% task.fragments 3))
+    (set! task.fragments (+ task.fragments 1))
+    (let retry (& (+ task.phase task.round) 1))
+    (when (== part retry) (return false))
+    (let count (select (== part 2) (- 8 task.bytes) (+ 1 (% draw 7))))
+    (assert (and (> count 0) (< count 8) (<= (+ task.bytes count) 8)))
+    (let mask (- (<< 1 (* count 8)) 1))
+    (let shift (* task.bytes 8))
+    (let chunk (& (>> task.word shift) mask))
+    (set! task.received (| task.received (<< chunk shift)))
+    (set! task.bytes (+ task.bytes count))
+    (when (< task.bytes 8) (return false))
+    (assert (== task.received task.word))
+    (set! task.word task.received)
+    (set! task.received 0)
+    (set! task.bytes 0)
+    true)
+
+  (fn advance ((task (mut-ref Task)) (fragmented bool) (draw u64)) unit
+    (assert (< task.round 4))
+    (if (< task.phase 3)
+      (body
+        (let request-word task.word)
+        (set! task.word (resume-request (mut-ref task.request) request-word)))
+      (body
+        (when (and fragmented (not (transfer task draw))) (return unit))
+        (let reply task.word)
+        (let action (resume-echo (mut-ref task.echo) reply))
+        (assert (== (== action 0) (== task.phase 3)))
+        (when (!= action 0) (set! task.word action))))
+    (set! task.phase (+ task.phase 1))
+    (when (== task.phase 5)
+      (set! task.round (+ task.round 1))
+      (set! task.phase 0))
+    unit)
+
+  (fn run ((mode Schedule) (seed u64)) u64
+    (let (mut order) (type (array u8 576)))
+    (let (mut tasks) (type (array Task 16)))
+    (let (mut random) (type Generator (Generator seed)))
+    (for i 0 16
+      (set! (at tasks i word) (+ i 1)))
+
+    (let n (u64 (schedule order mode (mut-ref random))))
+    (assert (<= n 576))
+    (let fragmented (== mode Schedule.Fragmented))
+    (for i 0 n
+      (let slot (at order i))
+      (let draw (next-u64 (mut-ref random)))
+      (advance (mut-ref (at tasks slot)) fragmented draw))
+
+    (let (mut hash) (type u64 1))
+    (for i 0 16
+      (let task (ref (at tasks i)))
+      (assert (and (== task.round 4) (== task.phase 0) (== task.bytes 0)))
+      (assert (== task.fragments (select fragmented 24 0)))
+      (set! hash (* (^ hash task.word) 1099511628211)))
+
+    hash)
+
+  (fn shared-frame-fails ((trace (slice u8)) (omit u64)) bool
+    (uses (read trace))
+
+    (let (mut good) (type (array Request 16)))
+    (let (mut shared) (type Request))
+    (let n (len trace))
+    (assert (<= n 320))
+    (for i 0 n
+      (when (!= i omit)
+        (let slot (at trace i))
+        (let word (+ (u64 slot) 1))
+        (let expected (resume-request (mut-ref (at good slot)) word))
+        (when (!= (resume-request (mut-ref shared) word) expected) (return true))))
+
+    false)
+
+  (fn witness () unit
+    (uses linux)
+
+    (let (mut order) (type (array u8 576)))
+    (let (mut random) (type Generator (Generator 1)))
+    (let (mut n) (type u64 (schedule order Schedule.Shuffled (mut-ref random))))
+    (assert (== n 320))
+    (assert (shared-frame-fails (window order 0 n) n))
+    (let (mut cursor) (type u64 0))
+    (for attempt 0 320
+      (assert (and (<= n 320) (< cursor n)))
+      (if (shared-frame-fails (window order 0 n) cursor)
+        (body
+          (set! n (- n 1))
+          (let limit (u64 n))
+          (assert (<= limit 320))
+          (for j cursor limit
+            (set! (at order j) (at order (+ j 1)))))
+        (body
+          (set! cursor (+ cursor 1)))))
+
+    (assert (== n 2))
+    (let replay (window order 0 n))
+    (assert (and (== (at replay 0) 5) (== (at replay 1) 9)))
+    (assert (shared-frame-fails replay n))
+    (assert (not (shared-frame-fails replay 0)))
+    (assert (not (shared-frame-fails replay 1)))
+    (assert (write-str 1 "shared-frame seed=1 events=320->2 replay="))
+    (assert (write-u64 1 (at replay 0)))
+    (assert (write-str 1 ","))
+    (assert (write-u64 1 (at replay 1)))
+    (assert (write-line 1 ""))
+    unit)
+
+  (fn main () u64
+    (uses linux)
+    (spec
+      (ensures (== result 0)))
+
+    (let expected (run Schedule.Forward 0))
+    (assert (== expected 0x63ad2121b1a227f9))
+    (assert (== (run Schedule.Reverse 0) expected))
+    (assert (== (run Schedule.RoundRobin 0) expected))
+    (for seed 0 128
+      (assert (== (run Schedule.Shuffled seed) expected))
+      (assert (== (run Schedule.Fragmented seed) expected)))
+
+    (assert (write-str 1 "dst schedules=259 checksum=0x"))
+    (assert (write-hex 1 expected))
+    (assert (write-str 1 " "))
+    (witness)
+    0))
