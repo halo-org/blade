@@ -246,6 +246,14 @@
           (not (has view "(fn locate-bid "))
           (not (has view "(fn bid-index "))
           (not (has view "(fn submit "))) files))
+    (when (has members "Transit")
+      (require s
+        (and
+          (exact-line view "(type Trip)")
+          (not (has view "(struct Trip"))
+          (not (has view "(fn stop-index "))
+          (not (has view "(fn board-index "))
+          (not (has view "(fn reserve "))) files))
     (when (has members "Samples")
       (require s
         (and
@@ -348,6 +356,7 @@
             (same stem "intake")
             (same stem "inventory")
             (same stem "loading")
+            (same stem "boarding")
             (same stem "bidding")) "test/blade/nonfunc/" root))
       (let file (join dir (join stem ".blade")))
       (let before (split (ref edit) 124))
@@ -366,6 +375,7 @@
             (has files "intake.blade")
             (has files "inventory.blade")
             (has files "loading.blade")
+            (has files "boarding.blade")
             (has files "bidding.blade")))
         (let target (find files (select (same stem "samples") "ledger.blade" file)))
         (let (mut offset) (type u64 0))
@@ -387,6 +397,8 @@
         (when (< (find files "loading.blade") target) (set! offset (+ offset 3)))
         (when (< (find files "auction.blade") target) (set! offset (+ offset 8)))
         (when (< (find files "bidding.blade") target) (set! offset (+ offset 3)))
+        (when (< (find files "transit.blade") target) (set! offset (+ offset 9)))
+        (when (< (find files "boarding.blade") target) (set! offset (+ offset 3)))
         (let frame (+ offset (decimal (split (ref edit) 124))))
         (set! edit.data (args (join "  = note: function #" (number frame)) edit.data)))
       (let changed
@@ -790,8 +802,9 @@
     (need (== controls (* 80 12 4)) "five-way loans and linked stock budgets")
     controls)
 
-  (fn six-loans ((report (slice u8)) (owner (slice u8)) (loans (slice u8))) unit
-    (uses linux (read report owner loans))
+  (fn six-loans
+    ((report (slice u8)) (owner (slice u8)) (loans (slice u8)) (shared (slice u8))) unit
+    (uses linux (read report owner loans shared))
     (bounds (stack 32768) (heap 1048576) (steps 1152921504606846976))
 
     (let (mut names) (Cursor loans))
@@ -800,7 +813,12 @@
       (let (mut tail) (Cursor names.data))
       (for j 0 (- 5 i)
         (let pair (args left (next-item (ref tail))))
-        (replayed report owner (join "  requires [proved] (disjoint " (join pair ")"))))
+        (let clause (join "(disjoint " (join pair ")")))
+        (if (same pair shared)
+          (body
+            (need (not (has report clause)) "readers can share a loan"))
+          (body
+            (replayed report owner (join "  requires [proved] " clause)))))
 
       (end-fields tail.data))
 
@@ -828,7 +846,7 @@
       (replayed report "export fn Freight.tag"
         "  ensures [proved] (== result.lot (old batch))")
       (let route "export fn Freight.reroute")
-      (six-loans report route "a b c d e f")
+      (six-loans report route "a b c d e f" "")
       (replayed report route "  bounds [proved] (steps 304)")
       (replayed report "private fn Loading.schedule" "  bounds [proved] (stack 536)")
       (replayed report "private fn Loading.schedule" "  bounds [proved] (heap 24)")
@@ -861,7 +879,7 @@
       (replayed report "export fn Auction.close-of"
         "  ensures [proved] (== result item.close)")
       (let settle "export fn Auction.settle")
-      (six-loans report settle "a b c d e escrow")
+      (six-loans report settle "a b c d e escrow" "")
       (replayed report settle "  bounds [proved] (steps 247)")
       (replayed report "private fn Bidding.submit" "  bounds [proved] (stack 504)")
       (replayed report "private fn Bidding.submit" "  bounds [proved] (heap 19)")
@@ -871,6 +889,41 @@
       (set! controls (+ controls (rejection-pairs s "bidding.cases" files))))
 
     (need (== controls (* 88 12 4)) "auction escrow loans and linked bid budgets")
+    controls)
+
+  (fn boarding-contracts ((s (ref Launch)) (late bool)) u64
+    (uses linux (write s))
+    (bounds (stack 196608) (heap 268435456) (steps 18446744073709551615))
+
+    (let (mut orders) (type (array Cursor 24)))
+    (vault-orders "test/blade/strict_corpus/transit.blade"
+      "test/blade/nonfunc/boarding.blade" orders)
+    (let (mut controls) (type u64 0))
+    (for rank 0 12
+      (let files (at orders (+ rank (select late 12 0)) data))
+      (let report
+        (closure-report s files "Vault Transit Boarding Samples" 14
+          "proved_clauses=44 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=48 unproved_bounds=0"))
+      (replayed report "private fn Transit.stop-index"
+        "  requires [proved] (< index (len values))")
+      (replayed report "private fn Boarding.board-index"
+        "  ensures [proved] (<= result 4)")
+      (replayed report "export fn Transit.trip"
+        "  ensures [proved] (== result.destination (old finish))")
+      (replayed report "export fn Transit.zone-of"
+        "  ensures [proved] (== result item.zone)")
+      (let move "export fn Transit.move")
+      (six-loans report move "a outbound b c inbound d" "outbound inbound")
+      (replayed report move "  bounds [proved] (stack 176)")
+      (replayed report move "  bounds [proved] (steps 235)")
+      (replayed report "private fn Boarding.reserve" "  bounds [proved] (stack 528)")
+      (replayed report "private fn Boarding.reserve" "  bounds [proved] (heap 21)")
+      (replayed report "private fn Boarding.reserve" "  bounds [proved] (steps 634)")
+      (replayed report "export fn Boarding.main" "  bounds [proved] (heap 126)")
+      (replayed report "export fn Boarding.main" "  bounds [proved] (steps 3837)")
+      (set! controls (+ controls (rejection-pairs s "boarding.cases" files))))
+
+    (need (== controls (* 97 12 4)) "shared timetable loans and boarding budgets")
     controls)
 
   (fn ordered-contracts ((s (ref Launch)) (name (slice u8))) u64
@@ -888,6 +941,8 @@
     (when (same name "freight-late") (return (loading-contracts s true)))
     (when (same name "bids-early") (return (bidding-contracts s false)))
     (when (same name "bids-late") (return (bidding-contracts s true)))
+    (when (same name "board-early") (return (boarding-contracts s false)))
+    (when (same name "board-late") (return (boarding-contracts s true)))
     (need (same name "intake") name)
     (return (intake-contracts s)))
 
@@ -1084,6 +1139,7 @@
     (ordered-pair s (ref ordered) "contracts" "bins-early" "bins-late")
     (ordered-pair s (ref ordered) "contracts" "freight-early" "freight-late")
     (ordered-pair s (ref ordered) "contracts" "bids-early" "bids-late")
+    (ordered-pair s (ref ordered) "contracts" "board-early" "board-late")
     (return
       (count-field "contract_negative_controls="
         (+ 19
