@@ -1471,7 +1471,7 @@
     (let i (after-first c access))
     (let shift (tagged c i Tok.Shr))
     (when (and (not shift) (other-tag c i Tok.Div))
-      (return (nonzero (simple-index c i false))))
+      (return (nonzero (simple-operand c i false 0))))
     (when (not (local-immediate c i)) (return false))
     (let count (number c (second-slot i)))
     (when (or (and shift (>= count 32)) (and (not shift) (!= count 2))) (return false))
@@ -1698,7 +1698,7 @@
         (or
           (!= (next c idx) (third-slot idx))
           (not (unmarked c))
-          (is-zero (simple-index c idx false))))
+          (is-zero (simple-operand c idx false 0))))
       (when (>= (expression c idx) 256) (die c idx 27))
       (le24 c.out 0xc18948))
     (when (and (== k 29) (value-name c base))
@@ -1745,7 +1745,7 @@
       (return item))
     (when fresh
       (let _ (unpack c base ty false)))
-    (let fast (or short early (nonzero (simple-index c idx reading))))
+    (let fast (or short early (nonzero (simple-operand c idx reading 0))))
     (when
       (and c.tuned fast
         (not fresh)
@@ -2002,28 +2002,28 @@
     (test-boolean c)
     (return 5))
 
-  (fn simple-index ((c (ref Driver)) (id u64) (reading bool)) u64
+  (fn simple-operand ((c (ref Driver)) (id u64) (reading bool) (alu u64)) u64
     (uses (write c))
-    (bounds (stack 1208) (steps 4398046511104))
+    (bounds (stack 1200) (steps 4398046511104))
 
-    (when (not c.tuned) (return 0))
     (let (mut name) id)
-    (let k (kind c id))
-    (when (== k Tok.Integer)
-      (let val (number c id))
-      (when
-        (and
-          (or reading (is-zero c.saves))
-          (is-zero val)
-          (other-tag c (next c (after-second c c.current)) Tok.Meta))
-        (le16 c.out 0xc931)
-        (return 11))
-      (when (< val 0x100000000)
-        (byte c.out 0xb9)
-        (le32 c.out val)
-        (return 11)))
-    (when (either k 4 5) (set! name (child id)))
-    (when (not (value-name c name)) (return 0))
+    (when (is-zero alu)
+      (when (not c.tuned) (return 0))
+      (when (tagged c id Tok.Integer)
+        (let val (number c id))
+        (when
+          (and
+            (or reading (is-zero c.saves))
+            (is-zero val)
+            (other-tag c (next c (after-second c c.current)) Tok.Meta))
+          (le16 c.out 0xc931)
+          (return 11))
+        (when (< val 0x100000000)
+          (byte c.out 0xb9)
+          (le32 c.out val)
+          (return 11)))
+      (when (either (kind c id) Tok.Add Tok.Sub) (set! name (child id)))
+      (when (not (value-name c name)) (return 0)))
     (let ix (find-slot c name))
     (when (is-zero ix) (return 0))
     (let slot (local-at c ix))
@@ -2031,6 +2031,20 @@
     (let t slot.ty)
     (when (>= t 256) (return 0))
     (let o c.out)
+    (when (nonzero alu)
+      (when (is-zero r)
+        (when (or (== alu 0xaf) (neither t ValueType.U64 ValueType.I64)) (return 0))
+        (byte-pair o 0x48 (+ alu 2))
+        (offset o 5 slot.pos)
+        (return t))
+      (if (== alu 0xaf)
+        (body
+          (byte o (+ 72 (>> r 3)))
+          (le16 o 0xaf0f)
+          (byte o (+ 192 (& r 7))))
+        (body
+          (reg-op o alu 0 r)))
+      (return t))
     (when (is-zero r)
       (when (or (!= name id) (outside t 2 9)) (return 0))
       (load-op o t)
@@ -2042,36 +2056,11 @@
     (when (or (neither t 4 5) (other-tag c (child name) Tok.Integer)) (return 0))
     (let (mut disp) (number c (child name)))
     (when (> disp 127) (return 0))
-    (when (== k 5) (set! disp (- 256 disp)))
+    (when (tagged c id Tok.Sub) (set! disp (- 256 disp)))
     (byte-pair o (+ (select-word (== t 5) 72 64) (>> r 3)) 0x8d)
     (byte o (+ 0x48 (& r 7)))
     (when (== (& r 7) 4) (byte o 0x24))
     (byte o disp)
-    (return t))
-
-  (fn reg-rhs ((c (ref Driver)) (id u64) (k u64) (alu u64)) u64
-    (uses (write c))
-    (bounds (stack 160) (steps 268435456))
-
-    (let ix (find-slot c id))
-    (when (is-zero ix) (return 0))
-    (let slot (local-at c ix))
-    (let r (>> slot.pos 32))
-    (let t slot.ty)
-    (when (>= t 256) (return 0))
-    (let o c.out)
-    (when (is-zero r)
-      (when (or (== k 3) (neither t ValueType.U64 ValueType.I64)) (return 0))
-      (byte-pair o 0x48 (+ alu 2))
-      (offset o 5 slot.pos)
-      (return t))
-    (if (== k 3)
-      (body
-        (byte o (+ 72 (>> r 3)))
-        (le16 o 0xaf0f)
-        (byte o (+ 192 (& r 7))))
-      (body
-        (reg-op o alu 0 r)))
     (return t))
 
   (fn reversible ((c (ref Driver)) (k u64) (a u64) (b u64)) bool
@@ -2733,14 +2722,14 @@
           (when (>= r 8) (byte o 0x44))
           (byte-pair o alu (+ 192 (* 8 (& r 7))))
           (return t)))
-      (set! rhs (reg-rhs c b k alu))
+      (set! rhs (simple-operand c b false (select-word (== k Tok.Mul) 0xaf alu)))
       (set! immediate (nonzero rhs)))
     (when (not immediate)
       (if (and c.tuned (tagged c b Tok.Integer))
         (body
           (reg-literal o 1 (number c b)))
         (body
-          (set! rhs (simple-index c b false))
+          (set! rhs (simple-operand c b false 0))
           (when (and c.tuned (is-zero rhs) (== (next c b) (third-slot b)))
             (set! rhs
               (narrow-rhs c b
