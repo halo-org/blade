@@ -1238,3 +1238,35 @@ Independent Python references enumerate each line and neighborhood,
 scan the original blocks at each scale, compare complete paths on ties
 and transpose the reversed rows. Both hashlib and libsodium check the
 digests. Running the benchmarks does not require these tools.
+
+## Undirected graph measurements
+
+Each row builds 64 simple graphs and folds the SHA-512 digest of each
+result into the checksum. The last two numbers in a label give the
+vertex count and the edge threshold. Both range from 1 to 16. An edge
+joins two different vertices when their sample modulo 16 is below the
+threshold. A threshold of 16 gives a complete graph.
+
+- `ywalk_colors` assigns the first available color to the vertex with
+  the most distinct colors among its neighbors. Ties favor the higher
+  degree, then the lower vertex number. The result stores the palette
+  size and the color of each vertex.
+- `ywalk_cores` removes a vertex of minimum remaining degree at each
+  step. The highest such degree so far gives that vertex's core number.
+  A second pass checks that a vertex with core number `k` has at least
+  `k` neighbors with core number `k` or higher.
+- `ywalk_cuts` counts components and disconnected pairs of vertices
+  using reachability masks. It records both counts for the whole graph
+  and for each possible single-vertex deletion.
+- `ywalk_quads` counts cycles of length four. Each pair of common
+  neighbors gives one cycle through two opposite vertices. Chords are
+  allowed. The result stores the total and the count through each vertex
+  as little-endian 16-bit integers.
+- `ywalk_triads` records each vertex's degree and splits its unordered
+  pairs of neighbors into adjacent and nonadjacent pairs. The adjacent
+  pairs count triangles through the vertex.
+
+Independent Python references track sets of colors, prune vertices at
+successive degree thresholds, merge components and enumerate cycles
+and pairs. Both hashlib and libsodium check the result digests. Neither
+is needed to run the benchmarks.
