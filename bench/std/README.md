@@ -1920,3 +1920,38 @@ try all switch masks, count paths backwards and enumerate multiples of
 five. They also check all 1,024 length-five sequences over zero, three,
 five and six. Python and libsodium check the digests and are not needed
 to run the benchmarks.
+
+## Stack operations on digit streams
+
+The `zxtape-<operation>-<n>-<salt>` rows use the same 64 input sequences
+and digest convention as the finite-state benchmarks. Each result field
+occupies one byte. Positions start at zero.
+
+- `zxtape_crush` removes three equal digits whenever a new digit completes
+  a triple at the top of the stack. It records the depth after each
+  arrival followed by the surviving digits from bottom to top.
+- `zxtape_ramps` finds the widest ramp for each required rise from zero
+  through seven. A ramp starts and ends at positions in order, possibly
+  the same position. Its rise is the last digit minus the first and its
+  width is the difference in positions. A reverse scan matches each new
+  prefix minimum with its farthest qualifying end. The result gives the
+  earliest start among the widest ramps and the width, or `n` and zero
+  if no ramp qualifies.
+- `zxtape_skyline` reads the digits as heights of unit-width columns. For
+  each prefix it records the fewest nonoverlapping rectangles that tile
+  the skyline. A drop retires all taller active levels. A new positive
+  level needs another rectangle only if it is not already active.
+- `zxtape_successors` scans twice around a circle. Each digit resolves
+  pending smaller digits on the stack. The result gives the forward
+  distance from each position to the first strictly larger digit, or
+  zero if there is none.
+- `zxtape_train` routes digits through a single last-in, first-out siding.
+  Each move either pushes the next input or sends the top digit to the
+  output. Comparing the top with the minimum unread digit gives the
+  lexicographically smallest possible output.
+
+Independent Python references erase triples, examine every ramp, check
+whether each height can continue from an earlier column, search from
+every position on the circle and explore both siding moves. They cover
+the same exhaustive five-digit inputs and digest checks as the
+finite-state benchmarks.
