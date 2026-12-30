@@ -1387,6 +1387,65 @@
     (reject-words s r 168 "df013037 c80130b7 c8013437 c801303f")
     (return unit))
 
+  (fn vector-streams ((s (ref Launch)) (r (ref Score))) unit
+    (uses linux (write s r))
+    (bounds (stack 229376) (heap 268435456) (steps 18446744073709551615))
+
+    (let values (wire "1 2 3 4 5 6 7 8"))
+    (let input (join (wire "64 2 112 32 112 32") values))
+    (guest s
+      "(module Streams (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (while (!= n 0) (decreases n) (store-v128 out 0 (load-v128 p 0)) (set! p (+ p 16)) (set! out (+ out 16)) (set! n (- n 1))) (return out)))\n"
+      count-mode)
+    (let image (load (path s arm-image)))
+    (need (same (window image 136 4) (hex-bytes "e941298b")) "ADD x9, x15, w9, UXTW")
+    (need (same (window image 144 4) (hex-bytes "2105c13c")) "LDR q1, [x9], #16")
+    (output s input (join (wire "144") values))
+    (require s (same s.errors "18") "two post-indexed loads")
+    (output s (join (wire "64 2 80 32 80 32") values) (wire "112 1 2 3 4 1 2 3 4"))
+    (output s (wire "1073741824 0 140 0 0 0") (wire "140"))
+    (trap s r 65 (wire "1073741824 1 140 0 0 0"))
+    (reject-words s r 144
+      "2805c13c 3005c13c 3f05c13c e107c13c e104c13c 0104c13c 8105c13c 2105c03c")
+    (reject-words s r 144
+      "2185c03c 2105c23c 2105df3c 210dc13c 2101c13c 2105813c 2105413c 2105013c")
+    (guest s
+      "(module Live (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (while (!= n 0) (decreases n) (store-v128 out 0 (load-v128 p 0)) (set! p (+ p 16)) (set! out (+ out 16)) (set! n (- n 1))) (return p)))\n"
+      count-mode)
+    (output s input (join (wire "96") values))
+    (require s (same s.errors "19") "live-out retains the byte offset")
+    (guest s
+      "(module Stride (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (while (!= n 0) (decreases n) (store-v128 out 0 (load-v128 p 0)) (set! p (+ p 8)) (set! out (+ out 16)) (set! n (- n 1))) (return out)))\n"
+      count-mode)
+    (output s input (wire "144 1 2 3 4 3 4 5 6"))
+    (guest s
+      "(module Predicated (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (while (!= n 0) (decreases n) (store-v128 out 0 (load-v128 p 0)) (when (== n 1) (set! p (+ p 16))) (set! out (+ out 16)) (set! n (- n 1))) (return out)))\n"
+      count-mode)
+    (return (output s input (wire "144 1 2 3 4 1 2 3 4"))))
+
+  (fn local-fusions ((s (ref Launch)) (r (ref Score))) unit
+    (uses linux (write s r))
+    (bounds (stack 229376) (heap 268435456) (steps 18446744073709551615))
+
+    (guest s
+      "(module ScaledRight (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (when (< p n) (set! p out)) (return (+ (* p n) out))))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 140 8) (hex-bytes "08218a1a0029091b"))
+      "conditional local copy followed by MADD with a local addend")
+    (output s (wire "5 9 11 0 0 0") (wire "110"))
+    (output s (wire "71 52 19 0 0 0") (wire "3711"))
+    (require s (same s.errors "8") "branchless copy and fused multiply-add")
+    (reject-words s r 140 "08218a9a 08298a1a")
+    (reject-words s r 144 "0029099b 0029291b e02b091b 1f29091b 00291f1b")
+    (guest s
+      "(module Constants (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (let d (inc p)) (store32 out 0 (/ d 7)) (store32 out 4 (% n 7)) (store32 out 8 (load32 out 65536)) (return (+ (% d 7) (/ n 7)))) (fn inc ((x u32)) u32 (uses) (bounds (stack 64) (heap 0) (steps 1024)) (+ x 1)))\n"
+      count-mode)
+    (output s (wire "71 52 19 0 19 12") (wire "9 10 3 0"))
+    (return
+      (require s
+        (same s.errors "30")
+        "reuse the divisor until a wide memory offset clobbers it")))
+
   (fn simulator ((s (ref Launch)) (r (ref Score))) unit
     (uses linux (write s r))
     (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
@@ -1413,6 +1472,8 @@
     (byte-streams s)
     (tag-streams s r)
     (wide-copies s r)
+    (vector-streams s r)
+    (local-fusions s r)
     (fused-ops s r)
     (scratch-frontier s)
     (split-predicates s r)
@@ -1733,7 +1794,7 @@
     (simulator s (ref rejected))
     (filters s (ref rejected))
     (checked s (ref rejected))
-    (need (== rejected.checks 405) "ARM64 negative controls")
+    (need (== rejected.checks 429) "ARM64 negative controls")
     (metric "arm64_checksums=" (workloads s))
     (metric " arm64_rejections=" rejected.checks)
     (let _ (write 1 "\n"))
