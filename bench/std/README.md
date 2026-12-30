@@ -1365,3 +1365,36 @@ Independent Python references solve smaller edit problems recursively,
 search for byte slices, count symbols in suffixes, rotate the second
 word and sum over possible last indices. Both hashlib and libsodium
 check the result digests. Neither is needed to run the benchmarks.
+
+## Tree paths and branching
+
+Each row builds and processes 64 rooted trees. The last two numbers in
+its label give the vertex count from 1 to 32 and the span from 1 to 16.
+Vertex zero is the root. Every parent has a lower number than its
+children, so a reverse scan visits children before their parents.
+Samples include paths, stars and trees with a fixed branching factor
+equal to the span. In other samples each parent comes from the previous
+span of vertices, or all earlier vertices if there are fewer. Each
+operation folds the SHA-512 digest of its result into the checksum.
+
+- `yyard_ancestors` pairs each vertex with a query vertex. Five rows of
+  ancestor links allow jumps of 1, 2, 4, 8 and 16 edges. Each answer
+  gives the lowest common ancestor and the distance between the pair.
+- `yyard_branches` assigns order one to leaves. Each parent takes the
+  highest child order, adding one if two or more children share it.
+- `yyard_centers` finds a centroid of every subtree. It descends into
+  a child containing more than half the original subtree until none
+  qualifies. If there are two centroids, this picks the one closer to
+  the subtree root.
+- `yyard_distances` writes the sum of distances from each vertex as a
+  little-endian 16-bit integer. Moving the root to a child shortens the
+  distance to each vertex in that child's subtree by one and lengthens
+  every other distance by one.
+- `yyard_extremes` records the greatest distance from each vertex. The
+  two longest downward paths through distinct children let each child
+  use the best path that does not pass through itself.
+
+Independent Python references compare paths to the root, sort child
+orders, count components after removing each candidate centroid and
+run breadth-first searches. Both hashlib and libsodium check the result
+digests. Neither is needed to run the benchmarks.
