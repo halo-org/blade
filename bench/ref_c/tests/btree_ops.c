@@ -991,6 +991,33 @@ static void paired_edges(unsigned n, int reverse) {
     finish_trace();
 }
 
+/* Exchange keys on opposite sides of the unsigned midpoint, moving
+   alternately from the inner and outer edges. Repeat each removal. */
+static void cross_sign(unsigned n, int reverse) {
+    words = used = 0;
+    root = alloc_node();
+    const uint32_t middle = UINT32_C(1) << 31;
+    for (unsigned i = 0; i < n; ++i)
+        command(add, reverse ? middle + i : middle - i - 1, 0);
+    for (unsigned j = 0; j < n; ++j) {
+        unsigned i = j % 2 ? n - 1 - j / 2 : j / 2;
+        uint32_t from = reverse ? middle + i : middle - i - 1;
+        uint32_t to = ~from;
+        command(add, to, 0);
+        command(drop, from, from);
+        command(drop, from, 0);
+        command(add, to, to);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT32_MAX, 1, &height) == n, "exchanged half");
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t key = reverse ? middle - i - 1 : middle + i;
+        command(probe, ~key, 0);
+        command(drop, key, key);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -1151,6 +1178,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         paired_edges(domains[i], 0);
         paired_edges(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        cross_sign(domains[i], 0);
+        cross_sign(domains[i], 1);
     }
     finish_cases();
 }

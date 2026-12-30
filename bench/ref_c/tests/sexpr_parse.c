@@ -924,5 +924,29 @@ int main(int argc, char **argv) {
                   !ast[last].next && ast[last].end == p->end - 1, "empty tail link");
         }
     }
+    /* Stop an atom on whitespace or a comment that hides a close.
+       On the return path the same punctuation belongs to a string,
+       immediately followed by a new atom with no intervening space. */
+    for (unsigned trial = 0; trial < 16; ++trial) {
+        unsigned n = 9 + trial / 2;
+        size_t start = size - 12 * n;
+        memset(source + size - 1024, ' ', 1024);
+        for (unsigned i = 0; i < n; ++i) {
+            memcpy(source + start + 6 * i, trial % 2 ? "(mm;)\n" : "(m ;)\n", 6);
+            memcpy(source + size - 6 * (i + 1), "\";)\"z)", 6);
+        }
+        exercise(1024);
+        check(used == 4 * n, "quoted sibling count");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned id = 2 * i + 1, last = used - 2 * i;
+            node *p = ast + id;
+            check(p->start == start + 6 * i && p->end == size - 6 * i &&
+                  p->first == id + 1 && p->next == (i ? last + 1 : 0), "comment list");
+            check(p[1].end == p->start + 2 + trial % 2 && p[1].next == id + 2,
+                  "comment head span");
+            check(ast[last - 1].start == p->end - 6 && ast[last - 1].next == last &&
+                  ast[last].start == p->end - 2 && !ast[last].next, "quoted tail span");
+        }
+    }
     finish_cases();
 }

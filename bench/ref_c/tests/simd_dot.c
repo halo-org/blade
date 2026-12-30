@@ -542,5 +542,15 @@ int main(int argc, char **argv) {
             exercise(sign * (i ? 0x1p-19f : 0x1p-21f));
         }
     }
+    /* Multiplying by 9/8 puts both products halfway between floats.
+       After removing 4.5 the increments round to four and fourteen ulps. */
+    b[7] = 1.125f;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int odd = 0; odd < 2; ++odd) {
+            a[7] = sign * (4.0f + 8 * odd * 0x1p-21f + 0x1p-19f);
+            a[count - lanes + 8] = -sign * 4.5f;
+            exercise(sign * (odd ? 0x1.cp-18f : 0x1p-19f));
+        }
+    }
     finish_cases();
 }

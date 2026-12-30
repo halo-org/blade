@@ -655,5 +655,21 @@ int main(int argc, char **argv) {
         }
         compare_window(8, 33, 49);
     }
+    /* Mirror eleven ternary choices around the sign bit. Each pair
+       either adds two equal pivots or straddles them by whole high words. */
+    for (unsigned word = 0; word < 177147; ++word) {
+        for (unsigned i = 0; i < 9; ++i) data[i] = UINT64_MAX - i;
+        for (unsigned i = 32; i < 39; ++i) data[i] = i;
+        unsigned digits = word;
+        data[20] = split;
+        for (unsigned j = 0; j < 11; ++j) {
+            unsigned turn = digits % 3;
+            uint64_t step = (uint64_t)(1 + j) << 32;
+            data[9 + j] = split - step + step * turn;
+            data[31 - j] = split + step - step * turn;
+            digits /= 3;
+        }
+        compare_window(9, 23, 39);
+    }
     finish_cases();
 }

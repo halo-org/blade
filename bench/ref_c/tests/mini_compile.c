@@ -833,6 +833,26 @@ static void restore_factor(uint32_t x, uint32_t y) {
     returns((factor - factor * y) * factor, lines / 8);
 }
 
+/* Keep a wrapped difference live across the XOR that supplies its
+   multiplier. The product feeds both an arithmetic and a bitwise use. */
+static void difference_product(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 8; ++i) {
+        unsigned a = 1 + i % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nsub r%u r0\nxor r0 r%u\n"
+                         "mul r%u r0\nadd r0 r%u\nxor r0 r%u\nret\n",
+                         x, a, y, a, a, a, a, a);
+        check(n > 0 && (size_t)n < sizeof source - pos, "difference product overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + 4 * 3 + 4 + 1;
+    }
+    exercise(want);
+    uint64_t difference = (uint64_t)y - x;
+    uint64_t mixed = x ^ difference, product = mixed * difference;
+    returns((mixed + product) ^ product, lines / 8);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -1041,5 +1061,9 @@ int main(int argc, char **argv) {
     restore_factor(65535, 65536);
     restore_factor(UINT32_C(1) << 31, INT32_MAX);
     restore_factor(0, UINT32_MAX);
+    difference_product(1, 0);
+    difference_product(UINT32_MAX, INT32_MAX);
+    difference_product(UINT32_C(1) << 31, UINT32_MAX);
+    difference_product(65537, 65535);
     finish_cases();
 }

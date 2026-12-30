@@ -431,5 +431,15 @@ int main(int argc, char **argv) {
     }
     for (unsigned offset = 0; offset < 64; ++offset)
         for (unsigned n = 2560; n < 2688; ++n) message(input + offset, n);
+    /* Slice little-endian counters with alternating text and binary
+       tags at each byte alignment and two full blocks of end positions. */
+    for (unsigned i = 0; i < 720; ++i) {
+        input[4 * i] = (uint8_t)i;
+        input[4 * i + 1] = (uint8_t)(i >> 8);
+        input[4 * i + 2] = i % 2 ? ':' : 0xff;
+        input[4 * i + 3] = i % 2 ? '\n' : 0;
+    }
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned n = 2688; n < 2816; ++n) message(input + offset, n);
     finish_cases();
 }

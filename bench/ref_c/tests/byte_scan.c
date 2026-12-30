@@ -805,5 +805,28 @@ int main(int argc, char **argv) {
         feed(range, sizeof range);
         verify(align + edges + w * 64 + range[0], 35);
     }
+    /* Compare every class mask with its circular transitions, mirrored
+       across a quote. A change sets the high bit of the matching byte. */
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + edges + w * 64 + (w >> 8) % 16;
+        p[0] = '[';
+        p[17] = '"';
+        p[34] = 0;
+        p[35] = ']';
+        unsigned previous = w >> 15;
+        for (unsigned j = 0; j < 16; ++j) {
+            unsigned bit = w >> j & 1;
+            p[1 + j] = bit ? hits[j] : misses[j];
+            p[33 - j] = hits[j] | ((bit ^ previous) << 7);
+            previous = bit;
+        }
+    }
+    memset(flags, 0xff, sizeof flags);
+    run();
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {(w >> 8) % 16, 34};
+        feed(range, sizeof range);
+        verify(align + edges + w * 64 + range[0], 36);
+    }
     finish_cases();
 }
