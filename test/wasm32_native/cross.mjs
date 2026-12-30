@@ -2537,6 +2537,40 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     console.log(JSON.stringify({bias_pair_returns: ready - beforeBiasPairs,
         bias_pair_wraps: biasWraps, bias_pair_priority: biasPriority}));
 
+    // v % d cannot reach UINT32_MAX, so the successor quotient is
+    // zero. Only the arithmetic on the dividend can disappear: the
+    // source load, remainder trap and destination load stay in order.
+    const beforeNumerators = ready;
+    let zeroDivisors = 0, numeratorPriority = 0;
+    for (const [name, op] of [['add', '+'], ['sub', '-'], ['xor', '^'], ['mul', '*']]) {
+        for (const k of [1, 7, 31, 63]) for (const shift of [0, 1]) {
+            const divisor = shift ? '(- n 1)' : 'n';
+            const label = 'dead-numerator-' + name + '-' + k + '-' + shift;
+            const {run, heap} = exerciseTail(label, shift ? 70 : 67,
+                `(let v (% (${op} (at src 0) ${k}) ${divisor}))
+    (let ignored (at dst 1))
+    (return (/ v (+ v 1)))`, (word, n) => {
+                    if (n !== shift) return 0;
+                    ++zeroDivisors;
+                    return null;
+                });
+            for (const word of edges) {
+                wire(word).copy(heap, 7);
+                const snapshot = Buffer.from(heap);
+                const bad = heap.length - 3;
+                assert.throws(() => run(bad, shift, bad), /out of bounds/);
+                assert.throws(() => run(7, shift, bad), /remainder by zero/);
+                assert.throws(() => run(7, shift + 1, bad), /out of bounds/);
+                assert.equal(run(7, shift + 1, heap.length - 8), 0);
+                assert.deepEqual(heap, snapshot);
+                ++numeratorPriority;
+            }
+        }
+    }
+    assert.deepEqual([ready - beforeNumerators, zeroDivisors, numeratorPriority], [6144, 2048, 256]);
+    console.log(JSON.stringify({numerator_returns: ready - beforeNumerators,
+        numerator_traps: zeroDivisors, numerator_priority: numeratorPriority}));
+
     // A signed LEB grows at 2^6, 2^13, 2^20 and 2^27. Only at the
     // boundary is the preceding integer a mask for this remainder.
     const beforeMasks = ready;
