@@ -1431,3 +1431,40 @@ compare selections of children and grandchildren, solve matching by
 subtree, remove leaves from neighbor sets and compare nested tuples.
 Both hashlib and libsodium check the result digests. Neither is needed
 to run the benchmarks.
+
+## Integer point sets and paths
+
+Each `yzone-<operation>-<n>-<span>` row times 64 samples of 1 to 32
+points. Each coordinate ranges from zero through `span - 1`, with a
+maximum span of 16. The samples include row-major grids, diagonals,
+repeated corners and scattered points. Equal points retain separate
+indices unless noted. A point fits in one byte, with x in the high
+four bits and y in the low four. Each sample hashes its result bytes
+in input order with SHA-512. The row checksum starts at one, XORs in
+each digest byte in turn and multiplies by 1099511628211 modulo 2^64
+after each XOR.
+
+- `yzone_boxes` combines prefix and suffix extrema to find the bounding
+  box left after deleting each point. It records the lower left and
+  upper right corners, both zero for an empty box.
+- `yzone_chains` sorts by coordinates and finds the longest chain ending
+  at each point with both coordinates strictly increasing. It records
+  the length and the lowest original index of an optimal predecessor,
+  or `n` if there is none.
+- `yzone_corners` tabulates squared distances. For each vertex it counts
+  unordered pairs of other indices forming a right angle there, using
+  the Pythagorean identity and excluding zero-length legs. Counts are
+  little-endian 16-bit integers.
+- `yzone_crossings` joins consecutive points and closes the path. Each
+  edge counts proper crossings with other edges. Its endpoints must be
+  on opposite sides of the other edge's line and vice versa. A turn is
+  coded as zero for collinear points, one for left and two for right,
+  so a pair sums to three only for opposite sides.
+- `yzone_diameters` finds the farthest Manhattan distance from each
+  point using the extrema of x + y and x - y. Adding the span to each
+  difference keeps both projections unsigned without changing distances.
+
+Independent Python references rebuild boxes after each deletion, search
+chains recursively, use dot products for angles, solve for intersection
+parameters and scan all pairs for Manhattan distances. Both hashlib
+and libsodium check the digests. Neither is needed to run the benchmarks.
