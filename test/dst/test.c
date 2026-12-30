@@ -2729,6 +2729,39 @@ static bool batch_epoch(Journal *j, unsigned epoch, const unsigned *submit,
     return j->ack <= j->end;
 }
 
+typedef struct {
+    unsigned disk[3], mode[3], saved[3], heard[3];
+} Snapshots;
+
+/* Launch three different prefixes. Modes 0 and 1 complete the first
+   I/O, but only 0 delivers its reply. Modes 2 and 3 need a retry,
+   with the reply dropped for 2 and delivered for 3. */
+static Snapshots first_snapshots(Journal *j, unsigned epoch, const unsigned *submit,
+                                 const unsigned *finish, unsigned modes)
+{
+    Snapshots b = {0};
+    unsigned base = j->end, tag = (epoch+1) << 24;
+    for (unsigned k = 0; k < 3; ++k) {
+        b.disk[k] = SYNC_A + submit[(k+epoch)%3];
+        b.mode[k] = ((modes >> (2*k)) + epoch) % 4;
+        j->tail[++j->end] = tag+k+1;
+        record(j, WRITER, 1, 0, tag+k+1, APPEND);
+        j->ack = base;
+        record(j, b.disk[k], 1, 0, 0, SYNC_START);
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = finish[(i+epoch)%3];
+        bool lost = b.mode[k] == 1, failed = b.mode[k] >= 2;
+        if (!failed) b.saved[k] = k+1;
+        if (!lost && !failed) b.heard[k] = k+1;
+        j->durable = base + votes(b.saved);
+        j->ack = base + votes(b.heard);
+        record(j, b.disk[k], 1, failed ? IO_ERROR : lost ? DROP : 0, 0,
+               failed ? IO_FAILED : lost ? DROPPED : SYNCED);
+    }
+    return b;
+}
+
 /* Race the fourth write against a lost reply. An up-to-date replica
    can replay its reply without I/O, even on a failing disk. A laggard
    must submit another snapshot instead. After write five, fail these
@@ -2739,44 +2772,27 @@ static bool reply_epoch(Journal *j, unsigned epoch, const unsigned *submit,
                         unsigned drops, unsigned modes, unsigned race, bool bug)
 {
     unsigned base = j->end, tag = (epoch+1) << 24;
-    unsigned disk[3], mode[3], saved[3] = {0}, heard[3] = {0}, refresh[3] = {0};
-    for (unsigned k = 0; k < 3; ++k) {
-        disk[k] = SYNC_A + submit[(k+epoch)%3];
-        mode[k] = ((modes >> (2*k)) + epoch) % 4;
-        j->tail[++j->end] = tag+k+1;
-        record(j, WRITER, 1, 0, tag+k+1, APPEND);
-        j->ack = base;
-        record(j, disk[k], 1, 0, 0, SYNC_START);
-    }
-    for (unsigned i = 0; i < 3; ++i) {
-        unsigned k = finish[(i+epoch)%3];
-        bool lost = mode[k] == 1, failed = mode[k] >= 2;
-        if (!failed) saved[k] = k+1;
-        if (!lost && !failed) heard[k] = k+1;
-        j->durable = base + votes(saved);
-        j->ack = base + votes(heard);
-        record(j, disk[k], 1, failed ? IO_ERROR : lost ? DROP : 0, 0,
-               failed ? IO_FAILED : lost ? DROPPED : SYNCED);
-    }
+    Snapshots b = first_snapshots(j, epoch, submit, finish, modes);
+    unsigned refresh[3] = {0};
     for (unsigned i = 0; i < 3; ++i) {
         unsigned k = repair[(i+epoch)%3], current = j->end-base;
-        unsigned fault = mode[k] < 2 ? IO_ERROR : mode[k] == 2 ? DROP : 0;
+        unsigned fault = b.mode[k] < 2 ? IO_ERROR : b.mode[k] == 2 ? DROP : 0;
         enum Outcome result;
-        if (!saved[k]) {
-            saved[k] = k+1;
-            if (!fault) heard[k] = bug ? current : saved[k];
+        if (!b.saved[k]) {
+            b.saved[k] = k+1;
+            if (!fault) b.heard[k] = bug ? current : b.saved[k];
             result = fault ? DROPPED : SYNCED;
-        } else if (saved[k] < current) {
+        } else if (b.saved[k] < current) {
             refresh[k] = current;
             result = SYNC_START;
-        } else if (heard[k]) result = IDLE;
+        } else if (b.heard[k]) result = IDLE;
         else {
-            heard[k] = saved[k];
+            b.heard[k] = b.saved[k];
             result = SYNCED;
         }
-        j->durable = base + votes(saved);
-        j->ack = base + votes(heard);
-        record(j, disk[k], 2, fault, 0, result);
+        j->durable = base + votes(b.saved);
+        j->ack = base + votes(b.heard);
+        record(j, b.disk[k], 2, fault, 0, result);
         if (i == race) {
             j->tail[++j->end] = tag+4;
             record(j, WRITER, 1, 0, tag+4, APPEND);
@@ -2786,18 +2802,18 @@ static bool reply_epoch(Journal *j, unsigned epoch, const unsigned *submit,
     record(j, WRITER, 1, 0, tag+5, APPEND);
     for (unsigned i = 0; i < 3; ++i) {
         unsigned k = finish[(i+epoch)%3];
-        record(j, disk[k], 1, IO_ERROR|DROP, 0, refresh[k] ? IO_FAILED : SYNC_START);
+        record(j, b.disk[k], 1, IO_ERROR|DROP, 0, refresh[k] ? IO_FAILED : SYNC_START);
     }
     for (unsigned i = 0; i < 3; ++i) {
         unsigned k = finish[(2-i+epoch)%3];
         bool blocked = !i && refresh[k], lost = drops & (1u << k);
         if (!blocked) {
-            saved[k] = refresh[k] ? refresh[k] : 5;
-            if (!lost) heard[k] = bug ? 5 : saved[k];
+            b.saved[k] = refresh[k] ? refresh[k] : 5;
+            if (!lost) b.heard[k] = bug ? 5 : b.saved[k];
         }
-        j->durable = base + votes(saved);
-        j->ack = base + votes(heard);
-        record(j, disk[k], 1, lost ? DROP : 0, 0, blocked ? BACKOFF : lost ? DROPPED : SYNCED);
+        j->durable = base + votes(b.saved);
+        j->ack = base + votes(b.heard);
+        record(j, b.disk[k], 1, lost ? DROP : 0, 0, blocked ? BACKOFF : lost ? DROPPED : SYNCED);
     }
     j->end = j->durable;
     record(j, REBOOT, 1, 0, 0, RECOVER);
@@ -2858,6 +2874,58 @@ static bool reboot_epoch(Journal *j, unsigned epoch, const unsigned *submit,
             record(j, disk[order[2]], 1, IO_ERROR|DROP, 0, IDLE);
         }
     }
+    return j->ack <= j->end;
+}
+
+/* Give each replica two consecutive turns. A successful first write
+   lets it submit a refresh and fail that refresh. A failed first write
+   spends the same turns retrying and submitting instead. Race another
+   append between the turns: only the second path can snapshot it. */
+static bool paired_turns(Journal *j, unsigned epoch, const unsigned *submit,
+                         const unsigned *finish, const unsigned *repair,
+                         unsigned drops, unsigned modes, unsigned race, bool bug)
+{
+    unsigned base = j->end, tag = (epoch+1) << 24, cutoff[3];
+    Snapshots b = first_snapshots(j, epoch, submit, finish, modes);
+    j->tail[++j->end] = tag+4;
+    record(j, WRITER, 1, 0, tag+4, APPEND);
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = repair[(i+epoch)%3];
+        if (b.mode[k] < 2) {
+            cutoff[k] = j->end-base;
+            record(j, b.disk[k], 1, 0, 0, SYNC_START);
+        } else {
+            bool lost = b.mode[k] == 2;
+            b.saved[k] = k+1;
+            if (!lost) b.heard[k] = bug ? j->end-base : k+1;
+            j->durable = base + votes(b.saved);
+            j->ack = base + votes(b.heard);
+            record(j, b.disk[k], 1, lost ? DROP : 0, 0, lost ? DROPPED : SYNCED);
+        }
+        if (i == race) {
+            j->tail[++j->end] = tag+5;
+            record(j, WRITER, 1, 0, tag+5, APPEND);
+        }
+        if (b.mode[k] < 2) record(j, b.disk[k], 1, IO_ERROR, 0, IO_FAILED);
+        else {
+            cutoff[k] = j->end-base;
+            record(j, b.disk[k], 1, 0, 0, SYNC_START);
+        }
+    }
+    /* Reverse the visits. Only the last failed refresh is still in backoff. */
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned k = repair[(2-i+epoch)%3];
+        bool blocked = !i && b.mode[k] < 2, lost = drops & (1u << k);
+        if (!blocked) {
+            b.saved[k] = cutoff[k];
+            if (!lost) b.heard[k] = bug && b.mode[k] < 2 ? 5 : cutoff[k];
+        }
+        j->durable = base + votes(b.saved);
+        j->ack = base + votes(b.heard);
+        record(j, b.disk[k], 1, lost ? DROP : 0, 0, blocked ? BACKOFF : lost ? DROPPED : SYNCED);
+    }
+    j->end = j->durable;
+    record(j, REBOOT, 1, 0, 0, RECOVER);
     return j->ack <= j->end;
 }
 
@@ -2939,6 +3007,14 @@ static void reboot_retries(void)
     rotations(reboot_epoch, stops, "reboot_retries", 100741536);
     CHECK(stops[0] == 504756 && stops[1] == 202752);
     CHECK(stops[2] == 105696 && stops[3] == 71532);
+}
+
+static void paired_refreshes(void)
+{
+    unsigned stops[4] = {0};
+    rotations(paired_turns, stops, "paired_refreshes", 104600160);
+    CHECK(stops[0] == 588168 && stops[1] == 117504);
+    CHECK(stops[2] == 92448 && stops[3] == 86616);
 }
 
 /* Certificates and cache outcomes after source reads 0 and 2. */
@@ -3208,6 +3284,7 @@ int main(void)
     TEST(batch_retries());
     TEST(reply_retries());
     TEST(reboot_retries());
+    TEST(paired_refreshes());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
