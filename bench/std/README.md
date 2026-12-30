@@ -2197,3 +2197,48 @@ assigned partners. Input coverage and digest checks match the vehicle
 benchmarks. Both families also cover every sequence of three or five
 digits and all 4,096 sequences of twelve digits drawn from zero and
 seven.
+
+## Mirrors, clocks and motion
+
+Each `zyrig-<operation>-<n>-<salt>` row uses the vehicle benchmarks'
+64 sequences of three-bit digits and SHA-512 checksum scheme. Positions
+start at zero. Result fields take one byte unless noted otherwise.
+
+- `zyrig_beams` places three mirrors in each column. Read the digit
+  from its low bit at the top: one means `/`, zero means `\`. A ray
+  enters each column from above. Each result gives its exit side
+  (east, south, west or north as 0 through 3), row or column along
+  that side and number of cells visited. Reflection is reversible, so
+  a ray from outside cannot revisit a cell in the same direction.
+  The three rows and four directions bound the visit count by `12n`.
+- `zyrig_clocks` flashes clock `i` whenever `time + i` is divisible by
+  its digit plus two. For each prefix the result gives the first
+  nonnegative time all clocks flash together and the gap between such
+  times, both little-endian 16-bit integers. If they never coincide,
+  the pair is 65,535 and zero. Each new period is at most nine, so
+  nine successive times on the old schedule cover all possible phases.
+- `zyrig_impacts` sends equally spaced particles at the same speed
+  right for digits below four and left otherwise. Strength starts at
+  one plus the low two bits. On collision the stronger loses one and
+  the weaker disappears. Ties destroy both. A stack holds rightward
+  particles until they meet a leftward one. The result lists final
+  strengths in input order, with zero for missing particles.
+- `zyrig_jumps` starts at rest one place before the first pad. Before
+  each forward jump, speed may change by at most one. It must stay
+  positive and gives the jump length. Each landing pad limits speed
+  to one plus its digit modulo four. A table indexed by pad and speed
+  tracks shortest paths. Each pad records the fewest jumps to reach it
+  and the number of shortest paths as a little-endian 16-bit count.
+- `zyrig_piles` starts each pile with its digit in grains. A toppling
+  sends one grain to each neighbor, losing grains beyond the ends.
+  Left-to-right sweeps topple each pile as many times as it can afford.
+  Giving each grain at `i` weight `(i + 1) * (n - i)` makes the total
+  fall by two per toppling. It starts at most at 2,548, so 1,274 sweeps
+  suffice. Each pile records its final height and its little-endian
+  16-bit toppling count.
+
+Independent Python checks trace direction vectors, intersect flash times
+across 2,520 ticks, resolve the earliest collisions, enumerate jump paths
+and topple the tallest pile once at a time. They compare result lengths,
+bytes and SHA-512 digests with the same input coverage as the ranking
+benchmarks. Digest checks use Python and libsodium.
