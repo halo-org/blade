@@ -206,6 +206,12 @@ void bench_tileways(void);
 void bench_wildhits(void);
 void bench_stockfees(void);
 void bench_onebreak(void);
+void bench_turnruns(void);
+void bench_triswap(void);
+void bench_burstlast(void);
+void bench_cutnodes(void);
+void bench_freshspan(void);
+void bench_shortjobs(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,

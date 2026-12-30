@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 2,833 workloads in both Blade Dev and Release,
+The first command checks 2,929 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -229,6 +229,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [wildhits](wildhits.blade) | Overlapping matches of patterns with single-symbol wildcards |
 | [stockfees](stockfees.blade) | Best realized profit after each price with a fee per sale |
 | [onebreak](onebreak.blade) | Fewest bit flips to put zeros before ones and the number of optimal splits |
+| [turnruns](turnruns.blade) | Longest subsequence with alternating strict rises and falls in each prefix |
+| [triswap](triswap.blade) | Fewest swaps of arbitrary positions needed to sort three colors |
+| [burstlast](burstlast.blade) | Maximum score for removing a sequence and all optimal last positions |
+| [cutnodes](cutnodes.blade) | Vertices whose removal increases the number of connected components |
+| [freshspan](freshspan.blade) | Longest suffix without repeated symbols in each prefix |
+| [shortjobs](shortjobs.blade) | Completion order and waiting time under shortest-job-first scheduling |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -1112,6 +1118,42 @@ may be empty. C counts wrong bits on each side of every possible split.
 Blade tracks the minimum difference between ones and zeros to the left
 of the split. Adding the total zeros gives the number of flips. Both
 record each bit, the minimum flips and how many splits attain it.
+
+An alternating subsequence can start with a rise or a fall. Blade
+starts at length one, skips flat steps and adds one for the first
+change and each reversal. C tracks the longest subsequences ending at
+each position with a rise or a fall. Both record the values, the best
+length after each value and the positions where that length increased.
+
+A color swap can exchange any two positions. Blade sorts a copy and
+counts pairs of misplaced colors that can exchange places to fix both.
+The remaining misplaced colors form triples that take two swaps each.
+C tries each swap that fixes the first misplaced color without moving
+a correct one, then solves the remaining suffix. Both record the
+original colors and the minimum swap count.
+
+Removing a value scores the product of that value and its two nearest
+remaining neighbors. A missing neighbor counts as one. Blade tries
+each possible last removal inside each interval. C tries each next
+removal from each set of remaining positions. Both record the values,
+the best score and all positions that can go last for that score.
+
+The cut vertex rows count connected components in an undirected graph
+before and after removing each vertex in turn. Blade computes
+reachability with one bit mask per vertex. C merges component labels
+along edges. Both record the adjacency masks, the component counts and
+the vertices whose removal increases the count.
+
+For each new symbol, Blade advances the start of the distinct suffix
+past the previous occurrence if it falls inside the suffix. C scans
+backward until a symbol repeats. Both record the symbols, the suffix
+lengths, the longest length and all endpoints that attain it.
+
+Each job runs to completion. The shortest available job goes next,
+with ties broken by input order. Blade scans unfinished jobs and jumps
+over idle time. C keeps jobs in stable duration order and advances the
+clock one tick at a time when idle. Both record arrivals, durations,
+job IDs in service order, completion times and total waiting time.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
