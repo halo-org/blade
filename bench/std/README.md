@@ -1270,3 +1270,37 @@ Independent Python references track sets of colors, prune vertices at
 successive degree thresholds, merge components and enumerate cycles
 and pairs. Both hashlib and libsodium check the result digests. Neither
 is needed to run the benchmarks.
+
+## Directed routes
+
+Each row builds 64 directed graphs without self-loops. The label ends
+with the vertex count and the edge threshold, both from 1 to 16. Each
+ordered pair has a sample from 0 to 250. An arc exists if the remainder
+on division by 16 is below the threshold. Its weight is one plus the
+integer quotient. Each operation folds the SHA-512 digest of the result
+into the checksum.
+
+- `ywire_closure` computes reachable sets by admitting one intermediate
+  vertex at a time. A vertex reaches itself only through a nonempty
+  cycle. Each row of the result contains a little-endian 16-bit mask
+  and its population.
+- `ywire_latency` treats weights as delays. It records the least total
+  delay between every ordered pair, with zero on the diagonal and 255
+  for unreachable vertices. A simple path costs at most 240.
+- `ywire_paths` ignores weights. A breadth-first search counts shortest
+  paths from the sample number modulo the vertex count. Each entry gives
+  the hop count and a little-endian 16-bit path count. An unreachable
+  vertex has hop count 255 and no paths.
+- `ywire_sinks` intersects forward and backward searches to find strongly
+  connected components. Each vertex records the lowest vertex number
+  in its component and whether the component has no outgoing arc to
+  any other component.
+- `ywire_widths` treats weights as capacities. A path can carry only as
+  much as its narrowest arc. Starting at the sample number modulo the
+  vertex count, the search fixes the greatest available capacity first.
+  The result uses 255 for the source and zero for unreachable vertices.
+
+Independent Python references use queue searches, a priority queue,
+level counts, mutual reachability and capacity thresholds. Both hashlib
+and libsodium check the result digests. Neither is needed to run the
+benchmarks.
