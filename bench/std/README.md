@@ -1541,3 +1541,38 @@ Independent Python references use deadline and room queues, solve each
 coverage direction by prefix costs and search schedules and tick sets
 recursively. Both hashlib and libsodium check the result digests. Neither
 is needed to run the benchmarks.
+
+## Interval overlap and visibility
+
+The `ztime-<operation>-<n>-<span>` rows use the same intervals, weights
+and checksums as the scheduling benchmarks. Each interval contributes
+one record in input order. Touching at a boundary is not an overlap.
+
+- `ztime_bands` sorts by start and tracks the farthest stop of the
+  current group. Intervals linked by a chain of overlaps belong to the
+  same group. Each record gives its start, exclusive stop and size.
+- `ztime_loads` removes each interval in turn from the sum of active
+  weights. A table of range maxima lets the benchmark subtract the
+  weight only from the peak inside the interval, then compare that
+  peak with those on either side. Each key ranks larger loads first,
+  then earlier ticks. Zero is reserved for empty ranges. Each record
+  gives the remaining peak as a little-endian 16-bit integer and its
+  earliest tick.
+- `ztime_owners` counts active intervals and tracks the XOR of their
+  indices. When only one interval is active, the XOR identifies it.
+  Each record gives the total number of ticks covered exclusively by
+  that interval and its longest consecutive run of such ticks.
+- `ztime_paint` paints intervals in input order, with later intervals
+  hiding earlier ones. A reverse scan masks out ticks already painted
+  and counts starts of visible runs by shifting the remaining bits.
+  Each record gives the visible tick count and number of runs.
+- `ztime_pairs` counts other intervals overlapping each interval from
+  cumulative starts and stops. The area under the active count gives
+  the total overlap with all other intervals after subtracting the
+  interval's own length. Each record gives the count and the total
+  overlap in ticks as a little-endian 16-bit integer.
+
+Independent Python references join overlapping pairs into groups, sum
+loads after each deletion, subtract sets of ticks, repaint each tick
+and intersect every pair directly. Both hashlib and libsodium check the
+digests. Neither is needed to run the benchmarks.
