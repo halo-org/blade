@@ -17,6 +17,7 @@
     (bounds (stack 65536) (heap 33554432) (steps 1152921504606846976))
 
     (directory (path s "@/object files"))
+    (directory (path s "@/run"))
     (directory (path s "@/a"))
     (directory (path s "@/b"))
     (fixtures s "test/runner/cli.sources")
@@ -64,6 +65,10 @@
         (not (has text "--internal-"))
         (not (has text "--mode="))
         (has text "--std-dir DIR")
+        (has text "blade test [FLAGS] INPUTS")
+        (has text "--mutant N")
+        (has text "blade bench [FLAGS] INPUTS")
+        (has text "--trials N")
         (has text "blade cost INPUTS")
         (has text "blade mutate [--all|--index N]")
         (has text "--manifest FILE --row NAME")
@@ -166,12 +171,129 @@
         (has s.output "(trips 3125000)")) "guarded dot product")
     (return unit))
 
+  (fn micros ((s (ref Cursor))) u64
+    (uses linux (write s))
+    (bounds (stack 4096) (steps 4398046511104))
+
+    (let ms (decimal (split s 46)))
+    (let fraction (split s 41))
+    (need (== (len fraction) 3) "expected milliseconds with three decimal places")
+    (return (+ (* 1000 ms) (decimal fraction))))
+
+  (fn report ((s (ref Launch)) (trials (slice u8))) unit
+    (uses linux (read s trials))
+    (bounds (stack 16384) (heap 25165824) (steps 72057594037927936))
+
+    (let (mut data) (Cursor s.output))
+    (let prefix (join "(bench (trials " (join trials ") (verified true) (code-bytes ")))
+    (require s
+      (and (== (find data.data prefix) 0) (== (len s.errors) 0)) "benchmark header")
+    (set! data.data (rest data.data (len prefix)))
+    (let code (decimal (split (ref data) 41)))
+    (require s (> code 0) "positive code size")
+    (when (same trials "2")
+      (let image (load (path s "@/bench-image")))
+      (let n (len image))
+      (let frames (at (view-as u64 (window image (- n 16) 8)) 0))
+      (require s
+        (== n (+ code 120 16 (* frames 16)))
+        "ELF header, native code and verification trailer"))
+    (require s (same (split (ref data) 40) " ") "missing median")
+    (require s (same (split (ref data) 32) "median-ms") "median label")
+    (let median (micros (ref data)))
+    (require s (same (split (ref data) 40) " ") "missing minimum")
+    (require s (same (split (ref data) 32) "min-ms") "minimum label")
+    (let minimum (micros (ref data)))
+    (require s (and (<= minimum median) (same data.data ")\n")) "one benchmark record")
+    (when (same trials "1") (require s (== minimum median) "one-trial median")))
+
+  (fn run-commands ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 268435456) (steps 2305843009213693952))
+
+    (let inputs "@/run/math.blade @/run/math.test.blade")
+    (let suite (args "test --std" inputs))
+    (let test (args cc suite))
+    (let folder (path s "@/run"))
+    (let files (sources folder "" ""))
+    (let original (load (path s "@/run/math.blade")))
+    (permissions folder 365)
+    (execute s test 0)
+    (require s
+      (and (== (len s.output) 0) (== (len s.errors) 0)) "quiet successful suite")
+    (execute s (args test "--replay 2A") 0)
+    (execute s (args cc "test @/run/args --replay 0000Ff") 0)
+    (require s (same s.output "--replay:0000Ff") "replay seed spelling")
+    (execute s (args cc (quoted "test @/run/args -- --trials two~words")) 0)
+    (require s (same s.output "--trials:two words") "argument boundary")
+    (execute s (args cc "test @/run/args") 172)
+    (execute s (args cc "test @/previous -o @/test-image") 7)
+    (execute s (args release "verify @/test-image") 0)
+    (execute s "@/test-image" 7)
+    (execute s (args cc "test @/type -o @/test-image") 21)
+    (require s (has s.errors "error[") "build failure before stale image")
+    (execute s "@/test-image" 7)
+    (execute s (args cc "bench @/run/args -- --trials 2") 0)
+    (report s "5")
+    (execute s
+      (args cc (args "bench --std-dir std" (args inputs "--trials 2 -o @/bench-image")))
+      0)
+    (report s "2")
+    (execute s (args release "verify @/bench-image") 0)
+    (execute s (args cc "bench --trials 1 @/source") 0)
+    (report s "1")
+    (execute s (args cc "bench @/run/trial --trials 4") 0)
+    (require s
+      (and (same s.errors "....") (has s.output "(bench (trials 4)"))
+      "four benchmark runs")
+    (let closed (invoke s (args cc "bench @/source --trials 1") true))
+    (require s (and (== closed 2) (has s.errors "EBADF")) "closed benchmark output")
+    (execute s (args cc "bench @/previous") 7)
+    (require s (== (len s.output) 0) "no benchmark report on nonzero exit")
+    (execute s (args cc "test --mutant 2 @/run/math.blade @/run/weak") 0)
+    (require s (has s.errors "SURVIVED 2 ") "surviving mutation")
+    (execute s (args test "--mutant 2") 1)
+    (let trace
+      "error[E-PROPERTY]: successor --replay 2a expected=1 actual=18446744073709551615 trace: 0\n")
+    (let replay
+      (path s
+        "replay: blade test '--std' '@/run/math.blade' '@/run/math.test.blade' --mutant 2 --replay 2a"))
+    (require s
+      (and
+        (same s.output trace)
+        (has s.errors "test_killed 2 ")
+        (has s.errors "arithmetic (+ x 1) -> (- x 1)")
+        (exact-line s.errors replay)) "shrunk mutation witness")
+    (let witness (join s.errors ""))
+    (execute s (args test "--mutant 2 -- --seed 2a") 1)
+    (require s
+      (and (same s.errors witness) (same s.output trace)) "forwarded property seed")
+    (execute s (args test "--mutant 2 --replay 2a") 1)
+    (require s (and (same s.errors witness) (same s.output trace)) "exact replay")
+    (let (mut invalid)
+      (Cursor
+        "test|bench|test -z @/source|test @/run/args -o --|test @/run/args -o|test @/run/args -o @/run/args|test @/run/args -o @/unused -o @/other|test --mutant 2 @/run/math.blade @/run/weak -o @/run/math.blade|test --mutant 2 --manifest @/source --row test|test @/source --mutant 1 --mutant 2|test @/source --replay|test @/source --replay zz|test @/source --replay 00000000000000000|test @/source --replay 1 --replay 2|test @/source --mutant 0|test @/source --mutant 999999|test @/source --trials 1|bench @/source --replay 2a|bench @/source --trials|bench @/source --trials 0|bench @/source --trials -1|bench @/source --trials 1001|bench @/source --trials 2a|bench @/source --trials 1 --trials 2|bench --target=arm64 @/source|test --certificate=@/unused @/source"))
+    (while (> (len invalid.data) 0)
+      (decreases (len invalid.data))
+      (let cmd (split (ref invalid) 124))
+      (execute s (args cc cmd) 1)
+      (require s (and (== (len s.output) 0) (has s.errors "error[E001]")) cmd))
+
+    (execute s (args cc "test @/parse -o @/unused") 3)
+    (no-output s (path s "@/unused"))
+    (execute s (args cc "bench @/source -o @/missing/image") 2)
+    (execute s (args cc "test @/source test/blade/ct/ct_verify_branch.blade") 8)
+    (permissions folder 493)
+    (need (same files (sources folder "" "")) "no test or bench sidecars")
+    (need (same original (load (path s "@/run/math.blade"))) "mutation changed input"))
+
   (fn accepted ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 131072) (heap 67108864) (steps 1152921504606846976))
 
     (for i 0 2
       (let cc (select (== i 0) dev release))
+      (run-commands s cc)
       (queries s cc)
       (let prefix (select (== i 0) "@/dev." "@/rel."))
       (execute s (args cc "inspect --callers App.count --std examples/wc.blade") 0)

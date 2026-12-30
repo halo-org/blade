@@ -1,0 +1,508 @@
+(module RunCmd
+  (export run-command)
+  (import DirectContext Diag Session X64 TVal Lex Parse Mutate)
+
+  (axiom clone-child (nr 56) (args flags stack ptid ctid tls))
+
+  (axiom execute-file (nr 59) (args path arguments environment))
+
+  (axiom wait-child (nr 61) (args pid status options usage))
+
+  (axiom redirect (nr 33) (args from to))
+
+  (axiom make-directory (nr 83) (args path mode))
+
+  (axiom unlink-at (nr 263) (args directory path flags))
+
+  (const Cwd u64 4294967196)
+
+  (const MaxTrials u64 1000)
+
+  (const Compiler (slice u8) "/proc/self/exe")
+
+  (struct Run
+    (inputs (array u64 62))
+    (count u64)
+    (first u64)
+    (forward u64)
+    (replay u64)
+    (output u64)
+    (trials u64)
+    (mutant u64)
+    (changed u64)
+    (source (slice u8))
+    (site Mutation))
+
+  (struct Argument
+    (text (slice u8)))
+
+  (fn invalid ((why (slice u8))) u64
+    (uses linux (read why))
+    (bounds (stack 160) (steps 200))
+
+    (explain-cli why)
+    1)
+
+  (fn parse-option ((s (slice u8)) (hex bool)) u64
+    (uses (read s))
+    (bounds (stack 64) (steps 1536))
+
+    (let n (len s))
+    (when (or (== n 0) (> n 16) (and (not hex) (> n 8))) (return 0))
+    (let (mut v) 0)
+    (for i 0 n
+      (invariant (<= i n) (<= i 16))
+      (let digit (u64 (at s i)))
+      (when (and (> (- digit 48) 9) (or (not hex) (> (- (| digit 32) 97) 5)))
+        (return 0))
+      (when (not hex) (set! v (+ (* 10 v) (- digit 48)))))
+
+    (when hex (return 1))
+    v)
+
+  (fn options ((r (ref Run)) (bench bool)) u64
+    (uses linux (write r))
+    (bounds (stack 392) (steps 137438953472))
+
+    (when (> (argc) 256) (return (invalid "too many arguments (maximum is 256)")))
+    (set! r.forward (argc))
+    (let (mut i) 2)
+    (let (mut manifest) false)
+    (let (mut directory) false)
+    (while (< i (argc))
+      (decreases (- (argc) i))
+      (let flag (argv i))
+      (set! i (+ i 1))
+      (cond
+        (on (equal-bytes flag "--")
+          (body
+            (set! r.forward i)
+            (set! i (argc))))
+        (on (equal-bytes flag "-o")
+          (body
+            (when (nonzero-word r.output) (return (invalid "duplicate -o")))
+            (when (or (>= i (argc)) (== (len (argv i)) 0) (equal-bytes (argv i) "--"))
+              (return (invalid "expected a path after -o")))
+            (set! r.output i)
+            (set! i (+ i 1))))
+        (on (and (not bench) (equal-bytes flag "--replay"))
+          (body
+            (when (nonzero-word r.replay) (return (invalid "duplicate --replay")))
+            (when (or (>= i (argc)) (== (parse-option (argv i) true) 0))
+              (return (invalid "expected --replay HEX with 1 to 16 hex digits")))
+            (set! r.replay i)
+            (set! i (+ i 1))))
+        (on
+          (or
+            (and bench (equal-bytes flag "--trials"))
+            (and (not bench) (equal-bytes flag "--mutant")))
+          (body
+            (when (or (nonzero-word r.trials) (nonzero-word r.mutant))
+              (return (invalid "duplicate run option")))
+            (let (mut choice) 0)
+            (when (< i (argc)) (set! choice (parse-option (argv i) false)))
+            (when (zero-word choice)
+              (return (invalid "expected a positive trial count or mutation index")))
+            (if bench
+              (body
+                (when (> choice MaxTrials)
+                  (return (invalid "maximum trial count is 1000")))
+                (set! r.trials choice))
+              (body
+                (set! r.mutant choice)))
+            (set! i (+ i 1))))
+        (body
+          (when
+            (or
+              (and (>= (len flag) 9) (equal-bytes (window flag 0 9) "--target="))
+              (and
+                (>= (len flag) 14)
+                (equal-bytes (window flag 0 14) "--certificate=")))
+            (return
+              (invalid "test and bench require a native build without a certificate")))
+          (when
+            (and
+              (> (len flag) 0)
+              (== (at flag 0) 45)
+              (or (< (len flag) 2) (!= (at flag 1) 45)))
+            (return (invalid "unknown run option")))
+          (when (>= r.count (len r.inputs))
+            (return (invalid "too many build arguments")))
+          (when (equal-bytes flag "--manifest") (set! manifest true))
+          (when (or directory (and (> (len flag) 0) (== (at flag 0) 45)))
+            (set! r.first (+ r.count 1)))
+          (set! directory (equal-bytes flag "--std-dir"))
+          (set! (at r.inputs r.count) (- i 1))
+          (set! r.count (+ r.count 1)))))
+
+    (when (zero-word r.count) (return (invalid "no input files specified")))
+    (when (and manifest (nonzero-word r.mutant))
+      (return (invalid "--mutant requires explicit source files")))
+    (when (and bench (zero-word r.trials)) (set! r.trials 5))
+    (when (nonzero-word r.output)
+      (for j 0 r.count
+        (when (equal-bytes (argv (at r.inputs j)) (argv r.output))
+          (return (invalid "output path must not match an input file")))))
+    0)
+
+  (fn now () u64
+    (uses linux)
+    (bounds (stack 240) (steps 2048))
+
+    (let (mut ts) (type (array u64 2)))
+    (let status (clock_gettime 1 ts))
+    (when (!= status 0)
+      (explain-io 2 "cannot read monotonic clock" "clock_gettime" (neg-errno status))
+      (return 0))
+    (+ (* (at ts 0) 1000000000) (at ts 1)))
+
+  (fn temp-directory ((out (mut-slice u8))) (slice u8)
+    (uses linux (write out) (syscall make-directory))
+    (bounds (stack 368) (steps 1073741824))
+
+    (for attempt 0 8
+      (let stamp (now))
+      (when (zero-word stamp) (return ""))
+      (let (mut name) (Buffer out 0 false))
+      (show-count (ref name) "/tmp/blade-" stamp)
+      (set! (at out name.used) 0)
+      (let rc (i64 (syscall2 83 (ptr out) 448)))
+      (when (== rc 0) (return (window out 0 name.used)))
+      (when (or (!= (neg-errno rc) 17) (== attempt 7))
+        (explain-io 2 "cannot create private run directory" "/tmp" (neg-errno rc))
+        (return "")))
+
+    "")
+
+  (fn temp-path ((dir (slice u8)) (leaf (slice u8)) (dst (mut-slice u8))) (slice u8)
+    (uses (read dir leaf) (write dst))
+    (bounds (stack 192) (steps 268435456))
+
+    (let (mut name) (Buffer dst 0 false))
+    (text (ref name) dir)
+    (text (ref name) leaf)
+    (set! (at dst name.used) 0)
+    (window dst 0 name.used))
+
+  (fn cleanup ((path (slice u8)) (directory bool) (status u64)) u64
+    (uses linux (read path) (syscall unlink-at))
+    (bounds (stack 272) (steps 2048))
+
+    (let rc (i64 (syscall3 263 Cwd (ptr path) (* (u64 directory) 512))))
+    (when (or (== rc 0) (== (neg-errno rc) 2)) (return status))
+    (let code (io-error path "could not remove temporary file" (neg-errno rc)))
+    (when (zero-word status) (return code))
+    status)
+
+  (fn wait-for ((pid i64) (path (slice u8))) u64
+    (uses linux (read path) (syscall wait-child))
+    (bounds (stack 320) (steps 131072))
+
+    (let (mut status) (type (array u32 1)))
+    (for attempt 0 32
+      (let rc (i64 (syscall4 61 pid (ptr (view-as u8 status)) 0 0)))
+      (when (== rc pid)
+        (let value (at status 0))
+        (let signal (& value 127))
+        (when (!= signal 0) (return (+ 128 signal)))
+        (return (& (>> value 8) 255)))
+      (when (or (!= (neg-errno rc) 4) (== attempt 31))
+        (return (io-error path "could not wait for child" (neg-errno rc)))))
+
+    2)
+
+  (fn launch ((args (slice Argument)) (out i64)) u64
+    (uses linux
+      (read args)
+      (syscall clone-child)
+      (syscall execute-file)
+      (syscall redirect))
+    (bounds (stack 2520) (steps 524288))
+
+    (let path (at args 0 text))
+    (let (mut pointers) (type (array u64 258)))
+    (let words (view-as u64 args))
+    (for i 0 (len args)
+      (set! (at pointers i) (at words (* 2 i))))
+
+    (set! (at pointers (len args)) 0)
+    (let pid (i64 (syscall5 56 17 0 0 0 0)))
+    (when (< pid 0) (return (io-error path "could not start child" (neg-errno pid))))
+    (when (== pid 0)
+      (when (!= out 1)
+        (let redirected (i64 (syscall2 33 out 1)))
+        (when (!= redirected 1)
+          (explain-io 2 "could not redirect stdout" path (neg-errno redirected))
+          (let _ (exit-group 126)))
+        (let _ (close out)))
+      (let rc (i64 (syscall3 59 (ptr path) (ptr (view-as u8 pointers)) 0)))
+      (explain-io 2 "could not execute" path (neg-errno rc))
+      (let _ (exit-group 126)))
+    (wait-for pid path))
+
+  (fn build-image ((r (ref Run)) (image (slice u8)) (mutant (slice u8))) u64
+    (uses linux (read r image mutant))
+    (bounds (stack 3664) (steps 1048576))
+
+    (let (mut args) (type (array Argument 66)))
+    (set! (at args 0 text) Compiler)
+    (set! (at args 1 text) "build")
+    (for i 0 r.count
+      (let arg (at r.inputs i))
+      (set! (at args (+ i 2) text) (argv arg))
+      (when (== arg r.changed) (set! (at args (+ i 2) text) mutant)))
+
+    (set! (at args (+ r.count 2) text) "-o")
+    (set! (at args (+ r.count 3) text) image)
+    (launch (window args 0 (+ r.count 4)) 1))
+
+  (fn execute ((r (ref Run)) (image (slice u8)) (out i64)) u64
+    (uses linux (read r image))
+    (bounds (stack 6736) (steps 1048576))
+
+    (let (mut args) (type (array Argument 257)))
+    (set! (at args 0 text) image)
+    (let (mut n) 1)
+    (when (nonzero-word r.replay)
+      (set! (at args 1 text) "--replay")
+      (set! (at args 2 text) (argv r.replay))
+      (set! n 3))
+    (for i r.forward (argc)
+      (set! (at args n text) (argv i))
+      (set! n (+ n 1)))
+
+    (launch (window args 0 n) out))
+
+  (fn prepare-mutant ((r (ref Run)) (path (slice u8))) u64
+    (uses linux (write r) (read path))
+    (bounds (stack 17896) (heap 29364224) (steps 144115188075855872))
+
+    (let input (mmap 1048577))
+    (let tokens (view-as Token (mmap 3145728)))
+    (let tree (view-as Node (mmap 5242880)))
+    (let spans (view-as SourceSpan (mmap 5242880)))
+    (let sites (view-as Mutation (mmap 12582912)))
+    (let (mut buffer) (type Buffer))
+    (set! buffer.data (mmap 2097152))
+    (when
+      (or
+        (zero-word (len input))
+        (zero-word (len tokens))
+        (zero-word (len tree))
+        (zero-word (len spans))
+        (zero-word (len sites))
+        (zero-word (len buffer.data)))
+      (diag-header 9 "cannot allocate mutation buffers")
+      (return 9))
+    (let (mut number) r.mutant)
+    (for i r.first r.count
+      (let arg (at r.inputs i))
+      (let file (argv arg))
+      (let n (read-source file input 0))
+      (when (== n (len input)) (return 3))
+      (let source (window input 0 n))
+      (let size (mutations source tokens tree spans sites))
+      (when (== size InvalidMutations)
+        (diag-header-item 3 "cannot mutate " file "")
+        (return 3))
+      (when (<= number size)
+        (set! r.changed arg)
+        (set! r.source source)
+        (set! r.site (at sites (- number 1)))
+        (set! buffer.used (emit-mutant source (ref r.site) buffer.data))
+        (when (zero-word buffer.used)
+          (diag-header 9 "mutation exceeds compiler buffer")
+          (return 9))
+        (return (save path (ref buffer) 384 "could not save mutated source")))
+      (set! number (- number size)))
+
+    (invalid "mutation index out of range"))
+
+  (fn replay-arg ((s (slice u8))) unit
+    (uses linux (read s))
+    (bounds (stack 104) (steps 33554432))
+
+    (diag-write " '")
+    (let (mut first) 0)
+    (for i 0 (len s)
+      (when (== (at s i) 39)
+        (diag-write (window s first (- i first)))
+        (diag-write "'\\''")
+        (set! first (+ i 1))))
+
+    (diag-write (window s first (- (len s) first)))
+    (diag-write "'"))
+
+  (fn replay-command ((r (ref Run)) (output (slice u8))) unit
+    (uses linux (read r output))
+    (bounds (stack 336) (steps 140737488355328))
+
+    (for i 10 (len output)
+      (when
+        (and
+          (== (at output (- i 1)) 32)
+          (or
+            (equal-bytes (window output (- i 10) 10) " --replay ")
+            (equal-bytes (window output (- i 8) 8) " --seed ")))
+        (let (mut n) 0)
+        (while (and (< (+ i n) (len output)) (> (at output (+ i n)) 32) (< n 17))
+          (decreases (- 17 n))
+          (set! n (+ n 1)))
+
+        (let hex (window output i n))
+        (when (!= (parse-option hex true) 0)
+          (diag-write "replay: blade test")
+          (for j 0 r.count
+            (replay-arg (argv (at r.inputs j))))
+
+          (diag-write " --mutant ")
+          (write-u64 r.mutant)
+          (diag-write " --replay ")
+          (diag-write hex)
+          (let (mut first) r.forward)
+          (when
+            (and
+              (< (+ first 1) (argc))
+              (or
+                (equal-bytes (argv first) "--replay")
+                (equal-bytes (argv first) "--seed")))
+            (set! first (+ first 2)))
+          (when (< first (argc))
+            (diag-write " --")
+            (for j first (argc)
+              (replay-arg (argv j))))
+          (return (diag-write "\n"))))))
+
+  (fn test-mutant
+    ((r (ref Run)) (image (slice u8)) (log (slice u8)) (scratch (mut-slice u8))) u64
+    (uses linux (read r image log) (write scratch))
+    (bounds (stack 6920) (steps 281474976710656))
+
+    (let fd (openat Cwd log 193 384))
+    (when (< fd 0)
+      (return (io-error log "cannot capture property output" (neg-errno fd))))
+    (let status (execute r image fd))
+    (let _ (close fd))
+    (let size
+      (describe-mutation
+        (argv r.changed) r.source
+        (ref r.site) r.mutant
+        (classify-mutation 0 status) scratch))
+    (diag-write (window scratch 0 size))
+    (let buf (window scratch 0 2097152))
+    (let n (read-source log buf 0))
+    (when (== n (len buf)) (return 9))
+    (let output (window buf 0 n))
+    (let err (write-all 1 output))
+    (when (nonzero-word err)
+      (return (io-error "stdout" "cannot relay property output" err)))
+    (when (nonzero-word status) (replay-command r output))
+    status)
+
+  (fn duration ((o (ref Buffer)) (label (slice u8)) (ns u64)) unit
+    (uses (write o) (read label))
+    (bounds (stack 192) (steps 134217728))
+
+    (show-count o label (/ ns 1000000))
+    (byte o 46)
+    (for i 0 3
+      (byte o (+ 48 (% (/ ns 100000) 10)))
+      (set! ns (* ns 10))))
+
+  (fn benchmark ((r (ref Run)) (image (slice u8)) (code u64)) u64
+    (uses linux (read r image))
+    (bounds (stack 15192) (steps 4294967296))
+
+    (let sink (openat Cwd "/dev/null" 1 0))
+    (when (< sink 0)
+      (return (io-error "/dev/null" "cannot redirect program output" (neg-errno sink))))
+    (let (mut times) (type (array u64 1000)))
+    (for i 0 r.trials
+      (let start (now))
+      (when (zero-word start) (return 2))
+      (let status (execute r image sink))
+      (when (nonzero-word status) (return status))
+      (let end (now))
+      (when (zero-word end) (return 2))
+      (let elapsed (- end start))
+      (let (mut j) i)
+      (while (and (> j 0) (> (at times (- j 1)) elapsed))
+        (decreases j)
+        (set! (at times j) (at times (- j 1)))
+        (set! j (- j 1)))
+
+      (set! (at times j) elapsed))
+
+    (let _ (close sink))
+    (let a (at times (/ (- r.trials 1) 2)))
+    (let b (at times (/ r.trials 2)))
+    (let (mut report) (type (array u8 256)))
+    (let (mut buf) (type Buffer))
+    (set! buf.data report)
+    (let o (ref buf))
+    (show-count o "(bench (trials " r.trials)
+    (show-count o ") (verified true) (code-bytes " code)
+    (duration o ") (median-ms " (+ a (/ (- b a) 2)))
+    (duration o ") (min-ms " (at times 0))
+    (text o "))\n")
+    (let err (write-all 1 (window report 0 o.used)))
+    (when (nonzero-word err)
+      (return (io-error "stdout" "cannot write benchmark report" err)))
+    0)
+
+  (fn run-image ((r (ref Run)) (image (slice u8)) (mutant (slice u8)) (log (slice u8)))
+    u64
+    (uses linux (write r) (read image mutant log))
+    (bounds (stack 18080) (heap 35987456) (steps 720857552793567232))
+
+    (when (nonzero-word r.mutant)
+      (let changed (prepare-mutant r mutant))
+      (when (nonzero-word changed) (return changed)))
+    (let status (build-image r image mutant))
+    (when (nonzero-word status) (return status))
+    (let bytes (mmap 4194305))
+    (let work (mmap 2424832))
+    (when (or (zero-word (len bytes)) (zero-word (len work)))
+      (diag-header 9 "cannot allocate verification buffers")
+      (return 9))
+    (let fd (openat Cwd image 0 0))
+    (when (< fd 0) (return (io-error image "cannot open built image" (neg-errno fd))))
+    (let n (read fd bytes))
+    (let _ (close fd))
+    (when (< n 0) (return (io-error image "cannot read built image" (neg-errno n))))
+    (when (not (audit-native (window bytes 0 (u64 n)) work))
+      (diag-header 8 "built image failed native verification")
+      (return 8))
+    (when (nonzero-word r.trials)
+      (let frames (at (view-as u64 (window bytes (- (u64 n) 16) 8)) 0))
+      (return (benchmark r image (- (u64 n) (+ 136 (* 16 frames))))))
+    (when (nonzero-word r.mutant) (return (test-mutant r image log bytes)))
+    (execute r image 1))
+
+  (fn run-command ((bench bool)) u64
+    (uses linux)
+    (bounds (stack 19168) (heap 35987456) (steps 720857827671474176))
+    (spec
+      (ensures (<= result 255) (implies (== result 0) (ran-verified-image bench))))
+
+    (let (mut run) (type Run))
+    (let r (ref run))
+    (when (!= (options r bench) 0) (return 1))
+    (when (and (nonzero-word r.output) (zero-word r.mutant))
+      (return (u8 (run-image r (argv r.output) "" ""))))
+    (let (mut folder) (type (array u8 32)))
+    (let (mut bin) (type (array u8 48)))
+    (let (mut src) (type (array u8 48)))
+    (let (mut buf) (type (array u8 48)))
+    (let dir (temp-directory folder))
+    (when (zero-word (len dir)) (return 2))
+    (let (mut image) (temp-path dir "/image" bin))
+    (let mutant (temp-path dir "/mutant.blade" src))
+    (let log (temp-path dir "/stdout" buf))
+    (when (nonzero-word r.output) (set! image (argv r.output)))
+    (let (mut code) (run-image r image mutant log))
+    (when (zero-word r.output) (set! code (cleanup image false code)))
+    (when (nonzero-word r.mutant)
+      (set! code (cleanup mutant false code))
+      (set! code (cleanup log false code)))
+    (return (u8 (cleanup dir true code)))))
