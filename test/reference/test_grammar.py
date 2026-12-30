@@ -1599,6 +1599,29 @@ def reference_head_forms():
     yield from continuations(sites, ('(dereference FOCUS)', '(choose n FOCUS backup)'), leaves)
 
 
+def typed_value_forms():
+    # TYPE accepts at most one initializer. A trailing value must
+    # belong to the enclosing form, even if nested TYPE expressions
+    # and their type arguments have just closed at different depths.
+    sites = tuple(function(site) for site in (
+        '(let sample FOCUS) (send sample)', '(set! output FOCUS) output',
+        '(if ok FOCUS fallback)', '(cond (on active FOCUS) none)',
+        '(match entry (case Some FOCUS) (case _ nil-value))',
+        '(at FOCUS i field)', '(set! (at buffer FOCUS field) n) n',
+        '(for i FOCUS end (visit i)) n', '(while FOCUS (advance)) n',
+        '(return (type Result FOCUS))', '(choose FOCUS left right)',
+        '(fn copy ((x T)) (body (let y FOCUS) y)) n',
+        '(handle job (with E (op read () T FOCUS) (op stop () T n)))'))
+    sites += (module('(const fallback T (comptime FOCUS))'),
+              module('(struct Row (inv (valid FOCUS) ready) (value T))'),
+              function(slots='(spec (ensures (same FOCUS result)))'))
+    leaves = tuple(f'(type {ty} {value}~)'
+                   for ty in ('io.Key', '(mut-ref T)', '(slice (ref io.Key))',
+                              '(array (mut-slice u8) 0x10)')
+                   for value in ('packet.payload', '(type (array T 1))'))
+    yield from continuations(sites, ('(type (array T 3) FOCUS)', '(if ready FOCUS n)'), leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1623,7 +1646,8 @@ def recovery_boundaries(cli, grammars):
                                      array_extent_forms(), attribute_forms(),
                                      slice_element_forms(), budget_forms(),
                                      resource_limit_forms(), layout_header_forms(),
-                                     step_limit_forms(), reference_head_forms()):
+                                     step_limit_forms(), reference_head_forms(),
+                                     typed_value_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1680,7 +1704,7 @@ def recovery_boundaries(cli, grammars):
                         + 256 + 384 + 256 + 320 + 640 + 512 + 512
                         + 512 + 560 + 512 + 512 + 512 + 512 + 512 + 512
                         + 512 + 576 + 512 + 512 + 512 + 512 + 512 + 512
-                        + 512 + 512 + 1024 + 512 + 512 + 1024)
+                        + 512 + 512 + 1024 + 512 + 512 + 1024 + 1024)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
