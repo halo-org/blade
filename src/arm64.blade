@@ -1063,7 +1063,7 @@
     0)
 
   (fn logical-immediate ((op u64) (value u64)) u64
-    (bounds (stack 72) (steps 2048))
+    (bounds (stack 72) (steps 1792))
     (spec
       (ensures
         (implies (!= result 0) (>= (old op) 113))
@@ -1091,9 +1091,11 @@
     (bounds (stack 136) (steps 65536))
 
     (when (== a.frame 0) (return unit))
-    (let paired (< a.frame 512))
     (let (mut edge)
-      (add-shifted (select-word restore 0x910003ff 0xd10003ff) a.frame 10))
+      (select-word
+        (and (not a.checked) (== a.frame (* 8 a.saved)) (>= a.saved 4)) 0
+        (add-shifted (select-word restore 0x910003ff 0xd10003ff) a.frame 10)))
+    (let paired (and (!= edge 0) (< a.frame 512)))
     (when paired
       (set! edge
         (+
@@ -1102,15 +1104,19 @@
           (select-word restore
             (add-shifted 0xa8c003e0 a.frame 12)
             (- 0xa9c003e0 (<< a.frame 12))))))
-    (when (not restore) (le a.out edge 4))
+    (when (not (or restore (== edge 0))) (le a.out edge 4))
     (for pair (u64 paired) (/ a.saved 2)
       (invariant (>= pair (u64 paired)))
-      (let i (* pair 2))
+      (let i
+        (select-word (and (== edge 0) restore) (- a.saved (* 2 (+ 1 pair))) (* 2 pair)))
       (le a.out
-        (+ 0xa90003e0
-          (<< (u64 restore) 22)
-          (add-shifted (at a.saves i) (at a.saves (+ i 1)) 10)
-          (<< i 15)) 4))
+        (+
+          (select-word
+            (== edge 0)
+            (select-word restore 0xa8c103e0 0xa9bf03e0)
+            (+ 0xa90003e0 (<< (u64 restore) 22) (<< i 15)))
+          (at a.saves i)
+          (<< (at a.saves (+ i 1)) 10)) 4))
 
     (when (!= (% a.saved 2) 0)
       (le a.out
@@ -1118,7 +1124,7 @@
           (<< (u64 restore) 22)
           (at a.saves (- a.saved 1))
           (<< (- a.saved 1) 10)) 4))
-    (when restore (le a.out edge 4)))
+    (when (and restore (!= edge 0)) (le a.out edge 4)))
 
   (fn emit-results ((a (ref AState))) unit
     (uses (write a))
@@ -1132,7 +1138,7 @@
 
   (fn arm-op ((a (ref AState)) (wasm-op u64)) unit
     (uses (write a))
-    (bounds (stack 568) (steps 2045341))
+    (bounds (stack 568) (steps 2045145))
 
     (when (or (<= wasm-op WOp.Call) (== wasm-op WOp.RemainderU))
       (set! a.base-reg 0)
@@ -1149,8 +1155,10 @@
             (and
               (== a.top 0)
               (< (- a.limit a.cur) 4096)
-              (bits-equal (ir-word a) 65535 0x0b0f))
-            (advance-ir a 2)
+              (or
+                (bits-equal (ir-word a) 65535 0x0b0f)
+                (and (== branch 0x34000000) (== (ir-word a) 0x0b0f0041))))
+            (advance-ir a (select-word (== (ir-word a) 0x0b0f0041) 4 2))
             (return
               (put-fields a branch
                 (<< (& (delta (at a.epilogues a.caller) a.out.used) 524287) 5))))
@@ -1419,7 +1427,13 @@
       (for candidate 0 count
         (invariant (<= candidate count))
         (when (and (== (at a.homes candidate) 0) (< best (u32 (at a.scores candidate))))
-          (set! best (u32 (at a.scores candidate)))
+          (set! best
+            (select-word
+              (and
+                (== free 5)
+                (<= count free)
+                (> count (u8 (at a.params-map a.caller)))) A64Imm
+              (u32 (at a.scores candidate))))
           (set! local candidate)))
 
       (let (mut reg)
@@ -1565,12 +1579,63 @@
     (when (or (!= value 4294967296) (<= length 4294967296)) (return false))
     (== (& length 3) 0))
 
-  (fn split-stream ((a (ref AState))) unit
+  (fn stream-tags ((a (ref AState))) bool
+    (uses (write a))
+    (bounds (stack 344) (steps 1048576))
+
+    (let w (view-as u32 (window a.out.data 120 120)))
+    (let edge (& (>> (at w 8) 10) 63))
+    (when
+      (or
+        (< edge 32)
+        (!= a.count 1)
+        (>= (at a.values 0) (+ A64Imm 65536))
+        (!= (at w 14) 0x53017d04)
+        (!= (at w 19) 0x54000041)
+        (!= (at w 22) 0x1a820182)
+        (not (bits-equal (at w 3) 0xffe0001f 0x52800011))
+        (not (bits-equal (at w 4) 0xffe0001f 0x5280000c))
+        (not (bits-equal (at w 20) 0xffe0ffff 0x32000042)))
+      (return false))
+    (let group (& (>> (at w 15) 10) 31))
+    (let single (& (>> (at w 17) 10) 63))
+    (let pair (& (>> (at w 18) 16) 31))
+    (let bit (<< 1 (& (- 0 (>> (at w 20) 16)) 31)))
+    (let tag (& (>> (at w 21) 10) 63))
+    (let choice (>> (at w 3) 5))
+    (let other (>> (at w 4) 5))
+    (set! a.out.used 136)
+    (put-block a.out "9c0002e0 9c000341 34000261 38401528 37300168")
+    (set! (at w 9) (+ 0x71000104 (<< edge 10)))
+    (set! (at w 12) (at w 11))
+    (set! (at w 11) (at w 10))
+    (set! (at w 10) 0x540000a8)
+    (set! (at w 19) (at w 24))
+    (set! (at w 24) 0x54fffde1)
+    (for j 0 4
+      (invariant (<= j 4))
+      (set! (at w (+ j 20)) (at w (+ j 25))))
+
+    (set! a.out.used 172)
+    (put-block a.out "1a9f87e2 14000008 1e270082 0e022002 1e260042 14000004")
+    (set! a.out.used 220)
+    (emit-results a)
+    (put-word a 0xd65f03c0)
+    (for i 0 32
+      (invariant (<= i 32))
+      (let c (+ (u64 edge) i))
+      (let value (select-word (== group (>> c 1)) choice 0))
+      (let mask (select-word (or (== c single) (== pair (>> c 1))) bit 0))
+      (byte a.out (select-word (== c tag) other (| value mask))))
+
+    true)
+
+  (fn split-stream ((a (ref AState))) bool
     (uses (write a))
     (bounds (stack 136) (steps 1024))
 
     (let w (view-as u32 (window a.out.data 120 120)))
-    (when (or (!= (at w 2) 0x2a0103f0) (!= (at w 1) 0x8b2041e9)) (return unit))
+    (when (or (!= (at w 2) 0x2a0103f0) (!= (at w 1) 0x8b2041e9)) (return false))
     (let edge (& (>> (at w 14) 10) 63))
     (when
       (or
@@ -1579,7 +1644,7 @@
         (>= edge (& (>> (at w 20) 10) 63))
         (>= edge (& (>> (at w 21) 15) 62))
         (>= edge (& (>> (at w 24) 10) 63)))
-      (return unit))
+      (return false))
     (set! (at w 0) 0x8b204069)
     (set! (at w 1) 0x8b22406a)
     (for i 2 7
@@ -1609,7 +1674,8 @@
     (set! (at w 26) 0x1a9113e2)
     (set! (at w 28) 0x71000421)
     (set! (at w 29) 0x54fffd21)
-    (set! a.out.used (+ a.out.used 4)))
+    (set! a.out.used (+ a.out.used 4))
+    true)
 
   (fn stream-loop ((a (ref AState)) (start u64) (jump bool)) bool
     (uses (write a))
@@ -1918,7 +1984,7 @@
         (>= (at a.values 0) A64Imm)
         (not a.out.error)
         (stream-loop a (at a.pc id) (== a.low-pair a.out.used)))
-      (when a.split-ready (split-stream a))
+      (when (and a.split-ready (split-stream a) (stream-tags a)) (return unit))
       (set! a.out.used (- a.out.used 4)))
     (when (!= a.top 0) (emit-results a))
     (set! (at a.epilogues id) a.out.used)
@@ -2173,14 +2239,16 @@
             (let n (- o.used pos))
             (for k 0 functions
               (invariant (<= k functions))
-              (let prev (at a.epilogues k))
+              (let start (- (at a.pc k) n))
               (when
                 (and
-                  (!= prev 0)
-                  (< prev pos)
-                  (equal-bytes (window o.data prev n) (window o.data pos n)))
+                  (== (+ n pos) o.used)
+                  (not (at a.reversed k))
+                  (<= (% (+ (- functions first) k) functions) i)
+                  (in-span start entry (- (u64 pos) entry))
+                  (equal-bytes (window o.data start n) (window o.data pos n)))
                 (set! o.used pos)
-                (emit-branch a 0x14000000 prev))))))
+                (emit-branch a 0x14000000 start))))))
 
       (when (!= a.copies 0)
         (set! (at a.pc 64) o.used)
