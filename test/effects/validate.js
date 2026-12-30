@@ -1111,6 +1111,160 @@ for (const args of [[131066, 7, 65528], [131073, 0, 65528], [-1, 1, 65528],
 }
 assert.equal(runs - ribbonStart, 467481);
 
+// The stripe handler commits a checkpoint after its protected call, not
+// on entry. A wider escape can bypass the commit. Faults restore whichever
+// checkpoint was reached, even if another handler already caught an escape.
+const stencilModule = instantiate(load('stencil'));
+const drawing = new Uint8Array(stencilModule.memory.buffer);
+const snapshot = new DataView(drawing.buffer);
+const stencilExits = new Set(), rollbacks = new Set();
+function stencilModel(bytes) {
+    const seed = bytes[0] || 0;
+    let col = seed, digest = seed ^ 85, saved = [col, digest], committed = false;
+    const base = {
+        skip(n) {
+            if (n === 16) {
+                saved = [col, digest];
+                committed = true;
+            } else {
+                col = (col + n) & 255;
+                digest ^= 128 ^ n;
+            }
+            if (n === 15) throw 473;
+            return col;
+        },
+        mark(g) {
+            digest = (3 * digest + col + g + 1) & 255;
+            col = (col + 1) & 255;
+            if (g === 15) throw 474;
+            return digest;
+        }
+    };
+    const fence = {...base, skip(n) {
+        if (n === 5) throw 47;
+        return base.skip(n);
+    }};
+    const invert = {...fence, mark(g) {
+        const code = fence.mark(g ^ 4);
+        if (g === 7) throw 46;
+        return code;
+    }};
+    const margin = {...invert, skip(n) {
+        if (n !== 11) return invert.skip(n);
+        invert.mark(5);
+        throw 45;
+    }};
+    const stripe = {...margin, mark(g) {
+        if (g !== 6) return margin.mark(g);
+        margin.skip(4);
+        margin.mark(6);
+        throw 44;
+    }};
+    const tab = {...stripe, skip(n) {
+        const place = stripe.skip(n ^ 8);
+        if (n === 2) throw 43;
+        return place;
+    }};
+    const mirror = {...tab, mark(g) {
+        if (g !== 4) return tab.mark(g ^ 1);
+        tab.skip(6);
+        throw 42;
+    }};
+    const edge = {
+        skip(n) {
+            if (n === 0) throw 41;
+            return mirror.skip(n);
+        },
+        mark: g => mirror.mark(g) ^ mirror.skip(1)
+    };
+    const stages = [edge, mirror, tab, stripe, margin, invert, fence, base];
+    const weights = [0, 3, 5, 7, 11, 13, 17, 19];
+    function render(i) {
+        let score = 0;
+        if (i) {
+            try {
+                score = render(i - 1);
+            } catch (e) {
+                if (e !== 40 + i) throw e;
+                stencilExits.add(e);
+                score = e;
+            }
+        }
+        const pad = stages[i], entry = bytes[i + 1] || 0;
+        if (i === 4) pad.skip(16);
+        const place = pad.skip(entry & 15);
+        const printed = pad.mark(entry >>> 4);
+        return (score * weights[i] + (place ^ (printed * 7))) & 255;
+    }
+    let result;
+    try {
+        result = render(7);
+    } catch (e) {
+        if (e !== 473 && e !== 474) throw e;
+        stencilExits.add(e);
+        rollbacks.add(e + ':' + committed);
+        [col, digest] = saved;
+        result = e & 255;
+    }
+    return [result, col, digest, 256 * saved[0] + saved[1]];
+}
+function checkStencil(src, data, dst) {
+    drawing.set(data, src);
+    drawing.fill(0x96, dst, dst + 12);
+    const before = drawing[dst - 1], after = drawing[dst + 12];
+    const result = stencilModule.run(src, data.length, dst);
+    const fields = [0, 4, 8].map(k => snapshot.getUint32(dst + k, true));
+    assert.deepEqual([result, ...fields], stencilModel(data));
+    assert.equal(drawing[dst - 1], before);
+    assert.equal(drawing[dst + 12], after);
+    assert.deepEqual([...drawing.subarray(src, src + data.length)], data);
+    ++runs;
+}
+const stencilStart = runs;
+drawing.fill(0x4e);
+const stencilAnchors = [0, 65, 97, 161, 2, 3, 7, 13, 2, 97, 113, 177, 5, 11, 15, 97,
+                 5, 11, 113, 177, 5, 15, 113, 177, 5, 15, 241, 255, 0, 15, 241, 255];
+for (let x = 0; x < 256; ++x) {
+    const other = (37 * x + 19) & 255;
+    for (const [j, anchor] of stencilAnchors.entries()) {
+        const slot = 1 + (j >>> 2), data = new Array(9).fill(17);
+        data[0] = 7 * j;
+        data[slot] = anchor;
+        data[1 + slot % 8] = x;
+        data[1 + (slot + 1) % 8] = other;
+        checkStencil(65548, data, 65528);
+    }
+    for (let n = 1; n < 9; ++n) {
+        const data = Array.from({length: n}, (_, i) => (x + i * other) & 255);
+        checkStencil(drawing.length - n, data, 65531);
+    }
+    for (let y = 0; y < 256; ++y) {
+        // All adjacent pairs, including the seed and the checkpoint cut.
+        for (let slot = 0; slot < 8; ++slot) {
+            const data = new Array(9).fill(17);
+            data[slot] = x;
+            data[slot + 1] = y;
+            const src = slot % 2 ? drawing.length - 9 : 65527;
+            const dst = slot % 2 ? 65535 - x % 11 : 65536 + y % 5;
+            checkStencil(src, data, dst);
+        }
+    }
+}
+checkStencil(drawing.length, [], drawing.length - 12);
+assert.equal(runs - stencilStart, 8 * 65536 + 10241);
+assert.deepEqual(stencilExits, new Set([41, 42, 43, 44, 45, 46, 47, 473, 474]));
+assert.deepEqual(rollbacks, new Set(['473:false', '473:true', '474:false', '474:true']));
+for (const args of [[131064, 9, 65528], [131073, 0, 65528], [-2, 3, 65528],
+                    [32768, -9, 65528], [32768, 9, -12], [32768, 0, 131061],
+                    [131072, 0, -1], [65534, 65539, 65520], [65548, 9, 131071]]) {
+    unchangedOnTrap(stencilModule, ...args);
+    // The first fault skips the checkpoint; the next two occur after it.
+    for (const [first, last] of [[3, 15], [1, 15], [1, 241], [1, 17]]) {
+        checkStencil(65548, [91, first, 1, 1, 1, 1, 1, 1, last], 65528);
+    }
+}
+assert.equal(runs - stencilStart, 534565);
+
 const raw = new Uint8Array(linear.memory.buffer);
 for (const address of [0, 65534, raw.length - 5]) {
     raw.fill(0x5a);
