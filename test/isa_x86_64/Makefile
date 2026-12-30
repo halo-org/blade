@@ -66,6 +66,10 @@ inspect: $(OUT)/census
 	$(AS) --64 -o $(OUT)/limbs.o $(OUT)/limbs.s
 	objcopy -j .text -O binary $(OUT)/limbs.o $(OUT)/limbs-as.bin
 	cmp $(OUT)/limbs.bin $(OUT)/limbs-as.bin
+	$(OUT)/census --top-byte $(OUT)/top-byte.bin > $(OUT)/top-byte.s
+	$(AS) --64 -o $(OUT)/top-byte.o $(OUT)/top-byte.s
+	objcopy -j .text -O binary $(OUT)/top-byte.o $(OUT)/top-byte-as.bin
+	cmp $(OUT)/top-byte.bin $(OUT)/top-byte-as.bin
 	$(OUT)/census $(OUT)/code.bin $(INPUT)/lisp0 $(INPUT)/blade1 $(INPUT)/blade_rel $(ELFS) $(PROFILES)
 	LC_ALL=C $(OBJDUMP) -D -z -w --no-show-raw-insn -b binary -m i386:x86-64 -Mintel \
 	    $(OUT)/code.bin > $(OUT)/listing

@@ -1371,6 +1371,68 @@ static unsigned limb_carries(uint64_t base)
     return tested;
 }
 
+static unsigned step_condition(unsigned cc, unsigned dec, uint64_t a,
+                               uint64_t z, uint64_t sign, unsigned cf)
+{
+    unsigned of = a == (dec ? sign : sign - 1);
+    unsigned sf = !!(z & sign), zf = !z, even = 1;
+    for (unsigned bit = 0; bit < 8; ++bit) even ^= (z >> bit) & 1;
+    unsigned cond[] = {of,cf,zf,cf | zf,sf,even,sf ^ of,(sf ^ of) | zf};
+    return cond[cc / 2] ^ (cc & 1);
+}
+
+/* Choose the intermediate word so its high byte straddles the signed
+   and unsigned step boundaries. Invert ADD or SUB to get the initial
+   word. The second update changes only that byte, not the lower bytes
+   or the carry from the first operation. */
+static unsigned top_byte_flags(uint64_t base)
+{
+    static const uint8_t edges[] = {0,1,126,127,128,129,254,255};
+    uint8_t data[PAGE], want[PAGE];
+    memset(data, 0x5c, PAGE);
+    unsigned tested = 0, taken[4][16] = {{0}}, flags[4] = {0};
+    for (unsigned i = 0; i < TOP_BYTE_CASES; ++i) {
+        IndexedCase b;
+        encode_top_byte(&b, i);
+        unsigned sub = i & 1, dec = (i >> 1) & 1, bytes = b.width / 8;
+        Sequence seq = {.n = b.size};
+        memcpy(seq.code, b.code, b.size);
+        seq.expected[0] = (sub ? SUB : ADD) + 1;
+        seq.expected[b.next] = (dec ? DEC : INC) + 1;
+        seq.expected[b.move] = SETCC + 1;
+        initial.gpr[b.reg] = base + 512;
+        initial.gpr[b.index] = 21;
+        unsigned off = 512 + 21 * b.scale + b.disp;
+        uint64_t mask = UINT64_MAX >> (64 - b.width);
+        uint64_t rhs = (uint64_t)b.imm & mask;
+        uint64_t edge = (uint64_t)edges[b.edge] << (b.width - 8);
+        edge |= UINT64_C(0x55aa55aa55aa55) & (mask >> 8);
+        for (unsigned inverse = 0; inverse < 2; ++inverse) {
+            initial.rflags = 0x202 | (inverse ? STATUS : 0);
+            uint64_t word = edge ^ (inverse ? mask : 0);
+            uint64_t lhs = (sub ? word + rhs : word - rhs) & mask;
+            unsigned cf = sub ? lhs < rhs : word < lhs;
+            uint8_t high = word >> (b.width - 8), z = dec ? high - 1 : high + 1;
+            memcpy(data + off, &lhs, bytes);
+            memcpy(want, data, PAGE);
+            memcpy(want + off, &word, bytes);
+            want[off + bytes - 1] = z;
+            want[off + FLAG_SLOT] = step_condition(b.cc, dec, high, z, 128, cf);
+            if (!check(0, &seq, data) || memcmp(arena, want, PAGE))
+                fail(tested, &seq, "high-byte update");
+            flags[i & 3] |= 1u << (2 * cf + !z);
+            taken[i & 3][b.cc] += want[off + FLAG_SLOT];
+            ++tested;
+        }
+    }
+    for (unsigned pair = 0; pair < 4; ++pair) {
+        if (flags[pair] != 15) abort();
+        for (unsigned cc = 0; cc < 16; ++cc)
+            if (!taken[pair][cc] || taken[pair][cc] == tested / 64) abort();
+    }
+    return tested;
+}
+
 /* Compare the signed and unsigned conditions after a partial flag write.
    For each encoding use both a boundary word and its bitwise complement. */
 static unsigned partial_flags(uint64_t base)
@@ -1397,14 +1459,10 @@ static unsigned partial_flags(uint64_t base)
             uint64_t a = edges[b.edge] ^ (inverse ? mask : 0);
             uint64_t z = (dec ? a - 1 : a + 1) & mask;
             unsigned cf = a < ((uint64_t)b.imm & mask);
-            unsigned of = a == (dec ? sign : sign - 1);
-            unsigned sf = !!(z & sign), zf = !z, even = 1;
-            for (unsigned bit = 0; bit < 8; ++bit) even ^= (z >> bit) & 1;
-            unsigned cond[] = {of,cf,zf,cf | zf,sf,even,sf ^ of,(sf ^ of) | zf};
             memcpy(data + off, &a, b.width / 8);
             memcpy(want, data, PAGE);
             memcpy(want + off, &z, b.width / 8);
-            want[off + FLAG_SLOT] = cond[b.cc / 2] ^ (b.cc & 1);
+            want[off + FLAG_SLOT] = step_condition(b.cc, dec, a, z, sign, cf);
             if (!check(0, &seq, data) || memcmp(arena, want, PAGE))
                 fail(tested, &seq, "indexed partial flags");
             taken[b.cc] += want[off + FLAG_SLOT];
@@ -1580,7 +1638,10 @@ static void differential(unsigned count)
     if (byte_ops != 2 * BYTE_CARRY_CASES) abort();
     unsigned limbs = limb_carries(base);
     if (limbs != 2 * LIMB_CASES) abort();
-    extended += updates + partial + updated + shifts + unary + aliases + byte_ops + limbs;
+    unsigned top = top_byte_flags(base);
+    if (top != 2 * TOP_BYTE_CASES) abort();
+    extended += updates + partial + updated + shifts + unary + aliases + byte_ops + limbs + top;
+    printf("top_byte_sequences=%u\n", top);
     printf("limb_sequences=%u\n", limbs);
     printf("byte_carry_sequences=%u\n", byte_ops);
     printf("byte_alias_sequences=%u\n", aliases);
