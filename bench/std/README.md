@@ -2242,3 +2242,46 @@ across 2,520 ticks, resolve the earliest collisions, enumerate jump paths
 and topple the tallest pile once at a time. They compare result lengths,
 bytes and SHA-512 digests with the same input coverage as the ranking
 benchmarks. Digest checks use Python and libsodium.
+
+## Trading and retail
+
+Each `zyshop-<operation>-<n>-<salt>` row uses the same sequences and
+checksum scheme as the mirror benchmarks. Result fields take one byte.
+
+- `zyshop_bids` accepts single-unit orders. Digits below four buy and
+  the rest sell. The low two bits give the limit price. A buyer takes
+  the cheapest ask at or below its limit. A seller takes the highest
+  bid at or above its limit. A queue for each side and price breaks
+  ties in arrival order. Each trade records the zero-based index and
+  price of the order it took. An order that joins a queue instead
+  records 255 twice.
+- `zyshop_coupons` prices items at one plus their digit. Paying full
+  price earns one coupon on items costing at least five. Spending one
+  coupon takes any item for free and earns nothing. Tracking the least
+  cash spent for each coupon balance gives two results per prefix:
+  minimum spending and the largest balance that attains it.
+- `zyshop_labels` replaces prices with the nearest of one to four tags
+  chosen from zero through seven. For each tag count it records the
+  least total absolute change. Each tag serves a contiguous interval
+  of prices. For one interval, choosing a median moves only the smaller
+  population across each gap between successive prices. Summing these
+  counts gives the interval cost. Trying each last interval finds the
+  best split for each prefix of the eight price levels.
+- `zyshop_racks` reads requests for eight items. A missing item must
+  load onto the rack, displacing another if the rack is full. A reverse
+  scan finds the next request for each item. Evicting the one needed
+  farthest in the future minimizes loads. Items never needed again come
+  first for eviction. For each capacity from one to four the result
+  records cumulative loads after every request, starting with an empty
+  rack.
+- `zyshop_stamps` supplies unlimited stamps of each digit plus one.
+  For amounts from one to 64 it tries each last stamp to find the
+  fewest stamps needed, capping the count at nine. For each budget of
+  one through eight stamps the result gives the length of the unbroken
+  range starting at one and the total number of distinct positive
+  amounts reachable within budget.
+
+Independent Python checks search a list of open orders, keep all
+reachable spending and coupon pairs, enumerate tag sets, try every
+choice of rack eviction and extend sets of reachable postage amounts.
+Input coverage and digest checks match the mirror benchmarks.
