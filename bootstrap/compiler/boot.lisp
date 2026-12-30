@@ -98,6 +98,7 @@
 ; the suffix. For a crossing jump it may be smaller. Check that suffix
 ; separately before recursing so each copy stays within 512 bytes.
 (define settle (lambda (p delta)
+  (set! held #f)
   (set! pending (cdr pending))
   (if (< delta 128)
     (begin
@@ -111,7 +112,7 @@
       (if (>= zero-pc p) (set! zero-pc (- zero-pc delta)) nil)
       (if (>= ret-pc p) (set! ret-pc (- ret-pc delta)) nil)
       (if (> (car calls) p) (slide-calls calls p delta) nil)
-      (set! held #f) (set! value-end #f))
+      (set! value-end #f))
     (store-le! image (- p 4) delta 4))
   (if (pair? targets)
     (if (null? pending) (set! targets nil)
@@ -133,9 +134,11 @@
 (define rel (lambda (site)
   (if (= site pending) (settle (car site) (- pc (car site)))
     (if (pair? (car site)) (begin (rel (cdr site)) (rel (car site)))
-      (if (<= (car site) frozen)
-        (begin (store-le! image (- (car site) 4) (- pc (car site)) 4) (freeze))
-        (begin (set-car! site (cons pc (car site))) (set! targets (cons (car site) targets))))))))
+      (begin
+        (set! held #f)
+        (if (<= (car site) frozen)
+          (begin (store-le! image (- (car site) 4) (- pc (car site)) 4) (freeze))
+          (begin (set-car! site (cons pc (car site))) (set! targets (cons (car site) targets)))))))))
 (define back (lambda (top)
   (if (< (- pc top) 127) (le (+ 0xeb (* 256 (- top (+ pc 2)))) 2)
     (le (+ 0xe9 (* 256 (- top (+ pc 5)))) 5)) (freeze)))
@@ -574,8 +577,9 @@
 (define clear-slot (lambda (size off)
   (offset lea-frame off) (clear-block size (assq size clear-ops)) off))
 (define cleared (lambda (size) (clear-slot size (reserve size))))
-; A fresh scalar binding leaves its value in RAX. Code motion and loop
-; entry invalidate the marker. Direct argument pushes preserve RAX.
+; A scalar binding or assignment leaves the slot value in RAX. Direct
+; argument pushes preserve it. Invalidate at every branch target and
+; loop head since another path may have skipped the assignment.
 (define held #f) (define held-offset 0)
 ; Builtins take precedence even when a local has the same spelling.
 ; Only a binding with a builtin spelling can hide one from a fast
@@ -1651,7 +1655,8 @@
             (if (= (car b) 'u64) #t (word? (car b)))) #f) #f)
     (offset 0x45ff48 (cdr b))
     (if (if b (if (pair? (car b)) (not (assq (car (car b)) aggregates)) #t) #f)
-      (begin (typed (car b) x) (offset 0x458948 (cdr b)))
+      (begin (typed (car b) x) (offset 0x458948 (cdr b))
+        (set! held-offset (cdr b)) (set! held pc))
       (write-value (address k) x bounds-site)))))
 ; LEAVE; RET or LEAVE; RET imm16. Count the hidden result pointer too.
 (define ret-code 0) (define ret-width 0)
