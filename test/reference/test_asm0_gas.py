@@ -451,6 +451,18 @@ def borrow_displacements():
                 yield from lane_operands(disp, lane)
 
 
+def square_displacements():
+    # Put a byte and its full square in adjacent fields. Carries from
+    # the low product byte feed the next one, with independent sign
+    # toggles to distinguish both bytes from sign-extended operands.
+    for high in (0x2f, -0x2f):
+        for lane in range(256):
+            product = lane * lane
+            for toggle in (0, 0x80, 0x8000, 0x8080):
+                disp = (high << 24) | (lane << 16) | (product ^ toggle)
+                yield from lane_operands(disp, lane)
+
+
 def move_lanes():
     # Walk a changed byte through every lane of two nonuniform constants.
     # A write to a 32-bit register zeroes its high half. Every 64-bit
@@ -1433,6 +1445,28 @@ def flag_gap_links():
                     yield f'lea {base},head_{other}', f'lea {base},[rip+head_{other}]'
 
 
+def xor_gap_links():
+    # Mix both directions of memory XOR. Keep the two signed branch
+    # limits one SIB byte away and pair each cell with another that
+    # changes register bank, displacement size and operand order.
+    for band, disp in enumerate((-257, -64, 64, 257)):
+        for store in range(2):
+            for i, base in enumerate(REGS):
+                mem = f'[{base}{disp:+}]'
+                for j, reg in enumerate(REGS):
+                    n = band * 512 + store * 256 + i * 16 + j
+                    other = n ^ 0x38b
+                    gap = (122 if j & 1 else 127) - (4 if -128 <= disp < 128 else 7)
+                    op = f'xor {mem},{reg}' if store else f'xor {reg},{mem}'
+                    yield f'jns out_{n}', f'{{disp32}} jns out_{n}'
+                    yield f':mix_{n} {op}', f'mix_{n}: {op}'
+                    yield '"' + 'x' * gap + '"', f'.fill {gap},1,120'
+                    yield f':out_{n} jbe mix_{n}', f'out_{n}: {{disp32}} jbe mix_{n}'
+                    call = f'call mix_{other}'
+                    yield call, call
+                    yield f'lea {reg},out_{other}', f'lea {reg},[rip+out_{other}]'
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -1797,6 +1831,8 @@ def differential(asm):
     assert ripple == 2621440, ripple
     borrow = cross_independent(asm, borrow_displacements())
     assert borrow == 2621440, borrow
+    square = cross_independent(asm, square_displacements())
+    assert square == 2621440, square
     lanes = cross_independent(asm, move_lanes())
     assert lanes == 48960, lanes
     wide = cross_independent(asm, wide_moves())
@@ -1895,18 +1931,20 @@ def differential(asm):
     assert byte_gaps == 12288, byte_gaps
     flag_gaps = cross_check(asm, flag_gap_links())
     assert flag_gaps == 12288, flag_gaps
+    xor_gaps = cross_check(asm, xor_gap_links())
+    assert xor_gaps == 12288, xor_gaps
     relative = fixups + chains + nested + strided + shifts + arithmetic
     relative += variable + products + quotients + links + comparisons + widths
     relative += directions + constants + stacks + payloads + accesses + boundaries
     relative += aliases + extensions + neighbors + padded + backward + gaps + calls + jumps
     relative += wide_gaps + conditional + addresses + stack_gaps + memory_gaps
-    relative += immediate_gaps + shift_gaps + byte_gaps + flag_gaps
+    relative += immediate_gaps + shift_gaps + byte_gaps + flag_gaps + xor_gaps
     unsupported, malformed = rejected(asm)
     assert (unsupported, malformed) == (74064, 1295)
     total = len(batch) + 6 + extra + edges + disp8 + sib
     total += alu + extreme + carries + interior + seams + signs + ends + adjacent
     total += alternating + mirrored + nibbles + rotated + gray
-    total += shifted + spread + packed + zigzag + ripple + borrow
+    total += shifted + spread + packed + zigzag + ripple + borrow + square
     total += lanes + wide + high + split + separated + complements + borrows
     total += swapped + decimal + unaligned + extended + words + immediates + widened
     print(f'GNU as: exact seed match, {total} instructions, '
