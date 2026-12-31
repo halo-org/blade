@@ -1,0 +1,1056 @@
+(module Codec
+  (pure)
+  (export JsonBuf json-buf json-length json-data json-ok json-done start-object
+    end-object start-array end-array field-object field-array field-str field-u64
+    field-i64 field-bool field-null item-str item-u64 item-i64 item-bool item-null
+    json-unescape json-u64 json-i64 json-bool json-null FieldReady FieldsDone FieldError
+    JsonScan json-scan scan-status scan-field scan-key scan-key-token scan-value
+    JsonField scan-view CsvRow csv-row csv-field csv-end-row csv-length csv-data csv-ok
+    CsvScan csv-scan csv-next csv-status csv-cell-length RowReady FieldFull)
+  (import)
+
+  (type JsonBuf Encoder)
+
+  (struct Encoder
+    (out (mut-slice u8))
+    (used u64)
+    (depth u64)
+    (objects u64)
+    (comma bool)
+    (raw bool)
+    (ok bool))
+
+  (fn json-buf ((out (mut-slice u8))) JsonBuf
+    (uses (read out))
+    (bounds (stack 128) (heap 0) (steps 64))
+    (spec
+      (ensures (== result.used 0) (== result.depth 0) (== result.ok true)))
+
+    (return (Encoder out 0 0 0 false false true)))
+
+  (fn json-length ((w (ref JsonBuf))) u64
+    (uses (read w))
+    (bounds (stack 32) (heap 0) (steps 16))
+    (spec
+      (ensures (== result w.used)))
+
+    (return w.used))
+
+  (fn json-data ((w (ref JsonBuf))) (slice u8)
+    (uses (read w))
+    (bounds (stack 80) (heap 0) (steps 64))
+    (spec
+      (ensures (== (len result) w.used) (== result (window w.out 0 w.used))))
+
+    (return (window w.out 0 w.used)))
+
+  (fn json-ok ((w (ref JsonBuf))) bool
+    (uses (read w))
+    (bounds (stack 32) (heap 0) (steps 16))
+    (spec
+      (ensures (== result w.ok)))
+
+    (return w.ok))
+
+  (fn advance ((pos u64) (capacity u64)) u64
+    (bounds (stack 48) (heap 0) (steps 32))
+    (spec
+      (ensures
+        (== result (select (>= pos capacity) capacity (+ pos 1)))
+        (<= result capacity)))
+
+    (when (>= pos capacity) (return capacity))
+    (return (+ pos 1)))
+
+  (fn emit ((w (ref JsonBuf)) (c u8)) unit
+    (uses (write w))
+    (bounds (stack 96) (heap 0) (steps 96))
+
+    (when (>= w.used (len w.out)) (set! w.ok false))
+    (when w.ok
+      (let p w.used)
+      (set! (at w.out p) c)
+      (let next (advance p (len w.out)))
+      (assert (> next p))
+      (assert (<= next (len w.out)))
+      (set! w.used next))
+    (return unit))
+
+  (fn json-done ((w (ref JsonBuf))) bool
+    (uses (read w))
+    (bounds (stack 32) (heap 0) (steps 32))
+    (spec
+      (ensures (== result (and w.ok (== w.depth 0) w.comma))))
+
+    (return (and w.ok (== w.depth 0) w.comma)))
+
+  (fn utf-width ((src (slice u8)) (i u64)) u64
+    (uses (read src))
+    (bounds (stack 112) (heap 0) (steps 256))
+
+    (when (>= i (len src)) (return 0))
+    (let c (at src i))
+    (when (< c 128) (return 1))
+    (when (or (< c 194) (> c 244)) (return 0))
+    (let n (+ 2 (u64 (>= c 224)) (u64 (>= c 240))))
+    (when (> n (- (len src) i)) (return 0))
+    (let second (at src (+ i 1)))
+    (when
+      (or
+        (and (== c 224) (< second 160))
+        (and (== c 237) (> second 159))
+        (and (== c 240) (< second 144))
+        (and (== c 244) (> second 143)))
+      (return 0))
+    (for j 1 4
+      (when (and (< j n) (!= (& (at src (+ i j)) 192) 128)) (return 0)))
+
+    (return n))
+
+  (fn escape ((c u8)) u8
+    (bounds (stack 32) (heap 0) (steps 64))
+
+    (when (or (== c 34) (== c 92)) (return c))
+    (when (== c 8) (return 98))
+    (when (== c 12) (return 102))
+    (when (== c 10) (return 110))
+    (when (== c 13) (return 114))
+    (when (== c 9) (return 116))
+    (return 0))
+
+  (fn quoted-byte ((w (ref JsonBuf)) (c u8)) unit
+    (uses (write w))
+    (bounds (stack 208) (heap 0) (steps 1600))
+
+    (when (and (>= c 32) (!= c 34) (!= c 92)) (return (emit w c)))
+    (emit w 92)
+    (let short (escape c))
+    (when (!= short 0) (return (emit w short)))
+    (emit w 117)
+    (emit w 48)
+    (emit w 48)
+    (emit w (+ 48 (>> c 4)))
+    (return (emit w (at "0123456789abcdef" (& c 15)))))
+
+  (fn quote-text ((w (ref JsonBuf)) (src (slice u8))) unit
+    (uses (write w) (read src))
+    (bounds (stack 336) (heap 0) (steps 2100000000))
+
+    (let size (len src))
+    (when (> size 1048576)
+      (set! w.ok false)
+      (return unit))
+    (emit w 34)
+    (let (mut next) (type u64 0))
+    (assert (<= size 1048576))
+    (for i 0 size
+      (when (not w.ok) (return unit))
+      (let c (at src i))
+      (when (and (>= c 128) (>= i next))
+        (let width (utf-width src i))
+        (when (== width 0)
+          (set! w.ok false)
+          (return unit))
+        (set! next (+ i width)))
+      (quoted-byte w c))
+
+    (return (emit w 34)))
+
+  (fn prefix-value ((w (ref JsonBuf)) (key (slice u8)) (named bool)) unit
+    (uses (write w) (read key))
+    (bounds (stack 432) (heap 0) (steps 2100000500))
+
+    (when
+      (or
+        (not w.ok) w.raw
+        (and (== w.depth 0) w.comma)
+        (!= named (== (& w.objects 1) 1)))
+      (set! w.ok false)
+      (return unit))
+    (when w.comma (emit w 44))
+    (when named
+      (quote-text w key)
+      (emit w 58))
+    (set! w.comma true)
+    (return unit))
+
+  (fn push-container ((w (ref JsonBuf)) (key (slice u8)) (named bool) (object bool))
+    unit
+    (uses (write w) (read key))
+    (bounds (stack 512) (heap 0) (steps 2100001000))
+
+    (when (>= w.depth 64)
+      (set! w.ok false)
+      (return unit))
+    (prefix-value w key named)
+    (emit w (select object 123 91))
+    (set! w.objects (| (<< w.objects 1) (u64 object)))
+    (set! w.depth (+ w.depth 1))
+    (set! w.comma false)
+    (return unit))
+
+  (fn pop-container ((w (ref JsonBuf)) (object bool)) unit
+    (uses (write w))
+    (bounds (stack 224) (heap 0) (steps 256))
+
+    (when (or (== w.depth 0) (!= object (== (& w.objects 1) 1)))
+      (set! w.ok false)
+      (return unit))
+    (emit w (select object 125 93))
+    (set! w.objects (>> w.objects 1))
+    (set! w.depth (- w.depth 1))
+    (set! w.comma true)
+    (return unit))
+
+  (fn start-object ((w (ref JsonBuf))) u64
+    (uses (write w))
+    (bounds (stack 608) (heap 0) (steps 2100001100))
+    (spec
+      (ensures (== result (json-length w))))
+
+    (push-container w "" false true)
+    (return w.used))
+
+  (fn start-array ((w (ref JsonBuf))) u64
+    (uses (write w))
+    (bounds (stack 608) (heap 0) (steps 2100001100))
+    (spec
+      (ensures (== result (json-length w))))
+
+    (push-container w "" false false)
+    (return w.used))
+
+  (fn end-object ((w (ref JsonBuf))) u64
+    (uses (write w))
+    (bounds (stack 288) (heap 0) (steps 288))
+    (spec
+      (ensures (== result (json-length w))))
+
+    (pop-container w true)
+    (return w.used))
+
+  (fn end-array ((w (ref JsonBuf))) u64
+    (uses (write w))
+    (bounds (stack 288) (heap 0) (steps 288))
+    (spec
+      (ensures (== result (json-length w))))
+
+    (pop-container w false)
+    (return w.used))
+
+  (fn field-object ((w (ref JsonBuf)) (key (slice u8))) u64
+    (uses (write w) (read key))
+    (bounds (stack 608) (heap 0) (steps 2100001100))
+    (spec
+      (ensures (== result (json-length w))))
+
+    (push-container w key true true)
+    (return w.used))
+
+  (fn field-array ((w (ref JsonBuf)) (key (slice u8))) u64
+    (uses (write w) (read key))
+    (bounds (stack 608) (heap 0) (steps 2100001100))
+    (spec
+      (ensures (== result (json-length w))))
+
+    (push-container w key true false)
+    (return w.used))
+
+  (fn decimal ((w (ref JsonBuf)) (bits u64) (negative bool)) unit
+    (uses (write w))
+    (bounds (stack 272) (heap 0) (steps 5200))
+
+    (when negative (emit w 45))
+    (let (mut n) (type u64 (select negative (sub64 0 bits) bits)))
+    (let (mut digits) (type (array u8 20)))
+    (let (mut start) (type u64 19))
+    (for i 0 20
+      (when (or (== i 0) (!= n 0))
+        (set! start (- 19 i))
+        (set! (at digits start) (+ 48 (% n 10)))
+        (set! n (/ n 10))))
+
+    (for i 0 20
+      (when (>= i start) (emit w (at digits i))))
+
+    (return unit))
+
+  (fn literal ((w (ref JsonBuf)) (word (slice u8))) unit
+    (uses (write w) (read word))
+    (bounds (stack 224) (heap 0) (steps 1024))
+
+    (for i 0 5
+      (when (< i (len word)) (emit w (at word i))))
+
+    (return unit))
+
+  (fn field-str ((w (ref JsonBuf)) (key (slice u8)) (value (slice u8))) u64
+    (uses (write w) (read key value))
+    (bounds (stack 544) (heap 0) (steps 4200000600))
+    (spec
+      (ensures (== result (json-length w))))
+
+    (prefix-value w key true)
+    (quote-text w value)
+    (return w.used))
+
+  (fn field-u64 ((w (ref JsonBuf)) (key (slice u8)) (value u64)) u64
+    (uses (write w) (read key))
+    (bounds (stack 544) (heap 0) (steps 2100005900))
+    (spec
+      (ensures (== result (json-length w))))
+
+    (prefix-value w key true)
+    (decimal w value false)
+    (return w.used))
+
+  (fn field-i64 ((w (ref JsonBuf)) (key (slice u8)) (value i64)) u64
+    (uses (write w) (read key))
+    (bounds (stack 544) (heap 0) (steps 2100005900))
+    (spec
+      (ensures (== result (json-length w))))
+
+    (prefix-value w key true)
+    (decimal w (u64 value) (< value 0))
+    (return w.used))
+
+  (fn field-bool ((w (ref JsonBuf)) (key (slice u8)) (value bool)) u64
+    (uses (write w) (read key))
+    (bounds (stack 544) (heap 0) (steps 2100001700))
+    (spec
+      (ensures (== result (json-length w))))
+
+    (prefix-value w key true)
+    (literal w (select value "true" "false"))
+    (return w.used))
+
+  (fn field-null ((w (ref JsonBuf)) (key (slice u8))) u64
+    (uses (write w) (read key))
+    (bounds (stack 544) (heap 0) (steps 2100001700))
+    (spec
+      (ensures (== result (json-length w))))
+
+    (prefix-value w key true)
+    (literal w "null")
+    (return w.used))
+
+  (fn item-str ((w (ref JsonBuf)) (value (slice u8))) u64
+    (uses (write w) (read value))
+    (bounds (stack 544) (heap 0) (steps 4200000600))
+    (spec
+      (ensures (== result (json-length w))))
+
+    (prefix-value w "" false)
+    (quote-text w value)
+    (return w.used))
+
+  (fn item-u64 ((w (ref JsonBuf)) (value u64)) u64
+    (uses (write w))
+    (bounds (stack 544) (heap 0) (steps 2100005900))
+    (spec
+      (ensures (== result (json-length w))))
+
+    (prefix-value w "" false)
+    (decimal w value false)
+    (return w.used))
+
+  (fn item-i64 ((w (ref JsonBuf)) (value i64)) u64
+    (uses (write w))
+    (bounds (stack 544) (heap 0) (steps 2100005900))
+    (spec
+      (ensures (== result (json-length w))))
+
+    (prefix-value w "" false)
+    (decimal w (u64 value) (< value 0))
+    (return w.used))
+
+  (fn item-bool ((w (ref JsonBuf)) (value bool)) u64
+    (uses (write w))
+    (bounds (stack 544) (heap 0) (steps 2100001700))
+    (spec
+      (ensures (== result (json-length w))))
+
+    (prefix-value w "" false)
+    (literal w (select value "true" "false"))
+    (return w.used))
+
+  (fn item-null ((w (ref JsonBuf))) u64
+    (uses (write w))
+    (bounds (stack 544) (heap 0) (steps 2100001700))
+    (spec
+      (ensures (== result (json-length w))))
+
+    (prefix-value w "" false)
+    (literal w "null")
+    (return w.used))
+
+  (struct Escape
+    (point u64)
+    (width u64))
+
+  (fn quad ((src (slice u8)) (pos u64)) u64
+    (uses (read src))
+    (bounds (stack 96) (heap 0) (steps 288))
+
+    (let (mut x) (type u64 0))
+    (for i 0 4
+      (let c (at src (+ pos i)))
+      (let lower (| c 32))
+      (set! x (<< x 4))
+      (if (and (>= c 48) (<= c 57))
+        (body
+          (set! x (+ x (- c 48))))
+        (body
+          (when (or (< lower 97) (> lower 102)) (return 65536))
+          (set! x (+ x (- lower 87))))))
+
+    (return x))
+
+  (fn escaped ((src (slice u8)) (pos u64)) Escape
+    (uses (read src))
+    (bounds (stack 352) (heap 0) (steps 864))
+
+    (let left (- (len src) pos))
+    (when (< left 2) (return (Escape 0 0)))
+    (let c (at src (+ pos 1)))
+    (when (or (== c 34) (== c 47) (== c 92)) (return (Escape c 2)))
+    (when (== c 98) (return (Escape 8 2)))
+    (when (== c 102) (return (Escape 12 2)))
+    (when (== c 110) (return (Escape 10 2)))
+    (when (== c 114) (return (Escape 13 2)))
+    (when (== c 116) (return (Escape 9 2)))
+    (when (or (!= c 117) (< left 6)) (return (Escape 0 0)))
+    (let hi (quad src (+ pos 2)))
+    (when (> hi 65535) (return (Escape 0 0)))
+    (when (or (< hi 0xd800) (> hi 0xdfff)) (return (Escape hi 6)))
+    (when
+      (or
+        (>= hi 0xdc00)
+        (< left 12)
+        (!= (at src (+ pos 6)) 92)
+        (!= (at src (+ pos 7)) 117))
+      (return (Escape 0 0)))
+    (let lo (quad src (+ pos 8)))
+    (when (or (< lo 0xdc00) (> lo 0xdfff)) (return (Escape 0 0)))
+    (return (Escape (+ 0x10000 (<< (- hi 0xd800) 10) (- lo 0xdc00)) 12)))
+
+  (fn put-scalar ((w (ref JsonBuf)) (x u64)) unit
+    (uses (write w))
+    (bounds (stack 224) (heap 0) (steps 864))
+
+    (when (< x 128) (return (emit w (u8 x))))
+    (if (< x 2048)
+      (body
+        (emit w (| 192 (>> x 6))))
+      (body
+        (if (< x 65536)
+          (body
+            (emit w (| 224 (>> x 12))))
+          (body
+            (emit w (| 240 (>> x 18)))
+            (emit w (| 128 (& (>> x 12) 63)))))
+        (emit w (| 128 (& (>> x 6) 63)))))
+    (return (emit w (| 128 (& x 63)))))
+
+  (fn decode-text ((w (ref JsonBuf)) (token (slice u8))) unit
+    (uses (write w) (read token))
+    (bounds (stack 512) (heap 0) (steps 3100000000))
+
+    (when (or w.raw w.comma (!= w.depth 0))
+      (set! w.ok false)
+      (return unit))
+    (set! w.raw true)
+    (let n (len token))
+    (when (or (< n 2) (> n 1048576) (!= (at token 0) 34) (!= (at token (- n 1)) 34))
+      (set! w.ok false)
+      (return unit))
+    (let stop (- n 1))
+    (let (mut pos) (type u64 1))
+    (for step 0 1048576
+      (when (or (not w.ok) (== pos stop)) (return unit))
+      (let c (at token pos))
+      (when (or (< c 32) (== c 34))
+        (set! w.ok false)
+        (return unit))
+      (if (== c 92)
+        (body
+          (let esc (escaped token pos))
+          (when (or (== esc.width 0) (> esc.width (- stop pos)))
+            (set! w.ok false)
+            (return unit))
+          (put-scalar w esc.point)
+          (set! pos (+ pos esc.width)))
+        (body
+          (let width (utf-width token pos))
+          (when (== width 0)
+            (set! w.ok false)
+            (return unit))
+          (for i 0 4
+            (when (< i width) (emit w (at token (+ pos i)))))
+
+          (set! pos (+ pos width)))))
+
+    (set! w.ok false)
+    (return unit))
+
+  (fn json-unescape ((w (ref JsonBuf)) (token (slice u8))) u64
+    (uses (write w) (read token))
+    (bounds (stack 592) (heap 0) (steps 3100000100))
+    (spec
+      (ensures (== result (json-length w))))
+
+    (decode-text w token)
+    (return w.used))
+
+  (fn digits ((text (slice u8)) (start u64) (limit u64) (out (array u64 1))) bool
+    (uses (read text) (write out))
+    (bounds (stack 128) (heap 0) (steps 1536))
+
+    (let n (len text))
+    (when (or (<= n start) (> n 20)) (return false))
+    (when (and (== (at text start) 48) (> (- n start) 1)) (return false))
+    (let (mut x) (type u64 0))
+    (for i 0 20
+      (when (and (>= i start) (< i n))
+        (let c (at text i))
+        (when (or (< c 48) (> c 57)) (return false))
+        (let d (- c 48))
+        (when (> x (/ (- limit d) 10)) (return false))
+        (set! x (+ (* x 10) d))))
+
+    (set! (at out 0) x)
+    (return true))
+
+  (fn json-u64 ((text (slice u8)) (out (array u64 1))) bool
+    (uses (read text) (write out))
+    (bounds (stack 208) (heap 0) (steps 1664))
+    (spec
+      (ensures (implies result (> (len text) 0)) (implies result (<= (len text) 20))))
+
+    (when (<= (len text) 0) (return false))
+    (when (> (len text) 20) (return false))
+    (return (digits text 0 0xffffffffffffffff out)))
+
+  (fn json-i64 ((text (slice u8)) (out (array i64 1))) bool
+    (uses (read text) (write out))
+    (bounds (stack 272) (heap 0) (steps 1664))
+    (spec
+      (ensures (implies result (> (len text) 0)) (implies result (<= (len text) 20))))
+
+    (when (<= (len text) 0) (return false))
+    (when (> (len text) 20) (return false))
+    (let negative (== (at text 0) 45))
+    (let sign (u64 negative))
+    (let (mut value) (type (array u64 1)))
+    (when (not (digits text sign (+ 0x7fffffffffffffff sign) value)) (return false))
+    (let magnitude (at value 0))
+    (set! (at out 0) (i64 (select negative (sub64 0 magnitude) magnitude)))
+    (return true))
+
+  (fn spells ((src (slice u8)) (i u64) (word (slice u8))) bool
+    (uses (read src word))
+    (bounds (stack 80) (heap 0) (steps 192))
+
+    (when (> (len word) (- (len src) i)) (return false))
+    (for j 0 5
+      (when (and (< j (len word)) (!= (at src (+ i j)) (at word j))) (return false)))
+
+    (return true))
+
+  (fn json-bool ((text (slice u8)) (out (array bool 1))) bool
+    (uses (read text) (write out))
+    (bounds (stack 192) (heap 0) (steps 512))
+    (spec
+      (ensures (implies result (>= (len text) 4)) (implies result (<= (len text) 5))))
+
+    (when (< (len text) 4) (return false))
+    (when (> (len text) 5) (return false))
+    (let yes (== (len text) 4))
+    (when (not (spells text 0 (select yes "true" "false"))) (return false))
+    (set! (at out 0) yes)
+    (return true))
+
+  (fn json-null ((text (slice u8))) bool
+    (uses (read text))
+    (bounds (stack 160) (heap 0) (steps 232))
+    (spec
+      (ensures (implies result (== (len text) 4))))
+
+    (when (!= (len text) 4) (return false))
+    (return (spells text 0 "null")))
+
+  (const FieldReady u64 1)
+
+  (const FieldsDone u64 2)
+
+  (const FieldError u64 3)
+
+  (type JsonScan Decoder)
+
+  (struct Decoder
+    (raw-name (slice u8))
+    (raw-value (slice u8))
+    (src (slice u8))
+    (offset u64)
+    (status u64)
+    (name u64)
+    (names u64)
+    (key u64)
+    (keys u64)
+    (value u64)
+    (size u64))
+
+  (fn json-scan ((src (slice u8))) JsonScan
+    (uses (read src))
+    (bounds (stack 192) (heap 0) (steps 32))
+    (spec
+      (ensures (== result.offset 0) (== result.status 0) (== result.size 0)))
+
+    (let empty (window src 0 0))
+    (return (Decoder empty empty src 0 0 0 0 0 0 0 0)))
+
+  (fn scan-status ((r (ref JsonScan))) u64
+    (uses (read r))
+    (bounds (stack 32) (heap 0) (steps 8))
+    (spec
+      (ensures (== result r.status)))
+
+    (return r.status))
+
+  (fn scan-key ((r (ref JsonScan))) (slice u8)
+    (uses (read r))
+    (bounds (stack 80) (heap 0) (steps 32))
+    (spec
+      (ensures (== (len result) r.names) (== result (window r.src r.name r.names))))
+
+    (return (window r.src r.name r.names)))
+
+  (fn scan-key-token ((r (ref JsonScan))) (slice u8)
+    (uses (read r))
+    (bounds (stack 80) (heap 0) (steps 32))
+    (spec
+      (ensures (== (len result) r.keys) (== result (window r.src r.key r.keys))))
+
+    (return (window r.src r.key r.keys)))
+
+  (fn scan-value ((r (ref JsonScan))) (slice u8)
+    (uses (read r))
+    (bounds (stack 80) (heap 0) (steps 32))
+    (spec
+      (ensures (== (len result) r.size) (== result (window r.src r.value r.size))))
+
+    (return (window r.src r.value r.size)))
+
+  (struct JsonField (open-record)
+    (key (slice u8))
+    (value (slice u8))
+    (offset u64)
+    (length u64))
+
+  (fn scan-view ((r (ref JsonScan))) JsonField
+    (uses (read r))
+    (bounds (stack 240) (heap 0) (steps 128))
+    (spec
+      (ensures (== result.offset r.value) (== result.length r.size)))
+
+    (return (JsonField r.raw-name r.raw-value r.value r.size)))
+
+  (enum Phase u8
+    (Start 0)
+    (FirstKey 1)
+    (Key 2)
+    (Colon 3)
+    (FirstItem 4)
+    (Value 5)
+    (Tail 6)
+    (Closed 7))
+
+  (enum Number u8
+    (None 0)
+    (Minus 1)
+    (Zero 2)
+    (Integer 3)
+    (Dot 4)
+    (Fraction 5)
+    (Exponent 6)
+    (Sign 7)
+    (Power 8)
+    (Invalid 9))
+
+  (struct Syntax
+    (depth u64)
+    (objects u64)
+    (phase Phase)
+    (part Number)
+    (quoted bool)
+    (more bool)
+    (key u64)
+    (end-key u64)
+    (value u64)
+    (end-value u64))
+
+  (fn number-step ((part Number) (c u8)) Number
+    (uses (read part))
+    (bounds (stack 64) (heap 0) (steps 224))
+
+    (when (and (>= c 48) (<= c 57))
+      (when (== part Number.Zero) (return Number.Invalid))
+      (when (>= part Number.Exponent) (return Number.Power))
+      (when (>= part Number.Dot) (return Number.Fraction))
+      (when (and (< part Number.Zero) (== c 48)) (return Number.Zero))
+      (return Number.Integer))
+    (when (and (== c 45) (== part Number.None)) (return Number.Minus))
+    (when (and (or (== c 43) (== c 45)) (== part Number.Exponent)) (return Number.Sign))
+    (let whole (or (== part Number.Integer) (== part Number.Zero)))
+    (when (and whole (== c 46)) (return Number.Dot))
+    (when (and (or whole (== part Number.Fraction)) (or (== c 69) (== c 101)))
+      (return Number.Exponent))
+    (when (or whole (== part Number.Fraction) (== part Number.Power))
+      (return Number.None))
+    (return Number.Invalid))
+
+  (fn string-step ((p (ref Syntax)) (src (slice u8)) (i u64) (c u8)) u64
+    (uses (write p) (read src))
+    (bounds (stack 448) (heap 0) (steps 1248))
+
+    (when (< c 32) (return 0))
+    (when (== c 92)
+      (let esc (escaped src i))
+      (return esc.width))
+    (when (!= c 34) (return (utf-width src i)))
+    (set! p.quoted false)
+    (if (== p.phase Phase.Key)
+      (body
+        (when (== p.depth 1) (set! p.end-key (+ i 1)))
+        (set! p.phase Phase.Colon))
+      (body
+        (set! p.phase Phase.Tail)))
+    (return 1))
+
+  (fn read-value ((p (ref Syntax)) (src (slice u8)) (i u64) (c u8)) u64
+    (uses (write p) (read src))
+    (bounds (stack 224) (heap 0) (steps 1120))
+
+    (when (== p.depth 1) (set! p.value i))
+    (when (or (== c 123) (== c 91))
+      (when (>= p.depth 64) (return 0))
+      (set! p.depth (+ p.depth 1))
+      (set! p.objects (| (<< p.objects 1) (u64 (== c 123))))
+      (set! p.phase (select (== c 123) Phase.FirstKey Phase.FirstItem))
+      (return 1))
+    (when (== c 34)
+      (set! p.phase Phase.Value)
+      (set! p.quoted true)
+      (return 1))
+    (set! p.phase Phase.Tail)
+    (when (or (spells src i "true") (spells src i "null")) (return 4))
+    (when (spells src i "false") (return 5))
+    (set! p.part (number-step Number.None c))
+    (when (== p.part Number.Invalid) (return 0))
+    (return 1))
+
+  (fn consume ((p (ref Syntax)) (src (slice u8)) (i u64)) u64
+    (uses (write p) (read src))
+    (bounds (stack 576) (heap 0) (steps 3072))
+
+    (let c (at src i))
+    (when p.quoted (return (string-step p src i c)))
+    (when (!= p.part Number.None)
+      (set! p.part (number-step p.part c))
+      (when (== p.part Number.Invalid) (return 0))
+      (when (!= p.part Number.None) (return 1)))
+    (when (and (== p.phase Phase.Tail) (== p.depth 1) (== p.end-value 0))
+      (set! p.end-value i))
+    (when (or (== c 32) (== c 9) (== c 13) (== c 10)) (return 1))
+    (when (== p.phase Phase.Closed) (return 0))
+    (when (== p.phase Phase.Start)
+      (when (!= c 123) (return 0))
+      (set! p.depth 1)
+      (set! p.objects 1)
+      (set! p.phase Phase.FirstKey)
+      (return 1))
+    (let object (== (& p.objects 1) 1))
+    (when (or (== c 125) (== c 93))
+      (when (!= object (== c 125)) (return 0))
+      (when
+        (and
+          (!= p.phase Phase.FirstKey)
+          (!= p.phase Phase.FirstItem)
+          (!= p.phase Phase.Tail))
+        (return 0))
+      (set! p.depth (- p.depth 1))
+      (set! p.objects (>> p.objects 1))
+      (set! p.phase (select (== p.depth 0) Phase.Closed Phase.Tail))
+      (return 1))
+    (when (== p.phase Phase.Tail)
+      (when (!= c 44) (return 0))
+      (set! p.more (== p.depth 1))
+      (set! p.phase (select object Phase.Key Phase.Value))
+      (return 1))
+    (when (or (== p.phase Phase.FirstKey) (== p.phase Phase.Key))
+      (when (!= c 34) (return 0))
+      (when (== p.depth 1) (set! p.key i))
+      (set! p.quoted true)
+      (set! p.phase Phase.Key)
+      (return 1))
+    (when (== p.phase Phase.Colon)
+      (when (!= c 58) (return 0))
+      (set! p.phase Phase.Value)
+      (return 1))
+    (return (read-value p src i c)))
+
+  (fn collect-field ((r (ref JsonScan))) unit
+    (uses (write r))
+    (bounds (stack 864) (heap 0) (steps 3400000000))
+
+    (when (or (== r.status FieldsDone) (== r.status FieldError)) (return unit))
+    (let n (len r.src))
+    (when (and (== r.status FieldReady) (== r.offset n))
+      (set! r.status FieldsDone)
+      (return unit))
+    (set! r.status FieldError)
+    (when (> n 1048576) (return unit))
+    (let (mut p) (type Syntax))
+    (let (mut pos) (type u64 r.offset))
+    (when (!= pos 0)
+      (set! p.depth 1)
+      (set! p.objects 1)
+      (set! p.phase Phase.Key))
+    (for step 0 1048577
+      (when (or (== pos n) p.more)
+        (when (and (== pos n) (!= p.phase Phase.Closed)) (return unit))
+        (when (== p.end-value 0)
+          (set! r.status FieldsDone)
+          (return unit))
+        (set! r.offset pos)
+        (set! r.key p.key)
+        (set! r.keys (- p.end-key p.key))
+        (set! r.name (+ p.key 1))
+        (set! r.names (- r.keys 2))
+        (set! r.value p.value)
+        (set! r.size (- p.end-value p.value))
+        (set! r.raw-name (window r.src r.name r.names))
+        (set! r.raw-value (window r.src r.value r.size))
+        (set! r.status FieldReady)
+        (return unit))
+      (let width (consume (ref p) r.src pos))
+      (when (== width 0) (return unit))
+      (set! pos (+ pos width)))
+
+    (return unit))
+
+  (fn scan-field ((r (ref JsonScan))) u64
+    (uses (write r))
+    (bounds (stack 928) (heap 0) (steps 3400000100))
+    (spec
+      (ensures (== result (scan-status r))))
+
+    (collect-field r)
+    (return r.status))
+
+  (type CsvRow RowWriter)
+
+  (struct RowWriter
+    (out (mut-slice u8))
+    (used u64)
+    (comma bool)
+    (ok bool))
+
+  (fn csv-row ((out (mut-slice u8))) CsvRow
+    (uses (read out))
+    (bounds (stack 96) (heap 0) (steps 24))
+    (spec
+      (ensures (== result.used 0) (== result.comma false) (== result.ok true)))
+
+    (return (RowWriter out 0 false true)))
+
+  (fn csv-length ((w (ref CsvRow))) u64
+    (uses (read w))
+    (bounds (stack 32) (heap 0) (steps 8))
+    (spec
+      (ensures (== result w.used)))
+
+    (return w.used))
+
+  (fn csv-data ((w (ref CsvRow))) (slice u8)
+    (uses (read w))
+    (bounds (stack 80) (heap 0) (steps 24))
+    (spec
+      (ensures (== (len result) w.used) (== result (window w.out 0 w.used))))
+
+    (return (window w.out 0 w.used)))
+
+  (fn csv-ok ((w (ref CsvRow))) bool
+    (uses (read w))
+    (bounds (stack 32) (heap 0) (steps 8))
+    (spec
+      (ensures (== result w.ok)))
+
+    (return w.ok))
+
+  (fn csv-byte ((w (ref CsvRow)) (c u8)) unit
+    (uses (write w))
+    (bounds (stack 96) (heap 0) (steps 96))
+
+    (when (>= w.used (len w.out)) (set! w.ok false))
+    (when w.ok
+      (let p w.used)
+      (set! (at w.out p) c)
+      (let next (advance p (len w.out)))
+      (assert (> next p))
+      (assert (<= next (len w.out)))
+      (set! w.used next))
+    (return unit))
+
+  (fn csv-text ((c u8)) bool
+    (bounds (stack 32) (heap 0) (steps 32))
+    (spec
+      (ensures (== result (or (and (>= c 32) (<= c 126)) (== c 10) (== c 13)))))
+
+    (return (or (and (>= c 32) (<= c 126)) (== c 10) (== c 13))))
+
+  (fn quote-cell ((w (ref CsvRow)) (text (slice u8))) unit
+    (uses (write w) (read text))
+    (bounds (stack 224) (heap 0) (steps 360000000))
+
+    (let n (len text))
+    (when (> n 1048576)
+      (set! w.ok false)
+      (return unit))
+    (assert (<= n 1048576))
+    (let (mut quoted) (type bool false))
+    (for i 0 n
+      (let c (at text i))
+      (when (not (csv-text c))
+        (set! w.ok false)
+        (return unit))
+      (when (or (== c 44) (== c 34) (== c 13) (== c 10)) (set! quoted true)))
+
+    (when w.comma (csv-byte w 44))
+    (when quoted (csv-byte w 34))
+    (for i 0 n
+      (let c (at text i))
+      (when (== c 34) (csv-byte w 34))
+      (csv-byte w c))
+
+    (when quoted (csv-byte w 34))
+    (set! w.comma true)
+    (return unit))
+
+  (fn csv-field ((w (ref CsvRow)) (text (slice u8))) u64
+    (uses (write w) (read text))
+    (bounds (stack 320) (heap 0) (steps 360000064))
+    (spec
+      (ensures (== result (csv-length w))))
+
+    (quote-cell w text)
+    (return w.used))
+
+  (fn csv-end-row ((w (ref CsvRow))) u64
+    (uses (write w))
+    (bounds (stack 160) (heap 0) (steps 240))
+    (spec
+      (ensures (== result (csv-length w))))
+
+    (csv-byte w 13)
+    (csv-byte w 10)
+    (set! w.comma false)
+    (return w.used))
+
+  (const RowReady u64 4)
+
+  (const FieldFull u64 5)
+
+  (type CsvScan RowReader)
+
+  (struct RowReader
+    (src (slice u8))
+    (offset u64)
+    (used u64)
+    (status u64))
+
+  (fn csv-scan ((src (slice u8))) CsvScan
+    (uses (read src))
+    (bounds (stack 96) (heap 0) (steps 24))
+    (spec
+      (ensures (== result.offset 0) (== result.used 0) (== result.status 0)))
+
+    (return (RowReader src 0 0 0)))
+
+  (fn csv-status ((r (ref CsvScan))) u64
+    (uses (read r))
+    (bounds (stack 32) (heap 0) (steps 8))
+    (spec
+      (ensures (== result r.status)))
+
+    (return r.status))
+
+  (fn csv-cell-length ((r (ref CsvScan))) u64
+    (uses (read r))
+    (bounds (stack 32) (heap 0) (steps 8))
+    (spec
+      (ensures (== result r.used)))
+
+    (return r.used))
+
+  (fn read-cell ((r (ref CsvScan)) (out (mut-slice u8))) unit
+    (uses (write r out))
+    (bounds (stack 224) (heap 0) (steps 320000000))
+
+    (set! r.used 0)
+    (when (or (== r.status FieldError) (== r.status FieldsDone)) (return unit))
+    (let n (len r.src))
+    (when (and (== r.offset n) (!= r.status FieldReady))
+      (set! r.status FieldsDone)
+      (return unit))
+    (set! r.status FieldError)
+    (let (mut pos) (type u64 r.offset))
+    (let quoted (and (< pos n) (== (at r.src pos) 34)))
+    (let (mut inside) (type bool quoted))
+    (when quoted (set! pos (+ pos 1)))
+    (for i 0 1048578
+      (when (== pos n)
+        (when inside (return unit))
+        (set! r.offset pos)
+        (set! r.status RowReady)
+        (return unit))
+      (let c (at r.src pos))
+      (set! pos (+ pos 1))
+      (when (not (csv-text c)) (return unit))
+      (when (not inside)
+        (when (== c 44)
+          (set! r.offset pos)
+          (set! r.status FieldReady)
+          (return unit))
+        (when (== c 13)
+          (when (or (== pos n) (!= (at r.src pos) 10)) (return unit))
+          (set! r.offset (+ pos 1))
+          (set! r.status RowReady)
+          (return unit))
+        (when (or quoted (== c 34) (== c 10)) (return unit)))
+      (let (mut copy) (type bool true))
+      (when (== c 34)
+        (if (and (< pos n) (== (at r.src pos) 34))
+          (body
+            (set! pos (+ pos 1)))
+          (body
+            (set! inside false)
+            (set! copy false))))
+      (when copy
+        (when (== r.used 1048576) (return unit))
+        (when (== r.used (len out))
+          (set! r.status FieldFull)
+          (return unit))
+        (set! (at out r.used) c)
+        (set! r.used (advance r.used (len out)))))
+
+    (return unit))
+
+  (fn csv-next ((r (ref CsvScan)) (out (mut-slice u8))) u64
+    (uses (write r out))
+    (bounds (stack 304) (heap 0) (steps 320000064))
+    (spec
+      (ensures (== result (csv-status r))))
+
+    (read-cell r out)
+    (return r.status)))
