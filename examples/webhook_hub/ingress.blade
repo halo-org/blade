@@ -1,0 +1,192 @@
+(module WebhookIngress
+  (export main)
+  (import WebhookAdmission Signed HttpApp HttpIo RateLimit RecordStore Id FmtBuf Net)
+
+  (struct RequestFrame
+    (bytes (array u8 512))
+    (size u64))
+
+  (fn submit
+    ((frame (ref RequestFrame))
+      (path (slice u8))
+      (key (slice u8))
+      (stamp u64)
+      (serial u64)
+      (forge bool)) unit
+    (uses (write frame) (read path key))
+    (bounds (stack 67184) (heap 0) (steps 800387962651))
+
+    (let (mut payload) (type (array u8 36)))
+    (assert (== (uuid-format (uuid-v7 stamp 0 serial) payload) 36))
+    (let (mut tag) (type (array u8 64)))
+    (assert (sign-timestamped key stamp payload tag))
+    (when forge (set! (at tag 0) (select (== (at tag 0) 48) 49 48)))
+    (let (mut bytes) (type (array u8 96)))
+    (let (mut header) (type Formatter (fb-init bytes)))
+    (let _ (fb-str (ref header) "X-Signature: "))
+    (let n (fb-str (ref header) tag))
+    (assert (fb-ok (ref header)))
+    (let (mut request)
+      (type HttpRequest
+        (HttpRequest "POST" path "localhost" (window bytes 0 n) payload)))
+    (set! frame.size (format-http-request (ref request) frame.bytes))
+    (assert (> frame.size 36))
+    (return unit))
+
+  (fn authorize ((m HttpMessage) (payload (slice u8)) (now u64) (key (slice u8))) u64
+    (uses (read m key payload))
+    (bounds (stack 66944) (heap 0) (steps 269380896))
+
+    (let parsed (uuid-parse payload))
+    (when (or (not parsed.ok) (!= parsed.end (len payload))) (return 0))
+    (let uuid parsed.value)
+    (when (or (!= (uuid-version uuid) 7) (!= (uuid-variant uuid) 2)) (return 0))
+    (let tag (http-header m.headers "x-signature"))
+    (when (not (verify-timestamped key (uuid-ms uuid) payload tag now 30)) (return 0))
+    (return (& uuid.lo 0x3fffffffffffffff)))
+
+  (fn ingest-hook
+    ((frame (ref RequestFrame))
+      (now u64)
+      (orders (mut-ref TokenBucket))
+      (alerts (mut-ref TokenBucket))
+      (seen (mut-ref Store))) u64
+    (uses (read frame) (write orders alerts seen))
+    (bounds (stack 67192) (heap 0) (steps 5262178948))
+
+    (let n frame.size)
+    (when (or (<= n 36) (> n 512)) (return 400))
+    (let head (- n 36))
+    (let (mut m) (type HttpMessage))
+    (when
+      (!= (parse-http-head (window frame.bytes 0 head) false false (mut-ref m)) head)
+      (return 400))
+    (when (!= m.length 36) (return 400))
+    (when (http-route "POST" "/orders" m.method m.path)
+      (let id (authorize m (window frame.bytes head 36) now "demo-orders"))
+      (when (== id 0) (return 401))
+      (return (hub-admit orders seen 1 id now (window frame.bytes head 36))))
+    (when (http-route "POST" "/alerts" m.method m.path)
+      (let id (authorize m (window frame.bytes head 36) now "demo-alerts"))
+      (when (== id 0) (return 401))
+      (return
+        (hub-admit alerts seen 2
+          (| id 0x4000000000000000) now
+          (window frame.bytes head 36))))
+    (return 404))
+
+  (fn send-case ((frame (ref RequestFrame)) (i u64)) u64
+    (uses (write frame))
+    (bounds (stack 67248) (heap 0) (steps 6403103701324))
+
+    (when (== i 0)
+      (submit frame "/orders" "demo-orders" 1000 1 true)
+      (return 401))
+    (when (== i 1)
+      (submit frame "/orders" "demo-orders" 969 1 false)
+      (return 401))
+    (when (== i 2)
+      (submit frame "/orders" "demo-orders" 1031 1 false)
+      (return 401))
+    (when (== i 3)
+      (submit frame "/alerts" "demo-orders" 1000 1 false)
+      (return 401))
+    (when (== i 4)
+      (submit frame "/orders" "demo-orders" 970 1 false)
+      (return 202))
+    (when (== i 5)
+      (submit frame "/orders" "demo-orders" 970 1 false)
+      (return 409))
+    (when (== i 6)
+      (submit frame "/orders" "demo-orders" 1000 2 false)
+      (return 429))
+    (submit frame "/alerts" "demo-alerts" 1000 1 false)
+    (return 202))
+
+  (fn publish ((seen (ref Store))) unit
+    (uses linux (read seen))
+    (bounds (stack 320) (heap 0) (steps 8665))
+
+    (let rows (store-rows seen))
+    (let (mut data) (type (array u8 76)))
+    (for i 0 2
+      (let row (at rows i))
+      (let payload (store-get seen row.id))
+      (let base (* i 38))
+      (assert (== (len payload) 36))
+      (set! (at data base) (u8 (+ 48 row.flags)))
+      (for j 0 36
+        (set! (at data (+ base (+ j 1))) (at payload j)))
+
+      (set! (at data (+ base 37)) 10))
+
+    (assert (== (write 1 data) 76))
+    (return unit))
+
+  (fn transfer
+    ((net (mut-ref MemNet))
+      (sender u64)
+      (receiver u64)
+      (source (ref RequestFrame))
+      (out (mut-ref RequestFrame))) unit
+    (uses (read source) (write net out))
+    (bounds (stack 624) (heap 0) (steps 450212006497))
+
+    (let n source.size)
+    (assert (<= n 512))
+    (assert (== (mem-net-send-all net sender (window source.bytes 0 n)) n))
+    (let (mut pos) (type u64 0))
+    (for i 0 512
+      (when (< pos n)
+        (let got (mem-net-recv net receiver (window out.bytes pos (- n pos))))
+        (assert (and (> got 0) (<= got (- n pos))))
+        (set! pos (+ pos got))))
+
+    (assert (== pos n))
+    (set! out.size n)
+    (return unit))
+
+  (fn schedule ((chunk u64)) unit
+    (uses linux)
+    (bounds (stack 71696) (heap 0) (steps 54868623553201))
+
+    (let (mut listeners) (type (array MemListener 1)))
+    (let (mut pipes) (type (array MemPipe 1)))
+    (let (mut storage) (type (array u8 2048)))
+    (let (mut net) (type MemNet (mem-net-init listeners pipes storage)))
+    (mem-net-configure (mut-ref net) chunk 0)
+    (let listener (mem-net-listen (mut-ref net) 80 1))
+    (let client (mem-net-connect (mut-ref net) Loopback 80))
+    (let server (mem-net-accept (mut-ref net) listener))
+    (let (mut rows) (type (array RecordSlot 8)))
+    (let (mut pool) (type (array u8 512)))
+    (let (mut undo) (type (array u8 1)))
+    (let (mut seen) (type Store (store-init rows pool undo)))
+    (let (mut orders) (type TokenBucket (rl-bucket-init 1 2 1000)))
+    (let (mut alerts) (type TokenBucket (rl-bucket-init 1 2 1000)))
+    (let (mut request) (type RequestFrame))
+    (let (mut frame) (type RequestFrame))
+    (for i 0 8
+      (let expected (send-case (mut-ref request) i))
+      (transfer (mut-ref net) client server (ref request) (mut-ref frame))
+      (let code
+        (ingest-hook (ref frame) 1000 (mut-ref orders) (mut-ref alerts) (mut-ref seen)))
+      (assert (== code expected)))
+
+    (assert (== (store-len (ref seen)) 2))
+    (assert (== (mem-net-close (mut-ref net) client) 0))
+    (assert (== (mem-net-close (mut-ref net) server) 0))
+    (assert (== (mem-net-close (mut-ref net) listener) 0))
+    (when (== chunk 17) (publish (ref seen)))
+    (return unit))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 71728) (heap 0) (steps 932766600404595))
+    (spec
+      (ensures (== result 0)))
+
+    (for i 0 17
+      (schedule (+ i 1)))
+
+    (return 0)))
