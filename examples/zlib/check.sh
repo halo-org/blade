@@ -18,3 +18,65 @@ set -- examples/zlib/spec_ref.blade examples/zlib/simple_codec.blade \
 "${CC:-cc}" -O3 bench/ref_c/zlib_ref.c -lz -o "$d/zlib_ref"
 "$d/zlib_ref" --dump "$d" > "$d/reference.json"
 python3 examples/zlib/check.py "$d"
+
+# Keep the randomized checks outside the timed runs.
+python3 -B - "$d/raw" <<'PY'
+import random
+import sys
+import zlib
+
+sys.path.insert(0, 'examples/zlib')
+from check import MIB, malformed, require, run
+
+binary = sys.argv[1]
+rng = random.Random(1951)
+strategies = (zlib.Z_DEFAULT_STRATEGY, zlib.Z_FIXED, zlib.Z_RLE,
+              zlib.Z_HUFFMAN_ONLY, zlib.Z_FILTERED)
+
+
+def random_bytes(n):
+    return rng.getrandbits(n * 8).to_bytes(n, 'little')
+
+
+for case in range(512):
+    size = rng.randrange(16385)
+    if case % 3 == 0:
+        unit = random_bytes(rng.randrange(1, 260))
+        raw = (unit * (size // len(unit) + 1))[:size]
+    elif case % 3 == 1:
+        alphabet = random_bytes(rng.randrange(2, 64))
+        raw = bytes(rng.choices(alphabet, k=size))
+    else:
+        raw = random_bytes(size)
+    encoder = zlib.compressobj(rng.randrange(10), zlib.DEFLATED, -15, 8,
+                               rng.choice(strategies))
+    cut = rng.randrange(size + 1)
+    stream = encoder.compress(raw[:cut])
+    if case % 2:
+        stream += encoder.flush(zlib.Z_SYNC_FLUSH)
+    stream += encoder.compress(raw[cut:]) + encoder.flush()
+    require(run(binary, 'inflate-fast', stream) == raw, f'inflate case {case}')
+    run(binary, 'inflate-fast', stream[:-1], 3)
+
+    coded = run(binary, 'deflate-fast', raw)
+    decoder = zlib.decompressobj(-15)
+    require(decoder.decompress(coded) == raw and decoder.eof and not decoder.unused_data,
+            f'deflate case {case}')
+    require(len(coded) <= size + 5, f'stored limit case {case}')
+    require(run(binary, 'inflate-fast', coded) == raw, f'round trip case {case}')
+
+# Exercise reserved symbols with enough lookahead for the full-word path.
+for bad in malformed():
+    padded = bad + bytes(8)
+    try:
+        zlib.decompress(padded, -15)
+    except zlib.error:
+        run(binary, 'inflate-fast', padded, 3)
+
+# Once output fills, keep validating the remaining blocks before returning NoSpace.
+encoder = zlib.compressobj(6, zlib.DEFLATED, -15)
+prefix = encoder.compress(bytes(2 * MIB + 1)) + encoder.flush(zlib.Z_SYNC_FLUSH)
+run(binary, 'inflate-fast', prefix + encoder.flush(), 1)
+run(binary, 'inflate-fast', prefix + bytes([7]), 3)
+print('512 seeded bidirectional streams, truncations and malformed guards passed.')
+PY
