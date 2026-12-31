@@ -1,0 +1,213 @@
+(module StdPath
+  (export main)
+  (import Path)
+
+  (fn equal ((got (slice u8)) (want (slice u8))) unit
+    (uses (read got want))
+    (bounds (stack 96) (heap 0) (steps 144000))
+
+    (let n (len want))
+    (assert (== (len got) n))
+    (assert (<= n 4096))
+    (for i 0 n
+      (invariant (<= i n))
+      (assert (== (at got i) (at want i))))
+
+    (return unit))
+
+  (fn views ((s (slice u8)) (base (slice u8)) (dir (slice u8)) (ext (slice u8))) unit
+    (uses (read s base dir ext))
+    (bounds (stack 672) (heap 0) (steps 2100000))
+
+    (equal (path-basename s) base)
+    (equal (path-dirname s) dir)
+    (equal (path-ext s) ext)
+    (return unit))
+
+  (fn joined ((a (slice u8)) (b (slice u8)) (expected (slice u8))) unit
+    (uses (read a b expected))
+    (bounds (stack 5480) (heap 0) (steps 108000000))
+
+    (let (mut data) (type (array u8 34)))
+    (let n (len expected))
+    (assert (<= n 32))
+    (for cap 0 33
+      (for i 0 34
+        (set! (at data i) 202))
+
+      (let written (path-join a b (window data 1 cap)))
+      (assert (== written (select (< cap n) (u64 0) n)))
+      (for i 0 34
+        (if (and (> i 0) (<= i written))
+          (body
+            (assert (== (at data i) (at expected (- i 1)))))
+          (body
+            (assert (== (at data i) 202))))))
+
+    (return unit))
+
+  (fn normalized ((path (slice u8)) (want (slice u8)) (safe bool)) unit
+    (uses (read path want))
+    (bounds (stack 5800) (heap 0) (steps 118000000))
+
+    (let (mut data) (type (array u8 48)))
+    (assert (== (path-is-safe-rel path) safe))
+    (assert (== (path-is-abs path) (and (> (len path) 0) (== (at path 0) 47))))
+    (let n (path-normalize path data))
+    (equal (window data 0 n) want)
+    (when (!= n 0)
+      (let (mut again) (type (array u8 48)))
+      (assert (== (path-normalize (window data 0 n) again) n))
+      (equal (window again 0 n) want))
+    (joined "" path want)
+    (return unit))
+
+  (fn limits () unit
+    (bounds (stack 14500) (heap 0) (steps 56000000))
+
+    (let (mut input) (type (array u8 4097)))
+    (let (mut out) (type (array u8 4098)))
+    (for i 0 4097
+      (set! (at input i) 120)
+      (set! (at out i) 222))
+
+    (assert (== PathLimit 4096))
+    (let full (window input 0 PathLimit))
+    (assert (path-is-safe-rel full))
+    (assert (not (path-is-safe-rel input)))
+    (views full full "" "")
+    (views input "" "" "")
+    (assert (== (path-normalize input out) 0))
+    (assert (== (path-normalize full (window out 0 4095)) 0))
+    (assert (== (path-join full "a" out) 0))
+    (assert (== (path-join "/" full out) 0))
+    (assert (== (path-join input "/reset" out) 0))
+    (assert (== (path-join "a" input out) 0))
+    (for i 0 4097
+      (assert (== (at out i) 222)))
+
+    (assert (== (path-normalize full out) 4096))
+    (equal (window out 0 4096) full)
+    (assert (== (at out 4096) 222))
+    (assert (== (path-join full "../ok" out) 2))
+    (equal (window out 0 2) "ok")
+    (assert (== (path-join (window input 0 4094) "z" out) 4096))
+    (assert (== (at out 4094) 47))
+    (assert (== (at out 4095) 122))
+    (assert (== (at out 4096) 222))
+    (for i 0 4096
+      (set! (at input i) 47))
+
+    (views full "/" "/" "")
+    (assert (== (path-normalize full out) 1))
+    (assert (== (at out 0) 47))
+    (return unit))
+
+  (fn hostile () unit
+    (bounds (stack 5952) (heap 0) (steps 570000000))
+
+    (let (mut bytes) (type (array u8 5)))
+    (for i 0 5
+      (set! (at bytes i) (at "ab/cd" i)))
+
+    (for i 0 5
+      (set! (at bytes i) 0)
+      (assert (not (path-is-safe-rel bytes)))
+      (joined bytes "/override" "")
+      (set! (at bytes i) (at "ab/cd" i)))
+
+    (return unit))
+
+  (fn exhaustive () unit
+    (bounds (stack 6096) (heap 0) (steps 216000000000))
+
+    (let (mut input) (type (array u8 6)))
+    (let (mut out) (type (array u8 8)))
+    (for mask 0 4096
+      (for i 0 6
+        (let c (& (>> mask (* i 2)) 3))
+        (set! (at input i) (select (== c 3) (u8 0) (at "./a" c))))
+
+      (for count 0 7
+        (let s (window input 0 count))
+        (let absolute (and (> count 0) (== (at input 0) 47)))
+        (let (mut safe) (type bool (and (> count 0) (not absolute))))
+        (let (mut valid) (type bool true))
+        (let (mut depth) (type u64 0))
+        (let (mut start) (type u64 0))
+        (for j 0 7
+          (when (<= j count)
+            (when (and (< j count) (== (at input j) 0))
+              (set! safe false)
+              (set! valid false))
+            (when (or (== j count) (== (at input j) 47))
+              (let width (- j start))
+              (if
+                (and
+                  (== width 2)
+                  (== (at input start) 46)
+                  (== (at input (+ start 1)) 46))
+                (body
+                  (set! safe false)
+                  (when (and (== depth 0) (not absolute)) (set! valid false))
+                  (when (!= depth 0) (set! depth (- depth 1))))
+                (body
+                  (when
+                    (and (!= width 0) (not (and (== width 1) (== (at input start) 46))))
+                    (set! depth (+ depth 1)))))
+              (set! start (+ j 1)))))
+
+        (assert (== (path-is-safe-rel s) safe))
+        (let n (path-normalize s out))
+        (assert (== (!= n 0) valid))
+        (when valid
+          (let canon (window out 0 n))
+          (assert (== (path-is-abs canon) absolute))
+          (when (not absolute) (assert (path-is-safe-rel canon)))
+          (let (mut second) (type (array u8 8)))
+          (assert (== (path-normalize canon second) n))
+          (equal (window second 0 n) canon))))
+
+    (return unit))
+
+  (fn main () u64
+    (bounds (stack 16000) (heap 0) (steps 222000000000))
+    (spec
+      (ensures (== result 0)))
+
+    (views "" "" "" "")
+    (views "/" "/" "/" "")
+    (views "//a///b///" "b" "//a" "")
+    (views "/a" "a" "/" "")
+    (views "config.toml" "config.toml" "" "toml")
+    (views "v1.0/bin" "bin" "v1.0" "")
+    (views "v1.0/lib.tar.gz/" "lib.tar.gz" "v1.0" "gz")
+    (views ".gitignore" ".gitignore" "" "")
+    (views "./.local.conf" ".local.conf" "." "conf")
+    (views "abc." "abc." "" "")
+    (views ".." ".." "" "")
+    (normalized "" "." false)
+    (normalized "//" "/" false)
+    (normalized "." "." true)
+    (normalized "./a//b/./c/" "a/b/c" true)
+    (normalized "a/../b" "b" false)
+    (normalized "a/.." "." false)
+    (normalized "../a" "" false)
+    (normalized "a/../../b" "" false)
+    (normalized "../a/../b" "" false)
+    (normalized "a///..//./.." "" false)
+    (normalized "/../../etc//passwd" "/etc/passwd" false)
+    (normalized "/a//b/.././../.." "/" false)
+    (normalized "a/..b/b../..c/.../.." "a/..b/b../..c" false)
+    (normalized ".../.a/..b/b.." ".../.a/..b/b.." true)
+    (joined "logs//api" "./today" "logs/api/today")
+    (joined "a/b" "../c" "a/c")
+    (joined "a/b" "../../c" "c")
+    (joined "a/b" "../../../c" "")
+    (joined "/a/b" "../../../c" "/c")
+    (joined "a/b" "/root" "/root")
+    (joined "/a/./b/" "" "/a/b")
+    (hostile)
+    (limits)
+    (exhaustive)
+    (return 0)))
