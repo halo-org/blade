@@ -1,0 +1,414 @@
+(module Id
+  (pure)
+  (export Prng prng-init prng-ok prng-next prng-range prng-backoff-ms Uuid UuidParse
+    uuid-v7 uuid-version uuid-variant uuid-ms uuid-format uuid-parse UtcTime
+    rfc3339-format rfc3339-parse)
+  (import)
+
+  (const Max u64 0xffffffffffffffff)
+
+  (type Prng Generator)
+
+  (struct Generator
+    (seed u64)
+    (ok bool))
+
+  (fn prng-init ((seed u64)) Prng
+    (bounds (stack 48) (heap 0) (steps 16))
+    (spec
+      (ensures (== result.seed seed) (== result.ok true)))
+
+    (return (Generator seed true)))
+
+  (fn prng-ok ((g (ref Prng))) bool
+    (uses (read g))
+    (bounds (stack 24) (heap 0) (steps 8))
+    (spec
+      (ensures (== result g.ok)))
+
+    (return g.ok))
+
+  (fn prng-next ((g (ref Prng))) u64
+    (uses (write g))
+    (bounds (stack 128) (heap 0) (steps 128))
+    (spec
+      (ensures (== g.seed (+ (old g.seed) 0x9e3779b97f4a7c15))))
+
+    (set! g.seed (+ g.seed 0x9e3779b97f4a7c15))
+    (let first (* (^ g.seed (>> g.seed 30)) 0xbf58476d1ce4e5b9))
+    (let second (* (^ first (>> first 27)) 0x94d049bb133111eb))
+    (return (^ second (>> second 31))))
+
+  (fn cutoff ((limit u64)) u64
+    (bounds (stack 40) (heap 0) (steps 32))
+    (spec
+      (ensures (== result (select (<= limit 1) 0 (% (- Max (- limit 1)) limit)))))
+
+    (when (<= limit 1) (return 0))
+    (return (% (- Max (- limit 1)) limit)))
+
+  (fn draw ((g (ref Prng)) (limit u64)) u64
+    (uses (write g))
+    (bounds (stack 256) (heap 0) (steps 28000))
+
+    (let threshold (cutoff limit))
+    (for attempt 0 128
+      (let x (prng-next g))
+      (when (>= x threshold) (return (% x limit))))
+
+    (set! g.ok false)
+    (return limit))
+
+  (fn prng-range ((g (ref Prng)) (limit u64)) u64
+    (uses (write g))
+    (bounds (stack 320) (heap 0) (steps 28100))
+    (spec
+      (requires (> limit 0))
+      (ensures (< result limit) (implies (!= result 0) (> limit 1))))
+
+    (when (<= limit 1) (return 0))
+    (let v (u64 (draw g limit)))
+    (when (>= v limit) (return 0))
+    (return v))
+
+  (fn ceiling ((base u64) (attempt u64) (maximum u64)) u64
+    (bounds (stack 72) (heap 0) (steps 72))
+    (spec
+      (ensures
+        (== result
+          (select
+            (== base 0) 0
+            (select
+              (>= attempt 64) maximum
+              (select (> base (>> maximum attempt)) maximum (<< base attempt)))))))
+
+    (when (== base 0) (return 0))
+    (when (>= attempt 64) (return maximum))
+    (when (> base (>> maximum attempt)) (return maximum))
+    (return (<< base attempt)))
+
+  (fn jitter ((g (ref Prng)) (cap u64)) u64
+    (uses (write g))
+    (bounds (stack 320) (heap 0) (steps 28500))
+
+    (when (== cap 0) (return 0))
+    (when (== cap Max) (return (prng-next g)))
+    (let v (draw g (+ cap 1)))
+    (when (> v cap) (return 0))
+    (return v))
+
+  (fn prng-backoff-ms ((g (ref Prng)) (base-ms u64) (attempt u64) (max-ms u64)) u64
+    (uses (write g))
+    (bounds (stack 400) (heap 0) (steps 29000))
+    (spec
+      (ensures (<= result max-ms) (implies (!= result 0) (!= max-ms 0))))
+
+    (when (== max-ms 0) (return 0))
+    (let cap (ceiling base-ms attempt max-ms))
+    (let v (jitter g cap))
+    (when (> v max-ms) (return max-ms))
+    (return v))
+
+  (struct Uuid (open-record)
+    (hi u64)
+    (lo u64))
+
+  (fn uuid-v7 ((ms u64) (sequence u64) (entropy u64)) Uuid
+    (bounds (stack 96) (heap 0) (steps 64))
+    (spec
+      (ensures
+        (== result
+          (Uuid
+            (| (<< (& ms 0xffffffffffff) 16) (| 0x7000 (& sequence 0xfff)))
+            (| 0x8000000000000000 (& entropy 0x3fffffffffffffff))))))
+
+    (return
+      (Uuid
+        (| (<< (& ms 0xffffffffffff) 16) (| 0x7000 (& sequence 0xfff)))
+        (| 0x8000000000000000 (& entropy 0x3fffffffffffffff)))))
+
+  (fn uuid-ms ((id Uuid)) u64
+    (uses (read id))
+    (bounds (stack 48) (heap 0) (steps 16))
+    (spec
+      (ensures (unchanged id) (== result (>> (u64 id.hi) 16))))
+
+    (return (>> (u64 id.hi) 16)))
+
+  (fn uuid-version ((id Uuid)) u64
+    (uses (read id))
+    (bounds (stack 48) (heap 0) (steps 20))
+    (spec
+      (ensures (unchanged id) (== result (& (>> (u64 id.hi) 12) 15))))
+
+    (return (& (>> (u64 id.hi) 12) 15)))
+
+  (fn uuid-variant ((id Uuid)) u64
+    (uses (read id))
+    (bounds (stack 48) (heap 0) (steps 16))
+    (spec
+      (ensures (unchanged id) (== result (>> (u64 id.lo) 62))))
+
+    (return (>> (u64 id.lo) 62)))
+
+  (fn hyphen ((pos u64)) bool
+    (bounds (stack 32) (heap 0) (steps 32))
+    (spec
+      (ensures (== result (or (== pos 8) (== pos 13) (== pos 18) (== pos 23)))))
+
+    (return (or (== pos 8) (== pos 13) (== pos 18) (== pos 23))))
+
+  (fn uuid-format ((id Uuid) (out (mut-slice u8))) u64
+    (uses (read id) (write out))
+    (bounds (stack 176) (heap 0) (steps 4608))
+    (spec
+      (ensures
+        (<= result (len out))
+        (<= result 36)
+        (implies (!= result 0) (>= (len out) 36))))
+
+    (when (< (len out) 36) (return 0))
+    (let (mut digit) (type u64 0))
+    (for i 0 36
+      (if (hyphen i)
+        (body
+          (set! (at out i) 45))
+        (body
+          (let word (select (< digit 16) id.hi id.lo))
+          (let shift (* 4 (- 15 (& digit 15))))
+          (set! (at out i) (at "0123456789abcdef" (& (>> word shift) 15)))
+          (set! digit (+ digit 1)))))
+
+    (return 36))
+
+  (fn unhex ((c u8)) u64
+    (bounds (stack 48) (heap 0) (steps 64))
+    (spec
+      (ensures (<= result 16)))
+
+    (when (and (>= c 48) (<= c 57)) (return (% c 16)))
+    (let letter (| (u64 c) 32))
+    (when (and (>= letter 97) (<= letter 102)) (return (+ (% c 8) 9)))
+    (return 16))
+
+  (struct UuidParse (open-record)
+    (value Uuid)
+    (end u64)
+    (ok bool))
+
+  (fn uuid-parse ((s (slice u8))) UuidParse
+    (uses (read s))
+    (bounds (stack 304) (heap 0) (steps 7200))
+    (spec
+      (ensures (<= result.end (len s))))
+
+    (let (mut parsed) (type UuidParse))
+    (let (mut hi) (type u64 0))
+    (let (mut lo) (type u64 0))
+    (for i 0 36
+      (when (== (len s) i)
+        (assert (<= parsed.end (len s)))
+        (return parsed))
+      (let c (at s i))
+      (if (hyphen i)
+        (body
+          (when (!= c 45)
+            (assert (<= parsed.end (len s)))
+            (return parsed)))
+        (body
+          (let x (unhex c))
+          (when (> x 15)
+            (assert (<= parsed.end (len s)))
+            (return parsed))
+          (if (< i 18)
+            (body
+              (set! hi (| (<< hi 4) x)))
+            (body
+              (set! lo (| (<< lo 4) x))))))
+      (set! parsed.end (+ i 1)))
+
+    (when (== (len s) 36)
+      (set! parsed.value (Uuid hi lo))
+      (set! parsed.ok true))
+    (assert (<= parsed.end (len s)))
+    (return parsed))
+
+  (const LastSecond u64 253402300799)
+
+  (struct UtcTime (open-record)
+    (seconds u64)
+    (end u64)
+    (ok bool))
+
+  (fn leap ((year u64)) bool
+    (bounds (stack 48) (heap 0) (steps 40))
+    (spec
+      (ensures
+        (== result
+          (and (== (% year 4) 0) (or (!= (% year 100) 0) (== (% year 400) 0))))))
+
+    (return (and (== (% year 4) 0) (or (!= (% year 100) 0) (== (% year 400) 0)))))
+
+  (fn month-length ((year u64) (month u64)) u64
+    (bounds (stack 96) (heap 0) (steps 120))
+    (spec
+      (ensures
+        (== result
+          (select
+            (or (== month 0) (> month 12)) 0
+            (select
+              (== month 2)
+              (+ 28 (u64 (leap year)))
+              (select
+                (or (== month 4) (== month 6) (== month 9) (== month 11)) 30 31))))))
+
+    (when (or (== month 0) (> month 12)) (return 0))
+    (when (== month 2) (return (+ 28 (u64 (leap year)))))
+    (when (or (== month 4) (== month 6) (== month 9) (== month 11)) (return 30))
+    (return 31))
+
+  (fn march-offset ((index u64)) u64
+    (bounds (stack 40) (heap 0) (steps 28))
+    (spec
+      (ensures (== result (select (> index 11) 0 (/ (+ (* 153 index) 2) 5)))))
+
+    (when (> index 11) (return 0))
+    (return (/ (+ (* 153 index) 2) 5)))
+
+  (fn start-year ((year u64)) u64
+    (bounds (stack 48) (heap 0) (steps 40))
+    (spec
+      (ensures
+        (== result
+          (select (> year 399) 0 (- (+ (* 365 year) (/ year 4)) (/ year 100))))))
+
+    (when (> year 399) (return 0))
+    (return (- (+ (* 365 year) (/ year 4)) (/ year 100))))
+
+  (fn year-of-era ((day u64)) u64
+    (bounds (stack 48) (heap 0) (steps 56))
+    (spec
+      (ensures
+        (== result
+          (select
+            (> day 146096) 0
+            (/ (- (+ (- day (/ day 1460)) (/ day 36524)) (/ day 146096)) 365)))))
+
+    (when (> day 146096) (return 0))
+    (return (/ (- (+ (- day (/ day 1460)) (/ day 36524)) (/ day 146096)) 365)))
+
+  (fn civil-days ((year u64) (month u64) (day u64)) u64
+    (bounds (stack 176) (heap 0) (steps 164))
+
+    (let adjusted (- year (u64 (<= month 2))))
+    (let index (% (+ month 9) 12))
+    (let start (+ (* (/ adjusted 400) 146097) (start-year (% adjusted 400))))
+    (return (- (+ start (march-offset index) day) 719469)))
+
+  (fn put-two ((out (mut-slice u8)) (offset u64) (value u64)) unit
+    (uses (write out))
+    (bounds (stack 72) (heap 0) (steps 48))
+
+    (set! (at out offset) (+ 48 (/ value 10)))
+    (set! (at out (+ offset 1)) (+ 48 (% value 10)))
+    (return unit))
+
+  (fn render-date ((out (mut-slice u8)) (days u64)) unit
+    (uses (write out))
+    (bounds (stack 288) (heap 0) (steps 512))
+
+    (let shifted (+ days 719468))
+    (let offset (% shifted 146097))
+    (let y (year-of-era offset))
+    (let doy (- offset (start-year y)))
+    (let index (/ (+ (* 5 doy) 2) 153))
+    (let day (+ (- doy (march-offset index)) 1))
+    (let month (+ 1 (% (+ index 2) 12)))
+    (let year (+ (* (/ shifted 146097) 400) y (u64 (<= month 2))))
+    (put-two out 0 (/ year 100))
+    (put-two out 2 (% year 100))
+    (set! (at out 4) 45)
+    (put-two out 5 month)
+    (set! (at out 7) 45)
+    (put-two out 8 day)
+    (return unit))
+
+  (fn render-time ((seconds u64) (target (mut-slice u8))) unit
+    (uses (write target))
+    (bounds (stack 368) (heap 0) (steps 780))
+
+    (render-date target (/ seconds 86400))
+    (set! (at target 10) 84)
+    (put-two target 11 (% (/ seconds 3600) 24))
+    (set! (at target 13) 58)
+    (put-two target 14 (% (/ seconds 60) 60))
+    (set! (at target 16) 58)
+    (put-two target 17 (% seconds 60))
+    (set! (at target 19) 90)
+    (return unit))
+
+  (fn rfc3339-format ((seconds u64) (out (mut-slice u8))) u64
+    (uses (write out))
+    (bounds (stack 432) (heap 0) (steps 840))
+    (spec
+      (ensures
+        (<= result (len out))
+        (<= result 20)
+        (implies (!= result 0) (<= seconds LastSecond))
+        (preserved-suffix (old out) out result)))
+
+    (when (> seconds LastSecond) (return 0))
+    (let n (u64 20))
+    (when (> n (len out)) (return 0))
+    (render-time seconds (window out 0 n))
+    (return n))
+
+  (fn pair ((s (slice u8)) (pos u64)) u64
+    (uses (read s))
+    (bounds (stack 64) (heap 0) (steps 40))
+    (spec
+      (ensures (unchanged s)))
+
+    (return (- (+ (* 10 (u64 (at s pos))) (at s (+ pos 1))) 528)))
+
+  (fn utc ((s (slice u8))) UtcTime
+    (uses (read s))
+    (bounds (stack 512) (heap 0) (steps 2048))
+
+    (for i 0 20
+      (when (== (len s) i) (return (UtcTime 0 i false)))
+      (let c (at s i))
+      (let mark (at "0000-00-00T00:00:00Z" i))
+      (if (== mark 48)
+        (body
+          (when (or (< c 48) (> c 57)) (return (UtcTime 0 i false))))
+        (body
+          (when (!= c mark) (return (UtcTime 0 i false))))))
+
+    (when (!= (len s) 20) (return (UtcTime 0 20 false)))
+    (let year (+ (* (pair s 0) 100) (pair s 2)))
+    (let month (pair s 5))
+    (let day (pair s 8))
+    (let hour (pair s 11))
+    (let minute (pair s 14))
+    (let second (pair s 17))
+    (when (< year 1970) (return (UtcTime 0 0 false)))
+    (when (or (== month 0) (> month 12)) (return (UtcTime 0 5 false)))
+    (when (or (== day 0) (> day (month-length year month)))
+      (return (UtcTime 0 8 false)))
+    (when (> hour 23) (return (UtcTime 0 11 false)))
+    (when (> minute 59) (return (UtcTime 0 14 false)))
+    (when (> second 59) (return (UtcTime 0 17 false)))
+    (let seconds
+      (+ (* (civil-days year month day) 86400) (* hour 3600) (* minute 60) second))
+    (return (UtcTime seconds 20 true)))
+
+  (fn rfc3339-parse ((s (slice u8))) UtcTime
+    (uses (read s))
+    (bounds (stack 640) (heap 0) (steps 2130))
+    (spec
+      (ensures (<= result.end (len s))))
+
+    (let parsed (utc s))
+    (assert (<= parsed.end (len s)))
+    (return parsed)))
