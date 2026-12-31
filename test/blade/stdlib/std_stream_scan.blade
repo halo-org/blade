@@ -1,0 +1,278 @@
+(module TestStreamScan
+  (export main)
+  (import StreamScan)
+
+  (fn symbol ((ch u8)) u8
+    (bounds (stack 16) (heap 0) (steps 10))
+
+    (when (== ch 124) (return 13))
+    (return ch))
+
+  (fn same ((event ScanEvent) (kind ScanKind) (text (slice u8))) unit
+    (uses (read event text))
+    (bounds (stack 72) (heap 0) (steps 3613))
+
+    (assert (== event.kind kind))
+    (let n (len text))
+    (assert (== (len event.data) n))
+    (assert (<= n 128))
+    (for i 0 n
+      (invariant (<= i n))
+      (assert (== (at event.data i) (symbol (at text i)))))
+
+    (return unit))
+
+  (fn line ((event ScanEvent) (index u64)) unit
+    (uses (read event))
+    (bounds (stack 112) (heap 0) (steps 25368))
+
+    (assert (< index 7))
+    (when (== index 0) (same event ScanKind.Line "{\"id\":1}"))
+    (when (== index 1) (same event ScanKind.Line ""))
+    (when (== index 2) (same event ScanKind.Line "A|BC"))
+    (when (== index 3) (same event ScanKind.TooLong ""))
+    (when (== index 4) (same event ScanKind.Line "LONG!!"))
+    (when (== index 5) (same event ScanKind.Line "0123456789abcdef"))
+    (when (== index 6) (same event ScanKind.Line "last|"))
+    (return unit))
+
+  (fn block ((event ScanEvent) (index u64)) unit
+    (uses (read event))
+    (bounds (stack 112) (heap 0) (steps 25368))
+
+    (assert (< index 7))
+    (when (== index 0) (same event ScanKind.Event "data:a|\nid:1"))
+    (when (== index 1) (same event ScanKind.Event ""))
+    (when (== index 2) (same event ScanKind.Event "a\nb"))
+    (when (== index 3) (same event ScanKind.Event "0123456789abcdef"))
+    (when (== index 4) (same event ScanKind.TooLong ""))
+    (when (== index 5) (same event ScanKind.Event "z|"))
+    (when (== index 6) (same event ScanKind.Event "end|\n"))
+    (return unit))
+
+  (fn check ((event ScanEvent) (index u64) (sse bool)) unit
+    (uses (read event))
+    (bounds (stack 144) (heap 0) (steps 50751))
+
+    (if sse
+      (body
+        (block event index))
+      (body
+        (line event index)))
+    (return unit))
+
+  (fn schedule ((text (slice u8)) (sse bool) (width u64) (split bool)) unit
+    (uses (read text))
+    (bounds (stack 608) (heap 0) (steps 6482596646))
+
+    (let (mut source) (type (array u8 128)))
+    (let size (len text))
+    (assert (<= size 128))
+    (for i 0 size
+      (invariant (<= i size))
+      (set! (at source i) (symbol (at text i))))
+
+    (let (mut storage) (type (array u8 16)))
+    (let (mut framer) (scan-init storage))
+    (assert (== (scan-capacity (ref framer)) 16))
+    (assert (== (scan-used (ref framer)) 0))
+    (assert (not (scan-flush-eof (mut-ref framer))))
+    (let (mut offset) (type u64 0))
+    (let (mut edge) (type u64 0))
+    (let (mut count) (type u64 0))
+    (for i 0 size
+      (invariant (<= i size))
+      (when (< offset size)
+        (when (== edge offset)
+          (let next (+ edge width))
+          (set! edge (select (or (> next size) (and split (!= offset 0))) size next)))
+        (let chunk (window source offset (- edge offset)))
+        (let (mut n) (type u64))
+        (if sse
+          (body
+            (set! n (scan-feed-sse (mut-ref framer) chunk)))
+          (body
+            (set! n (scan-feed-line (mut-ref framer) chunk))))
+        (assert (> n 0))
+        (assert (<= n (len chunk)))
+        (let event (scan-event (ref framer)))
+        (assert (== event.consumed n))
+        (assert (== (len event.data) (scan-used (ref framer))))
+        (assert (<= (scan-used (ref framer)) (scan-capacity (ref framer))))
+        (set! offset (+ offset n))
+        (if (== event.kind ScanKind.NeedMore)
+          (body
+            (assert (== offset edge)))
+          (body
+            (check event count sse)
+            (set! count (+ count 1))))))
+
+    (assert (== offset size))
+    (assert (== count 6))
+    (assert (scan-flush-eof (mut-ref framer)))
+    (let tail (scan-event (ref framer)))
+    (assert (== tail.consumed 0))
+    (check tail count sse)
+    (assert (not (scan-flush-eof (mut-ref framer))))
+    (assert (not (scan-flush-eof (mut-ref framer))))
+    (return unit))
+
+  (fn all-schedules ((text (slice u8)) (sse bool)) unit
+    (uses (read text))
+    (bounds (stack 688) (heap 0) (steps 1251141155850))
+
+    (schedule text sse 128 false)
+    (for i 1 65
+      (invariant (>= i 1))
+      (schedule text sse i false))
+
+    (let n (u64 (len text)))
+    (assert (<= n 128))
+    (for split 0 n
+      (invariant (<= split n))
+      (schedule text sse (+ split 1) true))
+
+    (return unit))
+
+  (fn boundaries () unit
+    (bounds (stack 720) (heap 0) (steps 2502282311711))
+
+    (all-schedules
+      "{\"id\":1}|\n\nA|BC\n1234567890123456789012345|\nLONG!!|\n0123456789abcdef|\nlast|"
+      false)
+    (all-schedules
+      "data:a|\nid:1|\n|\n\n\na\nb\n\n0123456789abcdef\n|\n0123456789abcdef|\nMORE|\n|\nz||\n\nend|\n"
+      true)
+    (return unit))
+
+  (fn edges () unit
+    (bounds (stack 704) (heap 0) (steps 354199585))
+
+    (let (mut storage) (type (array u8 6)))
+    (set! (at storage 0) 123)
+    (set! (at storage 5) 125)
+    (let (mut f) (scan-init (window storage 1 4)))
+    (assert (== (scan-capacity (ref f)) 4))
+    (assert (== (scan-feed-line (mut-ref f) "") 0))
+    (same (scan-event (ref f)) ScanKind.NeedMore "")
+    (assert (not (scan-flush-eof (mut-ref f))))
+    (assert (== (scan-feed-line (mut-ref f) "ab\ncd\n") 3))
+    (same (scan-event (ref f)) ScanKind.Line "ab")
+    (assert (not (scan-flush-eof (mut-ref f))))
+    (assert (== (scan-feed-line (mut-ref f) "cd") 2))
+    (assert (== (scan-feed-line (mut-ref f) "") 0))
+    (same (scan-event (ref f)) ScanKind.NeedMore "cd")
+    (assert (== (scan-feed-line (mut-ref f) "ef") 2))
+    (let (mut cr) (type (array u8 1)))
+    (set! (at cr 0) 13)
+    (assert (== (scan-feed-line (mut-ref f) cr) 1))
+    (same (scan-event (ref f)) ScanKind.NeedMore "cdef")
+    (assert (== (scan-feed-line (mut-ref f) "\n") 1))
+    (same (scan-event (ref f)) ScanKind.Line "cdef")
+    (assert (== (scan-feed-sse (mut-ref f) "ab\nc\n\nxyz") 6))
+    (same (scan-event (ref f)) ScanKind.Event "ab\nc")
+    (assert (== (scan-feed-sse (mut-ref f) "xyz\n") 4))
+    (assert (scan-flush-eof (mut-ref f)))
+    (same (scan-event (ref f)) ScanKind.Event "xyz\n")
+    (assert (not (scan-flush-eof (mut-ref f))))
+    (assert (== (scan-feed-line (mut-ref f) "ABCDEmore") 5))
+    (same (scan-event (ref f)) ScanKind.TooLong "")
+    (assert (== (scan-feed-line (mut-ref f) "moremore") 8))
+    (same (scan-event (ref f)) ScanKind.NeedMore "")
+    (assert (not (scan-flush-eof (mut-ref f))))
+    (assert (== (scan-feed-line (mut-ref f) "x\nok\ntail") 5))
+    (same (scan-event (ref f)) ScanKind.Line "ok")
+    (assert (== (scan-feed-line (mut-ref f) "tail") 4))
+    (assert (== (scan-feed-line (mut-ref f) cr) 1))
+    (assert (scan-flush-eof (mut-ref f)))
+    (same (scan-event (ref f)) ScanKind.TooLong "")
+    (assert (not (scan-flush-eof (mut-ref f))))
+    (assert (== (at storage 0) 123))
+    (assert (== (at storage 5) 125))
+    (return unit))
+
+  (fn empty-buffer () unit
+    (bounds (stack 504) (heap 0) (steps 151803748))
+
+    (let (mut storage) (type (array u8 1)))
+    (set! (at storage 0) 77)
+    (let (mut f) (scan-init (window storage 0 0)))
+    (assert (== (scan-capacity (ref f)) 0))
+    (assert (== (scan-feed-line (mut-ref f) "\n") 1))
+    (same (scan-event (ref f)) ScanKind.Line "")
+    (assert (== (scan-feed-line (mut-ref f) "z\n") 1))
+    (same (scan-event (ref f)) ScanKind.TooLong "")
+    (assert (== (scan-feed-line (mut-ref f) "\n\n") 2))
+    (same (scan-event (ref f)) ScanKind.Line "")
+    (assert (== (scan-feed-sse (mut-ref f) "\n\n") 2))
+    (same (scan-event (ref f)) ScanKind.Event "")
+    (assert (== (scan-feed-sse (mut-ref f) "x\n\n") 1))
+    (same (scan-event (ref f)) ScanKind.TooLong "")
+    (assert (== (scan-feed-sse (mut-ref f) "\na\n\n\n\n") 6))
+    (same (scan-event (ref f)) ScanKind.Event "")
+    (assert (== (at storage 0) 77))
+    (return unit))
+
+  (fn unicode () unit
+    (bounds (stack 480) (heap 0) (steps 657729460))
+
+    (let (mut bytes) (type (array u8 12)))
+    (set! (at bytes 0) 0xe2)
+    (set! (at bytes 1) 0x82)
+    (set! (at bytes 2) 0xac)
+    (set! (at bytes 3) 0xe4)
+    (set! (at bytes 4) 0xb8)
+    (set! (at bytes 5) 0xad)
+    (set! (at bytes 6) 0xf0)
+    (set! (at bytes 7) 0x9f)
+    (set! (at bytes 8) 0x8c)
+    (set! (at bytes 9) 0x8d)
+    (set! (at bytes 10) 0)
+    (set! (at bytes 11) 255)
+    (let (mut storage) (type (array u8 12)))
+    (let (mut f) (scan-init storage))
+    (for i 0 12
+      (invariant (<= i 12))
+      (assert (== (scan-feed-line (mut-ref f) (window bytes i 1)) 1))
+      (assert (== (scan-used (ref f)) (+ i 1))))
+
+    (assert (== (scan-feed-line (mut-ref f) "\n") 1))
+    (same (scan-event (ref f)) ScanKind.Line bytes)
+    (for i 0 12
+      (invariant (<= i 12))
+      (assert (== (scan-feed-sse (mut-ref f) (window bytes i 1)) 1)))
+
+    (assert (== (scan-feed-sse (mut-ref f) "\n\n") 2))
+    (same (scan-event (ref f)) ScanKind.Event bytes)
+    (return unit))
+
+  (fn large () unit
+    (bounds (stack 131448) (heap 0) (steps 50594062))
+
+    (let (mut words) (type (array u64 8193)))
+    (let bytes (view-as u8 words))
+    (set! (at bytes 65535) 65)
+    (set! (at bytes 65536) 10)
+    (let (mut storage) (type (array u8 65536)))
+    (let (mut f) (scan-init storage))
+    (assert (== (scan-feed-line (mut-ref f) bytes) 65536))
+    (assert (== (scan-used (ref f)) 65536))
+    (assert (== (scan-feed-line (mut-ref f) (window bytes 65536 8)) 1))
+    (let event (scan-event (ref f)))
+    (assert (== event.kind ScanKind.Line))
+    (assert (== event.consumed 1))
+    (assert (== (len event.data) 65536))
+    (assert (== (at event.data 65535) 65))
+    (return unit))
+
+  (fn main () u64
+    (bounds (stack 131464) (heap 0) (steps 2503496638579))
+    (spec
+      (ensures (== result 0)))
+
+    (boundaries)
+    (edges)
+    (empty-buffer)
+    (unicode)
+    (large)
+    (return 0)))

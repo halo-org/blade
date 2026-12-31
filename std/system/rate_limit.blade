@@ -1,0 +1,327 @@
+(module RateLimit
+  (pure)
+  (export TokenBucket RetryPolicy DeliveryState rl-never rl-bucket-init rl-bucket-refill
+    rl-bucket-available rl-bucket-clock rl-bucket-take rl-bucket-wait-ms
+    rl-bucket-take-ms rl-policy-valid rl-policy-init rl-retry-delay rl-delivery-init
+    rl-delivery-attempts rl-delivery-status rl-delivery-next-ms
+    rl-delivery-record-failure rl-delivery-record-success rl-pending rl-retrying
+    rl-delivered rl-dead-letter)
+  (import)
+
+  (const rl-never u64 0xffffffffffffffff)
+
+  (const Unit u64 1000)
+
+  (type TokenBucket Bucket)
+
+  (struct Bucket
+    (capacity u64)
+    (rate u64)
+    (balance u64)
+    (clock u64))
+
+  (fn at-least ((floor u64) (value u64)) u64
+    (bounds (stack 16) (heap 0) (steps 10))
+    (spec
+      (ensures
+        (>= result floor)
+        (>= result value)
+        (== result (select (< value floor) floor value))))
+
+    (when (< value floor) (return floor))
+    (return value))
+
+  (fn grant ((balance u64) (credit u64) (capacity u64)) u64
+    (bounds (stack 24) (heap 0) (steps 21))
+    (spec
+      (ensures
+        (<= result capacity)
+        (== result
+          (select
+            (>= balance capacity) capacity
+            (select (>= credit (- capacity balance)) capacity (+ balance credit))))))
+
+    (when (>= balance capacity) (return capacity))
+    (when (>= credit (- capacity balance)) (return capacity))
+    (return (+ balance credit)))
+
+  (fn credit-for ((elapsed u64) (rate u64) (capacity u64)) u64
+    (bounds (stack 24) (heap 0) (steps 21))
+    (spec
+      (ensures
+        (== result
+          (select
+            (== rate 0) 0
+            (select (> elapsed (/ capacity rate)) capacity (* elapsed rate))))))
+
+    (when (== rate 0) (return 0))
+    (when (> elapsed (/ capacity rate)) (return capacity))
+    (return (* elapsed rate)))
+
+  (fn rl-bucket-init ((burst u32) (tokens-per-second u32) (now u64)) TokenBucket
+    (bounds (stack 56) (heap 0) (steps 14))
+    (spec
+      (ensures
+        (== result
+          (TokenBucket
+            (* (u64 burst) Unit)
+            (u64 tokens-per-second)
+            (* (u64 burst) Unit) now))))
+
+    (return
+      (Bucket (* (u64 burst) Unit) (u64 tokens-per-second) (* (u64 burst) Unit) now)))
+
+  (fn rl-bucket-clock ((b (ref TokenBucket))) u64
+    (uses (read b))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (unchanged b) (== result (old b.clock)) (== result b.clock)))
+
+    (return b.clock))
+
+  (fn rl-bucket-available ((b (ref TokenBucket))) u64
+    (uses (read b))
+    (bounds (stack 24) (heap 0) (steps 12))
+    (spec
+      (ensures
+        (unchanged b)
+        (== result (select (< b.balance Unit) 0 (/ b.balance Unit)))))
+
+    (when (< b.balance Unit) (return 0))
+    (return (/ b.balance Unit)))
+
+  (fn publish-balance ((b (mut-ref TokenBucket)) (balance u64) (clock u64)) unit
+    (uses (write b))
+    (bounds (stack 24) (heap 0) (steps 9))
+    (spec
+      (ensures
+        (== b.balance (old balance))
+        (== b.clock (old clock))
+        (unchanged b.capacity)
+        (unchanged b.rate)))
+
+    (set! b.balance balance)
+    (set! b.clock clock)
+    (return unit))
+
+  (fn rl-bucket-refill ((b (mut-ref TokenBucket)) (now u64)) bool
+    (bounds (stack 88) (heap 0) (steps 104))
+    (spec
+      (ensures (implies (not result) (unchanged b))))
+
+    (when (<= now b.clock) (return false))
+    (let clock (u64 (at-least now b.clock)))
+    (assert (>= clock b.clock))
+    (let credit (credit-for (- clock b.clock) b.rate b.capacity))
+    (let balance (grant b.balance credit b.capacity))
+    (assert (<= balance b.capacity))
+    (publish-balance b balance clock)
+    (return true))
+
+  (fn rl-bucket-take ((b (mut-ref TokenBucket)) (cost u32)) bool
+    (bounds (stack 32) (heap 0) (steps 21))
+    (spec
+      (ensures
+        (implies (not result) (unchanged b))
+        (unchanged b.capacity)
+        (unchanged b.clock)
+        (unchanged b.rate)))
+
+    (let charge (* (u64 cost) Unit))
+    (when (> charge b.balance) (return false))
+    (set! b.balance (- b.balance charge))
+    (return true))
+
+  (fn rl-bucket-wait-ms ((b (ref TokenBucket)) (cost u32)) u64
+    (uses (read b))
+    (bounds (stack 32) (heap 0) (steps 38))
+    (spec
+      (ensures
+        (unchanged b)
+        (== result
+          (select
+            (<= (* (u64 cost) Unit) b.balance) 0
+            (select
+              (or (> (* (u64 cost) Unit) b.capacity) (== b.rate 0)) rl-never
+              (+ 1 (/ (- (- (* (u64 cost) Unit) b.balance) 1) b.rate)))))))
+
+    (when (<= (* (u64 cost) Unit) b.balance) (return 0))
+    (when (or (> (* (u64 cost) Unit) b.capacity) (== b.rate 0)) (return rl-never))
+    (return (+ 1 (/ (- (- (* (u64 cost) Unit) b.balance) 1) b.rate))))
+
+  (fn rl-bucket-take-ms ((b (mut-ref TokenBucket)) (cost u32)) u64
+    (bounds (stack 64) (heap 0) (steps 78))
+    (spec
+      (ensures (implies (!= result 0) (!= (old cost) 0))))
+
+    (when (== cost 0) (return 0))
+    (when (rl-bucket-take b cost) (return 0))
+    (return (rl-bucket-wait-ms b cost)))
+
+  (type RetryPolicy Policy)
+
+  (struct Policy
+    (base u64)
+    (maximum u64)
+    (limit u32))
+
+  (fn rl-policy-valid ((base-delay-ms u64) (max-delay-ms u64) (max-attempts u32)) bool
+    (bounds (stack 16) (heap 0) (steps 14))
+    (spec
+      (ensures (== result (and (<= base-delay-ms max-delay-ms) (> max-attempts 0)))))
+
+    (when (or (> base-delay-ms max-delay-ms) (<= max-attempts 0)) (return false))
+    (return true))
+
+  (fn rl-policy-init ((base-delay-ms u64) (max-delay-ms u64) (max-attempts u32))
+    RetryPolicy
+    (bounds (stack 48) (heap 0) (steps 14))
+    (spec
+      (ensures
+        (== result.base (old base-delay-ms))
+        (== result.maximum (old max-delay-ms))
+        (== result.limit (old max-attempts))))
+
+    (assert (and (<= base-delay-ms max-delay-ms) (> max-attempts 0)))
+    (return (Policy base-delay-ms max-delay-ms max-attempts)))
+
+  (fn exponential ((base u64) (maximum u64) (shift u64)) u64
+    (bounds (stack 32) (heap 0) (steps 39))
+    (spec
+      (ensures (<= result maximum) (implies (!= result 0) (!= (old base) 0))))
+
+    (when (== base 0) (return 0))
+    (when (>= shift 64) (return maximum))
+    (when (> base (>> rl-never shift)) (return maximum))
+    (let delay (u64 (<< base shift)))
+    (when (> delay maximum) (return maximum))
+    (return delay))
+
+  (fn rl-retry-delay ((policy (ref RetryPolicy)) (attempts u64)) u64
+    (uses (read policy))
+    (bounds (stack 80) (heap 0) (steps 66))
+    (spec
+      (ensures
+        (== result
+          (select
+            (<= attempts 1) policy.base
+            (at-least policy.base
+              (exponential policy.base policy.maximum (- attempts 1)))))))
+
+    (when (<= attempts 1) (return policy.base))
+    (return
+      (at-least policy.base (exponential policy.base policy.maximum (- attempts 1)))))
+
+  (const rl-pending u64 0)
+
+  (const rl-retrying u64 1)
+
+  (const rl-delivered u64 2)
+
+  (const rl-dead-letter u64 3)
+
+  (type DeliveryState Delivery)
+
+  (struct Delivery
+    (attempts u32)
+    (status u64)
+    (due u64))
+
+  (fn rl-delivery-init () DeliveryState
+    (bounds (stack 48) (heap 0) (steps 6))
+    (spec
+      (ensures (== result.attempts 0) (== result.status 0) (== result.due 0)))
+
+    (return (Delivery 0 0 0)))
+
+  (fn rl-delivery-attempts ((d (ref DeliveryState))) u32
+    (uses (read d))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (unchanged d) (== result (old d.attempts)) (== result d.attempts)))
+
+    (return d.attempts))
+
+  (fn rl-delivery-status ((d (ref DeliveryState))) u64
+    (uses (read d))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (unchanged d) (== result (old d.status)) (== result d.status)))
+
+    (return d.status))
+
+  (fn rl-delivery-next-ms ((d (ref DeliveryState))) u64
+    (uses (read d))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (unchanged d) (== result (old d.due)) (== result d.due)))
+
+    (return d.due))
+
+  (fn next-attempt ((attempts u32)) u64
+    (bounds (stack 16) (heap 0) (steps 6))
+    (spec
+      (ensures (> result (u64 attempts)) (== result (+ (u64 attempts) 1))))
+
+    (return (+ (u64 attempts) 1)))
+
+  (fn deadline ((now u64) (delay u64)) u64
+    (bounds (stack 24) (heap 0) (steps 14))
+    (spec
+      (ensures (== result (select (> delay (- rl-never now)) rl-never (+ now delay)))))
+
+    (when (> delay (- rl-never now)) (return rl-never))
+    (return (+ now delay)))
+
+  (fn at-limit ((attempts u64) (limit u64)) bool
+    (bounds (stack 16) (heap 0) (steps 10))
+    (spec
+      (ensures
+        (implies result (>= (old attempts) (old limit)))
+        (== result (>= attempts limit))))
+
+    (when (< attempts limit) (return false))
+    (return true))
+
+  (fn transition ((d (mut-ref DeliveryState)) (attempts u32) (status u64) (due u64))
+    unit
+    (uses (write d))
+    (bounds (stack 24) (heap 0) (steps 12))
+    (spec
+      (ensures
+        (== d.attempts (old attempts))
+        (== d.status (old status))
+        (== d.due (old due))))
+
+    (set! d.attempts attempts)
+    (set! d.status status)
+    (set! d.due due)
+    (return unit))
+
+  (fn rl-delivery-record-failure
+    ((d (mut-ref DeliveryState)) (policy (ref RetryPolicy)) (now u64)) bool
+    (bounds (stack 136) (heap 0) (steps 166))
+    (spec
+      (ensures (implies (not result) (unchanged d))))
+
+    (when (>= d.status rl-delivered) (return false))
+    (let total (next-attempt d.attempts))
+    (assert (<= total 4294967295))
+    (if (at-limit total (u64 policy.limit))
+      (body
+        (transition d (u32 total) rl-dead-letter rl-never))
+      (body
+        (let due (deadline now (rl-retry-delay policy total)))
+        (transition d (u32 total) rl-retrying due)))
+    (return true))
+
+  (fn rl-delivery-record-success ((d (mut-ref DeliveryState))) bool
+    (bounds (stack 80) (heap 0) (steps 43))
+    (spec
+      (ensures (implies (not result) (unchanged d))))
+
+    (when (>= d.status rl-delivered) (return false))
+    (let total (next-attempt d.attempts))
+    (assert (<= total 4294967295))
+    (transition d (u32 total) rl-delivered rl-never)
+    (return true)))
