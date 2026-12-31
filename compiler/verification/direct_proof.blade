@@ -1,6 +1,6 @@
 (module DirectProof
-  (export prove-arithmetic index-witness prove-loop prove-prefix method-spec preflight
-    inv-decl inv-pass)
+  (export prove-arithmetic certify-index index-witness prove-loop prove-prefix
+    method-spec preflight inv-decl inv-pass)
   (import DirectProofPost DirectProofOrder DirectContext DirectEffects DirectLoans Cache
     Check Diag Kernel Lex Mir Parse Vcgen Session)
 
@@ -2596,6 +2596,225 @@
 
     true)
 
+  (const CertifiedIndex u32 0x08000000)
+
+  (fn reset-index-proofs ((c (ref Driver))) unit
+    (uses (write c))
+    (bounds (stack 80) (steps 1073741824))
+
+    (for i 1 c.count
+      (let node (ref (at c.nodes i)))
+      (when (one-of node.kind Tok.At Tok.Put)
+        (set! node.flat (& node.flat 0xf7ffffff)))))
+
+  (fn checked-module ((c (ref Driver)) (d u64)) bool
+    (uses (read c))
+    (bounds (stack 136) (steps 1099511627776))
+
+    (let m (owner c d))
+    (let (mut i) (next c (after-second c m)))
+    (while (and (< i (next c m)) (tagged c i Tok.Meta))
+      (decreases (- (next c m) i))
+      (when (equal (word c i) "checked-slices") (return true))
+      (set! i (next c i)))
+
+    false)
+
+  (fn prove-table-index ((c (ref Driver)) (id u64) (idx u64) (extent u64)) bool
+    (uses linux (write c))
+    (bounds (stack 1720) (steps 4503599627370496))
+
+    (when
+      (or
+        (not (one-of (kind c idx) Tok.Band Tok.Rem))
+        (!= (next c idx) (third-index idx))
+        (not (value-name c (next-index idx)))
+        (wrong-tag c (second-index idx) Tok.Integer))
+      (return false))
+    (let home (find-slot c (next-index idx)))
+    (when (or (zero-word home) (!= (at c.locals (previous-index home) ty) 5))
+      (return false))
+    (let modulus (tagged c idx Tok.Rem))
+    (let limit (number c (second-index idx)))
+    (when
+      (or
+        (> limit extent)
+        (and modulus (zero-word limit))
+        (and (not modulus) (== limit extent)))
+      (return false))
+    (proof-param c 2 5 0)
+    (proof-literal c 3 limit)
+    (proof-inst c 4 (select-word modulus Opcode.Remainder Opcode.BitAnd) 5 0 2 3)
+    (proof-literal c 5 extent)
+    (proof-test c 6 Opcode.Less 4 5 Opcode.Assert)
+    (discharge c id 8 (+ 1 (u64 modulus)))
+    true)
+
+  (fn stable-index-terms
+    ((c (ref Driver)) (body-id u64) (base u64) (key u64) (limit u64)) bool
+    (uses (read c))
+    (bounds (stack 232) (steps 1125899906842624))
+
+    (for i (next-index body-id) (next c body-id)
+      (let k (kind c i))
+      (when
+        (or
+          (among k Tok.Case Tok.Ref Tok.Call)
+          (== k Tok.MutRef)
+          (and (== k Tok.Put) (not (same c base (next-index i))))
+          (and (== k Tok.Head) (zero-word (primitive (word c i)))))
+        (return false))
+      (when (or (among k Tok.For Tok.Var Tok.Let) (== k Tok.Set))
+        (let dst (next-index i))
+        (when
+          (or
+            (not (local-target c dst))
+            (and
+              (== k Tok.Set)
+              (nonzero-word (find-parameter c (second-index c.current) dst)))
+            (same c base dst)
+            (same c limit dst)
+            (and (same c key dst) (!= dst key)))
+          (return false))))
+
+    true)
+
+  (fn length-test ((c (ref Driver)) (test u64) (op u64) (key u64) (base u64)) bool
+    (uses (read c))
+    (bounds (stack 80) (steps 4194304))
+
+    (and
+      (tagged c test op)
+      (== (next c test) (+ test 4))
+      (tagged c (next-index test) Tok.Name)
+      (tag-pair c (second-index test) Tok.Len Tok.Name)
+      (same c key (next-index test))
+      (same c base (third-index test))))
+
+  (fn exit-guard ((c (ref Driver)) (first u64) (site u64) (op u64) (key u64) (base u64))
+    bool
+    (uses (read c))
+    (bounds (stack 152) (steps 8388608))
+
+    (when (or (wrong-tag c first Tok.When) (> (next c first) site)) (return false))
+    (let test (next-index first))
+    (let reject (next c test))
+    (and
+      (length-test c test op key base)
+      (tagged c reject Tok.Return)
+      (== (next c reject) (next c first))))
+
+  (fn guarded-index ((c (ref Driver)) (first u64) (site u64) (key u64) (base u64)) bool
+    (uses (read c))
+    (bounds (stack 240) (steps 2147483648))
+
+    (when (exit-guard c first site Tok.Ge key base) (return true))
+    (for i first site
+      (when (and (one-of (kind c i) Tok.If Tok.When) (< site (next c i)))
+        (let test (next-index i))
+        (when
+          (and
+            (length-test c test Tok.Lt key base)
+            (>= site (next c test))
+            (< site (next c (then-block c i))))
+          (return true))))
+
+    false)
+
+  (fn prove-slice-index ((c (ref Driver)) (id u64) (base u64) (idx u64)) bool
+    (uses linux (write c))
+    (bounds (stack 1848) (steps 9007199254740992))
+
+    (when (not (value-name c idx)) (return false))
+    (let body-id (last-child c c.current))
+    (let first (next-index body-id))
+    (when (or (< id first) (> (- (next c body-id) first) 4096)) (return false))
+    (let xs (find-slot c base))
+    (let ix (find-slot c idx))
+    (when (or (zero-word xs) (zero-word ix)) (return false))
+    (let params (after-second c c.current))
+    (let local (ref (at c.locals (previous-index ix))))
+    (let key (u64 local.binding))
+    (when
+      (or
+        (>= (at c.locals (previous-index xs) binding) params)
+        (< (at c.locals (previous-index xs) binding) (third-index c.current))
+        (!= local.ty 5)
+        (< key (third-index c.current)))
+      (return false))
+    (let writing (tagged c id Tok.Put))
+    (when (< key params)
+      (when
+        (not
+          (and
+            (guarded-index c first id key base)
+            (stable-index-terms c body-id base key base)))
+        (return false))
+      (index-witness c id writing false)
+      (return true))
+    (let loop (previous-index key))
+    (when
+      (or (wrong-tag c loop Tok.For) (>= id (next c loop)) (<= id (last-child c loop)))
+      (return false))
+    (let begin (second-index loop))
+    (let stop (next c begin))
+    (when (and (tag-pair c stop Tok.Len Tok.Name) (same c base (next-index stop)))
+      (when (not (stable-index-terms c body-id base key base)) (return false))
+      (if (and (tagged c begin Tok.Integer) (zero-word (number c begin)))
+        (body
+          (prove-loop c id writing))
+        (body
+          (index-witness c id writing false)))
+      (return true))
+    (when (not (value-name c stop)) (return false))
+    (let n (find-slot c stop))
+    (when
+      (or
+        (zero-word n)
+        (>= (at c.locals (previous-index n) binding) params)
+        (< (at c.locals (previous-index n) binding) (third-index c.current))
+        (!= (at c.locals (previous-index n) ty) 5)
+        (not (exit-guard c first loop Tok.Gt stop base))
+        (not (stable-index-terms c body-id base key stop)))
+      (return false))
+    (index-witness c id writing true)
+    true)
+
+  (fn certify-index ((c (ref Driver)) (id u64) (ty u64)) bool
+    (uses linux (write c))
+    (bounds (stack 1896) (steps 18014398509481984))
+    (spec
+      (ensures
+        (implies result
+          (and c.release
+            (not c.trace)
+            (!= (& (at c.nodes id flat) CertifiedIndex) 0)))))
+
+    (when
+      (or
+        (not c.release) c.trace c.traced c.effects
+        (not (one-of (kind c id) Tok.At Tok.Put))
+        (not (value-name c (next-index id)))
+        (<= id c.current)
+        (>= id (next c c.current))
+        (nonzero-word (machine-policy c c.current))
+        (checked-module c c.current))
+      (return false))
+    (when (nonzero-word (& (at c.nodes id flat) CertifiedIndex)) (return true))
+    (when
+      (not
+        (or
+          (and
+            (one-of (shape ty) 4 5)
+            (prove-table-index c id (second-index id) (>> ty 24)))
+          (and
+            (descriptor ty)
+            (<= (elem ty) 9)
+            (prove-slice-index c id (next-index id) (second-index id)))))
+      (return false))
+    (set! (at c.nodes id flat) (| (at c.nodes id flat) CertifiedIndex))
+    true)
+
   (fn stable-parameters ((c (ref Driver))) bool
     (uses (write c))
     (bounds (stack 984) (steps 1125899906842624))
@@ -2815,6 +3034,7 @@
       (when (and tape.reuse (not (replay-tape tape c.goals c.scratch)))
         (proof-error c (at c.files i root) 41)))
 
+    (reset-index-proofs c)
     (check-loans c)
     (let globals (u64 c.globals))
     (for j 0 globals
