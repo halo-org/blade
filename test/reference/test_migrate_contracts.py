@@ -10,7 +10,7 @@ import predict
 from test_grammar import tokens
 
 sys.path.insert(0, str(ROOT / 'tools'))
-from migrate_contracts import migrate
+from migrate_contracts import migrate, parse
 
 TOOL = ROOT / 'tools/migrate_contracts.py'
 
@@ -145,6 +145,138 @@ def focused(grammar):
         raise AssertionError(('invalid source accepted', invalid))
 
 
+def visibility(grammar):
+    source = '''(module Surface
+  (export visible E (contract Rule))
+  (import)
+  (effect E (op close ((n u64)) u64 (spec (ensures (is-value n)))))
+  (contract Rule (params (n u64)) (returns u64) (uses) (requires (safe n)))
+  (fn visible ((n u64)) u64
+    (spec (requires (nonzero n)) (ensures (follows n result)))
+    (body-only n))
+  (fn nonzero ((n u64)) bool (!= n 0))
+  (fn follows ((n u64) (v u64)) bool
+    (spec (ensures (same n v)))
+    (same n v))
+  (fn same ((a u64) (b u64)) bool (== a b))
+  (fn body-only ((n u64)) u64 n)
+  (fn safe ((n u64)) bool true)
+  (fn is-value ((n u64)) bool true))'''
+    output = migrate(source)
+    grammar.check('visibility', output)
+    assert migrate(output) == output
+    assert rows(output) == {k: '(uses)' for k in
+                            ('visible', 'Rule', 'nonzero', 'same', 'follows', 'is-value', 'safe')}
+
+
+def rows(text):
+    module = parse(text)
+    return {d[1].atom: ' '.join(text[row.start:row.end].split())
+            for d in module if d.head == 'contract'
+            for row in d if row.head == 'uses'}
+
+
+def linked(tmp, grammar):
+    # Deliberately order the consumer before its dependencies and include
+    # forward references, cycles and a canonical provider.
+    consumer = tmp / 'a.blade'
+    relay = tmp / 'b.blade'
+    provider = tmp / 'c.blade'
+    consumer.write_text('''(module Client
+  (export call existing shadow unpack copy tag-only mutate fixed pure project)
+  (import Relay Device)
+  (fn call () u64 (relay))
+  (fn existing () u64 (uses (trust Device.io)) (Relay.relay))
+  (fn shadow () u64 (read))
+  (fn read () u64 4)
+  (fn unpack (((a b) Pair)) u64 (spec (ensures (== result b))) b)
+  (fn project (((a b) (ref Pair))) unit (uses (write a) (read b)) unit)
+  (fn copy ((v Device.Copy) (x Tagged)) bool (uses (write v)) true)
+  (fn tag-only ((k Kind) (n u8)) u8 (uses (read k n)) n)
+  (fn mutate ((v (ref Pair)) (buf (mut-slice u8))) unit
+    (uses (write v) (read buf)) (set! v.left 0))
+  (fn fixed ((xs (array u8 4))) unit (uses (write xs)) (set! (at xs 0) 1))
+  (fn pure () u64 (spec (ensures (== result (read)))) 4))''')
+    relay.write_text('''(module Relay
+  (export relay)
+  (import Device)
+  (fn relay () u64 (uses) (right))
+  (fn left () u64 (uses) (if false (right) (Device.read)))
+  (fn right () u64 (left)))''')
+    provider.write_text('''(module Device
+  (export read Pair Copy Kind Tagged)
+  (import)
+  (axiom io (ok true))
+  (axiom valid (ok true))
+  (struct Pair (open-record) (left u64) (right u64))
+  (type Copy Pair)
+  (enum Kind u8 (First 0) (Last 1))
+  (enum Tagged u8 (Value 0 u8) (None 1))
+  (contract read (params) (returns u64) (uses linux (trust io valid)))
+  (fn read () (argc)))''')
+    canonical = provider.read_bytes()
+    command = [sys.executable, TOOL]
+    checked(*command, '--write', provider, relay, consumer)
+    assert provider.read_bytes() == canonical
+    assert not checked(*command, '--check', consumer, provider, relay).stdout
+    for path in (consumer, relay, provider):
+        grammar.check(path, path.read_text())
+    caps = '(uses linux (trust Device.io Device.valid))'
+    assert rows(relay.read_text()) == {'relay': caps, 'left': caps}
+    assert rows(consumer.read_text()) == {
+        'call': caps,
+        'existing': '(uses linux (trust Device.valid) (trust Device.io))',
+        'shadow': '(uses)', 'read': '(uses)', 'pure': '(uses)',
+        'unpack': '(uses (read arg0))', 'copy': '(uses (read v x))',
+        'tag-only': '(uses)', 'mutate': '(uses (write v) (write buf))',
+        'fixed': '(uses (write xs))', 'project': '(uses (write arg0))',
+    }
+    assert '(== result arg0.right)' in consumer.read_text()
+
+
+def mixed(tmp, grammar):
+    base = tmp / 'base.blade'
+    implementation = tmp / 'impl.blade'
+    consumer = tmp / 'entry.blade'
+    base.write_text('''(module Base (export (contract Query)) (import)
+  (axiom impl (ok true))
+  (contract Query (params) (returns u64) (uses linux (trust Base.impl))))''')
+    implementation.write_text('''(module Impl (export a) (import Base)
+  (contract a Base.Query)
+  (fn a () 1))''')
+    consumer.write_text('''(module Entry (export b specialized) (import Impl)
+  (fn b () u64 (a))
+  (fn map (generic T) ((x T)) T (let _ (a)) x)
+  (instance specialized map u64))''')
+    checked(sys.executable, TOOL, '--write', base, implementation, consumer)
+    output = consumer.read_text()
+    grammar.check('mixed', output)
+    assert rows(output) == {'b': '(uses linux (trust Base.impl))',
+                            'map': '(uses linux (trust Base.impl))'}
+    assert migrate(output) == output
+
+
+def linux(grammar):
+    source = '''(module Host
+  (export fetch no-io via-direct local map)
+  (import)
+  (axiom allowed (nr 1) (args))
+  (fn direct () u64 (argc))
+  (fn via-direct () u64 (direct))
+  (fn no-io () u64 (spec (ensures (== result (argc)))) 0)
+  (fn local () u64 (let read (fn ((n u64)) n)) (read 7))
+  (fn map (generic T (needs write ((x T)) u64)) ((x T)) u64 (write x))
+  (fn fetch () u64 (uses (syscall allowed))
+    (proof (by trust allowed))
+    (syscall0 1)))'''
+    output = migrate(source)
+    grammar.check('linux', output)
+    assert rows(output) == {'fetch': '(uses linux (trust Host.allowed) (syscall allowed))',
+                            'no-io': '(uses)', 'via-direct': '(uses linux)',
+                            'local': '(uses)', 'map': '(uses)'}
+    assert migrate(output) == output
+
+
 def cli(tmp):
     src = tmp / 'example.blade'
     src.write_text('(module M (export f) (import) (fn f () u64 42))')
@@ -185,5 +317,9 @@ if __name__ == '__main__':
     with workspace('/tmp') as tmp:
         grammar = Canonical(tmp)
         focused(grammar)
+        visibility(grammar)
+        linux(grammar)
         cli(tmp)
+        linked(tmp, grammar)
+        mixed(tmp, grammar)
         corpus(tmp, grammar)
