@@ -5,7 +5,9 @@
     derive-writer derive-header derive-output derive-value derive-byte derive-copy
     derive-number derive-string derive-quoted derive-csv-cell derive-signature
     derive-items derive-json-decode derive-unquote derive-decode-string derive-unicode
-    derive-decoder derive-object derive-next derive-read derive-integer)
+    derive-decoder derive-object derive-next derive-read derive-integer derive-cli
+    derive-cli-parser derive-options derive-option derive-argument derive-decimal
+    derive-cli-help derive-usage)
   (import)
 
   (macro derive-signature (Result Claim Space Steps Body (rest access))
@@ -429,4 +431,143 @@
     (when (!= kind JsonKind.Number) (return 0))
     (let integer (parser token))
     (when (or (not integer.ok) (> integer.value limit)) (return 0))
-    (set! field integer.value)))
+    (set! field integer.value))
+
+  (macro derive-cli (T)
+    (derive-cli-parser T
+      (concat "CliArg-" T)
+      (concat "cli-parse-" T) struct open-record slice)
+    (derive-cli-help T (concat "cli-help-" T)))
+
+  (macro derive-cli-parser (T Arg Parse Struct Open Slice)
+    (Struct Arg (Open) (text (Slice u8)))
+    (fn Parse ((args (slice Arg)) (out (ref T)))
+      (derive-signature bool
+        (implies result (<= (len args) 128)) 16384 4294967296
+        (derive-options T args out)
+        (read args)
+        (write out))))
+
+  (macro derive-options (T words dst)
+    (let n (len words))
+    (when (> n 128) (return false))
+    (mut row (type T))
+    (for-fields T (key ty) (body
+        (set! row.key dst.key)))
+    (mut seen (type u64 0))
+    (mut skip (type u64 0))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (>= i skip)
+        (let word (at words i text))
+        (let size (len word))
+        (when (or (< size 3) (!= (at word 0) '-') (!= (at word 1) '-')) (return false))
+        (mut bit (type u64 1))
+        (mut found (type bool false))
+        (for-fields T
+          (key ty)
+          (body
+            (let name (stringify key))
+            (let width (len name))
+            (when (> width 4096) (return false))
+            (let end (+ width 2))
+            (when (and (>= size end) (or (== size end) (== (at word end) '=')))
+              (mut same (type bool true))
+              (for j 0 width
+                (invariant (<= j width))
+                (when (!= (at word (+ j 2)) (at name j)) (set! same false)))
+
+              (when same
+                (when (or (== bit 0) (!= (& seen bit) 0)) (return false))
+                (set! seen (| seen bit))
+                (set! found true)
+                (derive-option ty slice row.key words i n skip end size)))
+            (set! bit (<< bit 1))))
+        (when (not found) (return false))))
+
+    (for-fields T (key ty) (body
+        (set! dst.key row.key)))
+    (assert (<= (len words) 128))
+    true)
+
+  (macro derive-option (ty Slice slot words i n skip end size)
+    (when true
+      (when-type ty bool (body
+          (when (!= end size) (return false))
+          (set! slot true)))
+      (when-type ty u64 (derive-argument slot words i n skip end size u64))
+      (when-type ty u32 (derive-argument slot words i n skip end size u32))
+      (when-type ty u16 (derive-argument slot words i n skip end size u16))
+      (when-type ty u8 (derive-argument slot words i n skip end size u8))
+      (when-type ty i64 (derive-argument slot words i n skip end size i64))
+      (when-type ty (Slice u8) (derive-argument slot words i n skip end size string))))
+
+  (macro derive-argument (slot words i n skip end size kind)
+    (let separate (== end size))
+    (let target (+ i (u64 separate)))
+    (when (>= target n) (return false))
+    (set! skip (+ target 1))
+    (let raw (at words target text))
+    (let begin (select separate (u64 0) (+ end 1)))
+    (when (>= begin (len raw)) (return false))
+    (when (and separate (> (len raw) 1) (== (at raw 0) '-') (== (at raw 1) '-'))
+      (return false))
+    (let value (window raw begin (- (len raw) begin)))
+    (when-type kind string (body
+        (set! slot value)))
+    (when-type kind u64 (derive-decimal slot value u64 18446744073709551615))
+    (when-type kind u32 (derive-decimal slot value u32 4294967295))
+    (when-type kind u16 (derive-decimal slot value u16 65535))
+    (when-type kind u8 (derive-decimal slot value u8 255))
+    (when-type kind i64 (derive-decimal slot value i64 9223372036854775807)))
+
+  (macro derive-decimal (slot value Cast maximum)
+    (let neg (and (type-is Cast i64) (== (at value 0) '-')))
+    (let start (u64 neg))
+    (let limit (+ maximum start))
+    (let count (len value))
+    (when (> count 20) (return false))
+    (when (== count start) (return false))
+    (mut magnitude (type u64 0))
+    (for k 0 count
+      (invariant (<= k count))
+      (when (>= k start)
+        (let ch (at value k))
+        (when (or (< ch '0') (> ch '9')) (return false))
+        (let digit (- (u64 ch) '0'))
+        (when
+          (or
+            (> magnitude (/ limit 10))
+            (and (== magnitude (/ limit 10)) (> digit (% limit 10))))
+          (return false))
+        (set! magnitude (+ (* magnitude 10) digit))))
+
+    (set! slot (Cast (select neg (sub64 0 magnitude) magnitude))))
+
+  (macro derive-cli-help (T Name)
+    (fn Name ((program (slice u8)) (out (mut-slice u8)))
+      (derive-signature u64
+        (<= result (len out)) 16384 274877906944
+        (derive-usage T program out slice)
+        (read program)
+        (write out))))
+
+  (macro derive-usage (T program dst Slice)
+    (mut cursor (type u64 0))
+    (derive-copy 4096 "Usage: " dst cursor)
+    (derive-copy 4294967295 program dst cursor)
+    (derive-copy 4096 " [options]\n" dst cursor)
+    (for-fields T
+      (key ty)
+      (body
+        (derive-copy 4096 "  --" dst cursor)
+        (derive-copy 4096 (stringify key) dst cursor)
+        (when-type ty u64 (derive-copy 4096 " <u64>" dst cursor))
+        (when-type ty u32 (derive-copy 4096 " <u32>" dst cursor))
+        (when-type ty u16 (derive-copy 4096 " <u16>" dst cursor))
+        (when-type ty u8 (derive-copy 4096 " <u8>" dst cursor))
+        (when-type ty i64 (derive-copy 4096 " <i64>" dst cursor))
+        (when-type ty (Slice u8) (derive-copy 4096 " <string>" dst cursor))
+        (derive-byte '\n' dst cursor)))
+    (assert (<= cursor (len dst)))
+    cursor))
