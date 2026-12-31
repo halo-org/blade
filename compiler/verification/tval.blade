@@ -1,5 +1,6 @@
 (module TVal
-  (export prove replay-image audit-native audit-diagnose StackPeak measure-native)
+  (export verify-adapter prove replay-image audit-native audit-diagnose StackPeak
+    measure-native)
   (import Mir Opt X64 Elf64)
 
   (fn select-word ((test bool) (yes u64) (no u64)) u64
@@ -2592,6 +2593,112 @@
         (set! g.prev g.peak)))
 
     (return 0))
+
+  (fn sysv-register ((index u64)) u64
+    (bounds (stack 64) (steps 64))
+
+    (let field (u8 (>> 0x080008103038 (* 8 index))))
+    (+ (select-word (< index 4) 0x48 0x4c) (<< (u64 field) 16)))
+
+  (fn verify-adapter
+    ((model (ref Buffer))
+      (start u64)
+      (end u64)
+      (drop u64)
+      (policy u64)
+      (site u64)
+      (dest u64)) bool
+    (uses (write model))
+    (bounds (stack 376) (steps 1048576))
+    (spec
+      (ensures
+        (implies result (<= (old drop) 48))
+        (implies result (< (old start) (old end)))))
+
+    (when (> drop 48) (return false))
+    (when (>= start end) (return false))
+    (let depth (+ (>> policy 32) 24))
+    (let mode (& policy 48))
+    (let indirect (== mode 32))
+    (when
+      (or
+        (== mode 0)
+        (> depth 1048576)
+        (!= (& drop 7) 0)
+        (> end model.used)
+        (> model.used (len model.data))
+        (> model.used 4194304)
+        (!= (== mode 48) (!= dest 0)))
+      (return false))
+    (let (mut scan) (type Reader))
+    (let r (ref scan))
+    (set! r.data model.data)
+    (set! r.pc start)
+    (set! r.limit end)
+    (expect r 0xf0e48348e5894855 8)
+    (let (mut slot) 0)
+    (let count (u64 (>> drop 3)))
+    (when (> count 6) (return false))
+    (assert (<= count 6))
+    (let first (u64 indirect))
+    (when (> first count) (return false))
+    (for i first count
+      (invariant (<= i count) (<= count 6))
+      (let pos (+ 8 (- drop (* i 8))))
+      (when (>= slot 6) (return false))
+      (let reg (sysv-register slot))
+      (if (== (& policy (<< 64 i)) 0)
+        (body
+          (expect r (| reg 0x458b00) 3)
+          (expect r pos 1))
+        (body
+          (expect r 0x458b48 3)
+          (expect r pos 1)
+          (expect r (| reg 0x8b00) 3)
+          (set! slot (+ slot 1))
+          (expect r (| (sysv-register slot) 0x08408b00) 4)))
+      (set! slot (+ slot 1)))
+
+    (when (> (+ slot (u64 (!= dest 0))) 6) (return false))
+    (if indirect
+      (body
+        (expect r 0x458b48 3)
+        (expect r (+ drop 8) 1)
+        (expect r 0xd0ff 2))
+      (body
+        (when (!= dest 0)
+          (expect r (| (sysv-register slot) 0x058d00) 3)
+          (when (!= (near-target r) dest) (return false)))
+        (expect r 0xe8 1)
+        (when (!= site r.pc) (return false))
+        (expect r 0 4)))
+    (let ty (& (>> policy 12) 15))
+    (let (mut shift) 0)
+    (when (or (== ty 1) (== ty 2) (== ty 6)) (set! shift 56))
+    (when (or (== ty 3) (== ty 7)) (set! shift 48))
+    (when (or (== ty 4) (== ty 8)) (set! shift 32))
+    (when (!= shift 0)
+      (expect r 0xe0c148 3)
+      (expect r shift 1)
+      (expect r (select-word (< ty 6) 0xe8c148 0xf8c148) 3)
+      (expect r shift 1))
+    (let size (select-word (== drop 0) 2 4))
+    (let exit (select-word (== drop 0) 0xc3c9 (+ 0xc2c9 (<< drop 16))))
+    (if (== drop 0)
+      (body
+        (expect r exit 2))
+      (body
+        (expect r exit 4)))
+    (when (or r.bad (!= r.pc end)) (return false))
+    (patch model start 0xec8148e5894855 7)
+    (patch model (+ start 7) depth 4)
+    (let (mut pc) (+ start 11))
+    (when (!= dest 0)
+      (patch model pc 0xe8 1)
+      (rel model (+ pc 1) dest)
+      (set! pc (+ pc 5)))
+    (patch model pc exit size)
+    (and (not model.error) (<= (+ pc size) end)))
 
   (fn frame-info ((start u64) (limit u64) (policy u32) (cleanup u32) (bound u64))
     FrameInfo
