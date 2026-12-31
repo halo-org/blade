@@ -1,0 +1,405 @@
+(module AliasLifetimes
+  (export main)
+  (import Process)
+
+  (const Header (slice u8) "(module Lasting (export main) (import)")
+
+  (const Entry
+    (slice u8) "(contract main (params) (returns u64) (uses linux)) (fn main ()")
+
+  (const Box (slice u8) "(struct Box (data (mut-slice u8)))")
+
+  (const SharedBox (slice u8) "(struct Box (data (slice u8)))")
+
+  (const View
+    (slice u8)
+    "(contract f (params (s (slice u8))) (returns (slice u8))) (fn f (s) (window s 1 2))")
+
+  (const WritableView
+    (slice u8)
+    "(contract g (params (s (mut-slice u8))) (returns (mut-slice u8))) (fn g (s) (window s 1 2))")
+
+  (const WriteFirst
+    (slice u8)
+    "(contract write-first (params (s (mut-slice u8))) (returns unit)) (fn write-first (s) (set! (at s 0) 42))")
+
+  (const ReadFirst
+    (slice u8)
+    "(contract first (params (s (slice u8)) (i u64)) (returns u64)) (fn first (s i) (at s i))")
+
+  (const Slot (slice u8) "(struct Slot (v u64))")
+
+  (const FieldReader
+    (slice u8)
+    "(contract get-data (params (b (ref Box))) (returns (slice u8))) (fn get-data (b) (window b.data 1 1))")
+
+  (const Change
+    (slice u8)
+    "(contract change (params (s (ref Slot))) (returns unit) (uses (write s))) (fn change (s) (set! s.v 3))")
+
+  (const Pair (slice u8) "(struct Box (data (mut-slice u8)) (more (mut-slice u8)))")
+
+  (fn trial
+    ((s (ref Launch))
+      (cc (slice u8))
+      (name (slice u8))
+      (decls (slice u8))
+      (program (slice u8))
+      (status u64)) unit
+    (uses linux (write s) (read cc name decls program))
+    (bounds (stack 98304) (heap 1048576) (steps 180143985094819840))
+
+    (remove (path s "@/out"))
+    (save
+      (path s "@/case.blade")
+      (args (args Header decls) (args Entry (args program "))"))))
+    (require s (== (invoke s (args cc "check @/case.blade") false) status) name)
+    (when (!= status 0) (require s (has s.errors "error[E024]") name))
+    (require s
+      (== (invoke s (args cc "build --nonfunc @/case.blade -o @/out") false) status)
+      name)
+    (when (!= status 0)
+      (require s (has s.errors "error[E024]") name)
+      (return (no-output s (path s "@/out"))))
+    (require s (== (invoke s (args cc "verify @/out") false) 0) name)
+    (require s (== (invoke s "@/out" false) 0) name))
+
+  (fn returned-slices ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 33554432) (steps 5044031582654955520))
+
+    (trial s cc "literal"
+      "(contract text (params) (returns (slice u8))) (fn text () \"abc\")"
+      "(- (at (text) 1) 98)" 0)
+    (trial s cc "const"
+      "(const Data (slice u8) \"ABC\") (contract text (params) (returns (slice u8))) (fn text () Data)"
+      "(- (len (text)) 3)" 0)
+    (trial s cc "param" View "(- (at (f \"ABC\") 1) 67)" 0)
+    (trial s cc "param-binding" View "(let v (f \"ABC\")) (- (at v 0) 66)" 0)
+    (trial s cc "param-local-array" View
+      "(let (mut local) (type (array u8 8))) (set! (at local 1) 11) (let v (f local)) (- (at v 0) 11)"
+      0)
+    (trial s cc "borrowed-window" View
+      "(let buf (mmap 8)) (set! (at buf 1) 11) (let v (f (window buf 0 3))) (- (at v 0) 11)"
+      0)
+    (trial s cc "mut-return" WritableView
+      "(let buf (mmap 8)) (let v (g buf)) (set! (at v 0) 7) (- (at buf 1) 7)" 0)
+    (trial s cc "transitive"
+      (args "(contract h (params (p (slice u8))) (returns (slice u8))) (fn h (p) (f p))"
+        View) "(- (at (h \"xyz\") 1) 122)" 0)
+    (trial s cc "two-args"
+      "(contract h (params (n u64) (s (slice u8))) (returns (slice u8))) (fn h (n s) (window s n 1))"
+      "(- (at (h 1 \"xyz\") 0) 121)" 0)
+    (trial s cc "branches"
+      "(contract h (params (n u64) (s (slice u8))) (returns (slice u8))) (fn h (n s) (when (== n 0) (return \"abc\")) (window s n 1))"
+      "(- (at (h 1 \"xyz\") 0) 121)" 0)
+    (trial s cc "heap-return"
+      "(contract fresh (params) (returns (mut-slice u8))) (fn fresh () (mmap 8))"
+      "(let a (fresh)) (let b (fresh)) (set! (at a 1) 7) (set! (at b 1) 9) (- (at a 1) 7)"
+      0)
+    (trial s cc "nested-scalar"
+      "(contract put-n (params (s (mut-slice u8)) (n u64)) (returns unit)) (fn put-n (s n) (set! (at s 0) (u8 n))) (contract bump (params (n u64)) (returns u64)) (fn bump (n) (+ n 1))"
+      "(let buf (mmap 8)) (put-n buf (bump 3)) (- (at buf 0) 4)" 0)
+    (trial s cc "ref-return"
+      "(contract h (params) (returns (ref u64))) (fn h () (let (mut p) (type u64 4)) (ref p))"
+      "0" 24)
+    (trial s cc "array-window"
+      "(contract h (params) (returns (slice u8))) (fn h () (let (mut local) (type (array u8 8))) (window local 0 8))"
+      "0" 24)
+    (trial s cc "arr-direct"
+      "(contract h (params) (returns (slice u8))) (fn h () (let (mut local) (type (array u8 8))) local)"
+      "0" 24)
+    (trial s cc "early-escape"
+      "(contract h (params (n u64)) (returns (slice u8))) (fn h (n) (let (mut local) (type (array u8 8))) (when (== n 0) (return (window local 0 8))) \"abc\")"
+      "0" 24)
+    (trial s cc "callee-escape"
+      (args View
+        "(contract h (params) (returns (slice u8))) (fn h () (let (mut local) (type (array u8 8))) (f local))")
+      "0" 24)
+    (trial s cc "binding-escape"
+      (args View
+        "(contract h (params) (returns (slice u8))) (fn h () (let (mut local) (type (array u8 8))) (let v (f local)) v)")
+      "0" 24)
+    (trial s cc "mutable-escape"
+      (args WritableView
+        "(contract h (params) (returns (mut-slice u8))) (fn h () (let (mut local) (type (array u8 8))) (g (window local 0 8)))")
+      "0" 24)
+    (trial s cc "ambiguous"
+      "(contract pick (params (i u64) (p (slice u8)) (q (slice u8))) (returns (slice u8))) (fn pick (i p q) (when (== i 0) (return p)) q)"
+      "0" 24)
+    (trial s cc "nested-escape"
+      (args View
+        "(contract bad (params) (returns (slice u8))) (fn bad () (let (mut local) (type (array u8 8))) (f (f (window local 0 8))))")
+      "0" 24)
+    (trial s cc "second-escape"
+      "(contract pick (params (n u64) (p (slice u8))) (returns (slice u8))) (fn pick (n p) p) (contract bad (params) (returns (slice u8))) (fn bad () (let (mut local) (type (array u8 8))) (pick 1 local))"
+      "0" 24)
+    (trial s cc "late-escape"
+      (args View
+        "(contract bad (params) (returns (slice u8))) (fn bad () (let (mut local) (type (array u8 8))) (when true (return \"a\")) (f local))")
+      "0" 24)
+    (trial s cc "stack-select"
+      (args View
+        "(contract bad (params (ok bool)) (returns (slice u8))) (fn bad (ok) (let (mut local) (type (array u8 8))) (select ok (f local) \"\"))")
+      "0" 24)
+    (trial s cc "nested-exclusive-read"
+      (args
+        "(contract put-n (params (s (mut-slice u8)) (n u64)) (returns unit)) (fn put-n (s n) (set! (at s 0) (u8 n)))"
+        ReadFirst) "(let buf (mmap 8)) (put-n buf (first buf 1)) 0" 24)
+    (trial s cc "cast-ref-escape"
+      "(contract bad (params) (returns (slice u8))) (fn bad () (let (mut local) (type (array u8 8))) (let tmp (type (slice u8) local)) tmp)"
+      "0" 24)
+    (trial s cc "implicit-param-escape"
+      "(contract other (params (x (array u8 8))) (returns (slice u8))) (fn other (x) (window x 0 1)) (contract bad (params) (returns (slice u8))) (fn bad () (let (mut local) (type (array u8 8))) (other local))"
+      "0" 24))
+
+  (fn stored-slices ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 33554432) (steps 5044031582654955520))
+
+    (trial s cc "heap-field" Box
+      "(let (mut x) (type Box)) (set! x.data (mmap 8)) (set! (at x.data 1) 3) (- (at x.data 1) 3)"
+      0)
+    (trial s cc "caller-field"
+      (args Box
+        "(contract set-v (params (p (mut-slice u8))) (returns unit)) (fn set-v (p) (let (mut x) (type Box)) (set! x.data p) (set! (at x.data 1) 7))")
+      "(let buf (mmap 8)) (set-v buf) (- (at buf 1) 7)" 0)
+    (trial s cc "shared-field"
+      (args SharedBox
+        "(contract use-v (params (p (slice u8))) (returns u64)) (fn use-v (p) (let (mut x) (type Box)) (set! x.data p) (at x.data 1))")
+      "(- (use-v \"ABC\") 66)" 0)
+    (trial s cc "lit-field" SharedBox
+      "(let (mut x) (type Box)) (set! x.data \"ABC\") (- (at x.data 1) 66)" 0)
+    (trial s cc "mmap-window" Box
+      "(let (mut x) (type Box)) (let buf (mmap 8)) (set! x.data (window buf 1 3)) (set! (at x.data 1) 9) (- (at x.data 1) 9)"
+      0)
+    (trial s cc "read-field-return"
+      (args SharedBox FieldReader)
+      "(let b (Box \"XYZ\")) (- (at (get-data (ref b)) 0) 89)" 0)
+    (trial s cc "mut-field-return"
+      (args Box FieldReader) "(let b (Box (mmap 8))) (at (get-data (ref b)) 0)" 0)
+    (trial s cc "field-alias-return"
+      (args Box
+        "(contract bad (params) (returns (mut-slice u8))) (fn bad () (let (mut x) (type Box)) (set! x.data (mmap 8)) x.data)")
+      "(let b (bad)) (set! (at b 1) 5) (- (at b 1) 5)" 0)
+    (trial s cc "two-fields" Pair
+      "(let (mut x) (type Box)) (set! x.data (mmap 8)) (set! x.more (mmap 8)) (set! (at x.data 0) 1) (set! (at x.more 0) 7) (- (at x.data 0) 1)"
+      0)
+    (trial s cc "stack-field" Box
+      "(let (mut local) (type (array u8 8))) (let (mut x) (type Box)) (set! x.data (window local 0 8)) 0"
+      24)
+    (trial s cc "stack-field-reader" SharedBox
+      "(let (mut local) (type (array u8 8))) (let (mut x) (type Box)) (set! x.data (window local 0 8)) 0"
+      24)
+    (trial s cc "field-overlap" Box
+      "(let (mut x) (type Box)) (let buf (mmap 8)) (set! x.data buf) (set! (at buf 0) 1) (at x.data 0)"
+      24)
+    (trial s cc "field-rebind" Box
+      "(let (mut x) (type Box)) (set! x.data (mmap 8)) (set! x.data (mmap 8)) 0" 24)
+    (trial s cc "heap-alias" Box
+      "(let (mut x) (type Box)) (set! x.data (mmap 8)) (let a x.data) (set! (at x.data 1) 9) (at a 1)"
+      24)
+    (trial s cc "shared-upgrade"
+      (args Box
+        "(contract h (params (src (slice u8))) (returns u64)) (fn h (src) (let (mut x) (type Box)) (set! x.data src) 0)")
+      "0" 24)
+    (trial s cc "local-field-return"
+      (args Box
+        (args FieldReader
+          "(contract bad (params) (returns (slice u8))) (fn bad () (let (mut x) (type Box)) (get-data (ref x)))"))
+      "0" 24)
+    (trial s cc "array-field-return"
+      (args SharedBox
+        (args FieldReader
+          "(contract bad (params) (returns (slice u8))) (fn bad () (let (mut local) (type (array u8 8))) (let b (Box (window local 0 2))) (get-data (ref b)))"))
+      "0" 24)
+    (trial s cc "move-owner" Box
+      "(let (mut x) (type Box)) (set! x.data (mmap 8)) (let y x) (at y.data 0)" 24)
+    (trial s cc "whole-owner" Box
+      "(let (mut x) (type Box)) (set! x.data (mmap 8)) (set! x (Box (mmap 8))) 0" 24)
+    (trial s cc "conditional-init" Box
+      "(let (mut x) (type Box)) (when true (set! x.data (mmap 8))) 0" 24)
+    (trial s cc "unknown-target"
+      (args Box
+        "(contract bad (params (b (ref Box))) (returns unit) (uses linux (write b))) (fn bad (b) (set! b.data (mmap 8)))")
+      "0" 24)
+    (trial s cc "stack-call-field"
+      (args SharedBox View)
+      "(let (mut local) (type (array u8 8))) (let (mut x) (type Box)) (set! x.data (f local)) 0"
+      24)
+    (trial s cc "field-holder-copy"
+      (args Box
+        "(contract bad (params (b Box)) (returns unit)) (fn bad (b) (let (mut x) (type Box b)) (set! x.data (mmap 8)))")
+      "0" 24)
+    (trial s cc "two-alias-fields" Pair
+      "(let (mut x) (type Box)) (let buf (mmap 8)) (set! x.data buf) (set! x.more buf) 0"
+      24)
+    (trial s cc "src-field-result"
+      (args Box
+        "(contract same (params (p (mut-slice u8))) (returns (mut-slice u8))) (fn same (p) (let (mut x) (type Box)) (set! x.data p) x.data)")
+      "(let buf (mmap 8)) (let a (same buf)) (set! (at buf 1) 7) (at a 0)" 24)
+    (trial s cc "field-param-shadow"
+      (args SharedBox
+        "(contract bad (params (mmap (array u8 8))) (returns (slice u8))) (fn bad (mmap) (window mmap 0 1))")
+      "0" 24)
+    (trial s cc "forwarding-via-field"
+      (args Box
+        "(contract bad (params) (returns (mut-slice u8))) (fn bad () (let (mut local) (type (array u8 8))) (let (mut x) (type Box)) (set! x.data local) x.data)")
+      "0" 24))
+
+  (fn reborrows ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 33554432) (steps 2161727821137838080))
+
+    (trial s cc "reborrow"
+      (args Slot
+        "(contract change (params (facts (mut-slice Slot)) (i u64)) (returns unit)) (fn change (facts i) (let cell (ref (at facts i))) (set! cell.v 7))")
+      "(let (mut facts) (type (array Slot 4))) (change facts 2) (- (at facts 2 v) 7)" 0)
+    (trial s cc "local-slot" Slot
+      "(let (mut facts) (type (array Slot 4))) (let p (ref (at facts 0))) (set! p.v 1) (- (at facts 0 v) 1)"
+      0)
+    (trial s cc "disjoint-slots" Slot
+      "(let (mut facts) (type (array Slot 4))) (let p (ref (at facts 0))) (let q (ref (at facts 1))) (set! p.v 1) (set! q.v 2) (- q.v 2)"
+      0)
+    (trial s cc "shared-dup" Slot
+      "(let (mut facts) (type (array Slot 4))) (let p (ref (at facts 0))) (let q (ref (at facts 0))) (+ p.v q.v)"
+      0)
+    (trial s cc "reborrow-call"
+      (args Slot Change)
+      "(let (mut facts) (type (array Slot 4))) (let p (ref (at facts 0))) (change p) (- (at facts 0 v) 3)"
+      0)
+    (trial s cc "shared-slot"
+      (args Slot
+        "(contract change (params (facts (slice Slot)) (i u64)) (returns unit)) (fn change (facts i) (let cell (ref (at facts i))) (set! cell.v 7))")
+      "0" 24)
+    (trial s cc "overlapping-slots" Slot
+      "(let (mut facts) (type (array Slot 4))) (let p (ref (at facts 0))) (let q (ref (at facts 0))) (set! p.v 1) q.v"
+      24)
+    (trial s cc "direct-overlap" Slot
+      "(let (mut facts) (type (array Slot 4))) (let p (ref (at facts 0))) (set! (at facts 0 v) 1) p.v"
+      24)
+    (trial s cc "reborrow-return"
+      (args Slot
+        "(contract bad (params) (returns (ref Slot))) (fn bad () (let (mut facts) (type (array Slot 4))) (let p (ref (at facts 0))) p)")
+      "0" 24)
+    (trial s cc "reborrow-overlap"
+      (args Slot Change)
+      "(let (mut facts) (type (array Slot 4))) (let p (ref (at facts 0))) (let q (ref (at facts 0))) (change p) q.v"
+      24)
+    (trial s cc "reborrow-shared"
+      (args Slot
+        (args Change
+          "(contract bad (params (a (slice Slot))) (returns unit)) (fn bad (a) (let p (ref (at a 0))) (change p))"))
+      "0" 24))
+
+  (fn call-aliases ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 33554432) (steps 2341871806232657920))
+
+    (trial s cc "nested-read" ReadFirst
+      "(let buf (mmap 8)) (set! (at buf 0) 1) (first buf (first buf 0))" 0)
+    (trial s cc "call-disjoint"
+      (args WriteFirst WritableView)
+      "(let buf (mmap 8)) (let a (window buf 0 4)) (let b (window buf 4 4)) (let x (g a)) (write-first b) (at x 0)"
+      0)
+    (trial s cc "overlap" View
+      "(let buf (mmap 8)) (let v (f buf)) (set! (at buf 1) 3) (at v 0)" 24)
+    (trial s cc "mut-overlap" WritableView
+      "(let buf (mmap 8)) (let v (g buf)) (let w (g buf)) (set! (at v 1) 1) (at w 0)"
+      24)
+    (trial s cc "mut-shared-read" WritableView
+      "(let buf (mmap 8)) (let v (g buf)) (let n (at buf 1)) (set! (at v 1) 1) n" 24)
+    (trial s cc "callee-mut-overlap"
+      (args WritableView WriteFirst)
+      "(let buf (mmap 8)) (let v (g buf)) (write-first buf) (at v 0)" 24)
+    (trial s cc "nested-write"
+      (args ReadFirst
+        "(contract bump (params (s (mut-slice u8))) (returns u64)) (fn bump (s) (set! (at s 0) 1) 1)")
+      "(let buf (mmap 8)) (first buf (bump buf))" 24)
+    (trial s cc "shifted-window-overlap"
+      (args WritableView WriteFirst)
+      "(let buf (mmap 8)) (let v (g buf)) (write-first (window buf 1 1)) (at v 0)" 24)
+    (trial s cc "forwarded-overlap"
+      (args View
+        "(contract fw (params (s (slice u8))) (returns (slice u8))) (fn fw (s) (f s))")
+      "(let buf (mmap 8)) (let v (fw buf)) (set! (at buf 1) 3) (at v 0)" 24)
+    (trial s cc "nonfirst-arg-overlap"
+      "(contract pick (params (n u64) (p (slice u8))) (returns (slice u8))) (fn pick (n p) p)"
+      "(let buf (mmap 8)) (let v (pick 1 buf)) (set! (at buf 1) 3) (at v 0)" 24)
+    (trial s cc "shared-return-upgrade"
+      (args View WriteFirst) "(let buf (mmap 8)) (let v (f buf)) (write-first v) 0" 24)
+    (trial s cc "alias-select" View
+      "(let (mut local) (type (array u8 8))) (let v (select true (f local) \"\")) (set! (at local 1) 9) (at v 0)"
+      24))
+
+  (fn constructors ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 33554432) (steps 2341871806232657920))
+
+    (trial s cc "ctor-array-value"
+      "(struct Arr (a (array u8 8))) (contract good (params) (returns Arr)) (fn good () (let (mut local) (type (array u8 8))) (Arr local))"
+      "0" 0)
+    (trial s cc "ctor-literal"
+      (args SharedBox
+        "(contract good (params) (returns Box)) (fn good () (Box \"ABC\"))")
+      "(let b (good)) (- (at b.data 1) 66)" 0)
+    (trial s cc "ctor-heap"
+      (args Box "(contract good (params) (returns Box)) (fn good () (Box (mmap 8)))")
+      "(let b (good)) (at b.data 0)" 0)
+    (trial s cc "ctor-stack-slice"
+      (args SharedBox
+        "(contract bad (params) (returns Box)) (fn bad () (let (mut local) (type (array u8 8))) (Box local))")
+      "0" 24)
+    (trial s cc "ctor-stack-mut"
+      (args Box
+        "(contract bad (params) (returns Box)) (fn bad () (let (mut local) (type (array u8 8))) (Box local))")
+      "0" 24)
+    (trial s cc "ctor-param-array"
+      (args SharedBox
+        "(contract bad (params (p (array u8 8))) (returns Box)) (fn bad (p) (Box p))")
+      "0" 24)
+    (trial s cc "ctor-local-return"
+      (args SharedBox
+        "(contract bad (params) (returns Box)) (fn bad () (let (mut local) (type (array u8 8))) (let x (Box local)) x)")
+      "0" 24)
+    (trial s cc "ctor-assign"
+      (args SharedBox
+        "(struct Wrap (box Box)) (contract bad (params (w (ref Wrap))) (returns unit) (uses (write w))) (fn bad (w) (let (mut local) (type (array u8 8))) (set! w.box (Box local)))")
+      "0" 24)
+    (trial s cc "ctor-temp-slice"
+      (args SharedBox
+        "(contract bad (params) (returns Box)) (fn bad () (let (mut local) (type (array u8 8))) (Box (window local 0 1)))")
+      "0" 24)
+    (trial s cc "ctor-capture-shift"
+      (args SharedBox
+        (args View
+          "(contract bad (params) (returns Box)) (fn bad () (let (mut local) (type (array u8 8))) (Box (f local)))"))
+      "0" 24)
+    (trial s cc "variant-stack-slice"
+      "(enum Maybe u8 (No 0) (Yes 1 (slice u8))) (contract bad (params) (returns Maybe)) (fn bad () (let (mut local) (type (array u8 8))) (Yes local))"
+      "0" 24)
+    (trial s cc "ctor-stack-second"
+      "(struct Many (size u64) (data (slice u8))) (contract bad (params) (returns Many)) (fn bad () (let (mut local) (type (array u8 8))) (Many 8 local))"
+      "0" 24))
+
+  (fn run-cases ((s (ref Launch)) (cc (slice u8))) u64
+    (uses linux (write s) (read cc))
+    (bounds (stack 262144) (heap 201326592) (steps 18000000000000000000))
+
+    (returned-slices s cc)
+    (stored-slices s cc)
+    (reborrows s cc)
+    (call-aliases s cc)
+    (constructors s cc)
+    0)
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 524288) (heap 268435456) (steps 18446744073709551615))
+
+    (need (or (== (argc) 2) (== (argc) 3)) "expected a fresh directory [compiler]")
+    (let (mut session) (type Launch))
+    (let s (ref session))
+    (start s (argv 1))
+    (when (== (argc) 3) (return (run-cases s (argv 2))))
+    (run-cases s release)))
