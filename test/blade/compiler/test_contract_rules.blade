@@ -1,0 +1,740 @@
+(module ContractRules
+  (export main)
+  (import Diag DirectContext DirectEffects DirectGenerics DirectSources Lex Parse X64)
+
+  (axiom clone-child (nr 56) (args flags stack ptid ctid tls))
+
+  (axiom wait-child (nr 61) (args pid status options usage))
+
+  (enum Seen u64
+    (Private 1)
+    (Exported 2)
+    (Legacy 4)
+    (Required 8)
+    (Operation 16)
+    (Proof 32)
+    (Refined 64)
+    (Pattern 128)
+    (Explicit 256)
+    (Inferred 512)
+    (Bounded 1024)
+    (ConstantTime 2048))
+
+  (fn shape ((nodes (slice Node))) u64
+    (uses (read nodes))
+    (bounds (stack 512) (steps 1048576))
+
+    (let n (len nodes))
+    (when (or (< n 4) (!= (at nodes 0 end) n)) (return 0))
+    (let (mut found) (type u64 0))
+    (assert (<= n 1024))
+    (for i 0 n
+      (let node (at nodes i))
+      (when (or (<= node.end i) (> node.end n)) (return 0))
+      (let k node.kind)
+      (when
+        (or
+          (== k Tok.Inputs)
+          (== k Tok.Returns)
+          (== k Tok.Contract)
+          (== k Tok.Extern)
+          (== k Tok.LegacyFn))
+        (return 0))
+      (when (== k Tok.Fn)
+        (let flags (& node.flat 0x03000000))
+        (when (== flags 0) (set! found (| found Seen.Legacy)))
+        (when (== flags 0x01000000) (set! found (| found Seen.Private)))
+        (when (== flags 0x02000000) (set! found (| found Seen.Exported)))
+        (let (mut j) (+ i 2))
+        (when (== (at nodes j kind) Tok.Generic) (set! j (at nodes j end)))
+        (when (!= (at nodes j kind) Tok.Params) (return 0))
+        (when (!= flags (& (at nodes j flat) 0x03000000)) (return 0))
+        (let (mut uses-id) false)
+        (for step 0 16
+          (when (< j node.end)
+            (when (== (at nodes j kind) Tok.Uses) (set! uses-id true))
+            (set! j (at nodes j end))))
+
+        (when (!= j node.end) (return 0))
+        (if uses-id
+          (body
+            (set! found (| found Seen.Explicit)))
+          (body
+            (set! found (| found Seen.Inferred)))))
+      (when (== k Tok.Needs)
+        (when (!= (at nodes (+ i 2) kind) Tok.Params) (return 0))
+        (set! found (| found Seen.Required)))
+      (when (== k Tok.Op) (set! found (| found Seen.Operation)))
+      (when (== k Tok.Proof)
+        (when (== (at nodes (+ i 1) kind) Tok.Name) (return 0))
+        (set! found (| found Seen.Proof)))
+      (when (and (== k Tok.Ensures) (< (at nodes (+ i 1) end) node.end))
+        (set! found (| found Seen.Refined)))
+      (when (== k Tok.Let) (set! found (| found Seen.Pattern)))
+      (when (== k Tok.Bounds) (set! found (| found Seen.Bounded)))
+      (when (== k Tok.Ct) (set! found (| found Seen.ConstantTime))))
+
+    found)
+
+  (fn check-case ((src (slice u8)) (expected u64) (flags u64)) bool
+    (uses (read src))
+    (bounds (stack 262144) (steps 9007199254740992))
+
+    (let (mut tokens) (type (array Token 1024)))
+    (let (mut tree) (type (array Node 1024)))
+    (let (mut lowered) (type (array Node 1024)))
+    (let (mut memory) (type (array u8 65536)))
+    (let (mut problem) (type ContractError))
+    (let count (lex src tokens))
+    (when (== count 0) (return false))
+    (let n (parse (window tokens 0 count) tree))
+    (when (== n 0) (return (== expected 3)))
+    (let size (lower-contracts src (window tree 0 n) lowered memory (ref problem)))
+    (when (!= problem.code expected) (return false))
+    (when (== size 0)
+      (return
+        (and
+          (!= expected 0)
+          (!= (len problem.message) 0)
+          (< problem.site n)
+          (< problem.prior n))))
+    (and
+      (== expected 0)
+      (== (len problem.message) 0)
+      (== (shape (window lowered 0 size)) flags)))
+
+  (fn analyze ((src (slice u8))) u64
+    (uses linux (read src))
+    (bounds (stack 262144) (heap 8388608) (steps 2305843009213693952))
+
+    (let (mut state) (type Driver))
+    (let c (ref state))
+    (let (mut output) (Buffer (mmap 4096) 0 false))
+    (let table (make-predictor))
+    (let tokens (view-as Token (mmap 3145728)))
+    (set! c.out (ref output))
+    (set! c.calls (view-as Fixup (link-space tokens)))
+    (set! c.nodes (view-as Node (mmap 81920)))
+    (set! c.files (view-as SourceFile (mmap 4096)))
+    (set! c.source (mmap 16384))
+    (set! c.names (view-as NameKey (mmap 1048576)))
+    (set! c.module-id (view-as u32 (mmap 16384)))
+    (set! c.symbol (view-as u32 (mmap 16384)))
+    (set! c.binding (view-as u32 (mmap 16384)))
+    (set! c.decl (view-as u32 (mmap 16384)))
+    (set! c.pc (view-as u64 (mmap 32768)))
+    (set! c.values (view-as ProofSpan (mmap 524288)))
+    (set! c.scratch (view-as u64 (mmap 32768)))
+    (set! c.count 1)
+    (set! c.buffered true)
+    (let (mut split) (len src))
+    (for i 0 (len src)
+      (set! (at c.source i) (at src i))
+      (when (== (at src i) 64)
+        (set! split i)
+        (set! (at c.source i) 32)))
+
+    (set! (at c.files 0 end) split)
+    (set! (at c.files 1 start) split)
+    (set! (at c.files 1 end) (len src))
+    (when (not (load-module c "contracts.blade" tokens (ref table))) (return 80))
+    (when (< split (len src))
+      (set! (at c.files 1 end) (len src))
+      (when (not (load-module c "caller.blade" tokens (ref table))) (return 80)))
+    (when c.templates (instantiate c))
+    (when (not (prepare-modules c tokens false)) (return 81))
+    (return 0))
+
+  (fn specializes ((src (slice u8)) (code u64)) bool
+    (uses linux (syscall clone-child) (syscall wait-child) (read src))
+    (bounds (stack 524288) (heap 8388608) (steps 4611686018427387904))
+
+    (let pid (i64 (syscall5 56 17 0 0 0 0)))
+    (when (== pid 0)
+      (when (!= code 0)
+        (let _ (close 2)))
+      (let _ (exit-group (analyze src))))
+    (when (< pid 0) (return false))
+    (let (mut status) (type (array u32 1)))
+    (let child (i64 (syscall4 61 pid (ptr (view-as u8 status)) 0 0)))
+    (return (and (== child pid) (== (at status 0) (<< code 8)))))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 1048576) (heap 536870912) (steps 18446744073709551615))
+
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (x u64)) (returns u64)) (fn f (x) x))"
+          0 513))
+      (return 1))
+    (when
+      (not
+        (check-case
+          "(module M (export f) (import) (fn f (x) x) (contract f (params (x u64)) (returns u64) (uses)))"
+          0 258))
+      (return 2))
+    (when
+      (not
+        (check-case
+          "(module M (export (contract f) f) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) x))"
+          0 258))
+      (return 3))
+    (when
+      (not
+        (check-case
+          "(module M (export (contract Base)) (import) (contract Base (params (x u64)) (returns u64) (uses) (requires (< x 9)) (ensures (>= result x))))"
+          0 0))
+      (return 4))
+    (when
+      (not
+        (check-case
+          "(module M (export f) (import) (contract Base (params (x u64)) (returns u64) (uses) (requires (< x 9)) (ensures (>= result x))) (contract f Base (bounds (stack 64) (steps 32)) (ct) (ensures (== x result))) (fn f (x) x))"
+          0 3394))
+      (return 5))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f Base) (fn f (x) x) (contract Base (params (x u64)) (returns u64) (uses) (requires (< x 9)) (ensures (>= result x))))"
+          0 257))
+      (return 6))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) x) (proof f (decreases x) (by simp)))"
+          0 289))
+      (return 7))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (proof f (show true)) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) x))"
+          0 289))
+      (return 8))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) x) (fn old ((x u64)) u64 x))"
+          0 773))
+      (return 9))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (struct P (a u64) (b u64)) (contract f (params (p P)) (returns u64) (uses (read p))) (fn f ((a b)) (+ a b)))"
+          0 385))
+      (return 10))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (first u64) (second u64) (last u64)) (returns u64)) (fn f (_ _ last) last))"
+          0 513))
+      (return 11))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (effect Bus (contract ask (params (x u64)) (returns u64) (uses))) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) x))"
+          0 273))
+      (return 12))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (ensures (== result (self x y)) (forall ((a U)) (not (self a a))))) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)))"
+          0 585))
+      (return 13))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract pick (generic T (needs less (contract (params (x T) (y T)) (returns bool) (uses)))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)))"
+          0 521))
+      (return 14))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (axiom c-stats (extern noescape no-reentry) (c-stack 8192) (c-steps 65536)) (contract mix (params (x u64)) (returns u64) (extern c-stats cb) (uses (trust M.c-stats)) (bounds (stack 9100) (steps 66000))) (fn mix (x) (extern c-stats cb)))"
+          0 1281))
+      (return 15))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (p (ref P))) (returns unit) (uses (write p))) (fn f (p) unit))"
+          0 257))
+      (return 16))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params) (returns bool) (requires true)) (fn f () true))"
+          0 513))
+      (return 17))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract Base (params) (returns u64) (bounds (stack 128) (heap 8) (steps 50))) (contract f Base (bounds (stack 64) (steps 42))) (fn f () 2))"
+          0 1537))
+      (return 18))
+    (when (not (check-case "(module M (export) (import) (fn f (x) x))" 3 0))
+      (return 19))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (x u64)) (returns u64) (uses)))"
+          4 0))
+      (return 20))
+    (when
+      (not
+        (check-case
+          "(module M (export f) (import) (contract f (params (x u64)) (returns u64) (uses)))"
+          4 0))
+      (return 21))
+    (when
+      (not
+        (check-case
+          "(module M (export (contract Other)) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) x))"
+          4 0))
+      (return 22))
+    (when
+      (not
+        (check-case
+          "(module M (export other) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) x))"
+          4 0))
+      (return 23))
+    (when
+      (not
+        (check-case
+          "(module M (export f f) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) x))"
+          4 0))
+      (return 24))
+    (when
+      (not
+        (check-case
+          "(module M (export (contract f) (contract f)) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) x))"
+          4 0))
+      (return 25))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) x) (contract f (params (x u64)) (returns u64) (uses)))"
+          4 0))
+      (return 26))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) x) (fn f (x) x))"
+          4 0))
+      (return 27))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) x) (const f u64 2))"
+          4 0))
+      (return 28))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) x) (proof f (by simp)) (proof f (by simp)))"
+          4 0))
+      (return 29))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) x) (proof g (by simp)))"
+          4 0))
+      (return 30))
+    (when
+      (not
+        (check-case
+          "(module M (export (contract Base)) (import) (proof f (by simp)) (contract Base (params (x u64)) (returns u64) (uses) (requires (< x 9)) (ensures (>= result x))))"
+          4 0))
+      (return 31))
+    (when
+      (not
+        (check-case
+          "(module M (export f) (import) (contract f (params (x u64)) (returns u64)) (fn f (x) x))"
+          4 0))
+      (return 32))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f () 0))"
+          4 0))
+      (return 33))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x y) x))"
+          4 0))
+      (return 34))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f (y) y))"
+          4 0))
+      (return 35))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f (_) x))"
+          4 0))
+      (return 36))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (result u64)) (returns u64)) (fn f (_) 0))"
+          4 0))
+      (return 37))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (v.x u64)) (returns u64)) (fn f (_) 0))"
+          4 0))
+      (return 38))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (x u64) (x u64)) (returns u64)) (fn f (x _) x))"
+          4 0))
+      (return 39))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (x u64) (p P)) (returns u64)) (fn f (x (x b)) b))"
+          4 0))
+      (return 40))
+    (when
+      (not
+        (check-case "(module M (export) (import) (contract f Missing) (fn f (x) x))" 4
+          0))
+      (return 41))
+    (when
+      (not (check-case "(module M (export) (import) (contract f f) (fn f (x) x))" 4 0))
+      (return 42))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f g) (contract g f) (fn f (x) x))" 4
+          0))
+      (return 43))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract Base (params (x u64)) (returns u64) (uses) (requires (< x 9)) (ensures (>= result x))) (contract f Base) (fn f (x) x) (contract h f) (fn h (x) x))"
+          4 0))
+      (return 44))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract Base (params) (returns u64) (bounds (stack 128) (steps 50))) (contract f Base (bounds (stack 129) (steps 20))) (fn f () 2))"
+          4 0))
+      (return 45))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract Base (params) (returns u64) (bounds (stack 128) (steps 50))) (contract f Base (bounds (stack 64) (steps 51))) (fn f () 2))"
+          4 0))
+      (return 46))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract Base (params) (returns u64) (bounds (stack 128) (steps 50))) (contract f Base (bounds (stack 64) (heap 1) (steps 20))) (fn f () 2))"
+          4 0))
+      (return 47))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)))"
+          4 0))
+      (return 48))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (ensures (== result (self x y)) (forall ((a U)) (not (self a a))))) (contract pick (generic T (needs less (Order))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)))"
+          4 0))
+      (return 49))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (ensures (== result (self x y)) (forall ((a U)) (not (self a a))))) (contract pick (generic T (needs less (Order T T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)))"
+          4 0))
+      (return 50))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (effect Bus (contract ask (params) (returns unit) (extern c))) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) x))"
+          4 0))
+      (return 51))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract pick (generic T (needs less (contract (params) (returns unit) (extern c)))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)))"
+          4 0))
+      (return 52))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (axiom c-stats (extern noescape no-reentry) (c-stack 8192) (c-steps 65536)) (contract mix (params (x u64)) (returns u64) (extern c-stats cb) (uses (trust M.c-stats)) (bounds (stack 9100) (steps 66000))) (fn mix (x) (extern c-stats other)))"
+          4 0))
+      (return 53))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (axiom c-stats (extern noescape no-reentry) (c-stack 8192) (c-steps 65536)) (contract mix (params (x u64)) (returns u64) (uses (trust M.c-stats)) (bounds (stack 9100) (steps 66000))) (fn mix (x) (extern c-stats cb)))"
+          4 0))
+      (return 54))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (axiom c-stats (extern noescape no-reentry) (c-stack 8192) (c-steps 65536)) (contract mix (params (x u64)) (returns u64) (extern c-stats cb) (uses (trust M.c-stats)) ) (fn mix (x) (extern c-stats cb)))"
+          4 0))
+      (return 55))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (axiom c-stats (extern noescape no-reentry) (c-stack 8192) (c-steps 65536)) (contract mix (params (x u64)) (returns u64) (extern c-stats cb)  (bounds (stack 9100) (steps 66000))) (fn mix (x) (extern c-stats cb)))"
+          4 0))
+      (return 56))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (axiom c-stats (extern noescape no-reentry) (c-stack 8192) (c-steps 65536)) (contract mix (params (x u64)) (returns u64) (extern c-stats cb) (uses (trust M.c-stats)) (bounds (stack 9100) (steps 66000))) (fn mix (x) 1 (extern c-stats cb)))"
+          4 0))
+      (return 57))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract f (params (p P)) (returns u64)) (fn f (_) p.a))"
+          4 0))
+      (return 58))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (ensures (== result (self x y)) (forall ((a U)) (not (self a a))) (forall ((a U) (b U) (c U)) (implies (and (self a b) (self b c)) (self a c))) (forall ((a U) (b U)) (or (== a b) (self a b) (self b a))))) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (uses)) (fn small (x y) (< x y)) (instance pick64 pick u64 small) )"
+          0 841))
+      (return 59))
+    (when
+      (not
+        (check-case
+          "(module M (export root) (import) (contract root (params (x u64)) (returns u64) (uses) (ensures (== result (f x)))) (fn root (x) (f x)) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) x))"
+          0 258))
+      (return 60))
+    (when
+      (not
+        (check-case
+          "(module M (export (contract root)) (import) (contract root (params (x u64)) (returns u64) (uses) (ensures (== result (f x)))) (fn root (x) (f x)) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) x))"
+          0 259))
+      (return 61))
+    (when
+      (not
+        (check-case
+          "(module M (export root) (import) (contract root (params (x u64)) (returns u64) (uses)) (fn root (x) (f x)) (contract f (params (x u64)) (returns u64)) (fn f (x) x))"
+          0 771))
+      (return 62))
+    (when
+      (not
+        (check-case
+          "(module M (export root) (import) (contract root (params (x u64)) (returns u64) (uses) (ensures (== result (f x)))) (fn root (x) (f x)) (contract f (params (x u64)) (returns u64)) (fn f (x) x))"
+          4 0))
+      (return 63))
+    (when
+      (not
+        (check-case
+          "(module M (export (contract root)) (import) (contract root (params (x u64)) (returns u64) (uses) (ensures (== result (f x)))) (fn root (x) (f x)) (contract f (params (x u64)) (returns u64)) (fn f (x) x))"
+          4 0))
+      (return 64))
+    (when
+      (not
+        (check-case
+          "(module M (export root) (import) (contract root (params (x u64)) (returns u64) (uses) (ensures (== result (M.f x)))) (fn root (x) (f x)) (contract f (params (x u64)) (returns u64)) (fn f (x) x))"
+          4 0))
+      (return 65))
+    (when
+      (not
+        (check-case
+          "(module M (export root) (import) (contract root (params (x u64)) (returns u64) (uses) (ensures (== result (mid x)))) (fn root (x) (f x)) (contract mid (params (x u64)) (returns u64) (uses) (ensures (== result (f x)))) (fn mid (x) (f x)) (contract f (params (x u64)) (returns u64)) (fn f (x) x))"
+          4 0))
+      (return 66))
+    (when
+      (not
+        (check-case
+          "(module M (export root) (import) (contract Base (params (x u64)) (returns u64) (uses) (ensures (== result (f x)))) (contract root Base) (fn root (x) (f x)) (contract f (params (x u64)) (returns u64)) (fn f (x) x))"
+          4 0))
+      (return 67))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (axiom c-stats (extern noescape no-reentry) (c-stack 8192) (c-steps 65536)) (contract mix (params (x u64)) (returns u64) (extern c-stats cb) (uses) (bounds (stack 9100) (steps 66000))) (fn mix (x) (extern c-stats cb)))"
+          4 0))
+      (return 68))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (axiom c-stats (extern noescape no-reentry) (c-stack 8192) (c-steps 65536)) (contract mix (params (x u64)) (returns u64) (extern c-stats cb) (uses (trust N.c-stats)) (bounds (stack 9100) (steps 66000))) (fn mix (x) (extern c-stats cb)))"
+          4 0))
+      (return 69))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (axiom c-stats (extern noescape no-reentry) (c-stack 8192) (c-steps 65536)) (contract mix (params (x u64)) (returns u64) (extern c-stats cb) (uses (trust M.other)) (bounds (stack 9100) (steps 66000))) (fn mix (x) (extern c-stats cb)))"
+          4 0))
+      (return 70))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract mix (params (x u64)) (returns u64) (extern c-stats cb) (uses (trust M.c-stats)) (bounds (stack 9100) (steps 66000))) (fn mix (x) (extern c-stats cb)))"
+          4 0))
+      (return 71))
+    (when
+      (not
+        (check-case
+          "(module M (export) (import) (contract Order (generic T (needs less (Order T))) (params (p T)) (returns bool)))"
+          4 0))
+      (return 72))
+    (when
+      (not
+        (check-case
+          "(module M (export (contract Uses)) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (ensures (== result (self x y)) (forall ((a U)) (not (self a a))))) (contract Uses (generic T (needs less (Order T T))) (params (p T)) (returns bool)))"
+          4 0))
+      (return 73))
+    (when
+      (not
+        (check-case
+          "(module M (export (contract F)) (import) (contract F (generic T (needs less (G T))) (params (a T)) (returns bool)) (contract G (generic T (needs less (F T))) (params (a T)) (returns bool)))"
+          4 0))
+      (return 74))
+    (when
+      (not
+        (check-case
+          "(module M (export (contract F)) (import) (contract F (generic T (needs less (contract (params (a T)) (returns bool) (extern c)))) (params (p T)) (returns bool)))"
+          4 0))
+      (return 75))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (ensures (== result (self x y)) (forall ((a U)) (not (self a a))) (forall ((a U) (b U) (c U)) (implies (and (self a b) (self b c)) (self a c))) (forall ((a U) (b U)) (or (== a b) (self a b) (self b a))))) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (uses)) (fn small (x y) (< x y)) (instance pick64 pick u64 small))"
+          0))
+      (return 76))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (ensures (== result (self x y)) (forall ((a U)) (not (self a a))) (forall ((a U) (b U) (c U)) (implies (and (self a b) (self b c)) (self a c))) (forall ((a U) (b U)) (or (== a b) (self a b) (self b a))))) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (uses)) (fn small (x y) (> y x)) (instance pick64 pick u64 small))"
+          0))
+      (return 77))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (ensures (== result (self x y)) (forall ((a U)) (not (self a a))) (forall ((a U) (b U) (c U)) (implies (and (self a b) (self b c)) (self a c))) (forall ((a U) (b U)) (or (== a b) (self a b) (self b a))))) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (uses)) (fn small (x y) (<= x y)) (instance pick64 pick u64 small))"
+          4))
+      (return 78))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (ensures (== result (self x y)) (forall ((a U)) (not (self a a))) (forall ((a U) (b U) (c U)) (implies (and (self a b) (self b c)) (self a c))) (forall ((a U) (b U)) (or (== a b) (self a b) (self b a))))) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (uses)) (fn small (x y) (!= x y)) (instance pick64 pick u64 small))"
+          4))
+      (return 79))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (ensures (== result (self x y)) (forall ((a U)) (not (self a a))) (forall ((a U) (b U) (c U)) (implies (and (self a b) (self b c)) (self a c))) (forall ((a U) (b U)) (or (== a b) (self a b) (self b a))))) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (uses)) (fn small (x y) false) (instance pick64 pick u64 small))"
+          4))
+      (return 80))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (ensures (== result (self x y)) (forall ((a U)) (not (self a a))) (forall ((a U) (b U) (c U)) (implies (and (self a b) (self b c)) (self a c))) (forall ((a U) (b U)) (or (== a b) (self a b) (self b a))))) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (uses)) (fn small (x y) true) (instance pick64 pick u64 small))"
+          4))
+      (return 81))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses)) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (uses linux)) (fn small (x y) (< x y)) (instance pick64 pick u64 small))"
+          4))
+      (return 82))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses linux)) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (uses linux)) (fn small (x y) (< x y)) (instance pick64 pick u64 small))"
+          0))
+      (return 83))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (ct) (uses)) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (uses)) (fn small (x y) (< x y)) (instance pick64 pick u64 small))"
+          4))
+      (return 84))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (ct) (uses)) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (ct) (uses)) (fn small (x y) (< x y)) (instance pick64 pick u64 small))"
+          0))
+      (return 85))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (bounds (stack 32) (steps 64))) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (uses) (bounds (stack 64) (steps 64))) (fn small (x y) (< x y)) (instance pick64 pick u64 small))"
+          4))
+      (return 86))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (bounds (stack 64) (steps 64))) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (uses) (bounds (stack 48) (steps 48))) (fn small (x y) (< x y)) (instance pick64 pick u64 small))"
+          0))
+      (return 87))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (struct Box (value u64)) (contract Need (params (p (mut-slice u8))) (returns u64) (uses (write p))) (contract take (generic T (needs op (Need))) (params (p (mut-slice u8))) (returns u64) (uses (write p))) (fn take (p) (op p)) (contract actual (params (p (mut-slice u8))) (returns u64) (uses (write p))) (fn actual (p) 3) (instance pick64 take u64 actual))"
+          0))
+      (return 88))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (struct Box (value u64)) (contract Need (params (p (mut-ref Box))) (returns u64) (uses (write p))) (contract take (generic T (needs op (Need))) (params (p (mut-ref Box))) (returns u64) (uses (write p))) (fn take (p) (op p)) (contract actual (params (p (mut-ref Box))) (returns u64) (uses (write p))) (fn actual (p) 3) (instance pick64 take u64 actual))"
+          0))
+      (return 89))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (struct Box (value u64)) (contract Need (params (p (ref Box))) (returns u64) (uses (write p))) (contract take (generic T (needs op (Need))) (params (p (ref Box))) (returns u64) (uses (write p))) (fn take (p) (op p)) (contract actual (params (p (ref Box))) (returns u64) (uses (write p))) (fn actual (p) 3) (instance pick64 take u64 actual))"
+          0))
+      (return 90))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (struct Box (value u64)) (contract Need (params (p (ref Box))) (returns u64) (uses (read p))) (contract take (generic T (needs op (Need))) (params (p (ref Box))) (returns u64) (uses (read p))) (fn take (p) (op p)) (contract actual (params (p (ref Box))) (returns u64) (uses (write p))) (fn actual (p) 3) (instance pick64 take u64 actual))"
+          4))
+      (return 91))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (struct Box (value u64)) (contract Need (params (p (ref Box))) (returns u64) (uses (write p))) (contract take (generic T (needs op (Need))) (params (p (ref Box))) (returns u64) (uses (write p))) (fn take (p) (op p)) (contract actual (params (p (ref Box))) (returns u64) (uses (read p))) (fn actual (p) 3) (instance pick64 take u64 actual))"
+          4))
+      (return 92))
+    (when
+      (not
+        (specializes
+          "(module P (export (contract Order)) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (ensures (== result (self x y)) (forall ((a U)) (not (self a a))) (forall ((a U) (b U) (c U)) (implies (and (self a b) (self b c)) (self a c))) (forall ((a U) (b U)) (or (== a b) (self a b) (self b a))))))@(module M (export) (import P) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (uses)) (fn small (x y) (< x y)) (instance pick64 pick u64 small))"
+          0))
+      (return 93))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import P) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (uses)) (fn small (x y) (< x y)) (instance pick64 pick u64 small))@(module P (export (contract Order)) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (ensures (== result (self x y)) (forall ((a U)) (not (self a a))) (forall ((a U) (b U) (c U)) (implies (and (self a b) (self b c)) (self a c))) (forall ((a U) (b U)) (or (== a b) (self a b) (self b a))))))"
+          0))
+      (return 94))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import P) (contract pick (generic T (needs less (P.Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (uses)) (fn small (x y) (< x y)) (instance pick64 pick u64 small))@(module P (export (contract Order)) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (ensures (== result (self x y)) (forall ((a U)) (not (self a a))) (forall ((a U) (b U) (c U)) (implies (and (self a b) (self b c)) (self a c))) (forall ((a U) (b U)) (or (== a b) (self a b) (self b a))))))"
+          0))
+      (return 95))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import P) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (uses)) (fn small (x y) (< x y)) (instance pick64 pick u64 small))@(module P (export) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (ensures (== result (self x y)) (forall ((a U)) (not (self a a))) (forall ((a U) (b U) (c U)) (implies (and (self a b) (self b c)) (self a c))) (forall ((a U) (b U)) (or (== a b) (self a b) (self b a))))) (contract other (generic V (needs less (Order V))) (params) (returns u64)) (fn other () 0))"
+          4))
+      (return 96))
+    (when
+      (not
+        (specializes
+          "(module M (export) (import) (contract pick (generic T (needs less (Order T))) (params (a T) (b T)) (returns T)) (fn pick (a b) (if (less a b) a b)) (contract small (params (x u64) (y u64)) (returns bool) (uses)) (fn small (x y) (< x y)) (instance pick64 pick u64 small))@(module P (export (contract Order)) (import) (contract Order (generic U) (params (x U) (y U)) (returns bool) (uses) (ensures (== result (self x y)) (forall ((a U)) (not (self a a))) (forall ((a U) (b U) (c U)) (implies (and (self a b) (self b c)) (self a c))) (forall ((a U) (b U)) (or (== a b) (self a b) (self b a))))))"
+          4))
+      (return 97))
+    (return 0)))
