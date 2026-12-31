@@ -1,0 +1,243 @@
+(module FmtBuf
+  (pure)
+  (export Formatter fb-init fb-ok fb-len fb-slice fb-byte fb-str fb-line fb-u64 fb-i64
+    fb-hex64 fb-bool fb-pad-left fb-pad-right fb-fixed-ms fb-fixed-ms-us)
+  (import)
+
+  (type Formatter Buffer)
+
+  (struct Buffer
+    (out (mut-slice u8))
+    (used u64)
+    (ok bool))
+
+  (fn fb-init ((out (mut-slice u8))) Formatter
+    (uses (read out))
+    (bounds (stack 80) (heap 0) (steps 16))
+    (spec
+      (ensures (== result.used 0) (== result.ok true)))
+
+    (return (Buffer out 0 true)))
+
+  (fn fb-ok ((w (ref Formatter))) bool
+    (uses (read w))
+    (bounds (stack 24) (heap 0) (steps 8))
+    (spec
+      (ensures (== result w.ok)))
+
+    (return w.ok))
+
+  (fn fb-len ((w (ref Formatter))) u64
+    (uses (read w))
+    (bounds (stack 24) (heap 0) (steps 8))
+    (spec
+      (ensures (== result w.used)))
+
+    (return w.used))
+
+  (fn fb-slice ((w (ref Formatter))) (slice u8)
+    (uses (read w))
+    (bounds (stack 64) (heap 0) (steps 16))
+    (spec
+      (ensures (== (len result) w.used) (== result (window w.out 0 w.used))))
+
+    (return (window w.out 0 w.used)))
+
+  (fn advance ((used u64) (capacity u64)) u64
+    (bounds (stack 32) (heap 0) (steps 16))
+    (spec
+      (ensures
+        (== result (select (>= used capacity) capacity (+ used 1)))
+        (<= result capacity)))
+
+    (when (>= used capacity) (return capacity))
+    (return (+ used 1)))
+
+  (fn emit ((w (ref Formatter)) (c u8)) unit
+    (uses (write w))
+    (bounds (stack 96) (heap 0) (steps 64))
+
+    (when (not w.ok) (return unit))
+    (let p w.used)
+    (when (>= p (len w.out))
+      (set! w.ok false)
+      (return unit))
+    (set! (at w.out p) c)
+    (let next (advance p (len w.out)))
+    (assert (> next p))
+    (assert (<= next (len w.out)))
+    (set! w.used next)
+    (return unit))
+
+  (fn fb-byte ((w (ref Formatter)) (c u8)) u64
+    (uses (write w))
+    (bounds (stack 144) (heap 0) (steps 88))
+    (spec
+      (ensures (== result (fb-len w))))
+
+    (emit w c)
+    (return w.used))
+
+  (fn append ((w (ref Formatter)) (s (slice u8))) unit
+    (uses (write w) (read s))
+    (bounds (stack 192) (heap 0) (steps 400000000000))
+
+    (for i 0 4294967295
+      (when (or (not w.ok) (== i (len s))) (return unit))
+      (emit w (at s i)))
+
+    (when (> (len s) 4294967295) (set! w.ok false))
+    (return unit))
+
+  (fn fb-str ((w (ref Formatter)) (s (slice u8))) u64
+    (uses (write w) (read s))
+    (bounds (stack 256) (heap 0) (steps 400000000032))
+    (spec
+      (ensures (== result (fb-len w))))
+
+    (append w s)
+    (return w.used))
+
+  (fn fb-line ((w (ref Formatter)) (s (slice u8))) u64
+    (uses (write w) (read s))
+    (bounds (stack 256) (heap 0) (steps 400000000128))
+    (spec
+      (ensures (== result (fb-len w))))
+
+    (append w s)
+    (emit w 10)
+    (return w.used))
+
+  (fn digits ((w (ref Formatter)) (value u64) (base u64)) unit
+    (uses (write w))
+    (bounds (stack 256) (heap 0) (steps 3000))
+
+    (let (mut n) (type u64 value))
+    (let (mut scratch) (type (array u8 20)))
+    (let (mut first) (type u64 19))
+    (for i 0 20
+      (when (or (== i 0) (!= n 0))
+        (set! first (- 19 i))
+        (set! (at scratch first) (at "0123456789abcdef" (% n base)))
+        (set! n (/ n base))))
+
+    (for i 0 20
+      (when (>= i first) (emit w (at scratch i))))
+
+    (return unit))
+
+  (fn fb-u64 ((w (ref Formatter)) (value u64)) u64
+    (uses (write w))
+    (bounds (stack 320) (heap 0) (steps 3024))
+    (spec
+      (ensures (== result (fb-len w))))
+
+    (digits w value 10)
+    (return w.used))
+
+  (fn fb-i64 ((w (ref Formatter)) (value i64)) u64
+    (uses (write w))
+    (bounds (stack 336) (heap 0) (steps 3168))
+    (spec
+      (ensures (== result (fb-len w))))
+
+    (when (< value 0) (emit w 45))
+    (digits w (select (< value 0) (sub64 0 (u64 value)) (u64 value)) 10)
+    (return w.used))
+
+  (fn fb-hex64 ((w (ref Formatter)) (value u64)) u64
+    (uses (write w))
+    (bounds (stack 320) (heap 0) (steps 3024))
+    (spec
+      (ensures (== result (fb-len w))))
+
+    (digits w value 16)
+    (return w.used))
+
+  (fn bool-text ((w (ref Formatter)) (value bool)) unit
+    (uses (write w))
+    (bounds (stack 208) (heap 0) (steps 560))
+
+    (let word (select value "true" "false"))
+    (for i 0 5
+      (when (< i (len word)) (emit w (at word i))))
+
+    (return unit))
+
+  (fn fb-bool ((w (ref Formatter)) (value bool)) u64
+    (uses (write w))
+    (bounds (stack 256) (heap 0) (steps 584))
+    (spec
+      (ensures (== result (fb-len w))))
+
+    (bool-text w value)
+    (return w.used))
+
+  (fn padding ((width u64) (size u64)) u64
+    (bounds (stack 32) (heap 0) (steps 16))
+    (spec
+      (ensures (== result (select (<= width size) 0 (- width size))) (<= result width)))
+
+    (when (<= width size) (return 0))
+    (return (- width size)))
+
+  (fn pad ((w (ref Formatter)) (n u64) (fill u8)) unit
+    (uses (write w))
+    (bounds (stack 176) (heap 0) (steps 400000000000))
+
+    (for i 0 4294967295
+      (when (or (not w.ok) (== n i)) (return unit))
+      (emit w fill))
+
+    (when (> n 4294967295) (set! w.ok false))
+    (return unit))
+
+  (fn fb-pad-left ((w (ref Formatter)) (s (slice u8)) (width u64) (fill u8)) u64
+    (uses (write w) (read s))
+    (bounds (stack 304) (heap 0) (steps 800000000080))
+    (spec
+      (ensures (== result (fb-len w))))
+
+    (pad w (padding width (len s)) fill)
+    (append w s)
+    (return w.used))
+
+  (fn fb-pad-right ((w (ref Formatter)) (s (slice u8)) (width u64) (fill u8)) u64
+    (uses (write w) (read s))
+    (bounds (stack 304) (heap 0) (steps 800000000080))
+    (spec
+      (ensures (== result (fb-len w))))
+
+    (append w s)
+    (pad w (padding width (len s)) fill)
+    (return w.used))
+
+  (fn milliseconds ((w (ref Formatter)) (micros u64)) unit
+    (uses (write w))
+    (bounds (stack 352) (heap 0) (steps 3576))
+
+    (digits w (/ micros 1000) 10)
+    (emit w 46)
+    (emit w (+ 48 (% (/ micros 100) 10)))
+    (emit w (+ 48 (% (/ micros 10) 10)))
+    (emit w (+ 48 (% micros 10)))
+    (emit w 109)
+    (return (emit w 115)))
+
+  (fn fb-fixed-ms ((w (ref Formatter)) (nanos u64)) u64
+    (uses (write w))
+    (bounds (stack 416) (heap 0) (steps 3616))
+    (spec
+      (ensures (== result (fb-len w))))
+
+    (milliseconds w (/ nanos 1000))
+    (return w.used))
+
+  (fn fb-fixed-ms-us ((w (ref Formatter)) (micros u64)) u64
+    (uses (write w))
+    (bounds (stack 416) (heap 0) (steps 3616))
+    (spec
+      (ensures (== result (fb-len w))))
+
+    (milliseconds w micros)
+    (return w.used)))
