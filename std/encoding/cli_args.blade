@@ -1,0 +1,497 @@
+(module CliArgs
+  (pure)
+  (export CliArg ArgType ArgKind ArgError ArgSpec ArgToken ArgNumber ArgBool ParsedArg
+    arg-valid-specs arg-help arg-diagnostic arg-spec arg-token arg-u64 arg-bool arg-path
+    arg-next)
+  (import)
+
+  (enum ArgType u8
+    (Switch 0)
+    (Integer 1)
+    (Boolean 2)
+    (Path 3)
+    (Value 4))
+
+  (enum ArgKind u8
+    (End 0)
+    (Positional 1)
+    (Separator 2)
+    (Help 3)
+    (Version 4)
+    (Long 5)
+    (Short 6))
+
+  (enum ArgError u8
+    (Ok 0)
+    (UnknownFlag 1)
+    (MissingValue 2)
+    (InvalidInteger 3)
+    (InvalidBool 4)
+    (InvalidPath 5)
+    (UnexpectedPositional 6)
+    (UnexpectedValue 7)
+    (DuplicateFlag 8)
+    (InvalidSpec 9)
+    (TooLong 10))
+
+  (struct CliArg (open-record)
+    (text (slice u8)))
+
+  (struct ArgSpec (open-record)
+    (name (slice u8))
+    (short u8)
+    (kind ArgType)
+    (help (slice u8)))
+
+  (struct ArgToken (open-record)
+    (kind ArgKind)
+    (name (slice u8))
+    (value (slice u8))
+    (attached bool)
+    (head u64))
+
+  (struct ArgNumber (open-record)
+    (ok bool)
+    (value u64)
+    (consumed u64))
+
+  (struct ArgBool (open-record)
+    (ok bool)
+    (value bool)
+    (consumed u64))
+
+  (struct ParsedArg (open-record)
+    (kind ArgKind)
+    (error ArgError)
+    (option u64)
+    (value (slice u8))
+    (number u64)
+    (flag bool)
+    (consumed u64)
+    (seen u64))
+
+  (fn arg-spec ((name (slice u8)) (short u8) (kind ArgType) (help (slice u8))) ArgSpec
+    (uses (read name help))
+    (bounds (stack 64) (steps 7))
+    (spec
+      (ensures (== result (ArgSpec name short kind help))))
+
+    (return (ArgSpec name short kind help)))
+
+  (fn same ((a (slice u8)) (b (slice u8))) bool
+    (uses (read a b))
+    (bounds (stack 48) (steps 1309))
+    (spec
+      (ensures (implies result (== (len a) (len b))) (unchanged a) (unchanged b)))
+
+    (when (!= (len a) (len b)) (return false))
+    (let n (len a))
+    (assert (<= n 64))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (!= (at a i) (at b i)) (return false)))
+
+    (return true))
+
+  (fn classify ((s (slice u8))) ArgToken
+    (uses (read s))
+    (bounds (stack 632) (steps 10425))
+
+    (let n (len s))
+    (when (or (< n 2) (!= (at s 0) 45))
+      (return (ArgToken ArgKind.Positional "" s false 0)))
+    (when (same s "--") (return (ArgToken ArgKind.Separator "" "" false n)))
+    (when (or (same s "-h") (same s "--help"))
+      (return (ArgToken ArgKind.Help "help" "" false n)))
+    (when (or (same s "-V") (same s "--version"))
+      (return (ArgToken ArgKind.Version "version" "" false n)))
+    (when (!= (at s 1) 45)
+      (return (ArgToken ArgKind.Short (window s 1 (- n 1)) "" false n)))
+    (for i 2 67
+      (invariant (>= i 2) (<= i 67))
+      (when (== i n) (return (ArgToken ArgKind.Long (window s 2 (- n 2)) "" false n)))
+      (when (== (at s i) 61)
+        (let start (+ i 1))
+        (return
+          (ArgToken ArgKind.Long
+            (window s 2 (- i 2))
+            (window s start (- n start)) true i))))
+
+    (return (ArgToken ArgKind.Long (window s 2 (- n 2)) "" false n)))
+
+  (fn arg-token ((s (slice u8))) ArgToken
+    (uses (read s))
+    (bounds (stack 720) (steps 10437))
+    (spec
+      (ensures (<= result.head (len s))))
+
+    (let token (classify s))
+    (assert (<= token.head (len s)))
+    (return token))
+
+  (fn fits ((value u64) (digit u64)) bool
+    (bounds (stack 24) (steps 17))
+    (spec
+      (ensures
+        (== result
+          (and
+            (<= digit 9)
+            (or
+              (< value 1844674407370955161)
+              (and (== value 1844674407370955161) (<= digit 5)))))))
+
+    (return
+      (and
+        (<= digit 9)
+        (or
+          (< value 1844674407370955161)
+          (and (== value 1844674407370955161) (<= digit 5))))))
+
+  (fn decimal ((s (slice u8))) ArgNumber
+    (uses (read s))
+    (bounds (stack 168) (steps 1802285))
+
+    (let n (len s))
+    (when (or (== n 0) (> n 32768)) (return (ArgNumber false 0 0)))
+    (let (mut value) (type u64 0))
+    (assert (<= n 32768))
+    (for i 0 n
+      (invariant (<= i n) (<= i (len s)))
+      (let digit (sub64 (at s i) 48))
+      (when (not (fits value digit)) (return (ArgNumber false 0 i)))
+      (set! value (+ (* value 10) digit)))
+
+    (return (ArgNumber true value n)))
+
+  (fn arg-u64 ((s (slice u8))) ArgNumber
+    (uses (read s))
+    (bounds (stack 224) (steps 1802297))
+    (spec
+      (ensures (<= result.consumed (len s))))
+
+    (let parsed (decimal s))
+    (assert (<= parsed.consumed (len s)))
+    (return parsed))
+
+  (fn arg-bool ((s (slice u8))) ArgBool
+    (uses (read s))
+    (bounds (stack 112) (steps 5275))
+    (spec
+      (ensures (<= result.consumed (len s))))
+
+    (let yes (or (same s "true") (same s "1")))
+    (let ok (or yes (same s "false") (same s "0")))
+    (let parsed (ArgBool ok yes (select ok (len s) (u64 0))))
+    (assert (<= parsed.consumed (len s)))
+    (return parsed))
+
+  (fn arg-path ((s (slice u8)) (limit u64)) (slice u8)
+    (uses (read s))
+    (bounds (stack 112) (steps 102442))
+    (spec
+      (ensures (<= (len result) (len s)) (unchanged s)))
+
+    (let n (len s))
+    (when (or (> n limit) (> n 4096)) (return (window s 0 0)))
+    (assert (<= n 4096))
+    (for i 0 n
+      (invariant (<= i n) (<= i (len s)))
+      (when (== (at s i) 0) (return (window s 0 0))))
+
+    (return (window s 0 (len s))))
+
+  (fn locate ((specs (slice ArgSpec)) (token ArgToken)) u64
+    (uses (read specs token))
+    (bounds (stack 144) (steps 87064))
+
+    (let n (len specs))
+    (assert (<= n 64))
+    (for i 0 n
+      (invariant (<= i n) (<= i (len specs)))
+      (let item (at specs i))
+      (when (and (== token.kind ArgKind.Long) (same token.name item.name)) (return i))
+      (when
+        (and
+          (== token.kind ArgKind.Short)
+          (== (len token.name) 1)
+          (!= item.short 0)
+          (== (at token.name 0) item.short))
+        (return i)))
+
+    (return n))
+
+  (fn plain
+    ((kind ArgKind)
+      (error ArgError)
+      (index u64)
+      (text (slice u8))
+      (width u64)
+      (seen u64)) ParsedArg
+    (uses (read text))
+    (bounds (stack 88) (steps 11))
+    (spec
+      (ensures (== result (ParsedArg kind error index text 0 false width seen))))
+
+    (return (ParsedArg kind error index text 0 false width seen)))
+
+  (fn typed
+    ((kind ArgKind) (index u64) (value (slice u8)) (ty ArgType) (width u64) (seen u64))
+    ParsedArg
+    (uses (read value))
+    (bounds (stack 784) (steps 1910185))
+
+    (let mask (| seen (<< (u64 1) index)))
+    (when (> (len value) 32768)
+      (return (plain kind ArgError.TooLong index (window value 0 64) width seen)))
+    (when (== ty ArgType.Integer)
+      (let number (arg-u64 value))
+      (when (not number.ok)
+        (return (plain kind ArgError.InvalidInteger index value width seen)))
+      (return (ParsedArg kind ArgError.Ok index value number.value false width mask)))
+    (when (== ty ArgType.Boolean)
+      (let bit (arg-bool value))
+      (when (not bit.ok)
+        (return (plain kind ArgError.InvalidBool index value width seen)))
+      (return (ParsedArg kind ArgError.Ok index value 0 bit.value width mask)))
+    (when (and (== ty ArgType.Path) (== (len (arg-path value 4096)) 0))
+      (return (plain kind ArgError.InvalidPath index value width seen)))
+    (return (plain kind ArgError.Ok index value width mask)))
+
+  (fn parse
+    ((args (slice CliArg))
+      (specs (slice ArgSpec))
+      (seen u64)
+      (options bool)
+      (positionals bool)) ParsedArg
+    (uses (read args specs))
+    (bounds (stack 1896) (steps 9878654))
+
+    (let n (len specs))
+    (when (== (len args) 0) (return (plain ArgKind.End ArgError.Ok n "" 0 seen)))
+    (let raw (at args 0 text))
+    (when (> (len raw) 32768)
+      (return (plain ArgKind.Positional ArgError.TooLong n (window raw 0 64) 1 seen)))
+    (let token (arg-token raw))
+    (when (or (not options) (== token.kind ArgKind.Positional))
+      (when (not positionals)
+        (return (plain ArgKind.Positional ArgError.UnexpectedPositional n raw 1 seen)))
+      (return (plain ArgKind.Positional ArgError.Ok n raw 1 seen)))
+    (let kind token.kind)
+    (when
+      (or (== kind ArgKind.Separator) (== kind ArgKind.Help) (== kind ArgKind.Version))
+      (return (plain kind ArgError.Ok n "" 1 seen)))
+    (when (not (arg-valid-specs specs))
+      (return (plain kind ArgError.InvalidSpec n raw 1 seen)))
+    (let index (locate specs token))
+    (when (== index n) (return (plain kind ArgError.UnknownFlag n raw 1 seen)))
+    (let bit (<< (u64 1) index))
+    (when (!= (& seen bit) 0)
+      (return (plain kind ArgError.DuplicateFlag index raw 1 seen)))
+    (let ty (at specs index kind))
+    (when (== ty ArgType.Switch)
+      (when token.attached
+        (return (plain kind ArgError.UnexpectedValue index raw 1 seen)))
+      (return (ParsedArg kind ArgError.Ok index "" 0 true 1 (| seen bit))))
+    (when token.attached (return (typed kind index token.value ty 1 seen)))
+    (when (== (len args) 1)
+      (return (plain kind ArgError.MissingValue index raw 1 seen)))
+    (let value (at args 1 text))
+    (when (and (> (len value) 1) (== (at value 0) 45))
+      (return (plain kind ArgError.MissingValue index raw 1 seen)))
+    (return (typed kind index value ty 2 seen)))
+
+  (fn arg-next
+    ((args (slice CliArg))
+      (specs (slice ArgSpec))
+      (seen u64)
+      (options bool)
+      (positionals bool)) ParsedArg
+    (uses (read args specs))
+    (bounds (stack 2024) (steps 9878675))
+    (spec
+      (ensures (<= result.consumed (len args)) (<= result.option (len specs))))
+
+    (let parsed (parse args specs seen options positionals))
+    (assert (<= parsed.option (len specs)))
+    (assert (<= parsed.consumed (len args)))
+    (return parsed))
+
+  (fn alnum ((b u8)) bool
+    (bounds (stack 16) (steps 25))
+    (spec
+      (ensures
+        (== result
+          (or
+            (and (>= b 48) (<= b 57))
+            (and (>= b 65) (<= b 90))
+            (and (>= b 97) (<= b 122))))))
+
+    (return
+      (or
+        (and (>= b 48) (<= b 57))
+        (and (>= b 65) (<= b 90))
+        (and (>= b 97) (<= b 122)))))
+
+  (fn valid-name ((name (slice u8))) bool
+    (uses (read name))
+    (bounds (stack 112) (steps 6637))
+    (spec
+      (ensures (implies result (!= (len name) 0)) (implies result (<= (len name) 64))))
+
+    (when (== (len name) 0) (return false))
+    (when (> (len name) 64) (return false))
+    (when (or (same name "help") (same name "version")) (return false))
+    (let n (len name))
+    (assert (<= n 64))
+    (for i 0 n
+      (invariant (<= i n) (<= i (len name)))
+      (let b (at name i))
+      (when (not (or (alnum b) (and (!= i 0) (or (== b 45) (== b 95)))))
+        (return false)))
+
+    (return true))
+
+  (fn valid-spec ((item ArgSpec)) bool
+    (uses (read item))
+    (bounds (stack 136) (steps 6693))
+
+    (when (or (not (valid-name item.name)) (> (len item.help) 256)) (return false))
+    (when (== item.short 0) (return true))
+    (return (and (!= item.short 104) (!= item.short 86) (alnum item.short))))
+
+  (fn arg-valid-specs ((specs (slice ArgSpec))) bool
+    (uses (read specs))
+    (bounds (stack 280) (steps 5960416))
+    (spec
+      (ensures (implies result (<= (len specs) 64))))
+
+    (when (> (len specs) 64) (return false))
+    (let n (len specs))
+    (assert (<= n 64))
+    (for i 0 n
+      (invariant (<= i n) (<= i (len specs)))
+      (let item (at specs i))
+      (when (not (valid-spec item)) (return false))
+      (for j 0 n
+        (invariant (<= j n) (<= j (len specs)))
+        (when (< j i)
+          (let prev (at specs j))
+          (when (and (!= item.short 0) (== item.short prev.short)) (return false))
+          (when (same item.name prev.name) (return false)))))
+
+    (return true))
+
+  (fn append-bytes ((out (mut-slice u8)) (pos u64) (text (slice u8))) u64
+    (uses (write out) (read text))
+    (bounds (stack 64) (steps 688173))
+    (spec
+      (ensures (implies (!= result 0) (<= (len text) 32768))))
+
+    (when (> (len text) 32768) (return 0))
+    (let n (len text))
+    (assert (<= n 32768))
+    (let end (+ pos n))
+    (when (> end (len out)) (return end))
+    (for i 0 n
+      (invariant (<= i n) (<= i (len text)))
+      (set! (at out (+ pos i)) (at text i)))
+
+    (return end))
+
+  (fn heading ((out (mut-slice u8)) (error ArgError)) u64
+    (uses (write out))
+    (bounds (stack 104) (steps 6881833))
+
+    (when (== error ArgError.UnknownFlag)
+      (return (append-bytes out 0 "unknown flag: ")))
+    (when (== error ArgError.MissingValue)
+      (return (append-bytes out 0 "missing value: ")))
+    (when (== error ArgError.InvalidInteger)
+      (return (append-bytes out 0 "invalid integer: ")))
+    (when (== error ArgError.InvalidBool)
+      (return (append-bytes out 0 "invalid boolean: ")))
+    (when (== error ArgError.InvalidPath)
+      (return (append-bytes out 0 "invalid path: ")))
+    (when (== error ArgError.UnexpectedPositional)
+      (return (append-bytes out 0 "unexpected positional: ")))
+    (when (== error ArgError.UnexpectedValue)
+      (return (append-bytes out 0 "unexpected value: ")))
+    (when (== error ArgError.DuplicateFlag)
+      (return (append-bytes out 0 "duplicate flag: ")))
+    (when (== error ArgError.InvalidSpec)
+      (return (append-bytes out 0 "invalid option spec: ")))
+    (when (== error ArgError.TooLong)
+      (return (append-bytes out 0 "argument too long: ")))
+    (return 0))
+
+  (fn arg-diagnostic ((out (mut-slice u8)) (error ArgError) (text (slice u8))) u64
+    (bounds (stack 184) (steps 14451901))
+    (spec
+      (requires (disjoint out text))
+      (ensures (<= result (len out)) (implies (!= result 0) (<= (len text) 32768))))
+
+    (when (> (len text) 32768) (return 0))
+    (let width (heading (window out 0 0) error))
+    (when (== width 0) (return 0))
+    (let size (+ (+ width (len text)) 1))
+    (when (> size (len out)) (return 0))
+    (let start (heading out error))
+    (let end (append-bytes out start text))
+    (set! (at out end) 10)
+    (assert (<= size (len out)))
+    (return size))
+
+  (fn suffix ((out (mut-slice u8)) (pos u64) (kind ArgType)) u64
+    (uses (write out))
+    (bounds (stack 104) (steps 2752735))
+
+    (when (== kind ArgType.Integer) (return (append-bytes out pos " <u64>")))
+    (when (== kind ArgType.Boolean) (return (append-bytes out pos " <bool>")))
+    (when (== kind ArgType.Path) (return (append-bytes out pos " <path>")))
+    (when (== kind ArgType.Value) (return (append-bytes out pos " <value>")))
+    (return pos))
+
+  (fn render ((out (mut-slice u8)) (program (slice u8)) (specs (slice ArgSpec))) u64
+    (uses (write out) (read program specs))
+    (bounds (stack 216) (steps 530589882))
+    (spec
+      (ensures (implies (!= result 0) (<= (len specs) 64))))
+
+    (when (> (len specs) 64) (return 0))
+    (let (mut pos) (type u64 (append-bytes out 0 "Usage: ")))
+    (set! pos (append-bytes out pos program))
+    (set! pos
+      (append-bytes out pos
+        " [options]\n  -h, --help  Show help\n  -V, --version  Show version\n"))
+    (let n (len specs))
+    (assert (<= n 64))
+    (for i 0 n
+      (invariant (<= i n) (<= i (len specs)))
+      (let item (at specs i))
+      (set! pos (append-bytes out pos "  "))
+      (when (!= item.short 0)
+        (set! pos (append-bytes out pos "-"))
+        (when (< pos (len out)) (set! (at out pos) item.short))
+        (set! pos (append-bytes out (+ pos 1) ", ")))
+      (set! pos (append-bytes out pos "--"))
+      (set! pos (append-bytes out pos item.name))
+      (set! pos (suffix out pos item.kind))
+      (set! pos (append-bytes out pos "  "))
+      (set! pos (append-bytes out pos item.help))
+      (set! pos (append-bytes out pos "\n")))
+
+    (return pos))
+
+  (fn arg-help ((out (mut-slice u8)) (program (slice u8)) (specs (slice ArgSpec))) u64
+    (bounds (stack 328) (steps 1067140226))
+    (spec
+      (requires (disjoint out program) (disjoint out specs))
+      (ensures (<= result (len out)) (implies (!= result 0) (<= (len program) 4096))))
+
+    (when (> (len program) 4096) (return 0))
+    (when (not (arg-valid-specs specs)) (return 0))
+    (let size (render (window out 0 0) program specs))
+    (when (> size (len out)) (return 0))
+    (let _ (render out program specs))
+    (assert (<= size (len out)))
+    (return size)))
