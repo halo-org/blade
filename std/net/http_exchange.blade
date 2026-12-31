@@ -1,0 +1,357 @@
+(module HttpExchange
+  (export recv-http-request recv-http-response send-http-request send-http-response
+    http-exchange RelayStream relay-stream-step relay-to-eof HttpAction HttpJob run-http
+    mem-http-run)
+  (import HttpIo Net)
+
+  (fn io-status ((rc u64)) HttpStatus
+    (bounds (stack 24) (heap 0) (steps 17))
+
+    (when (== rc 0xffffffffffffff98) (return HttpStatus.Reset))
+    (when (== rc 0xfffffffffffffff5) (return HttpStatus.Blocked))
+    (return HttpStatus.IoError))
+
+  (fn failed ((m (ref HttpMessage)) (status HttpStatus)) u64
+    (uses (write m))
+    (bounds (stack 24) (heap 0) (steps 27))
+    (spec
+      (ensures (== result 0)))
+
+    (set! m.status status)
+    (set! m.code 0)
+    (set! m.method "")
+    (set! m.path "")
+    (set! m.headers "")
+    (set! m.payload "")
+    (set! m.length 0)
+    (set! m.drain false)
+    (return 0))
+
+  (fn end-of-head ((data (slice u8)) (n u64)) bool
+    (uses (read data))
+    (bounds (stack 32) (heap 0) (steps 42))
+
+    (return
+      (and
+        (>= n 4)
+        (<= n (len data))
+        (== (at data (- n 4)) 13)
+        (== (at data (- n 3)) 10)
+        (== (at data (- n 2)) 13)
+        (== (at data (- n 1)) 10))))
+
+  (fn read-head ((conn u64) (buf (mut-slice u8)) (m (ref HttpMessage))) u64
+    (uses Network (write buf m))
+
+    (for i 0 8192
+      (invariant (<= i 8192))
+      (when (>= i (len buf)) (return (failed m HttpStatus.TooLarge)))
+      (let rc (Network.net-recv conn (window buf i 1)))
+      (when (== rc 0) (return (failed m HttpStatus.PrematureEof)))
+      (when (!= rc 1) (return (failed m (io-status (u64 rc)))))
+      (let cr (and (!= i 0) (== (at buf (- i 1)) 13)))
+      (when (!= cr (== (at buf i) 10)) (return (failed m HttpStatus.Invalid)))
+      (let n (+ i 1))
+      (when (end-of-head buf n) (return n)))
+
+    (return (failed m HttpStatus.TooLarge)))
+
+  (fn payload-window ((data (slice u8)) (start u64) (width u64)) (slice u8)
+    (uses (read data))
+    (bounds (stack 56) (heap 0) (steps 16))
+    (spec
+      (ensures (== (len result) width) (<= (len result) (len data))))
+
+    (assert (<= start (len data)))
+    (assert (<= width (len data)))
+    (return (window data start width)))
+
+  (fn complete ((m (ref HttpMessage)) (buf (slice u8)) (head u64) (pos u64)) u64
+    (uses (write m) (read buf))
+    (bounds (stack 128) (heap 0) (steps 43))
+
+    (assert (<= head pos))
+    (assert (<= pos (len buf)))
+    (set! m.payload (payload-window buf head (- pos head)))
+    (set! m.length (len m.payload))
+    (set! m.status HttpStatus.Complete)
+    (return pos))
+
+  (fn read-payload ((conn u64) (buf (mut-slice u8)) (head u64) (m (ref HttpMessage)))
+    u64
+    (uses Network (write buf m))
+
+    (let max (select (< (len buf) MessageLimit) (len buf) MessageLimit))
+    (when (or (> head max) (> m.length (- max head)))
+      (return (failed m HttpStatus.TooLarge)))
+    (let size (select m.drain (- max head) m.length))
+    (return (read-bytes conn buf head size m)))
+
+  (fn read-bytes
+    ((conn u64) (buf (mut-slice u8)) (head u64) (size u64) (m (ref HttpMessage))) u64
+    (uses Network (write buf m))
+
+    (let (mut got) (type u64 0))
+    (let (mut probe) (type (array u8 1)))
+    (for i 0 65536
+      (invariant (<= i 65536) (<= i got) (<= got size))
+      (let pos (+ head got))
+      (when (== got size)
+        (when m.drain
+          (let rc (Network.net-recv conn probe))
+          (when (< rc 0) (return (failed m (io-status (u64 rc)))))
+          (when (!= rc 0) (return (failed m HttpStatus.TooLarge))))
+        (return (complete m buf head pos)))
+      (let left (- size got))
+      (let n (Network.net-recv conn (window buf pos left)))
+      (when (or (< n 0) (> (u64 n) left)) (return (failed m (io-status (u64 n)))))
+      (when (== n 0)
+        (when (not m.drain) (return (failed m HttpStatus.PrematureEof)))
+        (return (complete m buf head pos)))
+      (set! got (+ got (u64 n)))
+      (assert (<= got size))
+      (assert (> got i)))
+
+    (return (failed m HttpStatus.Limit)))
+
+  (fn receive
+    ((conn u64)
+      (buf (mut-slice u8))
+      (response bool)
+      (head-only bool)
+      (m (ref HttpMessage))) u64
+    (uses Network (write buf m))
+
+    (let head (read-head conn buf m))
+    (when (== head 0) (return 0))
+    (when (== (parse-http-head (window buf 0 head) response head-only m) 0)
+      (let status m.status)
+      (return (failed m status)))
+    (return (read-payload conn buf head m)))
+
+  (fn recv-http-request ((conn u64) (buf (mut-slice u8)) (m (ref HttpMessage))) u64
+    (uses Network (write buf m))
+    (spec
+      (ensures (<= result (len buf))))
+
+    (let n (receive conn buf false false m))
+    (assert (<= n (len buf)))
+    (return n))
+
+  (fn recv-http-response
+    ((conn u64) (buf (mut-slice u8)) (head-only bool) (m (ref HttpMessage))) u64
+    (uses Network (write buf m))
+    (spec
+      (ensures (<= result (len buf))))
+
+    (let n (receive conn buf true head-only m))
+    (assert (<= n (len buf)))
+    (return n))
+
+  (fn send-http-request ((conn u64) (request (ref HttpRequest)) (buf (mut-slice u8)))
+    u64
+    (uses Network (read request) (write buf))
+    (spec
+      (ensures (<= result (len buf)) (implies (!= result 0) (>= (len (old buf)) 44))))
+
+    (when (< (len buf) 44) (return 0))
+    (let n (format-http-request request buf))
+    (when (or (== n 0) (!= (net-send-all conn (window buf 0 n)) n)) (return 0))
+    (assert (<= n (len buf)))
+    (return n))
+
+  (fn send-http-response ((conn u64) (response (ref HttpResponse)) (buf (mut-slice u8)))
+    u64
+    (uses Network (read response) (write buf))
+    (spec
+      (ensures (<= result (len buf)) (implies (!= result 0) (>= (len (old buf)) 17))))
+
+    (when (< (len buf) 17) (return 0))
+    (let n (format-http-response response buf))
+    (when (or (== n 0) (!= (net-send-all conn (window buf 0 n)) n)) (return 0))
+    (assert (<= n (len buf)))
+    (return n))
+
+  (fn is-head ((method (slice u8))) bool
+    (uses (read method))
+    (bounds (stack 32) (heap 0) (steps 30))
+
+    (return
+      (and
+        (== (len method) 4)
+        (== (at method 0) 72)
+        (== (at method 1) 69)
+        (== (at method 2) 65)
+        (== (at method 3) 68))))
+
+  (fn http-exchange
+    ((conn u64) (request (ref HttpRequest)) (buf (mut-slice u8)) (m (ref HttpMessage)))
+    u64
+    (uses Network (read request) (write buf m))
+    (spec
+      (ensures (<= result (len buf))))
+
+    (let head-only (is-head request.method))
+    (let sent (send-http-request conn request buf))
+    (when (== sent 0)
+      (let _ (failed m HttpStatus.IoError))
+      (return 0))
+    (let n (recv-http-response conn buf head-only m))
+    (assert (<= n (len buf)))
+    (return n))
+
+  (struct RelayStream (open-record)
+    (status HttpStatus)
+    (cancelled bool)
+    (offset u64)
+    (remaining u64))
+
+  (fn relay-piece
+    ((upstream u64) (downstream u64) (chunk (mut-slice u8)) (stream (ref RelayStream)))
+    u64
+    (uses Network (write chunk stream))
+
+    (when stream.cancelled
+      (set! stream.status HttpStatus.Cancelled)
+      (return 0))
+    (let cap (len chunk))
+    (when
+      (or
+        (== cap 0)
+        (> cap MessageLimit)
+        (> stream.offset cap)
+        (> stream.remaining (- cap stream.offset)))
+      (set! stream.status HttpStatus.Invalid)
+      (return 0))
+    (when (== stream.remaining 0)
+      (let n (Network.net-recv upstream chunk))
+      (when (or (< n 0) (> (u64 n) cap))
+        (set! stream.status (io-status (u64 n)))
+        (return 0))
+      (when (== n 0)
+        (set! stream.status HttpStatus.Complete)
+        (return 0))
+      (set! stream.offset 0)
+      (set! stream.remaining (u64 n)))
+    (let bytes (window chunk stream.offset stream.remaining))
+    (let sent (Network.net-send downstream bytes))
+    (when (or (<= sent 0) (> (u64 sent) stream.remaining))
+      (set! stream.status (io-status (u64 sent)))
+      (return 0))
+    (set! stream.offset (+ stream.offset (u64 sent)))
+    (set! stream.remaining (- stream.remaining (u64 sent)))
+    (when (== stream.remaining 0) (set! stream.offset 0))
+    (set! stream.status HttpStatus.More)
+    (return (u64 sent)))
+
+  (fn relay-stream-step
+    ((upstream u64) (downstream u64) (chunk (mut-slice u8)) (stream (ref RelayStream)))
+    u64
+    (uses Network (write chunk stream))
+    (spec
+      (ensures (<= result (len chunk))))
+
+    (let n (relay-piece upstream downstream chunk stream))
+    (assert (<= n (len chunk)))
+    (return n))
+
+  (fn relay-to-eof
+    ((upstream u64) (downstream u64) (chunk (mut-slice u8)) (stream (ref RelayStream)))
+    u64
+    (uses Network (write chunk stream))
+    (spec
+      (ensures (<= result 4294967295)))
+
+    (let (mut total) (type u64 0))
+    (for i 0 65535
+      (invariant (<= i 65535) (<= i total) (<= total 4294967295))
+      (let n (relay-stream-step upstream downstream chunk stream))
+      (when (== n 0) (return total))
+      (assert (<= n 65536))
+      (set! total (+ total n))
+      (assert (> total i))
+      (assert (<= total 4294967295)))
+
+    (set! stream.status HttpStatus.Limit)
+    (assert (<= total 4294967295))
+    (return total))
+
+  (enum HttpAction u8
+    (ReadRequest 0)
+    (WriteRequest 1)
+    (ReadResponse 2)
+    (WriteResponse 3)
+    (Exchange 4)
+    (RelayStep 5)
+    (RelayToEof 6))
+
+  (struct HttpJob (open-record)
+    (action HttpAction)
+    (conn u64)
+    (downstream u64)
+    (request HttpRequest)
+    (response HttpResponse)
+    (message HttpMessage)
+    (stream RelayStream))
+
+  (fn dispatch ((job (ref HttpJob)) (buf (mut-slice u8))) u64
+    (uses Network (write job buf))
+
+    (let conn job.conn)
+    (let target job.downstream)
+    (let action job.action)
+    (when (== action HttpAction.ReadRequest)
+      (return (recv-http-request conn buf (ref job.message))))
+    (when (== action HttpAction.WriteRequest)
+      (return (send-http-request conn (ref job.request) buf)))
+    (when (== action HttpAction.ReadResponse)
+      (let request job.request)
+      (let head-only (is-head request.method))
+      (return (recv-http-response conn buf head-only (ref job.message))))
+    (when (== action HttpAction.WriteResponse)
+      (return (send-http-response conn (ref job.response) buf)))
+    (when (== action HttpAction.Exchange)
+      (let (mut outbound) (type HttpRequest job.request))
+      (return (http-exchange conn (ref outbound) buf (ref job.message))))
+    (when (== action HttpAction.RelayStep)
+      (return (relay-stream-step conn target buf (ref job.stream))))
+    (return (relay-to-eof conn target buf (ref job.stream))))
+
+  (fn run-http ((job (ref HttpJob)) (buf (mut-slice u8))) u64
+    (uses Network (write job buf))
+    (spec
+      (ensures (<= result 4294967295)))
+
+    (let n (dispatch job buf))
+    (assert (<= n 4294967295))
+    (return (u64 (u32 n))))
+
+  (fn memory ((net (mut-ref MemNet)) (job (mut-ref HttpJob)) (buf (mut-slice u8))) u64
+    (uses (write net job buf))
+
+    (return
+      (handle (run-http job buf)
+        (with Network (state net)
+          (op net-listen ((port u16) (backlog u32)) i64
+            (return (mem-net-listen net port backlog)))
+          (op net-accept ((listener u64)) i64
+            (return (mem-net-accept net listener)))
+          (op net-connect ((ip-be u32) (port u16)) i64
+            (return (mem-net-connect net ip-be port)))
+          (op net-send ((conn u64) (src (slice u8))) i64
+            (return (mem-net-send net conn src)))
+          (op net-recv ((conn u64) (dst (mut-slice u8))) i64
+            (return (mem-net-recv net conn dst)))
+          (op net-close ((handle u64)) i64
+            (return (mem-net-close net handle)))))))
+
+  (fn mem-http-run ((net (mut-ref MemNet)) (job (mut-ref HttpJob)) (buf (mut-slice u8)))
+    u64
+    (uses (write net job buf))
+    (bounds (stack 1152) (heap 0) (steps 5083882451796))
+    (spec
+      (ensures (<= result 4294967295)))
+
+    (let n (memory net job buf))
+    (assert (<= n 4294967295))
+    (return (u64 (u32 n)))))
