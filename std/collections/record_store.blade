@@ -1,0 +1,686 @@
+(module RecordStore
+  (pure)
+  (export PatchKind ByteField BytePatch IntPatch BoolPatch apply-byte-patch
+    apply-int-patch apply-bool-patch RecordPayloadLimit RecordSlotLimit RecordFrameLimit
+    Store RecordSlot ClaimFailed ClaimDuplicate Claimed store-init store-len
+    store-capacity store-width store-index-of store-rows store-get store-find-by-key
+    store-create store-claim-key store-update store-delete store-begin store-rollback
+    store-commit store-undo-size store-encoded-size store-encode store-decode)
+  (import)
+
+  (enum PatchKind u8
+    (Keep 0)
+    (Clear 1)
+    (Set 2))
+
+  (struct BytePatch (open-record)
+    (kind PatchKind)
+    (value (slice u8)))
+
+  (struct IntPatch (open-record)
+    (kind PatchKind)
+    (value i64))
+
+  (struct BoolPatch (open-record)
+    (kind PatchKind)
+    (value bool))
+
+  (fn write-int ((current (mut-ref IntPatch)) (kind PatchKind) (value i64)) unit
+    (bounds (stack 24) (heap 0) (steps 9))
+    (spec
+      (ensures (== current.kind (old kind)) (== current.value (old value))))
+
+    (set! current.kind kind)
+    (set! current.value value)
+    (return unit))
+
+  (fn apply-int-patch ((current (mut-ref IntPatch)) (patch (ref IntPatch))) bool
+    (bounds (stack 64) (heap 0) (steps 45))
+    (spec
+      (requires (disjoint current patch))
+      (ensures (implies (not result) (unchanged current))))
+
+    (when (== patch.kind PatchKind.Keep) (return false))
+    (if (== patch.kind PatchKind.Clear)
+      (body
+        (write-int current PatchKind.Clear (i64 0)))
+      (body
+        (write-int current PatchKind.Set patch.value)))
+    (return true))
+
+  (fn write-bool ((current (mut-ref BoolPatch)) (kind PatchKind) (value bool)) unit
+    (bounds (stack 24) (heap 0) (steps 9))
+    (spec
+      (ensures (== current.kind (old kind)) (== current.value (old value))))
+
+    (set! current.kind kind)
+    (set! current.value value)
+    (return unit))
+
+  (fn apply-bool-patch ((current (mut-ref BoolPatch)) (patch (ref BoolPatch))) bool
+    (bounds (stack 64) (heap 0) (steps 44))
+    (spec
+      (requires (disjoint current patch))
+      (ensures (implies (not result) (unchanged current))))
+
+    (when (== patch.kind PatchKind.Keep) (return false))
+    (if (== patch.kind PatchKind.Clear)
+      (body
+        (write-bool current PatchKind.Clear false))
+      (body
+        (write-bool current PatchKind.Set patch.value)))
+    (return true))
+
+  (const RecordPayloadLimit u64 4096)
+
+  (struct ByteField (open-record)
+    (kind PatchKind)
+    (size u64)
+    (data (mut-slice u8)))
+
+  (fn write-byte ((current (mut-ref ByteField)) (kind PatchKind) (size u64)) unit
+    (bounds (stack 24) (heap 0) (steps 9))
+    (spec
+      (ensures (== current.kind (old kind)) (== current.size (old size))))
+
+    (set! current.kind kind)
+    (set! current.size size)
+    (return unit))
+
+  (fn apply-byte-patch ((current (mut-ref ByteField)) (patch (ref BytePatch))) bool
+    (bounds (stack 88) (heap 0) (steps 61517))
+    (spec
+      (requires (disjoint current patch))
+      (ensures (implies (not result) (unchanged current))))
+
+    (when (== patch.kind PatchKind.Keep) (return false))
+    (let n (len patch.value))
+    (when
+      (and
+        (== patch.kind PatchKind.Set)
+        (or (> n RecordPayloadLimit) (> n (len current.data))))
+      (return false))
+    (if (== patch.kind PatchKind.Clear)
+      (body
+        (write-byte current PatchKind.Clear 0))
+      (body
+        (assert (<= n 4096))
+        (for i 0 n
+          (invariant (<= i n))
+          (set! (at current.data i) (at patch.value i)))
+
+        (write-byte current PatchKind.Set n)))
+    (return true))
+
+  (const RecordSlotLimit u64 128)
+
+  (const Exhausted u64 0xffffffffffffffff)
+
+  (const ClaimFailed u64 0)
+
+  (const ClaimDuplicate u64 1)
+
+  (const Claimed u64 2)
+
+  (struct RecordSlot (open-record)
+    (id u64)
+    (key u64)
+    (flags u64)
+    (score i64)
+    (size u64))
+
+  (type Store StoreState)
+
+  (struct StoreState
+    (slots (mut-slice RecordSlot))
+    (pool (mut-slice u8))
+    (undo (mut-slice u8))
+    (width u64)
+    (count u64)
+    (next u64)
+    (saved-count u64)
+    (saved-next u64))
+
+  (fn valid-layout ((slots u64) (bytes u64) (ceiling u64)) bool
+    (bounds (stack 16) (heap 0) (steps 22))
+    (spec
+      (ensures
+        (implies result (> (old slots) 0))
+        (implies result (<= (old slots) RecordSlotLimit))
+        (implies result (>= (old bytes) (old slots)))
+        (implies result (<= (old bytes) (old ceiling)))
+        (== result
+          (and
+            (> slots 0)
+            (<= slots RecordSlotLimit)
+            (>= bytes slots)
+            (<= bytes ceiling)))))
+
+    (when (or (<= slots 0) (> slots RecordSlotLimit) (< bytes slots) (> bytes ceiling))
+      (return false))
+    (return true))
+
+  (fn store-init
+    ((slots (mut-slice RecordSlot)) (pool (mut-slice u8)) (undo (mut-slice u8))) Store
+    (uses (write slots pool undo))
+    (bounds (stack 208) (heap 0) (steps 79))
+    (spec
+      (ensures
+        (== (store-len result) 0)
+        (== result.count 0)
+        (== result.next 1)
+        (== result.saved-count 0)
+        (== result.saved-next 0)))
+
+    (let n (len slots))
+    (let bytes (len pool))
+    (let valid (valid-layout n bytes (* n RecordPayloadLimit)))
+    (let width (if valid (/ bytes n) 0))
+    (let table (window slots 0 (select valid n (u64 0))))
+    (let data (window pool 0 (select valid bytes (u64 0))))
+    (return (StoreState table data undo width 0 1 0 0)))
+
+  (fn store-len ((s (ref Store))) u64
+    (uses (read s))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (unchanged s) (== result (old s.count)) (== result s.count)))
+
+    (return s.count))
+
+  (fn store-capacity ((s (ref Store))) u64
+    (uses (read s))
+    (bounds (stack 16) (heap 0) (steps 4))
+    (spec
+      (ensures (unchanged s)))
+
+    (return (len s.slots)))
+
+  (fn store-width ((s (ref Store))) u64
+    (uses (read s))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (unchanged s) (== result (old s.width)) (== result s.width)))
+
+    (return s.width))
+
+  (fn store-index-of ((s (ref Store)) (id u64)) u64
+    (uses (read s))
+    (bounds (stack 48) (heap 0) (steps 2580))
+    (spec
+      (ensures (unchanged s)))
+
+    (let n (u64 s.count))
+    (assert (<= n 128))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (== (at s.slots i id) id) (return i)))
+
+    (return n))
+
+  (fn store-rows ((s (ref Store))) (slice RecordSlot)
+    (uses (read s))
+    (bounds (stack 56) (heap 0) (steps 6))
+    (spec
+      (ensures (unchanged s) (== result (window s.slots 0 s.count))))
+
+    (return (window s.slots 0 s.count)))
+
+  (fn store-get ((s (ref Store)) (id u64)) (slice u8)
+    (uses (read s))
+    (bounds (stack 104) (heap 0) (steps 3735))
+    (spec
+      (ensures (unchanged s)))
+
+    (let n (u64 s.count))
+    (assert (<= n 128))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (== (at s.slots i id) id)
+        (return (window s.pool (* i s.width) (at s.slots i size)))))
+
+    (return (window s.pool 0 0)))
+
+  (fn store-find-by-key ((s (ref Store)) (key u64)) u64
+    (uses (read s))
+    (bounds (stack 48) (heap 0) (steps 3092))
+    (spec
+      (ensures (unchanged s)))
+
+    (let n (u64 s.count))
+    (assert (<= n 128))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (== (at s.slots i key) key) (return (at s.slots i id))))
+
+    (return 0))
+
+  (fn put-row ((s (mut-ref Store)) (index u64) (row RecordSlot) (payload (slice u8)))
+    unit
+    (uses (write s) (read row payload))
+    (bounds (stack 64) (heap 0) (steps 69669))
+
+    (let n (len payload))
+    (assert (== n row.size))
+    (assert (<= n s.width))
+    (assert (<= n 4096))
+    (let start (* index s.width))
+    (for i 0 n
+      (invariant (<= i n))
+      (set! (at s.pool (+ start i)) (at payload i)))
+
+    (set! (at s.slots index) row)
+    (return unit))
+
+  (fn append-if-absent
+    ((s (mut-ref Store))
+      (existing u64)
+      (key u64)
+      (flags u64)
+      (score i64)
+      (payload (slice u8))) bool
+    (uses (write s) (read payload))
+    (bounds (stack 168) (heap 0) (steps 69732))
+    (spec
+      (ensures
+        (implies (not result) (unchanged s))
+        (implies result
+          (and (== (old existing) 0) (<= (len payload) RecordPayloadLimit)))))
+
+    (when (or (!= existing 0) (> (len payload) RecordPayloadLimit)) (return false))
+    (when
+      (or (>= s.count (len s.slots)) (> (len payload) s.width) (== s.next Exhausted))
+      (return false))
+    (let id s.next)
+    (let pos s.count)
+    (let row (RecordSlot id key flags score (len payload)))
+    (put-row s pos row payload)
+    (set! s.count (+ pos 1))
+    (set! s.next (+ id 1))
+    (return true))
+
+  (fn store-create
+    ((s (mut-ref Store)) (key u64) (flags u64) (score i64) (payload (slice u8))) u64
+    (bounds (stack 240) (heap 0) (steps 69758))
+    (spec
+      (requires (disjoint s payload))
+      (ensures (implies (!= result 0) (<= (len payload) RecordPayloadLimit))))
+
+    (when (> (len payload) RecordPayloadLimit) (return 0))
+    (let id s.next)
+    (when (not (append-if-absent s 0 key flags score payload)) (return 0))
+    (return id))
+
+  (fn store-claim-key
+    ((s (mut-ref Store)) (key u64) (flags u64) (score i64) (payload (slice u8))) u64
+    (bounds (stack 240) (heap 0) (steps 72850))
+    (spec
+      (requires (disjoint s payload))
+      (ensures (<= result 2)))
+
+    (let existing (store-find-by-key s key))
+    (when (append-if-absent s existing key flags score payload) (return Claimed))
+    (when (!= existing 0) (return ClaimDuplicate))
+    (return ClaimFailed))
+
+  (fn replace-if-fitting
+    ((s (mut-ref Store)) (pos u64) (flags u64) (score i64) (payload (slice u8))) bool
+    (uses (write s) (read payload))
+    (bounds (stack 152) (heap 0) (steps 69707))
+    (spec
+      (ensures (implies (not result) (unchanged s))))
+
+    (when (or (>= pos s.count) (> (len payload) s.width)) (return false))
+    (let row
+      (RecordSlot (at s.slots pos id) (at s.slots pos key) flags score (len payload)))
+    (put-row s pos row payload)
+    (return true))
+
+  (fn store-update
+    ((s (mut-ref Store)) (id u64) (flags u64) (score i64) (payload (slice u8))) bool
+    (bounds (stack 216) (heap 0) (steps 72312))
+    (spec
+      (requires (disjoint s payload))
+      (ensures
+        (implies result (and (!= (old id) 0) (<= (len payload) RecordPayloadLimit)))))
+
+    (when (or (== id 0) (> (len payload) RecordPayloadLimit)) (return false))
+    (let pos (store-index-of s id))
+    (return (replace-if-fitting s pos flags score payload)))
+
+  (fn store-delete ((s (mut-ref Store)) (id u64)) bool
+    (bounds (stack 200) (heap 0) (steps 9971136))
+    (spec
+      (ensures (implies result (!= (old id) 0))))
+
+    (when (== id 0) (return false))
+    (let pos (store-index-of s id))
+    (when (>= pos s.count) (return false))
+    (let n (u64 s.count))
+    (assert (<= n 128))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (> i pos)
+        (let prev (- i 1))
+        (let row (at s.slots i))
+        (set! (at s.slots prev) row)
+        (let width (u64 row.size))
+        (assert (<= width 4096))
+        (let to (* prev s.width))
+        (let from (* i s.width))
+        (for j 0 width
+          (invariant (<= j width))
+          (set! (at s.pool (+ to j)) (at s.pool (+ from j))))))
+
+    (set! s.count (- n 1))
+    (return true))
+
+  (const RowBytes u64 40)
+
+  (fn write-word ((dst (mut-slice u8)) (offset u64) (value u64)) unit
+    (uses (write dst))
+    (bounds (stack 48) (heap 0) (steps 188))
+
+    (for i 0 8
+      (invariant (<= i 8))
+      (set! (at dst (+ offset i)) (u8 (>> value (- 56 (* i 8))))))
+
+    (return unit))
+
+  (fn read-word ((src (slice u8)) (offset u64)) u64
+    (uses (read src))
+    (bounds (stack 40) (heap 0) (steps 14))
+
+    (return (| (<< (u64 (be32 src offset)) 32) (be32 src (+ offset 4)))))
+
+  (fn write-row
+    ((dst (mut-slice u8))
+      (offset u64)
+      (id u64)
+      (key u64)
+      (flags u64)
+      (score i64)
+      (size u64)) unit
+    (uses (write dst))
+    (bounds (stack 88) (heap 0) (steps 977))
+
+    (write-word dst offset id)
+    (write-word dst (+ offset 8) key)
+    (write-word dst (+ offset 16) flags)
+    (write-word dst (+ offset 24) (u64 score))
+    (write-word dst (+ offset 32) size)
+    (return unit))
+
+  (fn read-row ((src (slice u8)) (offset u64)) RecordSlot
+    (uses (read src))
+    (bounds (stack 112) (heap 0) (steps 97))
+
+    (return
+      (RecordSlot
+        (read-word src offset)
+        (read-word src (+ offset 8))
+        (read-word src (+ offset 16))
+        (i64 (read-word src (+ offset 24)))
+        (read-word src (+ offset 32)))))
+
+  (fn store-undo-size ((s (ref Store))) u64
+    (uses (read s))
+    (bounds (stack 24) (heap 0) (steps 9))
+    (spec
+      (ensures (unchanged s)))
+
+    (return (+ (* RowBytes (len s.slots)) (len s.pool))))
+
+  (fn store-begin ((s (mut-ref Store))) bool
+    (bounds (stack 256) (heap 0) (steps 9041224))
+    (spec
+      (ensures (implies (not result) (unchanged s))))
+
+    (let n (u64 (len s.slots)))
+    (let bytes (u64 (len s.pool)))
+    (let start (* RowBytes n))
+    (when (or (== n 0) (!= s.saved-next 0) (< (len s.undo) (+ start bytes)))
+      (return false))
+    (assert (== s.saved-count 0))
+    (assert (<= n 128))
+    (for i 0 n
+      (invariant (<= i n))
+      (let row (at s.slots i))
+      (write-row s.undo (* i RowBytes) row.id row.key row.flags row.score row.size))
+
+    (assert (<= bytes 524288))
+    (for i 0 bytes
+      (invariant (<= i bytes))
+      (set! (at s.undo (+ start i)) (at s.pool i)))
+
+    (set! s.saved-count s.count)
+    (set! s.saved-next s.next)
+    (return true))
+
+  (fn store-commit ((s (mut-ref Store))) bool
+    (bounds (stack 24) (heap 0) (steps 16))
+    (spec
+      (ensures
+        (implies (not result) (unchanged s))
+        (unchanged s.count)
+        (unchanged s.next)
+        (unchanged s.width)))
+
+    (when (== s.saved-next 0) (return false))
+    (set! s.saved-count 0)
+    (set! s.saved-next 0)
+    (return true))
+
+  (fn restore-cursors ((s (mut-ref Store)) (count u64) (next u64)) unit
+    (uses (write s))
+    (bounds (stack 24) (heap 0) (steps 9))
+    (spec
+      (ensures
+        (== s.count (old count))
+        (== s.next (old next))
+        (unchanged s.width)
+        (unchanged s.saved-count)
+        (unchanged s.saved-next)))
+
+    (set! s.count count)
+    (set! s.next next)
+    (return unit))
+
+  (fn store-rollback ((s (mut-ref Store))) bool
+    (bounds (stack 272) (heap 0) (steps 8927578))
+    (spec
+      (ensures (implies (not result) (unchanged s))))
+
+    (when (== s.saved-next 0) (return false))
+    (let n (u64 (len s.slots)))
+    (assert (<= n 128))
+    (for i 0 n
+      (invariant (<= i n))
+      (set! (at s.slots i) (read-row s.undo (* i RowBytes))))
+
+    (let start (* RowBytes n))
+    (let bytes (u64 (len s.pool)))
+    (assert (<= bytes 524288))
+    (for i 0 bytes
+      (invariant (<= i bytes))
+      (set! (at s.pool i) (at s.undo (+ start i))))
+
+    (let count s.saved-count)
+    (let next s.saved-next)
+    (restore-cursors s count next)
+    (assert (store-commit s))
+    (return true))
+
+  (const Magic u64 0x426c616465526563)
+
+  (const Version u64 1)
+
+  (const HeaderBytes u64 32)
+
+  (const FrameBytes u64 40)
+
+  (const RecordFrameLimit u64 529448)
+
+  (fn checksum ((wire (slice u8))) u64
+    (uses (read wire))
+    (bounds (stack 56) (heap 0) (steps 10059384))
+
+    (let n (len wire))
+    (assert (<= n 529440))
+    (let (mut hash) (type u64 0xcbf29ce484222325))
+    (for i 0 n
+      (invariant (<= i n))
+      (set! hash (* (^ hash (u64 (at wire i))) 0x100000001b3)))
+
+    (return hash))
+
+  (fn frame-length ((s (ref Store))) u64
+    (uses (read s))
+    (bounds (stack 64) (heap 0) (steps 2584))
+
+    (let n (u64 s.count))
+    (assert (<= n 128))
+    (let (mut total) (type u64 FrameBytes))
+    (for i 0 n
+      (invariant (<= i n))
+      (set! total (+ total RowBytes (at s.slots i size))))
+
+    (return total))
+
+  (fn store-encoded-size ((s (ref Store))) u64
+    (uses (read s))
+    (bounds (stack 96) (heap 0) (steps 2598))
+    (spec
+      (ensures (<= result 529448)))
+
+    (let total (frame-length s))
+    (return (if (<= total 529448) total 0)))
+
+  (fn store-encode ((s (ref Store)) (out (mut-slice u8))) u64
+    (bounds (stack 304) (heap 0) (steps 20156581))
+    (spec
+      (requires (disjoint s out))
+      (ensures
+        (<= result 529448)
+        (implies (!= result 0) (>= (len out) FrameBytes))
+        (<= result (len out))))
+
+    (when (< (len out) FrameBytes) (return 0))
+    (let size (store-encoded-size s))
+    (when (or (< size FrameBytes) (> size (len out))) (return 0))
+    (write-word out 0 Magic)
+    (write-word out 8 Version)
+    (write-word out 16 s.count)
+    (write-word out 24 s.next)
+    (let n (u64 s.count))
+    (assert (<= n 128))
+    (let (mut pos) (type u64 HeaderBytes))
+    (for i 0 n
+      (invariant (<= i n))
+      (let row (at s.slots i))
+      (write-row out pos row.id row.key row.flags row.score row.size)
+      (let data (+ pos RowBytes))
+      (let start (* i s.width))
+      (let bytes (u64 row.size))
+      (assert (<= bytes 4096))
+      (for j 0 bytes
+        (invariant (<= j bytes))
+        (set! (at out (+ data j)) (at s.pool (+ start j))))
+
+      (set! pos (+ data bytes)))
+
+    (assert (== pos (- size 8)))
+    (let sum (checksum (window out 0 pos)))
+    (write-word out pos sum)
+    (assert (<= size (len out)))
+    (return size))
+
+  (fn valid-rows ((wire (slice u8)) (count u64) (next u64) (width u64)) bool
+    (uses (read wire))
+    (bounds (stack 144) (heap 0) (steps 11823))
+    (spec
+      (ensures (implies result (and (<= (old count) 128) (!= (old next) 0)))))
+
+    (when (or (> count 128) (== next 0)) (return false))
+    (let end (- (len wire) 8))
+    (let (mut pos) (type u64 HeaderBytes))
+    (let (mut prev) (type u64 0))
+    (let n (u64 count))
+    (assert (<= n 128))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (< (- end pos) RowBytes) (return false))
+      (let id (read-word wire pos))
+      (let size (read-word wire (+ pos 32)))
+      (let data (+ pos RowBytes))
+      (when (or (<= id prev) (>= id next) (> size width) (> size (- end data)))
+        (return false))
+      (set! pos (+ data size))
+      (set! prev id))
+
+    (return (== pos end)))
+
+  (fn install
+    ((s (mut-ref Store))
+      (wire (slice u8))
+      (magic u64)
+      (version u64)
+      (count u64)
+      (capacity u64)
+      (actual u64)
+      (expected u64)
+      (valid u64)) bool
+    (uses (write s) (read wire))
+    (bounds (stack 256) (heap 0) (steps 8934352))
+    (spec
+      (ensures
+        (implies (not result) (unchanged s))
+        (== result
+          (and
+            (== magic Magic)
+            (== version Version)
+            (<= count capacity)
+            (== actual expected)
+            (!= valid 0)))))
+
+    (when
+      (or
+        (!= magic Magic)
+        (!= version Version)
+        (> count capacity)
+        (!= actual expected)
+        (== valid 0))
+      (return false))
+    (let n (u64 count))
+    (assert (<= n 128))
+    (let (mut pos) (type u64 HeaderBytes))
+    (for i 0 n
+      (invariant (<= i n))
+      (let row (read-row wire pos))
+      (let data (+ pos RowBytes))
+      (put-row s i row (window wire data row.size))
+      (set! pos (+ data row.size)))
+
+    (let next (read-word wire 24))
+    (restore-cursors s count next)
+    (return true))
+
+  (fn store-decode ((s (mut-ref Store)) (wire (slice u8))) bool
+    (bounds (stack 432) (heap 0) (steps 19005704))
+    (spec
+      (requires (disjoint s wire))
+      (ensures
+        (implies result
+          (and (>= (len wire) FrameBytes) (<= (len wire) RecordFrameLimit)))))
+
+    (when (or (< (len wire) FrameBytes) (> (len wire) RecordFrameLimit)) (return false))
+    (let end (- (len wire) 8))
+    (let magic (read-word wire 0))
+    (let version (read-word wire 8))
+    (let count (read-word wire 16))
+    (let next (read-word wire 24))
+    (let capacity (len s.slots))
+    (let valid (valid-rows wire count next s.width))
+    (let expected (read-word wire end))
+    (let actual (checksum (window wire 0 end)))
+    (return (install s wire magic version count capacity actual expected (u64 valid)))))
