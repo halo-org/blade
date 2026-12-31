@@ -1,7 +1,7 @@
 (module VcgenSsa
   (pure)
   (export SsaBlock SsaExpr SsaOp SsaLeaf SsaInfo SsaGoal SsaCheck VcSet ssa-empty
-    ssa-build ssa-goal ssa-direct ssa-query)
+    ssa-build ssa-clear ssa-build-state ssa-apply ssa-goal ssa-direct ssa-query)
   (import ProofKernel SmtCore)
 
   (enum SsaOp u32
@@ -14,7 +14,10 @@
     (Loop 7)
     (Latch 8)
     (Assert 9)
-    (Return 10))
+    (Return 10)
+    (Early 11)
+    (Finish 12)
+    (Require 13))
 
   (enum SsaLeaf u32
     (Current 64)
@@ -104,7 +107,9 @@
     (work (array u32 512))
     (values (array u32 512))
     (mark (array u32 512))
-    (epoch u32))
+    (epoch u32)
+    (exit-path u32)
+    (exits (array u32 64)))
 
   (fn sort-at ((q (ref SmtInput)) (x u32)) u32
     (uses (read q))
@@ -147,13 +152,19 @@
       (b u32)
       (c u32)) bool
     (uses (read q))
-    (bounds (stack 56) (heap 0) (steps 90))
+    (bounds (stack 56) (heap 0) (steps 111))
 
     (let at-id (* id 6))
     (when (or (!= (at q.terms (+ at-id 1)) sort) (!= (at q.terms (+ at-id 4)) arity))
       (return false))
     (let sym (at q.terms (+ at-id 2)))
-    (when (== arity 0) (return (and (== sym a) (== (at q.terms (+ at-id 5)) b))))
+    (when (== arity 0)
+      (when (!= op 0) (return (and (== sym op) (== (at q.terms at-id) ProofKind.App))))
+      (return
+        (and
+          (== (at q.terms at-id) ProofKind.Const)
+          (== sym a)
+          (== (at q.terms (+ at-id 5)) b))))
     (let i (at q.terms (+ at-id 3)))
     (return
       (and
@@ -165,18 +176,18 @@
   (fn intern-term
     ((v (mut-ref VcSet)) (sort u32) (op u32) (arity u32) (a u32) (b u32) (c u32)) u32
     (uses (write v))
-    (bounds (stack 192) (heap 0) (steps 352296))
+    (bounds (stack 192) (heap 0) (steps 189337))
 
     (when (== sort 0) (return Absent))
     (let hash (+ (* 991 sort) (* 47 op) (* 19 a) (* 229 b) (* 379 c)))
-    (for step 0 1024
-      (invariant (<= step 1024))
+    (for step 0 513
+      (invariant (<= step 513))
       (let slot (& (+ (u64 hash) step) 1023))
       (let key (at v.keys slot))
       (when (== key 0)
         (let q (mut-ref v.query))
         (let (mut id) (type u32 Absent))
-        (if (== arity 0)
+        (if (and (== arity 0) (== op 0))
           (body
             (set! id (atom q ProofKind.Const sort a 0 b)))
           (body
@@ -192,14 +203,37 @@
 
     (return Absent))
 
-  (fn arity-of ((op u32)) u32
-    (bounds (stack 16) (heap 0) (steps 52))
+  (fn ssa-apply ((symbol u32) (arity u32) (sort u32) (a u32) (b u32) (c u32)) SsaExpr
+    (bounds (stack 72) (heap 0) (steps 61))
+    (spec
+      (ensures (implies (> arity 3) (== result.op 0))))
 
+    (when
+      (or
+        (< symbol 256)
+        (>= symbol 0x8000000)
+        (> arity 3)
+        (== sort 0)
+        (> (& sort 0x7fffffff) 2)
+        (== sort Sequence))
+      (return (SsaExpr 0 0 0 0)))
+    (let code (| (- (& sort 0x7fffffff) 1) (>> sort 30)))
+    (return (SsaExpr (| Sequence (<< arity 29) (<< code 27) symbol) a b c)))
+
+  (fn opaque-sort ((op u32)) u32
+    (bounds (stack 24) (heap 0) (steps 17))
+
+    (return (| (+ (& (>> op 27) 1) 1) (<< (& (>> op 28) 1) 31))))
+
+  (fn arity-of ((op u32)) u32
+    (bounds (stack 24) (heap 0) (steps 63))
+
+    (when (>= op Sequence) (return (& (>> op 29) 3)))
     (when (or (== op ProofOp.Not) (== op ProofOp.Len)) (return 1))
     (when (or (== op ProofOp.Update) (== op ProofOp.Window)) (return 3))
     (when
       (or
-        (and (>= op ProofOp.Eq) (<= op ProofOp.Imp))
+        (and (>= op ProofOp.Eq) (<= op ProofOp.Exists))
         (== op ProofOp.At)
         (== op ProofOp.Take)
         (== op ProofOp.Drop)
@@ -208,9 +242,12 @@
     (return 0))
 
   (fn signature ((op u32) (x u32) (y u32) (z u32)) u32
-    (bounds (stack 32) (heap 0) (steps 143))
+    (bounds (stack 32) (heap 0) (steps 161))
 
     (when (== x 0) (return 0))
+    (when (or (== op ProofOp.Forall) (== op ProofOp.Exists))
+      (when (== y BoolId) (return BoolId))
+      (return 0))
     (when (== op ProofOp.Eq)
       (when (== x y) (return BoolId))
       (return 0))
@@ -288,11 +325,21 @@
 
   (fn apply-op ((v (mut-ref VcSet)) (op u32) (a u32) (b u32) (c u32)) u32
     (uses (write v))
-    (bounds (stack 328) (heap 0) (steps 353227))
+    (bounds (stack 344) (heap 0) (steps 379704))
 
     (let arity (arity-of op))
     (when (== arity 0) (return Absent))
+    (when (>= op Sequence)
+      (let symbol (& op 0x7ffffff))
+      (when (< symbol 256) (return Absent))
+      (let output (opaque-sort op))
+      (return (intern-term v output symbol arity a b c)))
     (let x (sort-at (ref v.query) a))
+    (when
+      (and
+        (or (== op ProofOp.Forall) (== op ProofOp.Exists))
+        (or (== x 0) (!= (at v.query.terms (* a 6)) ProofKind.Var)))
+      (return Absent))
     (let sort (signature op x (sort-at (ref v.query) b) (sort-at (ref v.query) c)))
     (when (== sort 0) (return Absent))
     (when (and (== a b) (or (== op ProofOp.Eq) (== op ProofOp.Le))) (return 0))
@@ -313,8 +360,13 @@
   (fn leaf ((v (mut-ref VcSet)) (s (ref Scope)) (e SsaExpr) (roots u64) (snapshot bool))
     u32
     (uses (write v) (read s e))
-    (bounds (stack 264) (heap 0) (steps 704663))
+    (bounds (stack 280) (heap 0) (steps 568129))
 
+    (when (>= e.op Sequence)
+      (let symbol (& e.op 0x7ffffff))
+      (when (< symbol 256) (return Absent))
+      (let output (opaque-sort e.op))
+      (return (intern-term v output symbol 0 0 0 0)))
     (when (== e.op SsaLeaf.Number) (return (intern-term v IntId 0 0 e.a e.b 0)))
     (when (and (== e.op SsaLeaf.Truth) (<= e.a 1))
       (return (intern-term v BoolId 0 0 e.a 0 0)))
@@ -332,7 +384,7 @@
       (id u32)
       (snapshot bool)) u32
     (uses (read sorts exprs) (write v s))
-    (bounds (stack 472) (heap 0) (steps 1083536420))
+    (bounds (stack 488) (heap 0) (steps 970849316))
 
     (when (>= id (len exprs)) (return Absent))
     (set! s.epoch (+ s.epoch 1))
@@ -400,7 +452,7 @@
       (s (mut-ref Scope))
       (b SsaBlock)) bool
     (uses (read sorts exprs b) (write v s))
-    (bounds (stack 608) (heap 0) (steps 2168838678))
+    (bounds (stack 624) (heap 0) (steps 1943407419))
 
     (when (or (>= b.x (len sorts)) (== (& s.writable (<< (u64 1) b.x)) 0))
       (return false))
@@ -452,7 +504,7 @@
       (s (mut-ref Scope))
       (b SsaBlock)) bool
     (uses (read sorts exprs b) (write v s))
-    (bounds (stack 552) (heap 0) (steps 2167080753))
+    (bounds (stack 568) (heap 0) (steps 1941706545))
 
     (let pre (expression sorts exprs v s b.x false))
     (when (not (goal v SsaCheck.Callee pre)) (return false))
@@ -480,7 +532,7 @@
       (s (mut-ref Scope))
       (b SsaBlock)) bool
     (uses (read sorts exprs b) (write v s))
-    (bounds (stack 632) (heap 0) (steps 4334861489))
+    (bounds (stack 648) (heap 0) (steps 3883976591))
 
     (let top s.depth)
     (when (>= top (len s.cuts)) (return false))
@@ -536,7 +588,7 @@
 
   (fn phi-edge ((v (mut-ref VcSet)) (guard u32) (sort u32) (a u32) (b u32)) bool
     (uses (write v))
-    (bounds (stack 392) (heap 0) (steps 353687))
+    (bounds (stack 408) (heap 0) (steps 380164))
 
     (when (== sort BoolId)
       (return (guarded-eq (mut-ref v.query) guard (<< a 1) (<< b 1))))
@@ -546,7 +598,7 @@
 
   (fn merge-cut ((sorts (slice u32)) (v (mut-ref VcSet)) (s (mut-ref Scope))) bool
     (uses (read sorts) (write v s))
-    (bounds (stack 544) (heap 0) (steps 45282444))
+    (bounds (stack 560) (heap 0) (steps 48671500))
 
     (when (== s.depth 0) (return false))
     (let top (- s.depth 1))
@@ -577,13 +629,47 @@
     (set! s.depth top)
     (return true))
 
+  (fn join-exits ((v (mut-ref VcSet)) (s (mut-ref Scope)) (n u64) (finish bool)) bool
+    (uses (write v s))
+    (bounds (stack 536) (heap 0) (steps 48673200))
+
+    (let yes s.exit-path)
+    (let no v.reach)
+    (let neither (join-path (mut-ref v.query) (^ yes 1) (^ no 1)))
+    (when (== neither Absent) (return false))
+    (assert (<= n 64))
+    (for i 0 n
+      (invariant (<= i n))
+      (let left (at s.exits i))
+      (let right (at s.roots i))
+      (let (mut phi) (type u32 right))
+      (when (== no 1) (set! phi left))
+      (when (and (!= yes 1) (!= no 1) (!= left right))
+        (let sort (sort-at (ref v.query) right))
+        (set! phi (fresh (mut-ref v.query) sort))
+        (when
+          (or
+            (== phi Absent)
+            (not (phi-edge v yes sort phi left))
+            (not (phi-edge v no sort phi right)))
+          (return false)))
+      (set! (at s.exits i) phi)
+      (when finish (set! (at s.roots i) phi)))
+
+    (set! s.exit-path (^ neither 1))
+    (set! v.reach 1)
+    (when finish
+      (set! v.reach s.exit-path)
+      (set! s.exit-path 1))
+    (return true))
+
   (fn close-loop
     ((sorts (slice u32))
       (exprs (slice SsaExpr))
       (v (mut-ref VcSet))
       (s (mut-ref Scope))) bool
     (uses (read sorts exprs) (write v s))
-    (bounds (stack 616) (heap 0) (steps 2167427261))
+    (bounds (stack 632) (heap 0) (steps 1942079530))
 
     (when (== s.depth 0) (return false))
     (let top (- s.depth 1))
@@ -614,13 +700,16 @@
       (s (mut-ref Scope))
       (b SsaBlock)) bool
     (uses (read sorts exprs b) (write v s))
-    (bounds (stack 696) (heap 0) (steps 16301890287))
+    (bounds (stack 712) (heap 0) (steps 14712015673))
 
     (when (== b.op SsaOp.Call) (return (contract-call sorts exprs v s b)))
     (when (== b.op SsaOp.Loop) (return (open-cut sorts exprs v s b)))
     (when (!= b.writes 0) (return false))
     (when (or (== b.op SsaOp.Assign) (== b.op SsaOp.SliceStore))
       (return (change sorts exprs v s b)))
+    (when (== b.op SsaOp.Early) (return (join-exits v s (len sorts) false)))
+    (when (== b.op SsaOp.Finish)
+      (return (and (== s.depth 0) (join-exits v s (len sorts) true))))
     (when (== b.op SsaOp.Branch) (return (open-cut sorts exprs v s b)))
     (when (== b.op SsaOp.Else) (return (alternate v s (len sorts))))
     (when (== b.op SsaOp.Merge) (return (merge-cut sorts v s)))
@@ -652,14 +741,18 @@
       (blocks (slice SsaBlock))
       (pre u32)
       (post u32)
-      (v (mut-ref VcSet))) bool
-    (uses (read sorts exprs blocks) (write v))
-    (bounds (stack 25224) (heap 0) (steps 8902422446926))
+      (v (mut-ref VcSet))
+      (final (mut-slice u32))) bool
+    (uses (read sorts exprs blocks) (write v final))
+    (bounds (stack 25528) (heap 0) (steps 8527673454798))
 
     (let roots (len sorts))
     (let n (len blocks))
     (when (or (> roots 64) (> (len exprs) 512) (== n 0) (> n 512)) (return false))
+    (when (< (len final) roots) (return false))
     (let (mut scope) (type Scope))
+    (set! scope.exit-path 1)
+    (let (mut prefix) (type bool true))
     (reset-query (mut-ref v.query))
     (for slot 0 1024
       (invariant (<= slot 1024))
@@ -689,9 +782,21 @@
       (let b (at blocks site))
       (when (== b.op SsaOp.Return)
         (when (or (!= (+ site 1) n) (!= scope.depth 0) (!= b.writes 0)) (return false))
+        (when (!= scope.exit-path 1) (return false))
+        (for i 0 roots
+          (invariant (<= i roots))
+          (set! (at final i) (at scope.roots i)))
+
         (let conclusion (expression sorts exprs v (mut-ref scope) post false))
         (return (goal v SsaCheck.Exit conclusion)))
-      (when (not (statement sorts exprs v (mut-ref scope) b)) (return false)))
+      (if (== b.op SsaOp.Require)
+        (body
+          (when (not prefix) (return false))
+          (let req (expression sorts exprs v (mut-ref scope) b.x false))
+          (when (not (restrict-path v req)) (return false)))
+        (body
+          (when (!= b.op SsaOp.Assert) (set! prefix false))
+          (when (not (statement sorts exprs v (mut-ref scope) b)) (return false)))))
 
     (return false))
 
@@ -703,6 +808,39 @@
     (let (mut v) (type VcSet))
     (return v))
 
+  (fn ssa-clear ((v (mut-ref VcSet))) unit
+    (uses (write v))
+    (bounds (stack 24) (heap 0) (steps 10))
+    (spec
+      (ensures (== v.count 0) (not v.sealed)))
+
+    (set! v.site 0)
+    (set! v.count 0)
+    (set! v.sealed false))
+
+  (fn ssa-build-state
+    ((sorts (slice u32))
+      (exprs (slice SsaExpr))
+      (blocks (slice SsaBlock))
+      (pre u32)
+      (post u32)
+      (v (mut-ref VcSet))
+      (final (mut-slice u32))) SsaInfo
+    (uses (read sorts exprs blocks) (write v final))
+    (bounds (stack 25648) (heap 0) (steps 8527673454843))
+    (spec
+      (ensures
+        (== result.ok v.sealed)
+        (== result.count v.count)
+        (implies result.ok (> result.count 0))))
+
+    (ssa-clear v)
+    (when (not (generate sorts exprs blocks pre post v final))
+      (set! v.count 0)
+      (return (SsaInfo false v.site 0 0 0)))
+    (set! v.sealed true)
+    (return (SsaInfo true v.site v.count v.query.n v.query.na)))
+
   (fn ssa-build
     ((sorts (slice u32))
       (exprs (slice SsaExpr))
@@ -711,21 +849,15 @@
       (post u32)
       (v (mut-ref VcSet))) SsaInfo
     (uses (read sorts exprs blocks) (write v))
-    (bounds (stack 25336) (heap 0) (steps 8902422446966))
+    (bounds (stack 26024) (heap 0) (steps 8527673454858))
     (spec
       (ensures
         (== result.ok v.sealed)
         (== result.count v.count)
         (implies result.ok (> result.count 0))))
 
-    (set! v.site 0)
-    (set! v.count 0)
-    (set! v.sealed false)
-    (when (not (generate sorts exprs blocks pre post v))
-      (set! v.count 0)
-      (return (SsaInfo false v.site 0 0 0)))
-    (set! v.sealed true)
-    (return (SsaInfo true v.site v.count v.query.n v.query.na)))
+    (let (mut final) (type (array u32 64)))
+    (return (ssa-build-state sorts exprs blocks pre post v final)))
 
   (fn ssa-goal ((v (ref VcSet)) (index u32)) SsaGoal
     (uses (read v))

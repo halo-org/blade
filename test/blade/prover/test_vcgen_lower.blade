@@ -1,0 +1,401 @@
+(module LowerTests
+  (export main)
+  (import Lex Parse GhostCheck VcgenLower VcgenSsa SmtCore ProofKernel)
+
+  (fn replay ((q (ref SmtInput)) (words (slice u32))) bool
+    (uses (read q words))
+    (bounds (stack 18808) (heap 0) (steps 7974046663214))
+
+    (let vc (smt-context q))
+    (let (mut scratch) (type (array u64 1536)))
+    (return (check-proof (ref vc) words scratch)))
+
+  (fn status ((v (ref VcSet)) (index u32)) SmtStatus
+    (uses (read v))
+    (bounds (stack 553080) (heap 0) (steps 89968267698266600))
+
+    (let (mut input) (type SmtInput))
+    (let q (mut-ref input))
+    (let generated (ssa-query v index q))
+    (assert generated)
+    (let fuel (smt-fuel))
+    (let ok (smt-prepare q (ref fuel)))
+    (assert ok)
+    (let (mut out) (type (array u32 16384)))
+    (let report (smt-solve q (ref fuel) out))
+    (if (== report.status SmtStatus.Unsat)
+      (body
+        (assert (> report.words 16))
+        (let accepted (replay q (window out 0 report.words)))
+        (assert accepted))
+      (body
+        (assert
+          (or
+            (== report.status SmtStatus.Sat)
+            (== report.status SmtStatus.FuelExceeded)))
+        (assert (!= report.hint SmtHint.Replay))
+        (assert (!= report.hint SmtHint.BadContext))
+        (assert (== report.words 0))))
+    (return report.status))
+
+  (fn lower ((src (slice u8)) (v (mut-ref VcSet)) (map (mut-ref LowerMap))) LowerInfo
+    (uses (read src) (write v map))
+    (bounds (stack 155040) (heap 0) (steps 14946352538171603))
+
+    (let (mut tokens) (type (array Token 2048)))
+    (let (mut nodes) (type (array Node 1024)))
+    (let (mut facts) (type (array GhostFact 1024)))
+    (let count (lex src tokens))
+    (assert (and (> count 0) (<= count 2048)))
+    (let n (u64 (parse (window tokens 0 count) nodes)))
+    (assert (and (> n 0) (<= n 1024)))
+    (let checked (ghost-check src (window nodes 0 n) (window facts 0 n)))
+    (assert (== checked.code GhostError.Ok))
+    (let (mut target) (type u32 0))
+    (assert (<= n 1024))
+    (for i 1 n
+      (invariant (<= i n))
+      (when (== (at nodes i kind) Tok.Fn) (set! target (u32 i))))
+
+    (assert (!= target 0))
+    (return (lower-function src (window nodes 0 n) (window facts 0 n) target v map)))
+
+  (fn prepare ((src (slice u8)) (v (mut-ref VcSet)) (map (mut-ref LowerMap))) u64
+    (uses (read src) (write v map))
+    (bounds (stack 155168) (heap 0) (steps 14946352538178251))
+
+    (let info (lower src v map))
+    (assert info.ok)
+    (assert (== info.code LowerError.Ok))
+    (assert (and (> info.count 0) (> info.terms 0)))
+    (let n (u64 info.count))
+    (assert (<= n 112))
+    (for i 0 n
+      (invariant (<= i n))
+      (let g (ssa-goal v (u32 i)))
+      (assert (and (!= g.kind 0) (> (at map.sites g.site) 0)))
+      (when (== (+ i 1) n) (assert (== g.kind SsaCheck.Exit))))
+
+    (return n))
+
+  (fn attempt ((v (ref VcSet)) (index u32)) u32
+    (uses (read v))
+    (bounds (stack 553152) (heap 0) (steps 89968267698266643))
+
+    (let verdict (status v index))
+    (when (== verdict SmtStatus.Unsat) (return 0))
+    (let g (ssa-goal v index))
+    (return g.kind))
+
+  (fn check ((src (slice u8)) (expected u32)) unit
+    (uses (read src))
+    (bounds (stack 621408) (heap 0) (steps 284851155632978287))
+
+    (let (mut v) (type VcSet (ssa-empty)))
+    (let (mut map) (type LowerMap))
+    (let n (u64 (prepare src (mut-ref v) (mut-ref map))))
+    (assert (<= n 3))
+    (let (mut failed) (type u32 0))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (== failed 0) (set! failed (attempt (ref v) (u32 i)))))
+
+    (assert (== failed expected)))
+
+  (fn many ((src (slice u8)) (expected u32)) unit
+    (uses (read src))
+    (bounds (stack 621408) (heap 0) (steps 644724226426044943))
+
+    (let (mut v) (type VcSet (ssa-empty)))
+    (let (mut map) (type LowerMap))
+    (let n (u64 (prepare src (mut-ref v) (mut-ref map))))
+    (assert (<= n 7))
+    (let (mut failed) (type u32 0))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (== failed 0) (set! failed (attempt (ref v) (u32 i)))))
+
+    (assert (== failed expected)))
+
+  (fn complete ((src (slice u8)) (count u64)) unit
+    (uses (read src))
+    (bounds (stack 621408) (heap 0) (steps 1274502100313911573))
+
+    (let (mut v) (type VcSet (ssa-empty)))
+    (let (mut map) (type LowerMap))
+    (let n (u64 (prepare src (mut-ref v) (mut-ref map))))
+    (assert (== n count))
+    (assert (<= n 14))
+    (for i 0 n
+      (invariant (<= i n))
+      (let failed (attempt (ref v) (u32 i)))
+      (assert (== failed 0))))
+
+  (test "Replay a backward copy loop at every valid source index"
+    (complete
+      "(module Compress (export copy-literals) (import) (contract copy-literals (params (src (slice u8)) (dst (mut-slice u8)) (k u64)) (returns unit) (uses (read src) (write dst)) (requires (<= (len src) (len dst)) (< k (len src))) (ensures (== (at dst k) (at src k)))) (fn copy-literals (src dst k) (mut i (len src)) (while (> i 0) (invariant (<= (len src) (len dst)) (<= 0 i) (<= i (len src)) (implies (<= i k) (== (at dst k) (at src k)))) (decreases i) (set! i (- i 1)) (set! (at dst i) (at src i)) (assert (or (not (== i k)) (== (at dst k) (at src k)))) (assert (or (not (< i k)) (== (at dst k) (at src k)))) ) (return unit)))"
+      14))
+
+  (test "Evaluate a store index before a call changes its source"
+    (many
+      "(module T (export f) (import) (contract g (params (x (mut-slice u8))) (returns u8) (uses (write x)) (requires (> (len x) 0)) (ensures (== (at x 0) 1) (== result 7))) (fn g (x) (set! (at x 0) 1) (return 7)) (contract f (params (a (mut-slice u8)) (b (mut-slice u8))) (returns unit) (uses (write a b)) (requires (> (len a) 1) (> (len b) 0) (== (at b 0) 0)) (ensures (== (at a 0) 7))) (fn f (a b) (set! (at a (u64 (at b 0))) (g b)) (return unit)))"
+      0)
+    (many
+      "(module T (export f) (import) (contract g (params (x (mut-slice u8))) (returns u8) (uses (write x)) (requires (> (len x) 0)) (ensures (== (at x 0) 1) (== result 7))) (fn g (x) (set! (at x 0) 1) (return 7)) (contract f (params (a (mut-slice u8)) (b (mut-slice u8))) (returns unit) (uses (write a b)) (requires (> (len a) 1) (> (len b) 0) (== (at b 0) 0)) (ensures (== (at a 1) 7))) (fn f (a b) (set! (at a (u64 (at b 0))) (g b)) (return unit)))"
+      SsaCheck.Exit))
+
+  (test "Merge branch state and preserve early returns"
+    (check
+      "(module Test (export maximum) (import) (contract maximum (params (x u64) (y u64)) (returns u64) (uses) (ensures (>= result x) (>= result y) (or (== result x) (== result y)))) (fn maximum (x y) (if (>= x y) (body (return x)) (body (return y)))))"
+      0)
+    (check
+      "(module Test (export early) (import) (contract early (params (x u64)) (returns u64) (uses) (ensures (== result x))) (fn early (x) (when (== x 1) (return 1)) (return x)))"
+      0)
+    (check
+      "(module Test (export chain) (import) (contract chain (params (x u64)) (returns u64) (uses) (ensures (== result x))) (fn chain (x) (cond (on (== x 1) (body (return 1))) (on (== x 2) (body (return 2))) (body (return x)))))"
+      0)
+    (check
+      "(module Test (export tags) (import) (enum A u32 (Red 0) (Blue 1)) (contract tags (params (v A) (x u64)) (returns u64) (uses) (ensures (== result x))) (fn tags (v x) (match v (case Red x) (case Blue x))))"
+      0))
+
+  (test "Check entry, preservation and strict decrease"
+    (many
+      "(module Test (export count) (import) (contract count (params (n u64)) (returns u64) (uses) (requires (< n 32)) (ensures (== result n))) (fn count (n) (mut x (u64 0)) (for i 0 n (invariant (== x i)) (set! x (+ x 1))) (return x)))"
+      0)
+    (many
+      "(module Soundness (export run) (import) (contract run (params) (returns u64) (uses) (ensures (== result 1))) (fn run () (mut i (u64 0)) (while (< i 1) (invariant (<= i 1)) (decreases (- 1 i)) (set! i (+ i 1))) (return i)))"
+      0)
+    (many
+      "(module Soundness (export run) (import) (contract run (params) (returns u64) (uses) (ensures (<= result 1))) (fn run () (mut i (u64 0)) (while (< i 1) (invariant (== i 1)) (decreases (- 1 i)) (set! i 1)) (return i)))"
+      SsaCheck.Entry)
+    (many
+      "(module Soundness (export run) (import) (contract run (params) (returns u64) (uses) (ensures (== result 1))) (fn run () (mut i (u64 0)) (while (< i 1) (invariant (<= i 0)) (decreases (- 1 i)) (set! i (+ i 1))) (return i)))"
+      SsaCheck.Preserve))
+
+  (test "Check calls before assuming contracts and respect export opacity"
+    (check
+      "(module Soundness (export identity caller) (import) (contract identity (params (x u64)) (returns u64) (uses) (requires (> x 0)) (ensures (== result x))) (fn identity (x) x) (contract caller (params (n u64)) (returns u64) (uses) (requires (> n 0)) (ensures (== result n))) (fn caller (n) (identity n)))"
+      0)
+    (check
+      "(module Soundness (export identity caller) (import) (contract identity (params (x u64)) (returns u64) (uses) (requires (> x 0)) (ensures (== result x))) (fn identity (x) x) (contract caller (params (n u64)) (returns u64) (uses) (ensures (== result n))) (fn caller (n) (identity n)))"
+      SsaCheck.Callee)
+    (check
+      "(module Soundness (export caller) (import) (contract hidden (params) (returns u64) (uses)) (fn hidden () 7) (contract caller (params) (returns u64) (uses) (ensures (== result 7))) (fn caller () (hidden)))"
+      0)
+    (check
+      "(module Soundness (export hidden caller) (import) (contract hidden (params) (returns u64) (uses)) (fn hidden () 7) (contract caller (params) (returns u64) (uses) (ensures (== result 7))) (fn caller () (hidden)))"
+      SsaCheck.Exit)
+    (many
+      "(module Test (export client) (import) (contract inc (params (x u64)) (returns u64) (uses) (requires (< x 12))) (fn inc (x) (let y (+ x 1)) y) (contract client (params (n u64)) (returns u64) (uses) (requires (< n 12)) (ensures (== result (+ n 1)))) (fn client (n) (inc n)))"
+      0))
+
+  (test "Mutable slice frames and old values refer to the right memory version"
+    (check
+      "(module Test (export frame) (import) (contract erase (params (a (mut-slice u8))) (returns unit) (uses (write a)) (requires (> (len a) 0)) (ensures (== (at a 0) 0))) (fn erase (a) (set! (at a 0) 0) (return unit)) (contract frame (params (x (mut-slice u8)) (y (slice u8))) (returns unit) (uses (write x) (read y)) (requires (> (len x) 0)) (ensures (== y (old y)))) (fn frame (x y) (erase x) (return unit)))"
+      0)
+    (check
+      "(module Test (export lose) (import) (contract erase (params (a (mut-slice u8))) (returns unit) (uses (write a)) (requires (> (len a) 0)) (ensures (== (at a 0) 0))) (fn erase (a) (set! (at a 0) 0) (return unit)) (contract lose (params (x (mut-slice u8)) (y (slice u8))) (returns unit) (uses (write x) (read y)) (requires (> (len x) 0)) (ensures (== x (old x)))) (fn lose (x y) (erase x) (return unit)))"
+      SsaCheck.Exit)
+    (many
+      "(module M (export f preserve) (import) (contract preserve (params (x (mut-slice u8))) (returns unit) (uses (write x)) (ensures (== x (old x)))) (fn preserve (x) (return unit)) (contract f (params (y (mut-slice u8))) (returns unit) (uses (write y)) (requires (> (len y) 0)) (ensures (== (at y 0) 1))) (fn f (y) (set! (at y 0) 1) (assert (== (at y 0) 1)) (preserve y) (return unit)))"
+      0)
+    (many
+      "(module Soundness (export clear) (import) (contract clear (params (xs (mut-slice u8))) (returns unit) (uses (write xs)) (requires (> (len xs) 0) (== (at xs 0) 1)) (ensures (== (at xs 0) (old (at xs 0))))) (fn clear (xs) (set! (at xs 0) 0) (return unit)))"
+      SsaCheck.Exit)
+    (check
+      "(module Soundness (export preserve) (import) (contract preserve (params (xs (mut-slice u8))) (returns unit) (uses (write xs)) (requires (> (len xs) 0) (== (at xs 0) 1)) (ensures (== xs (old xs)))) (fn preserve (xs) (return unit)))"
+      0)
+    (many
+      "(module Soundness (export preserve) (import) (contract preserve (params (xs (mut-slice u8))) (returns unit) (uses (write xs)) (requires (> (len xs) 0) (== (at xs 0) 1)) (ensures (== xs (old xs)))) (fn preserve (xs) (set! (at xs 0) 0) (return unit)))"
+      SsaCheck.Exit))
+
+  (test "Compressed byte operations discharge read and write bounds"
+    (many
+      "(module Test (export copy-literals) (import) (contract copy-literals (params (src (slice u8)) (dst (mut-slice u8))) (returns unit) (uses (read src) (write dst)) (requires (> (len src) 0) (> (len dst) 0)) (ensures (== (at dst 0) (at src 0)))) (fn copy-literals (src dst) (set! (at dst 0) (at src 0)) (return unit)))"
+      0)
+    (many
+      "(module Test (export copy-match) (import) (contract copy-match (params (dst (mut-slice u8))) (returns unit) (uses (write dst)) (requires (> (len dst) 1)) (ensures (== (at dst 1) (at (old dst) 0)))) (fn copy-match (dst) (set! (at dst 1) (at dst 0)) (return unit)))"
+      0)
+    (check
+      "(module Test (export equal-prefix) (import) (contract equal-prefix (params (x (slice u8)) (y (slice u8))) (returns bool) (uses (read x y)) (requires (> (len x) 0) (> (len y) 0)) (ensures (== result (== (at x 0) (at y 0))))) (fn equal-prefix (x y) (== (at x 0) (at y 0))))"
+      0)
+    (check
+      "(module Test (export indexed) (import) (contract indexed (params (a (slice u8))) (returns u8) (uses (read a)) (ensures (== result (at a 0)))) (fn indexed (a) (at a 0)))"
+      SsaCheck.Assertion))
+
+  (test "Replay constant-time equality, swapping, order and consensus monotonicity"
+    (check
+      "(module Test (export ct-eq-bytes) (import) (contract ct-eq-bytes (params (x u8) (y u8)) (returns bool) (uses) (ensures (== result (== x y)))) (fn ct-eq-bytes (x y) (== (^ x y) 0)))"
+      0)
+    (complete
+      "(module Test (export swap) (import) (contract swap (params (a (mut-slice u64))) (returns unit) (uses (write a)) (requires (> (len a) 1)) (ensures (== (at a 0) (at (old a) 1)) (== (at a 1) (at (old a) 0)))) (fn swap (a) (let x (at a 0)) (let y (at a 1)) (set! (at a 0) y) (assert (== (at a 0) y)) (set! (at a 1) x) (return unit)))"
+      10)
+    (check
+      "(module Test (export ordered) (import) (contract ordered (params (a (slice u64))) (returns bool) (uses (read a)) (requires (> (len a) 1)) (ensures (== result (<= (at a 0) (at a 1))))) (fn ordered (a) (<= (at a 0) (at a 1))))"
+      0)
+    (check
+      "(module Test (export advance-term) (import) (contract advance-term (params (term u64) (candidate u64)) (returns u64) (uses) (ensures (>= result term))) (fn advance-term (term candidate) (mut now term) (when (> candidate now) (set! now candidate)) (return now)))"
+      0)
+    (check
+      "(module Test (export advance-commit) (import) (contract advance-commit (params (commit u64) (entry u64)) (returns u64) (uses) (requires (>= entry commit)) (ensures (>= result commit))) (fn advance-commit (commit entry) (return entry)))"
+      0))
+
+  (test "Reject false, opaque or potentially wrapping formulas"
+    (check
+      "(module Soundness (export f) (import) (contract f (params (x u64)) (returns u64) (uses) (ensures (== result x))) (fn f (x) x))"
+      0)
+    (check
+      "(module Soundness (export f) (import) (contract f (params (x u64)) (returns u64) (uses) (ensures (!= result x))) (fn f (x) x))"
+      SsaCheck.Exit)
+    (check
+      "(module Test (export opaque) (import) (spec-fn twice (params (x u64)) (returns u64) (+ x x)) (contract opaque (params (n u64)) (returns u64) (uses) (ensures (== (twice n) result))) (fn opaque (n) n))"
+      SsaCheck.Exit)
+    (check
+      "(module Test (export bounded-step) (import) (contract bounded-step (params (n u64)) (returns u64) (uses) (requires (< n 10)) (ensures (== result (+ n 1)))) (fn bounded-step (n) (+ n 1)))"
+      0)
+    (check
+      "(module Test (export bounded) (import) (contract bounded (params (n u64)) (returns u64) (uses) (ensures (== result (+ n 1)))) (fn bounded (n) (+ n 1)))"
+      SsaCheck.Assertion))
+
+  (fn reject ((src (slice u8)) (error LowerError)) unit
+    (uses (read src))
+    (bounds (stack 223360) (heap 0) (steps 29892705076343302))
+
+    (let (mut v) (type VcSet (ssa-empty)))
+    (let (mut map) (type LowerMap))
+    (let valid
+      (lower
+        "(module M (export f) (import) (contract f (params (x u8)) (returns u8) (uses) (ensures (== result x))) (fn f (x) x))"
+        (mut-ref v)
+        (mut-ref map)))
+    (assert (and valid.ok (== valid.count 1) (== map.nargs 1)))
+    (let invalid (lower src (mut-ref v) (mut-ref map)))
+    (assert (and (not invalid.ok) (== invalid.count 0) (== invalid.code error)))
+    (assert (> invalid.node 0))
+    (assert (and (== map.nargs 0) (== map.result 0xffffffff)))
+    (let stale (ssa-goal (ref v) 0))
+    (assert (== stale.kind 0)))
+
+  (test "Reject out-of-frame writes, unsupported terms and unmeasured recursive cycles"
+    (reject
+      "(module M (export f) (import) (contract f (params (x (mut-slice u8))) (returns unit) (uses (read x)) (requires (> (len x) 0))) (fn f (x) (set! (at x 0) 1) (return unit)))"
+      LowerError.Write)
+    (reject
+      "(module M (export f) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) (/ x 2)))"
+      LowerError.Unsupported)
+    (reject
+      "(module M (export f g) (import) (contract f (params) (returns u64) (uses) (ensures (== result 1))) (fn f () (g)) (contract g (params) (returns u64) (uses) (ensures (== result 1))) (fn g () (f)))"
+      LowerError.Recursion))
+
+  (fn narrowing ((src (slice u8))) unit
+    (uses (read src))
+    (bounds (stack 621392) (heap 0) (steps 104914620236444930))
+
+    (let (mut v) (type VcSet (ssa-empty)))
+    (let (mut map) (type LowerMap))
+    (let n (prepare src (mut-ref v) (mut-ref map)))
+    (assert (> n 0))
+    (let failure (attempt (ref v) 0))
+    (assert (== failure SsaCheck.Assertion)))
+
+  (test "Reject unproved narrowing at machine boundaries"
+    (narrowing
+      "(module T (export f) (import) (contract f (params (a (mut-slice u8)) (x u64)) (returns unit) (uses (write a)) (requires (> (len a) 0) (== x 257)) (ensures (!= (at a 0) 1))) (fn f (a x) (set! (at a 0) 257) (return unit)))")
+    (narrowing
+      "(module T (export f) (import) (contract f (params (a (mut-slice u8)) (x u64)) (returns unit) (uses (write a)) (requires (> (len a) 0) (== x 257)) (ensures (!= (at a 0) 1))) (fn f (a x) (set! (at a 0) (u64 257)) (return unit)))")
+    (narrowing
+      "(module T (export f) (import) (contract f (params (a (mut-slice u8)) (x u64)) (returns unit) (uses (write a)) (requires (> (len a) 0) (== x 257)) (ensures (!= (at a 0) 1))) (fn f (a x) (set! (at a 0) x) (return unit)))")
+    (narrowing
+      "(module T (export f) (import) (contract f (params (x u64)) (returns u8) (uses) (requires (== x 257)) (ensures (!= result 1))) (fn f (x) (mut v (u8 0)) (set! v 257) (return v)))")
+    (narrowing
+      "(module T (export f) (import) (contract g (params (y u8)) (returns u8) (uses)) (fn g (y) y) (contract f (params (x u64)) (returns u8) (uses) (requires (== x 257)) (ensures (!= result 1))) (fn f (x) (g 257)))")
+    (narrowing
+      "(module T (export f) (import) (contract f (params (x u64)) (returns u8) (uses) (requires (== x 257)) (ensures (!= result 1))) (fn f (x) 257))")
+    (narrowing
+      "(module T (export f) (import) (contract g (params (x u64)) (returns u8) (uses)) (fn g (x) 257) (contract f (params (x u64)) (returns u8) (uses) (requires (== x 257)) (ensures (!= result 1))) (fn f (x) (g x)))")
+    (narrowing
+      "(module T (export f) (import) (contract f (params (x u8)) (returns bool) (uses) (requires (== x 1)) (ensures result)) (fn f (x) (!= (^ x 257) 0)))")
+    (check
+      "(module T (export f) (import) (contract f (params (x u64)) (returns u8) (uses) (requires (== x 17)) (ensures (== result 17))) (fn f (x) (mut v (u8 0)) (set! v x) (return v)))"
+      0))
+
+  (test "Reject missing machine sorts and unbounded machine quantification"
+    (reject
+      "(module T (export f) (import) (contract f (params (a i8) (b u8)) (returns bool) (uses) (requires (< a 0) (== b 0)) (ensures result)) (fn f (a b) (> b a)))"
+      LowerError.Value)
+    (reject
+      "(module T (export f) (import) (contract f (params (x u64)) (returns u8) (uses) (ensures (!= result 1))) (fn f (x) (mut v (type u8 257)) (return v)))"
+      LowerError.Value)
+    (reject
+      "(module T (export f) (import) (contract f (params) (returns bool) (uses) (requires (forall ((x u8)) (<= x 255))) (ensures result)) (fn f () false))"
+      LowerError.Value))
+
+  (fn child ((q (ref SmtInput)) (id u32) (op u32) (which u32)) u32
+    (uses (read q))
+    (bounds (stack 568) (heap 0) (steps 38))
+
+    (let a (* id 6))
+    (assert (== (at q.terms a) ProofKind.App))
+    (assert (== (at q.terms (+ a 2)) op))
+    (assert (< which (at q.terms (+ a 4))))
+    (return (at q.children (+ (at q.terms (+ a 3)) which))))
+
+  (fn binders () unit
+    (bounds (stack 281136) (heap 0) (steps 14946352538424702))
+
+    (let (mut v) (type VcSet (ssa-empty)))
+    (let (mut map) (type LowerMap))
+    (let n
+      (prepare
+        "(module M (export f) (import) (spec-fn twice (params (i Int)) (returns Int) (+ i i)) (contract f (params (n u64)) (returns u64) (uses) (ensures (forall i 0 n (== (twice i) (+ i i))))) (fn f (n) n))"
+        (mut-ref v)
+        (mut-ref map)))
+    (assert (== n 1))
+    (let (mut q) (type SmtInput))
+    (let ready (ssa-direct (ref v) 0 (mut-ref q)))
+    (assert ready)
+    (let root (>> q.goal 1))
+    (let bound (child (ref q) root ProofOp.Forall 0))
+    (assert (== (at q.terms (* bound 6)) ProofKind.Var))
+    (assert (!= bound (at map.entry 0)))
+    (let nested (child (ref q) root ProofOp.Forall 1))
+    (let body-id (child (ref q) nested ProofOp.Imp 1))
+    (let app (child (ref q) body-id ProofOp.Eq 0))
+    (let arg (child (ref q) app 261 0))
+    (assert (== arg bound)))
+
+  (test "Keep spec applications opaque under a fresh bounded quantifier"
+    (binders))
+
+  (const Linear
+    (slice u8)
+    "(module Test (export linear) (import) (contract linear (params (p0 bool) (p1 bool) (p2 bool) (p3 bool) (p4 bool) (p5 bool) (p6 bool) (p7 bool) (p8 bool) (p9 bool) (p10 bool) (p11 bool) (p12 bool) (p13 bool) (p14 bool) (p15 bool) (p16 bool) (p17 bool) (p18 bool) (p19 bool) (p20 bool) (p21 bool) (p22 bool) (p23 bool) (p24 bool) (p25 bool) (p26 bool) (p27 bool) (p28 bool) (p29 bool) (p30 bool) (p31 bool) (p32 bool) (p33 bool) (p34 bool) (p35 bool) (p36 bool) (p37 bool) (p38 bool) (p39 bool) (p40 bool) (p41 bool) (p42 bool) (p43 bool) (p44 bool) (p45 bool) (p46 bool) (p47 bool) (p48 bool) (p49 bool)) (returns bool) (uses) (requires p0) (ensures result)) (fn linear (p0 p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31 p32 p33 p34 p35 p36 p37 p38 p39 p40 p41 p42 p43 p44 p45 p46 p47 p48 p49) (mut x false) (when p0 (set! x true)) (when p1 (set! x true)) (when p2 (set! x true)) (when p3 (set! x true)) (when p4 (set! x true)) (when p5 (set! x true)) (when p6 (set! x true)) (when p7 (set! x true)) (when p8 (set! x true)) (when p9 (set! x true)) (when p10 (set! x true)) (when p11 (set! x true)) (when p12 (set! x true)) (when p13 (set! x true)) (when p14 (set! x true)) (when p15 (set! x true)) (when p16 (set! x true)) (when p17 (set! x true)) (when p18 (set! x true)) (when p19 (set! x true)) (when p20 (set! x true)) (when p21 (set! x true)) (when p22 (set! x true)) (when p23 (set! x true)) (when p24 (set! x true)) (when p25 (set! x true)) (when p26 (set! x true)) (when p27 (set! x true)) (when p28 (set! x true)) (when p29 (set! x true)) (when p30 (set! x true)) (when p31 (set! x true)) (when p32 (set! x true)) (when p33 (set! x true)) (when p34 (set! x true)) (when p35 (set! x true)) (when p36 (set! x true)) (when p37 (set! x true)) (when p38 (set! x true)) (when p39 (set! x true)) (when p40 (set! x true)) (when p41 (set! x true)) (when p42 (set! x true)) (when p43 (set! x true)) (when p44 (set! x true)) (when p45 (set! x true)) (when p46 (set! x true)) (when p47 (set! x true)) (when p48 (set! x true)) (when p49 (set! x true)) (return x)))")
+
+  (fn diamonds ((prove bool)) unit
+    (bounds (stack 621344) (heap 0) (steps 104914620236439519))
+
+    (let (mut v) (type VcSet (ssa-empty)))
+    (let (mut map) (type LowerMap))
+    (let info (lower Linear (mut-ref v) (mut-ref map)))
+    (assert (and info.ok (== info.count 1)))
+    (assert (and (== info.terms 104) (== info.clauses 151)))
+    (assert (and (== map.nargs 50) (== map.result 103)))
+    (for i 0 50
+      (invariant (<= i 50))
+      (assert (== (at map.entry i) (+ i 1)))
+      (assert (== (at map.entry i) (at map.current i))))
+
+    (when prove
+      (let verdict (status (ref v) 0))
+      (assert (== verdict SmtStatus.Unsat))))
+
+  (test "Fifty independent guards produce a linear checked VC"
+    (diamonds true))
+
+  (fn main () u64
+    (bounds (stack 621368) (heap 0) (steps 104914620236439525))
+    (spec
+      (ensures (== result 0)))
+
+    (diamonds false)
+    (return 0)))
