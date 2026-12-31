@@ -135,21 +135,21 @@
     (set! v.fuel (- v.fuel cost))
     true)
 
-  (fn push ((v (ref CtMachine)) (id u64)) unit
+  (fn push ((v (ref CtMachine)) (id u64) (resume u64)) unit
     (uses (write v))
-    (bounds (stack 120) (steps 69))
+    (bounds (stack 96) (steps 67))
 
-    (when (>= v.depth 256)
-      (set! v.fault CtFault.Depth)
-      (return unit))
-    (when (>= id (len v.nodes))
-      (set! v.fault CtFault.Trap)
-      (return unit))
-    (when (not (charge v 1)) (return unit))
-    (set!
-      (at v.frames v.depth)
-      (CtFrame id CtPhase.Start (+ id 1) v.base v.count v.used 0 CtType.Unknown))
-    (set! v.depth (+ v.depth 1)))
+    (when (!= resume CtPhase.Start) (set! (at v.frames (- v.depth 1) phase) resume))
+    (cond
+      (on (>= v.depth 256) (body (set! v.fault CtFault.Depth)))
+      (on (>= id (len v.nodes)) (body (set! v.fault CtFault.Trap)))
+      (on (== v.fuel 0) (body (set! v.fault CtFault.Fuel)))
+      (body
+        (set! v.fuel (- v.fuel 1))
+        (set!
+          (at v.frames v.depth)
+          (CtFrame id CtPhase.Start (+ id 1) v.base v.count v.used 0 CtType.Unknown))
+        (set! v.depth (+ v.depth 1)))))
 
   (fn finish ((v (ref CtMachine)) (t u64) (x u64)) unit
     (uses (write v))
@@ -326,7 +326,7 @@
 
   (fn local ((v (ref CtMachine)) (frame-index u64) (typed bool)) unit
     (uses (write v))
-    (bounds (stack 232) (steps 50332553))
+    (bounds (stack 232) (steps 50332543))
 
     (let f (ref (at v.frames frame-index)))
     (let (mut init) (type u64 (+ f.id 2)))
@@ -335,9 +335,7 @@
       (set! ty (at v.arguments f.id))
       (set! init (at v.nodes init end)))
     (when (== f.phase CtPhase.Start)
-      (when (< init (at v.nodes f.id end))
-        (set! (at v.frames frame-index phase) CtPhase.AfterFirst)
-        (return (push v init)))
+      (when (< init (at v.nodes f.id end)) (return (push v init CtPhase.AfterFirst)))
       (if (aggregate v ty)
         (body
           (allocate v ty))
@@ -353,8 +351,7 @@
       (return unit))
     (when (>= ty 256) (retain v f.used))
     (let flag (at v.nodes f.id flat))
-    (bind v
-      (+ f.id 1) ty
+    (bind v f.cursor ty
       (or (== flag MutableBinding) (and typed (!= flag ImmutableBinding))))
     (finish v CtType.Unit 0))
 
@@ -371,27 +368,24 @@
 
   (fn element ((v (ref CtMachine)) (frame-index u64) (write bool)) unit
     (uses (write v))
-    (bounds (stack 248) (steps 34670156))
+    (bounds (stack 240) (steps 34670127))
 
     (let f (ref (at v.frames frame-index)))
-    (let base (+ f.id 1))
-    (let index (at v.nodes base end))
+    (let index (at v.nodes f.cursor end))
     (when (== f.phase CtPhase.Start)
       (when write
-        (let slot (binding v base))
+        (let slot (binding v f.cursor))
         (when (or (== slot 1024) (not (at v.locals slot writable)))
           (set! v.fault CtFault.Type)
           (return unit)))
-      (set! (at v.frames frame-index phase) CtPhase.AfterFirst)
-      (return (push v base)))
+      (return (push v f.cursor CtPhase.AfterFirst)))
     (when (== f.phase CtPhase.AfterFirst)
       (when (not (array-type v.ty))
         (set! v.fault CtFault.Type)
         (return unit))
       (set! (at v.frames frame-index ty) v.ty)
       (set! (at v.frames frame-index left) v.value)
-      (set! (at v.frames frame-index phase) CtPhase.AfterSecond)
-      (return (push v index)))
+      (return (push v index CtPhase.AfterSecond)))
     (let item (& f.ty 0xfffff))
     (when (== f.phase CtPhase.AfterSecond)
       (when (and (!= v.ty CtType.Literal) (or (< v.ty CtType.U8) (> v.ty CtType.U64)))
@@ -405,16 +399,15 @@
         (when (not (aggregate v item)) (set! v.used f.used))
         (return (read-cell v pos item)))
       (set! (at v.frames frame-index left) pos)
-      (set! (at v.frames frame-index phase) CtPhase.NextIteration)
       (let rhs (at v.nodes index end))
-      (return (push v rhs)))
+      (return (push v rhs CtPhase.NextIteration)))
     (write-cell v f.left item)
     (set! v.used f.used)
     (finish v CtType.Unit 0))
 
   (fn constructor ((v (ref CtMachine)) (frame-index u64) (variant bool)) unit
     (uses (write v))
-    (bounds (stack 264) (steps 50332802))
+    (bounds (stack 256) (steps 50332791))
 
     (let f (ref (at v.frames frame-index)))
     (let ty (at v.info f.id ty))
@@ -437,20 +430,16 @@
       (when (!= v.fault CtFault.Ok) (return unit))
       (set! v.used (+ f.used (at v.info d ty)))
       (set! (at v.frames frame-index left) (at v.nodes f.left end)))
-    (let arg f.cursor)
-    (when (>= arg (at v.nodes f.id end)) (return (finish v ty f.used)))
-    (set! (at v.frames frame-index phase) CtPhase.AfterFirst)
-    (set! (at v.frames frame-index cursor) (at v.nodes arg end))
-    (push v arg))
+    (when (>= f.cursor (at v.nodes f.id end)) (return (finish v ty f.used)))
+    (push v f.cursor CtPhase.AfterFirst)
+    (set! (at v.frames frame-index cursor) (at v.nodes f.cursor end)))
 
   (fn projection ((v (ref CtMachine)) (frame-index u64) (op u64)) unit
     (uses (write v))
-    (bounds (stack 248) (steps 19924272))
+    (bounds (stack 248) (steps 19924262))
 
     (let f (ref (at v.frames frame-index)))
-    (when (== f.phase CtPhase.Start)
-      (set! (at v.frames frame-index phase) CtPhase.AfterFirst)
-      (return (push v (+ f.id 1))))
+    (when (== f.phase CtPhase.Start) (return (push v f.cursor CtPhase.AfterFirst)))
     (let info (ref (at v.info f.id)))
     (let base v.value)
     (when (not (aggregate v info.ty)) (set! v.used f.used))
@@ -532,30 +521,23 @@
 
   (fn binary ((v (ref CtMachine)) (frame-index u64) (operator u64)) unit
     (uses (write v))
-    (bounds (stack 224) (steps 875))
+    (bounds (stack 216) (steps 846))
 
     (let f (ref (at v.frames frame-index)))
-    (let start (+ f.id 1))
-    (when (== f.phase CtPhase.Start)
-      (set! (at v.frames frame-index phase) CtPhase.AfterFirst)
-      (return (push v start)))
+    (when (== f.phase CtPhase.Start) (return (push v f.cursor CtPhase.AfterFirst)))
     (when (or (== operator Tok.And) (== operator Tok.Or))
       (when (!= v.ty CtType.Bool)
         (set! v.fault CtFault.Type)
         (return unit))
       (when
-        (or
-          (!= f.phase CtPhase.AfterFirst)
-          (and (== operator Tok.And) (== v.value 0))
-          (and (== operator Tok.Or) (!= v.value 0)))
+        (or (!= f.phase CtPhase.AfterFirst) (== (== operator Tok.And) (== v.value 0)))
         (set! v.depth frame-index)
         (return unit)))
     (when (== f.phase CtPhase.AfterFirst)
       (set! (at v.frames frame-index left) v.value)
       (set! (at v.frames frame-index ty) v.ty)
-      (set! (at v.frames frame-index phase) CtPhase.AfterSecond)
-      (let rhs (at v.nodes start end))
-      (return (push v rhs)))
+      (let rhs (at v.nodes f.cursor end))
+      (return (push v rhs CtPhase.AfterSecond)))
     (let a f.left)
     (let b v.value)
     (let (mut ty) (type u64 f.ty))
@@ -594,40 +576,35 @@
 
   (fn block ((v (ref CtMachine)) (frame-index u64)) unit
     (uses (write v))
-    (bounds (stack 168) (steps 197))
+    (bounds (stack 144) (steps 193))
 
     (let f (ref (at v.frames frame-index)))
-    (let child f.cursor)
-    (when (>= child (at v.nodes f.id end))
+    (when (>= f.cursor (at v.nodes f.id end))
       (set! v.count f.count)
-      (when (== child (+ f.id 1))
+      (when (== f.cursor (+ f.id 1))
         (set! v.ty CtType.Unit)
         (set! v.value 0))
       (when (not (aggregate v v.ty)) (set! v.used f.used))
       (set! v.depth frame-index)
       (return unit))
-    (set! (at v.frames frame-index cursor) (at v.nodes child end))
-    (push v child))
+    (push v f.cursor CtPhase.Start)
+    (set! (at v.frames frame-index cursor) (at v.nodes f.cursor end)))
 
   (fn decision ((v (ref CtMachine)) (frame-index u64) (conditional bool)) unit
     (uses (write v))
-    (bounds (stack 184) (steps 358))
+    (bounds (stack 160) (steps 337))
 
     (let f (ref (at v.frames frame-index)))
-    (let test (+ f.id 1))
-    (when (== f.phase CtPhase.Start)
-      (set! (at v.frames frame-index phase) CtPhase.AfterFirst)
-      (return (push v test)))
+    (when (== f.phase CtPhase.Start) (return (push v f.cursor CtPhase.AfterFirst)))
     (when (== f.phase CtPhase.AfterFirst)
       (when (!= v.ty CtType.Bool)
         (set! v.fault CtFault.Type)
         (return unit))
-      (let (mut branch) (type u64 (at v.nodes test end)))
+      (let (mut branch) (type u64 (at v.nodes f.cursor end)))
       (when (== v.value 0)
         (when (not conditional) (return (finish v CtType.Unit 0)))
         (set! branch (at v.nodes branch end)))
-      (set! (at v.frames frame-index phase) CtPhase.AfterSecond)
-      (return (push v branch)))
+      (return (push v branch CtPhase.AfterSecond)))
     (when (and conditional (== v.ty CtType.Literal) (< f.id (len v.info)))
       (let t (at v.info f.id ty))
       (when (and (>= t CtType.U8) (<= t CtType.U64))
@@ -636,23 +613,19 @@
 
   (fn repeat ((v (ref CtMachine)) (frame-index u64)) unit
     (uses (write v))
-    (bounds (stack 240) (steps 623))
+    (bounds (stack 240) (steps 599))
 
     (let f (ref (at v.frames frame-index)))
     (let name (+ f.id 1))
     (let start (+ name 1))
     (let stop (at v.nodes start end))
-    (when (== f.phase CtPhase.Start)
-      (set! (at v.frames frame-index phase) CtPhase.AfterFirst)
-      (return (push v start)))
+    (when (== f.phase CtPhase.Start) (return (push v start CtPhase.AfterFirst)))
     (when (< f.phase CtPhase.NextIteration)
       (when (not (fit v CtType.U64)) (return unit))
       (when (== f.phase CtPhase.AfterFirst)
         (set! (at v.frames frame-index left) v.value)
-        (set! (at v.frames frame-index phase) CtPhase.AfterSecond)
-        (return (push v stop)))
-      (set! (at v.frames frame-index cursor) v.value)
-      (set! (at v.frames frame-index phase) CtPhase.NextIteration))
+        (return (push v stop CtPhase.AfterSecond)))
+      (set! (at v.frames frame-index cursor) v.value))
     (set! v.count f.count)
     (set! v.used f.used)
     (when (not (charge v 1)) (return unit))
@@ -662,15 +635,14 @@
     (bind v name CtType.U64 false)
     (set! (at v.frames frame-index left) (+ f.left 1))
     (let body-id (at v.nodes stop end))
-    (push v body-id))
+    (push v body-id CtPhase.NextIteration))
 
   (fn store ((v (ref CtMachine)) (frame-index u64)) unit
     (uses (write v))
-    (bounds (stack 256) (steps 69273158))
+    (bounds (stack 248) (steps 69273137))
 
     (let f (ref (at v.frames frame-index)))
-    (let id (+ f.id 1))
-    (let slot (binding v id))
+    (let slot (binding v f.cursor))
     (when (== slot 1024)
       (set! v.fault CtFault.Unknown)
       (return unit))
@@ -678,21 +650,19 @@
     (when (not target.writable)
       (set! v.fault CtFault.Type)
       (return unit))
-    (let node (ref (at v.nodes id)))
+    (let node (ref (at v.nodes f.cursor)))
     (let indexed (== node.kind Tok.Field))
     (when (and indexed (== f.phase CtPhase.Start))
-      (set! (at v.frames frame-index phase) CtPhase.AfterFirst)
-      (return (push v (+ id 1))))
+      (return (push v (+ f.cursor 1) CtPhase.AfterFirst)))
     (when (!= f.phase CtPhase.AfterSecond)
       (set! (at v.frames frame-index left) v.value)
-      (set! (at v.frames frame-index phase) CtPhase.AfterSecond)
-      (return (push v node.end)))
+      (return (push v node.end CtPhase.AfterSecond)))
     (let (mut pos) (type u64 target.value))
     (cond
-      (on (or indexed (== (at v.arguments id) CtOperand.Projection))
+      (on (or indexed (== (at v.arguments f.cursor) CtOperand.Projection))
         (body
           (when indexed (set! pos f.left))
-          (let member-info (ref (at v.info id)))
+          (let member-info (ref (at v.info f.cursor)))
           (write-cell v (+ pos member-info.offset) member-info.ty)))
       (on (aggregate v target.ty) (body (write-cell v pos target.ty)))
       (body
@@ -703,16 +673,14 @@
 
   (fn unary ((v (ref CtMachine)) (frame-index u64) (operator u64)) unit
     (uses (write v))
-    (bounds (stack 192) (steps 446))
+    (bounds (stack 168) (steps 433))
 
     (let f (ref (at v.frames frame-index)))
-    (let arg (+ f.id 1))
     (when (== f.phase CtPhase.Start)
-      (when (!= (at v.nodes arg end) (at v.nodes f.id end))
+      (when (!= (at v.nodes f.cursor end) (at v.nodes f.id end))
         (set! v.fault CtFault.Type)
         (return unit))
-      (set! (at v.frames frame-index phase) CtPhase.AfterFirst)
-      (return (push v arg)))
+      (return (push v f.cursor CtPhase.AfterFirst)))
     (let x v.value)
     (let ty v.ty)
     (when (== operator Tok.Return)
@@ -741,7 +709,7 @@
 
   (fn invoke ((v (ref CtMachine)) (frame-index u64) (d u64)) unit
     (uses (write v))
-    (bounds (stack 304) (steps 69234799))
+    (bounds (stack 296) (steps 69234782))
 
     (let f (ref (at v.frames frame-index)))
     (let params-end (at v.nodes (+ d 2) end))
@@ -773,10 +741,9 @@
         (set! v.fault CtFault.Type)
         (return unit))
       (set! (at v.frames frame-index ty) v.used)
-      (let arg f.cursor)
-      (set! (at v.frames frame-index cursor) (at v.nodes arg end))
-      (set! (at v.frames frame-index phase) CtPhase.AfterFirst)
-      (return (push v arg)))
+      (push v f.cursor CtPhase.AfterFirst)
+      (set! (at v.frames frame-index cursor) (at v.nodes f.cursor end))
+      (return unit))
     (when (!= f.left params-end)
       (set! v.fault CtFault.Type)
       (return unit))
@@ -789,9 +756,8 @@
       (set! p (at v.nodes p end)))
 
     (set! v.base f.count)
-    (set! (at v.frames frame-index phase) CtPhase.AfterSecond)
     (let body-id (at v.arguments (+ d 2)))
-    (push v body-id))
+    (push v body-id CtPhase.AfterSecond))
 
   (fn constructor-operator ((op u64) (arg u64)) bool
     (bounds (stack 16) (steps 13))
@@ -839,7 +805,7 @@
 
   (fn step ((v (ref CtMachine))) unit
     (uses (write v))
-    (bounds (stack 376) (steps 328440375))
+    (bounds (stack 368) (steps 328440186))
 
     (let frame-index (- v.depth 1))
     (let id (at v.frames frame-index id))
@@ -911,7 +877,7 @@
 
   (fn ce-eval ((v (ref CtMachine)) (root u64) (ty u64)) bool
     (uses (write v))
-    (bounds (stack 416) (steps 688789700503098))
+    (bounds (stack 408) (steps 688789304141558))
     (spec
       (requires (checked-comptime-input v root ty))
       (ensures
@@ -921,7 +887,7 @@
     (when (or (> v.fuel CtSteps) (> (len v.bytes) (- CtStorage CtStack)))
       (set! v.fault CtFault.Space)
       (return false))
-    (push v root)
+    (push v root CtPhase.Start)
     (for turn 0 2097151
       (invariant (<= turn 2097151))
       (when (or (!= v.fault CtFault.Ok) (== v.depth 0)) (return (complete v ty)))
