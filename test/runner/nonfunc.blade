@@ -778,10 +778,65 @@
     (local-budget s p "effects" 9437196 "(assert (<= current 262144))")
     (return unit))
 
+  (fn inferred-ct ((s (ref Launch)) (p (ref Profile))) unit
+    (uses linux (write s p))
+    (bounds (stack 196608) (heap 67108864) (steps 1152921504606846976))
+
+    (infer s "test/effects/ct.blade")
+    (emit s p "--nonfunc @/auto" "@/ct-effect")
+    (run-cc s p "verify @/ct-effect" 0)
+    (execute s "@/ct-effect" 0)
+    (let source (read-file s "@/auto"))
+    (write-file s "@/ct-branch"
+      (replacement source "(return (^ x 90))"
+        "(when (== x 0) (return 90)) (return (^ x 90))"))
+    (for i 0 2
+      (let bad
+        (select (== i 0) "@/ct-branch" "@/auto test/blade/ct/ct_verify_branch.blade"))
+      (deny s p (args p.flag (args "--nonfunc" bad)) 8)
+      (require s (and (has s.errors "error[E008]") (has s.errors "constant-time")) bad)
+      (set! p.controls (+ p.controls 1)))
+
+    (let private (replacement source "(export main)" "(export)"))
+    (write-file s "@/ct-peer" (replacement private "(fn main " "(fn effect-entry "))
+    (emit s p "--nonfunc --std @/ct-peer test/blade/ct/ct_verify_aead_stream.blade"
+      "@/ct-stream")
+    (run-cc s p "verify @/ct-stream" 0)
+    (execute s "@/ct-stream" 0)
+    (set! p.checks (+ p.checks 6))
+    (return unit))
+
+  (fn contains-ct ((files (slice u8))) bool
+    (uses linux (read files))
+    (bounds (stack 16384) (heap 1073741824) (steps 1152921504606846976))
+
+    (let (mut paths) (Cursor files))
+    (while (> (len paths.data) 0)
+      (decreases (len paths.data))
+      (let file (next-item (ref paths)))
+      (when (has (load file) "(ct)") (return true)))
+
+    (return false))
+
+  (fn frontend-shard ((s (ref Launch)) (p (ref Profile)) (roots (slice u8))) unit
+    (uses linux (write s p) (read roots))
+    (bounds (stack 196608) (heap 2097152) (steps 1152921504606846976))
+
+    (let inputs (args (args "--std" frontend) roots))
+    (let all
+      (args inputs "test/property/property.blade test/blade/nonfunc/frontend.blade"))
+    (emit s p (args "--nonfunc" all) "@/frontend")
+    (execute s "@/frontend" 0)
+    (emit s p all "@/control")
+    (same-file s "@/frontend" "@/control")
+    (set! p.checks (+ p.checks 2))
+    (return unit))
+
   (fn modules ((s (ref Launch)) (p (ref Profile))) u64
     (uses linux (write s p))
     (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
 
+    (inferred-ct s p)
     (write-file s "@/budget-entry"
       "(module Probe (export main) (import) (fn main () u64 (bounds (stack 16) (steps 4)) (spec (ensures (== result 0))) (return 0)))")
     (let parser "compiler/syntax/lex.blade compiler/syntax/parse.blade")
@@ -849,13 +904,18 @@
     (while (> (len group.data) 0)
       (decreases (len group.data))
       (let file (next-item (ref group)))
-      (when (and (starts file "std/") (not (has dependencies (join " " file))))
-        (set! roots (args roots file)))
       (let (mut deps) (type Cursor (Cursor (lookup "test/runner/nonfunc.deps" file))))
       (let (mut entry) (type (slice u8) "entry"))
       (when (> (len deps.data) 0) (set! entry (next-item (ref deps))))
       (let client (join sample-dir (join "/" (join entry ".blade"))))
-      (let inputs (args (args file deps.data) client))
+      (let sources (args file deps.data))
+      (when (and (starts file "std/") (not (has dependencies (join " " file))))
+        (if (contains-ct sources)
+          (body
+            (frontend-shard s p file))
+          (body
+            (set! roots (args roots file)))))
+      (let inputs (args sources client))
       (emit s p (args "--nonfunc" inputs) "@/strict")
       (emit s p inputs "@/control")
       (same-file s "@/strict" "@/control")
@@ -866,14 +926,7 @@
 
     (let shards (source-shards roots 32 32))
     (for i 0 (len shards)
-      (let inputs (args (args "--std" frontend) (at shards i data)))
-      (let all
-        (args inputs "test/property/property.blade test/blade/nonfunc/frontend.blade"))
-      (emit s p (args "--nonfunc" all) "@/frontend")
-      (execute s "@/frontend" 0)
-      (emit s p all "@/control")
-      (same-file s "@/frontend" "@/control")
-      (set! p.checks (+ p.checks 2)))
+      (frontend-shard s p (at shards i data)))
 
     (set! p.checks (+ p.checks count))
     (execute s (args p.raw (args (sample "nested") "-o @/good")) 50)
