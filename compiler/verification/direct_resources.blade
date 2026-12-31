@@ -81,7 +81,8 @@
             (die-layout c d
               (second-index v) "unsupported enum payload alignment" a 8 true
               "payload alignment must be between 1 and 8 bytes"))
-          (when (and (or c.invariants c.strict) (nonzero-word (inv-decl c ty)))
+          (when
+            (and (or c.invariants c.strict c.inferred) (nonzero-word (inv-decl c ty)))
             (proof-error c v 43))
           (set! align (larger a align))
           (set! size (larger (type-width c ty) size)))
@@ -158,7 +159,7 @@
     (when (== status Limit.Heap) (return (reject c key Limit.Heap)))
     (return
       (reject-steps c d key problem
-        "bind '(let n (len ...))' or '(let n (u64 ...))', then check '(assert (<= n N))' with a literal N before '(for i 0 n ...)'")))
+        "bind '(let n (len ...))' or '(let n (u64 ...))', then check '(assert (<= n N))' with a literal N before the loop")))
 
   (fn reject-budget
     ((c (ref Driver)) (acc (ref Account)) (cost u64) (repeat u64) (status u64)) unit
@@ -622,14 +623,15 @@
       (and (kind-is c clause Tok.Decreases) (== (next c a) (third-index a))))
     (let key (next-index a))
     (let rhs (second-index a))
-    (require-rank c key (kind-is c rhs Tok.Integer))
+    (require-rank c key (or (kind-is c rhs Tok.Integer) (kind-is c a Tok.Lt)))
     (require-rank c id (!= (next-index loop-body) (next c loop-body)))
     (let last (last-child c loop-body))
     (require-rank c id (and (kind-is c last Tok.Set) (same c key (next-index last))))
     (let bound (protect-rank c acc.fn-id key last))
-    (let limit (number c rhs))
+    (let limit (ceiling c acc.fn-id rhs Limit.Steps))
     (when (kind-is c a Tok.Lt)
       (rising c rank key rhs)
+      (when (and (== limit MaxCost) (kind-is c rhs Tok.Name)) (set! acc.unguarded rhs))
       (require-rank c key (not (exceeds limit bound)))
       (prove-rank c rank limit (descent c (second-index last) key Tok.Add))
       (return limit))
@@ -688,41 +690,78 @@
     (Close 3)
     (Mmap 9)
     (Munmap 11)
+    (Socket 41)
+    (Connect 42)
     (SendTo 44)
     (RecvFrom 45)
     (Shutdown 48)
+    (Bind 49)
+    (Listen 50)
+    (GetSockName 51)
     (SocketPair 53)
+    (SetSockOpt 54)
+    (Clone 56)
+    (Exit 60)
     (Fcntl 72)
+    (Mkdir 83)
+    (Rmdir 84)
+    (Futex 202)
     (ExitGroup 231)
     (EpollWait 232)
     (EpollCtl 233)
     (OpenAt 257)
+    (NewFStatAt 262)
+    (UnlinkAt 263)
+    (RenameAt 264)
+    (Accept4 288)
     (EpollCreate1 291)
     (Pipe2 293)
     (IoUringEnter 426))
 
+  (fn zero-heap-syscall ((arity u64) (nr u64)) bool
+    (bounds (stack 160) (steps 222))
+
+    (or
+      (and
+        (== arity 1)
+        (or
+          (in-triple nr Sys.Close Sys.ExitGroup Sys.EpollCreate1)
+          (in-pair nr Sys.Exit Sys.Rmdir)))
+      (and
+        (== arity 2)
+        (or
+          (in-triple nr Sys.Munmap Sys.Shutdown Sys.Pipe2)
+          (in-pair nr Sys.Listen Sys.Mkdir)))
+      (and
+        (== arity 3)
+        (or
+          (in-triple nr Sys.Read Sys.Write Sys.Fcntl)
+          (in-triple nr Sys.Socket Sys.Connect Sys.Bind)
+          (in-pair nr Sys.GetSockName Sys.UnlinkAt)))
+      (and
+        (== arity 4)
+        (or
+          (in-triple nr Sys.SocketPair Sys.EpollWait Sys.EpollCtl)
+          (in-triple nr Sys.OpenAt Sys.NewFStatAt Sys.RenameAt)
+          (== nr Sys.Accept4)))
+      (and (== arity 5) (in-pair nr Sys.SetSockOpt Sys.Clone))
+      (and
+        (== arity 6)
+        (or
+          (in-triple nr Sys.SendTo Sys.RecvFrom Sys.IoUringEnter)
+          (== nr Sys.Futex)))))
+
   (fn account-syscall
     ((c (ref Driver)) (acc (ref Account)) (id u64) (end u64) (repeat u64)) unit
     (uses linux (read c) (write acc))
-    (bounds (stack 1440) (steps 1125899906842624))
+    (bounds (stack 1384) (steps 1125899906842624))
 
     (let code (next-index id))
     (when (or (>= code end) (not (kind-is c code Tok.Integer)))
       (reject c id Limit.Heap))
     (let nr (number c code))
     (let arity (- (at (word c id) 7) 48))
-    (when
-      (or
-        (and (== arity 1) (in-triple nr Sys.Close Sys.ExitGroup Sys.EpollCreate1))
-        (and (== arity 2) (in-triple nr Sys.Munmap Sys.Shutdown Sys.Pipe2))
-        (and (== arity 3) (in-triple nr Sys.Read Sys.Write Sys.Fcntl))
-        (and
-          (== arity 4)
-          (or
-            (in-triple nr Sys.SocketPair Sys.EpollWait Sys.EpollCtl)
-            (== nr Sys.OpenAt)))
-        (and (== arity 6) (in-triple nr Sys.SendTo Sys.RecvFrom Sys.IoUringEnter)))
-      (return unit))
+    (when (zero-heap-syscall arity nr) (return unit))
     (when (or (!= arity 6) (!= nr Sys.Mmap) (>= (next-index code) end))
       (reject c id Limit.Heap))
     (let size (next c (next-index code)))
