@@ -1,0 +1,259 @@
+(module TasksParallel
+  (export main)
+  (import Parallel Tasks Timers)
+
+  (fn accumulate ((acc u64) (index u64) (byte u8)) u64
+    (let x (u64 byte))
+    (let pairs (- x (& (>> x 1) 85)))
+    (let quads (+ (& pairs 51) (& (>> pairs 2) 51)))
+    (return (+ acc (& (+ quads (>> quads 4)) 15))))
+
+  (instance count-ranges par-for-ranges u64 accumulate)
+
+  (fn now () u64
+    (uses linux)
+
+    (let (mut time) (type (array u64 2)))
+    (assert (== (clock_gettime 1 time) 0))
+    (return (+ (* (at time 0) 1000000000) (at time 1))))
+
+  (fn report ((label (slice u8)) (ns u64)) unit
+    (uses linux (read label))
+
+    (let (mut out) (type (array u8 21)))
+    (set! (at out 20) 10)
+    (let (mut first) (type u64 20))
+    (for i 0 20
+      (when (> ns 0)
+        (set! first (- first 1))
+        (set! (at out first) (+ 48 (% ns 10)))
+        (set! ns (/ ns 10))))
+
+    (assert (== (write 1 label) (len label)))
+    (assert (== (write 1 (window out first (- 21 first))) (- 21 first)))
+    (return unit))
+
+  (fn measure
+    ((left (mut-slice u8))
+      (right (mut-slice u8))
+      (workers u64)
+      (stacks (mut-slice ParStack))) u64
+    (uses linux (write left right stacks))
+
+    (let start (now))
+    (let a (count-ranges left workers stacks 0))
+    (let b (count-ranges right workers stacks 0))
+    (let elapsed (- (now) start))
+    (assert (== a.ranges workers))
+    (assert (== b.ranges workers))
+    (assert (== (+ a.spawned 1) workers))
+    (assert (== (+ b.spawned 1) workers))
+    (let (mut total) (type u64 0))
+    (for i 0 8
+      (set! total (+ total (+ (at a.values i) (at b.values i)))))
+
+    (assert (== total 4194304))
+    (return elapsed))
+
+  (fn stress ((left (mut-slice u8)) (right (mut-slice u8))) unit
+    (uses linux (write left right))
+
+    (assert (== (+ (len left) (len right)) 1048576))
+    (for i 0 524288
+      (set! (at left i) (u8 i))
+      (set! (at right i) (u8 (+ 19 (* i 37)))))
+
+    (let (mut stacks) (type (array ParStack 7)))
+    (let (mut best) (type (array u64 4)))
+    (for trial 0 20
+      (for j 0 4
+        (let id (& (+ j trial) 3))
+        (let ns (measure left right (<< 1 id) stacks))
+        (assert (> ns 0))
+        (when (or (== trial 0) (< ns (at best id))) (set! (at best id) ns))))
+
+    (when (> (argc) 1)
+      (report "1 MiB popcount 1 worker ns: " (at best 0))
+      (report "1 MiB popcount 2 workers ns: " (at best 1))
+      (report "1 MiB popcount 4 workers ns: " (at best 2))
+      (report "1 MiB popcount 8 workers ns: " (at best 3))
+      (assert (< (at best 2) (at best 0))))
+    (return unit))
+
+  (fn second-half ((left (mut-slice u8))) unit
+    (uses linux (write left))
+
+    (let (mut words) (type (array u64 65536)))
+    (let right (view-as u8 words))
+    (stress left right)
+    (return unit))
+
+  (fn mebibyte () unit
+    (uses linux)
+
+    (let (mut words) (type (array u64 65536)))
+    (let left (view-as u8 words))
+    (second-half left)
+    (return unit))
+
+  (effect Pause
+    (op wait ((ticks u64)) u64))
+
+  (struct Future
+    (pc u64)
+    (live u64))
+
+  (fn candidate ((delay u64)) u64
+    (uses Pause)
+
+    (let first (Pause.wait delay))
+    (let last (Pause.wait 1))
+    (return (+ first last)))
+
+  (fn step ((frame (mut-ref Future)) (reply u64)) u64
+    (uses (write frame))
+
+    (resume frame reply
+      (handle (candidate reply)
+        (with Pause
+          (op wait ((ticks u64)) u64
+            (escape ticks))))))
+
+  (struct Machines
+    (frames (array Future 3))
+    (delays (array u64 3))
+    (began (array u64 3))
+    (failure u64)
+    (stopped u64)
+    (signals u64))
+
+  (fn advance
+    ((m (mut-ref Machines)) (id u64) (now u64) (stop bool) (out (mut-ref TaskPoll)))
+    unit
+    (uses (write m out))
+
+    (let (mut reply) (type u64 (u64 stop)))
+    (when stop
+      (set! m.stopped (| m.stopped (<< 1 id)))
+      (set! m.signals (+ m.signals 1)))
+    (when (== (at m.frames id pc) 0)
+      (when stop (return (task-reply out TaskState.Stopped 0)))
+      (set! (at m.began id) now)
+      (set! reply (at m.delays id)))
+    (let value (step (mut-ref (at m.frames id)) reply))
+    (when (!= (at m.frames id pc) 16) (return (task-reply out TaskState.Pending value)))
+    (when stop
+      (assert (> value 0))
+      (return (task-reply out TaskState.Stopped value)))
+    (assert (== value 0))
+    (let status (select (== m.failure id) TaskState.Failed TaskState.Succeeded))
+    (return (task-reply out status (+ 100 id))))
+
+  (fn run ((s (mut-ref DetScope)) (slots (mut-slice TaskSlot)) (m (mut-ref Machines)))
+    ScopeResult
+    (uses (write s slots m))
+
+    (return
+      (handle (scope-run s slots)
+        (with TaskDriver (state m)
+          (op poll ((id u64) (now u64) (stop bool) (out (mut-ref TaskPoll))) unit
+            (advance m id now stop out))))))
+
+  (struct Expected
+    (status ScopeStatus)
+    (winner u64)
+    (completed u64)
+    (now u64)
+    (stopped u64)
+    (signals u64)
+    (launch-delay u64))
+
+  (fn exercise ((s (mut-ref DetScope)) (failure u64) (expected Expected)) unit
+    (uses (write s) (read expected))
+
+    (let (mut slots) (type (array TaskSlot 3)))
+    (let (mut m) (type Machines))
+    (set! m.failure failure)
+    (set! (at m.delays 0) 5)
+    (set! (at m.delays 1) 2)
+    (set! (at m.delays 2) 9)
+    (let result (run s slots (mut-ref m)))
+    (assert (== result.status expected.status))
+    (assert (== result.winner expected.winner))
+    (assert (== result.completed expected.completed))
+    (assert (== (+ result.cancelled result.completed) 3))
+    (assert (== (scope-now s) expected.now))
+    (assert (== m.stopped expected.stopped))
+    (assert (== m.signals expected.signals))
+    (let (mut bytes) (type (array u8 3)))
+    (let (mut output) (type Channel (chan-init bytes)))
+    (let (mut token) (type CancelToken (cancel-init)))
+    (for i 0 3
+      (let slot (at slots i))
+      (let stopped (!= (& expected.stopped (<< 1 i)) 0))
+      (assert (== slot.cancelled stopped))
+      (assert (== (== slot.state TaskState.Stopped) stopped))
+      (let launch (select (== i 0) (u64 0) expected.launch-delay))
+      (let skipped (or (== expected.now 0) (> launch expected.now)))
+      (assert (== (at m.frames i pc) (select skipped (u64 0) (u64 16))))
+      (assert (== (at m.began i) (select skipped (u64 0) launch)))
+      (assert (== slot.polls (select skipped (u64 1) (u64 3))))
+      (if stopped
+        (body
+          (cancel-trigger (mut-ref token))
+          (assert (== (== slot.value 0) skipped)))
+        (body
+          (assert (== (== slot.state TaskState.Failed) (== i failure)))
+          (assert (== slot.value (+ 100 i)))
+          (assert (chan-try-send (mut-ref output) (u8 slot.value))))))
+
+    (assert (== (cancel-is-set (ref token)) (!= result.cancelled 0)))
+    (chan-close (mut-ref output))
+    (assert (== (chan-len (ref output)) result.completed))
+    (for i 0 3
+      (when (not (at slots i cancelled))
+        (assert (== (chan-try-recv (mut-ref output)) (+ 100 i)))))
+
+    (assert (== (chan-try-recv (mut-ref output)) 256))
+    (return unit))
+
+  (fn structured () unit
+    (let (mut s) (type DetScope (scope-all (clock-init))))
+    (exercise (mut-ref s) 3 (Expected ScopeStatus.Complete 3 3 10 0 0 0))
+    (set! s (scope-all (clock-init)))
+    (exercise (mut-ref s) 1 (Expected ScopeStatus.Failed 1 3 10 0 0 0))
+    (set! s (scope-race (clock-init)))
+    (exercise (mut-ref s) 1 (Expected ScopeStatus.Failed 1 1 3 5 4 0))
+    (let (mut now) (type VirtualClock (clock-init)))
+    (let (mut breaker) (type CircuitBreaker (breaker-init 1 3)))
+    (assert (breaker-allow (mut-ref breaker) (ref now)))
+    (let failure-time (scope-now (ref s)))
+    (assert (== (advance-to (mut-ref now) failure-time) 3))
+    (breaker-record (mut-ref breaker) (ref now) false)
+    (assert (not (breaker-allow (mut-ref breaker) (ref now))))
+    (set! s (scope-race-ok (clock-init)))
+    (exercise (mut-ref s) 1 (Expected ScopeStatus.Won 0 2 6 4 2 0))
+    (let retry-time (scope-now (ref s)))
+    (assert (== (advance-to (mut-ref now) retry-time) 6))
+    (assert (breaker-allow (mut-ref breaker) (ref now)))
+    (assert (== (breaker-state (ref breaker)) BreakerPhase.HalfOpen))
+    (breaker-record (mut-ref breaker) (ref now) true)
+    (assert (== (breaker-state (ref breaker)) BreakerPhase.Closed))
+    (set! s (scope-with-timeout (clock-init) 3))
+    (exercise (mut-ref s) 3 (Expected ScopeStatus.TimedOut 3 0 3 7 5 0))
+    (set! s (scope-with-timeout (clock-init) 0))
+    (exercise (mut-ref s) 3 (Expected ScopeStatus.TimedOut 3 0 0 7 3 0))
+    (set! s (scope-hedge (clock-init) 2))
+    (exercise (mut-ref s) 3 (Expected ScopeStatus.Won 1 1 5 5 3 2))
+    (set! s (scope-hedge (clock-init) 20))
+    (exercise (mut-ref s) 3 (Expected ScopeStatus.Won 0 1 6 6 2 20))
+    (return unit))
+
+  (fn main () u64
+    (uses linux)
+    (spec
+      (ensures (== result 0)))
+
+    (structured)
+    (mebibyte)
+    (return 0)))

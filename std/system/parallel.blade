@@ -1,0 +1,245 @@
+(module Parallel
+  (export ParStack ParResult par-chunk-bounds par-for-ranges par-map-u8)
+  (import)
+
+  (axiom spawn-thread
+    (target linux x86_64 little 64)
+    (nr 56)
+    (args flags sp parent-tid clear-tid tls)
+    (pre
+      (== flags 0x250f00)
+      (page-aligned sp)
+      (exclusive-stack sp 8192)
+      (== clear-tid sp)
+      (== (word32 clear-tid) 1))
+    (post
+      (or
+        (negative-errno rax)
+        (and
+          (parent-tid-and-child-zero-on-new-stack sp)
+          (child-exit-releases-writes-clears-and-wakes clear-tid)))))
+
+  (axiom wait-thread
+    (nr 202)
+    (args address op expected timeout secondary extra)
+    (pre (aligned-word32 address) (== op 0) (== expected 1))
+    (post (or (negative-errno rax) (awoken address))))
+
+  (axiom leave-thread
+    (nr 60)
+    (args status)
+    (terminates-current-thread status)
+    (noreturn))
+
+  (axiom stop-group (nr 231) (args status) (terminates-group status) (noreturn))
+
+  (struct ParStack (open-record)
+    (pages (array u64 2048)))
+
+  (struct ParResult (open-record)
+    (ranges u64)
+    (spawned u64)
+    (values (array u64 8)))
+
+  (fn par-chunk-bounds ((start u64) (n u64) (remaining u64)) u64
+    (bounds (stack 64) (heap 0) (steps 80))
+    (spec
+      (requires (<= start n) (> remaining 0))
+      (ensures
+        (<= start result)
+        (<= result n)
+        (implies (== remaining 1) (== result n))))
+
+    (assert (<= start n))
+    (assert (> remaining 0))
+    (when (== remaining 1) (return n))
+    (when (== start n) (return n))
+    (let span (- n start))
+    (let cut (+ (+ start 1) (/ (- span 1) remaining)))
+    (when (> cut n) (return n))
+    (when (< cut start) (return start))
+    (return cut))
+
+  (struct Job (layout 48 8)
+    (active u32 0)
+    (mapping bool 4)
+    (chunk (mut-slice u8) 8)
+    (start u64 24)
+    (initial u64 32)
+    (value u64 40))
+
+  (struct Bytes (layout 16 8)
+    (data (mut-slice u8) 0))
+
+  (struct Header (layout 16 8)
+    (job (mut-slice Job) 0))
+
+  (fn address ((data (mut-slice u8))) u64
+    (uses (read data))
+    (bounds (stack 96) (heap 0) (steps 32))
+
+    (let box (Bytes data))
+    (let words (view-as u64 (ref-window (ref box))))
+    (assert (== (at words 1) (len data)))
+    (return (at words 0)))
+
+  (fn child-header () Header
+    (bounds (stack 192) (heap 0) (steps 96))
+
+    (let (mut anchor) (type (array u8 8)))
+    (let here (address anchor))
+    (let sp (& (+ here 4095) 0xfffffffffffff000))
+    (let (mut pair) (type (array u64 2)))
+    (set! (at pair 0) sp)
+    (set! (at pair 1) 1)
+    (return (at (view-as Header pair) 0)))
+
+  (fn header ((storage (mut-slice u64))) (mut-slice Job)
+    (uses (write storage))
+    (bounds (stack 208) (heap 0) (steps 80))
+
+    (let bytes (view-as u8 storage))
+    (let base (address bytes))
+    (let top (& (+ base 16336) 0xfffffffffffff000))
+    (let pos (- top base))
+    (assert (>= pos 8192))
+    (assert (<= pos 16336))
+    (return (view-as Job (window bytes pos 48))))
+
+  (fn join ((slot (mut-slice Job))) u64
+    (uses linux (syscall wait-thread) (write slot))
+    (bounds (stack 128) (heap 0) (steps 135188))
+
+    (for retry 0 4096
+      (when (== (at slot 0 active) 0) (return (at slot 0 value)))
+      (let _ (syscall6 202 (ptr (view-as u8 slot)) 0 1 0 0 0)))
+
+    (assert (== (at slot 0 active) 0))
+    (return (at slot 0 value)))
+
+  (fn clear-stack ((words (mut-slice u64))) unit
+    (uses (write words))
+    (bounds (stack 64) (heap 0) (steps 32768))
+
+    (assert (== (len words) 2048))
+    (for i 0 2048
+      (invariant (<= i 2048))
+      (set! (at words i) 0))
+
+    (return unit))
+
+  (fn run-range (generic R (needs op ((acc u64) (i u64) (x u8)) R))
+    ((chunk (mut-slice u8)) (start u64) (initial u64) (mapping bool)) u64
+    (uses (write chunk))
+    (bounds (stack 3072) (heap 0) (steps 17179869184))
+
+    (let (mut value) (type u64 initial))
+    (let n (len chunk))
+    (assert (<= n 1048576))
+    (for j 0 n
+      (invariant (<= j n) (<= j (len chunk)) (<= j 1048576))
+      (set! value (u64 (op value (+ start j) (at chunk j))))
+      (when mapping (set! (at chunk j) (u8 value))))
+
+    (return value))
+
+  (fn dispatch (generic R (needs op ((acc u64) (i u64) (x u8)) R)) ((id u64)) bool
+    (uses linux (syscall leave-thread) (syscall stop-group))
+    (bounds (stack 3584) (heap 0) (steps 17179869696))
+
+    (when (!= id 0) (return (< id 0x80000000)))
+    (let (mut slot) (type Header (child-header)))
+    (let job (mut-ref (at slot.job 0)))
+    (set! job.value (run-range job.chunk job.start job.initial job.mapping))
+    (let _ (syscall1 60 0))
+    (let _ (syscall1 231 255))
+    (return false))
+
+  (fn launch (generic R (needs op ((acc u64) (i u64) (x u8)) R)) ((sp u64)) bool
+    (uses linux (syscall spawn-thread))
+    (bounds (stack 3712) (heap 0) (steps 17179869824))
+
+    (assert (== (& sp 4095) 0))
+    (return (dispatch (syscall5 56 0x250f00 sp 0 sp 0))))
+
+  (fn execute (generic R (needs op ((acc u64) (i u64) (x u8)) R))
+    ((data (mut-slice u8))
+      (workers u64)
+      (stacks (mut-slice ParStack))
+      (initial u64)
+      (mapping bool)) ParResult
+    (uses linux (write data stacks))
+    (bounds (stack 4608) (heap 0) (steps 274890000000))
+
+    (let n (len data))
+    (assert (<= n 1048576))
+    (let (mut result) (type ParResult))
+    (let (mut count) (type u64 workers))
+    (when (> count 8) (set! count 8))
+    (when (> count n) (set! count n))
+    (when (== count 0) (set! count 1))
+    (set! result.ranges count)
+    (let (mut launched) (type u64 0))
+    (when (and (> count 1) (> (len stacks) 0))
+      (let bytes (view-as u8 stacks))
+      (let base (address bytes))
+      (let src (address data))
+      (assert (or (<= (+ base (len bytes)) src) (<= (+ src n) base))))
+    (let (mut first) (type u64 0))
+    (for j 0 8
+      (invariant (<= j 8) (<= first n))
+      (when (< j count)
+        (assert (<= first n))
+        (let last (par-chunk-bounds first n (- count j)))
+        (assert (<= first last))
+        (assert (<= last n))
+        (let chunk (window data first (- last first)))
+        (let (mut active) false)
+        (when (and (< (+ j 1) count) (< j (len stacks)))
+          (let slot (header (at stacks j pages)))
+          (set! (at slot 0) (Job 1 mapping chunk first initial 0))
+          (set! active (launch (address (view-as u8 slot)))))
+        (if active
+          (body
+            (set! launched (| launched (<< 1 j)))
+            (set! result.spawned (+ result.spawned 1)))
+          (body
+            (set! (at result.values j) (run-range chunk first initial mapping))))
+        (set! first last)))
+
+    (assert (== first n))
+    (for j 0 7
+      (when (!= (& launched (<< 1 j)) 0)
+        (set! (at result.values j) (join (header (at stacks j pages)))))
+      (when (and (< (+ j 1) count) (< j (len stacks)))
+        (clear-stack (at stacks j pages))))
+
+    (return result))
+
+  (fn par-for-ranges (generic R (needs op ((acc u64) (i u64) (x u8)) R))
+    ((data (mut-slice u8)) (workers u64) (stacks (mut-slice ParStack)) (initial u64))
+    ParResult
+    (uses linux (write data stacks))
+    (bounds (stack 4864) (heap 0) (steps 274890000016))
+    (spec
+      (ensures
+        (> result.ranges 0)
+        (<= result.ranges 8)
+        (< result.spawned result.ranges)
+        (implies (<= workers 1) (== result.spawned 0))))
+
+    (return (execute data workers stacks initial false)))
+
+  (fn par-map-u8 (generic R (needs op ((acc u64) (i u64) (x u8)) R))
+    ((data (mut-slice u8)) (workers u64) (stacks (mut-slice ParStack)) (initial u64))
+    ParResult
+    (uses linux (write data stacks))
+    (bounds (stack 4864) (heap 0) (steps 274890000016))
+    (spec
+      (ensures
+        (> result.ranges 0)
+        (<= result.ranges 8)
+        (< result.spawned result.ranges)
+        (implies (<= workers 1) (== result.spawned 0))))
+
+    (return (execute data workers stacks initial true))))
