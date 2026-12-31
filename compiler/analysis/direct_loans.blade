@@ -1,6 +1,6 @@
 (module DirectLoans
   (export LoanMode check-loans declared-mode separate-parameters)
-  (import Check Diag DirectContext Kernel Lex Parse Vcgen)
+  (import Check Diag DirectContext Kernel Lex Mir Parse Vcgen)
 
   (enum LoanMode u64
     (None 0)
@@ -313,6 +313,9 @@
       (reject c id "unresolved borrowed field"))
     (when (not (tagged c (- (elem x.ty) 256) Tok.Struct))
       (reject c id "not a record loan"))
+    (when x.exact
+      (set! x.split 0)
+      (set! x.stride 0))
     (let f (project-field c id x.ty key))
     (let ty (resolve-type c (following f)))
     (narrow x (number c (last-child c f)) (type-width c ty))
@@ -339,15 +342,12 @@
 
     (return (or (> start limit) (> count limit))))
 
-  (fn split-range ((known-base bool) (exact bool) (at-index bool) (step u64)) bool
+  (fn split-range ((known-base bool) (step u64)) bool
     (bounds (stack 24) (steps 17))
     (spec
-      (ensures
-        (== result
-          (and known-base (not exact) (not at-index) (> step 0) (<= step 0xffffffff)))))
+      (ensures (== result (and known-base (> step 0) (<= step 0xffffffff)))))
 
-    (return
-      (and known-base (not exact) (not at-index) (> step 0) (<= step 0xffffffff))))
+    (return (and known-base (> step 0) (<= step 0xffffffff))))
 
   (fn indexed ((c (ref Driver)) (x (ref Path)) (id u64)) unit
     (uses (read c) (write x))
@@ -370,8 +370,8 @@
         (body
           (set! x.exact false))))
     (when (or (zero-word step) (not (tagged c index Tok.Integer))) (set! x.exact false))
-    (when (split-range known-base x.exact at-index step)
-      (set! x.split (u32 index))
+    (when (split-range known-base step)
+      (set! x.split (u32 id))
       (set! x.stride (u32 step)))
     (when x.exact
       (let start (number c index))
@@ -716,9 +716,344 @@
         (stable-index c d (following count) cut true)
         (stable-index c d start (second-index count) true))))
 
-  (fn distinct-paths ((c (ref Driver)) (d u64) (x (ref Path)) (y (ref Path))) bool
-    (uses (read c x y))
-    (bounds (stack 352) (steps 70368744177664))
+  (struct RangeOrder
+    (terms (array Inst 31))
+    (fuel u64)
+    (kind (array u64 32))
+    (value (array u64 32))
+    (before (array u64 32))
+    (unequal (array u64 32))
+    (count u64)
+    (fn-id u64))
+
+  (const Literal u64 1)
+
+  (const Symbol u64 2)
+
+  (const Sum u64 3)
+
+  (const Difference u64 4)
+
+  (fn edge ((g (ref RangeOrder)) (a u64) (b u64) (strict bool)) unit
+    (uses (write g))
+    (bounds (stack 56) (steps 512))
+
+    (when (or (zero-word a) (zero-word b)) (return unit))
+    (let bit (<< (u64 1) b))
+    (let (mut row) (| (at g.before a) bit))
+    (when strict (set! row (| row (<< bit 32))))
+    (set! (at g.before a) row))
+
+  (fn endpoint ((g (ref RangeOrder)) (tag u64) (value u64) (ty u8)) u64
+    (uses (write g))
+    (bounds (stack 184) (steps 65536))
+
+    (let n (u64 g.count))
+    (assert (<= n 29))
+    (for j 0 n
+      (invariant (<= j n))
+      (let i (+ j 1))
+      (when (and (== (at g.kind i) tag) (== (at g.value i) value)) (return i)))
+
+    (when (== n 29) (return 0))
+    (let id (+ n 1))
+    (set! g.count id)
+    (set! (at g.terms id) (Inst Opcode.Parameter ty 0 0 0))
+    (set! (at g.kind id) tag)
+    (set! (at g.value id) value)
+    (edge g id id false)
+    (when (== tag Literal)
+      (for j 0 n
+        (invariant (<= j n))
+        (let i (+ j 1))
+        (when (== (at g.kind i) Literal)
+          (if (< value (at g.value i))
+            (body
+              (edge g id i true))
+            (body
+              (edge g i id true))))))
+    (return id))
+
+  (fn sum-endpoint ((g (ref RangeOrder)) (a u64) (b u64)) u64
+    (uses (write g))
+    (bounds (stack 232) (steps 131072))
+
+    (when (or (!= (at g.terms a ty) ValueType.U64) (!= (at g.terms b ty) ValueType.U64))
+      (return 0))
+    (when (and (== (at g.kind a) Literal) (zero-word (at g.value a))) (return b))
+    (when (and (== (at g.kind b) Literal) (zero-word (at g.value b))) (return a))
+    (when (and (== (at g.kind b) Difference) (== (u32 (at g.value b)) a))
+      (return (>> (at g.value b) 32)))
+    (when (and (== (at g.kind a) Difference) (== (u32 (at g.value a)) b))
+      (return (>> (at g.value a) 32)))
+    (when (< a b) (return (endpoint g Sum (| (<< a 32) b) ValueType.U64)))
+    (return (endpoint g Sum (| (<< b 32) a) ValueType.U64)))
+
+  (fn range-atom ((c (ref Driver)) (g (ref RangeOrder)) (i u64)) u64
+    (uses (read c) (write g))
+    (bounds (stack 1168) (steps 17592186044416))
+
+    (when (zero-word g.fuel) (return 0))
+    (set! g.fuel (previous-index g.fuel))
+    (when (tagged c i Tok.Integer)
+      (return (endpoint g Literal (number c i) ValueType.U64)))
+    (when (not (value-name c i)) (return 0))
+    (let p (find-parameter c (second-index g.fn-id) i))
+    (when (nonzero-word p)
+      (let ty (primitive-scalar c (following p) ValueType.U64))
+      (when (and (>= ty ValueType.U8) (stable-index c g.fn-id i i false))
+        (return (endpoint g Symbol (at c.symbol i) (u8 ty))))
+      (return 0))
+    (when (stable-index c g.fn-id i i true)
+      (return (endpoint g Symbol (at c.symbol i) ValueType.U64)))
+    (return 0))
+
+  (fn range-term ((c (ref Driver)) (g (ref RangeOrder)) (i u64)) u64
+    (uses (read c) (write g))
+    (bounds (stack 1552) (steps 35184372088832))
+
+    (when (not (in-pair (kind c i) Tok.Add Tok.Sub)) (return (range-atom c g i)))
+    (let end (next c i))
+    (let span (u64 (- end i)))
+    (when (> span 31) (return 0))
+    (assert (<= span 31))
+    (let (mut operands) (type (array u64 32)))
+    (let (mut depth) (type u64))
+    (for offset 0 span
+      (invariant (<= offset span))
+      (let j (- (previous-index end) offset))
+      (let k (kind c j))
+      (let (mut value) (type u64))
+      (if (in-pair k Tok.Add Tok.Sub)
+        (body
+          (when (or (< depth 2) (>= (following j) (next c j))) (return 0))
+          (let rhs (next c (following j)))
+          (when (or (>= rhs (next c j)) (!= (next c rhs) (next c j))) (return 0))
+          (set! depth (- depth 2))
+          (let a (at operands (following depth)))
+          (let b (at operands depth))
+          (if (== k Tok.Add)
+            (body
+              (set! value (sum-endpoint g a b)))
+            (body
+              (set! value (endpoint g Difference (| (<< a 32) b) ValueType.U64)))))
+        (body
+          (set! value (range-atom c g j))))
+      (when (!= (at g.terms value ty) ValueType.U64) (return 0))
+      (set! (at operands depth) value)
+      (set! depth (following depth)))
+
+    (when (!= depth 1) (return 0))
+    (return (at operands 0)))
+
+  (fn range-edge ((c (ref Driver)) (g (ref RangeOrder)) (i u64) (positive bool)) unit
+    (uses (read c) (write g))
+    (bounds (stack 1672) (steps 70368744177664))
+
+    (let k (kind c i))
+    (when
+      (not (or (in-triple k Tok.Eq Tok.Ne Tok.Le) (in-triple k Tok.Ge Tok.Lt Tok.Gt)))
+      (return unit))
+    (let lhs (following i))
+    (when (>= lhs (next c i)) (return unit))
+    (let rhs (next c lhs))
+    (when (or (>= rhs (next c i)) (!= (next c rhs) (next c i))) (return unit))
+    (let a (range-term c g lhs))
+    (let b (range-term c g rhs))
+    (when
+      (or (zero-word a) (zero-word b) (== a b) (!= (at g.terms a ty) (at g.terms b ty)))
+      (return unit))
+    (when (in-pair k Tok.Eq Tok.Ne)
+      (if (== positive (== k Tok.Eq))
+        (body
+          (edge g a b false)
+          (edge g b a false))
+        (body
+          (set! (at g.unequal a) (| (at g.unequal a) (<< (u64 1) b)))
+          (set! (at g.unequal b) (| (at g.unequal b) (<< (u64 1) a)))))
+      (return unit))
+    (set! (at g.terms 30) (Inst (opcode (u32 k)) ValueType.Bool 0 (u32 a) (u32 b)))
+    (let bound (difference-edge g.terms 30 (not positive)))
+    (when (nonzero-word bound)
+      (edge g
+        (& (>> bound 36) 31)
+        (>> bound 43)
+        (== (& bound 0xfffffffff) 0x1ffffffff))))
+
+  (fn range-guard ((c (ref Driver)) (g (ref RangeOrder)) (i u64) (positive bool)) unit
+    (uses (read c) (write g))
+    (bounds (stack 1752) (steps 140737488355328))
+
+    (let end (u64 (next c i)))
+    (assert (<= end 1048576))
+    (for j i end
+      (invariant (<= j end))
+      (when (== j i)
+        (let k (kind c i))
+        (if
+          (or
+            (and positive (in-pair k Tok.And Tok.Requires))
+            (and (not positive) (== k Tok.Or)))
+          (body
+            (set! i (following i)))
+          (body
+            (if (and (== k Tok.Not) (< (following i) (next c i)))
+              (body
+                (range-edge c g (following i) (not positive)))
+              (body
+                (range-edge c g i positive)))
+            (set! i (next c i)))))))
+
+  (fn dominating-guards ((c (ref Driver)) (g (ref RangeOrder)) (site u64)) unit
+    (uses (read c) (write g))
+    (bounds (stack 1880) (steps 281474976710656))
+
+    (let spec-id (slot c g.fn-id Tok.Spec))
+    (when (and (nonzero-word spec-id) (tagged c (following spec-id) Tok.Requires))
+      (range-guard c g (following spec-id) true))
+    (let (mut i) (u64 (last-child c g.fn-id)))
+    (let (mut parent) (u64 Tok.Fn))
+    (assert (<= site 1048576))
+    (for j i site
+      (invariant (<= j site))
+      (when (== j i)
+        (let k (kind c j))
+        (let encloses (> (next c j) site))
+        (when (in-pair k Tok.When Tok.If)
+          (let guard (following j))
+          (let yes (next c guard))
+          (when (and encloses (<= yes site))
+            (range-guard c g guard (or (== k Tok.When) (< site (next c yes)))))
+          (when
+            (and
+              (not encloses)
+              (== k Tok.When)
+              (in-triple parent Tok.Fn Tok.Body Tok.When)
+              (< yes (next c j))
+              (tagged c yes Tok.Return))
+            (range-guard c g guard false)))
+        (set! i (next c j))
+        (when encloses
+          (set! parent k)
+          (set! i (following j))))))
+
+  (fn window-end ((c (ref Driver)) (g (ref RangeOrder)) (split u64) (lo u64)) u64
+    (uses (read c) (write g))
+    (bounds (stack 1616) (steps 70368744177664))
+
+    (let (mut count) (type u64))
+    (let element (element-access (kind c split)))
+    (if element
+      (body
+        (set! count (endpoint g Literal 1 ValueType.U64)))
+      (body
+        (set! count (range-term c g (next c (next c (following split)))))))
+    (let hi (sum-endpoint g lo count))
+    (edge g lo hi element)
+    (edge g count hi false)
+    (return hi))
+
+  (fn checked-windows ((c (ref Driver)) (s (ref Loans)) (g (ref RangeOrder)) (site u64))
+    unit
+    (uses (read c s) (write g))
+    (bounds (stack 1760) (steps 140737488355328))
+
+    (let total (u64 s.count))
+    (assert (<= total 256))
+    (for i 0 total
+      (invariant (<= i total))
+      (let b (ref (at s.items i)))
+      (let split b.path.split)
+      (when (and b.borrowed (active-binding site b.start b.stop) (nonzero-word split))
+        (let lo (range-term c g (next c (following split))))
+        (let _ (window-end c g split lo))))
+
+    (when (not (in-pair (kind c site) Tok.Head Tok.Call)) (return unit))
+    (let end (u64 (next c site)))
+    (let (mut i) (following site))
+    (assert (<= end 1048576))
+    (for j i end
+      (invariant (<= j end))
+      (when (== j i)
+        (when (and (tagged c i Tok.Head) (component c i) (< (following i) (next c i)))
+          (let start (next c (following i)))
+          (when (and (< start (next c i)) (< (next c start) (next c i)))
+            (let lo (range-term c g start))
+            (let _ (window-end c g i lo))))
+        (set! i (next c i)))))
+
+  (fn close-order ((g (ref RangeOrder))) unit
+    (uses (write g))
+    (bounds (stack 112) (steps 1048576))
+
+    (let stop (u64 (+ 1 g.count)))
+    (assert (<= stop 32))
+    (for pivot 1 stop
+      (invariant (>= pivot 1) (<= pivot stop))
+      (let bit (<< (u64 1) pivot))
+      (let next-row (at g.before pivot))
+      (for i 1 stop
+        (invariant (>= i 1) (<= i stop) (< pivot stop))
+        (let row (at g.before i))
+        (when (nonzero-word (& row bit))
+          (let (mut reach) (| row next-row))
+          (when (nonzero-word (& row (<< bit 32)))
+            (set! reach (| reach (<< next-row 32))))
+          (set! (at g.before i) reach)))))
+
+  (fn reaches ((g (ref RangeOrder)) (a u64) (b u64) (strict bool)) bool
+    (uses (read g))
+    (bounds (stack 56) (steps 512))
+
+    (when (or (zero-word a) (zero-word b)) (return false))
+    (let bit (<< (u64 1) b))
+    (let row (at g.before a))
+    (return
+      (and
+        (nonzero-word (& row bit))
+        (or
+          (not strict)
+          (nonzero-word (& row (<< bit 32)))
+          (nonzero-word (& (at g.unequal a) bit))))))
+
+  (fn ordered-ranges ((c (ref Driver)) (s (ref Loans)) (site u64) (x u64) (y u64)) bool
+    (uses (read c s))
+    (bounds (stack 3400) (steps 562949953421312))
+
+    (let (mut facts) (type RangeOrder))
+    (let g (ref facts))
+    (set! g.fn-id s.fn-id)
+    (set! g.fuel 128)
+    (let a (range-term c g (next c (following x))))
+    (let b (range-term c g (next c (following y))))
+    (when (or (zero-word a) (zero-word b)) (return false))
+    (let left (element-access (kind c x)))
+    (let right (element-access (kind c y)))
+    (let end-a (window-end c g x a))
+    (let end-b (window-end c g y b))
+    (dominating-guards c g site)
+    (checked-windows c s g site)
+    (close-order g)
+    (return
+      (or
+        (reaches g end-a b false)
+        (reaches g end-b a false)
+        (and left (reaches g a b true))
+        (and right (reaches g b a true))
+        (and left right (nonzero-word (& (at g.unequal a) (<< (u64 1) b)))))))
+
+  (fn range-base ((c (ref Driver)) (x (ref Path))) u64
+    (uses (read c x))
+    (bounds (stack 1152) (steps 35184372088832))
+
+    (when (not x.exact) (return x.bytes.lo))
+    (let start (next c (following x.split)))
+    (return (- x.bytes.lo (* (number c start) (u64 x.stride)))))
+
+  (fn distinct-paths
+    ((c (ref Driver)) (s (ref Loans)) (site u64) (x (ref Path)) (y (ref Path))) bool
+    (uses (read c s x y))
+    (bounds (stack 3464) (steps 1125899906842624))
 
     (when (or x.payload y.payload)
       (let (mut metadata) x.ty)
@@ -738,9 +1073,20 @@
           (== x.bytes.root y.bytes.root)
           (!= x.bytes.storage Storage.Unknown)
           (== x.bytes.storage y.bytes.storage)
-          (== x.bytes.lo y.bytes.lo)
           (== x.stride y.stride)
-          (or (ends-at c d x.split y.split) (ends-at c d y.split x.split))))))
+          (== (range-base c x) (range-base c y))
+          (or
+            (and
+              (not (element-access (kind c x.split)))
+              (ends-at c s.fn-id
+                (next c (following x.split))
+                (next c (following y.split))))
+            (and
+              (not (element-access (kind c y.split)))
+              (ends-at c s.fn-id
+                (next c (following y.split))
+                (next c (following x.split))))
+            (ordered-ranges c s site x.split y.split))))))
 
   (fn show-region ((c (ref Driver)) (x (ref Path))) unit
     (uses linux (read c x))
@@ -749,7 +1095,9 @@
     (diag-write (word c x.bytes.root))
     (when x.payload (return (diag-write " (slice field payload)")))
     (when (not x.exact)
-      (let start x.split)
+      (let (mut start) (type u64))
+      (when (and (nonzero-word x.split) (not (element-access (kind c x.split))))
+        (set! start (next c (following x.split))))
       (when (in-pair (kind c start) Tok.Integer Tok.Name)
         (diag-write " within window starting at ")
         (diag-write (word c start))
@@ -796,7 +1144,16 @@
     (show-region c y)
     (diag-write "\n")
     (cond
-      (on (or (nonzero-word x.split) (nonzero-word y.split))
+      (on
+        (or
+          (and
+            (not x.exact)
+            (nonzero-word x.split)
+            (not (element-access (kind c x.split))))
+          (and
+            (not y.exact)
+            (nonzero-word y.split)
+            (not (element-access (kind c y.split)))))
         (body
           (diag-help
             "use the same immutable split point in (window s 0 mid) and (window s mid (- (len s) mid))")))
@@ -811,7 +1168,7 @@
 
   (fn access ((c (ref Driver)) (s (ref Loans)) (id u64) (x Path) (writing bool)) unit
     (uses (read c s x))
-    (bounds (stack 808) (steps 2251799813685248))
+    (bounds (stack 3552) (steps 2251799813685248))
 
     (when (and writing x.copied (or x.payload (not (scalar-code (elem x.ty)))))
       (reject c id "a copied record cannot confer write access to borrowed storage"))
@@ -829,7 +1186,7 @@
           (< id b.stop)
           (or writing b.path.writable)
           (not (ancestor s i x.via))
-          (not (distinct-paths c s.fn-id (ref x) (ref b.path))))
+          (not (distinct-paths c s id (ref x) (ref b.path))))
         (let (mut origin) (following b.name))
         (when (tagged c (previous-index b.name) Tok.Var) (set! origin (next c origin)))
         (conflict c id origin (ref x) (ref b.path) false writing))))
@@ -888,7 +1245,7 @@
 
   (fn binding ((c (ref Driver)) (s (ref Loans)) (i u64)) unit
     (uses (write c s))
-    (bounds (stack 2552) (steps 9007199254740992))
+    (bounds (stack 4240) (steps 9007199254740992))
 
     (let name (following i))
     (let t (+ i 2))
@@ -941,7 +1298,7 @@
 
   (fn memory-argument ((c (ref Driver)) (s (ref Loans)) (arg u64) (write bool)) Path
     (uses (write c) (read s))
-    (bounds (stack 2048) (steps 9007199254740992))
+    (bounds (stack 3736) (steps 9007199254740992))
 
     (let x (path c s arg))
     (when (== x.bytes.storage Storage.Unknown)
@@ -1017,7 +1374,7 @@
 
   (fn arguments ((c (ref Driver)) (s (ref Loans)) (d u64) (first u64) (end u64)) unit
     (uses (write c s))
-    (bounds (stack 2520) (steps 72057594037927936))
+    (bounds (stack 4208) (steps 72057594037927936))
 
     (let ret (u64 (after-second c d)))
     (let (mut i) first)
@@ -1082,7 +1439,7 @@
               (let other (mode c d q))
               (when (and (!= other LoanMode.None) (or write (== other LoanMode.Write)))
                 (let y (path c s j))
-                (when (not (distinct-paths c s.fn-id (ref x) (ref y)))
+                (when (not (distinct-paths c s (previous-index first) (ref x) (ref y)))
                   (conflict c i j (ref x) (ref y) true (== other LoanMode.Write))))
               (set! j (next c j))
               (set! q (next c q)))))
@@ -1173,7 +1530,7 @@
   (fn installs-slice ((c (ref Driver)) (s (ref Loans)) (assignment u64) (x (ref Path)))
     bool
     (uses (write c) (read s x))
-    (bounds (stack 2096) (steps 36028797018963968))
+    (bounds (stack 3784) (steps 36028797018963968))
 
     (let site (following assignment))
     (let source (following site))
@@ -1217,7 +1574,7 @@
 
   (fn visit ((c (ref Driver)) (s (ref Loans)) (i u64)) unit
     (uses (write c s))
-    (bounds (stack 3280) (steps 144115188075855872))
+    (bounds (stack 4968) (steps 144115188075855872))
 
     (let k (kind c i))
     (when (binding-form k)
@@ -1326,7 +1683,7 @@
 
   (fn bind-bytes ((c (ref Driver)) (s (ref Loans)) (id u64)) unit
     (uses (write c s))
-    (bounds (stack 2064) (steps 9007199254740992))
+    (bounds (stack 3752) (steps 9007199254740992))
 
     (let source (+ id 4))
     (let (mut x) (path c s source))
@@ -1374,7 +1731,7 @@
 
   (fn check-body ((c (ref Driver)) (d u64) (s (ref Loans))) unit
     (uses (write c s))
-    (bounds (stack 3568) (steps 288230376151711744))
+    (bounds (stack 5256) (steps 288230376151711744))
 
     (let result-type (u64 (after-second c d)))
     (let boundary (loan-boundary (loan-level c d)))
@@ -1538,7 +1895,7 @@
 
   (fn check-loans ((c (ref Driver))) unit
     (uses (write c))
-    (bounds (stack 30408) (steps 432345564227567616))
+    (bounds (stack 32096) (steps 432345564227567616))
     (spec
       (ensures (valid-borrow-boundaries c.nodes c.decl c.globals)))
 
