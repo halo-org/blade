@@ -1,0 +1,543 @@
+(module Tasks
+  (export CancelToken cancel-init cancel-trigger cancel-is-set Channel chan-init
+    chan-len chan-capacity chan-closed chan-close chan-try-send chan-try-recv chan-drain
+    BreakerPhase CircuitBreaker breaker-init breaker-state breaker-allow breaker-record
+    TaskDriver task-reply TaskState TaskPoll TaskSlot DetScope scope-now scope-run
+    TaskDelay scope-delays ScopeStatus ScopeResult scope-all scope-race scope-race-ok
+    scope-with-timeout scope-hedge)
+  (import Timers ByteRings)
+
+  (struct CancelToken
+    (fired bool))
+
+  (fn cancel-init () CancelToken
+    (bounds (stack 32) (heap 0) (steps 4))
+    (spec
+      (ensures
+        (== result.fired false)
+        (== result (CancelToken false))
+        (== (cancel-is-set result) false)))
+
+    (return (CancelToken false)))
+
+  (fn cancel-trigger ((t (mut-ref CancelToken))) unit
+    (uses (write t))
+    (bounds (stack 24) (heap 0) (steps 6))
+    (spec
+      (ensures (== t.fired true)))
+
+    (set! t.fired true)
+    (return unit))
+
+  (fn cancel-is-set ((t (ref CancelToken))) bool
+    (uses (read t))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (unchanged t) (== result t.fired)))
+
+    (return t.fired))
+
+  (struct Channel
+    (inv
+      (<= self.size (len self.buf))
+      (< self.head (len self.buf))
+      (<= (len self.buf) 65535))
+    (buf (mut-slice u8))
+    (head u64)
+    (size u64)
+    (closed bool))
+
+  (fn chan-init ((buf (mut-slice u8))) Channel
+    (uses (read buf))
+    (bounds (stack 64) (heap 0) (steps 17))
+    (spec
+      (ensures
+        (== result.closed false)
+        (== (chan-len result) 0)
+        (== (chan-capacity result) (len buf))))
+
+    (assert (> (len buf) 0))
+    (assert (<= (len buf) 65535))
+    (return (Channel buf 0 0 false)))
+
+  (fn chan-len ((c (ref Channel))) u64
+    (uses (read c))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (unchanged c) (== result c.size)))
+
+    (return c.size))
+
+  (fn chan-capacity ((c (ref Channel))) u64
+    (uses (read c))
+    (bounds (stack 16) (heap 0) (steps 4))
+    (spec
+      (ensures (unchanged c) (== result (len c.buf))))
+
+    (return (len c.buf)))
+
+  (fn chan-closed ((c (ref Channel))) bool
+    (uses (read c))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (unchanged c) (== result c.closed)))
+
+    (return c.closed))
+
+  (fn chan-close ((c (mut-ref Channel))) unit
+    (uses (write c))
+    (bounds (stack 24) (heap 0) (steps 6))
+    (spec
+      (ensures (== c.closed true)))
+
+    (set! c.closed true)
+    (return unit))
+
+  (fn chan-try-send ((c (mut-ref Channel)) (x u8)) bool
+    (uses (write c))
+    (bounds (stack 32) (heap 0) (steps 35))
+    (spec
+      (ensures
+        (implies result (not (old c.closed)))
+        (implies result (== c.size (+ (old c.size) 1)))
+        (implies result (== (at c.buf (% (+ c.head (old c.size)) (len c.buf))) x))
+        (implies (not result) (unchanged c))))
+
+    (when (or c.closed (== c.size (len c.buf))) (return false))
+    (let tail (% (+ c.head c.size) (len c.buf)))
+    (set! (at c.buf tail) x)
+    (assert (< c.size (len c.buf)))
+    (set! c.size (+ c.size 1))
+    (return true))
+
+  (fn chan-try-recv ((c (mut-ref Channel))) u64
+    (uses (write c))
+    (bounds (stack 56) (heap 0) (steps 52))
+    (spec
+      (ensures
+        (<= result 256)
+        (implies (< result 256) (== result (at (old c.buf) (old c.head))))
+        (implies (== result 256) (unchanged c))))
+
+    (when (== c.size 0) (return 256))
+    (let first (at c.buf c.head))
+    (let (mut next) (type u64 (+ c.head 1)))
+    (when (== next (len c.buf)) (set! next 0))
+    (assert (< next (len c.buf)))
+    (set! c.head next)
+    (let left (- c.size 1))
+    (assert (<= left (len c.buf)))
+    (set! c.size left)
+    (return (u8 first)))
+
+  (fn chan-drain ((c (mut-ref Channel)) (dst (mut-ref ByteRing))) u64
+    (uses (write c dst))
+    (bounds (stack 120) (heap 0) (steps 9371517))
+    (spec
+      (ensures (<= result 65535) (== result (- (old c.size) c.size))))
+
+    (for i 0 65535
+      (invariant (<= i 65535))
+      (when (or (== c.size 0) (== (ring-len dst) (ring-capacity dst))) (return i))
+      (let byte (chan-try-recv c))
+      (assert (< byte 256))
+      (assert (== (ring-push-byte dst (u8 byte)) 1)))
+
+    (return 65535))
+
+  (enum BreakerPhase u8
+    (Closed 0)
+    (Open 1)
+    (HalfOpen 2))
+
+  (struct CircuitBreaker
+    (inv (<= self.failures self.threshold))
+    (phase BreakerPhase)
+    (threshold u64)
+    (cooldown u64)
+    (failures u64)
+    (retry u64))
+
+  (fn breaker-init ((threshold u64) (cooldown u64)) CircuitBreaker
+    (bounds (stack 64) (heap 0) (steps 12))
+    (spec
+      (ensures
+        (== result.phase BreakerPhase.Closed)
+        (== result.failures 0)
+        (== result.threshold (old threshold))
+        (== result.cooldown (old cooldown))))
+
+    (assert (> threshold 0))
+    (return (CircuitBreaker BreakerPhase.Closed threshold cooldown 0 0)))
+
+  (fn breaker-state ((b (ref CircuitBreaker))) BreakerPhase
+    (uses (read b))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (unchanged b) (== result b.phase)))
+
+    (return b.phase))
+
+  (fn begin-probe ((b (mut-ref CircuitBreaker))) unit
+    (uses (write b))
+    (bounds (stack 24) (heap 0) (steps 6))
+    (spec
+      (ensures (== b.phase BreakerPhase.HalfOpen)))
+
+    (set! b.phase BreakerPhase.HalfOpen)
+    (return unit))
+
+  (fn breaker-allow ((b (mut-ref CircuitBreaker)) (clock (ref VirtualClock))) bool
+    (uses (write b) (read clock))
+    (bounds (stack 48) (heap 0) (steps 37))
+    (spec
+      (ensures
+        (unchanged clock)
+        (implies result (!= b.phase BreakerPhase.Open))
+        (implies (== (old b.phase) BreakerPhase.HalfOpen) (not result))))
+
+    (when (== b.phase BreakerPhase.Closed) (return true))
+    (when (== b.phase BreakerPhase.HalfOpen) (return false))
+    (when (< (clock-now clock) b.retry) (return false))
+    (begin-probe b)
+    (return true))
+
+  (fn trip ((b (mut-ref CircuitBreaker)) (until u64)) unit
+    (uses (write b))
+    (bounds (stack 24) (heap 0) (steps 9))
+    (spec
+      (ensures (== b.phase BreakerPhase.Open) (== b.retry (old until))))
+
+    (set! b.phase BreakerPhase.Open)
+    (set! b.retry until)
+    (return unit))
+
+  (fn recover ((b (mut-ref CircuitBreaker))) unit
+    (uses (write b))
+    (bounds (stack 24) (heap 0) (steps 9))
+    (spec
+      (ensures (== b.phase BreakerPhase.Closed) (== b.failures 0)))
+
+    (set! b.phase BreakerPhase.Closed)
+    (set! b.failures 0)
+    (return unit))
+
+  (fn breaker-record ((b (mut-ref CircuitBreaker)) (clock (ref VirtualClock)) (ok bool))
+    unit
+    (uses (write b) (read clock))
+    (bounds (stack 80) (heap 0) (steps 79))
+    (spec
+      (ensures
+        (unchanged clock)
+        (implies (== (old b.phase) BreakerPhase.Open) (unchanged b))
+        (implies
+          (== (old b.phase) BreakerPhase.HalfOpen)
+          (== b.phase (select ok BreakerPhase.Closed BreakerPhase.Open)))))
+
+    (when (== b.phase BreakerPhase.Open) (return unit))
+    (when ok (return (recover b)))
+    (when (< b.failures b.threshold)
+      (let next (+ b.failures 1))
+      (assert (<= next b.threshold))
+      (set! b.failures next))
+    (when (== b.failures b.threshold)
+      (let retry (clock-after clock b.cooldown))
+      (trip b retry))
+    (return unit))
+
+  (enum TaskState u8
+    (Pending 0)
+    (Succeeded 1)
+    (Failed 2)
+    (Stopped 3))
+
+  (struct TaskPoll (open-record)
+    (state TaskState)
+    (value u64))
+
+  (effect TaskDriver
+    (op poll ((id u64) (now u64) (stop bool) (out (mut-ref TaskPoll))) unit
+      (uses (write out))))
+
+  (fn task-reply ((out (mut-ref TaskPoll)) (state TaskState) (value u64)) unit
+    (uses (write out))
+    (bounds (stack 24) (heap 0) (steps 9))
+    (spec
+      (ensures (== out.state (old state)) (== out.value (old value))))
+
+    (set! out.state state)
+    (set! out.value value)
+    (return unit))
+
+  (struct TaskSlot (open-record)
+    (cancelled bool)
+    (state TaskState)
+    (value u64)
+    (polls u64))
+
+  (struct DetScope
+    (clock VirtualClock)
+    (goal Goal)
+    (delay u64))
+
+  (fn scope-now ((s (ref DetScope))) u64
+    (uses (read s))
+    (bounds (stack 40) (heap 0) (steps 8))
+    (spec
+      (ensures (unchanged s)))
+
+    (return (clock-now (ref s.clock))))
+
+  (enum Goal u8
+    (All 0)
+    (First 1)
+    (FirstOk 2)
+    (Deadline 3)
+    (Hedge 4))
+
+  (enum ScopeStatus u8
+    (Complete 0)
+    (Won 1)
+    (Failed 2)
+    (TimedOut 3)
+    (Exhausted 4))
+
+  (struct ScopeResult (open-record)
+    (status ScopeStatus)
+    (winner u64)
+    (completed u64)
+    (cancelled u64))
+
+  (fn enqueue ((q (mut-ref TimerQueue)) (at-time u64) (id u64)) unit
+    (uses (write q))
+    (bounds (stack 232) (heap 0) (steps 929))
+
+    (assert (!= (schedule q at-time id) 0))
+    (return unit))
+
+  (fn start-tasks
+    ((clock (ref VirtualClock))
+      (q (mut-ref TimerQueue))
+      (slots (mut-slice TaskSlot))
+      (goal Goal)
+      (delay u64)) unit
+    (uses (read clock) (write q slots))
+    (bounds (stack 344) (heap 0) (steps 31900))
+
+    (let count (len slots))
+    (assert (<= count 32))
+    (let start (clock-now clock))
+    (let later (clock-after clock delay))
+    (when (== goal Goal.Deadline) (enqueue q later count))
+    (for i 0 count
+      (invariant (<= i count) (<= i 32))
+      (set! (at slots i) (TaskSlot false TaskState.Pending 0 0))
+      (let deferred (and (== goal Goal.Hedge) (!= i 0)))
+      (enqueue q (select deferred later start) i))
+
+    (return unit))
+
+  (fn poll-task ((slot (mut-ref TaskSlot)) (id u64) (now u64)) TaskPoll
+    (uses TaskDriver (write slot))
+    (bounds (stack 8192) (heap 0) (steps 65536))
+
+    (assert (== slot.state TaskState.Pending))
+    (let stop slot.cancelled)
+    (let (mut event) (type TaskPoll))
+    (TaskDriver.poll id now stop (mut-ref event))
+    (set! slot.polls (+ slot.polls 1))
+    (when (!= event.state TaskState.Pending)
+      (assert (== stop (== event.state TaskState.Stopped)))
+      (set! slot.value event.value)
+      (set! slot.state event.state))
+    (return event))
+
+  (fn stop-task ((slot (mut-ref TaskSlot)) (id u64) (now u64)) unit
+    (uses TaskDriver (write slot))
+    (bounds (stack 8448) (heap 0) (steps 4195532))
+
+    (for step 0 64
+      (let event (poll-task slot id now))
+      (when (== event.state TaskState.Stopped) (return unit)))
+
+    (assert (== slot.state TaskState.Stopped))
+    (return unit))
+
+  (fn drain ((slots (mut-slice TaskSlot)) (now u64)) u64
+    (uses TaskDriver)
+    (bounds (stack 8704) (heap 0) (steps 134259239))
+
+    (let count (len slots))
+    (assert (<= count 32))
+    (for i 0 count
+      (invariant (<= i count) (<= i 32))
+      (when (== (at slots i state) TaskState.Pending)
+        (set! (at slots i cancelled) true)))
+
+    (let (mut stopped) (type u64 0))
+    (for i 0 count
+      (invariant (<= i count) (<= i 32))
+      (let slot (mut-ref (at slots i)))
+      (when slot.cancelled
+        (stop-task slot i now)
+        (assert (== slot.state TaskState.Stopped))
+        (set! stopped (+ stopped 1)))
+      (assert (!= slot.state TaskState.Pending)))
+
+    (return stopped))
+
+  (fn finished ((goal Goal) (count u64) (failed u64)) ScopeResult
+    (bounds (stack 72) (heap 0) (steps 26))
+
+    (let all (or (== goal Goal.All) (== goal Goal.Deadline)))
+    (let ok (and all (== failed count)))
+    (return
+      (ScopeResult (select ok ScopeStatus.Complete ScopeStatus.Failed) failed count 0)))
+
+  (fn run-tasks ((s (mut-ref DetScope)) (slots (mut-slice TaskSlot))) ScopeResult
+    (uses TaskDriver (write s slots))
+    (bounds (stack 11264) (heap 0) (steps 138593522))
+
+    (let goal s.goal)
+    (let delay s.delay)
+    (let count (len slots))
+    (assert (<= count 32))
+    (let (mut queue) (type TimerQueue (timer-init)))
+    (start-tasks (ref s.clock) (mut-ref queue) slots goal delay)
+    (let (mut completed) (type u64 0))
+    (let (mut failed) (type u64 count))
+    (for turn 0 2048
+      (invariant (<= turn 2048))
+      (when (== completed count) (return (finished goal count failed)))
+      (let next (next-deadline (ref queue)))
+      (assert next.has)
+      (let now (advance-to (mut-ref s.clock) next.deadline))
+      (let wake (pop-expired (mut-ref queue) now))
+      (assert wake.has)
+      (let id wake.tag)
+      (when (== id count)
+        (assert (== goal Goal.Deadline))
+        (return (ScopeResult ScopeStatus.TimedOut count completed 0)))
+      (let slot (mut-ref (at slots id)))
+      (let event (poll-task slot id now))
+      (if (== event.state TaskState.Pending)
+        (body
+          (when (>= slot.polls 64)
+            (return (ScopeResult ScopeStatus.Exhausted id completed 0)))
+          (let at-time (clock-after (ref s.clock) event.value))
+          (enqueue (mut-ref queue) at-time id))
+        (body
+          (set! completed (+ completed 1))
+          (let ok (== event.state TaskState.Succeeded))
+          (when (and (not ok) (== failed count)) (set! failed id))
+          (when
+            (or
+              (== goal Goal.First)
+              (and ok (or (== goal Goal.FirstOk) (== goal Goal.Hedge))))
+            (return
+              (ScopeResult
+                (select ok ScopeStatus.Won ScopeStatus.Failed) id completed 0))))))
+
+    (assert (== completed count))
+    (return (finished goal count failed)))
+
+  (fn scope-run ((s (mut-ref DetScope)) (slots (mut-slice TaskSlot))) ScopeResult
+    (uses TaskDriver (write s slots))
+    (bounds (stack 11520) (heap 0) (steps 272852811))
+    (spec
+      (ensures
+        (<= result.completed (len slots))
+        (<= result.cancelled (len slots))
+        (<= result.winner (len slots))))
+
+    (let (mut outcome) (type ScopeResult (run-tasks s slots)))
+    (let now (scope-now s))
+    (set! outcome.cancelled (drain slots now))
+    (assert (== (+ outcome.completed outcome.cancelled) (len slots)))
+    (assert (<= outcome.completed (len slots)))
+    (assert (<= outcome.cancelled (len slots)))
+    (assert (<= outcome.winner (len slots)))
+    (return outcome))
+
+  (struct TaskDelay (open-record)
+    (delay u64)
+    (success bool)
+    (value u64))
+
+  (struct Sleepers
+    (jobs (array TaskDelay 32))
+    (started u64))
+
+  (fn scope-delays
+    ((s (mut-ref DetScope)) (slots (mut-slice TaskSlot)) (jobs (slice TaskDelay)))
+    ScopeResult
+    (uses (write s slots) (read jobs))
+    (bounds (stack 12544) (heap 0) (steps 272853399))
+    (spec
+      (ensures
+        (<= result.completed (len slots))
+        (<= result.cancelled (len slots))
+        (<= result.winner (len slots))))
+
+    (assert (== (len slots) (len jobs)))
+    (let (mut sleepers) (type Sleepers))
+    (assert (<= (len jobs) 32))
+    (for i 0 32
+      (when (< i (len jobs)) (set! (at sleepers.jobs i) (at jobs i))))
+
+    (let outcome
+      (handle (scope-run s slots)
+        (with TaskDriver (state sleepers)
+          (op poll ((id u64) (now u64) (stop bool) (out (mut-ref TaskPoll))) unit
+            (when stop (return (task-reply out TaskState.Stopped 0)))
+            (let job (at sleepers.jobs id))
+            (let bit (<< 1 id))
+            (when (== (& sleepers.started bit) 0)
+              (set! sleepers.started (| sleepers.started bit))
+              (return (task-reply out TaskState.Pending job.delay)))
+            (let state (select job.success TaskState.Succeeded TaskState.Failed))
+            (return (task-reply out state job.value))))))
+    (assert (<= outcome.completed (len slots)))
+    (assert (<= outcome.cancelled (len slots)))
+    (assert (<= outcome.winner (len slots)))
+    (return outcome))
+
+  (fn scope-all ((clock VirtualClock)) DetScope
+    (uses (read clock))
+    (bounds (stack 48) (heap 0) (steps 6))
+    (spec
+      (ensures (== result.goal Goal.All) (== result.delay 0)))
+
+    (return (DetScope clock Goal.All 0)))
+
+  (fn scope-race ((clock VirtualClock)) DetScope
+    (uses (read clock))
+    (bounds (stack 48) (heap 0) (steps 6))
+    (spec
+      (ensures (== result.goal Goal.First) (== result.delay 0)))
+
+    (return (DetScope clock Goal.First 0)))
+
+  (fn scope-race-ok ((clock VirtualClock)) DetScope
+    (uses (read clock))
+    (bounds (stack 48) (heap 0) (steps 6))
+    (spec
+      (ensures (== result.goal Goal.FirstOk) (== result.delay 0)))
+
+    (return (DetScope clock Goal.FirstOk 0)))
+
+  (fn scope-with-timeout ((clock VirtualClock) (delay u64)) DetScope
+    (uses (read clock))
+    (bounds (stack 48) (heap 0) (steps 6))
+    (spec
+      (ensures (== result.goal Goal.Deadline) (== result.delay (old delay))))
+
+    (return (DetScope clock Goal.Deadline delay)))
+
+  (fn scope-hedge ((clock VirtualClock) (delay u64)) DetScope
+    (uses (read clock))
+    (bounds (stack 48) (heap 0) (steps 6))
+    (spec
+      (ensures (== result.goal Goal.Hedge) (== result.delay (old delay))))
+
+    (return (DetScope clock Goal.Hedge delay))))
