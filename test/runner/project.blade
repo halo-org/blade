@@ -1,7 +1,7 @@
 (module Projects
   (export scan-projects main-trust)
-  (import Process NativeTest LibraryCases Fixtures RunnerTree Workspace TestData
-    PropertyCases BootFiles ResourceCases)
+  (import Lex Parse Process NativeTest LibraryCases Fixtures RunnerTree Workspace
+    TestData PropertyCases BootFiles ResourceCases)
 
   (const compiler u64 0)
 
@@ -202,10 +202,10 @@
     (uses linux (read file arg))
     (bounds (stack 32768) (heap 2097152) (steps 36028797018963968))
 
-    (when (or (== kind application) (starts file "test/blade/stdlib/std_host"))
+    (when (or (== kind application) (starts file "test/blade/stdlib/"))
       (let group (lookup "test/runner/project.groups" file))
-      (need (> (len group) 0) file)
-      (return group))
+      (when (== kind application) (need (> (len group) 0) file))
+      (when (> (len group) 0) (return group)))
     (when (same file "test/effects/wire.blade")
       (return (args arg "test/effects/app.blade test/effects/services.blade")))
     (when (same file "test/effects/probe.blade")
@@ -344,6 +344,74 @@
     (let _ (write 1 "\n"))
     (return unit))
 
+  (struct Member
+    (arg (slice u8))
+    (name (slice u8))
+    (imports (slice u8))
+    (component u64))
+
+  (fn connect ((members (mut-slice Member)) (i u64) (file (slice u8)) (arg (slice u8)))
+    unit
+    (uses linux (write members) (read file arg))
+    (bounds (stack 131072) (heap 8388608) (steps 18446744073709551615))
+
+    (let src (source file))
+    (let name (spelling src 1))
+    (let exports (select (== (at src.nodes 2 kind) Tok.Pure) 3 2))
+    (let first (at src.nodes exports end))
+    (need (== (at src.nodes first kind) Tok.Import) file)
+    (let (mut imports) (type (slice u8) ""))
+    (for j (+ first 1) (at src.nodes first end)
+      (set! imports (join imports (join (spelling src j) "\n"))))
+
+    (set! (at members i) (Member arg name imports i))
+    (for j 0 i
+      (let other (at members j))
+      (when
+        (and
+          (!= other.component i)
+          (or (exact-line other.imports name) (exact-line imports other.name)))
+        (for k 0 i
+          (when (== (at members k component) other.component)
+            (set! (at members k component) i)))))
+
+    (return unit))
+
+  (fn audit-group ((s (ref Launch)) (w (ref Sweep)) (group (slice u8)) (check bool))
+    unit
+    (uses linux (write s w) (read group))
+    (bounds (stack 131072) (heap 8388608) (steps 1152921504606846976))
+
+    (when check (execute s (args "build/blade_rel check --std" group) 0))
+    (execute s (args "build/blade_rel audit" group) 0)
+    (let view (join s.output ""))
+    (add-view w view)
+    (execute s (args "build/blade1 audit" group) 0)
+    (return (require s (same s.output view) "audit tiers differ")))
+
+  (fn standard-groups ((s (ref Launch)) (w (ref Sweep)) (members (slice Member))) unit
+    (uses linux (write s w) (read members))
+    (bounds (stack 196608) (heap 536870912) (steps 18446744073709551615))
+
+    (let (mut shard) (type Group))
+    (for i 0 (len members)
+      (when (== i (at members i component))
+        (let (mut part) (type Group))
+        (for j 0 (len members)
+          (when (== i (at members j component))
+            (set! part.data (args part.data (at members j arg)))
+            (set! part.size (+ part.size 1))))
+
+        (need (<= part.size 45) "standard import component too large")
+        (when (> (+ shard.size part.size) 45)
+          (audit-group s w shard.data true)
+          (set! shard.data "")
+          (set! shard.size 0))
+        (set! shard.data (args shard.data part.data))
+        (set! shard.size (+ shard.size part.size))))
+
+    (return (audit-group s w shard.data true)))
+
   (fn scan-projects ((s (ref Launch)) (t (ref Tally))) unit
     (uses linux (write s t))
     (bounds (stack 524288) (heap 4294967296) (steps 18446744073709551615))
@@ -361,6 +429,8 @@
     (let w (ref sweep))
     (set! w.output (mmap 1048576))
     (let (mut groups) (type (array File 5)))
+    (let (mut members) (type (array Member 256)))
+    (let (mut member-count) (type u64 0))
     (let (mut check-batch) (type Group))
     (let (mut core-batch) (type Group))
     (let packed (packed-fixtures s))
@@ -385,7 +455,10 @@
         (let kind
           (select (or (same root controls) (same root packed)) fixture (category file)))
         (round-trip s w file arg kind)
-        (when (< kind application)
+        (when (== kind standard)
+          (connect members member-count file arg)
+          (set! member-count (+ member-count 1)))
+        (when (and (< kind application) (!= kind standard))
           (set! (at groups kind) (File (args (at groups kind name) arg))))
         (when (not (full-only s t w file))
           (batch s (ref core-batch) "build/blade_rel core" arg)
@@ -419,13 +492,11 @@
     (batch s (ref core-batch) "build/blade_rel core" "")
     (need (and (>= w.files 58) (>= w.fixtures 39) (== w.vectors 6)) "source coverage")
     (for i 0 (len groups)
-      (let group (at groups i name))
-      (when (== i standard) (execute s (args "build/blade_rel check" group) 0))
-      (execute s (args "build/blade_rel audit" group) 0)
-      (let view (join s.output ""))
-      (add-view w view)
-      (execute s (args "build/blade1 audit" group) 0)
-      (require s (same s.output view) "audit tiers differ"))
+      (if (== i standard)
+        (body
+          (standard-groups s w (window members 0 member-count)))
+        (body
+          (audit-group s w (at groups i name) false))))
 
     (let count (+ w.files w.fixtures))
     (add-checks t count)
