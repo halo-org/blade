@@ -245,7 +245,7 @@ for slice payloads.
 The [expander](../compiler/syntax/expand.blade) applies these limits to the
 whole compilation, including modules loaded from the catalog.
 
-- At most 64 files and 4,096 indexed macro, struct and enum declarations in
+- At most 128 files and 4,096 indexed macro, struct and enum declarations in
   total. The combined source and each rewritten version must be smaller than
   2,097,152 bytes.
 - At most 262,138 indexed lexer tokens per pass. The 262,144-slot workspace

@@ -908,7 +908,7 @@
 
   (fn require-read-body ((c (ref Driver)) (s (ref Loans)) (d u64)) unit
     (uses (write c s))
-    (bounds (stack 64) (steps 2054))
+    (bounds (stack 128) (steps 3398))
 
     (let (mut level) (at c.pc s.fn-id))
     (when (not (or (== level Boundary) (== level SharedSlices) (== level ReadBody)))
@@ -917,13 +917,10 @@
     (when (and (!= level NoCheck) (!= level LoanCaller) (!= level LoanBody))
       (return unit))
     (let files (u64 c.file-count))
-    (assert (<= files 64))
+    (assert (<= files 128))
     (for i 0 files
       (invariant (<= i files))
-      (when
-        (and
-          (!= (& c.pure-roots (<< (u64 1) i)) 0)
-          (== (at c.module-id d) (at c.files i root)))
+      (when (and (pure-file c i) (== (at c.module-id d) (at c.files i root)))
         (return unit)))
 
     (set! (at c.pc d) (+ Pending s.pending))
@@ -1412,22 +1409,29 @@
 
     (return false))
 
-  (fn needs-check ((c (ref Driver)) (d u64) (boundaries u64)) u64
+  (fn needs-check ((c (ref Driver)) (d u64) (boundaries u64) (upper u64)) u64
     (uses (read c))
-    (bounds (stack 1096) (steps 1125899906842624))
+    (bounds (stack 1112) (steps 1125899906842624))
 
     (let inferred (zero-word (slot c d Tok.Uses)))
     (let result-type (u64 (after-second c d)))
     (let local-windows (or inferred (== result-type (third-index d))))
     (when c.indexed-scopes
       (let index (at c.visibility (owner c d)))
-      (let self (<< (u64 1) index))
-      (set! boundaries (& boundaries (| self (at c.import-masks index))))
+      (let self (module-bit index))
+      (let low (at c.import-masks index))
+      (let (mut high) (type u64 0))
+      (when (> c.file-count 64) (set! high (at c.import-masks (+ c.file-count index))))
+      (set! boundaries
+        (|
+          (& boundaries (| low (module-word index self 0)))
+          (& upper (| high (module-word index 0 self)))))
       (when
         (and
           (not local-windows)
           (zero-word boundaries)
-          (zero-word (& c.exclusive-modules self)))
+          (zero-word
+            (& (module-word index c.exclusive-modules c.exclusive-upper) self)))
         (return 0)))
     (let calls (nonzero-word boundaries))
     (let (mut level) NoCheck)
@@ -1473,11 +1477,12 @@
 
   (fn check-loans ((c (ref Driver))) unit
     (uses (write c))
-    (bounds (stack 30368) (steps 432345564227567616))
+    (bounds (stack 30384) (steps 432345564227567616))
     (spec
       (ensures (valid-borrow-boundaries c.nodes c.decl c.globals)))
 
     (let (mut boundaries) (type u64))
+    (let (mut upper) (type u64))
     (let declarations (u64 c.globals))
     (assert (<= declarations 4096))
     (for j 0 declarations
@@ -1486,14 +1491,19 @@
       (let k (kind c d))
       (when (== k Tok.Fn)
         (let (mut level) (signature c d))
-        (when (and (== level SharedSlices) (== (needs-check c d boundaries) LoanBody))
+        (when
+          (and (== level SharedSlices) (== (needs-check c d boundaries upper) LoanBody))
           (set! level Boundary))
         (set! (at c.pc d) level)
         (when (requires-caller-check level)
           (if c.indexed-scopes
             (body
-              (set! boundaries
-                (| boundaries (<< (u64 1) (at c.visibility (owner c d))))))
+              (let index (at c.visibility (owner c d)))
+              (if (< index 64)
+                (body
+                  (set! boundaries (| boundaries (module-bit index))))
+                (body
+                  (set! upper (| upper (module-bit index))))))
             (body
               (set! boundaries 0xffffffffffffffff)))))
       (when (type-declaration k)
@@ -1512,7 +1522,7 @@
         (let d (at c.decl check))
         (when (tagged c d Tok.Fn)
           (when (== (loan-level c d) NoCheck)
-            (set! (at c.pc d) (needs-check c d boundaries)))
+            (set! (at c.pc d) (needs-check c d boundaries upper)))
           (when (body-ready (loan-level c d))
             (set! c.current d)
             (check-body c d (ref loans)))))

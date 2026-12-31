@@ -1,0 +1,89 @@
+(module ModuleCapacity
+  (export main)
+  (import Process Io NativeTest)
+
+  (const Source
+    (slice u8)
+    "(module M69 (export answer) (import M1) (fn answer () u64 (+ (base) 2)))")
+
+  (fn make-inputs ((s (ref Launch)) (end u64)) (slice u8)
+    (uses linux (read s))
+    (bounds (stack 65536) (heap 2147483648) (steps 1152921504606846976))
+
+    (let (mut files) (type (slice u8) "@/main"))
+    (let (mut digits) (type (array u8 20)))
+    (save
+      (path s "@/main")
+      "(module Entry (export main) (import M69) (fn main () u64 (answer)))")
+    (for i 1 end
+      (let size (u64-to-dec digits i))
+      (let name (join "M" (window digits 0 size)))
+      (let file (join "@/" name))
+      (set! files (args files file))
+      (let (mut source) (join (args "(module" name) " (export) (import) (type T u64))"))
+      (when (== i 1)
+        (set! source "(module M1 (export base) (import) (fn base () u64 15))"))
+      (when (== i 5)
+        (set! source "(module M5 (export answer) (import) (fn answer () u64 99))"))
+      (when (== i 69) (set! source Source))
+      (save (path s file) source))
+
+    (return files))
+
+  (fn cached ((s (ref Launch)) (files (slice u8)) (count u64)) unit
+    (uses linux (write s) (read files))
+    (bounds (stack 131072) (heap 67108864) (steps 2305843009213693952))
+
+    (let command (args (args "build/blade build --cache=@ --nonfunc" files) "-o @/app"))
+    (for i 0 2
+      (execute s command 0)
+      (let expected (select (== i 1) "cache hit: " "cache miss: "))
+      (when (or (== count 70) (== i 1))
+        (require s (== (prefix-lines s.errors expected) count) "cache entries"))
+      (execute s "build/blade verify @/app" 0)
+      (execute s "@/app" 17))
+
+    (return unit))
+
+  (fn revisions ((s (ref Launch)) (files (slice u8))) unit
+    (uses linux (write s) (read files))
+    (bounds (stack 131072) (heap 67108864) (steps 2305843009213693952))
+
+    (let peer (open-peer s (args (args "build/blade session" files) "-o @/session")))
+    (exchange s peer "(build)\n" "(ok rebuilt)\n")
+    (execute s "@/session" 17)
+    (exchange s peer "(build)\n" "(ok unchanged)\n")
+    (save
+      (path s "@/M69") "(module M69 (export answer) (import) (fn answer () u64 29))")
+    (exchange s peer "(build)\n" "(ok rebuilt)\n")
+    (execute s "@/session" 29)
+    (exchange s peer "(quit)\n" "")
+    (close-peer s peer 0)
+    (save (path s "@/M69") Source))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 262144) (heap 8589934592) (steps 18446744073709551615))
+
+    (need (== (argc) 2) "pass a fresh workspace path")
+    (let (mut workspace) (type Launch))
+    (let s (ref workspace))
+    (start s (argv 1))
+    (cached s (make-inputs s 70) 70)
+    (let full (make-inputs s 128))
+    (cached s full 128)
+    (revisions s full)
+    (let cmd (args (args "build/blade build --cache=@ --nonfunc" full) "-o @/bad"))
+    (execute s (args (args "build/blade build --nonfunc" full) "@/extra -o @/bad") 1)
+    (require s (has s.errors "maximum is 128") "reject a 129th module")
+    (save
+      (path s "@/M69")
+      "(module M69 (export answer) (import Entry) (fn answer () u64 9))")
+    (execute s cmd 8)
+    (require s (has s.errors "Cyclic module imports") "cross-word dependency cycle")
+    (save
+      (path s "@/M69")
+      "(module M69 (pure) (export answer) (import) (fn answer () u64 (uses linux) (argc)))")
+    (execute s cmd 56)
+    (require s (has s.errors "pure module boundary") "pure root beyond bit 63")
+    (return 0)))

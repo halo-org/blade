@@ -174,6 +174,9 @@
     (when (>= first stop)
       (when (== first stop) (explain-cli "no input files specified"))
       (return false))
+    (when (> (- stop first) 128)
+      (explain-cli "too many input files (maximum is 128)")
+      (return false))
     (let manifest (equal (argv first) "--manifest"))
     (when (and manifest (nonzero-word c.std))
       (explain-cli "--std and --manifest are mutually exclusive")
@@ -455,7 +458,7 @@
         (return false)))
     (when c.effects (lower-resumptions c))
     (when (nonzero-word (len c.evidence)) (start-report c c.evidence))
-    (when (nonzero-word c.pure-roots) (check-pure c checked))
+    (when (nonzero-word (| c.pure-roots c.pure-upper)) (check-pure c checked))
     (let reusable (and (nonzero-word (len c.tapes)) (nonzero-word (len pages))))
     (when (not (and reusable (transfer-layouts c (type-pages pages) true)))
       (check-types c)
@@ -526,7 +529,7 @@
 
   (fn finish-audit ((c (ref Driver)) (report bool) (manifest bool) (verified bool)) u64
     (uses linux (write c))
-    (bounds (stack 6096) (steps 432345566375055744))
+    (bounds (stack 6096) (steps 720575942526771968))
 
     (let o c.out)
     (when report (emit-clauses c verified))
@@ -553,7 +556,7 @@
       (report bool)
       (first u64)) u64
     (uses linux (read table) (write c tokens marks p))
-    (bounds (stack 260496) (steps 2131680369555060250))
+    (bounds (stack 260496) (steps 2892859075324899162))
 
     (let o c.out)
     (set! c.web (equal p.target "wasm32"))
@@ -564,14 +567,14 @@
     (when (not (load-program c tokens table p first count)) (return 3))
     (when c.templates (inspect-instances c report))
     (let query (equal (argv 1) "inspect"))
-    (let inspection (window (view-as u64 tokens) 196608 (* 2 (len c.decl))))
-    (let original (window inspection (len c.decl) c.globals))
+    (let inspection (window (view-as u64 tokens) 196608 (* 3 (len c.decl))))
+    (let original (window inspection (* 2 (len c.decl)) c.globals))
     (when query
       (for j 0 c.globals
         (set! (at original j) (at c.decl j))))
     (when (not (prepare-modules c tokens true)) (return 4))
     (when report (set! c.evidence (window marks (- (len marks) 1048576) 1048576)))
-    (let checked (window inspection 0 (len c.decl)))
+    (let checked (window inspection 0 (* 2 (len c.decl))))
     (when (not (assemble c checked (window c.relocs 0 0)))
       (when o.error (diag-header 4 "native code generation failed during inspection"))
       (when (!= p.count 0) (diag-write "Manifest check failed\n"))
@@ -587,14 +590,14 @@
         (set! module-id (next c module-id))))
     (when (equal (argv 1) "audit")
       (when (!= p.count 0) (show-row p o))
-      (when (!= c.pure-roots 0)
+      (when (!= (| c.pure-roots c.pure-upper) 0)
         (for i 0 c.file-count
-          (let bit (<< (u64 1) i))
-          (when (!= (& c.pure-roots bit) 0)
+          (let bit (module-bit i))
+          (when (pure-file c i)
             (text o "pure ")
             (text o (word c (+ (at c.files i root) 1)))
             (for j 0 c.globals
-              (when (!= (& (at checked j) bit) 0)
+              (when (!= (& (at checked (+ j (* (>> i 6) (len c.decl)))) bit) 0)
                 (let d (at c.decl j))
                 (byte o 32)
                 (text o (word c (+ (owner c d) 1)))
@@ -811,6 +814,7 @@
     (entry u64)
     (unit-name u64)
     (exclusive u64)
+    (exclusive-upper u64)
     (process-args bool)
     (matches bool)
     (effects bool)
@@ -885,11 +889,11 @@
 
     (let (mut workspace) (type Workspace))
     (let w (ref workspace))
-    (set! w.data (mmap 101830972))
-    (when (or (!= (len w.data) 101830972) (zero-word (len c.out.data)))
+    (set! w.data (mmap 101833020))
+    (when (or (!= (len w.data) 101833020) (zero-word (len c.out.data)))
       (return (view-as Token (window w.data 0 0))))
     (set! c.source (take-space w 8388608))
-    (set! c.files (view-as SourceFile (take-space w 4096)))
+    (set! c.files (view-as SourceFile (take-space w 6144)))
     (set! c.nodes (view-as Node (take-space w 20971520)))
     (set! c.module-id (view-as u32 (take-space w 4194304)))
     (set! c.symbol (view-as u32 (take-space w 4194304)))
@@ -1045,7 +1049,7 @@
       (table (ref Predictor))
       (revision (ref Revision))) bool
     (uses linux (read table) (write c tokens revision))
-    (bounds (stack 19640) (steps 4503599627370496))
+    (bounds (stack 19656) (steps 4503599627370496))
 
     (let file-index c.file-count)
     (let row (ref (at c.files file-index)))
@@ -1059,7 +1063,12 @@
         (set! row.root start)
         (set! row.marker tree.marker)
         (when (nonzero-word tree.marker)
-          (set! c.pure-roots (| c.pure-roots (<< 1 file-index))))
+          (let bit (module-bit file-index))
+          (if (< file-index 64)
+            (body
+              (set! c.pure-roots (| c.pure-roots bit)))
+            (body
+              (set! c.pure-upper (| c.pure-upper bit)))))
         (let (mut store) revision.prior)
         (when absolute (set! store revision.fresh))
         (copy-nodes c.nodes start store tree.root tree.count)
@@ -1119,6 +1128,7 @@
       (set! c.unit-name tree.unit-name)
       (set! c.process-args tree.process-args)
       (set! c.exclusive-modules tree.exclusive)
+      (set! c.exclusive-upper tree.exclusive-upper)
       (set! c.matches tree.matches)
       (return true))
     (index-module c start base)
@@ -1128,6 +1138,7 @@
     (set! tree.unit-name c.unit-name)
     (set! tree.process-args c.process-args)
     (set! tree.exclusive c.exclusive-modules)
+    (set! tree.exclusive-upper c.exclusive-upper)
     (set! tree.matches c.matches)
     (return true))
 
@@ -1139,7 +1150,7 @@
       (count u64)
       (work (mut-slice u8))) u64
     (uses linux (read table) (write c revision tokens work))
-    (bounds (stack 260456) (steps 5044031582654955520))
+    (bounds (stack 260480) (steps 5044031582654955520))
 
     (set! c.out.used 0)
     (set! c.buffered true)
@@ -1163,7 +1174,7 @@
     (when (and (not c.effects) (> c.file-count 1))
       (index-visibility c
         (window (view-as u8 tokens) 6291456 1048576)
-        (view-as u64 (window (view-as u8 tokens) 1310720 512))))
+        (view-as u64 (window (view-as u8 tokens) 1310720 2048))))
     (if
       (or c.effects c.templates c.folding c.invariants c.strict
         (!= c.tags 0)
@@ -1177,22 +1188,28 @@
             (u64 (cache-profile c true))
             (* 16 (u64 c.matches))
             (* 32 (u64 c.process-args))))
-        (let (mut dirty) 0)
-        (let (mut bodies) 0)
+        (let (mut dirty) (type (array u64 2)))
+        (let (mut bodies) (type (array u64 2)))
         (for i 0 count
           (set! (at revision.tapes i archive) (not c.tuned))
-          (let bit (<< (u64 1) i))
-          (when (not (at revision.trees i same)) (set! bodies (| bodies bit)))
+          (let bit (module-bit i))
+          (let lane (>> i 6))
+          (when (not (at revision.trees i same))
+            (set! (at bodies lane) (| (at bodies lane) bit)))
           (when
             (or
               (!= revision.profile profile)
               (not (at revision.trees i stable))
               (and c.tuned (not (at revision.trees i same))))
-            (set! dirty (| dirty bit))))
+            (set! (at dirty lane) (| (at dirty lane) bit))))
 
         (set! revision.profile profile)
         (set! c.tapes revision.tapes)
-        (begin-tapes c.tapes c.import-masks dirty bodies)))
+        (begin-tapes c.tapes c.import-masks
+          (at dirty 0)
+          (at bodies 0)
+          (at dirty 1)
+          (at bodies 1))))
     (when (or (!= revision.retained count) (== (len c.tapes) 0))
       (set! (at (type-pages revision.pages) 0) 0))
     (set! (at (view-as u64 c.relocs) 0) 0)
@@ -1216,7 +1233,7 @@
       (stop u64)
       (work (mut-slice u8))) u64
     (uses linux (trust Session.linux-io) (read table) (write c revision tokens work))
-    (bounds (stack 260600) (steps 5620400311383688025))
+    (bounds (stack 260624) (steps 5620400311383688025))
 
     (let o c.out)
     (when (not (refresh-inputs c revision first stop)) (return 3))
@@ -1251,7 +1268,7 @@
       (stop u64)
       (memory (mut-slice u8))) u64
     (uses linux (trust Session.linux-io) (read table) (write tokens memory seed))
-    (bounds (stack 261912) (heap 0) (steps 5620400311736019995))
+    (bounds (stack 261952) (heap 0) (steps 5620400311736029275))
 
     (let (mut revision) (type Revision))
     (set! revision.source (window memory 0 8388608))
@@ -1259,16 +1276,16 @@
     (set! revision.fresh (view-as Node (window memory 29360128 20971520)))
     (let count (- stop first))
     (set! revision.trees
-      (window (view-as SavedTree (window memory 50331648 8192)) 0 count))
+      (window (view-as SavedTree (window memory 50331648 12288)) 0 count))
     (set! revision.tapes
-      (window (view-as ProofTape (window memory 52768768 4096)) 0 count))
-    (set! revision.pages (window memory 52772864 3670016))
-    (let storage (view-as u64 (window memory 56442880 14860288)))
+      (window (view-as ProofTape (window memory 52768768 9216)) 0 count))
+    (set! revision.pages (window memory 52777984 3670016))
+    (let storage (view-as u64 (window memory 56448000 14860288)))
     (let capacity (/ (len storage) count))
     (for i 0 count
       (set! (at revision.tapes i words) (window storage (* i capacity) capacity)))
 
-    (let work (window memory 50339840 2424832))
+    (let work (window memory 50343936 2424832))
     (while true
       (let command (read-command))
       (when (== command 0) (return 0))
@@ -1291,7 +1308,7 @@
       (source-only bool)
       (inspect bool)) u64
     (uses linux (write plan tokens workspace) (read inputs table))
-    (bounds (stack 20560) (steps 864691128455135232))
+    (bounds (stack 20584) (steps 864691128455135232))
 
     (let (mut spec) (type Driver))
     (set! spec.source (take-space workspace 65536))
@@ -1319,11 +1336,11 @@
       (set! plan.files (view-as Provider (take-space workspace 5120)))
       (plan-catalog plan)
       (return 0))
-    (set! plan.paths (take-space workspace 262144))
-    (set! plan.files (view-as Provider (take-space workspace 2560)))
+    (set! plan.paths (take-space workspace 524288))
+    (set! plan.files (view-as Provider (take-space workspace 5120)))
     (set! plan.rows (view-as u64 (take-space workspace 64)))
-    (set! plan.selected (view-as Provider (take-space workspace 2560)))
-    (set! plan.headers (take-space workspace 2880))
+    (set! plan.selected (view-as Provider (take-space workspace 5120)))
+    (set! plan.headers (take-space workspace 5760))
     (plan-rows plan inputs.first inputs.stop inspect)
     (return 0))
 
@@ -1399,7 +1416,7 @@
       (first u64)
       (count u64)) bool
     (uses linux (write c tokens) (read table plan))
-    (bounds (stack 20080) (steps 189151184349560832))
+    (bounds (stack 20088) (steps 378302368699121664))
 
     (when (not (load-inputs c tokens table plan first count)) (return false))
     (when (not c.has-tests) (return true))
@@ -1410,7 +1427,7 @@
     (let runner
       "(module BladeInlineTests (export main) (import) (fn main () u64 (spec (ensures (== result 0))) 0))")
     (let end (+ unit-source 4 (len runner)))
-    (when (or (>= c.file-count 64) (>= end (len c.source)))
+    (when (or (>= c.file-count 128) (>= end (len c.source)))
       (diag-header 9 "insufficient workspace for inline test runner")
       (return false))
     (copy-snapshot (window c.source unit-source 4) "unit" 4)
@@ -1464,12 +1481,9 @@
       (o (ref Buffer))
       (view (ref Portable))) u64
     (uses linux (read mode) (write o view) (trust Arena.mmap))
-    (bounds (stack 297272) (heap 236986368) (steps 17146558836100797694))
+    (bounds (stack 297344) (heap 237002752) (steps 17236985862236702635))
     (spec
-      (requires
-        (<= input-count (+ 64 (* 2 (u64 (not source-only)))))
-        (== o.used 0)
-        (<= (len view.source) 1048576))
+      (requires (<= input-count 142) (== o.used 0) (<= (len view.source) 1048576))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
 
     (let (mut inputs) (type Inputs))
@@ -1516,8 +1530,8 @@
         (return 1))
       (let (mut plan-storage) (type Workspace))
       (let w (ref plan-storage))
-      (set! w.data (mmap 925568))
-      (when (!= (len w.data) 925568) (return 9))
+      (set! w.data (mmap 934528))
+      (when (!= (len w.data) 934528) (return 9))
       (let plan-code
         (read-plan plan-ref (ref inputs) tokens table w source-only inspect))
       (when (!= plan-code 0) (return plan-code))
@@ -1553,9 +1567,9 @@
           (sha256 key digest)
           (set! selection digest))))
     (when state.caching
-      (let slots (view-as CacheEntry (mmap 6144)))
-      (when (< (len slots) 64) (return 9))
-      (set! state.memo (window slots 0 64)))
+      (let slots (view-as CacheEntry (mmap 12288)))
+      (when (< (len slots) 128) (return 9))
+      (set! state.memo (window slots 0 128)))
     (when (not (or worker manifest state.syntax-only))
       (when (zero-word (expand-sources state tokens table plan-ref first count))
         (return 3))
@@ -1588,7 +1602,7 @@
           (cache-prepare state.memo state.cache-dir state.nodes state.symbol
             state.source
             (cache-profile c checked) state.count state.templates selection
-            state.pure-roots
+            state.pure-roots state.pure-upper
             (u8
               (+
                 (+ (u64 state.strict) (* 2 (u64 state.invariants)))
@@ -1597,7 +1611,7 @@
     (when (and (not state.effects) (> state.file-count 1))
       (index-visibility c
         (window (view-as u8 tokens) 6291456 1048576)
-        (view-as u64 (window (view-as u8 tokens) 1310720 512))))
+        (view-as u64 (window (view-as u8 tokens) 1310720 2048))))
     (when (not (assemble c (window state.scratch 0 0) (window state.relocs 0 0)))
       (return 4))
     (when (or checked state.inferred state.tuned)
@@ -1618,7 +1632,7 @@
       (first u64)
       (report bool)) u64
     (uses linux (read table) (write c tokens))
-    (bounds (stack 260968) (steps 2305843009213693952))
+    (bounds (stack 260968) (steps 4611686018427387904))
 
     (let o c.out)
     (let mode (argv 1))
@@ -1653,7 +1667,10 @@
                 (set! c.file-count 0)))))))
 
     (when
-      (and (or c.has-tests c.folding c.effects (nonzero-word c.pure-roots)) (not core))
+      (and
+        (or c.has-tests c.folding c.effects
+          (nonzero-word (| c.pure-roots c.pure-upper)))
+        (not core))
       (clear-row c)
       (set! c.buffered true)
       (set! c.file-count 0)
