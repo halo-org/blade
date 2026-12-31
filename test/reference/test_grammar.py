@@ -22,7 +22,7 @@ def function(body='(return n)', slots='', bounds=BOUNDS):
     return module(f'(fn run ((n u64)) u64 (uses) {bounds} {slots} {body})')
 
 
-TOKEN = re.compile(r'\((?=[ \n\t\r]*[()])|[ \n\t\r]+|\([ \n\t\r]*[^() \t\n\r]+|\)|"(?:[^"\\]|\\.)*"|[^() \n\t\r"]+')
+TOKEN = re.compile(r"""\((?=[ \n\t\r]*[()])|[ \n\t\r]+|\([ \n\t\r]*[^() \t\n\r]+|\)|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^() \n\t\r"']+""")
 
 
 def tokens(source):
@@ -68,6 +68,13 @@ def concise_pairs():
 
 
 def negatives():
+    for declaration in ['(macro f ())', '(macro f (x (rest xs) y) x)',
+                        '(macro f ((rest x) (rest y)) x)', '(macro f ((rest)) x)',
+                        '(test name (assert true))', '(test "empty" ())',
+                        '(test "bad" ((g)) (assert true))']:
+        yield module(declaration)
+    for statement in ['(mut x)', '(mut x n n)', '(defer)', '(return (mut x n))']:
+        yield function(statement)
     for declaration in ['(fn f (params) u64 0)', '(fn f (params (x u64)) u64 x)',
                         '(fn f () u64)', '(fn f () u64 (body 0))',
                         '(effect E (op f (params) u64))',
@@ -178,6 +185,9 @@ def negatives():
 
 
 def positives():
+    yield function('(mut x n) (mut y (type u64 x)) (set! y 1) y')
+    yield function('(defer (set! n 0) (close n)) n')
+    yield function('(test n) (macro n) (rest n) n')
     yield module('(const X u64 (comptime (+ 20 22)))')
     yield module('(const T (array u8 8) (comptime (body (let (mut t) (type (array u8 8))) '
                  '(for i 0 8 (set! (at t i) (u8 i))) t)))')
@@ -262,7 +272,7 @@ def positives():
 
 
 def grammar_controls(grammar):
-    assert grammar.count == 47
+    assert grammar.count == 50
     # None of the old heads may have an action, even in unreachable contexts.
     rows = grammar.machine()
     for word in ('call', 'put', 'var', 'field', 'meta', 'params'):
@@ -325,6 +335,16 @@ def check_machine(exe, full, core):
             formatted = exe.text('fmt', data=source, expected=0 if accepted else 3)
             if accepted:
                 assert tokens(formatted) == scanned, (source, formatted)
+    for declaration in ['(macro twice (x) (+ x x))', '(macro zero () 0)',
+                        '(macro sum (x y (rest tail)) (+ x y tail))',
+                        '(macro all ((rest args)) (run args))',
+                        '(test "greets" (assert true))',
+                        '(test "all rows fit" ((g (ref Generator))) (assert (fits g)))']:
+        source = module(declaration)
+        stream = tokens(source)
+        assert full.accepts(stream) and core.accepts(stream)
+        formatted = exe.text('fmt', data=source)
+        assert tokens(formatted) == stream and exe.text('fmt', data=formatted) == formatted
     # Exercise the single Full-only type production in every generated
     # context, including nested types, independent of the table numbering.
     different = [stream for stream in valid if not core.accepts(stream)]
@@ -340,6 +360,8 @@ def lexical_boundaries(exe, grammars):
     # tiny byte literals one character at a time, including escaped quotes.
     examples = ['""', r'"\n"', r'"\\"', r'"\""', '"# ; ( )"']
     examples += [f'"{chr(i)}"' for i in range(32, 127) if chr(i) not in '"\\']
+    examples += [r'"\r"', r'"\t"', r"'\n'", r"'\r'", r"'\t'", r"'\\'", r"'\''", r"'\0'"]
+    examples += [f"'{chr(i)}'" for i in range(32, 127) if chr(i) not in "'\\"]
     for literal in examples:
         source = function(f'(return {literal})')
         scanned = tokens(source)
@@ -349,8 +371,12 @@ def lexical_boundaries(exe, grammars):
         bad = function(f'(return {literal}x)')
         assert not tokens(bad)
         exe.text('fmt', data=bad, expected=3)
-    for escape in 'abefrtvx0123456789':
+    for escape in 'abefvx0123456789':
         source = function(f'(return "\\{escape}")')
+        assert all(not g.accepts(tokens(source)) for g in grammars)
+        exe.text('fmt', data=source, expected=3)
+    for malformed in ["''", "'ab'", "'a", "'" * 3, "'\n'", r"'\q'", r"'\x00'", r"'\1'", r"'\"'", "'a''b'"]:
+        source = function(f'(return {malformed})')
         assert all(not g.accepts(tokens(source)) for g in grammars)
         exe.text('fmt', data=source, expected=3)
     print(f'quoted_atom_pairs={len(examples)}')
