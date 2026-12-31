@@ -1,0 +1,465 @@
+(module LlmGateway
+  (export main)
+  (import GatewayPolicy HttpApp HttpIo HttpExchange RateLimit StreamScan Json Bytes Net
+    LinuxNet Tasks Timers Metrics FmtBuf)
+
+  (const Deadline u64 10)
+
+  (const Hedge u64 2)
+
+  (struct GatewayState
+    (alpha TokenBucket)
+    (beta TokenBucket)
+    (limited Counter)
+    (events Counter)
+    (fallback Counter))
+
+  (struct Model
+    (conn u64)
+    (code u16)
+    (length u64))
+
+  (struct Plan
+    (now u64)
+    (left u64)
+    (right u64)
+    (primary u16)
+    (backup u16))
+
+  (fn valid-prompt ((src (slice u8))) bool
+    (uses (read src))
+    (bounds (stack 1024) (heap 0) (steps 500000000))
+
+    (when (> (len src) 128) (return false))
+    (let (mut reader) (type JsonReader (json-reader)))
+    (let (mut e) (type JsonEvent))
+    (for i 0 5
+      (invariant (<= i 5))
+      (let position (json-position (ref reader)))
+      (let pos position.offset)
+      (let rest (window src pos (- (len src) pos)))
+      (let kind (json-next (ref reader) rest true (ref e)))
+      (when (and (== i 0) (!= kind JsonKind.Object)) (return false))
+      (when (== i 1)
+        (when (!= kind JsonKind.Key) (return false))
+        (let key (window src e.begin (- e.end e.begin)))
+        (when (not (equal-bytes key "\"prompt\"")) (return false)))
+      (when (and (== i 2) (or (!= kind JsonKind.String) (<= (- e.end e.begin) 2)))
+        (return false))
+      (when (and (== i 3) (!= kind JsonKind.EndObject)) (return false))
+      (when (== i 4) (return (== kind JsonKind.Done))))
+
+    (return false))
+
+  (fn decimal ((value (slice u8))) u64
+    (uses (read value))
+    (bounds (stack 384) (heap 0) (steps 240000))
+
+    (let (mut key) (type HttpId))
+    (when (not (http-path-id value (mut-ref key))) (return 0))
+    (return key.value))
+
+  (fn header-id ((headers (slice u8)) (name (slice u8))) u64
+    (uses (read headers name))
+    (bounds (stack 640) (heap 0) (steps 230000000))
+
+    (return (decimal (http-header headers name))))
+
+  (fn authorize ((s (mut-ref GatewayState)) (m (ref HttpMessage)) (now u64)) u64
+    (uses (write s) (read m))
+    (bounds (stack 1536) (heap 0) (steps 3200000000))
+
+    (when (not (http-route "POST" "/v1/generate" m.method m.path)) (return 404))
+    (when (not (valid-prompt m.payload)) (return 400))
+    (let key (header-id m.headers "X-Client"))
+    (when (== key 1) (return (charge (mut-ref s.alpha) now)))
+    (when (== key 2) (return (charge (mut-ref s.beta) now)))
+    (return 403))
+
+  (fn model ((listener u64) (port u16) (payload (slice u8)) (code u16) (primary bool))
+    Model
+    (uses Network (read payload))
+    (bounds (stack 2048) (heap 0) (steps 3000000000000))
+
+    (let first "data: \"Hello\"\n\ndata: \" A\"\n\ndata: [DONE]\n\n")
+    (let second "data: \"Hello\"\n\ndata: \" B\"\n\ndata: [DONE]\n\n")
+    (let data (select primary first second))
+    (let upstream (Network.net-connect Loopback port))
+    (let server (Network.net-accept listener))
+    (assert (and (>= upstream 0) (>= server 0)))
+    (let (mut buf) (type (array u8 512)))
+    (let (mut m) (type HttpMessage))
+    (let (mut req)
+      (type HttpRequest
+        (HttpRequest "POST" "/infer" "model" "Content-Type: application/json" payload)))
+    (assert (> (send-http-request upstream (ref req) buf) 0))
+    (assert (> (recv-http-request server buf (ref m)) 0))
+    (assert (equal-bytes m.payload payload))
+    (let body (select (== code 200) data "busy"))
+    (let (mut res)
+      (type HttpResponse
+        (HttpResponse code "Model" "Content-Type: text/event-stream" body)))
+    (assert (> (send-http-response server (ref res) buf) 0))
+    (assert (== (Network.net-close server) 0))
+    (assert (> (recv-http-response upstream buf true (ref m)) 0))
+    (let length (header-id m.headers "Content-Length"))
+    (return (Model (u64 upstream) m.code length)))
+
+  (fn emit ((down u64) (raw (slice u8))) bool
+    (uses Network (read raw))
+    (bounds (stack 768) (heap 0) (steps 450000000000))
+
+    (let skip (data-prefix raw))
+    (when (== skip 0) (return false))
+    (let data (window raw skip (- (len raw) skip)))
+    (let (mut out) (type (array u8 80)))
+    (let n (sse-frame out "" data ""))
+    (when (== n 0) (return false))
+    (return (== (net-send-all down (window out 0 n)) n)))
+
+  (fn event-kind ((f (ref ChunkFramer))) ScanKind
+    (uses (read f))
+    (bounds (stack 224) (heap 0) (steps 48))
+
+    (let event (scan-event f))
+    (return event.kind))
+
+  (fn stream ((up Model) (down u64) (events (mut-ref Counter))) bool
+    (uses Network (read up) (write events))
+    (bounds (stack 2304) (heap 0) (steps 145000000000000))
+
+    (when (or (== up.length 0) (> up.length 64)) (return false))
+    (let (mut header) (type (array u8 192)))
+    (let h (http-headers header 200 "text/event-stream" up.length false))
+    (when (or (== h 0) (> h 190)) (return false))
+    (set! (at header h) 13)
+    (set! (at header (+ h 1)) 10)
+    (when (!= (net-send-all down (window header 0 (+ h 2))) (+ h 2)) (return false))
+    (let (mut storage) (type (array u8 64)))
+    (let (mut frame) (scan-init storage))
+    (let (mut buf) (type (array u8 5)))
+    (let (mut left) (type u64 up.length))
+    (for turn 0 64
+      (invariant (<= turn 64))
+      (let width (select (< left 5) left (u64 5)))
+      (let n (Network.net-recv up.conn (window buf 0 width)))
+      (when (or (<= n 0) (> (u64 n) width)) (return false))
+      (let (mut offset) (type u64 0))
+      (for part 0 5
+        (invariant (<= part 5))
+        (when (< offset (u64 n))
+          (let piece (window buf offset (- (u64 n) offset)))
+          (let used (scan-feed-sse (mut-ref frame) piece))
+          (when (== used 0) (return false))
+          (set! offset (+ offset used))
+          (let kind (event-kind (ref frame)))
+          (when (!= kind ScanKind.NeedMore)
+            (when
+              (or
+                (!= kind ScanKind.Event)
+                (not (emit down (window storage 0 (scan-used (ref frame))))))
+              (return false))
+            (let _ (counter-add events 1)))))
+
+      (set! left (- left (u64 n)))
+      (when (== left 0)
+        (let kind (event-kind (ref frame)))
+        (let width (scan-used (ref frame)))
+        (return
+          (and
+            (== kind ScanKind.Event)
+            (equal-bytes (window storage 0 width) "data: [DONE]")))))
+
+    (return false))
+
+  (fn reject ((conn u64) (status u64)) u64
+    (uses Network)
+    (bounds (stack 1024) (heap 0) (steps 450000000000))
+
+    (let (mut buf) (type (array u8 192)))
+    (let headers
+      (select
+        (or (== status 429) (== status 503)) "Retry-After: 1"
+        "Content-Type: application/json"))
+    (let (mut res)
+      (type HttpResponse (HttpResponse (u16 status) "Gateway" headers "{}")))
+    (assert (> (send-http-response conn (ref res) buf) 0))
+    (return status))
+
+  (fn serve
+    ((listener u64)
+      (port u16)
+      (down u64)
+      (s (mut-ref GatewayState))
+      (breaker (mut-ref CircuitBreaker))
+      (plan Plan)) u64
+    (uses Network (write s breaker) (read plan))
+    (bounds (stack 7168) (heap 0) (steps 300000000000000))
+
+    (let (mut buf) (type (array u8 512)))
+    (let (mut req) (type HttpMessage))
+    (let n (recv-http-request down buf (mut-ref req)))
+    (when (== n 0) (return (reject down 400)))
+    (let status (authorize s (ref req) plan.now))
+    (when (== status 429)
+      (let _ (counter-add (mut-ref s.limited) 1)))
+    (when (!= status 200) (return (reject down status)))
+    (let (mut clock) (type VirtualClock (clock-init)))
+    (let _ (advance-to (mut-ref clock) plan.now))
+    (let probe (== (breaker-state breaker) BreakerPhase.Open))
+    (when (not (breaker-allow breaker (ref clock))) (return (reject down 503)))
+    (when probe
+      (assert (== (breaker-state breaker) BreakerPhase.HalfOpen))
+      (assert (not (breaker-allow breaker (ref clock)))))
+    (assert (<= req.length n))
+    (let payload (window buf (- n req.length) req.length))
+    (let left (model listener port payload plan.primary true))
+    (let right (model listener port payload plan.backup false))
+    (let (mut jobs) (type (array TaskDelay 2)))
+    (let (mut slots) (type (array TaskSlot 2)))
+    (let budget (- Deadline Hedge))
+    (let a (capped-delay plan.left Deadline))
+    (let b (capped-delay plan.right budget))
+    (set! (at jobs 0) (TaskDelay a (and (== left.code 200) (< a Deadline)) left.conn))
+    (set! (at jobs 1) (TaskDelay b (and (== right.code 200) (< b budget)) right.conn))
+    (let (mut race) (type DetScope (scope-hedge clock Hedge)))
+    (let result (scope-delays (mut-ref race) slots jobs))
+    (let elapsed (- (scope-now (ref race)) plan.now))
+    (let code (upstream-status elapsed Deadline (== result.status ScopeStatus.Won)))
+    (assert (<= elapsed Deadline))
+    (assert (== (+ result.completed result.cancelled) 2))
+    (let _ (advance-to (mut-ref clock) (+ plan.now elapsed)))
+    (let (mut delivered) (type bool false))
+    (when (== code 200)
+      (let conn (at slots result.winner value))
+      (assert (== conn (select (== result.winner 0) left.conn right.conn)))
+      (if (== result.winner 0)
+        (body
+          (let sent (stream left down (mut-ref s.events)))
+          (set! delivered sent))
+        (body
+          (let _ (counter-add (mut-ref s.fallback) 1))
+          (let sent (stream right down (mut-ref s.events)))
+          (set! delivered sent))))
+    (assert (== (Network.net-close left.conn) 0))
+    (assert (== (Network.net-close right.conn) 0))
+    (breaker-record breaker (ref clock) delivered)
+    (when (!= code 200) (return (reject down code)))
+    (when (not delivered) (return 0))
+    (return 200))
+
+  (fn send-query ((client u64) (key (slice u8)) (prompt (slice u8))) unit
+    (uses Network (read key prompt))
+    (bounds (stack 1536) (heap 0) (steps 450000000000))
+
+    (let (mut buf) (type (array u8 512)))
+    (let (mut req)
+      (type HttpRequest (HttpRequest "POST" "/v1/generate" "gateway" key prompt)))
+    (assert (> (send-http-request client (ref req) buf) 0))
+    (return unit))
+
+  (fn check-headers ((headers (slice u8)) (code u64)) unit
+    (uses (read headers))
+    (bounds (stack 768) (heap 0) (steps 900000000))
+
+    (when (== code 200)
+      (assert (equal-bytes (http-header headers "Content-Type") "text/event-stream")))
+    (when (http-retryable code false)
+      (let backoff (http-backoff 1 1 30 0))
+      (let retry (http-header headers "Retry-After"))
+      (if (or (== code 429) (== code 503))
+        (body
+          (assert (== (http-retry-after retry 1 30) 1))
+          (assert (== (len retry) 1)))
+        (body
+          (assert (== (len retry) 0))
+          (assert (== backoff 2)))))
+    (return unit))
+
+  (fn request
+    ((listener u64)
+      (port u16)
+      (s (mut-ref GatewayState))
+      (breaker (mut-ref CircuitBreaker))
+      (key (slice u8))
+      (prompt (slice u8))
+      (plan Plan)
+      (expected u64)
+      (payload (slice u8))) unit
+    (uses Network (write s breaker) (read key prompt plan payload))
+    (bounds (stack 8192) (heap 0) (steps 302000000000000))
+
+    (let client (Network.net-connect Loopback port))
+    (let server (Network.net-accept listener))
+    (assert (and (>= client 0) (>= server 0)))
+    (let (mut buf) (type (array u8 512)))
+    (send-query (u64 client) key prompt)
+    (let code (serve listener port (u64 server) s breaker plan))
+    (assert (== (Network.net-close server) 0))
+    (assert (== code expected))
+    (let (mut reply) (type HttpMessage))
+    (assert (> (recv-http-response client buf false (mut-ref reply)) 0))
+    (assert (== reply.code (u16 expected)))
+    (check-headers reply.headers code)
+    (assert (equal-bytes reply.payload payload))
+    (assert (== (Network.net-close client) 0))
+    (return unit))
+
+  (fn exercise ((listener u64) (port u16)) u64
+    (uses Network)
+    (bounds (stack 9216) (heap 0) (steps 3700000000000000))
+
+    (let alpha (rl-bucket-init 2 10 0))
+    (let beta (rl-bucket-init 2 10 0))
+    (let (mut state)
+      (type GatewayState
+        (GatewayState alpha beta (counter-init) (counter-init) (counter-init))))
+    (let (mut breaker) (type CircuitBreaker (breaker-init 2 50)))
+    (let a "X-Client: 1")
+    (let b "X-Client: 2")
+    (let first "data: \"Hello\"\n\ndata: \" A\"\n\ndata: [DONE]\n\n")
+    (let second "data: \"Hello\"\n\ndata: \" B\"\n\ndata: [DONE]\n\n")
+    (let prompt "{\"prompt\":\"hello\"}")
+    (let normal (Plan 0 1 2 200 200))
+    (request listener port (mut-ref state) (mut-ref breaker) a prompt normal 200 first)
+    (request listener port
+      (mut-ref state)
+      (mut-ref breaker) a prompt
+      (Plan 2 7 1 200 200) 200 second)
+    (request listener port
+      (mut-ref state)
+      (mut-ref breaker) a prompt
+      (Plan 6 1 1 200 200) 429 "{}")
+    (request listener port
+      (mut-ref state)
+      (mut-ref breaker) b prompt
+      (Plan 7 1 1 500 200) 200 second)
+    (request listener port
+      (mut-ref state)
+      (mut-ref breaker) a prompt
+      (Plan 99 1 1 200 200) 429 "{}")
+    (request listener port
+      (mut-ref state)
+      (mut-ref breaker) a prompt
+      (Plan 100 1 2 500 500) 502 "{}")
+    (request listener port
+      (mut-ref state)
+      (mut-ref breaker) a prompt
+      (Plan 200 10 9 200 200) 504 "{}")
+    (assert (== (breaker-state (ref breaker)) BreakerPhase.Open))
+    (request listener port
+      (mut-ref state)
+      (mut-ref breaker) b prompt
+      (Plan 220 1 1 200 200) 503 "{}")
+    (request listener port
+      (mut-ref state)
+      (mut-ref breaker) b prompt
+      (Plan 260 1 1 200 200) 200 first)
+    (assert (== (breaker-state (ref breaker)) BreakerPhase.Closed))
+    (request listener port
+      (mut-ref state)
+      (mut-ref breaker) a prompt
+      (Plan 300 1 1 200 200) 200 first)
+    (request listener port (mut-ref state) (mut-ref breaker) a "{" normal 400 "{}")
+    (request listener port
+      (mut-ref state)
+      (mut-ref breaker) "X-Client: 0" prompt normal 403 "{}")
+    (assert (== (counter-read (ref state.limited)) 2))
+    (assert (== (counter-read (ref state.fallback)) 2))
+    (assert (== (Network.net-close listener) 0))
+    (return (counter-read (ref state.events))))
+
+  (fn memory ((net (mut-ref MemNet)) (listener u64) (port u16)) u64
+    (uses (write net))
+
+    (return
+      (handle (exercise listener port)
+        (with Network (state net)
+          (op net-listen ((port u16) (backlog u32)) i64
+            (return (mem-net-listen net port backlog)))
+          (op net-accept ((listener u64)) i64
+            (return (mem-net-accept net listener)))
+          (op net-connect ((ip-be u32) (port u16)) i64
+            (return (mem-net-connect net ip-be port)))
+          (op net-send ((conn u64) (src (slice u8))) i64
+            (return (mem-net-send net conn src)))
+          (op net-recv ((conn u64) (dst (mut-slice u8))) i64
+            (return (mem-net-recv net conn dst)))
+          (op net-close ((handle u64)) i64
+            (return (mem-net-close net handle)))))))
+
+  (fn live ((net (mut-ref LinuxNet)) (listener u64) (port u16)) u64
+    (uses linux (write net))
+
+    (return
+      (handle (exercise listener port)
+        (with Network (state net)
+          (op net-listen ((port u16) (backlog u32)) i64
+            (return (linux-net-listen net port backlog)))
+          (op net-accept ((listener u64)) i64
+            (return (linux-net-accept listener)))
+          (op net-connect ((ip-be u32) (port u16)) i64
+            (return (linux-net-connect net ip-be port)))
+          (op net-send ((conn u64) (src (slice u8))) i64
+            (return (linux-net-send conn src)))
+          (op net-recv ((conn u64) (dst (mut-slice u8))) i64
+            (return (linux-net-recv conn dst)))
+          (op net-close ((handle u64)) i64
+            (return (linux-net-close handle)))))))
+
+  (fn schedule ((chunk u64)) u64
+    (bounds (stack 16384) (heap 0) (steps 3800000000000000))
+
+    (let (mut listeners) (type (array MemListener 1)))
+    (let (mut pipes) (type (array MemPipe 3)))
+    (let (mut storage) (type (array u8 4096)))
+    (let (mut net) (type MemNet (mem-net-init listeners pipes storage)))
+    (mem-net-configure (mut-ref net) chunk 0)
+    (let listener (mem-net-listen (mut-ref net) 0 2))
+    (assert (>= (i64 listener) 0))
+    (let port (mem-net-port (ref net) listener))
+    (assert (!= port 0))
+    (let events (memory (mut-ref net) listener port))
+    (assert (== (mem-net-connections (ref net)) 0))
+    (return events))
+
+  (fn loopback () u64
+    (uses linux)
+    (bounds (stack 16384) (heap 0) (steps 3800000000000000))
+
+    (let (mut net) (type LinuxNet))
+    (let listener (linux-net-listen (mut-ref net) 0 2))
+    (assert (>= (i64 listener) 0))
+    (let port (linux-net-port (mut-ref net) listener))
+    (assert (!= port 0))
+    (return (live (mut-ref net) listener port)))
+
+  (fn report ((events u64) (actual u64)) unit
+    (uses linux)
+    (bounds (stack 768) (heap 0) (steps 810000000000))
+
+    (let (mut out) (type (array u8 96)))
+    (let (mut fmt) (type Formatter (fb-init out)))
+    (let _ (fb-str (ref fmt) "MemNet events per replay="))
+    (let _ (fb-u64 (ref fmt) events))
+    (let _ (fb-str (ref fmt) " LinuxNet events="))
+    (let _ (fb-u64 (ref fmt) actual))
+    (let n (fb-byte (ref fmt) 10))
+    (assert (fb-ok (ref fmt)))
+    (assert (== (write 1 (window out 0 n)) n))
+    (return unit))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 17408) (heap 0) (steps 15300000000000000))
+    (spec
+      (ensures (== result 0)))
+
+    (let events (schedule 1))
+    (assert (== events 15))
+    (assert (== (schedule 3) events))
+    (assert (== (schedule 64) events))
+    (let actual (loopback))
+    (assert (== actual events))
+    (report events actual)
+    (return 0)))
