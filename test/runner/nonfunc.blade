@@ -327,6 +327,121 @@
     (need (== count 10) "saturation coverage")
     (return unit))
 
+  (fn inferred-program
+    ((s (ref Launch)) (p (ref Profile)) (files (slice u8)) (code u64) (frames u64)) unit
+    (uses linux (write s p) (read files))
+    (bounds (stack 196608) (heap 33554432) (steps 2305843009213693952))
+
+    (let checked (args "--nonfunc" files))
+    (build-image s (args p.cc (args "build" files)) "@/plain")
+    (build-image s (args p.cc (args "build" checked)) "@/strict")
+    (same-file s "@/plain" "@/strict")
+    (run-cc s p "verify @/plain" 0)
+    (run-cc s p "verify @/strict" 0)
+    (run-cc s p (args "test" files) code)
+    (run-cc s p (args "test" checked) code)
+    (run-cc s p (args "audit --status" checked) 0)
+    (let report (join s.output ""))
+    (run-cc s p (args "audit --strict" checked) 0)
+    (require s
+      (and
+        (same report s.output)
+        (== (lines report "  bounds [inferred] (stack heap steps)") frames)
+        (has report " unproved_export_clauses=0 ")
+        (has report " unproved_bounds=0")) files)
+    (run-cc s p (args "cost" files) 0)
+    (require s
+      (and
+        (== (lines s.output "(stack (bound inferred)") frames)
+        (== (lines s.output "(heap (bound inferred) (charged 0) (inferred 0))") frames)
+        (== (lines s.output "(steps (bound inferred)") frames)) files)
+    (set! p.checks (+ p.checks 10))
+    unit)
+
+  (fn inferred-error
+    ((s (ref Launch))
+      (p (ref Profile))
+      (files (slice u8))
+      (code u64)
+      (message (slice u8))) unit
+    (uses linux (write s p) (read files message))
+    (bounds (stack 196608) (heap 33554432) (steps 2305843009213693952))
+
+    (let (mut modes)
+      (Cursor
+        "build|build --nonfunc|test|test --nonfunc|cost|audit --status --nonfunc|audit --strict --nonfunc"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let mode (split (ref modes) 124))
+      (let cmd (args mode files))
+      (if (starts mode "build")
+        (body
+          (deny s p cmd code))
+        (body
+          (run-cc s p cmd code)))
+      (require s (and (== (len s.output) 0) (has s.errors message)) cmd)
+      (set! p.controls (+ p.controls 1))))
+
+  (fn omitted-bounds ((s (ref Launch)) (p (ref Profile))) unit
+    (uses linux (write s p))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (let caller "test/blade/compiler/omitted_caller.blade")
+    (let library "test/blade/compiler/omitted_bounds.blade")
+    (let source (load caller))
+    (let changed (args "--std @/changed" library))
+    (inferred-program s p (args "--std" (args caller library)) 0 4)
+    (require s
+      (and
+        (has s.output "(via Dns.dns-read-header ")
+        (has s.output "(cost Budget.unwrap-id ")
+        (has s.output "(steps (bound inferred) (charged 96) (inferred 96))")
+        (has s.output "(trips 4) (repeat 4)")
+        (has s.output "(steps (bound 795) (charged 795) (inferred 795) (spare 0)")
+        (has s.output "(stack (bound 200) (peak 200) (spare 0)")) caller)
+    (infer s caller)
+    (inferred-program s p (args "--std" (args library "@/auto")) 0 5)
+    (require s
+      (has s.output "(steps (bound inferred) (charged 795) (inferred 795)") caller)
+    (write-file s "@/changed" (replacement source "(stack 200)" "(stack 199)"))
+    (inferred-error s p changed 8 "native CFG peak requires 200 bytes")
+    (write-file s "@/changed" (replacement source "(steps 795)" "(steps 794)"))
+    (inferred-error s p changed 53 "requires at least 795 steps")
+    (write-file s "@/changed" (replacement source "(assert (<= n 4))" ""))
+    (inferred-error s p changed 53 "no loop bound below the u64 maximum was proved")
+    (write-file s "@/changed"
+      (replacement source "(decreases (- n i))" "(decreases (- 5 i))"))
+    (inferred-error s p changed 51 "unproved decreases")
+    (let alloc (replacement source "(fn main () u64" "(fn main () u64 (uses linux)"))
+    (write-file s "@/changed"
+      (replacement alloc "(assert (<= n 4))"
+        "(uses linux) (let _ (mmap 1)) (assert (<= n 4))"))
+    (inferred-error s p changed 52
+      "declared heap budget is 0 bytes, requires at least 5 bytes")
+    (write-file s "@/changed" (replacement (load library) "(old (& n 7))" "(old n)"))
+    (run-cc s p (args "audit --strict --nonfunc --std @/changed" caller) 6)
+    (require s
+      (and
+        (has s.errors "unproved exported 'ensures'")
+        (has s.output " unproved_export_clauses=1 ")) library)
+    (set! p.controls (+ p.controls 1))
+    (write-file s "@/changed"
+      (replacement (read-file s "@/rec.src") "(stack-fuel 3)" ""))
+    (inferred-error s p "@/changed" 8 "unbounded call cycle in native call graph")
+    (write-file s "@/changed"
+      "(module Payload (export main) (import) (struct Box (inv (<= self.x 10)) (x u64)) (enum Item u8 (A 0 Box)) (fn main () u64 (spec (ensures (== result 0))) 0))")
+    (inferred-error s p "@/changed" 6 "Unproved VC: struct invariant A")
+    (infer s "test/blade/effects/suspend.fixture")
+    (inferred-program s p "@/auto" 42 16)
+    (require s
+      (and
+        (has s.output
+          "(cost Suspend.step (frame 5) (stack (bound inferred) (peak 144))")
+        (has s.output "(steps (bound inferred) (charged 189) (inferred 189))")
+        (has s.output "(via Suspend.ask ")
+        (has s.output "(steps (bound inferred) (charged 194243) (inferred 194243)"))
+      "suspended tasks"))
+
   (fn standard () (slice u8)
     (uses linux)
     (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
@@ -910,7 +1025,9 @@
 
     (accept-raw s p raw-file)
     (let (mut pairs)
-      (type Cursor (Cursor "291:1 48:2 293:2 72:3 53:4 232:4 233:4 44:6 45:6 426:6")))
+      (type Cursor
+        (Cursor
+          "291:1 48:2 293:2 72:3 53:4 232:4 233:4 44:6 45:6 426:6 60:1 84:1 50:2 83:2 41:3 42:3 49:3 51:3 263:3 262:4 264:4 288:4 54:5 56:5 202:6")))
     (while (> (len pairs.data) 0)
       (decreases (len pairs.data))
       (let (mut row) (type Cursor (Cursor (next-item (ref pairs)))))
@@ -922,10 +1039,13 @@
         (let index (number n))
         (set! names (join names (join " a" index)))
         (set! zeros (join zeros " 0"))
-        (when (!= n arity)
-          (let op (args (join "syscall" index) (join nr zeros)))
-          (raw s nr names 0 op 128)
-          (reject-heap s p probe))))
+        (let op (args (join "syscall" index) (join nr zeros)))
+        (raw s nr names 0 op 128)
+        (if (== n arity)
+          (body
+            (accept-raw s p probe))
+          (body
+            (reject-heap s p probe)))))
 
     (raw s "425" "entries params" 0 "syscall2 425 0 0" 128)
     (reject-heap s p probe)
@@ -1046,6 +1166,7 @@
       (let p (ref profile))
       (costs s p)
       (precision s p)
+      (omitted-bounds s p)
       (let n (modules s p))
       (invariants s p)
       (syscalls s p)
