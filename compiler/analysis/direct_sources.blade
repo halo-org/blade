@@ -119,23 +119,18 @@
     (entries (mut-slice Entry))
     (out (mut-slice Node))
     (used u64)
+    (runtime bool)
     (error (ref ContractError)))
 
-  (enum DeclarationSyntax u32
-    (Legacy 0)
-    (Canonical 1)
-    (Ghost 2))
-
-  (fn declaration-syntax ((source (slice u8)) (tree (slice Node))) DeclarationSyntax
+  (fn checked-syntax ((source (slice u8)) (tree (slice Node))) bool
     (uses (read source tree))
-    (bounds (stack 192) (steps 4398046511104))
+    (bounds (stack 152) (steps 4398046511104))
     (spec
-      (ensures (== result (module-declarations source tree))))
+      (ensures (== result (contains-contract-or-ghost source tree))))
 
     (let count (len tree))
     (assert (<= count 1048576))
     (let (mut top) (type u64 2))
-    (let (mut result-kind) (type DeclarationSyntax DeclarationSyntax.Legacy))
     (let (mut scope) (type u32 0))
     (for i 0 count
       (invariant (<= i count))
@@ -150,20 +145,17 @@
             (== k Tok.SpecFn)
             (== k Tok.GhostFn)
             (== k Tok.GhostEnum))
-          (return DeclarationSyntax.Ghost)))
-      (when (== k Tok.Contract) (set! result-kind DeclarationSyntax.Canonical))
+          (return true)))
+      (when (or (== k Tok.Contract) (== k Tok.Seq) (== k Tok.Map)) (return true))
       (when
-        (or
-          (== k Tok.Seq)
-          (== k Tok.Map)
-          (and
-            (== k Tok.Name)
-            (== node.size 3)
-            (or (== scope Tok.Struct) (== scope Tok.Contract) (== scope Tok.Instance))
-            (matches-word (window source node.start 3) "Int")))
-        (return DeclarationSyntax.Ghost)))
+        (and
+          (== k Tok.Name)
+          (== node.size 3)
+          (or (== scope Tok.Struct) (== scope Tok.Instance))
+          (matches-word (window source node.start 3) "Int"))
+        (return true)))
 
-    (return result-kind))
+    (return false))
 
   (fn check-ghosts
     ((path (slice u8))
@@ -171,7 +163,7 @@
       (tree (mut-slice Node))
       (facts (mut-slice GhostFact))) unit
     (uses linux (read path source) (write tree facts))
-    (bounds (stack 9624) (steps 110000000000000))
+    (bounds (stack 9680) (steps 125000000000000))
 
     (let issue (ghost-check source tree facts))
     (when (!= issue.code GhostError.Ok)
@@ -1387,9 +1379,41 @@
 
     (reject s d 0 "too many effect operations"))
 
+  (fn emit-proof ((s (ref Lowering)) (proof-id u64)) unit
+    (uses (write s))
+    (bounds (stack 264) (steps 2147483648))
+
+    (let slot s.used)
+    (let first (+ proof-id 2))
+    (let end (u64 (stop s proof-id)))
+    (assert (<= end 1048576))
+    (let (mut command) first)
+    (let (mut keep) false)
+    (for i first end
+      (invariant (>= i first) (<= i end))
+      (let node (at s.tree i))
+      (when (== i command)
+        (set! command node.end)
+        (set! keep
+          (or
+            (not s.runtime)
+            (== node.kind Tok.Decreases)
+            (and
+              (== node.kind Tok.By)
+              (< (+ i 1) command)
+              (spelled s (+ i 1) "trust")))))
+      (when keep
+        (when (== slot s.used) (put-node s proof-id Tok.Proof 0))
+        (let pos s.used)
+        (put-node s i node.kind node.flat)
+        (when (failed s) (return unit))
+        (set! (at s.out pos end) (+ pos (- (u64 node.end) i)))))
+
+    (close-node s slot))
+
   (fn emit-function ((s (ref Lowering)) (f u64)) unit
     (uses (write s))
-    (bounds (stack 616) (steps 14000000000))
+    (bounds (stack 608) (steps 14000000000))
 
     (let row (at s.entries (symbol s (+ f 1))))
     (let d (u64 row.definition))
@@ -1421,11 +1445,7 @@
     (close-node s parameters)
     (copy-range s (+ returns-id 1) (stop s returns-id))
     (emit-clauses s base d)
-    (when (!= row.proof-id 0)
-      (let proof-pos s.used)
-      (put-node s row.proof-id Tok.Proof 0)
-      (copy-range s (+ row.proof-id 2) (stop s row.proof-id))
-      (close-node s proof-pos))
+    (when (!= row.proof-id 0) (emit-proof s row.proof-id))
     (let body-pos s.used)
     (put-node s body-id Tok.Body 0)
     (binders s inputs group)
@@ -1448,7 +1468,9 @@
       (invariant (>= j exports))
       (when (== i j)
         (when (== (source-kind s j) Tok.Name)
-          (put-node s j Tok.Name (at s.tree j size)))
+          (let k (source-kind s (at s.entries (symbol s j) other)))
+          (when (not (or (== k Tok.SpecFn) (== k Tok.GhostFn) (== k Tok.GhostEnum)))
+            (put-node s j Tok.Name (at s.tree j size))))
         (set! i (stop s j))))
 
     (close-node s exports)
@@ -1484,14 +1506,15 @@
 
     (reject s first 0 "module declaration count exceeds contract workspace"))
 
-  (fn lower-contracts
+  (fn lower-module
     ((source (slice u8))
       (tree (slice Node))
       (out (mut-slice Node))
       (workspace (mut-slice u8))
-      (error (ref ContractError))) u64
+      (error (ref ContractError))
+      (runtime bool)) u64
     (uses (read source tree) (write out workspace error))
-    (bounds (stack 1072) (steps 286000000000000))
+    (bounds (stack 1088) (steps 286000000000000))
     (spec
       (requires (preorder-tree tree (len tree)) (disjoint tree out workspace))
       (ensures
@@ -1521,7 +1544,7 @@
       (type Lowering
         (Lowering source tree
           (view-as u32 (window workspace 0 keys))
-          (view-as Entry (window workspace keys bytes)) out 0 error)))
+          (view-as Entry (window workspace keys bytes)) out 0 runtime error)))
     (let s (ref state))
     (let exports (+ 2 (u64 (== (source-kind s 2) Tok.Pure))))
     (let first (stop s (stop s exports)))
@@ -1545,6 +1568,22 @@
     (emit-module s exports first)
     (when (or (failed s) (> s.used (len out))) (return 0))
     (return s.used))
+
+  (fn lower-contracts
+    ((source (slice u8))
+      (tree (slice Node))
+      (out (mut-slice Node))
+      (workspace (mut-slice u8))
+      (error (ref ContractError))) u64
+    (uses (read source tree) (write out workspace error))
+    (bounds (stack 1152) (steps 287000000000000))
+    (spec
+      (requires (preorder-tree tree (len tree)) (disjoint tree out workspace))
+      (ensures
+        (<= result (len out))
+        (implies (!= result 0) (resolved-contracts source tree out result))))
+
+    (lower-module source tree out workspace error false))
 
   (fn contract-span
     ((path (slice u8))
@@ -1587,11 +1626,11 @@
       (files (slice SourceFile))
       (base u64)) u64
     (uses linux (read path source files) (write tree scratch memory))
-    (bounds (stack 1280) (steps 287000000000000))
+    (bounds (stack 1304) (steps 287000000000000))
 
     (let input (window tree 0 count))
     (let (mut problem) (type ContractError))
-    (let n (u64 (lower-contracts source input scratch memory (ref problem))))
+    (let n (u64 (lower-module source input scratch memory (ref problem) true)))
     (when (== n 0)
       (when (and problem.needs-catalog (== (len files) 0)) (return 0))
       (let site (at tree problem.site))
@@ -1766,7 +1805,7 @@
       (validate bool)
       (table (ref Predictor))) u64
     (uses linux (read path source table) (write c tree tokens))
-    (bounds (stack 9848) (steps 1650000000000000))
+    (bounds (stack 9888) (steps 1650000000000000))
 
     (when (not c.syntax-only) (inline-tests c path tree source))
     (when
@@ -1776,10 +1815,8 @@
     (when c.syntax-only (return 0))
     (finish-origins c)
     (let raw (window tree 0 (at tree 0 end)))
-    (let syntax (declaration-syntax source raw))
-    (when (== syntax DeclarationSyntax.Legacy) (return 0))
-    (when (== syntax DeclarationSyntax.Ghost)
-      (check-ghosts path source raw (view-as GhostFact c.values)))
+    (when (not (checked-syntax source raw)) (return 0))
+    (check-ghosts path source raw (view-as GhostFact c.values))
     (let local-size
       (bind-contracts path source tree
         (at tree 0 end)
