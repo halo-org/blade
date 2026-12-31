@@ -1,0 +1,228 @@
+(module StreamScan
+  (pure)
+  (export ChunkFramer ScanKind ScanEvent scan-init scan-used scan-capacity scan-event
+    scan-feed-line scan-feed-sse scan-flush-eof)
+  (import)
+
+  (enum ScanKind u8
+    (NeedMore 0)
+    (Line 1)
+    (Event 2)
+    (TooLong 3))
+
+  (struct ScanEvent (open-record)
+    (kind ScanKind)
+    (consumed u64)
+    (data (slice u8)))
+
+  (type ChunkFramer Framer)
+
+  (struct Framer
+    (buffer (mut-slice u8))
+    (used u64)
+    (consumed u64)
+    (pending-break u64)
+    (cr bool)
+    (dropping bool)
+    (sse bool)
+    (kind ScanKind))
+
+  (fn scan-init ((buffer (mut-slice u8))) ChunkFramer
+    (uses (read buffer))
+    (bounds (stack 72) (heap 0) (steps 11))
+    (spec
+      (ensures
+        (== result.used 0)
+        (== result.consumed 0)
+        (== result.pending-break 0)
+        (== result.cr false)
+        (== result.dropping false)
+        (== result.sse false)
+        (== result.kind ScanKind.NeedMore)))
+
+    (return (Framer buffer 0 0 0 false false false ScanKind.NeedMore)))
+
+  (fn scan-used ((f (ref ChunkFramer))) u64
+    (uses (read f))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (unchanged f) (== result (old f.used)) (== result f.used)))
+
+    (return f.used))
+
+  (fn scan-capacity ((f (ref ChunkFramer))) u64
+    (uses (read f))
+    (bounds (stack 16) (heap 0) (steps 4))
+    (spec
+      (ensures (unchanged f)))
+
+    (return (len f.buffer)))
+
+  (fn scan-event ((f (ref ChunkFramer))) ScanEvent
+    (uses (read f))
+    (bounds (stack 88) (heap 0) (steps 9))
+    (spec
+      (ensures (== result (ScanEvent f.kind f.consumed (window f.buffer 0 f.used)))))
+
+    (return (ScanEvent f.kind f.consumed (window f.buffer 0 f.used))))
+
+  (fn advance ((used u64) (cap u64)) u64
+    (bounds (stack 16) (heap 0) (steps 12))
+    (spec
+      (ensures (<= result cap) (== result (select (>= used cap) 0 (+ used 1)))))
+
+    (when (>= used cap) (return 0))
+    (return (+ used 1)))
+
+  (fn reject-frame ((f (mut-ref ChunkFramer))) unit
+    (uses (write f))
+    (bounds (stack 24) (heap 0) (steps 12))
+    (spec
+      (ensures (== f.kind ScanKind.TooLong) (== f.used 0) (== f.dropping true)))
+
+    (set! f.used 0)
+    (set! f.dropping true)
+    (set! f.kind ScanKind.TooLong)
+    (return unit))
+
+  (fn append ((f (mut-ref ChunkFramer)) (byte u8)) unit
+    (uses (write f))
+    (bounds (stack 56) (heap 0) (steps 55))
+
+    (when f.dropping (return unit))
+    (let next (advance f.used (len f.buffer)))
+    (when (== next 0)
+      (reject-frame f)
+      (return unit))
+    (set! (at f.buffer f.used) byte)
+    (set! f.used next)
+    (return unit))
+
+  (fn materialize ((f (mut-ref ChunkFramer))) unit
+    (uses (write f))
+    (bounds (stack 88) (heap 0) (steps 199))
+
+    (when (== f.pending-break 2) (append f 13))
+    (when (!= f.pending-break 0) (append f 10))
+    (when f.cr (append f 13))
+    (set! f.pending-break 0)
+    (set! f.cr false)
+    (return unit))
+
+  (fn complete ((f (mut-ref ChunkFramer))) unit
+    (uses (write f))
+    (bounds (stack 24) (heap 0) (steps 13))
+
+    (if f.sse
+      (body
+        (set! f.kind ScanKind.Event))
+      (body
+        (set! f.kind ScanKind.Line)))
+    (return unit))
+
+  (fn accept ((f (mut-ref ChunkFramer)) (byte u8)) bool
+    (uses (write f))
+    (bounds (stack 112) (heap 0) (steps 343))
+
+    (when (== byte 10)
+      (when (and f.sse (== f.pending-break 0))
+        (set! f.pending-break (select f.cr (u64 2) (u64 1)))
+        (set! f.cr false)
+        (return false))
+      (set! f.pending-break 0)
+      (set! f.cr false)
+      (when f.dropping
+        (set! f.dropping false)
+        (return false))
+      (complete f)
+      (return true))
+    (when (or f.cr (and (!= f.pending-break 0) (!= byte 13))) (materialize f))
+    (if (== byte 13)
+      (body
+        (set! f.cr true))
+      (body
+        (append f byte)))
+    (return (== f.kind ScanKind.TooLong)))
+
+  (fn start ((f (mut-ref ChunkFramer)) (sse bool)) unit
+    (uses (write f))
+    (bounds (stack 24) (heap 0) (steps 34))
+
+    (when (!= f.kind ScanKind.NeedMore) (set! f.used 0))
+    (when (or f.dropping f.cr (!= f.pending-break 0) (!= f.used 0))
+      (assert (== f.sse sse)))
+    (set! f.kind ScanKind.NeedMore)
+    (set! f.sse sse)
+    (return unit))
+
+  (fn feed ((f (mut-ref ChunkFramer)) (chunk (slice u8))) u64
+    (uses (write f) (read chunk))
+    (bounds (stack 168) (heap 0) (steps 25296920))
+    (spec
+      (ensures
+        (<= result 65536)
+        (<= result (len chunk))
+        (implies (!= result 0) (!= (len chunk) 0))))
+
+    (when (== (len chunk) 0) (return 0))
+    (for i 0 65536
+      (invariant (<= i 65536) (<= i (len chunk)))
+      (when (== i (len chunk)) (return i))
+      (let byte (at chunk i))
+      (when (accept f byte)
+        (let n (+ i 1))
+        (assert (<= n (len chunk)))
+        (return n)))
+
+    (return 65536))
+
+  (fn publish ((f (mut-ref ChunkFramer)) (count u64)) unit
+    (uses (write f))
+    (bounds (stack 24) (heap 0) (steps 6))
+    (spec
+      (ensures
+        (== f.consumed (old count))
+        (unchanged f.used)
+        (unchanged f.pending-break)))
+
+    (set! f.consumed count)
+    (return unit))
+
+  (fn scan-feed-line ((f (mut-ref ChunkFramer)) (chunk (slice u8))) u64
+    (bounds (stack 208) (heap 0) (steps 25296981))
+    (spec
+      (requires (disjoint f chunk))
+      (ensures (<= result (len chunk))))
+
+    (start f false)
+    (let n (feed f chunk))
+    (publish f n)
+    (assert (<= n (len chunk)))
+    (return n))
+
+  (fn scan-feed-sse ((f (mut-ref ChunkFramer)) (chunk (slice u8))) u64
+    (bounds (stack 208) (heap 0) (steps 25296981))
+    (spec
+      (requires (disjoint f chunk))
+      (ensures (<= result (len chunk))))
+
+    (start f true)
+    (let n (feed f chunk))
+    (publish f n)
+    (assert (<= n (len chunk)))
+    (return n))
+
+  (fn scan-flush-eof ((f (mut-ref ChunkFramer))) bool
+    (bounds (stack 112) (heap 0) (steps 248))
+    (spec
+      (ensures (implies (not result) (unchanged f))))
+
+    (when
+      (or
+        (!= f.kind ScanKind.NeedMore) f.dropping
+        (and (== f.used 0) (== f.pending-break 0) (not f.cr)))
+      (return false))
+    (materialize f)
+    (set! f.consumed 0)
+    (when (not f.dropping) (complete f))
+    (return true)))
