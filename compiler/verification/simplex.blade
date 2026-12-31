@@ -1,0 +1,653 @@
+(module Simplex
+  (pure)
+  (export LiaWidth LiaMaxRows LiaMaxDepth LiaStride Simplex LiaRelation LiaStatus
+    SimplexProof Split simplex-init simplex-add simplex-push simplex-pop simplex-solve
+    simplex-check)
+  (import)
+
+  (const LiaWidth u64 32)
+
+  (const LiaMaxRows u64 64)
+
+  (const LiaMaxDepth u64 16)
+
+  (const LiaStride u64 80)
+
+  (const Overflow i64 0x8000000000000000)
+
+  (const Largest i64 0x7fffffffffffffff)
+
+  (enum LiaRelation u8
+    (Le 0)
+    (Lt 1)
+    (Eq 2)
+    (Ge 3)
+    (Gt 4))
+
+  (enum LiaStatus u8
+    (Unknown 0)
+    (FuelExceeded 1)
+    (Sat 2)
+    (Unsat 3))
+
+  (struct Simplex (open-record)
+    (variables u64)
+    (rows u64)
+    (levels u64)
+    (trail (array u64 64))
+    (coefficients (array i64 2048))
+    (rhs (array i64 64)))
+
+  (struct Split (open-record)
+    (variable u64)
+    (bound i64))
+
+  (struct SimplexProof (open-record)
+    (fuel u64)
+    (model (array i64 32))
+    (divisors (array i64 64))
+    (nodes u64)
+    (tree (array Split 63))
+    (weights (array i64 5040)))
+
+  (struct Path
+    (depth u64)
+    (parents (array u64 16))
+    (right (array bool 16)))
+
+  (struct Tableau
+    (rows u64)
+    (variables u64)
+    (basic (array u64 80))
+    (nonbasic (array u64 32))
+    (den (array i64 80))
+    (constant (array i64 80))
+    (coefficients (array i64 2560)))
+
+  (fn magnitude ((x i64)) i64
+    (bounds (stack 24) (heap 0) (steps 20))
+
+    (when (== x Overflow) (return Overflow))
+    (when (< x 0) (return (- (i64 0) x)))
+    x)
+
+  (fn with-sign ((negative bool) (x i64)) i64
+    (bounds (stack 16) (heap 0) (steps 11))
+
+    (when negative (return (- (i64 0) x)))
+    x)
+
+  (fn split-rhs ((right bool) (k i64)) i64
+    (bounds (stack 16) (heap 0) (steps 13))
+
+    (when right (return (- (- (i64 0) 1) k)))
+    k)
+
+  (fn product ((x i64) (y i64)) i64
+    (bounds (stack 64) (heap 0) (steps 71))
+
+    (when (or (== x Overflow) (== y Overflow)) (return Overflow))
+    (when (and (!= x 0) (> (magnitude y) (/ Largest (magnitude x)))) (return Overflow))
+    (* x y))
+
+  (fn sum ((x i64) (y i64)) i64
+    (bounds (stack 32) (heap 0) (steps 45))
+
+    (when (or (== x Overflow) (== y Overflow)) (return Overflow))
+    (when (and (> y 0) (> x (- Largest y))) (return Overflow))
+    (when (and (< y 0) (< x (- (- (i64 0) Largest) y))) (return Overflow))
+    (+ x y))
+
+  (fn gcd ((x i64) (y i64)) i64
+    (bounds (stack 48) (heap 0) (steps 2224))
+
+    (let (mut a) (type i64 x))
+    (let (mut b) (type i64 y))
+    (for i 0 96
+      (when (== b 0) (return a))
+      (let r (% a b))
+      (set! a b)
+      (set! b r))
+
+    Overflow)
+
+  (fn floor-quotient ((b i64) (d i64)) i64
+    (bounds (stack 24) (heap 0) (steps 23))
+
+    (let q (/ b d))
+    (when (and (< b 0) (!= (% b d) 0)) (return (- q 1)))
+    q)
+
+  (fn simplex-init ((s (mut-ref Simplex)) (variables u64)) bool
+    (bounds (stack 16) (heap 0) (steps 19))
+    (spec
+      (ensures
+        (== result (<= variables 32))
+        (implies result
+          (and (== s.variables variables) (== s.rows 0) (== s.levels 0)))))
+
+    (when (> variables LiaWidth) (return false))
+    (set! s.variables variables)
+    (set! s.rows 0)
+    (set! s.levels 0)
+    true)
+
+  (fn simplex-push ((s (mut-ref Simplex))) bool
+    (bounds (stack 32) (heap 0) (steps 23))
+    (spec
+      (ensures (implies result (== s.levels (+ (old s.levels) 1)))))
+
+    (when (or (>= s.levels LiaMaxRows) (> s.rows LiaMaxRows)) (return false))
+    (set! (at s.trail s.levels) s.rows)
+    (set! s.levels (+ s.levels 1))
+    true)
+
+  (fn simplex-pop ((s (mut-ref Simplex))) bool
+    (bounds (stack 40) (heap 0) (steps 40))
+    (spec
+      (ensures (implies result (== s.levels (- (old s.levels) 1)))))
+
+    (when (or (== s.levels 0) (> s.levels LiaMaxRows)) (return false))
+    (let start (at s.trail (- s.levels 1)))
+    (when (or (> start s.rows) (> start LiaMaxRows)) (return false))
+    (set! s.rows start)
+    (set! s.levels (- s.levels 1))
+    true)
+
+  (fn append-row ((s (mut-ref Simplex)) (a (slice i64)) (negate bool) (b i64)) unit
+    (bounds (stack 96) (heap 0) (steps 958))
+
+    (let n (len a))
+    (assert (<= n 32))
+    (let start (* LiaWidth s.rows))
+    (for j 0 n
+      (let x (at a j))
+      (set! (at s.coefficients (+ start j)) (with-sign negate x)))
+
+    (set! (at s.rhs s.rows) b)
+    (set! s.rows (+ s.rows 1))
+    unit)
+
+  (fn simplex-add
+    ((s (mut-ref Simplex)) (a (slice i64)) (relation LiaRelation) (rhs i64)) bool
+    (bounds (stack 184) (heap 0) (steps 2530))
+    (spec
+      (ensures (implies result (and (<= s.rows 64) (> s.rows (old s.rows))))))
+
+    (let n (len a))
+    (when
+      (or
+        (> (u8 relation) 4)
+        (!= n s.variables)
+        (> n 32)
+        (>= s.rows LiaMaxRows)
+        (== rhs Overflow))
+      (return false))
+    (when (and (== relation LiaRelation.Eq) (>= s.rows 63)) (return false))
+    (assert (<= n 32))
+    (for j 0 n
+      (when (== (at a j) Overflow) (return false)))
+
+    (let negate (or (== relation LiaRelation.Ge) (== relation LiaRelation.Gt)))
+    (let (mut b) (type i64 (with-sign negate rhs)))
+    (when (or (== relation LiaRelation.Lt) (== relation LiaRelation.Gt))
+      (set! b (sum b (- (i64 0) 1)))
+      (when (== b Overflow) (return false)))
+    (append-row s a negate b)
+    (when (== relation LiaRelation.Eq) (append-row s a true (- (i64 0) rhs)))
+    true)
+
+  (fn spend ((p (mut-ref SimplexProof))) bool
+    (bounds (stack 24) (heap 0) (steps 15))
+
+    (when (== p.fuel 0) (return false))
+    (set! p.fuel (- p.fuel 1))
+    true)
+
+  (fn tighten ((s (ref Simplex)) (p (mut-ref SimplexProof))) LiaStatus
+    (bounds (stack 144) (heap 0) (steps 4665310))
+
+    (let m (u64 s.rows))
+    (let n (u64 s.variables))
+    (when (> m 64) (return LiaStatus.Unknown))
+    (when (> n 32) (return LiaStatus.Unknown))
+    (for i 0 m
+      (when (not (spend p)) (return LiaStatus.FuelExceeded))
+      (when (== (at s.rhs i) Overflow) (return LiaStatus.Unknown))
+      (let (mut d) (type i64))
+      (for j 0 n
+        (let v (at s.coefficients (+ (* i LiaWidth) j)))
+        (when (== v Overflow) (return LiaStatus.Unknown))
+        (when (!= d 1) (set! d (gcd d (magnitude v)))))
+
+      (when (< d 0) (return LiaStatus.Unknown))
+      (when (== d 0) (set! d 1))
+      (set! (at p.divisors i) d))
+
+    LiaStatus.Sat)
+
+  (fn load-tableau
+    ((s (ref Simplex)) (p (ref SimplexProof)) (path (ref Path)) (t (mut-ref Tableau)))
+    unit
+    (bounds (stack 216) (heap 0) (steps 59074))
+
+    (let n (u64 s.variables))
+    (let m (u64 s.rows))
+    (let depth (u64 path.depth))
+    (assert (<= m 64))
+    (assert (<= n 32))
+    (assert (<= depth 16))
+    (set! t.variables n)
+    (set! t.rows (+ m depth))
+    (for j 0 n
+      (set! (at t.nonbasic j) j))
+
+    (for i 0 m
+      (let d (at p.divisors i))
+      (set! (at t.den i) 1)
+      (set! (at t.basic i) (+ n i))
+      (set! (at t.constant i) (floor-quotient (at s.rhs i) d))
+      (for j 0 n
+        (let cell (+ (* LiaWidth i) j))
+        (set! (at t.coefficients cell) (- (i64 0) (/ (at s.coefficients cell) d)))))
+
+    (for level 0 depth
+      (let i (+ m level))
+      (let parent (at path.parents level))
+      (let right (at path.right level))
+      (let k (at p.tree parent bound))
+      (set! (at t.den i) 1)
+      (set! (at t.basic i) (+ n i))
+      (set! (at t.constant i) (split-rhs right k))
+      (for j 0 n
+        (set! (at t.coefficients (+ (* LiaWidth i) j)) 0))
+
+      (set!
+        (at t.coefficients (+ (* LiaWidth i) (at p.tree parent variable)))
+        (with-sign (not right) 1)))
+
+    unit)
+
+  (fn leaf ((p (mut-ref SimplexProof)) (node u64)) unit
+    (bounds (stack 56) (heap 0) (steps 1054))
+
+    (set! (at p.tree node) (Split LiaWidth 0))
+    (for i 0 80
+      (set! (at p.weights (+ (* node LiaStride) i)) 0))
+
+    unit)
+
+  (struct Edge
+    (source u64)
+    (target u64))
+
+  (fn difference-logic ((t (ref Tableau)) (p (mut-ref SimplexProof))) LiaStatus
+    (bounds (stack 1864) (heap 0) (steps 441708))
+
+    (let m (u64 t.rows))
+    (let n (u64 t.variables))
+    (assert (<= m 64))
+    (assert (<= n 32))
+    (let (mut edges) (type (array Edge 64)))
+    (let (mut distances) (type (array i64 33)))
+    (let (mut predecessor) (type (array u64 33)))
+    (for i 0 m
+      (let (mut src) (type u64 n))
+      (let (mut dst) (type u64 n))
+      (for j 0 n
+        (let a (at t.coefficients (+ (* i LiaWidth) j)))
+        (when (> a 0)
+          (when (or (!= a 1) (!= src n)) (return LiaStatus.Unknown))
+          (set! src j))
+        (when (< a 0)
+          (when (or (!= a (- (i64 0) 1)) (!= dst n)) (return LiaStatus.Unknown))
+          (set! dst j)))
+
+      (set! (at edges i) (Edge src dst)))
+
+    (let vertices (u64 (+ n 1)))
+    (assert (<= vertices 33))
+    (let (mut last) (type u64))
+    (for pass 0 vertices
+      (set! last vertices)
+      (for i 0 m
+        (when (not (spend p)) (return LiaStatus.FuelExceeded))
+        (let dst (at edges i target))
+        (let d (sum (at distances (at edges i source)) (at t.constant i)))
+        (when (== d Overflow) (return LiaStatus.Unknown))
+        (when (< d (at distances dst))
+          (set! (at distances dst) d)
+          (set! (at predecessor dst) i)
+          (set! last dst)))
+
+      (when (== last vertices)
+        (for j 0 n
+          (let x (sum (at distances j) (- (i64 0) (at distances n))))
+          (when (== x Overflow) (return LiaStatus.Unknown))
+          (set! (at p.model j) x))
+
+        (return LiaStatus.Sat)))
+
+    (for i 0 vertices
+      (set! last (at edges (at predecessor last) source)))
+
+    (let first (u64 last))
+    (leaf p 0)
+    (for i 0 vertices
+      (let row (at predecessor last))
+      (set! (at p.weights row) 1)
+      (set! last (at edges row source))
+      (when (== last first) (return LiaStatus.Unsat)))
+
+    LiaStatus.Unknown)
+
+  (fn reduce-row ((t (mut-ref Tableau)) (i u64)) bool
+    (bounds (stack 144) (heap 0) (steps 75392))
+
+    (let n (u64 t.variables))
+    (assert (<= n 32))
+    (let start (* LiaWidth i))
+    (let (mut d) (type i64 (gcd (at t.den i) (magnitude (at t.constant i)))))
+    (for j 0 n
+      (when (== d 1) (return true))
+      (set! d (gcd d (magnitude (at t.coefficients (+ start j))))))
+
+    (when (< d 1) (return false))
+    (set! (at t.den i) (/ (at t.den i) d))
+    (set! (at t.constant i) (/ (at t.constant i) d))
+    (for j 0 n
+      (let cell (+ start j))
+      (set! (at t.coefficients cell) (/ (at t.coefficients cell) d)))
+
+    true)
+
+  (fn substitute ((t (mut-ref Tableau)) (i u64) (row u64) (col u64)) bool
+    (bounds (stack 272) (heap 0) (steps 85203))
+
+    (let start (* LiaWidth i))
+    (let factor (at t.coefficients (+ start col)))
+    (when (== factor 0) (return true))
+    (let n (u64 t.variables))
+    (assert (<= n 32))
+    (let d (gcd (at t.den row) (magnitude factor)))
+    (when (< d 1) (return false))
+    (let left (/ (at t.den row) d))
+    (let right (/ factor d))
+    (let den (product left (at t.den i)))
+    (let b (sum (product left (at t.constant i)) (product right (at t.constant row))))
+    (when (or (== den Overflow) (== b Overflow)) (return false))
+    (set! (at t.den i) den)
+    (set! (at t.constant i) b)
+    (set! (at t.coefficients (+ start col)) 0)
+    (for j 0 n
+      (let cell (+ start j))
+      (let a
+        (sum
+          (product left (at t.coefficients cell))
+          (product right (at t.coefficients (+ (* LiaWidth row) j)))))
+      (when (== a Overflow) (return false))
+      (set! (at t.coefficients cell) a))
+
+    (reduce-row t i))
+
+  (fn pivot ((t (mut-ref Tableau)) (row u64) (col u64)) bool
+    (bounds (stack 400) (heap 0) (steps 6818475))
+
+    (let n (u64 t.variables))
+    (let m (u64 t.rows))
+    (assert (<= n 32))
+    (assert (<= m 80))
+    (let start (* LiaWidth row))
+    (let c (at t.coefficients (+ start col)))
+    (let leaving (u64 (at t.basic row)))
+    (set! (at t.basic row) (at t.nonbasic col))
+    (set! (at t.nonbasic col) leaving)
+    (set! (at t.coefficients (+ start col)) (- (i64 0) (at t.den row)))
+    (set! (at t.den row) (magnitude c))
+    (when (> c 0)
+      (set! (at t.constant row) (- (i64 0) (at t.constant row)))
+      (for j 0 n
+        (let cell (+ start j))
+        (set! (at t.coefficients cell) (- (i64 0) (at t.coefficients cell)))))
+    (for i 0 m
+      (when (and (!= i row) (not (substitute t i row col))) (return false)))
+
+    true)
+
+  (fn violated-slack ((t (ref Tableau))) u64
+    (bounds (stack 64) (heap 0) (steps 2740))
+
+    (let m (u64 t.rows))
+    (assert (<= m 80))
+    (let (mut row) (type u64 m))
+    (for i 0 m
+      (let id (at t.basic i))
+      (when
+        (and
+          (>= id t.variables)
+          (< (at t.constant i) 0)
+          (or (== row m) (< id (at t.basic row))))
+        (set! row i)))
+
+    row)
+
+  (fn entering-column ((t (ref Tableau)) (row u64)) u64
+    (bounds (stack 80) (heap 0) (steps 1460))
+
+    (let n (u64 t.variables))
+    (assert (<= n 32))
+    (let (mut col) (type u64 n))
+    (for j 0 n
+      (let id (at t.nonbasic j))
+      (let a (at t.coefficients (+ (* LiaWidth row) j)))
+      (when
+        (and
+          (or (> a 0) (and (< id n) (!= a 0)))
+          (or (== col n) (< id (at t.nonbasic col))))
+        (set! col j)))
+
+    col)
+
+  (fn explain-conflict
+    ((t (ref Tableau)) (p (mut-ref SimplexProof)) (node u64) (row u64)) unit
+    (bounds (stack 136) (heap 0) (steps 2211))
+
+    (leaf p node)
+    (let n (u64 t.variables))
+    (assert (<= n 32))
+    (let start (* node LiaStride))
+    (set! (at p.weights (+ start (- (at t.basic row) n))) (at t.den row))
+    (for j 0 n
+      (let id (at t.nonbasic j))
+      (when (>= id n)
+        (let a (at t.coefficients (+ (* LiaWidth row) j)))
+        (set! (at p.weights (+ start (- id n))) (- (i64 0) a))))
+
+    unit)
+
+  (fn relaxation ((t (mut-ref Tableau)) (p (mut-ref SimplexProof)) (node u64)) LiaStatus
+    (bounds (stack 464) (heap 0) (steps 1747187464))
+
+    (for step 0 256
+      (when (not (spend p)) (return LiaStatus.FuelExceeded))
+      (let row (violated-slack t))
+      (when (== row t.rows) (return LiaStatus.Sat))
+      (let col (entering-column t row))
+      (when (== col t.variables)
+        (explain-conflict t p node row)
+        (return LiaStatus.Unsat))
+      (when (not (pivot t row col)) (return LiaStatus.Unknown)))
+
+    LiaStatus.FuelExceeded)
+
+  (fn integral-model ((t (ref Tableau)) (p (mut-ref SimplexProof)) (node u64)) bool
+    (bounds (stack 152) (heap 0) (steps 5997))
+
+    (let n (u64 t.variables))
+    (let m (u64 t.rows))
+    (assert (<= n 32))
+    (assert (<= m 80))
+    (for j 0 n
+      (set! (at p.model j) 0))
+
+    (for i 0 m
+      (let id (at t.basic i))
+      (when (< id n)
+        (let num (at t.constant i))
+        (let den (at t.den i))
+        (when (!= (% num den) 0)
+          (set! (at p.tree node) (Split id (floor-quotient num den)))
+          (return false))
+        (set! (at p.model id) (/ num den))))
+
+    true)
+
+  (fn descend ((path (mut-ref Path)) (node u64)) bool
+    (bounds (stack 32) (heap 0) (steps 23))
+
+    (when (>= path.depth LiaMaxDepth) (return false))
+    (set! (at path.parents path.depth) node)
+    (set! (at path.right path.depth) false)
+    (set! path.depth (+ path.depth 1))
+    true)
+
+  (fn next-branch ((path (mut-ref Path))) bool
+    (bounds (stack 48) (heap 0) (steps 520))
+
+    (for i 0 16
+      (when (== path.depth 0) (return false))
+      (let top (- path.depth 1))
+      (when (not (at path.right top))
+        (set! (at path.right top) true)
+        (return true))
+      (set! path.depth top))
+
+    false)
+
+  (fn search ((s (ref Simplex)) (p (mut-ref SimplexProof))) LiaStatus
+    (bounds (stack 24744) (heap 0) (steps 110104778840))
+
+    (let (mut t) (type Tableau))
+    (let (mut path) (type Path))
+    (for node 0 63
+      (when (not (spend p)) (return LiaStatus.FuelExceeded))
+      (load-tableau s p (ref path) (mut-ref t))
+      (when (== node 0)
+        (let fast (difference-logic (ref t) p))
+        (when (== fast LiaStatus.Unsat) (set! p.nodes 1))
+        (when (!= fast LiaStatus.Unknown) (return fast)))
+      (let status (relaxation (mut-ref t) p node))
+      (when (or (== status LiaStatus.FuelExceeded) (== status LiaStatus.Unknown))
+        (return status))
+      (if (== status LiaStatus.Unsat)
+        (body
+          (when (not (next-branch (mut-ref path)))
+            (set! p.nodes (+ node 1))
+            (return LiaStatus.Unsat)))
+        (body
+          (when (integral-model (ref t) p node) (return LiaStatus.Sat))
+          (when (not (descend (mut-ref path) node)) (return LiaStatus.FuelExceeded)))))
+
+    LiaStatus.FuelExceeded)
+
+  (fn satisfies ((s (ref Simplex)) (p (ref SimplexProof))) bool
+    (bounds (stack 168) (heap 0) (steps 286360))
+
+    (let m (u64 s.rows))
+    (let n (u64 s.variables))
+    (assert (<= m 64))
+    (assert (<= n 32))
+    (for i 0 m
+      (let (mut total) (type i64))
+      (for j 0 n
+        (let a (at s.coefficients (+ (* i LiaWidth) j)))
+        (set! total (sum total (product a (at p.model j)))))
+
+      (when (or (== total Overflow) (> total (at s.rhs i))) (return false)))
+
+    true)
+
+  (fn check-leaf ((s (ref Simplex)) (p (ref SimplexProof)) (path (ref Path)) (node u64))
+    bool
+    (bounds (stack 568) (heap 0) (steps 335431))
+
+    (let m (u64 s.rows))
+    (let n (u64 s.variables))
+    (let depth (u64 path.depth))
+    (assert (<= m 64))
+    (assert (<= n 32))
+    (assert (<= depth 16))
+    (let start (* node LiaStride))
+    (let (mut lhs) (type (array i64 32)))
+    (let (mut rhs) (type i64))
+    (for i 0 m
+      (let w (at p.weights (+ start i)))
+      (let d (at p.divisors i))
+      (let b (at s.rhs i))
+      (when (or (< w 0) (<= d 0) (== b Overflow)) (return false))
+      (set! rhs (sum rhs (product w (floor-quotient b d))))
+      (for j 0 n
+        (let a (at s.coefficients (+ (* LiaWidth i) j)))
+        (when (or (== a Overflow) (!= (% a d) 0)) (return false))
+        (set! (at lhs j) (sum (at lhs j) (product w (/ a d))))))
+
+    (for level 0 depth
+      (let parent (at path.parents level))
+      (let j (at p.tree parent variable))
+      (let k (at p.tree parent bound))
+      (let w (at p.weights (+ start m level)))
+      (when (< w 0) (return false))
+      (let right (at path.right level))
+      (let b (split-rhs right k))
+      (set! rhs (sum rhs (product w b)))
+      (set! (at lhs j) (sum (at lhs j) (with-sign right w))))
+
+    (let used (+ m depth))
+    (for i used 80
+      (when (!= (at p.weights (+ start i)) 0) (return false)))
+
+    (for j 0 n
+      (when (!= (at lhs j) 0) (return false)))
+
+    (and (!= rhs Overflow) (< rhs 0)))
+
+  (fn simplex-check ((s (ref Simplex)) (p (ref SimplexProof))) bool
+    (bounds (stack 808) (heap 0) (steps 21171183))
+    (spec
+      (ensures (implies result (and (> p.nodes 0) (<= p.nodes 63)))))
+
+    (when (or (> s.rows LiaMaxRows) (> s.variables LiaWidth)) (return false))
+    (let count (u64 p.nodes))
+    (when (> count 63) (return false))
+    (let (mut path) (type Path))
+    (for node 0 count
+      (let x (at p.tree node variable))
+      (let k (at p.tree node bound))
+      (if (== x LiaWidth)
+        (body
+          (when (or (!= k 0) (not (check-leaf s p (ref path) node))) (return false))
+          (when (not (next-branch (mut-ref path))) (return (== (+ node 1) count))))
+        (body
+          (when (or (>= x s.variables) (== k Overflow) (== k Largest)) (return false))
+          (when (not (descend (mut-ref path) node)) (return false)))))
+
+    false)
+
+  (fn simplex-solve ((s (ref Simplex)) (fuel u64) (p (mut-ref SimplexProof))) LiaStatus
+    (bounds (stack 24792) (heap 0) (steps 110130901746))
+    (spec
+      (ensures
+        (implies (== result LiaStatus.Unsat) (> p.nodes 0))
+        (implies (== result LiaStatus.Sat) (== p.nodes 0))))
+
+    (set! p.nodes 0)
+    (set! p.fuel fuel)
+    (let init (tighten s p))
+    (when (!= init LiaStatus.Sat) (return init))
+    (let status (search s p))
+    (when (and (== status LiaStatus.Sat) (not (satisfies s p)))
+      (return LiaStatus.Unknown))
+    (when (and (== status LiaStatus.Unsat) (not (simplex-check s p)))
+      (set! p.nodes 0)
+      (return LiaStatus.Unknown))
+    status))
