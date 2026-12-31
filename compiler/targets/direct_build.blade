@@ -3,7 +3,7 @@
   (import Arena Cache Check Diag DirectAsync DirectAudit DirectCodegen DirectContext
     DirectEffects DirectFragments DirectGenerics DirectImage DirectPatterns DirectProof
     DirectProviders DirectQuery DirectRegisters DirectResources DirectSources Fmt Lex
-    Manifest Mir Parse Session TVal Vcgen X64)
+    Manifest Mir Normalize Parse Session TVal Vcgen X64)
 
   (fn check-layout ((c (ref Driver)) (record u64)) bool
     (uses linux (write c))
@@ -480,6 +480,50 @@
 
     (return (+ position (- end start))))
 
+  (struct PortableSlot
+    (position u32)
+    (owner u32))
+
+  (fn portable-blocks ((nodes (mut-slice Node)) (count u64) (work (mut-slice u8))) u64
+    (uses (write nodes work))
+    (bounds (stack 232) (steps 67108864))
+
+    (let slots (view-as PortableSlot work))
+    (let limit (+ count 1))
+    (assert (<= limit 65537))
+    (for i 0 limit
+      (set! (at slots i owner) 0))
+
+    (let (mut size) count)
+    (for i 0 limit
+      (when (and (< i count) (== (at nodes i kind) Tok.When))
+        (set! (at slots (at nodes (+ i 1) end) owner) i))
+      (when (!= (at slots i owner) 0) (set! size (+ size 1)))
+      (set! (at slots i position) (+ i (- size count))))
+
+    (when (> size (len nodes)) (return 0))
+    (assert (<= count 65536))
+    (for reverse 0 count
+      (let i (- count (+ reverse 1)))
+      (let target (u64 (at slots i position)))
+      (set! (at nodes target) (at nodes i))
+      (let node (ref (at nodes target)))
+      (let end (ref (at slots node.end)))
+      (set! node.end (- end.position (u32 (and (!= end.owner 0) (< end.owner i)))))
+      (let child (+ target 1))
+      (when
+        (or
+          (== node.kind Tok.On)
+          (and (== node.kind Tok.Let) (>= (at nodes child flat) 0x80000000)))
+        (set! node.flat (at slots node.flat position)))
+      (when (== node.kind Tok.When)
+        (let arm (at nodes child end))
+        (let (mut site) node.start)
+        (when (< (+ arm 1) node.end) (set! site (at nodes (+ arm 1) start)))
+        (set! (at nodes arm) (Node Tok.Body site 0 node.end Destination.Statement))))
+
+    size)
+
   (fn portable-view
     ((c (ref Driver))
       (tokens (mut-slice Token))
@@ -557,9 +601,12 @@
         (when (> cap 4294967295) (set! (at out (next-index first) flat) 4294967295))))
 
     (set! (at out 0 end) position)
-    (set! view.nodes (window out 0 position))
     (set! view.source (window c.source 0 c.size))
     (set! view.work (window data 1310720 7077888))
+    (set! position (portable-blocks out position view.work))
+    (when (zero-word position)
+      (fx-error c 1 0 "specialized module exceeds target node limit"))
+    (set! view.nodes (window out 0 position))
     (set! c.out.used 0)
     (return 0))
 
@@ -789,6 +836,18 @@
     (let bytes (view-as u8 (window src start count)))
     (copy-snapshot (view-as u8 (window dst position count)) bytes (len bytes)))
 
+  (fn update-peak ((c (ref Driver)) (tree (ref SavedTree)) (start u64)) unit
+    (uses (read c) (write tree))
+    (bounds (stack 56) (steps 16777216))
+
+    (let count (u64 c.count))
+    (assert (<= count 262144))
+    (let (mut peak) (- count start))
+    (for i start count
+      (when (== (at c.nodes i kind) Tok.When) (set! peak (+ peak 1))))
+
+    (when (> peak tree.peak) (set! tree.peak peak)))
+
   (fn revision-file
     ((c (ref Driver))
       (tokens (mut-slice Token))
@@ -851,7 +910,7 @@
       (copy-nodes revision.fresh 0 revision.prior 0 start))
     (set! tree.root start)
     (set! tree.count size)
-    (when (> size tree.peak) (set! tree.peak size))
+    (when (not ready) (update-peak c tree start))
     (when (or revision.moving (not tree.same))
       (let (mut snapshot) revision.prior)
       (when revision.moving (set! snapshot revision.fresh))
