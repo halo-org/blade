@@ -1,0 +1,462 @@
+(module NetCases
+  (export main)
+  (import Net LinuxNet)
+
+  (fn wire ((buf (mut-slice u8)) (text (slice u8))) unit
+    (uses (read text) (write buf))
+
+    (let n (len text))
+    (assert (<= n 128))
+    (assert (<= n (len buf)))
+    (for i 0 n
+      (invariant (<= i n))
+      (let c (at text i))
+      (set! (at buf i) (select (== c 94) (u8 13) c)))
+
+    (return unit))
+
+  (fn same ((got (slice u8)) (want (slice u8))) unit
+    (uses (read got want))
+
+    (let n (len want))
+    (assert (== (len got) n))
+    (assert (<= n 128))
+    (for i 0 n
+      (invariant (<= i n))
+      (assert (== (at got i) (at want i))))
+
+    (return unit))
+
+  (fn expect ((conn u64) (want (slice u8)) (chunk u64)) unit
+    (uses Network (read want))
+
+    (let size (len want))
+    (assert (<= size 128))
+    (let (mut buf) (type (array u8 130)))
+    (set! (at buf 0) 71)
+    (set! (at buf (+ size 1)) 97)
+    (let (mut got) (type u64 0))
+    (for i 0 128
+      (invariant (<= i 128))
+      (when (< got size)
+        (let left (- size got))
+        (let n (Network.net-recv conn (window buf (+ got 1) left)))
+        (assert (> n 0))
+        (assert (<= (u64 n) left))
+        (when (!= chunk 0) (assert (== n (select (< left chunk) left chunk))))
+        (set! got (+ got (u64 n)))))
+
+    (assert (== got size))
+    (assert (== (at buf 0) 71))
+    (assert (== (at buf (+ size 1)) 97))
+    (same (window buf 1 size) want)
+    (return unit))
+
+  (fn exchange ((listener u64) (port u16) (chunk u64)) u64
+    (uses Network)
+
+    (when (== port 0) (return (Network.net-listen 0 4)))
+    (let request
+      "GET /status HTTP/1.1^\nHost: localhost^\nUser-Agent: test^\nConnection: close^\n^\n")
+    (let response
+      "HTTP/1.1 200 OK^\nContent-Length: 11^\nConnection: close^\n^\nhello world")
+    (let (mut req) (type (array u8 128)))
+    (let (mut res) (type (array u8 128)))
+    (wire req request)
+    (wire res response)
+    (let client (Network.net-connect Loopback port))
+    (assert (>= client 0))
+    (let first (Network.net-send client (window req 0 (len request))))
+    (assert (> first 0))
+    (assert (<= (u64 first) (len request)))
+    (when (!= chunk 0) (assert (== first chunk)))
+    (let left (- (len request) (u64 first)))
+    (assert (== (net-send-all client (window req first left)) left))
+    (let server (Network.net-accept listener))
+    (assert (>= server 0))
+    (assert (!= client server))
+    (expect server (window req 0 (len request)) chunk)
+    (assert (== (net-send-all server (window res 0 (len response))) (len response)))
+    (assert (== (Network.net-close server) 0))
+    (expect client (window res 0 (len response)) chunk)
+    (let (mut sentinel) (type (array u8 1)))
+    (set! (at sentinel 0) 73)
+    (assert (== (Network.net-recv client sentinel) 0))
+    (assert (== (at sentinel 0) 73))
+    (assert (== (Network.net-close client) 0))
+    (assert (== (Network.net-close listener) 0))
+    (return 0))
+
+  (fn memory ((net (mut-ref MemNet)) (listener u64) (port u16) (chunk u64)) u64
+    (uses (write net))
+
+    (return
+      (handle (exchange listener port chunk)
+        (with Network (state net)
+          (op net-listen ((port u16) (backlog u32)) i64
+            (return (mem-net-listen net port backlog)))
+          (op net-accept ((listener u64)) i64
+            (return (mem-net-accept net listener)))
+          (op net-connect ((ip-be u32) (port u16)) i64
+            (return (mem-net-connect net ip-be port)))
+          (op net-send ((conn u64) (src (slice u8))) i64
+            (return (mem-net-send net conn src)))
+          (op net-recv ((conn u64) (dst (mut-slice u8))) i64
+            (return (mem-net-recv net conn dst)))
+          (op net-close ((handle u64)) i64
+            (return (mem-net-close net handle)))))))
+
+  (fn live ((net (mut-ref LinuxNet)) (listener u64) (port u16)) u64
+    (uses linux (write net))
+
+    (return
+      (handle (exchange listener port 0)
+        (with Network (state net)
+          (op net-listen ((port u16) (backlog u32)) i64
+            (return (linux-net-listen net port backlog)))
+          (op net-accept ((listener u64)) i64
+            (return (linux-net-accept listener)))
+          (op net-connect ((ip-be u32) (port u16)) i64
+            (return (linux-net-connect net ip-be port)))
+          (op net-send ((conn u64) (src (slice u8))) i64
+            (return (linux-net-send conn src)))
+          (op net-recv ((conn u64) (dst (mut-slice u8))) i64
+            (return (linux-net-recv conn dst)))
+          (op net-close ((handle u64)) i64
+            (return (linux-net-close handle)))))))
+
+  (fn schedules () unit
+    (let (mut listeners) (type (array MemListener 1)))
+    (let (mut pipes) (type (array MemPipe 1)))
+    (let (mut storage) (type (array u8 256)))
+    (let (mut net) (type MemNet (mem-net-init listeners pipes storage)))
+    (for chunk 1 65
+      (invariant (<= chunk 65))
+      (mem-net-configure (mut-ref net) chunk 0)
+      (let listener (memory (mut-ref net) 0 0 chunk))
+      (assert (>= (i64 listener) 0))
+      (let port (mem-net-port (ref net) listener))
+      (assert (!= port 0))
+      (assert (== (memory (mut-ref net) listener port chunk) 0))
+      (assert (== (mem-net-port (ref net) listener) 0))
+      (assert (== (mem-net-connections (ref net)) 0)))
+
+    (return unit))
+
+  (fn loopback () unit
+    (uses linux)
+
+    (let (mut net) (type LinuxNet))
+    (let listener (live (mut-ref net) 0 0))
+    (assert (>= (i64 listener) 0))
+    (let port (linux-net-port (mut-ref net) listener))
+    (let forged (+ listener 0x100000000))
+    (assert (== (linux-net-port (mut-ref net) forged) 0))
+    (assert (< (i64 (linux-net-close forged)) 0))
+    (assert (< (i64 (linux-net-listen (mut-ref net) port 1)) 0))
+    (assert (< (i64 (linux-net-listen (mut-ref net) 0 0)) 0))
+    (assert (< (i64 (linux-net-connect (mut-ref net) Loopback 0)) 0))
+    (assert (!= port 0))
+    (assert (== (live (mut-ref net) listener port) 0))
+    (return unit))
+
+  (fn read-bytes ((net (ref MemNet)) (conn u64) (want (slice u8))) unit
+    (uses (write net) (read want))
+
+    (let (mut buf) (type (array u8 8)))
+    (let n (len want))
+    (assert (< n 8))
+    (set! (at buf n) 201)
+    (assert (== (mem-net-recv net conn (window buf 0 n)) n))
+    (same (window buf 0 n) want)
+    (assert (== (at buf n) 201))
+    (return unit))
+
+  (fn invalid ((net (ref MemNet)) (id u64)) unit
+    (uses (write net))
+
+    (let (mut buf) (type (array u8 1)))
+    (set! (at buf 0) 201)
+    (assert (< (i64 (mem-net-send net id "x")) 0))
+    (assert (< (i64 (mem-net-recv net id buf)) 0))
+    (assert (== (at buf 0) 201))
+    (assert (< (i64 (mem-net-close net id)) 0))
+    (assert (< (i64 (mem-net-accept net id)) 0))
+    (assert (== (mem-net-port net id) 0))
+    (return unit))
+
+  (fn duplex () unit
+    (let (mut listeners) (type (array MemListener 2)))
+    (let (mut pipes) (type (array MemPipe 3)))
+    (let (mut storage) (type (array u8 42)))
+    (let (mut net) (type MemNet (mem-net-init listeners pipes storage)))
+    (let (mut buf) (type (array u8 8)))
+    (invalid (ref net) 0)
+    (invalid (ref net) 0xffffffffffffffff)
+    (assert (< (i64 (mem-net-listen (ref net) 80 0)) 0))
+    (assert (< (i64 (mem-net-listen (ref net) 80 0x80000000)) 0))
+    (let a (mem-net-listen (ref net) 49152 2))
+    (assert (>= (i64 a) 0))
+    (assert (< (i64 (mem-net-listen (ref net) 49152 1)) 0))
+    (let b (mem-net-listen (ref net) 0 1))
+    (assert (== (mem-net-port (ref net) b) 49153))
+    (assert (< (i64 (mem-net-listen (ref net) 80 1)) 0))
+    (assert (< (i64 (mem-net-connect (ref net) Loopback 80)) 0))
+    (assert (< (i64 (mem-net-connect (ref net) 0x7f000002 49152)) 0))
+    (assert (< (i64 (mem-net-accept (ref net) a)) 0))
+    (let c1 (mem-net-connect (ref net) Loopback 49152))
+    (let c2 (mem-net-connect (ref net) Loopback 49152))
+    (assert (< (i64 (mem-net-connect (ref net) Loopback 49152)) 0))
+    (assert (< (i64 (mem-net-send (ref net) b "!")) 0))
+    (assert (< (i64 (mem-net-accept (ref net) c1)) 0))
+    (invalid (ref net) (+ c1 1024))
+    (let c3 (mem-net-connect (ref net) Loopback 49153))
+    (assert (== (mem-net-connections (ref net)) 3))
+    (assert (== (mem-net-send (ref net) c1 "abcdefgh") 7))
+    (assert (< (i64 (mem-net-send (ref net) c1 "x")) 0))
+    (assert (< (i64 (mem-net-recv (ref net) c1 buf)) 0))
+    (assert (== (mem-net-send (ref net) c2 "second") 6))
+    (assert (== (mem-net-send (ref net) c3 "other") 5))
+    (let s3 (mem-net-accept (ref net) b))
+    (read-bytes (ref net) s3 "other")
+    (assert (< (i64 (mem-net-connect (ref net) Loopback 49153)) 0))
+    (let s1 (mem-net-accept (ref net) a))
+    (assert (== (mem-net-send (ref net) s1 "1234567") 7))
+    (read-bytes (ref net) s1 "abcde")
+    (assert (== (mem-net-send (ref net) c1 "hijklmn") 5))
+    (read-bytes (ref net) c1 "123")
+    (assert (== (mem-net-send (ref net) s1 "890") 3))
+    (read-bytes (ref net) s1 "fghijkl")
+    (assert (== (mem-net-close (ref net) s1) 0))
+    (invalid (ref net) s1)
+    (assert (< (i64 (mem-net-send (ref net) c1 "!")) 0))
+    (read-bytes (ref net) c1 "4567890")
+    (assert (== (mem-net-recv (ref net) c1 buf) 0))
+    (assert (== (mem-net-close (ref net) c1) 0))
+    (let c4 (mem-net-connect (ref net) Loopback 49152))
+    (invalid (ref net) c1)
+    (invalid (ref net) s1)
+    (assert (== (mem-net-send (ref net) c4 "last") 4))
+    (assert (== (mem-net-close (ref net) c2) 0))
+    (let s2 (mem-net-accept (ref net) a))
+    (read-bytes (ref net) s2 "second")
+    (assert (== (mem-net-recv (ref net) s2 buf) 0))
+    (assert (== (mem-net-close (ref net) s2) 0))
+    (let s4 (mem-net-accept (ref net) a))
+    (assert (== (mem-net-close (ref net) a) 0))
+    (invalid (ref net) a)
+    (read-bytes (ref net) s4 "last")
+    (assert (== (mem-net-close (ref net) s4) 0))
+    (assert (== (mem-net-close (ref net) c4) 0))
+    (assert (== (mem-net-connections (ref net)) 1))
+    (assert (== (mem-net-close (ref net) s3) 0))
+    (assert (== (mem-net-close (ref net) c3) 0))
+    (assert (== (mem-net-close (ref net) b) 0))
+    (assert (== (mem-net-connections (ref net)) 0))
+    (let fresh (mem-net-listen (ref net) 49152 2))
+    (invalid (ref net) a)
+    (let pending (mem-net-connect (ref net) Loopback 49152))
+    (let cancelled (mem-net-connect (ref net) Loopback 49152))
+    (assert (== (mem-net-close (ref net) cancelled) 0))
+    (assert (== (mem-net-connections (ref net)) 2))
+    (assert (== (mem-net-close (ref net) fresh) 0))
+    (assert (== (mem-net-connections (ref net)) 1))
+    (assert (== (mem-net-recv (ref net) pending buf) 0))
+    (assert (== (mem-net-close (ref net) pending) 0))
+    (assert (== (mem-net-connections (ref net)) 0))
+    (return unit))
+
+  (fn faults () unit
+    (let (mut listeners) (type (array MemListener 1)))
+    (let (mut pipes) (type (array MemPipe 1)))
+    (let (mut storage) (type (array u8 14)))
+    (let (mut net) (type MemNet (mem-net-init listeners pipes storage)))
+    (let (mut buf) (type (array u8 8)))
+    (set! (at buf 0) 91)
+    (mem-net-configure (ref net) 5 NetFailListen)
+    (assert (< (i64 (mem-net-listen (ref net) 90 1)) 0))
+    (mem-net-configure (ref net) 5 NetFailConnect)
+    (let listener (mem-net-listen (ref net) 90 1))
+    (assert (< (i64 (mem-net-connect (ref net) Loopback 90)) 0))
+    (assert (== (mem-net-connections (ref net)) 0))
+    (mem-net-configure (ref net) 5 NetFailAccept)
+    (let client (mem-net-connect (ref net) Loopback 90))
+    (assert (< (i64 (mem-net-accept (ref net) listener)) 0))
+    (mem-net-configure (ref net) 5 NetFailSend)
+    (let server (mem-net-accept (ref net) listener))
+    (assert (< (i64 (mem-net-send (ref net) client "bad")) 0))
+    (mem-net-configure (ref net) 5 NetFailRecv)
+    (assert (== (mem-net-send (ref net) client "right!") 5))
+    (assert (< (i64 (mem-net-recv (ref net) server buf)) 0))
+    (mem-net-configure (ref net) 0 0)
+    (assert (< (i64 (mem-net-recv (ref net) server buf)) 0))
+    (assert (< (i64 (mem-net-send (ref net) client "bad")) 0))
+    (assert (== (mem-net-send (ref net) client "") 0))
+    (assert (== (mem-net-recv (ref net) server (window buf 0 0)) 0))
+    (assert (== (at buf 0) 91))
+    (mem-net-configure (ref net) 0xffffffffffffffff NetFailClose)
+    (assert (< (i64 (mem-net-close (ref net) server)) 0))
+    (read-bytes (ref net) server "right")
+    (invalid (ref net) 0x100000000)
+    (mem-net-configure (ref net) 1 NetReset)
+    (assert (== (mem-net-recv (ref net) client buf) 0xffffffffffffff98))
+    (mem-net-configure (ref net) 5 0)
+    (assert (== (mem-net-send (ref net) server "bad") 0xffffffffffffff98))
+    (assert (== (at buf 0) 91))
+    (assert (== (mem-net-close (ref net) client) 0))
+    (assert (== (mem-net-close (ref net) server) 0))
+    (let c (mem-net-connect (ref net) Loopback 90))
+    (let s (mem-net-accept (ref net) listener))
+    (assert (== (mem-net-send (ref net) c "ok") 2))
+    (read-bytes (ref net) s "ok")
+    (assert (== (mem-net-close (ref net) c) 0))
+    (assert (== (mem-net-close (ref net) s) 0))
+    (assert (== (mem-net-close (ref net) listener) 0))
+    (return unit))
+
+  (fn full-table () unit
+    (bounds (stack 103112) (heap 0) (steps 14210258974))
+
+    (let (mut listeners) (type (array MemListener 1)))
+    (let (mut pipes) (type (array MemPipe 1024)))
+    (let (mut storage) (type (array u8 4096)))
+    (let (mut net) (type MemNet (mem-net-init listeners pipes storage)))
+    (let listener (mem-net-listen (ref net) 443 1025))
+    (let (mut buf) (type (array u8 2)))
+    (for i 0 1024
+      (invariant (<= i 1024))
+      (let client (mem-net-connect (ref net) Loopback 443))
+      (set! (at buf 0) (u8 i))
+      (set! (at buf 1) (>> i 8))
+      (assert (== (mem-net-send (ref net) client buf) 2))
+      (assert (== (mem-net-close (ref net) client) 0)))
+
+    (assert (== (mem-net-connections (ref net)) 1024))
+    (assert (< (i64 (mem-net-connect (ref net) Loopback 443)) 0))
+    (for i 0 1024
+      (invariant (<= i 1024))
+      (let server (mem-net-accept (ref net) listener))
+      (assert (== (mem-net-recv (ref net) server buf) 2))
+      (assert (== (at buf 0) (u8 i)))
+      (assert (== (at buf 1) (>> i 8)))
+      (assert (== (mem-net-close (ref net) server) 0)))
+
+    (assert (== (mem-net-connections (ref net)) 0))
+    (assert (== (mem-net-close (ref net) listener) 0))
+    (return unit))
+
+  (struct Replies
+    (calls u64))
+
+  (fn bad-writes () u64
+    (uses Network)
+
+    (assert (== (net-send-all 1 "") 0))
+    (assert (== (net-send-all 1 "abc") 0))
+    (assert (== (net-send-all 2 "abc") 0))
+    (assert (== (net-send-all 3 "abc") 1))
+    (return 0))
+
+  (fn progress () unit
+    (let (mut replies) (type Replies))
+    (let rc
+      (handle (bad-writes)
+        (with Network (state replies)
+          (op net-listen ((port u16) (backlog u32)) i64
+            (assert false)
+            (return 0))
+          (op net-accept ((listener u64)) i64
+            (assert false)
+            (return 0))
+          (op net-connect ((ip-be u32) (port u16)) i64
+            (assert false)
+            (return 0))
+          (op net-send ((conn u64) (src (slice u8))) i64
+            (set! replies.calls (+ replies.calls 1))
+            (when (== conn 1) (return 0))
+            (when (== conn 2) (return 4))
+            (when (== (len src) 3) (return 1))
+            (assert (== (at src 0) 98))
+            (return (i64 0xfffffffffffffffb)))
+          (op net-recv ((conn u64) (dst (mut-slice u8))) i64
+            (assert false)
+            (return 0))
+          (op net-close ((handle u64)) i64
+            (assert false)
+            (return 0)))))
+    (assert (== rc 0))
+    (assert (== replies.calls 4))
+    (return unit))
+
+  (fn wide-network
+    ((listeners (mut-slice MemListener))
+      (pipes (mut-slice MemPipe))
+      (storage (array u16 65535))) MemNet
+    (uses (write listeners pipes storage))
+
+    (return (mem-net-init listeners pipes (view-as u8 storage))))
+
+  (fn seed ((data (mut-slice u8))) unit
+    (uses (write data))
+
+    (let n (len data))
+    (assert (<= n 65536))
+    (for i 0 n
+      (invariant (<= i n))
+      (set! (at data i) (u8 (^ i (>> i 8)))))
+
+    (return unit))
+
+  (fn verify-prefix ((data (slice u8)) (expected (slice u8))) unit
+    (uses (read data expected))
+
+    (let n (len data))
+    (assert (<= n 65535))
+    (assert (<= n (len expected)))
+    (for i 0 n
+      (invariant (<= i n))
+      (assert (== (at data i) (at expected i))))
+
+    (return unit))
+
+  (fn longest () unit
+    (let (mut storage) (type (array u16 65535)))
+    (let (mut listeners) (type (array MemListener 1)))
+    (let (mut pipes) (type (array MemPipe 1)))
+    (let (mut net) (type MemNet (wide-network listeners pipes storage)))
+    (let listener (mem-net-listen (mut-ref net) 80 1))
+    (let client (mem-net-connect (mut-ref net) Loopback 80))
+    (let server (mem-net-accept (mut-ref net) listener))
+    (let (mut src) (type (array u8 65536)))
+    (let (mut dst) (type (array u8 65536)))
+    (seed src)
+    (set! (at dst 65535) 165)
+    (mem-net-configure (mut-ref net) 1 0)
+    (assert (== (mem-net-send-all (mut-ref net) client src) 65535))
+    (assert (== (mem-net-send-all (mut-ref net) client "x") 0))
+    (mem-net-configure (mut-ref net) 65536 0)
+    (assert (== (mem-net-recv (mut-ref net) server dst) 65535))
+    (assert (== (at dst 65535) 165))
+    (verify-prefix (window dst 0 65535) src)
+    (assert (== (mem-net-send-all (mut-ref net) client "x") 1))
+    (assert (== (mem-net-recv (mut-ref net) server dst) 1))
+    (assert (== (at dst 0) 120))
+    (assert (== (mem-net-close (mut-ref net) client) 0))
+    (assert (== (mem-net-close (mut-ref net) server) 0))
+    (assert (== (mem-net-close (mut-ref net) listener) 0))
+    (return unit))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 263112) (heap 0) (steps 115940799717664))
+    (spec
+      (ensures (== result 0)))
+
+    (schedules)
+    (duplex)
+    (faults)
+    (full-table)
+    (longest)
+    (progress)
+    (loopback)
+    (return 0)))

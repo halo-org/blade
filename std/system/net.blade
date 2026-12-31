@@ -1,0 +1,563 @@
+(module Net
+  (export Network net-send-all Loopback MemNet MemListener MemPipe mem-net-init
+    mem-net-configure mem-net-connections mem-net-listen mem-net-port mem-net-connect
+    mem-net-accept mem-net-send mem-net-send-all mem-net-recv mem-net-close
+    NetFailListen NetFailAccept NetFailConnect NetFailSend NetFailRecv NetFailClose
+    NetReset)
+  (import)
+
+  (effect Network
+    (op net-listen ((port u16) (backlog u32)) i64)
+    (op net-accept ((listener u64)) i64)
+    (op net-connect ((ip-be u32) (port u16)) i64)
+    (op net-send ((conn u64) (src (slice u8))) i64
+      (uses (read src)))
+    (op net-recv ((conn u64) (dst (mut-slice u8))) i64
+      (uses (write dst)))
+    (op net-close ((handle u64)) i64))
+
+  (const Loopback u32 0x7f000001)
+
+  (fn net-send-all ((conn u64) (src (slice u8))) u64
+    (uses Network (read src))
+    (spec
+      (ensures (<= result (len src))))
+
+    (let size (len src))
+    (when (== size 0) (return 0))
+    (let (mut sent) (type u64 0))
+    (for i 0 65536
+      (invariant (<= i 65536) (> size 0) (<= i sent) (<= sent size))
+      (let n (Network.net-send conn (window src sent (- size sent))))
+      (when (or (<= n 0) (> (u64 n) (- size sent)))
+        (assert (<= sent (len src)))
+        (return sent))
+      (set! sent (+ sent (u64 n)))
+      (assert (> sent i))
+      (when (>= sent size)
+        (assert (<= sent (len src)))
+        (return sent)))
+
+    (assert (<= sent (len src)))
+    (return sent))
+
+  (const NetFailListen u64 1)
+
+  (const NetFailAccept u64 2)
+
+  (const NetFailConnect u64 4)
+
+  (const NetFailSend u64 8)
+
+  (const NetFailRecv u64 16)
+
+  (const NetFailClose u64 32)
+
+  (const NetReset u64 64)
+
+  (const BadDescriptor u64 0xfffffffffffffff7)
+
+  (const WouldBlock u64 0xfffffffffffffff5)
+
+  (const Invalid u64 0xffffffffffffffea)
+
+  (const NoSpace u64 0xffffffffffffffe8)
+
+  (const BrokenPipe u64 0xffffffffffffffe0)
+
+  (const InUse u64 0xffffffffffffff9e)
+
+  (const ResetByPeer u64 0xffffffffffffff98)
+
+  (const Refused u64 0xffffffffffffff91)
+
+  (const IoError u64 0xfffffffffffffffb)
+
+  (struct MemListener (open-record)
+    (id u64)
+    (port u16)
+    (backlog u32)
+    (pending u64)
+    (first u64)
+    (last u64))
+
+  (struct Channel (open-record)
+    (buf (mut-slice u8))
+    (head u64)
+    (size u64))
+
+  (struct MemPipe (open-record)
+    (client u64)
+    (server u64)
+    (pending bool)
+    (reset bool)
+    (next u64)
+    (request Channel)
+    (response Channel))
+
+  (struct MemNet
+    (listeners (mut-slice MemListener))
+    (pipes (mut-slice MemPipe))
+    (ticket u64)
+    (max-chunk u64)
+    (faults u64))
+
+  (fn prepare-storage
+    ((listeners (mut-slice MemListener))
+      (pipes (mut-slice MemPipe))
+      (storage (mut-slice u8))) unit
+    (uses (write listeners pipes storage))
+    (bounds (stack 344) (heap 0) (steps 43258))
+
+    (let l (len listeners))
+    (let n (u64 (len pipes)))
+    (assert (<= l 64))
+    (assert (<= n 1024))
+    (assert (> n 0))
+    (let bytes (/ (/ (len storage) n) 2))
+    (assert (> bytes 0))
+    (assert (<= bytes 65535))
+    (for i 0 l
+      (invariant (<= i l))
+      (set! (at listeners i) (MemListener 0 0 0 0 0 0)))
+
+    (for i 0 n
+      (invariant (<= i n))
+      (let offset (* (* i 2) bytes))
+      (set!
+        (at pipes i)
+        (MemPipe 0 0 false false 0
+          (Channel (window storage offset bytes) 0 0)
+          (Channel (window storage (+ offset bytes) bytes) 0 0))))
+
+    (return unit))
+
+  (fn mem-net-init
+    ((listeners (mut-slice MemListener))
+      (pipes (mut-slice MemPipe))
+      (storage (mut-slice u8))) MemNet
+    (uses (write listeners pipes storage))
+    (bounds (stack 440) (heap 0) (steps 43271))
+    (spec
+      (ensures
+        (== result.ticket 2048)
+        (== result.max-chunk 65535)
+        (== result.faults 0)))
+
+    (prepare-storage listeners pipes storage)
+    (return (MemNet listeners pipes 2048 65535 0)))
+
+  (fn mem-net-configure ((m (ref MemNet)) (max-chunk u64) (faults u64)) unit
+    (uses (write m))
+    (bounds (stack 24) (heap 0) (steps 9))
+    (spec
+      (ensures (== m.max-chunk max-chunk) (== m.faults faults) (unchanged m.ticket)))
+
+    (set! m.max-chunk max-chunk)
+    (set! m.faults faults)
+    (return unit))
+
+  (fn mem-net-connections ((m (ref MemNet))) u64
+    (uses (read m))
+    (bounds (stack 48) (heap 0) (steps 45092))
+    (spec
+      (ensures (<= result 1024)))
+
+    (let n (u64 (len m.pipes)))
+    (assert (<= n 1024))
+    (let (mut count) (type u64 0))
+    (for i 0 1024
+      (invariant (<= i 1024) (<= count i) (<= i n))
+      (when (>= i n) (return count))
+      (when (or (!= (at m.pipes i client) 0) (!= (at m.pipes i server) 0))
+        (set! count (+ count 1))))
+
+    (assert (<= count (len m.pipes)))
+    (return count))
+
+  (fn find-port ((m (ref MemNet)) (port u16)) u64
+    (uses (read m))
+    (bounds (stack 40) (heap 0) (steps 1804))
+    (spec
+      (ensures (unchanged m) (<= result 64)))
+
+    (for i 0 64
+      (invariant (<= i 64))
+      (when (== i (len m.listeners)) (return 64))
+      (when (== port (at m.listeners i port)) (return i)))
+
+    (return 64))
+
+  (fn ephemeral ((m (ref MemNet))) u16
+    (uses (read m))
+    (bounds (stack 88) (heap 0) (steps 118832))
+
+    (for i 0 65
+      (invariant (<= i 65))
+      (let port (u16 (+ 49152 i)))
+      (when (== (find-port m port) 64) (return port)))
+
+    (return 0))
+
+  (const LastTicket u64 0x7ffffffffffff800)
+
+  (fn mem-net-listen ((m (ref MemNet)) (port u16) (backlog u32)) u64
+    (uses (write m))
+    (bounds (stack 176) (heap 0) (steps 122517))
+    (spec
+      (ensures
+        (implies
+          (!= result Invalid)
+          (and (!= (old backlog) 0) (<= (old backlog) 0x7fffffff)))))
+
+    (when (or (== backlog 0) (> backlog 0x7fffffff)) (return Invalid))
+    (when (!= (& m.faults NetFailListen) 0) (return IoError))
+    (let index (find-port m 0))
+    (when (or (== index 64) (> m.ticket LastTicket)) (return NoSpace))
+    (let bound (select (== port 0) (ephemeral m) port))
+    (when (!= (find-port m bound) 64) (return InUse))
+    (let id (+ m.ticket index))
+    (set! m.ticket (+ m.ticket 2048))
+    (set! (at m.listeners index) (MemListener id bound backlog 0 0 0))
+    (return id))
+
+  (fn mem-net-port ((m (ref MemNet)) (listener u64)) u16
+    (uses (read m))
+    (bounds (stack 32) (heap 0) (steps 35))
+    (spec
+      (ensures (unchanged m)))
+
+    (let index (& listener 1023))
+    (when (or (== listener 0) (>= index (len m.listeners))) (return 0))
+    (when (!= (at m.listeners index id) listener) (return 0))
+    (return (at m.listeners index port)))
+
+  (fn clear-channel ((r (ref Channel))) unit
+    (uses (write r))
+    (bounds (stack 24) (heap 0) (steps 9))
+
+    (set! r.head 0)
+    (set! r.size 0)
+    (return unit))
+
+  (fn open-pipe ((m (ref MemNet)) (index u64) (slot u64)) u64
+    (uses (write m))
+    (bounds (stack 64) (heap 0) (steps 119))
+
+    (let listener (ref (at m.listeners index)))
+    (let id (+ m.ticket slot))
+    (set! m.ticket (+ m.ticket 2048))
+    (set! (at m.pipes slot client) id)
+    (set! (at m.pipes slot server) (+ id 1024))
+    (set! (at m.pipes slot pending) true)
+    (set! (at m.pipes slot reset) false)
+    (clear-channel (ref (at m.pipes slot request)))
+    (clear-channel (ref (at m.pipes slot response)))
+    (if (== listener.pending 0)
+      (body
+        (set! (at m.listeners index first) slot))
+      (body
+        (set! (at m.pipes listener.last next) slot)))
+    (set! (at m.listeners index last) slot)
+    (set! (at m.listeners index pending) (+ listener.pending 1))
+    (return id))
+
+  (fn mem-net-connect ((m (ref MemNet)) (ip-be u32) (port u16)) u64
+    (uses (write m))
+    (bounds (stack 128) (heap 0) (steps 163660))
+    (spec
+      (ensures (implies (!= result Refused) (!= port 0))))
+
+    (when (or (!= ip-be Loopback) (== port 0)) (return Refused))
+    (when (!= (& m.faults NetFailConnect) 0) (return IoError))
+    (let index (find-port m port))
+    (when (== index 64) (return Refused))
+    (let listener (ref (at m.listeners index)))
+    (when (>= listener.pending listener.backlog) (return WouldBlock))
+    (when (> m.ticket LastTicket) (return NoSpace))
+    (for i 0 1024
+      (invariant (<= i 1024))
+      (when (== i (len m.pipes)) (return NoSpace))
+      (when (and (== (at m.pipes i client) 0) (== (at m.pipes i server) 0))
+        (return (open-pipe m index i))))
+
+    (return NoSpace))
+
+  (struct Transfer
+    (value u64))
+
+  (fn dequeue ((m (ref MemNet)) (listener u64) (out (ref Transfer))) bool
+    (uses (write m out))
+    (bounds (stack 56) (heap 0) (steps 78))
+    (spec
+      (ensures (implies (not result) (unchanged m))))
+
+    (let index (& listener 1023))
+    (when (or (== listener 0) (>= index (len m.listeners))) (return false))
+    (let queue (ref (at m.listeners index)))
+    (when (!= listener queue.id) (return false))
+    (when (== queue.pending 0)
+      (set! out.value WouldBlock)
+      (return true))
+    (let slot queue.first)
+    (let pipe (ref (at m.pipes slot)))
+    (set! (at m.listeners index first) pipe.next)
+    (set! (at m.listeners index pending) (- queue.pending 1))
+    (set! (at m.pipes slot pending) false)
+    (set! out.value pipe.server)
+    (return true))
+
+  (fn mem-net-accept ((m (ref MemNet)) (listener u64)) u64
+    (uses (write m))
+    (bounds (stack 104) (heap 0) (steps 114))
+    (spec
+      (ensures
+        (implies
+          (!= result BadDescriptor)
+          (and (>= (old listener) 2048) (<= (old listener) 0x7fffffffffffffff)))))
+
+    (when (or (< listener 2048) (> listener 0x7fffffffffffffff)) (return BadDescriptor))
+    (when (!= (& m.faults NetFailAccept) 0) (return IoError))
+    (let (mut out) (type Transfer))
+    (when (not (dequeue m listener (ref out))) (return BadDescriptor))
+    (return out.value))
+
+  (fn check-channel ((r (ref Channel))) unit
+    (uses (read r))
+    (bounds (stack 24) (heap 0) (steps 18))
+
+    (assert (< r.head (len r.buf)))
+    (assert (<= r.size (len r.buf)))
+    (assert (<= (len r.buf) 65535))
+    (return unit))
+
+  (fn transfer-count ((available u64) (requested u64) (limit u64)) u64
+    (bounds (stack 16) (heap 0) (steps 31))
+    (spec
+      (ensures
+        (<= result available)
+        (<= result requested)
+        (<= result limit)
+        (implies (!= result 0) (!= (old limit) 0))))
+
+    (when (== limit 0) (return 0))
+    (when (<= requested limit)
+      (when (<= requested available) (return requested))
+      (return available))
+    (when (<= limit available) (return limit))
+    (return available))
+
+  (fn enqueue-bytes ((r (ref Channel)) (src (slice u8)) (limit u64)) u64
+    (uses (write r) (read src))
+    (bounds (stack 104) (heap 0) (steps 1704035))
+    (spec
+      (ensures
+        (<= result (len src))
+        (<= result limit)
+        (== (u64 (u16 result)) result)
+        (<= result 65535)))
+
+    (check-channel r)
+    (let capacity (len r.buf))
+    (let free (- capacity r.size))
+    (let n (u64 (u16 (transfer-count free (len src) limit))))
+    (assert (<= n 65535))
+    (when (> n (len src)) (return 0))
+    (when (> n limit) (return 0))
+    (let tail (+ r.head r.size))
+    (for i 0 n
+      (invariant (<= i n) (<= n limit) (<= n (len src)))
+      (set! (at r.buf (% (+ tail i) capacity)) (at src i)))
+
+    (assert (<= n (- (len r.buf) r.size)))
+    (set! r.size (+ r.size n))
+    (return n))
+
+  (fn dequeue-bytes ((r (ref Channel)) (dst (mut-slice u8)) (limit u64)) u64
+    (uses (write r dst))
+    (bounds (stack 96) (heap 0) (steps 1704037))
+    (spec
+      (ensures
+        (<= result (len dst))
+        (<= result limit)
+        (== (u64 (u16 result)) result)
+        (<= result 65535)))
+
+    (check-channel r)
+    (let capacity (len r.buf))
+    (let n (u64 (u16 (transfer-count r.size (len dst) limit))))
+    (assert (<= n 65535))
+    (when (> n (len dst)) (return 0))
+    (when (> n limit) (return 0))
+    (for i 0 n
+      (invariant (<= i n) (<= n limit) (<= n (len dst)))
+      (set! (at dst i) (at r.buf (% (+ r.head i) capacity))))
+
+    (let start (% (+ r.head n) capacity))
+    (assert (< start (len r.buf)))
+    (set! r.head start)
+    (assert (<= n r.size))
+    (set! r.size (- r.size n))
+    (return n))
+
+  (fn transfer
+    ((m (ref MemNet))
+      (conn u64)
+      (sending bool)
+      (src (slice u8))
+      (dst (mut-slice u8))
+      (out (ref Transfer))) bool
+    (uses (write m dst out) (read src))
+    (bounds (stack 208) (heap 0) (steps 6816314))
+    (spec
+      (ensures
+        (implies (not result) (unchanged m))
+        (implies (not result) (unchanged dst))))
+
+    (let slot (& conn 1023))
+    (when (or (== conn 0) (>= slot (len m.pipes))) (return false))
+    (let pipe (ref (at m.pipes slot)))
+    (let client (== conn pipe.client))
+    (when (and (not client) (or pipe.pending (!= conn pipe.server))) (return false))
+    (when (or pipe.reset (!= (& m.faults NetReset) 0))
+      (set! (at m.pipes slot reset) true)
+      (set! out.value ResetByPeer)
+      (return true))
+    (let chunk m.max-chunk)
+    (let closed (== (select client pipe.server pipe.client) 0))
+    (if sending
+      (body
+        (when closed
+          (set! out.value BrokenPipe)
+          (return true))
+        (let n
+          (select client
+            (enqueue-bytes (ref (at m.pipes slot request)) src chunk)
+            (enqueue-bytes (ref (at m.pipes slot response)) src chunk)))
+        (set! out.value (select (and (== n 0) (!= (len src) 0)) WouldBlock n)))
+      (body
+        (let n
+          (select client
+            (dequeue-bytes (ref (at m.pipes slot response)) dst chunk)
+            (dequeue-bytes (ref (at m.pipes slot request)) dst chunk)))
+        (let eof
+          (and closed (== (select client pipe.response.size pipe.request.size) 0)))
+        (set! out.value
+          (select (and (== n 0) (!= (len dst) 0) (not eof)) WouldBlock n))))
+    (return true))
+
+  (fn mem-net-send ((m (ref MemNet)) (conn u64) (src (slice u8))) u64
+    (uses (write m) (read src))
+    (bounds (stack 304) (heap 0) (steps 6816361))
+    (spec
+      (ensures
+        (implies
+          (!= result BadDescriptor)
+          (and (>= (old conn) 2048) (<= (old conn) 0x7fffffffffffffff)))))
+
+    (when (or (< conn 2048) (> conn 0x7fffffffffffffff)) (return BadDescriptor))
+    (when (!= (& m.faults NetFailSend) 0) (return IoError))
+    (let (mut out) (type Transfer))
+    (let (mut empty) (type (array u8 1)))
+    (when (not (transfer m conn true src (window empty 0 0) (ref out)))
+      (return BadDescriptor))
+    (return out.value))
+
+  (fn mem-net-recv ((m (ref MemNet)) (conn u64) (dst (mut-slice u8))) u64
+    (uses (write m dst))
+    (bounds (stack 280) (heap 0) (steps 6816353))
+    (spec
+      (ensures
+        (implies
+          (!= result BadDescriptor)
+          (and (>= (old conn) 2048) (<= (old conn) 0x7fffffffffffffff)))))
+
+    (when (or (< conn 2048) (> conn 0x7fffffffffffffff)) (return BadDescriptor))
+    (when (!= (& m.faults NetFailRecv) 0) (return IoError))
+    (let (mut out) (type Transfer))
+    (when (not (transfer m conn false "" dst (ref out))) (return BadDescriptor))
+    (return out.value))
+
+  (fn close-end ((m (ref MemNet)) (conn u64)) bool
+    (uses (write m))
+    (bounds (stack 48) (heap 0) (steps 61))
+    (spec
+      (ensures (implies (not result) (unchanged m))))
+
+    (let slot (& conn 1023))
+    (when (or (== conn 0) (>= slot (len m.pipes))) (return false))
+    (let pipe (ref (at m.pipes slot)))
+    (let client (== conn pipe.client))
+    (when (and (not client) (or pipe.pending (!= conn pipe.server))) (return false))
+    (if client
+      (body
+        (set! (at m.pipes slot client) 0))
+      (body
+        (set! (at m.pipes slot server) 0)))
+    (return true))
+
+  (fn close-listener ((m (ref MemNet)) (listener u64)) bool
+    (uses (write m))
+    (bounds (stack 120) (heap 0) (steps 39996))
+    (spec
+      (ensures (implies (not result) (unchanged m))))
+
+    (let index (& listener 1023))
+    (when (or (== listener 0) (>= index (len m.listeners))) (return false))
+    (let queue (ref (at m.listeners index)))
+    (when (!= queue.id listener) (return false))
+    (let n (u64 queue.pending))
+    (assert (<= n 1024))
+    (for i 0 n
+      (invariant (<= i n))
+      (let slot queue.first)
+      (let pipe (ref (at m.pipes slot)))
+      (set! (at m.listeners index first) pipe.next)
+      (set! (at m.pipes slot pending) false)
+      (set! (at m.pipes slot server) 0))
+
+    (set! (at m.listeners index) (MemListener 0 0 0 0 0 0))
+    (return true))
+
+  (fn mem-net-close ((m (ref MemNet)) (handle u64)) u64
+    (uses (write m))
+    (bounds (stack 152) (heap 0) (steps 40091))
+    (spec
+      (ensures
+        (implies
+          (!= result BadDescriptor)
+          (and (>= (old handle) 2048) (<= (old handle) 0x7fffffffffffffff)))))
+
+    (when (or (< handle 2048) (> handle 0x7fffffffffffffff)) (return BadDescriptor))
+    (when (!= (& m.faults NetFailClose) 0) (return IoError))
+    (when (or (close-end m handle) (close-listener m handle)) (return 0))
+    (return BadDescriptor))
+
+  (fn write-memory ((net (mut-ref MemNet)) (handle u64) (bytes (slice u8))) u64
+    (uses (write net) (read bytes))
+
+    (return
+      (handle (net-send-all handle bytes)
+        (with Network (state net)
+          (op net-listen ((port u16) (backlog u32)) i64
+            (return (mem-net-listen net port backlog)))
+          (op net-accept ((listener u64)) i64
+            (return (mem-net-accept net listener)))
+          (op net-connect ((ip-be u32) (port u16)) i64
+            (return (mem-net-connect net ip-be port)))
+          (op net-send ((conn u64) (src (slice u8))) i64
+            (return (mem-net-send net conn src)))
+          (op net-recv ((conn u64) (dst (mut-slice u8))) i64
+            (return (mem-net-recv net conn dst)))
+          (op net-close ((handle u64)) i64
+            (return (mem-net-close net handle)))))))
+
+  (fn mem-net-send-all ((m (mut-ref MemNet)) (conn u64) (src (slice u8))) u64
+    (uses (write m) (read src))
+    (bounds (stack 520) (heap 0) (steps 446722015293))
+    (spec
+      (ensures (<= result (len src))))
+
+    (let sent (write-memory m conn src))
+    (assert (<= sent (len src)))
+    (return sent)))
