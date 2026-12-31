@@ -159,13 +159,18 @@
     (check-field-types c d id)
     (return (+ d 256)))
 
-  (fn operation-base ((c (ref Driver)) (id u64)) u64
+  (fn operation-base ((c (ref Driver)) (id u64) (mutable bool)) u64
     (uses linux (read c))
     (bounds (stack 784) (steps 17179869184))
 
     (let k (kind c id))
     (when (== k Tok.Name) (return id))
-    (when (not (or (== k Tok.Slice) (and (== k Tok.Ref) (not (exclusive-ref c id)))))
+    (when
+      (not
+        (or
+          (== k Tok.Slice)
+          (and mutable (== k Tok.MutSlice))
+          (and (== k Tok.Ref) (or mutable (not (exclusive-ref c id))))))
       (generic-error c id))
     (return (following id)))
 
@@ -173,7 +178,6 @@
     (uses linux (read c))
     (bounds (stack 1128) (steps 1125899906842624))
 
-    (when (not result-pos) (set! id (operation-base c id)))
     (when (not (node-tag c id Tok.Name)) (generic-error c id))
     (let f (formal c t id))
     (when (zero-word f) (return (generic-type c id result-pos)))
@@ -241,7 +245,10 @@
           (for arg f args-end
             (invariant (>= arg f) (== node f) (>= f t) (< f params-id))
             (when (== arg p)
-              (let _ (needed-type c t 0 (following p) false))
+              (let _
+                (needed-type c t 0
+                  (operation-base c (following p) (== (at c.nodes f flat) 0x01000000))
+                  false))
               (set! p (next c p))))
 
           (let _ (needed-type c t 0 args-end true)))
@@ -291,13 +298,320 @@
         (< b (at c.nodes group end))
         (== (at c.nodes (+ a 1) kind) (at c.nodes (+ b 1) kind)))))
 
+  (struct OrderCase (open-record)
+    (variables (array u32 3))
+    (ranks (array u8 3))
+    (values (array u8 256))
+    (mask u8)
+    (result-value u8))
+
+  (fn order-mask ((k u64)) u8
+    (bounds (stack 16) (steps 128))
+    (spec
+      (ensures (<= result 8)))
+
+    (when (== k Tok.Lt) (return 1))
+    (when (== k Tok.Eq) (return 2))
+    (when (== k Tok.Le) (return 3))
+    (when (== k Tok.Gt) (return 4))
+    (when (== k Tok.Ne) (return 5))
+    (when (== k Tok.Ge) (return 6))
+    (return 8))
+
+  (fn ordered ((mask u8) (a u8) (b u8)) u8
+    (bounds (stack 24) (steps 64))
+
+    (when (< a b) (return (& mask 1)))
+    (when (== a b) (return (& (>> mask 1) 1)))
+    (return (& (>> mask 2) 1)))
+
+  (fn comparator ((c (ref Driver)) (d u64)) u8
+    (uses (read c))
+    (bounds (stack 216) (steps 4294967296))
+
+    (let inputs (+ d 2))
+    (let x (+ inputs 1))
+    (let y (+ inputs 3))
+    (when
+      (or
+        (!= (next c inputs) (+ inputs 5))
+        (!= (next c x) y)
+        (not (node-tag c (+ x 1) Tok.Name))
+        (not (node-tag c (+ y 1) Tok.Name))
+        (not (same c (+ x 1) (+ y 1)))
+        (not (numeric (u32 (primitive (word c (+ x 1))))))
+        (not (matches-word (word c (next c inputs)) "bool")))
+      (return 8))
+    (let spec-id (slot c d Tok.Spec))
+    (when (and (!= spec-id 0) (node-tag c (+ spec-id 1) Tok.Requires)) (return 8))
+    (let block (last-child c d))
+    (let op (+ block 2))
+    (when
+      (or
+        (not (node-tag c block Tok.Body))
+        (not (node-tag c (+ block 1) Tok.Return))
+        (!= (next c op) (next c block)))
+      (return 8))
+    (when (node-tag c op Tok.True) (return 7))
+    (when (node-tag c op Tok.False) (return 0))
+    (let mask (order-mask (kind c op)))
+    (when
+      (or
+        (> mask 7)
+        (!= (next c op) (+ op 3))
+        (not (node-tag c (+ op 1) Tok.Name))
+        (not (node-tag c (+ op 2) Tok.Name)))
+      (return 8))
+    (when (and (same c x (+ op 1)) (same c y (+ op 2))) (return mask))
+    (when (and (same c y (+ op 1)) (same c x (+ op 2)))
+      (return (| (& mask 2) (<< (& mask 1) 2) (>> mask 2))))
+    8)
+
+  (fn order-value ((c (ref Driver)) (state (ref OrderCase)) (first u64) (i u64)) u8
+    (uses (read c state))
+    (bounds (stack 216) (steps 4096))
+
+    (let k (kind c i))
+    (when (== k Tok.True) (return 1))
+    (when (== k Tok.False) (return 0))
+    (when (== k Tok.Name)
+      (for x 0 3
+        (when (== (at state.variables x) (at c.symbol i)) (return (at state.ranks x))))
+
+      (when (matches-word (word c i) "result") (return state.result-value))
+      (return 255))
+    (let end (next c i))
+    (when (>= (+ i 1) end) (return 255))
+    (let a (at state.values (- (+ i 1) first)))
+    (when (== k Tok.Not)
+      (when (> a 1) (return 255))
+      (return (^ a 1)))
+    (let right (next c (+ i 1)))
+    (when (or (>= right end) (!= (next c right) end)) (return 255))
+    (let b (at state.values (- right first)))
+    (when (or (> a 4) (> b 4) (!= (< a 2) (< b 2))) (return 255))
+    (when (and (== k Tok.Head) (matches-word (word c i) "self"))
+      (when (< a 2) (return 255))
+      (return (ordered state.mask a b)))
+    (when (and (== k Tok.Head) (matches-word (word c i) "implies"))
+      (when (> a 1) (return 255))
+      (return (| (^ a 1) b)))
+    (when (and (== k Tok.And) (< a 2)) (return (& a b)))
+    (when (and (== k Tok.Or) (< a 2)) (return (| a b)))
+    (let mask (order-mask k))
+    (when (or (> mask 7) (and (< a 2) (!= k Tok.Eq) (!= k Tok.Ne))) (return 255))
+    (ordered mask a b))
+
+  (fn order-law ((c (ref Driver)) (f u64) (i u64) (mask u8)) bool
+    (uses (read c))
+    (bounds (stack 664) (steps 67108864))
+
+    (let (mut state) (type OrderCase))
+    (set! state.mask mask)
+    (let (mut first) i)
+    (let inputs (+ f 2))
+    (when (!= (next c inputs) (+ inputs 5)) (return false))
+    (let (mut binders) inputs)
+    (when (node-tag c i Tok.Forall)
+      (set! binders (+ i 1))
+      (when (not (node-tag c binders Tok.Group)) (return false))
+      (set! first (next c binders)))
+    (let (mut p) (+ binders 1))
+    (let stop (next c binders))
+    (for j 0 3
+      (when (< p stop)
+        (when (or (!= (next c p) (+ p 2)) (not (same c (+ p 1) (+ inputs 2))))
+          (return false))
+        (let key (at c.symbol p))
+        (when (or (== (at state.variables 0) key) (== (at state.variables 1) key))
+          (return false))
+        (set! (at state.variables j) key)
+        (set! p (next c p))))
+
+    (when (or (!= p stop) (>= first (next c i))) (return false))
+    (let count (u64 (- (next c i) first)))
+    (when (> count 256) (return false))
+    (assert (<= count 256))
+    (for assignment 0 27
+      (invariant (<= assignment 27))
+      (set! (at state.ranks 0) (+ 2 (% assignment 3)))
+      (set! (at state.ranks 1) (+ 2 (% (/ assignment 3) 3)))
+      (set! (at state.ranks 2) (+ 2 (/ assignment 9)))
+      (set! state.result-value 255)
+      (when (== first i)
+        (set! state.result-value (ordered mask (at state.ranks 0) (at state.ranks 1))))
+      (for reverse 0 count
+        (invariant (<= reverse count))
+        (let offset (- count (+ reverse 1)))
+        (set!
+          (at state.values offset)
+          (order-value c (ref state) first (+ first offset))))
+
+      (when (!= (at state.values 0) 1) (return false)))
+
+    true)
+
+  (fn operation-laws ((c (ref Driver)) (f u64) (d u64)) unit
+    (uses linux (read c))
+    (bounds (stack 864) (steps 1099511627776))
+
+    (let spec-id (slot c f Tok.Spec))
+    (when (== spec-id 0) (return unit))
+    (let (mut post) (+ spec-id 1))
+    (when (node-tag c post Tok.Requires) (set! post (next c post)))
+    (when (>= post (next c spec-id)) (return unit))
+    (let span (u64 (- (next c post) post)))
+    (when (> span 4096) (generic-error c post))
+    (assert (<= span 4096))
+    (let mask (comparator c d))
+    (let (mut item) (+ post 1))
+    (let (mut checked) false)
+    (for offset 1 span
+      (invariant (>= offset 1) (<= offset span))
+      (let j (+ post offset))
+      (when (== j (next c item))
+        (set! item j)
+        (set! checked false))
+      (when (and (not checked) (node-tag c j Tok.Head) (matches-word (word c j) "self"))
+        (when (or (> mask 7) (not (order-law c f item mask)))
+          (generic-fail c
+            (+ d 1) item "operation does not establish its ordering law"
+            "check the law for every ordering of up to three inputs to a total integer comparator"))
+        (set! checked true)))
+
+    unit)
+
+  (fn row-permits ((c (ref Driver)) (uses-id u64) (capability u64) (member u64)) bool
+    (uses (read c))
+    (bounds (stack 112) (steps 17179869184))
+
+    (when (== uses-id 0) (return false))
+    (let (mut i) (+ uses-id 1))
+    (let end (u64 (next c uses-id)))
+    (assert (<= end 1048576))
+    (let (mut matches) false)
+    (for j i end
+      (invariant (<= j end))
+      (if (== j i)
+        (body
+          (set! matches (and (same c j capability) (== (kind c j) (kind c capability))))
+          (when (and matches (== member 0)) (return true))
+          (set! i (next c j)))
+        (body
+          (when (and matches (!= member 0) (same c j member)) (return true)))))
+
+    false)
+
+  (fn operation-effects ((c (ref Driver)) (f u64) (d u64)) bool
+    (uses linux (read c))
+    (bounds (stack 904) (steps 140737488355328))
+
+    (let actual (slot c d Tok.Uses))
+    (when (== actual 0) (return false))
+    (let (mut effects) false)
+    (let need (slot c f Tok.Uses))
+    (let span (u64 (- (next c actual) actual)))
+    (when (> span 4096) (generic-error c actual))
+    (assert (<= span 4096))
+    (let (mut cap) (type u64 0))
+    (let (mut stop) (+ actual 1))
+    (for i 1 span
+      (invariant (>= i 1) (<= i span))
+      (let j (+ actual i))
+      (when (== j stop)
+        (set! stop (next c j))
+        (set! cap j)
+        (when (not (and (node-tag c j Tok.Head) (matches-word (word c j) "read")))
+          (set! effects true))
+        (when
+          (and
+            (node-tag c j Tok.Head)
+            (or (matches-word (word c j) "read") (matches-word (word c j) "write")))
+          (set! cap 0)))
+      (when (!= cap 0)
+        (let (mut item) j)
+        (when (== j cap) (set! item 0))
+        (when (not (row-permits c need cap item))
+          (generic-fail c j f
+            "operation uses capabilities not permitted by its contract"
+            "supply an operation with no extra effects or trust permissions"))))
+
+    effects)
+
+  (fn operation-write ((c (ref Driver)) (d u64) (p u64)) bool
+    (uses (read c))
+    (bounds (stack 168) (steps 2147483648))
+
+    (let modes (slot c d Tok.Uses))
+    (when (== modes 0) (return false))
+    (let end (u64 (next c modes)))
+    (assert (<= end 1048576))
+    (let (mut write-group) false)
+    (let (mut stop) (+ modes 1))
+    (for j stop end
+      (invariant (<= j end))
+      (if (== j stop)
+        (body
+          (set! stop (next c j))
+          (set! write-group
+            (and (node-tag c j Tok.Head) (matches-word (word c j) "write"))))
+        (body
+          (when (and write-group (same c j p)) (return true)))))
+
+    false)
+
+  (fn operation-contract ((c (ref Driver)) (f u64) (d u64)) bool
+    (uses linux (read c))
+    (bounds (stack 1272) (steps 281474976710656))
+
+    (let (mut effects) (operation-effects c f d))
+    (let (mut p) (+ d 3))
+    (let end (u64 (after-second c d)))
+    (assert (<= end 1048576))
+    (for i d end
+      (invariant (>= i d))
+      (when (== p i)
+        (when (or (node-tag c (+ i 1) Tok.MutSlice) (exclusive-ref c (+ i 1)))
+          (set! effects true))
+        (set! p (next c i))))
+
+    (operation-laws c f d)
+    (when (and (== (machine-policy c f) 8) (!= (machine-policy c d) 8))
+      (generic-fail c
+        (+ d 1) f "operation contract requires constant-time execution"
+        "supply a checked constant-time operation"))
+    (let budget (slot c f Tok.Bounds))
+    (when (== budget 0) (return effects))
+    (let actual (slot c d Tok.Bounds))
+    (when
+      (or
+        (== actual 0)
+        (> (number c actual) (number c budget))
+        (> (budget-heap c actual) (budget-heap c budget))
+        (> (number c (- (next c actual) 1)) (number c (- (next c budget) 1))))
+      (generic-fail c
+        (+ d 1) budget "operation exceeds the required resource budget"
+        "supply an operation with equal or smaller stack, heap and step limits"))
+    effects)
+
   (fn check-operation ((c (ref Driver)) (t u64) (r u64) (f u64) (actual u64) (ct bool))
     unit
     (uses linux (write c))
-    (bounds (stack 1304) (steps 4503599627370496))
+    (bounds (stack 1424) (steps 4503599627370496))
 
     (let (mut signature) (operation-type c actual))
-    (when (zero-word signature.group)
+    (let canonical (== (at c.nodes f flat) 0x01000000))
+    (let concrete (zero-word signature.group))
+    (when
+      (and canonical
+        (not concrete)
+        (or
+          (!= (slot c f Tok.Spec) 0)
+          (!= (slot c f Tok.Bounds) 0)
+          (== (machine-policy c f) 8)))
+      (generic-fail c actual f "operation guarantees require a named function"
+        "provide a concrete operation with a checked contract"))
+    (when concrete
       (let d (resolve c actual))
       (when (or (not (node-tag c d Tok.Fn)) (nonzero-word (primitive (word c actual))))
         (generic-fail c actual
@@ -308,9 +622,14 @@
         (generic-fail c actual
           (following d) "constant-time generic template requires a '(ct)' operation"
           "mark the supplied operation function with '(ct)'"))
+      (let effects (and canonical (operation-contract c f d)))
+      (if effects
+        (body
+          (when (== (at c.pc d) 0) (set! (at c.pc d) 1)))
+        (body
+          (set! (at c.pc d) 2)))
       (set! signature.group (second-index d))
-      (set! signature.result (after-second c d))
-      (set! (at c.pc d) 2))
+      (set! signature.result (after-second c d)))
     (let expected (u64 (after-second c f)))
     (let first (+ f 3))
     (let (mut a) first)
@@ -322,9 +641,18 @@
         (when
           (or
             (not (matching-parameter c signature.group a b))
+            (and canonical concrete
+              (or
+                (!= (exclusive-ref c (+ a 1)) (exclusive-ref c (+ b 1)))
+                (and
+                  (not (exclusive-ref c (+ a 1)))
+                  (not (node-tag c (+ a 1) Tok.MutSlice))
+                  (!=
+                    (operation-write c (- signature.group 2) b)
+                    (operation-write c f a)))))
             (!=
-              (needed-type c t r (following a) false)
-              (generic-type c (operation-base c (following b)) false)))
+              (needed-type c t r (operation-base c (following a) canonical) false)
+              (generic-type c (operation-base c (following b) canonical) false)))
           (generic-fail c actual
             (- signature.group 1)
             "operation parameter type does not match '(needs ...)' constraint"
@@ -738,6 +1066,21 @@
 
     (return (or (!= node.kind Tok.Generic) (!= node.flat Tok.Fn))))
 
+  (fn instance-contract ((c (ref Driver)) (d u64) (r u64) (params-id u64)) unit
+    (uses linux (write c))
+    (bounds (stack 752) (steps 1099511627776))
+
+    (let (mut flags) (& (at c.nodes params-id flat) 0x03400000))
+    (when (== (& flags 0x03000000) 0) (return unit))
+    (when (or (published c r) (== (at c.nodes r flat) 0x02000000))
+      (when (== (slot c d Tok.Uses) 0)
+        (generic-fail c
+          (+ r 1) params-id "exported instance requires explicit uses"
+          "write a '(uses ...)' clause on its function template"))
+      (set! flags 0x02000000))
+    (set! (at c.nodes d flat) flags)
+    unit)
+
   (fn specialize ((c (ref Driver)) (r u64) (first u64)) u64
     (uses linux (write c))
     (bounds (stack 1792) (steps 72057594037927936))
@@ -797,6 +1140,7 @@
     (when (== c.entry r) (set! c.entry d))
     (instance-size c r (- (+ delta template-end) d))
     (let concrete (inline-operations c d r))
+    (instance-contract c concrete r params-id)
     (set! (at c.pc concrete) 1)
     (return concrete))
 
@@ -822,7 +1166,7 @@
 
   (fn operation-edges ((c (ref Driver)) (d u64) (r u64) (validate bool)) bool
     (uses linux (write c))
-    (bounds (stack 1424) (steps 9007199254740992))
+    (bounds (stack 1544) (steps 9007199254740992))
 
     (when (== r 0) (return true))
     (let t (resolve c (second-index r)))
@@ -837,7 +1181,7 @@
             (check-operation c t r f (+ r a) (== (machine-policy c d) 8)))
           (body
             (let operation (operation-type c (+ r a)))
-            (when (and (zero-word operation.group) (!= (at c.pc (resolve c (+ r a))) 4))
+            (when (and (zero-word operation.group) (< (at c.pc (resolve c (+ r a))) 3))
               (return false)))))
       (set! f (next c f)))
 
@@ -907,7 +1251,7 @@
 
   (fn instance-graph ((c (ref Driver)) (requests (slice u64))) unit
     (uses linux (write c) (read requests))
-    (bounds (stack 1600) (steps 72057594037927936))
+    (bounds (stack 1720) (steps 72057594037927936))
 
     (let declarations (u64 c.globals))
     (assert (<= declarations 4096))

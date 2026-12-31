@@ -1,5 +1,6 @@
 (module DirectSources
-  (export ingest core-source prepare-module index-module load-module index-visibility)
+  (export ContractError lower-contracts ingest core-source prepare-module index-module
+    load-module index-visibility)
   (import DirectContext DirectEffects DirectGenerics Diag Lex Normalize Parse Patterns
     Session)
 
@@ -78,6 +79,1411 @@
 
     n)
 
+  (struct ContractError (open-record)
+    (code u64)
+    (needs-catalog bool)
+    (site u64)
+    (prior u64)
+    (message (slice u8)))
+
+  (struct Entry (open-record)
+    (node u32)
+    (definition u32)
+    (code u32)
+    (proof-id u32)
+    (other u32)
+    (exported u32)
+    (reusable u32)
+    (referenced u32)
+    (parameter u32)
+    (bound u32)
+    (dot u32)
+    (actual u32)
+    (hidden u32)
+    (root u32)
+    (imported u32)
+    (member u32)
+    (shadow u32)
+    (visible u32))
+
+  (struct Lowering (open-record)
+    (source (slice u8))
+    (tree (slice Node))
+    (ids (mut-slice u32))
+    (entries (mut-slice Entry))
+    (out (mut-slice Node))
+    (used u64)
+    (error (ref ContractError)))
+
+  (fn has-contracts ((tree (slice Node))) bool
+    (uses (read tree))
+    (bounds (stack 64) (steps 134217728))
+    (spec
+      (ensures (== result (contains-contract-syntax tree))))
+
+    (let count (len tree))
+    (assert (<= count 1048576))
+    (let (mut top) (type u64 2))
+    (for i 0 count
+      (invariant (<= i count))
+      (let k (at tree i kind))
+      (when (== k Tok.Contract) (return true))
+      (when (== i top)
+        (when (== k Tok.Proof) (return true))
+        (set! top (at tree i end))))
+
+    (return false))
+
+  (fn reject ((s (ref Lowering)) (i u64) (prior u64) (message (slice u8))) unit
+    (uses (write s) (read message))
+    (bounds (stack 32) (steps 128))
+
+    (let issue s.error)
+    (when (== (len issue.message) 0)
+      (set! issue.code 4)
+      (set! issue.site i)
+      (set! issue.prior prior)
+      (set! issue.message message))
+    unit)
+
+  (fn failed ((s (ref Lowering))) bool
+    (uses (read s))
+    (bounds (stack 24) (steps 32))
+
+    (let issue s.error)
+    (!= (len issue.message) 0))
+
+  (fn source-kind ((s (ref Lowering)) (i u64)) u32
+    (uses (read s))
+    (bounds (stack 24) (steps 32))
+    (spec
+      (ensures (== result (at s.tree i kind))))
+
+    (return (at s.tree i kind)))
+
+  (fn stop ((s (ref Lowering)) (i u64)) u64
+    (uses (read s))
+    (bounds (stack 24) (steps 32))
+    (spec
+      (ensures (== result (at s.tree i end))))
+
+    (return (at s.tree i end)))
+
+  (fn symbol ((s (ref Lowering)) (i u64)) u64
+    (uses (read s))
+    (bounds (stack 24) (steps 32))
+    (spec
+      (ensures (== result (at s.ids i))))
+
+    (return (at s.ids i)))
+
+  (fn spelled ((s (ref Lowering)) (i u64) (text (slice u8))) bool
+    (uses (read s text))
+    (bounds (stack 120) (steps 512))
+    (spec
+      (requires (<= (len text) 15))
+      (ensures (== result (token-is s i text))))
+
+    (let node (at s.tree i))
+    (matches-word (window s.source node.start node.size) text))
+
+  (fn index-names ((s (ref Lowering))) unit
+    (uses (write s))
+    (bounds (stack 312) (steps 34359738368))
+
+    (let (mut empty) (type Entry))
+    (let capacity (len s.entries))
+    (assert (<= capacity 65536))
+    (for k 0 capacity
+      (invariant (<= k capacity))
+      (set! (at s.entries k) empty))
+
+    (let count (len s.tree))
+    (let limit (u64 (+ count (* 16 (len s.source)))))
+    (assert (<= limit 135266304))
+    (let (mut i) (type u64 1))
+    (let (mut offset) (type u64 0))
+    (let (mut hash) (type u64 0))
+    (let (mut bucket) (type u64 0))
+    (let (mut dot) (type u32 0))
+    (for step 0 limit
+      (invariant (<= step limit) (> i 0))
+      (when (>= i count) (return unit))
+      (let node (at s.tree i))
+      (cond
+        (on (and (!= node.kind Tok.Name) (!= node.kind Tok.Head))
+          (body
+            (set! (at s.ids i) 0)
+            (set! i (+ i 1))))
+        (on (== bucket 0)
+          (body
+            (let c (at s.source (+ offset node.start)))
+            (when (and (== dot 0) (== c 46)) (set! dot (+ offset 1)))
+            (set! hash (+ (* hash 131) c))
+            (set! offset (+ offset 1))
+            (when (== offset node.size)
+              (set! bucket (+ 1 (% (^ hash (>> hash 32)) (- capacity 1))))
+              (set! offset 0))))
+        (body
+          (let slot (ref (at s.entries bucket)))
+          (when (== slot.node 0)
+            (set! slot.node i)
+            (set! slot.dot dot)
+            (set! offset node.size))
+          (when (< offset node.size)
+            (let prior (at s.tree slot.node))
+            (if
+              (and
+                (== prior.size node.size)
+                (==
+                  (at s.source (+ offset node.start))
+                  (at s.source (+ offset prior.start))))
+              (body
+                (set! offset (+ offset 1)))
+              (body
+                (set! bucket (+ bucket 1))
+                (when (== bucket capacity) (set! bucket 1))
+                (set! offset 0))))
+          (when (== offset node.size)
+            (set! (at s.ids i) bucket)
+            (set! bucket 0)
+            (set! hash 0)
+            (set! dot 0)
+            (set! offset 0)
+            (set! i (+ i 1))))))
+
+    (reject s 1 0 "contract name table capacity exceeded"))
+
+  (fn export-slots ((s (ref Lowering)) (exports u64)) unit
+    (uses (write s))
+    (bounds (stack 136) (steps 4294967296))
+
+    (let end (u64 (stop s exports)))
+    (assert (<= end 1048576))
+    (let (mut i) (+ exports 1))
+    (for j exports end
+      (invariant (>= j exports))
+      (when (== i j)
+        (let reusable (== (source-kind s i) Tok.Contract))
+        (let name (+ i (u64 reusable)))
+        (let row (ref (at s.entries (symbol s name))))
+        (if reusable
+          (body
+            (when (!= row.reusable 0)
+              (return
+                (reject s name row.reusable "duplicate reusable contract export")))
+            (set! row.reusable name))
+          (body
+            (when (!= row.exported 0)
+              (return (reject s name row.exported "duplicate export")))
+            (set! row.exported name)))
+        (set! i (stop s i))))
+
+    unit)
+
+  (fn reserve ((s (ref Lowering)) (i u64)) unit
+    (uses (write s))
+    (bounds (stack 112) (steps 2048))
+
+    (let k (source-kind s i))
+    (let name (+ i 1))
+    (when (or (>= name (stop s i)) (!= (source-kind s name) Tok.Name)) (return unit))
+    (let row (ref (at s.entries (symbol s name))))
+    (cond
+      (on (== k Tok.Contract)
+        (body
+          (when (!= row.definition 0)
+            (return (reject s name (+ row.definition 1) "duplicate contract")))
+          (set! row.definition i)))
+      (on (== k Tok.Proof)
+        (body
+          (when (!= row.proof-id 0)
+            (return (reject s name (+ row.proof-id 1) "duplicate proof for function")))
+          (set! row.proof-id i)))
+      (on (== k Tok.Fn)
+        (body
+          (when (!= row.code 0)
+            (return (reject s name (+ row.code 1) "duplicate function body")))
+          (set! row.code i)))
+      (body
+        (when
+          (or
+            (== k Tok.Struct)
+            (== k Tok.Enum)
+            (== k Tok.Const)
+            (== k Tok.Type)
+            (== k Tok.Axiom)
+            (== k Tok.Instance)
+            (== k Tok.Effect)
+            (== k Tok.SpecFn)
+            (== k Tok.GhostFn)
+            (== k Tok.GhostEnum))
+          (when (!= row.other 0)
+            (return (reject s name (+ row.other 1) "duplicate declaration")))
+          (set! row.other i))))
+    (when (and (!= row.other 0) (or (!= row.definition 0) (!= row.code 0)))
+      (let (mut prior) row.other)
+      (when (and (!= row.definition 0) (< row.definition prior))
+        (set! prior row.definition))
+      (when (and (!= row.code 0) (< row.code prior)) (set! prior row.code))
+      (reject s name (+ prior 1) "contract or function conflicts with declaration"))
+    unit)
+
+  (fn collect ((s (ref Lowering)) (first u64)) unit
+    (uses (write s))
+    (bounds (stack 216) (steps 4294967296))
+
+    (let count (u64 (stop s 0)))
+    (assert (<= count 1048576))
+    (let (mut i) first)
+    (let (mut parameters) (type u64 0))
+    (let (mut param) (type u64 0))
+    (for j first count
+      (invariant (>= j first))
+      (when (== i j)
+        (reserve s i)
+        (set! i (stop s i)))
+      (when (== (source-kind s j) Tok.Inputs)
+        (set! parameters j)
+        (set! param (+ j 1)))
+      (when (and (== param j) (< j (stop s parameters)))
+        (let row (ref (at s.entries (symbol s j))))
+        (when (or (!= row.dot 0) (spelled s j "result"))
+          (return
+            (reject s j 0
+              "contract input must be an undotted name other than 'result'")))
+        (when (>= row.parameter parameters)
+          (return (reject s j row.parameter "duplicate contract parameter")))
+        (set! row.parameter j)
+        (set! param (stop s j)))
+      (when (failed s) (return unit)))
+
+    unit)
+
+  (fn clause ((s (ref Lowering)) (d u64) (kind u32)) u64
+    (uses (read s))
+    (bounds (stack 80) (steps 2048))
+    (spec
+      (ensures (or (== result 0) (< result (stop s d)))))
+
+    (let (mut i) (+ d 1))
+    (let end (stop s d))
+    (for j 0 16
+      (invariant (<= j 16))
+      (when (>= i end) (return 0))
+      (when (== (source-kind s i) kind) (return i))
+      (set! i (stop s i)))
+
+    (return 0))
+
+  (fn quantity ((s (ref Lowering)) (i u64)) u64
+    (uses (write s))
+    (bounds (stack 168) (steps 6144))
+
+    (when (== i 0) (return 0))
+    (let node (at s.tree (+ i 1)))
+    (let pos (u64 node.start))
+    (let size (u64 node.size))
+    (when (> size 20)
+      (reject s (+ i 1) 0 "resource bound exceeds u64")
+      (return 0))
+    (when (== (at s.source pos) 39)
+      (return (literal-byte (== size 4) (at s.source (- (+ pos size) 2)))))
+    (let (mut base) (type u64 10))
+    (when (and (> size 2) (== (at s.source (+ pos 1)) 120)) (set! base 16))
+    (let (mut value) (type u64 0))
+    (for j 0 20
+      (invariant (<= j 20))
+      (when (>= j size) (return value))
+      (when (or (== base 10) (>= j 2))
+        (let c (u64 (at s.source (+ pos j))))
+        (let digit (+ (& c 15) (* 9 (>> c 6))))
+        (when (> value (/ (- 0xffffffffffffffff digit) base))
+          (reject s (+ i 1) 0 "resource bound exceeds u64")
+          (return 0))
+        (set! value (+ (* value base) digit))))
+
+    value)
+
+  (fn check-budget ((s (ref Lowering)) (base u64) (d u64)) unit
+    (uses (write s))
+    (bounds (stack 256) (steps 65536))
+
+    (let old-budget (clause s base Tok.Bounds))
+    (let budget (clause s d Tok.Bounds))
+    (when (or (== budget 0) (== old-budget 0)) (return unit))
+    (for i 0 3
+      (invariant (<= i 3))
+      (let (mut k) (type u32 Tok.Stack))
+      (when (== i 1) (set! k Tok.Heap))
+      (when (== i 2) (set! k Tok.Steps))
+      (let limit (quantity s (clause s old-budget k)))
+      (let amount (quantity s (clause s budget k)))
+      (when (> amount limit)
+        (return (reject s budget old-budget "refinement widens a resource bound"))))
+
+    unit)
+
+  (fn check-target ((s (ref Lowering)) (name u64) (d u64)) unit
+    (uses (write s))
+    (bounds (stack 96) (steps 2048))
+
+    (let row (ref (at s.entries (symbol s name))))
+    (let base (u64 row.definition))
+    (when (== base 0)
+      (set! row.referenced name)
+      (return unit))
+    (when (or (== base d) (== (source-kind s (+ base 2)) Tok.Name))
+      (return
+        (reject s name (+ base 1) "contract refinement must name a direct signature")))
+    (set! row.referenced name)
+    unit)
+
+  (fn references ((s (ref Lowering)) (first u64)) unit
+    (uses (write s))
+    (bounds (stack 176) (steps 8589934592))
+
+    (let count (u64 (stop s 0)))
+    (assert (<= count 1048576))
+    (let (mut i) first)
+    (for j first count
+      (invariant (>= j first))
+      (let k (source-kind s j))
+      (when (== j i)
+        (when (and (== k Tok.Contract) (== (source-kind s (+ j 2)) Tok.Name))
+          (check-target s (+ j 2) j))
+        (set! i (stop s j)))
+      (when (and (== k Tok.Needs) (== (source-kind s (+ j 2)) Tok.Head))
+        (check-target s (+ j 2) 0))
+      (when (failed s) (return unit)))
+
+    unit)
+
+  (fn spelling-key ((s (ref Lowering)) (start u64) (length u64)) u64
+    (uses (read s))
+    (bounds (stack 136) (steps 536870912))
+
+    (let capacity (len s.entries))
+    (let (mut hash) (type u64 0))
+    (assert (<= length 2097152))
+    (for j 0 length
+      (invariant (<= j length))
+      (set! hash (+ (* hash 131) (at s.source (+ start j)))))
+
+    (let (mut bucket) (+ 1 (% (^ hash (>> hash 32)) (- capacity 1))))
+    (let (mut offset) (type u64 0))
+    (for step 0 2162688
+      (invariant (<= step 2162688))
+      (let key (at s.entries bucket node))
+      (when (== key 0) (return 0))
+      (let token (at s.tree key))
+      (if
+        (and
+          (== token.size length)
+          (== (at s.source (+ offset token.start)) (at s.source (+ start offset))))
+        (body
+          (set! offset (+ offset 1))
+          (when (== offset length) (return bucket)))
+        (body
+          (set! bucket (+ bucket 1))
+          (when (== bucket capacity) (set! bucket 1))
+          (set! offset 0))))
+
+    0)
+
+  (fn catalog-target ((s (ref Lowering)) (key u64) (qualifier u64) (site u64)) u64
+    (uses (write s))
+    (bounds (stack 152) (steps 1073741824))
+
+    (let count (len s.tree))
+    (assert (<= count 1048576))
+    (let (mut i) (stop s 0))
+    (let (mut selected) false)
+    (let (mut exports-end) (type u64 0))
+    (let (mut found) (type u64 0))
+    (for j 0 count
+      (invariant (<= j count))
+      (when (>= i count) (return found))
+      (let k (source-kind s i))
+      (if (== k Tok.Module)
+        (body
+          (if (or (== qualifier 0) (== qualifier (symbol s (+ i 1))))
+            (body
+              (let exports (+ i 2 (u64 (== (source-kind s (+ i 2)) Tok.Pure))))
+              (set! exports-end (stop s exports))
+              (set! selected false)
+              (set! i (+ exports 1)))
+            (body
+              (set! i (stop s i)))))
+        (body
+          (when (and (== k Tok.Contract) (== (symbol s (+ i 1)) key))
+            (if (< i exports-end)
+              (body
+                (set! selected true))
+              (body
+                (when selected
+                  (when (!= found 0)
+                    (reject s site found "ambiguous imported contract")
+                    (return 0))
+                  (set! found i)))))
+          (set! i (stop s i)))))
+
+    0)
+
+  (fn resolve-imports ((s (ref Lowering))) unit
+    (uses (write s))
+    (bounds (stack 280) (steps 144115188075855))
+
+    (let n (len s.entries))
+    (assert (<= n 65536))
+    (for id 1 n
+      (invariant (>= id 1) (<= id n))
+      (let row (ref (at s.entries id)))
+      (let (mut key) id)
+      (when (!= row.dot 0)
+        (let node (at s.tree row.node))
+        (set! row.root (spelling-key s node.start (- row.dot 1)))
+        (when (or (!= row.referenced 0) (== row.root (symbol s 1)))
+          (set! key (spelling-key s (+ node.start row.dot) (- node.size row.dot)))
+          (when (== row.root 0) (set! key 0))
+          (when (== row.root (symbol s 1)) (set! row.member key))))
+      (when (and (!= row.referenced 0) (== row.definition 0))
+        (let d (catalog-target s key row.root row.referenced))
+        (when (failed s) (return unit))
+        (when (== d 0)
+          (let issue s.error)
+          (set! issue.needs-catalog true)
+          (return (reject s row.referenced 0 "unknown reusable contract")))
+        (when (== (source-kind s (+ d 2)) Tok.Name)
+          (return
+            (reject s row.referenced d
+              "contract refinement must name a direct signature")))
+        (set! row.imported d)))
+
+    unit)
+
+  (fn resolved-base ((s (ref Lowering)) (name u64)) u64
+    (uses (read s))
+    (bounds (stack 80) (steps 128))
+
+    (let row (ref (at s.entries (symbol s name))))
+    (when (!= row.definition 0) (return row.definition))
+    (return row.imported))
+
+  (fn expose ((s (ref Lowering)) (site u64) (owner u64) (callable bool)) unit
+    (uses (write s))
+    (bounds (stack 104) (steps 4096))
+
+    (let (mut id) (symbol s site))
+    (when (!= (at s.entries id member) 0) (set! id (at s.entries id member)))
+    (let row (ref (at s.entries id)))
+    (when (and (!= owner 0) (== row.shadow owner)) (return unit))
+    (let (mut d) row.definition)
+    (when (== d 0) (set! d row.other))
+    (when (== d 0) (return unit))
+    (when
+      (and callable
+        (== row.exported 0)
+        (or (!= row.code 0) (== (source-kind s d) Tok.Instance)))
+      (set! row.exported site))
+    (when (!= row.visible 0) (return unit))
+    (set! row.visible site)
+    (when (>= s.used (len s.out))
+      (return (reject s site d "public contract dependencies exceed syntax workspace")))
+    (set! (at s.out s.used flat) d)
+    (set! s.used (+ s.used 1)))
+
+  (fn public-dependencies ((s (ref Lowering)) (exports u64)) unit
+    (uses (write s))
+    (bounds (stack 264) (steps 68719476736))
+
+    (let n (u64 (stop s exports)))
+    (assert (<= n 1048576))
+    (let start (+ exports 1))
+    (for i start n
+      (invariant (>= i start))
+      (when (== (source-kind s i) Tok.Name) (expose s i 0 false)))
+
+    (let (mut d) (type u64 0))
+    (let (mut i) (type u64 0))
+    (let (mut end) (type u64 0))
+    (let (mut predicate) (type u64 0))
+    (let limit (u64 (+ (stop s 0) (len s.entries) 1)))
+    (assert (<= limit 1114113))
+    (for step 0 limit
+      (invariant (<= step limit))
+      (when (or (>= i end) (failed s))
+        (when (or (== s.used 0) (failed s)) (return unit))
+        (set! s.used (- s.used 1))
+        (set! d (at s.out s.used flat))
+        (set! i (+ d 2))
+        (set! end (stop s d))
+        (set! predicate 0)
+        (let k (source-kind s d))
+        (when
+          (or
+            (== k Tok.Instance)
+            (and (== k Tok.Contract) (== (source-kind s i) Tok.Name)))
+          (expose s i d false))
+        (when (not (or (== k Tok.Contract) (== k Tok.Effect))) (set! i end)))
+      (when (< i end)
+        (let k (source-kind s i))
+        (when (== k Tok.Needs)
+          (set! (at s.entries (symbol s (+ i 1)) shadow) d)
+          (when (== (source-kind s (+ i 2)) Tok.Head) (expose s (+ i 2) d false)))
+        (when (or (== k Tok.Requires) (== k Tok.Ensures)) (set! predicate (stop s i)))
+        (when (< i predicate)
+          (when (and (== k Tok.Head) (not (spelled s i "self"))) (expose s i d true))
+          (when (and (== k Tok.Forall) (== (source-kind s (+ i 1)) Tok.Group))
+            (set! i (- (stop s (+ i 1)) 1))))
+        (set! i (+ i 1))))
+
+    (reject s exports 0 "public contract dependencies exceed syntax workspace"))
+
+  (fn validate-slot ((s (ref Lowering)) (id u64)) unit
+    (uses (write s))
+    (bounds (stack 392) (steps 131072))
+
+    (let row (at s.entries id))
+    (let d (u64 row.definition))
+    (let f (u64 row.code))
+    (when (and (!= row.reusable 0) (== d 0))
+      (return (reject s row.reusable 0 "unknown contract in export")))
+    (when (and (!= row.exported 0) (== f 0) (== row.other 0))
+      (return (reject s row.exported d "export requires an implementation")))
+    (when (and (!= row.proof-id 0) (or (== d 0) (== f 0)))
+      (return
+        (reject s
+          (+ row.proof-id 1) d "proof must name a local function and contract")))
+    (when (== d 0) (return unit))
+    (when (and (== f 0) (== row.reusable 0) (== row.referenced 0))
+      (return
+        (reject s
+          (+ d 1) 0 "private contract has neither an implementation nor a reference")))
+    (let (mut base) d)
+    (when (== (source-kind s (+ d 2)) Tok.Name)
+      (set! base (resolved-base s (+ d 2)))
+      (when (!= (clause s base Tok.Extern) 0)
+        (return (reject s (+ d 2) base "an extern contract cannot be refined")))
+      (check-budget s base d))
+    (when (and (!= row.exported 0) (== (clause s base Tok.Uses) 0))
+      (return
+        (reject s
+          (+ d 1) row.exported "exported function requires an explicit '(uses ...)'")))
+    (when (and (== f 0) (!= (clause s base Tok.Extern) 0))
+      (return (reject s (+ d 1) 0 "extern contract requires an adapter body")))
+    unit)
+
+  (fn validate-slots ((s (ref Lowering))) unit
+    (uses (write s))
+    (bounds (stack 448) (steps 17179869184))
+
+    (let n (len s.entries))
+    (assert (<= n 65536))
+    (for i 1 n
+      (invariant (>= i 1) (<= i n))
+      (when (!= (at s.entries i node) 0)
+        (validate-slot s i)
+        (when (failed s) (return unit))))
+
+    unit)
+
+  (fn put-node ((s (ref Lowering)) (i u64) (kind u32) (flat u32)) unit
+    (uses (write s))
+    (bounds (stack 128) (steps 512))
+
+    (when (>= s.used (len s.out))
+      (return (reject s i 0 "contract expansion exceeds syntax workspace")))
+    (let node (at s.tree i))
+    (set! (at s.out s.used) (Node kind node.start node.size (+ s.used 1) flat))
+    (set! s.used (+ s.used 1)))
+
+  (fn close-node ((s (ref Lowering)) (i u64)) unit
+    (uses (write s))
+    (bounds (stack 24) (steps 64))
+
+    (when (< i s.used) (set! (at s.out i end) s.used))
+    unit)
+
+  (fn copy-range ((s (ref Lowering)) (first u64) (end u64)) unit
+    (uses (write s))
+    (bounds (stack 120) (steps 67108864))
+
+    (when (or (> first end) (> (+ s.used (- end first)) (len s.out)))
+      (return (reject s first 0 "contract expansion exceeds syntax workspace")))
+    (assert (<= end 1048576))
+    (for j first end
+      (invariant (>= j first) (<= j end))
+      (let node (at s.tree j))
+      (set! (at s.out s.used) node)
+      (set! (at s.out s.used end) (+ s.used (- (u64 node.end) j)))
+      (set! s.used (+ s.used 1)))
+
+    unit)
+
+  (fn copy-form ((s (ref Lowering)) (i u64)) unit
+    (uses (write s))
+    (bounds (stack 160) (steps 67108992))
+
+    (when (!= i 0) (copy-range s i (stop s i)))
+    unit)
+
+  (fn emit-spec ((s (ref Lowering)) (base u64) (d u64)) unit
+    (uses (write s))
+    (bounds (stack 232) (steps 268443648))
+
+    (let pre (clause s base Tok.Requires))
+    (let post (clause s base Tok.Ensures))
+    (let (mut extra) (type u64 0))
+    (when (!= base d) (set! extra (clause s d Tok.Ensures)))
+    (when (and (== pre 0) (== post 0) (== extra 0)) (return unit))
+    (let spec-id s.used)
+    (put-node s base Tok.Spec 0)
+    (copy-form s pre)
+    (let ensures-id s.used)
+    (if (== post 0)
+      (body
+        (when (!= extra 0) (copy-form s extra)))
+      (body
+        (copy-form s post)
+        (when (!= extra 0) (copy-range s (+ extra 1) (stop s extra)))
+        (close-node s ensures-id)))
+    (close-node s spec-id))
+
+  (fn emit-clauses ((s (ref Lowering)) (base u64) (d u64)) unit
+    (uses (write s))
+    (bounds (stack 288) (steps 671088640))
+
+    (let (mut ct) (clause s d Tok.Ct))
+    (let (mut budget) (clause s d Tok.Bounds))
+    (when (== ct 0) (set! ct (clause s base Tok.Ct)))
+    (when (== budget 0) (set! budget (clause s base Tok.Bounds)))
+    (copy-form s ct)
+    (copy-form s (clause s base Tok.Intrinsic))
+    (copy-form s (clause s base Tok.StackFuel))
+    (copy-form s (clause s base Tok.Uses))
+    (copy-form s budget)
+    (emit-spec s base d))
+
+  (fn binders ((s (ref Lowering)) (params-id u64) (group u64)) unit
+    (uses (write s))
+    (bounds (stack 336) (steps 4294967296))
+
+    (let (mut p) (+ params-id 1))
+    (let end (stop s params-id))
+    (let (mut binder) (+ group (u64 (== (source-kind s group) Tok.Group))))
+    (let limit (u64 (stop s group)))
+    (assert (<= limit 1048576))
+    (let (mut next-param) p)
+    (let (mut binding) (type u64 0))
+    (let (mut product) false)
+    (let (mut hidden) false)
+    (for j group limit
+      (invariant (>= j group) (<= j limit))
+      (let k (source-kind s j))
+      (when (or (== k Tok.Head) (== k Tok.Name))
+        (let row (ref (at s.entries (symbol s j))))
+        (when (!= row.dot 0)
+          (return (reject s j 0 "function binder cannot contain a dot")))
+        (when (not (spelled s j "_"))
+          (when (>= row.bound group)
+            (return (reject s j row.bound "duplicate function binder")))
+          (set! row.bound j)))
+      (when (== j binder)
+        (when (>= p end)
+          (return (reject s j params-id "too many binders for contract parameters")))
+        (set! next-param (stop s p))
+        (set! product (and (!= j group) (!= (source-kind s j) Tok.Name)))
+        (when (or product (spelled s j "_"))
+          (set! hidden true)
+          (set! (at s.entries (symbol s p) hidden) group))
+        (if product
+          (body
+            (set! binder (stop s j))
+            (set! binding s.used)
+            (put-node s j Tok.Let 0))
+          (body
+            (when (and (!= (symbol s j) (symbol s p)) (not (spelled s j "_")))
+              (return
+                (reject s j p
+                  "binder must repeat its contract parameter name or use '_'")))
+            (set! binder (+ j 1)))))
+      (when product
+        (when (>= s.used (len s.out))
+          (return (reject s j 0 "contract pattern exceeds syntax workspace")))
+        (let node (at s.tree j))
+        (set! (at s.out s.used) node)
+        (set! (at s.out s.used end) (+ s.used (- (u64 node.end) j)))
+        (set! s.used (+ s.used 1)))
+      (when (== (+ j 1) binder)
+        (when product
+          (put-node s p Tok.Name (at s.tree p size))
+          (close-node s binding))
+        (set! p next-param)))
+
+    (when (!= p end)
+      (return (reject s group p "not enough binders for contract parameters")))
+    (when hidden
+      (let body-end (u64 (stop s limit)))
+      (assert (<= body-end 1048576))
+      (for i limit body-end
+        (invariant (>= i limit) (<= i body-end))
+        (when (== (source-kind s i) Tok.Name)
+          (let (mut id) (symbol s i))
+          (when (!= (at s.entries id root) 0) (set! id (at s.entries id root)))
+          (let row (ref (at s.entries id)))
+          (when (and (== row.hidden group) (< row.bound group))
+            (return
+              (reject s i group
+                "discarded or destructured input is not a body binding"))))))
+    unit)
+
+  (fn check-extern ((s (ref Lowering)) (base u64) (body-id u64)) unit
+    (uses (write s))
+    (bounds (stack 272) (steps 16777216))
+
+    (let external (clause s base Tok.Extern))
+    (let first (+ body-id 1))
+    (let provided (and (== (source-kind s first) Tok.Head) (spelled s first "extern")))
+    (when (== external 0)
+      (when provided
+        (reject s first base "extern adapter needs a matching contract clause"))
+      (return unit))
+    (when (or (== (clause s base Tok.Uses) 0) (== (clause s base Tok.Bounds) 0))
+      (return
+        (reject s external base "extern adapter requires explicit uses and bounds")))
+    (let name (symbol s (+ external 1)))
+    (let declaration (at s.entries name other))
+    (when (or (== declaration 0) (!= (source-kind s declaration) Tok.Axiom))
+      (return
+        (reject s (+ external 1) external "extern adapter needs a local C axiom")))
+    (let modes (clause s base Tok.Uses))
+    (let count (u64 (- (stop s modes) modes)))
+    (when (> count 4096) (return (reject s modes 0 "extern access row is too large")))
+    (let (mut trusted) false)
+    (assert (<= count 4096))
+    (for offset 0 count
+      (invariant (<= offset count))
+      (let i (+ modes offset))
+      (when
+        (and
+          (== (source-kind s i) Tok.Head)
+          (spelled s i "trust")
+          (== (stop s i) (+ i 2))
+          (== (at s.entries (symbol s (+ i 1)) member) name))
+        (set! trusted true)))
+
+    (when (not trusted)
+      (return
+        (reject s modes
+          (+ external 1) "extern adapter requires explicit trust in its local axiom")))
+    (let n (- (stop s external) external))
+    (when
+      (or
+        (not provided)
+        (!= (stop s first) (stop s body-id))
+        (!= n (- (stop s first) first)))
+      (return (reject s first external "extern adapter body must match its contract")))
+    (for j 1 3
+      (invariant (>= j 1) (<= j 3))
+      (when
+        (and
+          (< j n)
+          (or
+            (!= (source-kind s (+ first j)) Tok.Name)
+            (!= (symbol s (+ external j)) (symbol s (+ first j)))))
+        (return (reject s (+ first j) (+ external j) "extern adapter names differ"))))
+
+    unit)
+
+  (fn signature-part ((s (ref Lowering)) (first u64) (end u64) (substitute bool)) unit
+    (uses (write s))
+    (bounds (stack 152) (steps 1048576))
+
+    (let count (u64 (- end first)))
+    (when (or (> count 4096) (> (+ s.used count) (len s.out)))
+      (return (reject s first 0 "operation signature exceeds workspace")))
+    (assert (<= count 4096))
+    (for j 0 count
+      (invariant (<= j count))
+      (let i (+ first j))
+      (let node (at s.tree i))
+      (let (mut src) i)
+      (when (and substitute (== node.kind Tok.Name))
+        (let actual (at s.entries (symbol s i) actual))
+        (when (!= actual 0) (set! src actual)))
+      (set! (at s.out s.used) (at s.tree src))
+      (set! (at s.out s.used end) (+ s.used (- (u64 node.end) i)))
+      (when (== node.kind Tok.Inputs) (set! (at s.out s.used kind) Tok.Params))
+      (set! s.used (+ s.used 1)))
+
+    unit)
+
+  (fn type-arguments ((s (ref Lowering)) (base u64) (target u64) (bind bool)) unit
+    (uses (write s))
+    (bounds (stack 184) (steps 131072))
+
+    (let formals (clause s base Tok.Generic))
+    (let (mut actual) (+ target 1))
+    (let end (stop s target))
+    (when (!= formals 0)
+      (let (mut param) (+ formals 1))
+      (let stop-id (stop s formals))
+      (for j 0 128
+        (invariant (<= j 128))
+        (when (>= param stop-id)
+          (when (!= actual end)
+            (reject s actual formals "too many contract type arguments"))
+          (return unit))
+        (when (!= (source-kind s param) Tok.Name)
+          (return
+            (reject s param target
+              "a required operation cannot require another operation")))
+        (when (>= actual end)
+          (return (reject s target param "missing contract type argument")))
+        (when (!= (source-kind s actual) Tok.Name)
+          (return
+            (reject s actual param "operation type argument must be a named type")))
+        (let id (symbol s param))
+        (if bind
+          (body
+            (set! (at s.entries id actual) actual))
+          (body
+            (set! (at s.entries id actual) 0)))
+        (set! actual (+ actual 1))
+        (set! param (+ param 1)))
+
+      (return (reject s formals 0 "too many generic type arguments")))
+    (when (!= actual end) (reject s actual base "unexpected contract type argument"))
+    unit)
+
+  (fn check-needs ((s (ref Lowering)) (first u64)) unit
+    (uses (write s))
+    (bounds (stack 280) (steps 274877906944))
+
+    (let count (u64 (stop s 0)))
+    (assert (<= count 1048576))
+    (for i first count
+      (invariant (>= i first))
+      (when (== (source-kind s i) Tok.Needs)
+        (let target (+ i 2))
+        (let k (source-kind s target))
+        (when (!= k Tok.Params)
+          (let (mut base) target)
+          (when (== k Tok.Head)
+            (set! base (resolved-base s target))
+            (type-arguments s base target false)
+            (when (failed s) (return unit)))
+          (when
+            (or
+              (!= (clause s base Tok.Extern) 0)
+              (!= (clause s base Tok.Intrinsic) 0)
+              (!= (clause s base Tok.StackFuel) 0))
+            (return
+              (reject s target i
+                "an operation cannot have extern or native attributes"))))))
+
+    unit)
+
+  (fn interface ((s (ref Lowering)) (base u64) (needs-op bool)) unit
+    (uses (write s))
+    (bounds (stack 256) (steps 8388608))
+
+    (when
+      (or
+        (!= (clause s base Tok.Extern) 0)
+        (!= (clause s base Tok.Intrinsic) 0)
+        (!= (clause s base Tok.StackFuel) 0))
+      (return (reject s base 0 "an operation cannot have extern or native attributes")))
+    (let inputs (clause s base Tok.Inputs))
+    (let returns-id (stop s inputs))
+    (signature-part s inputs returns-id needs-op)
+    (signature-part s (+ returns-id 1) (stop s returns-id) needs-op)
+    (let options (stop s returns-id))
+    (let (mut end) (stop s base))
+    (let pre (clause s base Tok.Requires))
+    (let post (clause s base Tok.Ensures))
+    (when (!= post 0) (set! end post))
+    (when (!= pre 0) (set! end pre))
+    (signature-part s options end false)
+    (when (< end (stop s base))
+      (let header s.used)
+      (put-node s base Tok.Spec 0)
+      (signature-part s end (stop s base) needs-op)
+      (close-node s header))
+    unit)
+
+  (fn emit-need ((s (ref Lowering)) (i u64)) unit
+    (uses (write s))
+    (bounds (stack 328) (steps 16777216))
+
+    (let target (+ i 2))
+    (let k (source-kind s target))
+    (when (== k Tok.Params) (return (signature-part s i (stop s i) false)))
+    (let slot s.used)
+    (put-node s i Tok.Needs 0x01000000)
+    (put-node s (+ i 1) Tok.Name (at s.tree (+ i 1) size))
+    (let (mut base) target)
+    (when (== k Tok.Head)
+      (set! base (resolved-base s target))
+      (when (== base 0)
+        (return (reject s target i "unresolved nested operation contract")))
+      (type-arguments s base target true)
+      (when (failed s) (return unit)))
+    (interface s base true)
+    (when (== k Tok.Head) (type-arguments s base target false))
+    (close-node s slot))
+
+  (fn emit-formals ((s (ref Lowering)) (i u64)) unit
+    (uses (write s))
+    (bounds (stack 400) (steps 4294967296))
+
+    (when (== i 0) (return unit))
+    (let header s.used)
+    (put-node s i Tok.Generic 0)
+    (let (mut f) (+ i 1))
+    (let end (stop s i))
+    (for j 0 128
+      (invariant (<= j 128))
+      (when (>= f end) (return (close-node s header)))
+      (if (== (source-kind s f) Tok.Needs)
+        (body
+          (emit-need s f))
+        (body
+          (put-node s f Tok.Name (at s.tree f size))))
+      (when (failed s) (return unit))
+      (set! f (stop s f)))
+
+    (reject s i 0 "too many generic parameters or operations"))
+
+  (fn emit-effect ((s (ref Lowering)) (d u64)) unit
+    (uses (write s))
+    (bounds (stack 344) (steps 2147483648))
+
+    (let header s.used)
+    (put-node s d Tok.Effect 0)
+    (put-node s (+ d 1) Tok.Name (at s.tree (+ d 1) size))
+    (let (mut item) (+ d 2))
+    (let end (stop s d))
+    (for j 0 128
+      (invariant (<= j 128))
+      (when (>= item end) (return (close-node s header)))
+      (if (== (source-kind s item) Tok.Contract)
+        (body
+          (let op-id s.used)
+          (put-node s item Tok.Op 0)
+          (put-node s (+ item 1) Tok.Name (at s.tree (+ item 1) size))
+          (interface s item false)
+          (close-node s op-id))
+        (body
+          (signature-part s item (stop s item) false)))
+      (when (failed s) (return unit))
+      (set! item (stop s item)))
+
+    (reject s d 0 "too many effect operations"))
+
+  (fn emit-function ((s (ref Lowering)) (f u64)) unit
+    (uses (write s))
+    (bounds (stack 592) (steps 14000000000))
+
+    (let row (at s.entries (symbol s (+ f 1))))
+    (let d (u64 row.definition))
+    (let group (+ f 2))
+    (let body-id (stop s group))
+    (let header s.used)
+    (when (== d 0)
+      (when (!= (source-kind s group) Tok.Generic) (return (copy-form s f)))
+      (put-node s f Tok.Fn (at s.tree f flat))
+      (put-node s (+ f 1) Tok.Name (at s.tree (+ f 1) size))
+      (emit-formals s group)
+      (copy-range s body-id (stop s f))
+      (return (close-node s header)))
+    (let (mut base) d)
+    (when (== (source-kind s (+ d 2)) Tok.Name) (set! base (resolved-base s (+ d 2))))
+    (check-extern s base body-id)
+    (when (failed s) (return unit))
+    (let (mut flags) (type u32 0x01000000))
+    (when (!= row.exported 0) (set! flags 0x02000000))
+    (set! flags (| flags (& (at s.tree f flat) 0x00400000)))
+    (put-node s f Tok.Fn flags)
+    (put-node s (+ f 1) Tok.Name (at s.tree (+ f 1) size))
+    (emit-formals s (clause s base Tok.Generic))
+    (let inputs (clause s base Tok.Inputs))
+    (let returns-id (stop s inputs))
+    (let parameters s.used)
+    (put-node s inputs Tok.Params flags)
+    (copy-range s (+ inputs 1) returns-id)
+    (close-node s parameters)
+    (copy-range s (+ returns-id 1) (stop s returns-id))
+    (emit-clauses s base d)
+    (when (!= row.proof-id 0)
+      (let proof-pos s.used)
+      (put-node s row.proof-id Tok.Proof 0)
+      (copy-range s (+ row.proof-id 2) (stop s row.proof-id))
+      (close-node s proof-pos))
+    (let body-pos s.used)
+    (put-node s body-id Tok.Body 0)
+    (binders s inputs group)
+    (copy-range s (+ body-id 1) (stop s f))
+    (close-node s body-pos)
+    (close-node s header))
+
+  (fn emit-module ((s (ref Lowering)) (exports u64) (first u64)) unit
+    (uses (write s))
+    (bounds (stack 696) (steps 140737488355328))
+
+    (copy-range s 0 exports)
+    (when (failed s) (return unit))
+    (set! (at s.out 0 flat) (| (at s.out 0 flat) 0x04000000))
+    (put-node s exports Tok.Export 0)
+    (let imports (u64 (stop s exports)))
+    (assert (<= imports 1048576))
+    (let (mut i) (+ exports 1))
+    (for j exports imports
+      (invariant (>= j exports))
+      (when (== i j)
+        (when (== (source-kind s j) Tok.Name)
+          (put-node s j Tok.Name (at s.tree j size)))
+        (set! i (stop s j))))
+
+    (close-node s exports)
+    (copy-form s imports)
+    (let count (u64 (stop s 0)))
+    (set! i first)
+    (for j 0 8192
+      (invariant (<= j 8192))
+      (when (>= i count) (return (close-node s 0)))
+      (let k (source-kind s i))
+      (cond
+        (on (== k Tok.Fn) (body (emit-function s i)))
+        (on (== k Tok.Effect) (body (emit-effect s i)))
+        (on (== k Tok.Instance)
+          (body
+            (let slot s.used)
+            (copy-form s i)
+            (when
+              (and (< slot s.used) (!= (at s.entries (symbol s (+ i 1)) exported) 0))
+              (set! (at s.out slot flat) 0x02000000))))
+        (body
+          (when
+            (not
+              (or
+                (== k Tok.Contract)
+                (== k Tok.Proof)
+                (== k Tok.SpecFn)
+                (== k Tok.GhostFn)
+                (== k Tok.GhostEnum)))
+            (copy-form s i))))
+      (when (failed s) (return unit))
+      (set! i (stop s i)))
+
+    (reject s first 0 "module declaration count exceeds contract workspace"))
+
+  (fn lower-contracts
+    ((source (slice u8))
+      (tree (slice Node))
+      (out (mut-slice Node))
+      (workspace (mut-slice u8))
+      (error (ref ContractError))) u64
+    (uses (read source tree) (write out workspace error))
+    (bounds (stack 1048) (steps 286000000000000))
+    (spec
+      (requires (preorder-tree tree (len tree)) (disjoint tree out workspace))
+      (ensures
+        (<= result (len out))
+        (implies (!= result 0) (resolved-contracts source tree out result))))
+
+    (set! error.message "")
+    (set! error.code 0)
+    (set! error.needs-catalog false)
+    (set! error.site 0)
+    (set! error.prior 0)
+    (let count (len tree))
+    (let (mut capacity) (+ 8 (* count 2)))
+    (when (> capacity 65536) (set! capacity 65536))
+    (let keys (* count 4))
+    (let bytes (* capacity 72))
+    (when
+      (or
+        (< count 4)
+        (> count 1048576)
+        (> (len source) 8388608)
+        (> (+ keys bytes) (len workspace)))
+      (set! error.code 9)
+      (set! error.message "contract name workspace exhausted")
+      (return 0))
+    (let (mut state)
+      (type Lowering
+        (Lowering source tree
+          (view-as u32 (window workspace 0 keys))
+          (view-as Entry (window workspace keys bytes)) out 0 error)))
+    (let s (ref state))
+    (let exports (+ 2 (u64 (== (source-kind s 2) Tok.Pure))))
+    (let first (stop s (stop s exports)))
+    (index-names s)
+    (when (failed s) (return 0))
+    (export-slots s exports)
+    (collect s first)
+    (when (failed s) (return 0))
+    (references s first)
+    (when (failed s) (return 0))
+    (resolve-imports s)
+    (when (failed s) (return 0))
+    (check-needs s first)
+    (when (failed s) (return 0))
+    (public-dependencies s exports)
+    (when (failed s) (return 0))
+    (validate-slots s)
+    (when (failed s) (return 0))
+    (emit-module s exports first)
+    (when (or (failed s) (> s.used (len out))) (return 0))
+    (return s.used))
+
+  (fn contract-span
+    ((path (slice u8))
+      (source (slice u8))
+      (files (slice SourceFile))
+      (base u64)
+      (site Node)
+      (secondary bool)) unit
+    (uses linux (read path source files))
+    (bounds (stack 640) (steps 1073741824))
+
+    (let (mut bytes) source)
+    (let (mut name) path)
+    (let (mut pos) (u64 site.start))
+    (let count (len files))
+    (assert (<= count 128))
+    (for i 0 count
+      (invariant (<= i count))
+      (let row (at files i))
+      (when
+        (and (>= site.start row.start) (< site.start row.end) (<= row.end (len source)))
+        (set! bytes (window source row.start (- row.end row.start)))
+        (set! pos (- (u64 site.start) row.start))
+        (when (!= base row.start)
+          (set! name row.path)
+          (when (== (len name) 0) (set! name "<imported contract>")))))
+
+    (when (> (len bytes) 2097152) (return unit))
+    (when secondary
+      (return (diag-secondary name bytes pos site.size "associated declaration")))
+    (diag-span name bytes pos site.size "invalid contract declaration"))
+
+  (fn bind-contracts
+    ((path (slice u8))
+      (source (slice u8))
+      (tree (mut-slice Node))
+      (count u64)
+      (scratch (mut-slice Node))
+      (memory (mut-slice u8))
+      (files (slice SourceFile))
+      (base u64)) u64
+    (uses linux (read path source files) (write tree scratch memory))
+    (bounds (stack 1256) (steps 287000000000000))
+
+    (let input (window tree 0 count))
+    (let (mut problem) (type ContractError))
+    (let n (u64 (lower-contracts source input scratch memory (ref problem))))
+    (when (== n 0)
+      (when (and problem.needs-catalog (== (len files) 0)) (return 0))
+      (let site (at tree problem.site))
+      (diag-header problem.code problem.message)
+      (contract-span path source files base site false)
+      (when (!= problem.prior 0)
+        (let prior (at tree problem.prior))
+        (contract-span path source files base prior true))
+      (let _ (exit-group problem.code)))
+    (when (> n (len tree))
+      (diag-header 9 "contract expansion exceeds node capacity")
+      (let _ (exit-group 9)))
+    (assert (<= n 1048576))
+    (for i 0 n
+      (invariant (<= i n))
+      (set! (at tree i) (at scratch i)))
+
+    (return n))
+
+  (fn requests-provider ((source (slice u8)) (tree (slice Node)) (name (slice u8))) bool
+    (uses (read source tree name))
+    (bounds (stack 152) (steps 8589934592))
+
+    (let exports (+ 2 (u64 (== (at tree 2 kind) Tok.Pure))))
+    (let imports (at tree exports end))
+    (let n (u64 (- (at tree imports end) (+ imports 1))))
+    (when (> n 128) (return false))
+    (assert (<= n 128))
+    (for j 0 n
+      (invariant (<= j n))
+      (let node (at tree (+ j imports 1)))
+      (when (equal name (window source node.start node.size)) (return true)))
+
+    false)
+
+  (fn offers-contract ((tokens (slice Token)) (n u64)) bool
+    (uses (read tokens))
+    (bounds (stack 72) (steps 67108864))
+
+    (when (or (< n 5) (!= (at tokens 0 kind) Tok.Module)) (return false))
+    (let count (u64 n))
+    (assert (<= count 1048576))
+    (let (mut header) false)
+    (for i 2 count
+      (invariant (>= i 2) (<= i count))
+      (let k (at tokens i kind))
+      (when (== k Tok.Export) (set! header true))
+      (when header
+        (when (== k Tok.Close) (return false))
+        (when (== k Tok.Contract) (return true))))
+
+    false)
+
+  (fn append-catalog
+    ((tree (mut-slice Node)) (base u64) (provider (slice Node)) (offset u64) (file u64))
+    u64
+    (uses linux (write tree) (read provider))
+    (bounds (stack 192) (steps 268435456))
+
+    (let n (len provider))
+    (when (> (+ base n) (len tree))
+      (diag-header 9 "imported contract catalog exceeds node capacity")
+      (let _ (exit-group 9)))
+    (assert (<= n 1048576))
+    (for i 0 n
+      (invariant (<= i n))
+      (let node (at provider i))
+      (let target (+ base i))
+      (set! (at tree target) node)
+      (set! (at tree target start) (+ offset node.start))
+      (set! (at tree target end) (+ base node.end))
+      (when (or (== node.kind Tok.Name) (== node.kind Tok.Head))
+        (set! (at tree target flat) (| 0x01010000 (u32 file)))))
+
+    (+ base n))
+
+  (fn collect-catalog
+    ((c (ref Driver))
+      (tree (mut-slice Node))
+      (source (slice u8))
+      (tokens (mut-slice Token))
+      (table (ref Predictor))) u64
+    (uses linux (write c tree tokens) (read source table))
+    (bounds (stack 640) (steps 800000000000000))
+
+    (let (mut stop-id) (u64 (at tree 0 end)))
+    (let parsed (view-as Node c.values))
+    (let files (len c.files))
+    (assert (<= files 128))
+    (for f 0 files
+      (invariant (<= f files))
+      (let row (at c.files f))
+      (when
+        (and
+          (!= f c.file-count)
+          (< row.start row.end)
+          (<= row.end (len c.source))
+          (or c.buffered (< f c.file-count)))
+        (let bytes (window c.source row.start (- row.end row.start)))
+        (let n (lex bytes tokens))
+        (when (offers-contract tokens n)
+          (let name (at tokens 1))
+          (when (requests-provider source tree (window bytes name.start name.size))
+            (let size (parse-with table (window tokens 0 n) parsed))
+            (when (!= size 0)
+              (set! stop-id
+                (append-catalog tree stop-id (window parsed 0 size) row.start f)))))))
+
+    stop-id)
+
+  (fn adjust-locations ((tree (mut-slice Node)) (base u64) (absolute bool)) unit
+    (uses (write tree))
+    (bounds (stack 64) (steps 67108864))
+
+    (let n (u64 (at tree 0 end)))
+    (assert (<= n 1048576))
+    (for i 0 n
+      (invariant (<= i n))
+      (let pos (at tree i start))
+      (if absolute
+        (body
+          (set! (at tree i start) (+ base pos)))
+        (body
+          (set! (at tree i start) (- pos (u32 base))))))
+
+    unit)
+
+  (fn origin-name ((c (ref Driver)) (i u64)) unit
+    (uses (write c))
+    (bounds (stack 56) (steps 256))
+
+    (let node (ref (at c.nodes i)))
+    (let file (& node.flat 255))
+    (let row (ref (at c.files file)))
+    (if (< file c.file-count)
+      (body
+        (set! (at c.module-id i) row.root)
+        (set! node.flat node.size))
+      (body
+        (set! node.flat 0)
+        (when (!= (& row.root 0x80000000) 0) (set! node.flat (& row.root 0xfffff)))
+        (set! row.root (| 0x80000000 (u32 i)))))
+    unit)
+
+  (fn finish-origins ((c (ref Driver))) unit
+    (uses (write c))
+    (bounds (stack 80) (steps 67108864))
+
+    (when (>= c.file-count (len c.files)) (return unit))
+    (let head (at c.files c.file-count root))
+    (when (== (& head 0x80000000) 0) (return unit))
+    (let (mut i) (& head 0xfffff))
+    (let n (u64 c.count))
+    (assert (<= n 1048576))
+    (for step 0 n
+      (invariant (<= step n))
+      (when (== i 0) (return unit))
+      (assert (< i n))
+      (let node (ref (at c.nodes i)))
+      (set! (at c.module-id i) n)
+      (set! i node.flat)
+      (set! node.flat node.size))
+
+    unit)
+
+  (fn source-declarations
+    ((c (ref Driver))
+      (path (slice u8))
+      (tree (mut-slice Node))
+      (source (slice u8))
+      (tokens (mut-slice Token))
+      (validate bool)
+      (table (ref Predictor))) u64
+    (uses linux (read path source table) (write c tree tokens))
+    (bounds (stack 1464) (steps 1450000000000000))
+
+    (when (not c.syntax-only) (inline-tests c path tree source))
+    (when
+      (and validate
+        (not (validate-attributes path source (window tree 0 (at tree 0 end)) 4)))
+      (let _ (exit-group 4)))
+    (when c.syntax-only (return 0))
+    (finish-origins c)
+    (when (not (has-contracts (window tree 0 (at tree 0 end)))) (return 0))
+    (let local-size
+      (bind-contracts path source tree
+        (at tree 0 end)
+        (view-as Node c.values)
+        (view-as u8 tokens)
+        (window c.files 0 0) c.size))
+    (when (!= local-size 0) (return 0))
+    (let count (collect-catalog c tree source tokens table))
+    (adjust-locations tree c.size true)
+    (let _
+      (bind-contracts path c.source tree count
+        (view-as Node c.values)
+        (view-as u8 tokens) c.files c.size))
+    (len c.source))
+
   (fn ingest
     ((c (ref Driver))
       (path (slice u8))
@@ -105,7 +1511,7 @@
       (body
         (set! end (read-source path c.source base))
         (when (>= end (len c.source)) (return 0))))
-    (let slice-src (window c.source base (- end base)))
+    (let (mut slice-src) (type (slice u8) (window c.source base (- end base))))
     (let (mut n) (lex slice-src tokens))
     (when (and c.syntax-only (nonzero-word c.std)) (set! n (header-tokens tokens n)))
     (when (== n 0)
@@ -121,10 +1527,8 @@
     (when (and c.syntax-only (nonzero-word c.std))
       (set! count (- count 1))
       (set! (at tree 0 end) count))
-    (when (not c.syntax-only) (inline-tests c path tree slice-src))
-    (let parsed (window tree 0 (at tree 0 end)))
-    (when (and validate (not (validate-attributes path slice-src parsed 4)))
-      (let _ (exit-group 4)))
+    (set! n (source-declarations c path tree slice-src tokens validate table))
+    (when (!= n 0) (set! slice-src (window c.source 0 n)))
     (when (< c.file-count (len c.files))
       (when (>= c.file-count 128) (return 0))
       (let marker-id (+ start 2))
@@ -132,6 +1536,7 @@
       (let (mut marker) 0)
       (when (== marker-node.kind Tok.Pure)
         (set! marker marker-node.start)
+        (when (!= n 0) (set! marker (- marker base)))
         (let bit (module-bit c.file-count))
         (if (< c.file-count 64)
           (body
@@ -143,12 +1548,13 @@
     (set! c.size end)
     (let (mut lowered) (u64 (at tree 0 end)))
     (when (not c.syntax-only)
-      (when (input-features c slice-src parsed)
+      (when (input-features c slice-src (window tree 0 lowered))
         (set! lowered
           (lower-patterns path slice-src tree lowered (view-as Node tokens))))
       (when validate (set! (at tree 0 flat) (| (at tree 0 flat) Destination.Compact)))
       (when (!= (normalize path slice-src tree lowered (view-as u32 tokens)) lowered)
         (let _ (exit-group 9))))
+    (when (!= n 0) (adjust-locations tree base false))
     (set! c.count (+ start (at tree 0 end)))
     (when (> lowered count) (return lowered))
     count)
@@ -282,6 +1688,7 @@
       (let k node.kind)
       (if (in-triple k Tok.Name Tok.Head Tok.Call)
         (body
+          (when (== (& node.flat 0xffffff00) 0x01010000) (origin-name c i))
           (let tag (& node.flat 0xff000000))
           (let (mut symbol) i)
           (cond
