@@ -1,0 +1,205 @@
+(module LinuxNet
+  (export LinuxNet linux-net-listen linux-net-port linux-net-accept linux-net-connect
+    linux-net-send linux-net-recv linux-net-close)
+  (import)
+
+  (axiom tcp-socket
+    (nr 41)
+    (args domain kind protocol)
+    (post (or (negative-errno rax) (owned-socket rax))))
+
+  (axiom tcp-setsockopt
+    (nr 54)
+    (args fd level option value size)
+    (pre (readable value size))
+    (post (or (negative-errno rax) (option-set fd level option))))
+
+  (axiom tcp-bind
+    (nr 49)
+    (args fd addr size)
+    (pre (readable addr size))
+    (post (or (negative-errno rax) (bound fd addr))))
+
+  (axiom tcp-listen
+    (nr 50)
+    (args fd backlog)
+    (post (or (negative-errno rax) (listening fd))))
+
+  (axiom tcp-accept4
+    (nr 288)
+    (args fd addr size flags)
+    (pre (== addr 0) (== size 0))
+    (post (or (negative-errno rax) (owned-connection rax))))
+
+  (axiom tcp-connect
+    (nr 42)
+    (args fd addr size)
+    (pre (readable addr size))
+    (post (or (negative-errno rax) (connected fd addr))))
+
+  (axiom tcp-sendto
+    (nr 44)
+    (args fd src count flags addr size)
+    (pre (readable src count) (== addr 0) (== size 0))
+    (post (or (negative-errno rax) (and (<= rax count) (sent-prefix fd src rax)))))
+
+  (axiom tcp-recvfrom
+    (nr 45)
+    (args fd dst count flags addr size)
+    (pre (writable dst count) (== addr 0) (== size 0))
+    (post (or (negative-errno rax) (and (<= rax count) (written-prefix dst rax)))))
+
+  (axiom tcp-close
+    (nr 3)
+    (args fd)
+    (pre (exclusive-close fd))
+    (post (or (negative-errno rax) (closed fd))))
+
+  (axiom tcp-getsockname
+    (nr 51)
+    (args fd addr length)
+    (pre (writable addr 16) (writable length 4) (socklen length 16))
+    (post (or (negative-errno rax) (local-address fd addr length))))
+
+  (const BindLoopback u32 0x7f000001)
+
+  (const BadDescriptor u64 0xfffffffffffffff7)
+
+  (const Invalid u64 0xffffffffffffffea)
+
+  (const IoError u64 0xfffffffffffffffb)
+
+  (struct LinuxNet (open-record)
+    (addr (array u8 16))
+    (size (array u32 1)))
+
+  (const StreamCloseOnExec u64 0x80001)
+
+  (const CloseOnExec u64 0x80000)
+
+  (const NoSignal u64 0x4000)
+
+  (fn ipv4 ((net (ref LinuxNet)) (ip-be u32) (port u16)) unit
+    (uses (write net))
+    (bounds (stack 40) (heap 0) (steps 160))
+
+    (set! (at net.addr 0) 2)
+    (set! (at net.addr 1) 0)
+    (set! (at net.addr 2) (>> port 8))
+    (set! (at net.addr 3) (u8 port))
+    (set! (at net.addr 4) (>> ip-be 24))
+    (set! (at net.addr 5) (u8 (>> ip-be 16)))
+    (set! (at net.addr 6) (u8 (>> ip-be 8)))
+    (set! (at net.addr 7) (u8 ip-be))
+    (for i 8 16
+      (invariant (<= i 16))
+      (set! (at net.addr i) 0))
+
+    (return unit))
+
+  (fn stream () u64
+    (uses linux (syscall tcp-socket))
+    (bounds (stack 40) (heap 0) (steps 7))
+
+    (return (syscall3 41 2 StreamCloseOnExec 0)))
+
+  (fn linux-net-close ((handle u64)) u64
+    (uses linux (syscall tcp-close))
+    (bounds (stack 24) (heap 0) (steps 12))
+    (spec
+      (ensures (implies (!= result BadDescriptor) (<= (old handle) 0x7fffffff))))
+
+    (when (> handle 0x7fffffff) (return BadDescriptor))
+    (return (syscall1 3 handle)))
+
+  (fn linux-net-listen ((net (ref LinuxNet)) (port u16) (backlog u32)) u64
+    (uses linux
+      (write net)
+      (syscall tcp-setsockopt)
+      (syscall tcp-bind)
+      (syscall tcp-listen))
+    (bounds (stack 136) (heap 0) (steps 301))
+    (spec
+      (ensures
+        (implies
+          (!= result Invalid)
+          (and (!= (old backlog) 0) (<= (old backlog) 0x7fffffff)))))
+
+    (when (or (== backlog 0) (> backlog 0x7fffffff)) (return Invalid))
+    (let fd (stream))
+    (when (< (i64 fd) 0) (return fd))
+    (let (mut reuse) (type (array u32 1)))
+    (set! (at reuse 0) 1)
+    (let option (syscall5 54 fd 1 2 (ptr (view-as u8 reuse)) 4))
+    (when (!= option 0)
+      (let _ (linux-net-close fd))
+      (return option))
+    (ipv4 net BindLoopback port)
+    (let bound (syscall3 49 fd (ptr net.addr) 16))
+    (when (!= bound 0)
+      (let _ (linux-net-close fd))
+      (return bound))
+    (let rc (syscall2 50 fd backlog))
+    (when (!= rc 0)
+      (let _ (linux-net-close fd))
+      (return rc))
+    (return fd))
+
+  (fn linux-net-port ((net (ref LinuxNet)) (listener u64)) u16
+    (uses linux (write net) (syscall tcp-getsockname))
+    (bounds (stack 64) (heap 0) (steps 53))
+    (spec
+      (ensures (implies (!= result 0) (<= (old listener) 0x7fffffff))))
+
+    (when (> listener 0x7fffffff) (return 0))
+    (set! (at net.size 0) 16)
+    (let rc (syscall3 51 listener (ptr net.addr) (ptr (view-as u8 net.size))))
+    (when (or (!= rc 0) (!= (at net.size 0) 16) (!= (at net.addr 0) 2)) (return 0))
+    (return (| (<< (u16 (at net.addr 2)) 8) (at net.addr 3))))
+
+  (fn linux-net-accept ((listener u64)) u64
+    (uses linux (syscall tcp-accept4))
+    (bounds (stack 48) (heap 0) (steps 15))
+    (spec
+      (ensures (implies (!= result BadDescriptor) (<= (old listener) 0x7fffffff))))
+
+    (when (> listener 0x7fffffff) (return BadDescriptor))
+    (return (syscall4 288 listener 0 0 CloseOnExec)))
+
+  (fn linux-net-connect ((net (ref LinuxNet)) (ip-be u32) (port u16)) u64
+    (uses linux (write net) (syscall tcp-connect))
+    (bounds (stack 96) (heap 0) (steps 224))
+    (spec
+      (ensures (implies (!= result Invalid) (!= (old port) 0))))
+
+    (when (== port 0) (return Invalid))
+    (let fd (stream))
+    (when (< (i64 fd) 0) (return fd))
+    (ipv4 net ip-be port)
+    (let rc (syscall3 42 fd (ptr net.addr) 16))
+    (when (!= rc 0)
+      (let _ (linux-net-close fd))
+      (return rc))
+    (return fd))
+
+  (fn linux-net-send ((conn u64) (src (slice u8))) u64
+    (uses linux (read src) (syscall tcp-sendto))
+    (bounds (stack 72) (heap 0) (steps 35))
+    (spec
+      (ensures (implies (!= result BadDescriptor) (<= (old conn) 0x7fffffff))))
+
+    (when (> conn 0x7fffffff) (return BadDescriptor))
+    (let n (syscall6 44 conn (ptr src) (len src) NoSignal 0 0))
+    (when (and (>= (i64 n) 0) (> n (len src))) (return IoError))
+    (return n))
+
+  (fn linux-net-recv ((conn u64) (dst (mut-slice u8))) u64
+    (uses linux (write dst) (syscall tcp-recvfrom))
+    (bounds (stack 72) (heap 0) (steps 35))
+    (spec
+      (ensures (implies (!= result BadDescriptor) (<= (old conn) 0x7fffffff))))
+
+    (when (> conn 0x7fffffff) (return BadDescriptor))
+    (let n (syscall6 45 conn (ptr dst) (len dst) 0 0 0))
+    (when (and (>= (i64 n) 0) (> n (len dst))) (return IoError))
+    (return n)))
