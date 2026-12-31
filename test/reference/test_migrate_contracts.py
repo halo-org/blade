@@ -112,6 +112,27 @@ def focused(grammar):
     assert '(fn ((v u8)) v)' in converted
     assert '(fn hidden (x)' in converted
     assert migrate(converted) == converted
+    ranks = '''(module Ranks
+  (export down)
+  (import)
+  (fn down ((result u8)) u64
+    (spec (requires (<= result 10)) (ensures (<= result 100)))
+    (proof (decreases result) (show (<= result 100)))
+    (fn helper ((x u8)) (spec (requires (< x result)) (ensures (== result x)))
+      (proof (decreases result)) x)
+    (fn shadow ((result u8)) (spec (requires (< result 20)) (ensures true)) result)
+    (when (== result 0) (return 0))
+    (return (+ 1 (down (- result 1)))))
+  (fn rank ((result u8)) u64 (proof (decreases result)) 0))'''
+    converted = migrate(ranks)
+    grammar.check('ranks', converted)
+    for part in ('(requires (<= arg0 10))', '(ensures (<= result 100))',
+                 '(proof down (decreases arg0) (show (<= result 100)))',
+                 '(proof rank (decreases arg0))', '(requires (< x arg0))',
+                 '(ensures (== result x))', '(proof (decreases arg0)) x)',
+                 '(requires (< result 20)) (ensures true)) result)', '(down (- arg0 1))'):
+        assert part in converted, (part, converted)
+    assert migrate(converted) == converted
     for invalid in ('(', '()', '(module M (export) (import) (fn f () u64))',
                     '(module M (export) (import) (fn f ((x)) bool x))',
                     '(module M (export) (import) (fn f () u8 (proof (decreases a) (decreases b)) 1))',

@@ -71,6 +71,14 @@ def walk(node):
         yield from walk(child)
 
 
+def clause_names(node, inputs):
+    # The rank and requires refer to the entry state. Elsewhere in a proof
+    # or postcondition, result denotes the return value, not an input.
+    if node.head in ('decreases', 'requires'):
+        return inputs
+    return {k: v for k, v in inputs.items() if k != 'result'}
+
+
 def references(node, replacements):
     """Rename free expression roots, not operation names or field selectors."""
     if node.atom:
@@ -90,6 +98,9 @@ def references(node, replacements):
         i = 1 if node[1].atom is None else 2
         bound = {p.atom or p.head for p in node[i]}
         remaining = {k: v for k, v in replacements.items() if k not in bound}
+        for slot in node[i+1:-1]:
+            for clause in slot[1:]:
+                yield from references(clause, clause_names(clause, remaining))
         yield from references(node[-1], remaining)
         return
     start = 2 if node.head == 'by' else 1
@@ -299,9 +310,9 @@ class Migration:
         for attr in ('bounds', 'ct', 'stack-fuel', 'intrinsic'):
             if attr in attrs:
                 clauses.append(self.clause(attrs[attr], name, {}, child))
+        inputs = {**renamed, **projections}
         for clause in attrs.get('spec', ())[1:]:
-            replacements = projections if clause.head == 'ensures' else {**renamed, **projections}
-            clauses.append(self.clause(clause, name, replacements, child))
+            clauses.append(self.clause(clause, name, clause_names(clause, inputs), child))
         header = group(head, clauses, indent)
         if not fn:
             return header
@@ -322,7 +333,8 @@ class Migration:
             if len(decreases) > 1:
                 raise ValueError(f'{name}: duplicate proof decreases')
             ordered = decreases + [s for s in steps if s.head != 'decreases']
-            tactics = [self.clause(step, name, projections, child) for step in ordered]
+            tactics = [self.clause(step, name, clause_names(step, inputs), child)
+                       for step in ordered]
             lines.append(group(f'(proof {name}', tactics, indent))
         return ('\n' + indent).join(lines)
 
