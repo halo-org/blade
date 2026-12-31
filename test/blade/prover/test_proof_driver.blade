@@ -1,0 +1,253 @@
+(module DriverTests
+  (export main)
+  (import ProofDriver Lex Parse GhostCheck SmtCore ProofKernel ProofSteps)
+
+  (fn has-rule ((words (slice u32)) (rule u32)) bool
+    (uses (read words))
+
+    (when (== rule 0) (return true))
+    (let start (+ 16 (* 6 (at words 2)) (at words 3)))
+    (let n (u64 (at words 4)))
+    (assert (<= n 2048))
+    (for j 0 n
+      (when (== (at words (+ (* j 6) start)) rule) (return true)))
+
+    (return false))
+
+  (fn identity-query ((q (ref SmtInput)) (answer bool)) unit
+    (uses (write q))
+
+    (set! q.n 2)
+    (set! (at q.terms 0) ProofKind.Const)
+    (set! (at q.terms 1) 1)
+    (set! (at q.terms 2) (u32 answer))
+    (set! (at q.terms 6) ProofKind.Var)
+    (set! (at q.terms 7) 2)
+    (set! (at q.terms 8) 1))
+
+  (fn trial ((src (slice u8)) (expected StepHint) (rule u32) (automatic bool)) unit
+    (uses (read src))
+
+    (let (mut tokens) (type (array Token 256)))
+    (let (mut tree) (type (array Node 256)))
+    (let (mut facts) (type (array GhostFact 256)))
+    (let n (u64 (parse (window tokens 0 (lex src tokens)) tree)))
+    (assert (and (!= n 0) (<= n 256)))
+    (let nodes (window tree 0 n))
+    (let info (window facts 0 n))
+    (let check (ghost-check src nodes info))
+    (when (!= check.code GhostError.Ok)
+      (assert (== expected StepHint.Decrease))
+      (assert (== check.code GhostError.Decrease))
+      (assert (> (len (ghost-message check.code)) 0))
+      (return unit))
+    (let (mut d) (type u32 0))
+    (let (mut proof-id) (type u32 0))
+    (let (mut site) (type u32 0))
+    (assert (<= n 256))
+    (for j 1 n
+      (let k (at nodes j kind))
+      (when (or (== k Tok.GhostFn) (== k Tok.Contract)) (set! d (u32 j)))
+      (when (== k Tok.Proof) (set! proof-id (u32 j)))
+      (when (== k Tok.Ensures) (set! site (u32 j))))
+
+    (let (mut query) (type SmtInput))
+    (let (mut plan) (type DriverPlan))
+    (let (mut output) (type (array u32 16384)))
+    (let (mut formals) (type (array u32 1)))
+    (let (mut count) (type u32 0))
+    (let (mut answer) (type u32 0xffffffff))
+    (when (== (at tree d kind) Tok.Contract)
+      (identity-query (ref query) automatic)
+      (set! count 1)
+      (set! answer 1)
+      (set! (at formals 0) 1))
+    (let params-id (window formals 0 count))
+    (let input (ProofSource src nodes info d proof-id site params-id params-id answer))
+    (let (mut report)
+      (type DriverReport (driver-prepare (ref input) (ref query) (ref plan))))
+    (when report.ok
+      (assert (and plan.sealed query.ready))
+      (set! report (driver-run (ref plan) (ref query) output)))
+    (assert (== report.hint expected))
+    (assert (and (== report.function d) (== report.clause site) (< report.node n)))
+    (assert (> (len (driver-message report.hint)) 0))
+    (when (!= expected StepHint.None)
+      (assert (and (not report.ok) (== report.words 0)))
+      (return unit))
+    (assert (and report.ok (> report.words 16)))
+    (let cert (window output 0 report.words))
+    (let vc (smt-context (ref query)))
+    (let (mut scratch) (type (array u64 1536)))
+    (assert (check-proof (ref vc) cert scratch))
+    (assert (driver-replay (ref plan) (ref query) cert))
+    (assert (has-rule cert rule))
+    (when (!= plan.premise 0xffffffff)
+      (assert (has-rule cert CertRule.Farkas))
+      (assert (has-rule cert CertRule.ForallElim))
+      (set! plan.theorem plan.premise)
+      (assert (not (driver-replay (ref plan) (ref query) cert))))
+    (set! (at output 7) (^ 1 (at output 7)))
+    (assert (not (driver-replay (ref plan) (ref query) cert))))
+
+  (fn identity () unit
+    (trial
+      "(module M (export f) (import) (contract f (params (x u64)) (returns u64) (uses) (ensures (== result x))) (fn f (x) x) (proof f (assert (== x result)) (show (== result x))))"
+      StepHint.None CertRule.Refl true))
+
+  (test "Named scripts check every asserted formula before the exit VC"
+    (identity)
+    (trial
+      "(module M (export f) (import) (contract f (params (x u64)) (returns u64) (uses) (ensures (== result x))) (fn f (x) x) (proof f (assert (!= x result)) (show (== result x))))"
+      StepHint.Unknown 0 true))
+
+  (test "Unscripted runtime checks use refutation certificates"
+    (trial
+      "(module M (export f) (import) (contract f (params (x u64)) (returns u64) (uses) (ensures (== result x))) (fn f (x) x))"
+      StepHint.None 0 true)
+    (trial
+      "(module M (export f) (import) (contract f (params (x u64)) (returns u64) (uses) (ensures (!= result x))) (fn f (x) x))"
+      StepHint.Unknown 0 false))
+
+  (test "A visible equation requires an explicit reveal or unfold"
+    (trial
+      "(module M (export) (import) (spec-fn next (params (n Int)) (returns Int) (+ n 1)) (ghost-fn larger (params (x Int)) (ensures (> (next x) x)) (reveal next)))"
+      StepHint.None CertRule.UnfoldDef true)
+    (trial
+      "(module M (export) (import) (spec-fn next (params (n Int)) (returns Int) (+ n 1)) (ghost-fn larger (params (x Int)) (ensures (> (next x) x)) (show (> (next x) x))))"
+      StepHint.Unknown 0 true))
+
+  (test "Ct residue calculation opens nonlinear product equations at link sites"
+    (trial
+      "(module M (export) (import) (spec-fn residue (params (x Int) (m Int) (k Int)) (returns Int) (- (* x x) (* m k))) (ghost-fn same (params (x Int) (m Int) (k Int)) (ensures (== (residue x m k) (- (* x x) (* m k)))) (calc (residue x m k) (== (- (* x x) (* m k)) (unfold residue x m k)) (== (- (* x x) (* m k))))))"
+      StepHint.None CertRule.CalcChain true)
+    (trial
+      "(module M (export) (import) (ghost-fn wrong (params (x Int)) (ensures (== (+ x 0) x)) (calc (+ x 0) (== (+ 1 x)) (== x))))"
+      StepHint.Link 0 true))
+
+  (test "Sort composes a strict and weak adjacent comparison"
+    (trial
+      "(module M (export) (import) (ghost-fn sorted (params (x Int) (y Int) (z Int)) (requires (< x y) (<= y z)) (ensures (< x z)) (calc x (< y) (<= z))))"
+      StepHint.None CertRule.CalcChain true))
+
+  (test "Consensus cases keep votes scoped to their branch"
+    (trial
+      "(module M (export) (import) (ghost-fn vote (params (p bool)) (ensures (or p (not p))) (cases p (then (show p)) (else (show (not p))))))"
+      StepHint.None CertRule.CaseSplit true)
+    (trial
+      "(module M (export) (import) (ghost-fn vote (params (p bool)) (ensures (or p (not p))) (cases p (then (show p)) (else (show p)))))"
+      StepHint.Unknown 0 true))
+
+  (test "Compress snapshots check bounds even for reflexive equations"
+    (trial
+      "(module M (export) (import) (ghost-fn head-byte (params (xs (Seq Int))) (requires (> (len xs) 0)) (ensures (== (at xs 0) (at xs 0))) (show (== (at xs 0) (at xs 0)))))"
+      StepHint.None CertRule.Refl true)
+    (trial
+      "(module M (export) (import) (ghost-fn past-end (params (xs (Seq Int))) (requires (> (len xs) 0)) (ensures (== (at xs (len xs)) (at xs (len xs)))) (show (== (at xs 0) (at xs 0)))))"
+      StepHint.Unknown 0 true))
+
+  (test "Calling a lemma cannot manufacture its precondition"
+    (trial
+      "(module M (export) (import) (ghost-fn positive (params (x Int)) (requires (> x 0)) (ensures (>= x 0)) (show (>= x 0))) (ghost-fn apply (params (n Int)) (requires (> n 0)) (ensures (>= n 0)) (by positive n)))"
+      StepHint.None 0 true)
+    (trial
+      "(module M (export) (import) (ghost-fn positive (params (x Int)) (requires (> x 0)) (ensures (>= x 0)) (show (>= x 0))) (ghost-fn apply (params (n Int)) (requires (>= n 0)) (ensures (>= n 0)) (by positive n)))"
+      StepHint.Precondition 0 true))
+
+  (test "A lemma proof must succeed independently of its use site"
+    (trial
+      "(module M (export) (import) (ghost-fn impossible (params (x Int)) (ensures (== x x)) (show false)) (ghost-fn apply (params (n Int)) (ensures (== n n)) (by impossible n)))"
+      StepHint.Unknown 0 true))
+
+  (test "Rewrite requires a matching occurrence in the pending goal"
+    (trial
+      "(module M (export) (import) (ghost-fn ident (params (n Int)) (ensures (== (+ n 0) n)) (show (== (+ n 0) n))) (ghost-fn apply (params (x Int)) (ensures (== (+ x 0) x)) (rw ident x) (show (== x x))))"
+      StepHint.None CertRule.Rewrite true)
+    (trial
+      "(module M (export) (import) (ghost-fn ident (params (n Int)) (ensures (== (+ n 0) n)) (show (== (+ n 0) n))) (ghost-fn apply (params (x Int)) (ensures (== (+ (+ x 0) 3) (+ x 3))) (rw ident x) (show (== (+ x 3) (+ x 3)))))"
+      StepHint.None CertRule.Rewrite true)
+    (trial
+      "(module M (export) (import) (ghost-fn ident (params (n Int)) (ensures (== (+ n 0) n)) (show (== (+ n 0) n))) (ghost-fn apply (params (x Int)) (ensures (== x x)) (rw ident x) (show (== x x))))"
+      StepHint.Rewrite 0 true))
+
+  (test "A universal binder is fresh and instantiation is capture-free"
+    (trial
+      "(module M (export) (import) (ghost-fn identity (params) (ensures (== 3 3)) (show (forall ((x Int)) (== x x))) (show (== 3 3))))"
+      StepHint.None CertRule.ForallElim true)
+    (trial
+      "(module M (export) (import) (ghost-fn scoped (params (x Int)) (requires (== x 0)) (ensures (forall ((x Int)) (== x x))) (show (forall ((x Int)) (== x x)))))"
+      StepHint.None CertRule.ForallIntro true)
+    (trial
+      "(module M (export) (import) (ghost-fn scoped (params (x Int)) (requires (== x 0)) (ensures (forall ((x Int)) (== x 0))) (show (forall ((x Int)) (== x x)))))"
+      StepHint.Unknown 0 true))
+
+  (test "Finite domains cannot be instantiated as mathematical integers"
+    (trial
+      "(module M (export) (import) (ghost-fn widen (params) (requires (forall ((x u8)) (<= x 255))) (ensures (<= 257 255)) (show (<= 257 255))))"
+      StepHint.Quantifier 0 true))
+
+  (test "Partial terms cannot justify their own bounds in requires"
+    (trial
+      "(module M (export) (import) (ghost-fn circular (params (xs (Seq Int))) (requires (== (at xs (len xs)) 0) false) (ensures false) (show false)))"
+      StepHint.Precondition 0 true))
+
+  (test "Element quantifiers bind the element rather than its index"
+    (trial
+      "(module M (export) (import) (ghost-fn some (params (xs (Seq Int))) (requires (> (len xs) 0)) (ensures (exists x xs (== x x))) (show (exists x xs (== x x)))))"
+      StepHint.None CertRule.ExistsIntro true)
+    (trial
+      "(module M (export) (import) (ghost-fn singleton (params (xs (Seq Int))) (requires (== (len xs) 1)) (ensures (exists x xs (== x 0))) (show (== 0 0))))"
+      StepHint.Unknown 0 true))
+
+  (test "Opaque spec calls cannot silently skip their precondition"
+    (trial
+      "(module M (export) (import) (spec-fn partial (params (n Int)) (returns Int) (requires (> n 0)) n) (ghost-fn bad (params) (ensures (== (partial 0) (partial 0))) (show (== 0 0))))"
+      StepHint.Precondition 0 true))
+
+  (test "Witnesses respect the exclusive upper bound"
+    (trial
+      "(module M (export) (import) (ghost-fn domain (params) (ensures (exists i 0 1 (== i 0))) (show (exists i 0 1 (== i 0)))))"
+      StepHint.None CertRule.ExistsIntro true)
+    (trial
+      "(module M (export) (import) (ghost-fn domain (params) (ensures (exists i 0 0 (== i 0))) (show (exists i 0 1 (== i 0)))))"
+      StepHint.Unknown 0 true))
+
+  (test "Recursion checks a guarded decrease before closing induction"
+    (trial
+      "(module M (export) (import) (ghost-fn right (params (n Int)) (requires (>= n 0)) (ensures (== (+ n 0) n)) (decreases n) (cases (== n 0) (then (show (== (+ n 0) n))) (else (by right (- n 1)) (show (== (+ n 0) n))))) )"
+      StepHint.None CertRule.CaseSplit true)
+    (trial
+      "(module M (export) (import) (ghost-fn bad (params (n Int)) (requires (>= n 0)) (ensures (== n n)) (decreases n) (by bad n)))"
+      StepHint.Decrease 0 true)
+    (trial
+      "(module M (export) (import) (ghost-fn bad (params (n Int)) (requires (>= n 0)) (ensures (== n 0)) (decreases n) (cases (== n 0) (then (show (== n n))) (else (by bad (- n 1)) (show (== n n))))) )"
+      StepHint.Unknown 0 true))
+
+  (test "A compatible pair cannot yield a contradictory linear cut"
+    (let (mut q) (type SmtInput))
+    (identity-query (ref q) true)
+    (set! q.n 3)
+    (set! q.na 1)
+    (set! q.nl 1)
+    (set! (at q.assumptions 1) 1)
+    (set! q.nc 2)
+    (set! (at q.terms 12) ProofKind.App)
+    (set! (at q.terms 13) 1)
+    (set! (at q.terms 14) ProofOp.Le)
+    (set! (at q.terms 16) 2)
+    (set! (at q.children 0) 1)
+    (set! (at q.children 1) 1)
+    (let (mut steps) (type (array ProofCommand 1)))
+    (let (mut output) (type (array u32 256)))
+    (let (mut links) (type (array u32 1)))
+    (set! (at steps 0) (ProofCommand ProofTactic.LinearCut 0 2 2))
+    (let fuel (smt-fuel))
+    (let result (prove-steps (ref q) steps links (ref fuel) output))
+    (assert (and (not result.ok) (== result.hint StepHint.Replay) (== result.words 0))))
+
+  (fn main () u64
+    (spec
+      (ensures (== result 0)))
+
+    (identity)
+    (return 0)))
