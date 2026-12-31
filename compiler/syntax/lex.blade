@@ -589,28 +589,51 @@
     (when need-head (return 0))
     count)
 
-  (fn declaration-bucket ((src (slice u8)) (name Token) (n u64)) u64
-    (uses (read src))
-    (bounds (stack 88) (steps 512))
+  (fn index-declarations ((src (slice u8)) (out (mut-slice Token)) (n u64)) bool
+    (uses (read src) (write out))
+    (bounds (stack 128) (steps 2147483648))
     (spec
-      (requires (positive-span src name) (> n 0))
-      (ensures (< result n)))
+      (requires (marked-declarations src out n) (<= n (len out)))
+      (ensures (implies result (declaration-chains src out n))))
 
-    (let first (u64 name.start))
-    (let size (u64 name.size))
-    (let last (- (+ first size) 1))
-    (let (mut key) (type u64 size))
-    (for j 0 8
-      (invariant (<= j 8))
-      (when (< j size)
-        (set! key (+ (* key 131) (at src (+ first j))))
-        (set! key (+ (* key 137) (at src (- last j))))))
+    (let limit (u64 (+ n (len src))))
+    (assert (<= limit 4194304))
+    (let (mut i) (type u64 0))
+    (let (mut j) (type u64 0))
+    (let (mut key) (type u64 0))
+    (for step 0 limit
+      (invariant (<= step limit) (<= i step))
+      (when (>= (+ i 1) n) (return true))
+      (let k (& (at out i kind) 255))
+      (if (or (== k Tok.LegacyFn) (== (at out i size) 0))
+        (body
+          (let name (at out (+ i 1)))
+          (if (< j name.size)
+            (body
+              (set! key (+ (* key 131) (at src (+ j name.start))))
+              (set! j (+ j 1)))
+            (body
+              (let slot (% (^ key (>> key 32)) n))
+              (assert (< slot n))
+              (if (== k Tok.LegacyFn)
+                (body
+                  (set! (at out i size) slot))
+                (body
+                  (set! (at out i size) (>> (at out slot kind) 8))
+                  (set!
+                    (at out slot kind)
+                    (| (& (at out slot kind) 255) (<< (u32 i) 8)))))
+              (set! key 0)
+              (set! j 0)
+              (set! i (+ i 1)))))
+        (body
+          (set! i (+ i 1)))))
 
-    (return (% key n)))
+    false)
 
   (fn pair-bodies ((src (slice u8)) (out (mut-slice Token)) (n u64)) bool
     (uses (read src) (write out))
-    (bounds (stack 232) (steps 64424509440))
+    (bounds (stack 136) (steps 64424509440))
     (spec
       (requires (declaration-chains src out n) (<= n (len out)))
       (ensures (implies result (classified-declarations src out n))))
@@ -627,8 +650,8 @@
           (set! body-id (+ body-id 1))
           (when (>= (+ body-id 1) n) (return true))
           (when (== (& (at out body-id kind) 255) Tok.LegacyFn)
-            (let name (at out (+ body-id 1)))
-            (let slot (declaration-bucket src name n))
+            (let slot (at out body-id size))
+            (set! (at out body-id size) 2)
             (set! candidate (>> (at out slot kind) 8))))
         (body
           (let a (at out (+ body-id 1)))
@@ -653,7 +676,7 @@
 
   (fn classify ((src (slice u8)) (out (mut-slice Token)) (count u64)) u64
     (uses (read src) (write out))
-    (bounds (stack 352) (steps 69793218560))
+    (bounds (stack 248) (steps 69793218560))
     (spec
       (requires (<= count (len out)) (tokens-cover src out count))
       (ensures (or (== result count) (== result 0))))
@@ -665,19 +688,17 @@
     (let (mut contracts) (type bool false))
     (for i 0 n
       (invariant (<= i n))
-      (let k (& (at out i kind) 255))
+      (let k (at out i kind))
       (when (and (== depth 1) (< (+ i 1) n))
-        (when (== k Tok.Fn)
-          (set! (at out i kind) (| (& (at out i kind) 0xffffff00) Tok.LegacyFn)))
+        (when (== k Tok.Fn) (set! (at out i kind) Tok.LegacyFn))
         (when (== k Tok.Contract)
           (set! contracts true)
-          (let slot (declaration-bucket src (at out (+ i 1)) n))
-          (set! (at out i size) (>> (at out slot kind) 8))
-          (set! (at out slot kind) (| (& (at out slot kind) 255) (<< (u32 i) 8)))))
+          (set! (at out i size) 0)))
       (when (is-head k) (set! depth (+ depth 1)))
       (when (== k Tok.Close) (set! depth (- depth 1))))
 
     (when (not contracts) (return n))
+    (when (not (index-declarations src out n)) (return 0))
     (when (not (pair-bodies src out n)) (return 0))
     (for i 0 n
       (invariant (<= i n))
@@ -689,7 +710,7 @@
 
   (fn lex ((src (slice u8)) (out (mut-slice Token))) u64
     (uses (read src) (write out))
-    (bounds (stack 400) (steps 736198106546432))
+    (bounds (stack 384) (steps 736198106546432))
     (spec
       (requires (disjoint src out))
       (ensures
