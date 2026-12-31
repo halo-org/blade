@@ -1,0 +1,490 @@
+(module TestDpll
+  (export)
+  (import Dpll)
+
+  (fn load ((s (mut-ref DpllState)) (cnf (slice u32)) (rows u32)) unit
+    (uses (write s) (read cnf))
+
+    (assert (dpll-pop s 0))
+    (let (mut p) (type u64))
+    (let n (u64 rows))
+    (assert (<= n 512))
+    (for i 0 n
+      (let width (at cnf p))
+      (assert (dpll-assume s (window cnf (+ p 1) width)))
+      (set! p (+ p 1 width)))
+
+    (assert (== (dpll-push s) rows))
+    (return unit))
+
+  (fn satisfies
+    ((s (ref DpllState)) (cnf (slice u32)) (rows u32) (bits u32) (model bool)) bool
+    (uses (read s cnf))
+
+    (let (mut p) (type u64))
+    (let n (u64 rows))
+    (assert (<= n 512))
+    (for i 0 n
+      (let width (u64 (at cnf p)))
+      (assert (<= width 256))
+      (let (mut ok) (type bool false))
+      (for j 0 width
+        (let lit (at cnf (+ p j 1)))
+        (let v (>> lit 1))
+        (if model
+          (body
+            (when (== (dpll-model s v) lit) (set! ok true)))
+          (body
+            (when (!= (& (>> bits v) 1) (& lit 1)) (set! ok true)))))
+
+      (when (not ok) (return false))
+      (set! p (+ p 1 width)))
+
+    (return true))
+
+  (fn check-rup ((records (slice u32)) (lits (slice u32)) (refs (slice u32)) (id u64))
+    bool
+    (uses (read records lits refs))
+
+    (let row (* id 6))
+    (let offset (at records (+ row 1)))
+    (let width (u64 (at records (+ row 2))))
+    (let first (at records (+ row 3)))
+    (let n (u64 (at records (+ row 4))))
+    (when (> width 256) (return false))
+    (when (> n 1024) (return false))
+    (when (or (== n 0) (!= (at records (+ row 5)) 0)) (return false))
+    (let (mut vals) (type (array u32 1024)))
+    (for i 0 width
+      (let lit (at lits (+ i offset)))
+      (let v (>> lit 1))
+      (when (or (>= v 1024) (!= (at vals v) 0)) (return false))
+      (set! (at vals v) (+ (^ lit 1) 1)))
+
+    (for i 0 n
+      (let hint (at refs (+ i first)))
+      (when (>= hint id) (return false))
+      (let p (* hint 6))
+      (let start (at records (+ p 1)))
+      (let size (u64 (at records (+ p 2))))
+      (when (> size 256) (return false))
+      (let (mut free) (type u32 NoID))
+      (for j 0 size
+        (let lit (at lits (+ j start)))
+        (let v (>> lit 1))
+        (when (>= v 1024) (return false))
+        (let value (at vals v))
+        (when (== value (+ lit 1)) (return false))
+        (when (== value 0)
+          (when (!= free NoID) (return false))
+          (set! free lit)))
+
+      (when (== free NoID) (return (== (+ i 1) n)))
+      (set! (at vals (>> free 1)) (+ free 1)))
+
+    (return false))
+
+  (fn replay
+    ((cnf (slice u32))
+      (rows u32)
+      (records (slice u32))
+      (lits (slice u32))
+      (refs (slice u32))
+      (unsat bool)) bool
+    (uses (read cnf records lits refs))
+
+    (let n (u64 (/ (len records) 6)))
+    (when (> n 1024) (return false))
+    (when (or (< n rows) (!= (* n 6) (len records))) (return false))
+    (let (mut x) (type u64))
+    (let (mut y) (type u64))
+    (let (mut p) (type u64))
+    (for i 0 n
+      (let row (* i 6))
+      (let rule (at records row))
+      (let width (u64 (at records (+ row 2))))
+      (let count (at records (+ row 4)))
+      (let data (at records (+ row 5)))
+      (when (> width 256) (return false))
+      (when
+        (or
+          (!= x (at records (+ row 1)))
+          (!= y (at records (+ row 3)))
+          (> (+ x width) (len lits))
+          (> (+ y count data) (len refs)))
+        (return false))
+      (if (< i rows)
+        (body
+          (when
+            (or
+              (!= rule 1)
+              (!= count 0)
+              (!= data 1)
+              (!= (at refs y) i)
+              (!= width (at cnf p)))
+            (return false))
+          (for j 0 width
+            (when (!= (at cnf (+ p j 1)) (at lits (+ x j))) (return false)))
+
+          (set! p (+ p width 1)))
+        (body
+          (when (or (!= rule 2) (not (check-rup records lits refs i))) (return false))))
+      (set! x (+ x width))
+      (set! y (+ y count data)))
+
+    (when (or (!= x (len lits)) (!= y (len refs))) (return false))
+    (when unsat
+      (when (<= n rows) (return false))
+      (return (== (at records (- (len records) 4)) 0)))
+    (return true))
+
+  (fn check-answer
+    ((s (ref DpllState)) (cnf (slice u32)) (rows u32) (sat bool) (vars u32)) unit
+    (uses (read s cnf))
+
+    (when sat
+      (assert (== (dpll-size s) vars))
+      (let n (u64 vars))
+      (assert (<= n 256))
+      (for i 0 n
+        (assert (== (>> (dpll-model s (u32 i)) 1) i)))
+
+      (assert (satisfies s cnf rows 0 true)))
+    (let (mut records) (type (array u32 6144)))
+    (let (mut lits) (type (array u32 8192)))
+    (let (mut refs) (type (array u32 16384)))
+    (let k (* (dpll-steps s) 6))
+    (let x (dpll-lits s))
+    (let y (dpll-refs s))
+    (assert (dpll-proof s records lits refs))
+    (assert
+      (replay cnf rows
+        (window records 0 k)
+        (window lits 0 x)
+        (window refs 0 y)
+        (not sat)))
+    (when (not sat)
+      (set! (at refs (- y 1)) (dpll-steps s))
+      (assert
+        (not
+          (replay cnf rows
+            (window records 0 k)
+            (window lits 0 x)
+            (window refs 0 y) true)))
+      (assert (not (dpll-proof s (window records 0 (- k 1)) lits refs)))
+      (assert (not (dpll-proof s records lits (window refs 0 (- y 1))))))
+    (return unit))
+
+  (fn run ((s (mut-ref DpllState)) (cnf (slice u32)) (rows u32) (sat bool) (vars u32))
+    unit
+    (uses (write s) (read cnf))
+
+    (load s cnf rows)
+    (let status (dpll-solve s 2048 8192 1024))
+    (assert (== status (if sat Result.Sat Result.Unsat)))
+    (check-answer s cnf rows sat vars)
+    (return unit))
+
+  (const ThreeSAT (array u32 16) (items 3 0 2 4 3 1 2 5 3 1 3 4 3 1 3 5))
+
+  (test "3-SAT, explicit model, scopes and no stale learned clauses"
+    (let (mut vars) (type (array DpllVar 3)))
+    (let (mut cs) (type (array DpllClause 32)))
+    (let (mut ws) (type (array u32 128)))
+    (let (mut engine) (type DpllState (dpll-empty)))
+    (let s (mut-ref engine))
+    (assert (dpll-init s vars cs ws))
+    (run s ThreeSAT 4 true 3)
+    (let mark (dpll-push s))
+    (assert (dpll-assume s (window ThreeSAT 1 1)))
+    (let inner (dpll-push s))
+    (assert (dpll-assume s (window ThreeSAT 5 1)))
+    (assert (== (dpll-solve s 0 1 1) Result.Unsat))
+    (assert (dpll-pop s inner))
+    (assert (== (dpll-solve s 16 16 16) Result.Sat))
+    (assert (== (dpll-model s 0) 0))
+    (assert (dpll-pop s mark))
+    (assert (not (dpll-pop s inner)))
+    (assert (== (dpll-solve s 16 16 16) Result.Sat))
+    (check-answer s ThreeSAT 4 true 3))
+
+  (test "five pigeons, four holes"
+    (let (mut vars) (type (array DpllVar 20)))
+    (let (mut cs) (type (array DpllClause 1024)))
+    (let (mut ws) (type (array u32 16384)))
+    (let (mut engine) (type DpllState (dpll-empty)))
+    (let s (mut-ref engine))
+    (assert (dpll-init s vars cs ws))
+    (let (mut cnf) (type (array u32 145)))
+    (for p 0 5
+      (set! (at cnf (* p 5)) 4)
+      (for h 0 4
+        (set! (at cnf (+ (* p 5) h 1)) (u32 (+ (* p 8) (* h 2))))))
+
+    (let (mut top) (type u64 25))
+    (for p 0 5
+      (for q 0 5
+        (when (< p q)
+          (for h 0 4
+            (set! (at cnf top) 2)
+            (set! (at cnf (+ top 1)) (u32 (+ (* p 8) (* h 2) 1)))
+            (set! (at cnf (+ top 2)) (u32 (+ (* q 8) (* h 2) 1)))
+            (set! top (+ top 3))))))
+
+    (assert (== top 145))
+    (run s cnf 45 false 20)
+    (assert (> (dpll-steps s) 46)))
+
+  (fn mix ((x u32)) u32
+    (let a (^ x (<< x 13)))
+    (let b (^ a (>> a 17)))
+    (return (^ b (<< b 5))))
+
+  (fn generate ((cnf (mut-slice u32)) (seed u32) (vars u32) (rows u32) (plant bool))
+    unit
+    (uses (write cnf))
+
+    (let (mut state) (type u32 seed))
+    (let n (u64 rows))
+    (assert (<= n 200))
+    (for i 0 n
+      (let p (* i 4))
+      (set! state (mix state))
+      (let a (% state vars))
+      (set! state (mix state))
+      (let b (% (+ a 1 (% state (- vars 1))) vars))
+      (set! state (mix state))
+      (let (mut c) (type u32 (% state vars)))
+      (for retry 0 2
+        (when (or (== c a) (== c b)) (set! c (% (+ c 1) vars))))
+
+      (set! state (mix state))
+      (set! (at cnf p) 3)
+      (set! (at cnf (+ p 1)) (+ (* a 2) (& (if plant a state) 1)))
+      (set! (at cnf (+ p 2)) (+ (* b 2) (& (>> state 1) 1)))
+      (set! (at cnf (+ p 3)) (+ (* c 2) (& (>> state 2) 1))))
+
+    (return unit))
+
+  (fn exhaustive ((s (ref DpllState)) (cnf (slice u32)) (rows u32)) bool
+    (uses (read s cnf))
+
+    (for assignment 0 64
+      (when (satisfies s cnf rows (u32 assignment) false) (return true)))
+
+    (return false))
+
+  (test "128 generated 3-CNFs vs all concrete assignments, models and RUP hints"
+    (let (mut vars) (type (array DpllVar 6)))
+    (let (mut cs) (type (array DpllClause 256)))
+    (let (mut ws) (type (array u32 2048)))
+    (let (mut engine) (type DpllState (dpll-empty)))
+    (let s (mut-ref engine))
+    (assert (dpll-init s vars cs ws))
+    (let (mut cnf) (type (array u32 192)))
+    (let (mut sat) (type u64))
+    (for seed 1 129
+      (let rows (u32 (+ 8 (% (* seed 13) 41))))
+      (generate cnf (u32 seed) 6 rows false)
+      (let found (exhaustive s cnf rows))
+      (run s cnf rows found 6)
+      (when found (set! sat (+ sat 1))))
+
+    (assert (>= sat 32))
+    (assert (<= sat 96)))
+
+  (test "256 planted 200-clause VCs with model and proof checks"
+    (let (mut vars) (type (array DpllVar 48)))
+    (let (mut cs) (type (array DpllClause 1024)))
+    (let (mut ws) (type (array u32 16384)))
+    (let (mut engine) (type DpllState (dpll-empty)))
+    (let s (mut-ref engine))
+    (assert (dpll-init s vars cs ws))
+    (let (mut cnf) (type (array u32 800)))
+    (for trial 0 256
+      (generate cnf (u32 (+ trial 0x1b827781)) 48 200 true)
+      (run s cnf 200 true 48)))
+
+  (const Backjump (array u32 8) (items 3 1 5 6 3 1 5 7))
+
+  (test "1-UIP learns not-z or not-x and jumps from level 3 to 1 over y"
+    (let (mut vars) (type (array DpllVar 4)))
+    (let (mut cs) (type (array DpllClause 32)))
+    (let (mut ws) (type (array u32 256)))
+    (let (mut engine) (type DpllState (dpll-empty)))
+    (let s (mut-ref engine))
+    (assert (dpll-init s vars cs ws))
+    (load s Backjump 2)
+    (assert (== (dpll-start s 10 10 10) Result.CheckTheory))
+    (assert (== (dpll-consistent s) Result.CheckTheory))
+    (assert (== (dpll-depth s) 1))
+    (assert (== (dpll-consistent s) Result.CheckTheory))
+    (assert (== (dpll-depth s) 2))
+    (assert (== (dpll-consistent s) Result.CheckTheory))
+    (assert (== (dpll-depth s) 1))
+    (assert (== (dpll-common s) 1))
+    (assert (== (dpll-size s) 2))
+    (assert (== (dpll-trail s 0) 0))
+    (assert (== (dpll-trail s 1) 5))
+    (assert (== (dpll-level s 2) 1))
+    (assert (== (dpll-model s 1) NoID))
+    (assert (== (dpll-level s 1) NoID))
+    (assert (== (dpll-trail s 2) NoID))
+    (assert (== (dpll-consistent s) Result.CheckTheory))
+    (assert (== (dpll-consistent s) Result.CheckTheory))
+    (assert (== (dpll-consistent s) Result.Sat))
+    (assert (== (dpll-steps s) 3))
+    (check-answer s Backjump 2 true 4))
+
+  (const Equality (array u32 3) (items 2 3 0))
+
+  (test "theory propagation, synchronization and conflict with a Refl step"
+    (let (mut vars) (type (array DpllVar 2)))
+    (let (mut cs) (type (array DpllClause 32)))
+    (let (mut ws) (type (array u32 256)))
+    (let (mut engine) (type DpllState (dpll-empty)))
+    (let s (mut-ref engine))
+    (assert (dpll-init s vars cs ws))
+    (let empty (window Equality 0 0))
+    (let refl (window Equality 0 1))
+    (assert (== (dpll-start s 4 4 4) Result.CheckTheory))
+    (assert (== (dpll-consistent s) Result.CheckTheory))
+    (assert (== (dpll-depth s) 1))
+    (assert (== (dpll-lemma s refl 10 empty empty) Result.CheckTheory))
+    (assert (== (dpll-common s) 0))
+    (assert (== (dpll-depth s) 0))
+    (assert (== (dpll-size s) 1))
+    (assert (== (dpll-model s 1) 2))
+    (assert (== (dpll-consistent s) Result.CheckTheory))
+    (assert (== (dpll-consistent s) Result.Sat))
+    (assert (== (dpll-model s 1) 2))
+    (assert (dpll-assume s (window Equality 1 1)))
+    (assert (== (dpll-start s 4 4 4) Result.CheckTheory))
+    (assert (== (dpll-model s 1) 3))
+    (assert (== (dpll-lemma s refl 10 empty empty) Result.Unsat))
+    (let (mut records) (type (array u32 18)))
+    (let (mut lits) (type (array u32 2)))
+    (let (mut refs) (type (array u32 3)))
+    (assert (dpll-proof s records lits refs))
+    (assert (== (at records 0) 1))
+    (assert (== (at records 6) 10))
+    (assert (== (at records 12) 2))
+    (assert (== (at lits 0) 3))
+    (assert (== (at lits 1) 2))
+    (assert (check-rup records lits refs 2))
+    (set! (at refs 2) (at refs 1))
+    (assert (not (check-rup records lits refs 2)))
+    (assert (== (dpll-start s 4 4 4) Result.CheckTheory))
+    (assert (== (dpll-lemma s refl 1 empty empty) Result.FuelExceeded))
+    (assert (== (dpll-start s 4 4 4) Result.CheckTheory))
+    (assert (== (dpll-lemma s refl 10 refl empty) Result.FuelExceeded)))
+
+  (const ReadSame (array u32 4) (items 1 3 5 6))
+
+  (const NegatedRead (array u32 1) (items 7))
+
+  (test "guarded read-over-write explanation propagates or causes a backjump"
+    (let (mut vars) (type (array DpllVar 4)))
+    (let (mut cs) (type (array DpllClause 8)))
+    (let (mut ws) (type (array u32 64)))
+    (let (mut engine) (type DpllState (dpll-empty)))
+    (let s (mut-ref engine))
+    (assert (dpll-init s vars cs ws))
+    (let empty (window ReadSame 0 0))
+    (for mode 0 2
+      (when (== mode 1) (assert (dpll-assume s NegatedRead)))
+      (assert (== (dpll-start s 3 2 2) Result.CheckTheory))
+      (for i 0 3
+        (assert (== (dpll-consistent s) Result.CheckTheory)))
+
+      (assert (== (dpll-depth s) 3))
+      (assert (== (dpll-lemma s ReadSame 32 empty empty) Result.CheckTheory))
+      (assert (== (dpll-size s) 4))
+      (assert (== (dpll-common s) 3))
+      (assert (== (dpll-consistent s) Result.Sat))
+      (if (== mode 0)
+        (body
+          (assert (== (dpll-level s 3) 3))
+          (assert (== (dpll-model s 3) 6)))
+        (body
+          (assert (== (dpll-depth s) 2))
+          (assert (== (dpll-level s 2) 2))
+          (assert (== (dpll-model s 2) 5))
+          (assert (== (dpll-model s 3) 7))
+          (let (mut records) (type (array u32 18)))
+          (let (mut lits) (type (array u32 9)))
+          (let (mut refs) (type (array u32 2)))
+          (assert (dpll-proof s records lits refs))
+          (assert (== (at records 6) 32))
+          (for i 0 4
+            (assert (== (at lits (+ i 1)) (at ReadSame i))))
+
+          (assert (== (at records 12) 2))
+          (assert (check-rup records lits refs 2))))))
+
+  (const EmptyClause (array u32 1) (items 0))
+
+  (test "decision, propagation, learning, arena limits and invalid literals"
+    (let (mut vars) (type (array DpllVar 4)))
+    (let (mut cs) (type (array DpllClause 32)))
+    (let (mut ws) (type (array u32 256)))
+    (let (mut engine) (type DpllState (dpll-empty)))
+    (let s (mut-ref engine))
+    (assert (dpll-init s vars cs ws))
+    (load s Backjump 2)
+    (assert (== (dpll-solve s 0 16 16) Result.FuelExceeded))
+    (assert (== (dpll-solve s 16 0 16) Result.FuelExceeded))
+    (assert (== (dpll-solve s 16 16 0) Result.FuelExceeded))
+    (assert (== (dpll-solve s 16 16 16) Result.Sat))
+    (check-answer s Backjump 2 true 4)
+    (assert (not (dpll-assume s Equality)))
+    (let (mut bad) (type (array u32 2)))
+    (assert (not (dpll-assume s bad)))
+    (set! (at bad 1) NoID)
+    (assert (not (dpll-assume s bad)))
+    (assert (== (dpll-push s) 2))
+    (run s EmptyClause 1 false 4)
+    (assert (dpll-init s vars (window cs 0 2) ws))
+    (load s Backjump 2)
+    (assert (== (dpll-solve s 16 16 16) Result.FuelExceeded))
+    (assert (dpll-init s vars cs (window ws 0 8)))
+    (load s Backjump 2)
+    (assert (not (dpll-assume s (window Equality 0 1))))
+    (assert (== (dpll-solve s 16 16 16) Result.FuelExceeded))
+    (assert (dpll-init s (window vars 0 0) cs ws))
+    (assert (== (dpll-solve s 0 0 0) Result.Sat))
+    (run s EmptyClause 1 false 0))
+
+  (test "ProofCert clause and hint limits reject excess before reporting UNSAT"
+    (let (mut vars) (type (array DpllVar 1024)))
+    (let (mut cs) (type (array DpllClause 1026)))
+    (let (mut ws) (type (array u32 8192)))
+    (let (mut engine) (type DpllState (dpll-empty)))
+    (let s (mut-ref engine))
+    (assert (dpll-init s vars cs ws))
+    (let (mut clause) (type (array u32 257)))
+    (for i 0 257
+      (set! (at clause i) (u32 (* i 2))))
+
+    (assert (not (dpll-assume s clause)))
+    (assert (dpll-assume s (window clause 0 256)))
+    (assert (dpll-pop s 0))
+    (assert (dpll-assume s (window clause 0 1)))
+    (for i 1 1024
+      (set! (at clause 0) (u32 (- (* i 2) 1)))
+      (set! (at clause 1) (u32 (* i 2)))
+      (assert (dpll-assume s (window clause 0 2))))
+
+    (set! (at clause 0) 2047)
+    (assert (dpll-assume s (window clause 0 1)))
+    (assert (== (dpll-solve s 0 1024 1) Result.FuelExceeded))
+    (assert (dpll-pop s 1023))
+    (set! (at clause 0) 2045)
+    (assert (dpll-assume s (window clause 0 1)))
+    (assert (== (dpll-solve s 0 1023 1) Result.Unsat))
+    (let (mut records) (type (array u32 6150)))
+    (let (mut lits) (type (array u32 2048)))
+    (let (mut refs) (type (array u32 2048)))
+    (assert (dpll-proof s records lits refs))
+    (assert (== (at records 6148) 1024))
+    (assert (check-rup records lits refs 1024))))
