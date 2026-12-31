@@ -93,6 +93,7 @@ class Grammar:
         # Append heads without renumbering existing Core tokens.
         heads = 'inv cond on match case generic needs instance pure effect op handle with state escape open-record mut-ref'
         heads += ' mut ct stack-fuel intrinsic checked-slices linear-memory arm64-linux arm64 rows source comptime'
+        heads += ' macro rest test defer'
         extra = [f'"({name}"' for name in heads.split()]
         if '"("' in terms:
             extra.append('"("')
@@ -195,12 +196,14 @@ def check_tables(grammar):
     heads = [x[2:-1] for x in grammar.terms[:65] + grammar.terms[72:-1]]
     assert heads[:65] == sorted(heads[:65]) and heads[65] == "inv" and all(len(h) < 15 for h in heads)
     assert constants['Heads'] == ''.join(h.ljust(15) for h in heads)
-    slots = ['~']*256
+    # Bias each row by head length to keep all ordinals printable.
+    slots = ['~']*512
     for i, word in enumerate(heads):
         second = word[1] if len(word) > 1 else word[0]
-        h = (125*len(word)+((41*ord(word[0])) ^ (52*ord(second)) ^ (190*ord(word[-1])))) & 255
+        h = (125*len(word)+((11*ord(word[0])) ^ (258*ord(second)) ^ (190*ord(word[-1])))) & 511
         assert slots[h] == '~'
-        slots[h] = chr(33+i)
+        slots[h] = chr(34+i-len(word))
+        assert 32 <= ord(slots[h]) < 126
     escaped = ''.join(slots).replace(chr(92), chr(92)*2).replace('"', chr(92) + '"')
     assert constants['Slots'] == escaped
     assert 'ExtraSlots' not in constants
@@ -208,25 +211,32 @@ def check_tables(grammar):
     kinds, = [d for d in lex[4:] if d[:2] == ('enum', 'Tok')]
     assert kinds[2] == 'u32'
     assert kinds[3:] == tuple((tag(t), str(i)) for i, t in enumerate(grammar.terms))
+    # Mark statement heads including internal forms, but not ordinary value calls.
+    statements = 'Return Call Let Var Set Put If When Cond Match While For Assert By Escape Mut Defer'.split()
+    assert constants['StatementKinds'] == ''.join(tag(t)[0] if tag(t) in statements else '.' for t in grammar.terms)
     # Sparse triples: column equivalence class, child, resume state.
     rows = grammar.machine()
     # The adapter recognizes the continuation of the first sequence item
     # and the child state of a declaration's parameter group.
     for key, name in [('ItemTail', 'item*'), ('Parameters', 'parameter*')]:
         assert int(constants[key]) == grammar.states[name, '")"']
-    # One 16-bit offset per state plus a sentinel, one byte per token.
-    assert len(constants['Row']) == 4 * (len(rows) + 1)
+    # Each row gives the zero-column overlap with its predecessor and
+    # the number of nonzero edges. State zero is the empty row.
+    assert len(constants['Row']) == 4 * len(rows)
     assert len(constants['Column']) == 2 * len(grammar.terms)
     columns = list(zip(*rows, strict=True))
     unique = {col: i for i, col in enumerate(dict.fromkeys(columns))}
     labels = bytes(unique[col] for col in columns)
-    edges, offsets = bytearray(), bytearray(2)
+    edges, packed = bytearray(), bytearray()
+    trailing = 0
     for row in zip(*unique, strict=True):
+        used = [i for i, action in enumerate(row) if action]
+        packed.extend((min(trailing, used[0]) if used else 0, len(used)))
+        trailing = len(row) - 1 - used[-1] if used else 0
         for i, action in enumerate(row):
             if action:
                 edges.extend((i, action >> 8, action & 255))
-        offsets.extend((len(edges) // 3).to_bytes(2, 'big'))
-    for key, data in [('Column', labels), ('Row', offsets), ('Edges', edges)]:
+    for key, data in [('Column', labels), ('Row', packed), ('Edges', edges)]:
         assert data.hex() == constants[key], key
     return b''.join(action.to_bytes(2,'little') for row in rows for action in row)
 
