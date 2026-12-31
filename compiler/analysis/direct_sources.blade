@@ -95,7 +95,8 @@
     (when (== count 0)
       (explain-parse path slice-src input-tokens n)
       (return 0))
-    (let parsed (window tree 0 count))
+    (when (not c.syntax-only) (inline-tests c path tree slice-src))
+    (let parsed (window tree 0 (at tree 0 end)))
     (when (and validate (not (validate-attributes path slice-src parsed 4)))
       (let _ (exit-group 4)))
     (let file c.file-count)
@@ -110,10 +111,11 @@
       (set! (at c.files file) (source-record path base end start marker))
       (set! c.file-count (+ file 1)))
     (set! c.size end)
-    (let (mut lowered) count)
+    (let (mut lowered) (u64 (at tree 0 end)))
     (when (not c.syntax-only)
       (when (input-features c slice-src parsed)
-        (set! lowered (lower-patterns path slice-src tree count (view-as Node tokens))))
+        (set! lowered
+          (lower-patterns path slice-src tree lowered (view-as Node tokens))))
       (when (!= (normalize path slice-src tree lowered (view-as u32 tokens)) lowered)
         (let _ (exit-group 9))))
     (set! c.count (+ start (at tree 0 end)))
@@ -512,4 +514,63 @@
       (when (!= (at flags other) 0) (return true))
       (set! other (at c.binding other)))
 
-    (return false)))
+    (return false))
+
+  (fn inline-tests
+    ((c (ref Driver)) (path (slice u8)) (tree (mut-slice Node)) (src (slice u8))) unit
+    (uses linux (read path src) (write c tree))
+    (bounds (stack 792) (steps 2147483648))
+
+    (let count (u64 (at tree 0 end)))
+    (assert (<= count 262144))
+    (let (mut first) 2)
+    (for i 2 count
+      (when (and (== i first) (!= (at tree i kind) Tok.Test))
+        (set! first (at tree i end))
+        (when (== first count) (return unit))))
+
+    (set! c.has-tests c.tests)
+    (let spare (- (len tree) count))
+    (let input (window tree spare count))
+    (for reverse first count
+      (let j (- count (+ 1 (- reverse first))))
+      (set! (at input j) (at tree j)))
+
+    (let (mut out) first)
+    (let (mut skip) first)
+    (for i first count
+      (when (>= i skip)
+        (let node (at input i))
+        (if (!= node.kind Tok.Test)
+          (body
+            (set! (at tree out) node)
+            (set! (at tree out end) (+ out (- (u64 node.end) i)))
+            (set! out (+ out 1)))
+          (body
+            (set! skip node.end)
+            (when c.tests
+              (set! skip (+ i 2))
+              (when (== (at input skip kind) Tok.Params)
+                (set! skip (+ skip 1))
+                (when (!= (at input skip kind) Tok.Body)
+                  (diag-header 4 "inline tests cannot take parameters")
+                  (diag-span path src node.start node.size "use a parameterless test")
+                  (let _ (exit-group 4))))
+              (let body (+ out 4))
+              (when (> body (+ spare skip))
+                (diag-header 9 "inline tests exceed workspace capacity")
+                (let _ (exit-group 9)))
+              (let label (at input (+ i 1)))
+              (set!
+                (at tree out)
+                (Node Tok.Fn node.start node.size (+ body (- (u64 node.end) skip)) 0))
+              (set!
+                (at tree (+ out 1))
+                (Node Tok.Name label.start label.size (+ out 2) label.size))
+              (set! (at tree (+ out 2)) (Node Tok.Params node.start 0 (+ out 3) 0))
+              (set!
+                (at tree (+ out 3))
+                (Node Tok.Name label.start label.size body label.size))
+              (set! out body))))))
+
+    (set! (at tree 0 end) out)))
