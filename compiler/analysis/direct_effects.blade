@@ -1742,7 +1742,8 @@
     (fx-copy c (third-index d) ret)
     (finish-form c formals)
     (fx-copy c ret (next c ret))
-    (when (nonzero-word job.mask) (set-flags c code 0x20000000))
+    (when (nonzero-word job.mask)
+      (set-flags c code (| 0x20000000 (& (at c.nodes code flat) 0x03c00000))))
     (let (mut row) (slot c d Tok.Uses))
     (let (mut owner-id) d)
     (when method
@@ -1995,7 +1996,14 @@
               (set! mark.ty 1))
             (when (kind-is c target Tok.Fn)
               (let child (ref (at c.values target)))
-              (when (and (== (machine-policy c d) 8) (!= (machine-policy c target) 8))
+              (when
+                (and
+                  (== (machine-policy c d) 8)
+                  (!= (machine-policy c target) 8)
+                  (not
+                    (and
+                      (== (& (at c.nodes target flat) 0x03000000) 0x01000000)
+                      (zero-word (slot c target Tok.Meta)))))
                 (fx-error c i target
                   "constant-time effect requires a constant-time implementation"))
               (if (zero-word child.hi)
@@ -2231,9 +2239,449 @@
 
     (return (window (view-as u8 tokens) 262144 1048576)))
 
+  (const ContractFlags u32 0x03000000)
+
+  (const PrivateContract u32 0x01000000)
+
+  (const ExportContract u32 0x02000000)
+
+  (const LinuxBit u64 1)
+
+  (struct UseNode
+    (mask u64)
+    (allowed u64)
+    (incoming u32)
+    (caller u32)
+    (queued u64))
+
+  (struct UseGraph
+    (nodes (mut-slice UseNode))
+    (labels (mut-slice u64))
+    (used u64)
+    (todo u64))
+
+  (fn use-bit ((c (ref Driver)) (g (ref UseGraph)) (label u64)) u64
+    (uses linux (read c) (write g))
+    (bounds (stack 744) (steps 4294967296))
+
+    (let n (u64 g.used))
+    (assert (<= n 64))
+    (for i 1 n
+      (invariant (<= i n))
+      (when (== (at g.labels i) label) (return (<< (u64 1) i))))
+
+    (when (== n 64) (fx-error c label 0 "capability inference exceeds 64 labels"))
+    (set! (at g.labels n) label)
+    (set! g.used (next-index n))
+    (return (<< (u64 1) n)))
+
+  (fn trust-label ((c (ref Driver)) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 312) (steps 140737488355328))
+
+    (let name (word c id))
+    (let files (u64 c.file-count))
+    (assert (<= files 128))
+    (for i 0 files
+      (invariant (<= i files))
+      (let m (at c.files i root))
+      (let prefix (word c (next-index m)))
+      (let qualified (prefixed name prefix))
+      (when (or qualified (== m (owner c id)))
+        (let (mut ax) (next c (after-second c m)))
+        (let end (u64 (next c m)))
+        (assert (<= end 1048576))
+        (for j ax end
+          (when (and (== j ax) (kind-is c ax Tok.Axiom))
+            (let key (next-index ax))
+            (when (and (== m (owner c id)) (same c id key)) (return ax))
+            (when qualified
+              (let cut (next-index (len prefix)))
+              (when (equal (window name cut (- (len name) cut)) (word c key))
+                (return ax)))
+            (set! ax (next c ax))))))
+
+    (return 0))
+
+  (fn root-mode ((c (ref Driver)) (p u64)) u64
+    (uses (read c))
+    (bounds (stack 1248) (steps 17592186044416))
+
+    (let t (next-index p))
+    (when (and (kind-is c t Tok.Name) (<= (resolve-type c t) 255)) (return 0))
+    (return (parameter-access c p)))
+
+  (fn access-group ((c (ref Driver)) (g (ref UseGraph)) (d u64) (head u64) (mode u64))
+    unit
+    (uses linux (read c) (write g))
+    (bounds (stack 1328) (steps 281474976710656))
+
+    (let stop (u64 (next c head)))
+    (assert (<= stop 1048576))
+    (let start (next-index head))
+    (when (== start stop) (fx-error c head d "empty parameter access group"))
+    (for i start stop
+      (invariant (>= i start))
+      (let p (find-parameter c (second-index d) i))
+      (when (or (not (kind-is c i Tok.Name)) (zero-word p))
+        (fx-error c i d "unknown parameter in uses"))
+      (when (nonzero-word (at g.nodes p mask))
+        (fx-error c i p "duplicate parameter in uses"))
+      (when
+        (and
+          (!= mode (root-mode c p))
+          (not (and (== mode 2) (kind-is c (next-index p) Tok.Ref))))
+        (fx-error c i p "access in uses contradicts the parameter mode"))
+      (set! (at g.nodes p mask) mode)))
+
+  (fn trust-group
+    ((c (ref Driver)) (g (ref UseGraph)) (d u64) (head u64) (stop u64) (strict bool))
+    u64
+    (uses linux (read c) (write g))
+    (bounds (stack 832) (steps 281474976710656))
+
+    (let (mut bits) (type u64))
+    (assert (<= stop 1048576))
+    (let start (next-index head))
+    (when (and strict (>= start stop)) (fx-error c head d "empty trust group"))
+    (for i start stop
+      (invariant (>= i start))
+      (let (mut label) (trust-label c i))
+      (when (or (zero-word label) (not (kind-is c i Tok.Name)))
+        (when strict (fx-error c i d "unknown trust axiom"))
+        (set! label i))
+      (let bit (use-bit c g label))
+      (when (and strict (nonzero-word (& bits bit)))
+        (fx-error c i d "duplicate trust axiom"))
+      (set! bits (| bits bit)))
+
+    (return bits))
+
+  (fn written-uses ((c (ref Driver)) (g (ref UseGraph)) (d u64) (strict bool)) u64
+    (uses linux (read c) (write g))
+    (bounds (stack 1504) (steps 1125899906842624))
+
+    (let row (slot c d Tok.Uses))
+    (when (zero-word row) (return 0))
+    (let (mut bits) (type u64))
+    (let (mut item) (next-index row))
+    (let stop (u64 (next c row)))
+    (assert (<= stop 1048576))
+    (for i item stop
+      (when (at-node i item)
+        (let name (word c i))
+        (let (mut add) (type u64))
+        (cond
+          (on (kind-is c i Tok.Name)
+            (body
+              (when (equal name "linux") (set! add LinuxBit))
+              (when (not (fx-reserved name)) (set! add (use-bit c g (fx-effect c i))))))
+          (on (equal name "trust")
+            (body
+              (set! add (trust-group c g d i (next c i) strict))))
+          (on (nonzero-word (row-access c i))
+            (body
+              (when strict (access-group c g d i (row-access c i)))))
+          (body
+            (when (and strict (not (equal name "syscall")))
+              (fx-error c i d "unknown capability in uses"))))
+        (when (and strict (nonzero-word (& bits add)))
+          (fx-error c i row "duplicate capability in uses"))
+        (set! bits (| bits add))
+        (set! item (next c item))))
+
+    (when strict
+      (let (mut p) (third-index d))
+      (let end (u64 (after-second c d)))
+      (assert (<= end 1048576))
+      (for j p end
+        (when (at-node j p)
+          (when (and (zero-word (at g.nodes p mask)) (nonzero-word (root-mode c p)))
+            (fx-error c row p "missing parameter access in uses"))
+          (set! p (next c p)))))
+    (return bits))
+
+  (fn require-uses ((c (ref Driver)) (g (ref UseGraph)) (d u64) (site u64) (bits u64))
+    unit
+    (uses linux (read c) (write g))
+    (bounds (stack 776) (steps 4294967296))
+
+    (let f (ref (at g.nodes d)))
+    (let union (| f.mask bits))
+    (when (== union f.mask) (return unit))
+    (when (!= (& union f.allowed) union)
+      (when (and (nonzero-word (& bits LinuxBit)) (zero-word (& f.allowed LinuxBit)))
+        (fx-error c site d "missing linux capability in uses"))
+      (let count (u64 g.used))
+      (assert (<= count 64))
+      (for i 1 count
+        (invariant (<= i count))
+        (let bit (<< (u64 1) i))
+        (when (and (nonzero-word (& bits bit)) (zero-word (& f.allowed bit)))
+          (let label (at g.labels i))
+          (when (not (kind-is c label Tok.Effect))
+            (fx-error c site label "missing trust dependency in uses"))
+          (fx-error c site label "missing effect in uses")))
+
+      (fx-error c site d "missing capability in uses"))
+    (set! f.mask union)
+    (when (zero-word f.queued)
+      (set! f.queued (next-index g.todo))
+      (set! g.todo d)))
+
+  (fn handled-uses ((c (ref Driver)) (g (ref UseGraph)) (h u64) (outer u64)) u64
+    (uses linux (read c) (write g))
+    (bounds (stack 1016) (steps 140737488355328))
+
+    (let (mut mask) outer)
+    (let (mut w) (next c (next-index h)))
+    (let end (u64 (next c h)))
+    (assert (<= end 1048576))
+    (for i w end
+      (when (at-node i w)
+        (set! (at g.nodes w mask) outer)
+        (set! mask (| mask (use-bit c g (fx-effect c (next-index w)))))
+        (set! w (next c w))))
+
+    (return mask))
+
+  (fn call-uses ((c (ref Driver)) (g (ref UseGraph)) (d u64) (i u64) (covered u64)) unit
+    (uses linux (read c) (write g))
+    (bounds (stack 1016) (steps 1125899906842624))
+
+    (let target (find-decl c i))
+    (when (kind-is c target Tok.Fn)
+      (let edge (ref (at g.nodes i)))
+      (set! edge.caller d)
+      (set! edge.incoming (at g.nodes target incoming))
+      (set! edge.mask covered)
+      (set! (at g.nodes target incoming) i)
+      (return unit))
+    (when (nonzero-word target) (return unit))
+    (let name (word c i))
+    (when (ambient name) (return (require-uses c g d i LinuxBit)))
+    (when (not c.effects) (return unit))
+    (let count (u64 c.globals))
+    (assert (<= count 4096))
+    (for j 0 count
+      (invariant (<= j count))
+      (let e (global-at c j))
+      (when
+        (and
+          (kind-is c e Tok.Effect)
+          (prefixed name (word c (next-index e)))
+          (== (resolve-key c i (at c.symbol (next-index e))) e))
+        (let bit (use-bit c g e))
+        (when (zero-word (& covered bit)) (require-uses c g d i bit))
+        (return unit))))
+
+  (fn collect-uses ((c (ref Driver)) (g (ref UseGraph)) (d u64)) unit
+    (uses linux (read c) (write g))
+    (bounds (stack 1664) (steps 4503599627370496))
+
+    (let flags (& (at c.nodes d flat) ContractFlags))
+    (let strict (nonzero-word flags))
+    (let explicit (nonzero-word (slot c d Tok.Uses)))
+    (when (and (== flags ExportContract) (not explicit))
+      (fx-error c (next-index d) d "exported function requires explicit (uses ...)"))
+    (let declared (written-uses c g d strict))
+    (set! (at g.nodes d allowed) 0xffffffffffffffff)
+    (when (and strict explicit) (set! (at g.nodes d allowed) declared))
+    (require-uses c g d d declared)
+    (let (mut covered) (type u64))
+    (let first (u64 (last-child c d)))
+    (let (mut i) (slot c d Tok.Proof))
+    (when (zero-word i) (set! i first))
+    (let end (u64 (next c d)))
+    (assert (<= end 1048576))
+    (for visit i end
+      (when (at-node visit i)
+        (let k (kind c i))
+        (when
+          (and
+            (== k Tok.By)
+            (< (next-index i) (next c i))
+            (equal (word c (next-index i)) "trust"))
+          (let trust (trust-group c g d (next-index i) (next c i) strict))
+          (require-uses c g d i trust))
+        (cond
+          (on (ghost-form k) (body (set! i (next c i))))
+          (on (< i first) (body (set! i (next-index i))))
+          (on (== k Tok.Op) (body (set! i (last-child c i))))
+          (body
+            (when (== k Tok.Handle) (set! covered (handled-uses c g i covered)))
+            (when (== k Tok.With) (set! covered (at g.nodes i mask)))
+            (when (call-form k) (call-uses c g d i covered))
+            (set! i (next-index i)))))))
+
+  (fn forward-uses ((c (ref Driver)) (g (ref UseGraph)) (d u64)) unit
+    (uses linux (read c) (write g))
+    (bounds (stack 880) (steps 1125899906842624))
+
+    (let f (ref (at g.nodes d)))
+    (set! g.todo (previous-index f.queued))
+    (set! f.queued 0)
+    (let (mut i) (u64 f.incoming))
+    (let limit (u64 c.count))
+    (assert (<= limit 1048576))
+    (for j 0 limit
+      (invariant (<= j limit))
+      (when (zero-word i) (return unit))
+      (let edge (ref (at g.nodes i)))
+      (require-uses c g edge.caller i (& f.mask (^ 0xffffffffffffffff edge.mask)))
+      (set! i edge.incoming))
+
+    (fx-error c i d "invalid capability graph"))
+
+  (fn propagate-uses ((c (ref Driver)) (g (ref UseGraph))) unit
+    (uses linux (read c) (write g))
+    (bounds (stack 936) (steps 4503599627370496))
+
+    (for work 0 262145
+      (invariant (<= work 262145))
+      (when (zero-word g.todo) (return unit))
+      (forward-uses c g g.todo))
+
+    (fx-error c g.todo 0 "capability inference did not converge"))
+
+  (fn inferred-trust ((c (ref Driver)) (ax u64)) unit
+    (uses linux (write c))
+    (bounds (stack 1304) (steps 562949953421312))
+
+    (let name (next-index ax))
+    (let id (fx-append c name Tok.Name))
+    (let (mut out) (Buffer c.source c.size false))
+    (text (ref out) (word c (next-index (owner c ax))))
+    (text (ref out) ".")
+    (text (ref out) (word c name))
+    (when out.error (fx-room c ax))
+    (let n (ref (at c.nodes id)))
+    (set! n.start c.size)
+    (set! n.size (- out.used c.size))
+    (set! c.size out.used)
+    (set! (at c.symbol id) (intern c id n.start n.size)))
+
+  (fn inferred-caps ((c (ref Driver)) (g (ref UseGraph)) (d u64)) unit
+    (uses linux (read g) (write c))
+    (bounds (stack 1416) (steps 2251799813685248))
+
+    (let mask (at g.nodes d mask))
+    (when (nonzero-word (& mask LinuxBit))
+      (let host (fx-append c d Tok.Name))
+      (fx-spelling c host "linux" 0))
+    (let n (u64 g.used))
+    (assert (<= n 64))
+    (for i 1 n
+      (invariant (<= i n))
+      (let label (at g.labels i))
+      (when (nonzero-word (& mask (<< (u64 1) i)))
+        (when (not (in-pair (kind c label) Tok.Effect Tok.Axiom))
+          (fx-error c label d "unresolved trust dependency"))
+        (when (kind-is c label Tok.Effect)
+          (let _ (fx-append c (next-index label) Tok.Name)))))
+
+    (let (mut head) (type u64))
+    (for j 1 n
+      (invariant (<= j n))
+      (let label (at g.labels j))
+      (when (and (nonzero-word (& mask (<< (u64 1) j))) (kind-is c label Tok.Axiom))
+        (when (zero-word head)
+          (set! head (fx-append c d Tok.Head))
+          (fx-spelling c head "trust" 0))
+        (inferred-trust c label)))
+
+    (when (nonzero-word head) (finish-form c head)))
+
+  (fn inferred-access ((c (ref Driver)) (d u64) (mode u64)) unit
+    (uses linux (write c))
+    (bounds (stack 1344) (steps 2251799813685248))
+
+    (let (mut head) (type u64))
+    (let (mut p) (third-index d))
+    (let end (u64 (after-second c d)))
+    (assert (<= end 1048576))
+    (for i p end
+      (when (at-node i p)
+        (when (== mode (root-mode c p))
+          (when (zero-word head)
+            (set! head (fx-append c d Tok.Head))
+            (if (== mode 2)
+              (body
+                (fx-spelling c head "write" 0))
+              (body
+                (fx-spelling c head "read" 0))))
+          (let _ (fx-append c p Tok.Name)))
+        (set! p (next c p))))
+
+    (when (nonzero-word head) (finish-form c head)))
+
+  (fn install-uses ((c (ref Driver)) (g (ref UseGraph)) (d u64)) u64
+    (uses linux (read g) (write c))
+    (bounds (stack 1480) (steps 9007199254740992))
+
+    (let fn-id (fx-append c d Tok.Fn))
+    (let (mut pos) (next c (after-second c d)))
+    (when (kind-is c pos Tok.Meta) (set! pos (next c pos)))
+    (fx-copy c (next-index d) pos)
+    (let row (fx-append c d Tok.Uses))
+    (fx-spelling c row "uses" 0)
+    (inferred-caps c g d)
+    (inferred-access c d 1)
+    (inferred-access c d 2)
+    (finish-form c row)
+    (fx-copy c pos (next c d))
+    (finish-form c fn-id)
+    (when (== d c.entry) (set! c.entry fn-id))
+    (return fn-id))
+
+  (fn infer-uses ((c (ref Driver)) (tokens (mut-slice Token))) unit
+    (uses linux (write c tokens))
+    (bounds (stack 1968) (steps 36028797018963968))
+
+    (let n (u64 c.globals))
+    (assert (<= n 4096))
+    (let (mut active) false)
+    (for index 0 n
+      (invariant (<= index n))
+      (let d (global-at c index))
+      (when
+        (and (kind-is c d Tok.Fn) (nonzero-word (& (at c.nodes d flat) ContractFlags)))
+        (set! active true)))
+
+    (when (not active) (return unit))
+    (let (mut graph) (type UseGraph))
+    (let g (ref graph))
+    (set! g.nodes (view-as UseNode c.values))
+    (set! g.labels (window (view-as u64 tokens) 0 64))
+    (set! g.used 1)
+    (set! c.flow (view-as u32 (window (view-as u8 tokens) 2097152 (* 4 (len c.nodes)))))
+    (let count (u64 c.count))
+    (assert (<= count 1048576))
+    (for i 0 count
+      (invariant (<= i count))
+      (clear-mark (ref (at c.values i))))
+
+    (for j 0 n
+      (invariant (<= j n))
+      (let d (global-at c j))
+      (when (kind-is c d Tok.Fn) (collect-uses c g d)))
+
+    (propagate-uses c g)
+    (for k 0 n
+      (invariant (<= k n))
+      (let d (global-at c k))
+      (when
+        (and
+          (kind-is c d Tok.Fn)
+          (== (& (at c.nodes d flat) ContractFlags) PrivateContract)
+          (zero-word (slot c d Tok.Uses)))
+        (set! (at c.decl k) (install-uses c g d))))
+
+    (bind-globals c))
+
   (fn prepare-modules ((c (ref Driver)) (tokens (mut-slice Token)) (checking bool)) bool
     (uses linux (write c tokens))
-    (bounds (stack 2232) (steps 144115188075855872))
+    (bounds (stack 2400) (steps 144115188075855872))
     (spec
       (ensures
         (implies result
@@ -2243,6 +2691,7 @@
 
     (bind-globals c)
     (when (interfaces c)
+      (infer-uses c tokens)
       (when (not c.effects) (return true))
       (let (mut state) (type Elaboration))
       (let plan (ref state))

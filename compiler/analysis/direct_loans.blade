@@ -30,7 +30,8 @@
     (stride u32)
     (writable bool)
     (exact bool)
-    (payload bool))
+    (payload bool)
+    (copied bool))
 
   (struct Binding
     (path Path)
@@ -178,6 +179,7 @@
     (spec
       (ensures (<= result 4)))
 
+    (when (nonzero-word (& (at c.nodes d flat) 0x03000000)) (return Boundary))
     (let row (slot c d Tok.Uses))
     (let (mut p) (third-index d))
     (let stop (u64 (after-second c d)))
@@ -203,7 +205,7 @@
 
   (fn separate-parameters ((c (ref Driver)) (d u64) (p u64) (q u64)) bool
     (uses (read c))
-    (bounds (stack 1280) (steps 2251799813685248))
+    (bounds (stack 1296) (steps 2251799813685248))
     (spec
       (ensures
         (implies result (and (!= p q) (!= p 0) (!= q 0)))
@@ -212,9 +214,7 @@
             (== (find-parameter c (+ d 2) p) p)
             (== (find-parameter c (+ d 2) q) q)
             (== (signature c d) Boundary)
-            (or
-              (== (parameter-access c p) LoanMode.Write)
-              (== (parameter-access c q) LoanMode.Write))))))
+            (or (== (mode c d p) LoanMode.Write) (== (mode c d q) LoanMode.Write))))))
 
     (when
       (or
@@ -225,13 +225,17 @@
         (!= (find-parameter c (+ d 2) p) p)
         (!= (find-parameter c (+ d 2) q) q))
       (return false))
+    (let a (mode c d p))
+    (let b (mode c d q))
     (return
       (and
         (or
+          (nonzero-word (& (at c.nodes d flat) 0x03000000))
           (== (parameter-access c p) LoanMode.Write)
           (== (parameter-access c q) LoanMode.Write))
-        (!= (mode c d p) LoanMode.None)
-        (!= (mode c d q) LoanMode.None)
+        (or (== a LoanMode.Write) (== b LoanMode.Write))
+        (!= a LoanMode.None)
+        (!= b LoanMode.None)
         (== (signature c d) Boundary))))
 
   (fn root-extent ((name u64) (storage u64) (size u64)) Extent
@@ -254,11 +258,12 @@
         (== result.split 0)
         (== result.stride 0)
         (== result.exact true)
+        (== result.copied false)
         (== result.payload false)
         (== result.ty ty)
         (== result.writable writable)))
 
-    (return (Path bytes ty 0 0 0 writable true false)))
+    (return (Path bytes ty 0 0 0 writable true false false)))
 
   (fn root-path ((c (ref Driver)) (name u64) (ty u64) (storage u64)) Path
     (uses (read c))
@@ -281,6 +286,7 @@
         (== result.ty 0)
         (== result.writable false)
         (== result.exact false)
+        (== result.copied false)
         (== result.payload false)))
 
     (let (mut x) (type Path))
@@ -805,8 +811,10 @@
 
   (fn access ((c (ref Driver)) (s (ref Loans)) (id u64) (x Path) (writing bool)) unit
     (uses (read c s x))
-    (bounds (stack 776) (steps 2251799813685248))
+    (bounds (stack 808) (steps 2251799813685248))
 
+    (when (and writing x.copied (or x.payload (not (scalar-code (elem x.ty)))))
+      (reject c id "a copied record cannot confer write access to borrowed storage"))
     (when (and writing (or (not x.writable) (== x.bytes.storage Storage.Unknown)))
       (die-msg c id BorrowError "invalid borrow" "write requires a known exclusive loan"
         "pass '(mut-ref x)' from writable storage to a '(mut-ref T)' parameter"))
@@ -844,9 +852,43 @@
 
     (return (or (== k Tok.If) (== k Tok.Body) (== k Tok.Match) (== k Tok.Cond))))
 
+  (fn borrowed-fields ((c (ref Driver)) (ty u64)) bool
+    (uses (write c))
+    (bounds (stack 1296) (steps 281474976710656))
+
+    (when (scalar-code (elem ty)) (return false))
+    (let (mut record) (- (elem ty) 256))
+    (when (not (tagged c record Tok.Struct)) (return true))
+    (let (mut field) (members c record))
+    (let (mut end) (next c record))
+    (let (mut depth) (type u64))
+    (for visit 0 1048576
+      (invariant (<= visit 1048576))
+      (if (== field end)
+        (body
+          (when (zero-word depth) (return false))
+          (set! depth (previous-index depth))
+          (let cursor (at c.scratch depth))
+          (set! field (u32 cursor))
+          (set! end (>> cursor 32)))
+        (body
+          (set! ty (resolve-type c (following field)))
+          (when (in-pair (shape ty) LoanShape.MutSlice LoanShape.Borrow) (return true))
+          (set! field (next c field))
+          (when (and (value-aggregate ty) (not (scalar-code (elem ty))))
+            (set! record (- (elem ty) 256))
+            (when (or (not (tagged c record Tok.Struct)) (>= depth (len c.scratch)))
+              (return true))
+            (set! (at c.scratch depth) (| (<< end 32) field))
+            (set! depth (following depth))
+            (set! field (members c record))
+            (set! end (next c record))))))
+
+    (return true))
+
   (fn binding ((c (ref Driver)) (s (ref Loans)) (i u64)) unit
     (uses (write c s))
-    (bounds (stack 2384) (steps 9007199254740992))
+    (bounds (stack 2552) (steps 9007199254740992))
 
     (let name (following i))
     (let t (+ i 2))
@@ -881,11 +923,20 @@
           (set! x.ty ty))
         (access c s init x x.writable)
         (return (remember c s name (next c i) x true)))
-      (when (scalar-code x.ty) (return unit))
+      (when (scalar-code x.ty)
+        (when
+          (and
+            (== form MutableBinding)
+            (nonzero-word (& (at c.nodes s.fn-id flat) 0x03000000)))
+          (let scalar (rooted (root-extent name Storage.Local WordMax) x.ty true))
+          (remember c s name (next c i) scalar false))
+        (return unit))
       (set! ty x.ty))
     (let (mut local) (root-path c name ty Storage.Local))
     (set! local.writable
       (or (== form MutableBinding) (and var-form (!= form ImmutableBinding))))
+    (when (and local.writable (nonzero-word (& (at c.nodes s.fn-id flat) 0x03000000)))
+      (set! local.copied (borrowed-fields c ty)))
     (remember c s name (next c i) local false))
 
   (fn memory-argument ((c (ref Driver)) (s (ref Loans)) (arg u64) (write bool)) Path
@@ -969,7 +1020,7 @@
 
   (fn arguments ((c (ref Driver)) (s (ref Loans)) (d u64) (first u64) (end u64)) unit
     (uses (write c s))
-    (bounds (stack 2512) (steps 72057594037927936))
+    (bounds (stack 2520) (steps 72057594037927936))
 
     (let ret (u64 (after-second c d)))
     (let (mut i) first)
@@ -982,7 +1033,16 @@
         (let (mut access-mode) (mode c d p))
         (when (!= access-mode LoanMode.None)
           (let write (== access-mode LoanMode.Write))
-          (let x (memory-argument c s i write))
+          (let (mut actual-root) i)
+          (when
+            (and write
+              (tagged c i Tok.Ref)
+              (tagged c (following p) Tok.Ref)
+              (not (exclusive-ref c (following p)))
+              (nonzero-word
+                (& (| (at c.nodes d flat) (at c.nodes s.fn-id flat)) 0x03000000)))
+            (set! actual-root (following i)))
+          (let x (memory-argument c s actual-root write))
           (when
             (and write
               (not (lasting-argument c s.fn-id p (ref x)))
@@ -1160,7 +1220,7 @@
 
   (fn visit ((c (ref Driver)) (s (ref Loans)) (i u64)) unit
     (uses (write c s))
-    (bounds (stack 3256) (steps 144115188075855872))
+    (bounds (stack 3280) (steps 144115188075855872))
 
     (let k (kind c i))
     (when (binding-form k)
@@ -1317,7 +1377,7 @@
 
   (fn check-body ((c (ref Driver)) (d u64) (s (ref Loans))) unit
     (uses (write c s))
-    (bounds (stack 3544) (steps 288230376151711744))
+    (bounds (stack 3568) (steps 288230376151711744))
 
     (let result-type (u64 (after-second c d)))
     (let boundary (loan-boundary (loan-level c d)))
@@ -1344,7 +1404,8 @@
       (when (== param p)
         (let ty (resolve-type c (following p)))
         (let access-mode (mode c d p))
-        (when boundary (check-row c d p access-mode))
+        (when (and boundary (zero-word (& (at c.nodes d flat) 0x03000000)))
+          (check-row c d p access-mode))
         (let (mut x) (root-path c p ty (following access-mode)))
         (when
           (and
@@ -1473,7 +1534,7 @@
 
   (fn check-loans ((c (ref Driver))) unit
     (uses (write c))
-    (bounds (stack 30368) (steps 432345564227567616))
+    (bounds (stack 30392) (steps 432345564227567616))
     (spec
       (ensures (valid-borrow-boundaries c.nodes c.decl c.globals)))
 
