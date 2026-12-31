@@ -1,0 +1,172 @@
+(module ParallelBytes
+  (export main)
+  (import ByteKernel Parallel Bytes Checked StrMap FmtBuf)
+
+  (instance scan par-for-ranges u64 histogram)
+
+  (instance checksum par-for-ranges u64 digest)
+
+  (instance transform par-map-u8 u8 mask-byte)
+
+  (fn now () u64
+    (uses linux)
+    (bounds (stack 96) (heap 0) (steps 48))
+
+    (let (mut time) (type (array u64 2)))
+    (assert (== (clock_gettime 1 time) 0))
+    (return (+ (* (at time 0) 1000000000) (at time 1))))
+
+  (fn number ((label (slice u8)) (value u64)) unit
+    (uses linux (read label))
+    (bounds (stack 768) (heap 0) (steps 400000010000))
+
+    (let (mut out) (type (array u8 80)))
+    (let (mut fmt) (type Formatter (fb-init out)))
+    (let _ (fb-str (ref fmt) label))
+    (let _ (fb-u64 (ref fmt) value))
+    (let n (fb-byte (ref fmt) 10))
+    (assert (fb-ok (ref fmt)))
+    (assert (== (write 1 (fb-slice (ref fmt))) n))
+    (return unit))
+
+  (fn add-block ((counts (mut-ref StrMap)) (block (slice u8))) unit
+    (uses (write counts) (read block))
+    (bounds (stack 544) (heap 0) (steps 450000000000))
+
+    (assert (str-map-add counts "bytes" (i64 (len block))))
+    (let lines (count-byte block 10))
+    (assert (str-map-add counts "lines" (i64 lines)))
+    (let commas (count-byte block 44))
+    (assert (str-map-add counts "commas" (i64 commas)))
+    (let colons (count-byte block 58))
+    (assert (str-map-add counts "colons" (i64 colons)))
+    (return unit))
+
+  (fn get-count ((counts (ref StrMap)) (key (slice u8))) u64
+    (uses (read counts key))
+    (bounds (stack 640) (heap 0) (steps 112000000000))
+
+    (let value (str-map-get counts key))
+    (assert value.found)
+    (return (u64 value.value)))
+
+  (fn baseline ((data (slice u8))) Bins
+    (uses (read data))
+    (bounds (stack 1536) (heap 0) (steps 4100000000000))
+
+    (let (mut entries) (type (array StrEntry 8)))
+    (let (mut keys) (type (array u8 32)))
+    (let (mut counts) (type StrMap (str-map-init entries keys)))
+    (for i 0 8
+      (invariant (<= i 8))
+      (add-block (mut-ref counts) (window data (* i 65536) 65536)))
+
+    (assert (== (get-count (ref counts) "bytes") (len data)))
+    (return
+      (Bins
+        (get-count (ref counts) "lines")
+        (get-count (ref counts) "commas")
+        (get-count (ref counts) "colons"))))
+
+  (fn joined ((job (ref ParResult)) (workers u64)) u64
+    (uses (read job))
+    (bounds (stack 256) (heap 0) (steps 1024))
+
+    (assert (== job.ranges workers))
+    (assert (== (+ job.spawned 1) workers))
+    (let (mut sum) (type u64 0))
+    (for i 0 8
+      (invariant (<= i 8))
+      (let next (checked-add-u64 sum (at job.values i)))
+      (assert (== next.error IntError.Ok))
+      (set! sum next.value))
+
+    (return sum))
+
+  (fn check-transform
+    ((data (mut-slice u8)) (row (slice u8)) (workers u64) (stacks (mut-slice ParStack)))
+    unit
+    (uses linux (write data stacks) (read row))
+    (bounds (stack 5632) (heap 0) (steps 550000000000))
+
+    (let mapped (transform data workers stacks 0))
+    (let _ (joined (ref mapped) workers))
+    (for i 0 524288
+      (let byte (at row (% i (len row))))
+      (assert (== (at data i) (mask-byte 0 i byte))))
+
+    (let restored (transform data workers stacks 0))
+    (let _ (joined (ref restored) workers))
+    (for i 0 524288
+      (assert (== (at data i) (at row (% i (len row))))))
+
+    (return unit))
+
+  (fn measure
+    ((data (mut-slice u8))
+      (workers u64)
+      (stacks (mut-slice ParStack))
+      (expected Bins)
+      (sum u64)) u64
+    (uses linux (write data stacks))
+    (bounds (stack 6144) (heap 0) (steps 1100000000000))
+
+    (let start (now))
+    (let hist (scan data workers stacks 0))
+    (let total (checksum data workers stacks 0))
+    (let first (transform data workers stacks 0))
+    (let second (transform data workers stacks 0))
+    (let elapsed (- (now) start))
+    (let bins (unpack (joined (ref hist) workers)))
+    (assert (== bins.lines expected.lines))
+    (assert (== bins.commas expected.commas))
+    (assert (== bins.colons expected.colons))
+    (assert (== (joined (ref total) workers) sum))
+    (let _ (joined (ref first) workers))
+    (let _ (joined (ref second) workers))
+    (return elapsed))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 655360) (heap 0) (steps 70000000000000))
+    (spec
+      (ensures (== result 0)))
+
+    (let (mut words) (type (array u64 65536)))
+    (let data (view-as u8 words))
+    (let row "14:36:10,session:382,status:200\n")
+    (let (mut sum) (type u64 0))
+    (for i 0 524288
+      (let byte (at row (% i (len row))))
+      (set! (at data i) byte)
+      (set! sum (+ sum (* (u64 byte) (+ 1 i)))))
+
+    (let expected (baseline data))
+    (number "bytes=" (len data))
+    (number "lines=" expected.lines)
+    (number "commas=" expected.commas)
+    (number "colons=" expected.colons)
+    (number "checksum=" sum)
+    (let (mut stacks) (type (array ParStack 7)))
+    (for i 0 4
+      (invariant (<= i 4))
+      (check-transform data row (<< 1 i) stacks))
+
+    (let (mut best) (type (array u64 4)))
+    (for trial 0 12
+      (invariant (<= trial 12))
+      (for j 0 4
+        (invariant (<= j 4))
+        (let id (& (+ j trial) 3))
+        (let workers (<< 1 id))
+        (let elapsed (measure data workers stacks expected sum))
+        (when (or (== trial 0) (< elapsed (at best id))) (set! (at best id) elapsed))))
+
+    (for i 0 524288
+      (assert (== (at data i) (at row (% i (len row))))))
+
+    (number "1 worker ns=" (at best 0))
+    (number "2 workers ns=" (at best 1))
+    (number "4 workers ns=" (at best 2))
+    (number "8 workers ns=" (at best 3))
+    (return 0)))
