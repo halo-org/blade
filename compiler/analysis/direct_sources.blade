@@ -1,8 +1,8 @@
 (module DirectSources
   (export ContractError lower-contracts ingest core-source prepare-module index-module
     load-module index-visibility)
-  (import DirectContext DirectEffects DirectGenerics Diag Lex Normalize Parse Patterns
-    Session)
+  (import DirectContext DirectEffects DirectGenerics Diag GhostCheck Lex Normalize Parse
+    Patterns Session)
 
   (fn source-record ((path (slice u8)) (start u64) (end u64) (root u64) (marker u64))
     SourceFile
@@ -121,24 +121,76 @@
     (used u64)
     (error (ref ContractError)))
 
-  (fn has-contracts ((tree (slice Node))) bool
-    (uses (read tree))
-    (bounds (stack 64) (steps 134217728))
+  (enum DeclarationSyntax u32
+    (Legacy 0)
+    (Canonical 1)
+    (Ghost 2))
+
+  (fn declaration-syntax ((source (slice u8)) (tree (slice Node))) DeclarationSyntax
+    (uses (read source tree))
+    (bounds (stack 192) (steps 4398046511104))
     (spec
-      (ensures (== result (contains-contract-syntax tree))))
+      (ensures (== result (module-declarations source tree))))
 
     (let count (len tree))
     (assert (<= count 1048576))
     (let (mut top) (type u64 2))
+    (let (mut result-kind) (type DeclarationSyntax DeclarationSyntax.Legacy))
+    (let (mut scope) (type u32 0))
     (for i 0 count
       (invariant (<= i count))
-      (let k (at tree i kind))
-      (when (== k Tok.Contract) (return true))
+      (let node (ref (at tree i)))
+      (let k node.kind)
       (when (== i top)
-        (when (== k Tok.Proof) (return true))
-        (set! top (at tree i end))))
+        (set! scope k)
+        (set! top node.end)
+        (when
+          (or
+            (== k Tok.Proof)
+            (== k Tok.SpecFn)
+            (== k Tok.GhostFn)
+            (== k Tok.GhostEnum))
+          (return DeclarationSyntax.Ghost)))
+      (when (== k Tok.Contract) (set! result-kind DeclarationSyntax.Canonical))
+      (when
+        (or
+          (== k Tok.Seq)
+          (== k Tok.Map)
+          (and
+            (== k Tok.Name)
+            (== node.size 3)
+            (or (== scope Tok.Struct) (== scope Tok.Contract) (== scope Tok.Instance))
+            (matches-word (window source node.start 3) "Int")))
+        (return DeclarationSyntax.Ghost)))
 
-    (return false))
+    (return result-kind))
+
+  (fn check-ghosts
+    ((path (slice u8))
+      (source (slice u8))
+      (tree (mut-slice Node))
+      (facts (mut-slice GhostFact))) unit
+    (uses linux (read path source) (write tree facts))
+    (bounds (stack 9624) (steps 110000000000000))
+
+    (let issue (ghost-check source tree facts))
+    (when (!= issue.code GhostError.Ok)
+      (let site (at tree issue.node))
+      (diag-header 4 (ghost-message issue.code))
+      (diag-span path source site.start site.size "invalid ghost term or declaration")
+      (let _ (exit-group 4)))
+    (let n (len tree))
+    (assert (<= n 1048576))
+    (for i 1 n
+      (invariant (<= i n))
+      (when
+        (and
+          (== (at tree i kind) Tok.Fn)
+          (!= (at facts i binding) i)
+          (== (at facts i visibility) Visibility.Transparent))
+        (set! (at tree i flat) (| (at tree i flat) 0x00400000))))
+
+    unit)
 
   (fn reject ((s (ref Lowering)) (i u64) (prior u64) (message (slice u8))) unit
     (uses (write s) (read message))
@@ -1714,7 +1766,7 @@
       (validate bool)
       (table (ref Predictor))) u64
     (uses linux (read path source table) (write c tree tokens))
-    (bounds (stack 1488) (steps 1450000000000000))
+    (bounds (stack 9848) (steps 1650000000000000))
 
     (when (not c.syntax-only) (inline-tests c path tree source))
     (when
@@ -1723,7 +1775,11 @@
       (let _ (exit-group 4)))
     (when c.syntax-only (return 0))
     (finish-origins c)
-    (when (not (has-contracts (window tree 0 (at tree 0 end)))) (return 0))
+    (let raw (window tree 0 (at tree 0 end)))
+    (let syntax (declaration-syntax source raw))
+    (when (== syntax DeclarationSyntax.Legacy) (return 0))
+    (when (== syntax DeclarationSyntax.Ghost)
+      (check-ghosts path source raw (view-as GhostFact c.values)))
     (let local-size
       (bind-contracts path source tree
         (at tree 0 end)
