@@ -1,0 +1,161 @@
+(module InferCtTest
+  (export main)
+  (import DirectContext DirectResources DirectSources Diag Lex Parse Process)
+
+  (const Header (slice u8) "(module Timing (export root main) (import)")
+
+  (const Plain
+    (slice u8) "(fn leaf ((x u64)) u64 (^ x 90)) (fn middle ((x u64)) u64 (leaf x))")
+
+  (const Promised
+    (slice u8)
+    "(fn leaf ((x u64)) u64 (ct) (^ x 90)) (fn middle ((x u64)) u64 (ct) (leaf x))")
+
+  (const Entry
+    (slice u8)
+    "(fn root ((x u64)) u64 (ct) (middle x)) (fn unused ((x u64)) u64 (when (== x 0) (return 90)) 0) (fn main () u64 (root 90)))")
+
+  (const Canonical
+    (slice u8) "(contract leaf (params (x u64)) (returns u64)) (fn leaf (x) (^ x 90))")
+
+  (const SecretBranch
+    (slice u8)
+    "(contract leaf (params (x u64)) (returns u64)) (fn leaf (x) (when (== x 0) (return 90)) (^ x 90))")
+
+  (const SecretIndex
+    (slice u8)
+    "(contract leaf (params (x u64)) (returns u64)) (fn leaf (x) (let xs \"AZ\") (at xs (& x 1)))")
+
+  (const Contracts
+    (slice u8)
+    "(contract middle (params (x u64)) (returns u64)) (fn middle (x) (leaf x)) (contract root (params (x u64)) (returns u64) (uses) (ct)) (fn root (x) (middle x)) (contract unused (params (x u64)) (returns u64)) (fn unused (x) (when (== x 0) (return 90)) 0) (contract main (params) (returns u64) (uses)) (fn main () (root 90)))")
+
+  (const PublicHelper
+    (slice u8)
+    "(module Timing (export leaf root main) (import) (contract leaf (params (x u64)) (returns u64) (uses)) (fn leaf (x) (^ x 90))")
+
+  (const ExplicitBounds
+    (slice u8)
+    "(contract leaf (params (x u64)) (returns u64) (bounds (stack 64) (steps 32))) (fn leaf (x) (when (== x 0) (return 90)) (^ x 90)) (contract root (params (x u64)) (returns u64) (uses) (bounds (stack 256) (steps 128)) (ct)) (fn root (x) (leaf x)) (contract main (params) (returns u64) (uses) (bounds (stack 1024) (steps 512))) (fn main () (root 90)))")
+
+  (const Allocation
+    (slice u8)
+    "(module Heap (export main) (import) (contract memory (params) (returns u64) (uses linux)) (fn memory () (len (mmap 128))) (contract main (params) (returns u64) (uses linux)) (fn main () (- (memory) 128)))")
+
+  (fn lowered ((file (slice u8))) unit
+    (uses linux (read file))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+
+    (let (mut store) (type Driver))
+    (let c (ref store))
+    (set! c.count 1)
+    (set! c.source (mmap 131072))
+    (set! c.nodes (view-as Node (mmap 655360)))
+    (set! c.module-id (view-as u32 (mmap 131072)))
+    (set! c.symbol (view-as u32 (mmap 131072)))
+    (set! c.binding (view-as u32 (mmap 131072)))
+    (set! c.names (view-as NameKey (mmap 1048576)))
+    (set! c.decl (view-as u32 (mmap 16384)))
+    (set! c.pc (view-as u64 (mmap 262144)))
+    (set! c.values (view-as ProofSpan (mmap 1048576)))
+    (set! c.costs (view-as FunctionCost (mmap 2359296)))
+    (set! c.charges (view-as CallCharge (mmap 1048576)))
+    (set! c.loops (view-as LoopCharge (mmap 524288)))
+    (set! c.relocs (mmap 131072))
+    (set! c.files (view-as SourceFile (mmap 48)))
+    (let (mut table) (make-predictor))
+    (let tokens (view-as Token (mmap 1048576)))
+    (let loaded (load-module c file tokens (ref table)))
+    (assert loaded)
+    (bind-globals c)
+    (assert (== c.globals 5))
+    (for i 0 5
+      (let d (at c.decl i))
+      (set! (at c.nodes d flat) (select (published c d) 0x02000000 0x01000000)))
+
+    (set! (at c.nodes (at c.decl 3) flat) 0x01800000)
+    (check-types c)
+    (need c.inferred "missing native audit")
+    (check-limits c)
+    (for i 0 5
+      (let d (at c.decl i))
+      (need
+        (== (< i 2) (!= (& (at c.nodes d flat) 0x00800000) 0)) "wrong CT fixed point")
+      (need (== (at c.values d lo) 0) "wrong inferred heap")
+      (need (> (at c.values d hi) 0) "missing inferred steps")))
+
+  (fn policies ((data (slice u8))) unit
+    (uses linux (read data))
+    (bounds (stack 2048) (steps 1099511627776))
+
+    (need (>= (len data) 96) "short image")
+    (let frames (view-as u64 (window data (- (len data) 96) 96)))
+    (need (== (at frames 10) 5) "expected five functions")
+    (for i 0 5
+      (let policy (& (>> (at frames (* i 2)) 32) 65535))
+      (need (== policy (select (< i 3) 8 0)) "wrong native CT policy")
+      (need (> (at frames (+ (* i 2) 1)) 0) "missing inferred stack")))
+
+  (fn accept ((s (ref Launch)) (cc (slice u8)) (source (slice u8))) unit
+    (uses linux (write s) (read cc source))
+    (bounds (stack 131072) (heap 33554432) (steps 1152921504606846976))
+
+    (remove (path s "@/out"))
+    (save (path s "@/input.blade") source)
+    (execute s (args cc "build --nonfunc @/input.blade -o @/out") 0)
+    (execute s (args cc "verify @/out") 0)
+    (execute s "@/out" 0)
+    (policies (load (path s "@/out")))
+    (execute s (args cc "cost @/input.blade") 0)
+    (require s (has s.output "(stack (bound inferred)") "expected inferred stack")
+    (require s (has s.output "(steps (bound inferred)") "expected inferred steps")
+    (require s
+      (has s.output "(heap (bound inferred) (charged 0)") "expected inferred heap")
+    (require s (has s.output "(via Timing.leaf") "missing private callee charge"))
+
+  (fn reject ((s (ref Launch)) (cc (slice u8)) (source (slice u8))) unit
+    (uses linux (write s) (read cc source))
+    (bounds (stack 131072) (heap 1048576) (steps 1152921504606846976))
+
+    (remove (path s "@/out"))
+    (save (path s "@/input.blade") source)
+    (execute s (args cc "build @/input.blade -o @/out") 8)
+    (no-output s (path s "@/out"))
+    (require s (has s.errors "constant-time") "expected constant-time error"))
+
+  (fn canonical ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 262144) (heap 67108864) (steps 9223372036854775808))
+
+    (accept s cc (args Header (args Canonical Contracts)))
+    (reject s cc (args Header (args SecretBranch Contracts)))
+    (reject s cc (args Header (args SecretIndex Contracts)))
+    (reject s cc (args PublicHelper Contracts))
+    (reject s cc (args Header ExplicitBounds))
+    (remove (path s "@/out"))
+    (save (path s "@/input.blade") Allocation)
+    (execute s (args cc "build --nonfunc @/input.blade -o @/out") 0)
+    (execute s (args cc "verify @/out") 0)
+    (execute s "@/out" 0)
+    (execute s (args cc "cost @/input.blade") 0)
+    (require s
+      (has s.output "(heap (bound inferred) (charged 128) (inferred 128))")
+      "wrong heap charge"))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 524288) (heap 268435456) (steps 18446744073709551615))
+
+    (need
+      (or (== (argc) 2) (== (argc) 3))
+      "expected a fresh directory [canonical compiler]")
+    (let (mut session) (type Launch))
+    (let s (ref session))
+    (start s (argv 1))
+    (let input (args Header (args Plain Entry)))
+    (save (path s "@/lowered.blade") input)
+    (lowered (path s "@/lowered.blade"))
+    (accept s release (args Header (args Promised Entry)))
+    (reject s release input)
+    (when (== (argc) 3) (canonical s (argv 2)))
+    (return 0)))
