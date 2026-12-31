@@ -1,0 +1,73 @@
+(module ReplayEtl
+  (export main)
+  (import Ingest IntMap Metrics FmtBuf Fs Bytes RecordStore)
+
+  (const Batch
+    (slice u8)
+    "7,10,5\n[9,20,2]\n7,30,12\n[1,40,1]\n2,3,5\n[9,10,8]\n6,1,2\n[2,1,7]\n7,2,3")
+
+  (fn run ((input (slice u8)) (width u64)) u64
+    (uses (read input))
+    (bounds (stack 114024) (heap 0) (steps 48961507798575))
+
+    (let (mut data) (type (array IntEntry 8)))
+    (let (mut index) (type (array u32 8)))
+    (let (mut totals) (type IntMap (imap-empty)))
+    (let m (mut-ref totals))
+    (assert (imap-init m data index))
+    (let (mut out) (type (array u8 256)))
+    (let (mut text) (type Formatter (fb-init out)))
+    (let (mut frame) (type Snapshot))
+    (let size (u64 (etl-run m input width (mut-ref text) (mut-ref frame))))
+    (when (== size 0) (return 0))
+    (assert
+      (equal-bytes
+        (window out 0 (fb-len (ref text))) "rows=9 p95_ms=12 top=7:42,1:40,9:30\n"))
+    (let (mut memory) (type MemFs (mem-fs-init)))
+    (let fs (mut-ref memory))
+    (let fd (mem-fs-open fs "stats.tmp" FsMode.CreateNew))
+    (assert (== (mem-fs-write fs fd (window frame.bytes 0 size)) size))
+    (assert (mem-fs-close fs fd))
+    (assert (mem-fs-rename fs "stats.tmp" "stats"))
+    (let full (mem-fs-open fs "stats.tmp" FsMode.CreateNew))
+    (let (mut padding) (type (array u8 3072)))
+    (assert (== (mem-fs-write fs full padding) 3072))
+    (assert (== (mem-fs-write fs full (window frame.bytes 0 size)) FsError))
+    (assert (mem-fs-close fs full))
+    (assert (mem-fs-remove fs "stats.tmp"))
+    (let saved (mem-fs-open fs "stats" FsMode.Read))
+    (let (mut bytes) (type (array u8 516)))
+    (assert (== (mem-fs-read fs saved bytes) size))
+    (assert (mem-fs-close fs saved))
+    (assert (equal-bytes (window bytes 0 size) (window frame.bytes 0 size)))
+    (let (mut rows) (type (array RecordSlot 8)))
+    (let (mut pool) (type (array u8 8)))
+    (let (mut undo) (type (array u8 512)))
+    (let (mut store) (type Store (store-init rows pool undo)))
+    (assert (etl-restore (mut-ref store) (window bytes 0 size)))
+    (assert (== (store-len (ref store)) 5))
+    (assert (== (store-find-by-key (ref store) 7) 4))
+    (when (== width 1)
+      (assert (<= size 516))
+      (for i 0 size
+        (let old-byte (at bytes i))
+        (set! (at bytes i) (^ old-byte 1))
+        (assert (not (etl-restore (mut-ref store) (window bytes 0 size))))
+        (set! (at bytes i) old-byte)
+        (assert (== (store-len (ref store)) 5))))
+    (return size))
+
+  (fn main () u64
+    (bounds (stack 114064) (heap 0) (steps 3378344038102417))
+    (spec
+      (ensures (== result 0)))
+
+    (assert (== (run "[1,2,3]x" 3) 0))
+    (assert (== (run "1,2,3,4" 1) 0))
+    (assert (== (run "[1,2,-3]" 2) 0))
+    (assert (== (run "9,2,0" 1) 0))
+    (assert (== (run "7,1,2\n8,4,5x" 2) 0))
+    (for width 1 65
+      (assert (> (run Batch width) 0)))
+
+    (return 0)))
