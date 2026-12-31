@@ -1,0 +1,923 @@
+(module ProofSteps
+  (export ProofTactic ProofCommand StepHint StepReport prove-steps)
+  (import ProofKernel SmtCore)
+
+  (const Missing u32 0xffffffff)
+
+  (enum ProofTactic u32
+    (Show 1)
+    (Unfold 2)
+    (Reveal 3)
+    (Rw 4)
+    (RwRev 5)
+    (Cases 6)
+    (Calc 7)
+    (By 8)
+    (Recur 9)
+    (Induct 10)
+    (ForallIntro 11)
+    (Instantiate 12)
+    (Witness 13))
+
+  (struct ProofCommand (open-record)
+    (tactic ProofTactic)
+    (goal u32)
+    (source u32)
+    (argument u32))
+
+  (enum StepHint u32
+    (None 0)
+    (Context 1)
+    (Capacity 2)
+    (Unknown 3)
+    (Opaque 4)
+    (Rewrite 5)
+    (Branch 6)
+    (Link 7)
+    (Lemma 8)
+    (Precondition 9)
+    (Decrease 10)
+    (Quantifier 11)
+    (Induction 12)
+    (Goal 13)
+    (Replay 14)
+    (Command 15)
+    (LeafLimit 16))
+
+  (struct StepReport (open-record)
+    (ok bool)
+    (hint StepHint)
+    (at-step u32)
+    (words u32)
+    (leaf SmtHint))
+
+  (struct Journal
+    (records (mut-slice u32))
+    (lits (mut-slice u32))
+    (args (mut-slice u32))
+    (units (array u32 512))
+    (count u32)
+    (nl u32)
+    (na u32)
+    (full bool)
+    (leaf SmtHint))
+
+  (fn word ((q (ref SmtInput)) (id u32) (column u32)) u32
+    (uses (read q))
+    (bounds (stack 40) (heap 0) (steps 16))
+
+    (when (>= id q.n) (return 0))
+    (return (at q.terms (+ (* id 6) column))))
+
+  (fn opcode ((q (ref SmtInput)) (id u32)) u32
+    (uses (read q))
+    (bounds (stack 80) (heap 0) (steps 48))
+
+    (when (!= (word q id 0) ProofKind.App) (return 0))
+    (return (word q id 2)))
+
+  (fn child ((q (ref SmtInput)) (id u32) (i u32)) u32
+    (uses (read q))
+    (bounds (stack 96) (heap 0) (steps 55))
+
+    (when (>= i (word q id 4)) (return Missing))
+    (let start (word q id 3))
+    (return (at q.children (+ i start))))
+
+  (fn left ((q (ref SmtInput)) (id u32)) u32
+    (uses (read q))
+    (bounds (stack 136) (heap 0) (steps 61))
+
+    (return (child q id 0)))
+
+  (fn right ((q (ref SmtInput)) (id u32)) u32
+    (uses (read q))
+    (bounds (stack 136) (heap 0) (steps 61))
+
+    (return (child q id 1)))
+
+  (fn find-pair ((q (ref SmtInput)) (code u32) (a u32) (b u32)) u32
+    (uses (read q))
+    (bounds (stack 200) (heap 0) (steps 102416))
+
+    (let n (u64 q.n))
+    (assert (<= n 512))
+    (for i 0 n
+      (let t (u32 i))
+      (when (and (== (opcode q t) code) (== (left q t) a) (== (right q t) b))
+        (return t)))
+
+    (return Missing))
+
+  (fn valid ((q (ref SmtInput))) bool
+    (uses (read q))
+    (bounds (stack 136) (heap 0) (steps 106068))
+
+    (when
+      (or
+        (> q.n 512)
+        (> q.nc 2048)
+        (> q.na 1024)
+        (> q.nl 4096)
+        (> q.nd 64)
+        (> q.ns 256)
+        (> q.sl 1536)
+        (!= (& q.goal 1) 0))
+      (return false))
+    (let n (u64 q.n))
+    (assert (<= n 512))
+    (let (mut end) (type u64 0))
+    (for i 0 n
+      (let arity (u64 (word q (u32 i) 4)))
+      (when (> arity 8) (return false))
+      (when (or (!= (word q (u32 i) 3) end) (> (+ end arity) q.nc)) (return false))
+      (for j 0 arity
+        (when (>= (at q.children (+ end j)) i) (return false)))
+
+      (set! end (+ end arity)))
+
+    (return (and (== end q.nc) (== (word q (>> q.goal 1) 1) 1))))
+
+  (fn begin ((w (ref Journal)) (rule u32) (width u32) (refs u32) (data u32)) bool
+    (uses (write w))
+    (bounds (stack 40) (heap 0) (steps 83))
+
+    (when
+      (or
+        (>= w.count 2048)
+        (> width 256)
+        (> refs 1024)
+        (> data 2048)
+        (> (+ w.nl width) 8192)
+        (> (+ w.na refs data) 8192))
+      (set! w.full true)
+      (return false))
+    (let pos (* w.count 6))
+    (set! (at w.records pos) rule)
+    (set! (at w.records (+ pos 1)) w.nl)
+    (set! (at w.records (+ pos 2)) width)
+    (set! (at w.records (+ pos 3)) w.na)
+    (set! (at w.records (+ pos 4)) refs)
+    (set! (at w.records (+ pos 5)) data)
+    (set! w.count (+ w.count 1))
+    (return true))
+
+  (fn literal ((w (ref Journal)) (lit u32)) unit
+    (uses (write w))
+    (bounds (stack 32) (heap 0) (steps 33))
+
+    (when (and (== (& lit 1) 0) (== (at w.records (- (* w.count 6) 4)) 1))
+      (set! (at w.units (>> lit 1)) w.count))
+    (set! (at w.lits w.nl) lit)
+    (set! w.nl (+ w.nl 1)))
+
+  (fn operand ((w (ref Journal)) (value u32)) unit
+    (uses (write w))
+    (bounds (stack 32) (heap 0) (steps 10))
+
+    (set! (at w.args w.na) value)
+    (set! w.na (+ w.na 1)))
+
+  (fn known ((w (ref Journal)) (id u32)) bool
+    (uses (read w))
+    (bounds (stack 32) (heap 0) (steps 11))
+
+    (return (and (< id 512) (!= (at w.units id) 0))))
+
+  (fn fact ((w (ref Journal)) (id u32)) u32
+    (uses (read w))
+    (bounds (stack 32) (heap 0) (steps 7))
+
+    (return (- (at w.units id) 1)))
+
+  (fn unit-step ((w (ref Journal)) (rule u32) (goal u32) (refs u32) (data u32)) bool
+    (uses (write w))
+    (bounds (stack 96) (heap 0) (steps 140))
+
+    (when (or (>= goal 512) (not (begin w rule 1 refs data))) (return false))
+    (literal w (<< goal 1))
+    (return true))
+
+  (fn assumptions ((q (ref SmtInput)) (w (ref Journal))) bool
+    (uses (read q) (write w))
+    (bounds (stack 160) (heap 0) (steps 20345874))
+
+    (let count (u64 q.na))
+    (assert (<= count 1024))
+    (for i 0 count
+      (let start (at q.assumptions (* i 2)))
+      (let width (u64 (at q.assumptions (+ (* i 2) 1))))
+      (when (> width 256) (return false))
+      (when (or (!= w.nl start) (> (+ width start) q.nl)) (return false))
+      (when (not (begin w CertRule.Assume (u32 width) 0 1)) (return false))
+      (for j 0 width
+        (let lit (at q.literals (+ j start)))
+        (when (!= (word q (>> lit 1) 1) 1) (return false))
+        (literal w lit))
+
+      (operand w (u32 i)))
+
+    (return (== w.nl q.nl)))
+
+  (fn one-ref ((w (ref Journal)) (rule u32) (goal u32) (from u32)) bool
+    (uses (write w))
+    (bounds (stack 160) (heap 0) (steps 199))
+
+    (when (not (known w from)) (return false))
+    (let id (fact w from))
+    (when (not (unit-step w rule goal 1 0)) (return false))
+    (operand w id)
+    (return true))
+
+  (struct Propagation
+    (marks (array u32 512))
+    (refs (array u32 513))
+    (count u32))
+
+  (fn propagate ((w (ref Journal)) (p (ref Propagation)) (step u32)) bool
+    (uses (read w) (write p))
+    (bounds (stack 104) (heap 0) (steps 11068))
+
+    (let pos (* step 6))
+    (let start (at w.records (+ pos 1)))
+    (let width (u64 (at w.records (+ pos 2))))
+    (assert (<= width 256))
+    (let (mut free) (type u32 Missing))
+    (for i 0 width
+      (let lit (at w.lits (+ i start)))
+      (let mark (at p.marks (>> lit 1)))
+      (when (== mark (+ lit 1)) (return false))
+      (when (== mark 0)
+        (when (!= free Missing) (return false))
+        (set! free lit)))
+
+    (set! (at p.refs p.count) step)
+    (set! p.count (+ p.count 1))
+    (when (== free Missing) (return true))
+    (set! (at p.marks (>> free 1)) (+ free 1))
+    (return false))
+
+  (fn rup ((w (ref Journal)) (goal u32)) bool
+    (uses (write w))
+    (bounds (stack 4328) (heap 0) (steps 23134750792))
+
+    (when (>= goal 512) (return false))
+    (when (known w goal) (return true))
+    (let (mut p) (type Propagation))
+    (set! (at p.marks goal) (+ (<< goal 1) 2))
+    (let n (u64 w.count))
+    (assert (<= n 2048))
+    (for pass 0 513
+      (let before p.count)
+      (for i 0 n
+        (when (propagate w (ref p) (u32 i))
+          (when (not (unit-step w CertRule.Rup goal p.count 0)) (return false))
+          (let used (u64 p.count))
+          (assert (<= used 513))
+          (for j 0 used
+            (operand w (at p.refs j)))
+
+          (return true)))
+
+      (when (== p.count before) (return false)))
+
+    (return false))
+
+  (fn copy ((dst (mut-slice u32)) (pos u64) (src (slice u32)) (n u64)) unit
+    (uses (write dst) (read src))
+    (bounds (stack 48) (heap 0) (steps 208910))
+
+    (assert (<= n 12288))
+    (for i 0 n
+      (invariant (<= i n))
+      (set! (at dst (+ pos i)) (at src i))))
+
+  (fn abstract-binders ((q (ref SmtInput)) (local (ref SmtInput))) unit
+    (uses (read q) (write local))
+    (bounds (stack 240) (heap 0) (steps 570410))
+
+    (set! local.n q.n)
+    (set! local.nc 0)
+    (copy local.terms 0 q.terms (* q.n 6))
+    (let n (u64 q.n))
+    (assert (<= n 512))
+    (for i 0 n
+      (let p (* i 6))
+      (set! (at local.terms (+ p 3)) local.nc)
+      (let code (opcode q (u32 i)))
+      (if (or (== code ProofOp.Forall) (== code ProofOp.Exists))
+        (body
+          (set! (at local.terms p) ProofKind.Var)
+          (set! (at local.terms (+ p 2)) (u32 i))
+          (set! (at local.terms (+ p 4)) 0))
+        (body
+          (let arity (u64 (at q.terms (+ p 4))))
+          (assert (<= arity 8))
+          (for j 0 arity
+            (set! (at local.children local.nc) (child q (u32 i) (u32 j)))
+            (set! local.nc (+ local.nc 1)))))))
+
+  (fn subgoal
+    ((q (ref SmtInput))
+      (w (ref Journal))
+      (goal u32)
+      (local (ref SmtInput))
+      (extra (mut-slice u32))) bool
+    (uses (read q w) (write local extra))
+    (bounds (stack 432) (heap 0) (steps 1439401))
+
+    (set! local.goal (<< goal 1))
+    (set! local.ready q.ready)
+    (abstract-binders q local)
+    (set! local.na q.na)
+    (set! local.nl q.nl)
+    (set! local.ns q.ns)
+    (set! local.sl q.sl)
+    (set! local.nd 0)
+    (copy local.assumptions 0 q.assumptions (* q.na 2))
+    (copy local.literals 0 q.literals q.nl)
+    (copy local.seq-steps 0 q.seq-steps (* q.ns 6))
+    (copy local.seq-lits 0 q.seq-lits q.sl)
+    (let n (u64 q.n))
+    (assert (<= n 512))
+    (for i 0 n
+      (let id (at w.units i))
+      (when (> id q.na)
+        (when (or (>= local.na 1024) (>= local.nl 4096)) (return false))
+        (set! (at extra (- local.na q.na)) (- id 1))
+        (set! (at local.assumptions (* local.na 2)) local.nl)
+        (set! (at local.assumptions (+ (* local.na 2) 1)) 1)
+        (set! (at local.literals local.nl) (u32 (<< i 1)))
+        (set! local.na (+ local.na 1))
+        (set! local.nl (+ local.nl 1))))
+
+    (return true))
+
+  (fn import-leaf
+    ((w (ref Journal)) (cert (slice u32)) (original u32) (extra (slice u32))) bool
+    (uses (write w) (read cert extra))
+    (bounds (stack 264) (heap 0) (steps 68305204))
+
+    (let base w.count)
+    (let count (u64 (at cert 4)))
+    (when (> count 768) (return false))
+    (let records (+ (u64 16) (* (at cert 2) 6) (at cert 3)))
+    (let lits (+ records (* count 6)))
+    (let args (+ lits (at cert 5)))
+    (for i 0 count
+      (let p (+ records (* i 6)))
+      (let rule (at cert p))
+      (let start (+ lits (at cert (+ p 1))))
+      (let width (u64 (at cert (+ p 2))))
+      (let offset (+ args (at cert (+ p 3))))
+      (let refs (u64 (at cert (+ p 4))))
+      (let data (u64 (at cert (+ p 5))))
+      (if (and (== rule CertRule.Assume) (>= (at cert offset) original))
+        (body
+          (let j (- (at cert offset) original))
+          (when (or (!= width 1) (>= j (len extra))) (return false))
+          (when (not (begin w CertRule.Rup 1 1 0)) (return false))
+          (literal w (at cert start))
+          (operand w (at extra j)))
+        (body
+          (when (not (begin w rule (u32 width) (u32 refs) (u32 data))) (return false))
+          (assert (<= width 256))
+          (assert (<= refs 1024))
+          (assert (<= data 2048))
+          (for k 0 width
+            (literal w (at cert (+ start k))))
+
+          (for k 0 refs
+            (operand w (+ base (at cert (+ offset k)))))
+
+          (for k 0 data
+            (operand w (at cert (+ offset refs k)))))))
+
+    (return true))
+
+  (fn leaf ((q (ref SmtInput)) (w (ref Journal)) (fuel (ref SmtFuel)) (goal u32)) bool
+    (uses (read q fuel) (write w))
+    (bounds (stack 621624) (heap 0) (steps 89959945432122727))
+
+    (when (not q.ready)
+      (set! w.leaf SmtHint.BadContext)
+      (return false))
+    (let (mut local) (type SmtInput))
+    (let (mut extra) (type (array u32 512)))
+    (let (mut buf) (type (array u32 16384)))
+    (when (not (subgoal q w goal (ref local) extra))
+      (set! w.full true)
+      (return false))
+    (let answer (smt-solve (ref local) fuel buf))
+    (set! w.leaf answer.hint)
+    (when (!= answer.status SmtStatus.Unsat) (return false))
+    (when (not (import-leaf w (window buf 0 answer.words) q.na extra)) (return false))
+    (return (known w goal)))
+
+  (fn prove-unit ((q (ref SmtInput)) (w (ref Journal)) (goal u32)) bool
+    (uses (read q) (write w))
+    (bounds (stack 4384) (heap 0) (steps 23134853824))
+
+    (when (!= (word q goal 1) 1) (return false))
+    (when (known w goal) (return true))
+    (when (== (opcode q goal) ProofOp.Eq)
+      (let a (left q goal))
+      (let b (right q goal))
+      (when (== a b) (return (unit-step w CertRule.Refl goal 0 0)))
+      (let other (find-pair q ProofOp.Eq b a))
+      (when (known w other) (return (one-ref w CertRule.Sym goal other))))
+    (return (rup w goal)))
+
+  (struct Replacement
+    (from u32)
+    (to u32)
+    (target (array u32 512))
+    (pairs u32))
+
+  (fn align ((q (ref SmtInput)) (r (ref Replacement)) (src u32) (dst u32)) bool
+    (uses (read q) (write r))
+    (bounds (stack 248) (heap 0) (steps 822368))
+
+    (when (or (>= src q.n) (>= dst q.n) (>= r.from q.n) (>= r.to q.n)) (return false))
+    (when (!= (word q r.from 1) (word q r.to 1)) (return false))
+    (set! r.pairs 1)
+    (when (!= src dst) (set! (at r.target src) (+ dst 1)))
+    (let n (u64 (+ src 1)))
+    (assert (<= n 512))
+    (for i 0 n
+      (let t (- src (u32 i)))
+      (let mapped (at r.target t))
+      (when (!= mapped 0)
+        (let u (- mapped 1))
+        (if (== t r.from)
+          (body
+            (when (!= u r.to) (return false)))
+          (body
+            (let code (opcode q t))
+            (let kind (word q t 0))
+            (let arity (u64 (word q t 4)))
+            (when
+              (or
+                (<= t r.from)
+                (< kind ProofKind.App)
+                (== code ProofOp.Forall)
+                (== code ProofOp.Exists)
+                (!= kind (word q u 0))
+                (!= (word q t 1) (word q u 1))
+                (!= (word q t 2) (word q u 2))
+                (!= arity (word q u 4))
+                (!= (word q t 5) (word q u 5)))
+              (return false))
+            (set! r.pairs (+ r.pairs 1))
+            (assert (<= arity 8))
+            (for j 0 arity
+              (let a (child q t (u32 j)))
+              (let b (child q u (u32 j)))
+              (when (!= a b)
+                (let old-id (at r.target a))
+                (when (and (!= old-id 0) (!= old-id (+ b 1))) (return false))
+                (set! (at r.target a) (+ b 1))))))))
+
+    (return true))
+
+  (fn emit-map ((w (ref Journal)) (r (ref Replacement))) unit
+    (uses (write w) (read r))
+    (bounds (stack 88) (heap 0) (steps 25634))
+
+    (operand w r.from)
+    (operand w r.to)
+    (for i 0 512
+      (let v (at r.target i))
+      (when (and (!= v 0) (!= i r.from))
+        (operand w (u32 i))
+        (operand w (- v 1)))))
+
+  (fn rewrite ((q (ref SmtInput)) (w (ref Journal)) (cmd ProofCommand)) bool
+    (uses (read q cmd) (write w))
+    (bounds (stack 2400) (heap 0) (steps 951236))
+
+    (let eq cmd.source)
+    (let prior cmd.argument)
+    (when (or (!= (opcode q eq) ProofOp.Eq) (not (known w eq)) (not (known w prior)))
+      (return false))
+    (let (mut law) (type u32 eq))
+    (when (== cmd.tactic ProofTactic.RwRev)
+      (set! law (find-pair q ProofOp.Eq (right q eq) (left q eq)))
+      (when (or (== law Missing) (not (one-ref w CertRule.Sym law eq))) (return false)))
+    (let (mut r) (type Replacement))
+    (set! r.from (left q law))
+    (set! r.to (right q law))
+    (when (not (align q (ref r) prior cmd.goal)) (return false))
+    (when (== (at r.target r.from) 0) (return false))
+    (let first (fact w law))
+    (let second (fact w prior))
+    (when (not (unit-step w CertRule.Rewrite cmd.goal 2 (* r.pairs 2))) (return false))
+    (operand w first)
+    (operand w second)
+    (emit-map w (ref r))
+    (return true))
+
+  (fn fresh ((q (ref SmtInput)) (binder u32)) bool
+    (uses (read q))
+    (bounds (stack 768) (heap 0) (steps 416137))
+
+    (when (!= (word q binder 0) ProofKind.Var) (return false))
+    (let (mut occurs) (type (array bool 512)))
+    (let n (u64 q.n))
+    (assert (<= n 512))
+    (for i 0 n
+      (let t (u32 i))
+      (let arity (u64 (word q t 4)))
+      (assert (<= arity 8))
+      (set!
+        (at occurs i)
+        (and (== (word q t 0) ProofKind.Var) (== (& t 63) (& binder 63))))
+      (for j 0 arity
+        (let id (child q t (u32 j)))
+        (when (at occurs id) (set! (at occurs i) true))))
+
+    (let lits (u64 q.nl))
+    (assert (<= lits 4096))
+    (for i 0 lits
+      (when (at occurs (>> (at q.literals i) 1)) (return false)))
+
+    (let defs (u64 q.nd))
+    (assert (<= defs 64))
+    (for i 0 defs
+      (let eq (at q.definitions i))
+      (when (or (>= eq q.n) (at occurs eq)) (return false)))
+
+    (return true))
+
+  (fn quantify ((q (ref SmtInput)) (w (ref Journal)) (cmd ProofCommand)) bool
+    (uses (read q cmd) (write w))
+    (bounds (stack 2896) (heap 0) (steps 2087550))
+
+    (let src cmd.source)
+    (let dst cmd.goal)
+    (when (not (known w src)) (return false))
+    (when (== cmd.tactic ProofTactic.ForallIntro)
+      (when
+        (or
+          (!= (opcode q dst) ProofOp.Forall)
+          (!= (right q dst) src)
+          (not (fresh q (left q dst))))
+        (return false))
+      (return (one-ref w CertRule.ForallIntro dst src)))
+    (let (mut r) (type Replacement))
+    (set! r.to cmd.argument)
+    (let (mut rule) (type u32 CertRule.ForallElim))
+    (if (== cmd.tactic ProofTactic.Instantiate)
+      (body
+        (when (!= (opcode q src) ProofOp.Forall) (return false))
+        (set! r.from (left q src))
+        (when (not (align q (ref r) (right q src) dst)) (return false)))
+      (body
+        (when (!= (opcode q dst) ProofOp.Exists) (return false))
+        (set! rule CertRule.ExistsIntro)
+        (set! r.from (left q dst))
+        (when (not (align q (ref r) (right q dst) src)) (return false))))
+    (let id (fact w src))
+    (when (not (unit-step w rule dst 1 (+ (* r.pairs 2) 1))) (return false))
+    (operand w id)
+    (operand w r.to)
+    (emit-map w (ref r))
+    (return true))
+
+  (fn equation ((q (ref SmtInput)) (w (ref Journal)) (cmd ProofCommand)) bool
+    (uses (read q cmd) (write w))
+    (bounds (stack 224) (heap 0) (steps 24020))
+
+    (let n (u64 q.nd))
+    (assert (<= n 64))
+    (let (mut seen) (type bool false))
+    (for i 0 n
+      (let id (at q.definitions i))
+      (let name (opcode q (left q id)))
+      (when
+        (and
+          (>= name 256)
+          (== (opcode q id) ProofOp.Eq)
+          (or (== id cmd.goal) (== cmd.tactic ProofTactic.Reveal))
+          (or (== name cmd.source) (== cmd.tactic ProofTactic.Unfold)))
+        (when (not (unit-step w CertRule.UnfoldDef id 0 1)) (return false))
+        (operand w (u32 i))
+        (when (== id cmd.goal) (set! seen true))))
+
+    (return seen))
+
+  (fn split ((q (ref SmtInput)) (w (ref Journal)) (cmd ProofCommand)) bool
+    (uses (read q cmd) (write w))
+    (bounds (stack 4400) (heap 0) (steps 46269502304))
+
+    (let a cmd.source)
+    (let b cmd.argument)
+    (let guard (left q b))
+    (when
+      (or
+        (!= (opcode q a) ProofOp.Imp)
+        (!= (opcode q b) ProofOp.Imp)
+        (!= (opcode q guard) ProofOp.Not)
+        (!= (left q a) (left q guard))
+        (!= (right q a) cmd.goal)
+        (!= (right q b) cmd.goal))
+      (return false))
+    (when (or (not (rup w a)) (not (rup w b))) (return false))
+    (let first (fact w a))
+    (let second (fact w b))
+    (when (not (unit-step w CertRule.CaseSplit cmd.goal 2 0)) (return false))
+    (operand w first)
+    (operand w second)
+    (return true))
+
+  (fn calculate
+    ((q (ref SmtInput)) (w (ref Journal)) (cmd ProofCommand) (links (slice u32))) bool
+    (uses (read q cmd links) (write w))
+    (bounds (stack 4344) (heap 0) (steps 273797))
+
+    (let n (u64 cmd.argument))
+    (when (> n 1024) (return false))
+    (when (or (== n 0) (> (+ n cmd.source) (len links))) (return false))
+    (let (mut prior) (type u32 (left q cmd.goal)))
+    (let (mut relation) (type u32 ProofOp.Eq))
+    (let (mut refs) (type (array u32 1024)))
+    (for i 0 n
+      (let link (at links (+ i cmd.source)))
+      (let rel (opcode q link))
+      (when
+        (or
+          (< rel ProofOp.Eq)
+          (> rel ProofOp.Lt)
+          (not (known w link))
+          (!= (left q link) prior))
+        (return false))
+      (set! (at refs i) (fact w link))
+      (when (> rel relation) (set! relation rel))
+      (set! prior (right q link)))
+
+    (when (or (!= relation (opcode q cmd.goal)) (!= prior (right q cmd.goal)))
+      (return false))
+    (when (not (unit-step w CertRule.CalcChain cmd.goal cmd.argument 0)) (return false))
+    (for i 0 n
+      (operand w (at refs i)))
+
+    (return true))
+
+  (fn nonnegative ((q (ref SmtInput)) (t u32) (n u32)) bool
+    (uses (read q))
+    (bounds (stack 176) (heap 0) (steps 280))
+
+    (let zero (left q t))
+    (return
+      (and
+        (== (opcode q t) ProofOp.Le)
+        (== (right q t) n)
+        (== (word q zero 0) ProofKind.Const)
+        (== (word q zero 1) 2)
+        (== (word q zero 2) 0)
+        (== (word q zero 5) 0))))
+
+  (fn descends ((q (ref SmtInput)) (guard u32) (m u32) (n u32)) bool
+    (uses (read q))
+    (bounds (stack 224) (heap 0) (steps 661))
+
+    (let less (right q guard))
+    (return
+      (and
+        (!= m n)
+        (== (opcode q guard) ProofOp.And)
+        (nonnegative q (left q guard) m)
+        (== (opcode q less) ProofOp.Lt)
+        (== (left q less) m)
+        (== (right q less) n))))
+
+  (fn induction ((q (ref SmtInput)) (w (ref Journal)) (cmd ProofCommand)) bool
+    (uses (read q cmd) (write w))
+    (bounds (stack 2456) (heap 0) (steps 850485))
+
+    (let law cmd.source)
+    (let dst cmd.goal)
+    (let n (left q dst))
+    (let target (right q dst))
+    (let base (left q target))
+    (let pred (right q target))
+    (let outer (right q law))
+    (let inner (right q outer))
+    (let hyp (left q inner))
+    (let m (left q hyp))
+    (let smaller (right q hyp))
+    (when
+      (not
+        (and
+          (known w law)
+          (== (opcode q law) ProofOp.Forall)
+          (== (opcode q dst) ProofOp.Forall)
+          (== (opcode q target) ProofOp.Imp)
+          (nonnegative q base n)
+          (== (left q law) n)
+          (== (opcode q outer) ProofOp.Imp)
+          (== (left q outer) base)
+          (== (opcode q inner) ProofOp.Imp)
+          (== (right q inner) pred)
+          (== (opcode q hyp) ProofOp.Forall)
+          (== (opcode q smaller) ProofOp.Imp)
+          (descends q (left q smaller) m n)))
+      (return false))
+    (let (mut r) (type Replacement))
+    (set! r.from n)
+    (set! r.to m)
+    (when (not (align q (ref r) pred (right q smaller))) (return false))
+    (let id (fact w law))
+    (when (not (unit-step w CertRule.WellFoundedInd dst 1 (* r.pairs 2)))
+      (return false))
+    (operand w id)
+    (emit-map w (ref r))
+    (return true))
+
+  (fn invoke ((q (ref SmtInput)) (w (ref Journal)) (cmd ProofCommand)) StepHint
+    (uses (read q cmd) (write w))
+    (bounds (stack 4528) (heap 0) (steps 115673960602))
+
+    (let theorem cmd.source)
+    (when
+      (or
+        (not (known w theorem))
+        (!= (opcode q theorem) ProofOp.Imp)
+        (!= (right q theorem) cmd.goal))
+      (return StepHint.Lemma))
+    (let guard (left q theorem))
+    (when (== cmd.tactic ProofTactic.Recur)
+      (let n cmd.argument)
+      (let lower (left q guard))
+      (let upper (right q guard))
+      (let m (right q lower))
+      (when (not (descends q guard m n)) (return StepHint.Decrease))
+      (let entry (find-pair q ProofOp.Le (left q lower) n))
+      (when (or (not (rup w entry)) (not (rup w lower)) (not (rup w upper)))
+        (return StepHint.Decrease)))
+    (when (not (prove-unit q w guard)) (return StepHint.Precondition))
+    (when (not (rup w cmd.goal)) (return StepHint.Lemma))
+    (return StepHint.None))
+
+  (fn execute
+    ((q (ref SmtInput)) (w (ref Journal)) (cmd ProofCommand) (links (slice u32)))
+    StepHint
+    (uses (read q cmd links) (write w))
+    (bounds (stack 4672) (heap 0) (steps 185082503989))
+
+    (let code cmd.tactic)
+    (when (!= (word q cmd.goal 1) 1) (return StepHint.Goal))
+    (cond
+      (on (== code ProofTactic.Show)
+        (body
+          (when (not (prove-unit q w cmd.goal)) (return StepHint.Unknown))))
+      (on (or (== code ProofTactic.Unfold) (== code ProofTactic.Reveal))
+        (body
+          (when (not (equation q w cmd)) (return StepHint.Opaque))))
+      (on (or (== code ProofTactic.Rw) (== code ProofTactic.RwRev))
+        (body
+          (when (not (rewrite q w cmd)) (return StepHint.Rewrite))))
+      (on (== code ProofTactic.Cases)
+        (body
+          (when (not (split q w cmd)) (return StepHint.Branch))))
+      (on (== code ProofTactic.Calc)
+        (body
+          (when (not (calculate q w cmd links)) (return StepHint.Link))))
+      (on (or (== code ProofTactic.By) (== code ProofTactic.Recur))
+        (body
+          (return (invoke q w cmd))))
+      (on (== code ProofTactic.Induct)
+        (body
+          (when (not (induction q w cmd)) (return StepHint.Induction))))
+      (on
+        (or
+          (== code ProofTactic.ForallIntro)
+          (== code ProofTactic.Instantiate)
+          (== code ProofTactic.Witness))
+        (body
+          (when (not (quantify q w cmd)) (return StepHint.Quantifier))))
+      (body
+        (return StepHint.Command)))
+    (return StepHint.None))
+
+  (fn encode ((q (ref SmtInput)) (w (ref Journal)) (out (mut-slice u32))) u32
+    (uses (read q w) (write out))
+    (bounds (stack 192) (heap 0) (steps 1253574))
+
+    (let terms (* q.n 6))
+    (let records (* w.count 6))
+    (let base (+ 16 terms q.nc))
+    (let lit (+ base records))
+    (let args (+ lit w.nl))
+    (let size (+ args w.na))
+    (when (> size (len out)) (return 0))
+    (set! (at out 0) 0x32435042)
+    (set! (at out 1) 2)
+    (set! (at out 2) q.n)
+    (set! (at out 3) q.nc)
+    (set! (at out 4) w.count)
+    (set! (at out 5) w.nl)
+    (set! (at out 6) w.na)
+    (set! (at out 7) q.goal)
+    (copy out 8 q.digest 8)
+    (copy out 16 q.terms terms)
+    (copy out (+ 16 terms) q.children q.nc)
+    (copy out base w.records records)
+    (copy out lit w.lits w.nl)
+    (copy out args w.args w.na)
+    (return (u32 size)))
+
+  (fn advance
+    ((q (ref SmtInput))
+      (w (ref Journal))
+      (script (slice ProofCommand))
+      (links (slice u32))
+      (start u64)) StepReport
+    (uses (read q script links) (write w))
+    (bounds (stack 4968) (heap 0) (steps 11845280258464))
+
+    (let n (len script))
+    (assert (<= n 64))
+    (for i start n
+      (invariant (<= i n))
+      (let cmd (at script i))
+      (let code (execute q w cmd links))
+      (when w.full (return (StepReport false StepHint.Capacity (u32 i) 0 w.leaf)))
+      (when (!= code StepHint.None) (return (StepReport false code (u32 i) 0 w.leaf))))
+
+    (let goal (>> q.goal 1))
+    (when (or (!= (at script (- n 1) goal) goal) (not (known w goal)))
+      (return (StepReport false StepHint.Goal (u32 n) 0 SmtHint.None)))
+    (when (!= (at w.units goal) w.count)
+      (when (not (one-ref w CertRule.Rup goal goal))
+        (return (StepReport false StepHint.Capacity (u32 n) 0 SmtHint.None))))
+    (return (StepReport true StepHint.None (u32 n) 0 SmtHint.None)))
+
+  (fn verify-script
+    ((q (ref SmtInput))
+      (w (ref Journal))
+      (script (slice ProofCommand))
+      (links (slice u32))
+      (fuel (ref SmtFuel))) StepReport
+    (uses (read q script links fuel) (write w))
+    (bounds (stack 621992) (heap 0) (steps 449858953582358714))
+
+    (let n (len script))
+    (when (> n 64) (return (StepReport false StepHint.Capacity 0 0 SmtHint.None)))
+    (when (or (== n 0) (not (valid q)) (not (assumptions q w)))
+      (return (StepReport false StepHint.Context 0 0 SmtHint.None)))
+    (let (mut start) (type u64 0))
+    (for request 0 5
+      (invariant (<= request 5) (< start n))
+      (let next (advance q w script links start))
+      (when (and (!= next.hint StepHint.Precondition) (!= next.hint StepHint.Unknown))
+        (return next))
+      (when (== request 4)
+        (return (StepReport false StepHint.LeafLimit next.at-step 0 SmtHint.None)))
+      (set! start next.at-step)
+      (let cmd (at script start))
+      (let (mut goal) (type u32 cmd.goal))
+      (when (== next.hint StepHint.Precondition) (set! goal (left q cmd.source)))
+      (when (not (leaf q w fuel goal))
+        (when w.full
+          (return (StepReport false StepHint.Capacity next.at-step 0 w.leaf)))
+        (return (StepReport false next.hint next.at-step 0 w.leaf))))
+
+    (return (StepReport false StepHint.LeafLimit (u32 start) 0 SmtHint.None)))
+
+  (fn prove-steps
+    ((q (ref SmtInput))
+      (script (slice ProofCommand))
+      (links (slice u32))
+      (fuel (ref SmtFuel))
+      (out (mut-slice u32))) StepReport
+    (uses (read q script links fuel) (write out))
+    (bounds (stack 751616) (heap 0) (steps 449866927630275582))
+    (spec
+      (requires
+        (disjoint q out)
+        (disjoint script out)
+        (disjoint links out)
+        (disjoint fuel out))
+      (ensures
+        (<= result.words (len out))
+        (implies result.ok (and (> result.words 0) (== result.hint StepHint.None)))
+        (implies (not result.ok) (== result.words 0))))
+
+    (let (mut records) (type (array u32 12288)))
+    (let (mut lits) (type (array u32 8192)))
+    (let (mut args) (type (array u32 8192)))
+    (let (mut w) (type Journal))
+    (set! w.records records)
+    (set! w.lits lits)
+    (set! w.args args)
+    (let checked (verify-script q (ref w) script links fuel))
+    (when (not checked.ok) (return checked))
+    (let n (encode q (ref w) out))
+    (when (== n 0)
+      (return (StepReport false StepHint.Capacity checked.at-step 0 SmtHint.None)))
+    (let vc (smt-context q))
+    (let (mut scratch) (type (array u64 1536)))
+    (when (not (check-proof (ref vc) (window out 0 n) scratch))
+      (return (StepReport false StepHint.Replay checked.at-step 0 SmtHint.None)))
+    (return (StepReport true StepHint.None checked.at-step n SmtHint.None))))
