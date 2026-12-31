@@ -1,0 +1,172 @@
+(module GhostErasure
+  (export main)
+  (import NativeTest Process Sha256)
+
+  (const Header (slice u8) "(module M (export main) (import)")
+
+  (const Program
+    (slice u8)
+    "(contract id (params (n u64)) (returns u64) (uses) (ensures (== result n))) (fn id (n) n) (contract main (params) (returns u64) (uses)) (fn main () (id 7))")
+
+  (const Tree (slice u8) "(ghost-enum List (Nil) (Cons u64 List))")
+
+  (const Identity (slice u8) "(spec-fn mirror (params (x u64)) (returns u64) x)")
+
+  (const Lemma
+    (slice u8)
+    "(ghost-fn idem (params (x u64)) (ensures (== (mirror x) x)) (unfold mirror x) (show (== (mirror x) x)))")
+
+  (const Tactics (slice u8) "(proof id (by idem n) (show (== result n)))")
+
+  (fn equal-images ((s (ref Launch)) (base (slice u8)) (built (slice u8))) unit
+    (uses linux (read s base built))
+    (bounds (stack 65536) (heap 67108864) (steps 72057594037927936))
+
+    (let expected (load (path s base)))
+    (let actual (load (path s built)))
+    (need (and (> (len expected) 0) (same expected actual)) "runtime bytes differ")
+    (need (<= (len actual) 65536) "unexpected image size")
+    (let (mut left) (type (array u8 32)))
+    (let (mut right) (type (array u8 32)))
+    (digest expected left)
+    (digest actual right)
+    (need (same left right) "image digests differ"))
+
+  (fn compile ((s (ref Launch)) (cc (slice u8)) (src (slice u8)) (dest (slice u8))) unit
+    (uses linux (write s) (read cc src dest))
+    (bounds (stack 131072) (heap 8388608) (steps 576460752303423488))
+
+    (save (path s "@/source.blade") src)
+    (execute s (args cc "check @/source.blade") 0)
+    (execute s (args cc (args "build --nonfunc @/source.blade -o" dest)) 0)
+    (execute s (args cc (args "verify" dest)) 0)
+    (execute s dest 7)
+    (execute s (args cc (args "build --emit=obj @/source.blade -o" (join dest ".o"))) 0)
+    (execute s (args cc "cost @/source.blade") 0))
+
+  (fn compare ((s (ref Launch)) (cc (slice u8)) (src (slice u8)) (costs (slice u8)))
+    unit
+    (uses linux (write s) (read cc src costs))
+    (bounds (stack 262144) (heap 150994944) (steps 864691128455135232))
+
+    (compile s cc src "@/ghost")
+    (when (!= (len costs) 0)
+      (require s (same costs s.output) "changed stack, heap or steps"))
+    (equal-images s "@/base" "@/ghost")
+    (equal-images s "@/base.o" "@/ghost.o"))
+
+  (fn images ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 524288) (heap 2147483648) (steps 14411518807585587200))
+
+    (let code (args Header Program))
+    (compile s cc (join code ")") "@/base")
+    (let costs (join s.output ""))
+    (need (and (has costs "(cost M.id ") (has costs "(cost M.main ")) "runtime costs")
+    (let all (args (args Tree Identity) (args Lemma Tactics)))
+    (compare s cc (join (args code Tree) ")") costs)
+    (compare s cc (join (args code Identity) ")") costs)
+    (compare s cc (join (args code (args Identity Lemma)) ")") costs)
+    (compare s cc (args code "(proof id (show (== result n))))") costs)
+    (compare s cc (args code "(proof id (assert (== result n))))") costs)
+    (compare s cc (args code "(proof id (decreases n) (show true)))") costs)
+    (compare s cc
+      (args code
+        "(proof id (cases (== n 0) (then (show (== result 0))) (else (show (== result n))))))")
+      costs)
+    (compare s cc (join (args code all) ")") costs)
+    (compare s cc (join (args (args Header all) Program) ")") "")
+    (compare s cc
+      (join
+        (args "(module M (export main List mirror idem) (import)" (args all Program))
+        ")") "")
+    (compare s cc
+      (args
+        "(module M (export main (contract Base)) (import) (contract Base (params (n u64)) (returns u64) (uses))"
+        (join Program ")")) ""))
+
+  (fn rejected ((s (ref Launch)) (cc (slice u8)) (src (slice u8)) (reason (slice u8)))
+    unit
+    (uses linux (write s) (read cc src reason))
+    (bounds (stack 131072) (heap 8388608) (steps 288230376151711744))
+
+    (save (path s "@/source.blade") src)
+    (execute s (args cc "build --nonfunc @/source.blade -o @/bad") 4)
+    (require s (has s.errors reason) reason))
+
+  (fn controls ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 524288) (heap 268435456) (steps 4611686018427387904))
+
+    (let code (args Header Program))
+    (rejected s cc (args code "(proof id (show 7)))") "ghost expression type mismatch")
+    (rejected s cc
+      (args code "(proof id (assert 7)))") "ghost expression type mismatch")
+    (rejected s cc (args code "(proof id (assert (== (argc) 0))))") "pure operation")
+    (rejected s cc (args code "(proof id (reveal id)))") "invalid ghost term")
+    (rejected s cc
+      (args code "(spec-fn impure (params) (returns u64) (argc)))") "pure operation")
+    (rejected s cc
+      (args code "(spec-fn loop (params (n Int)) (returns Int) (loop n)))")
+      "invalid ghost term")
+    (rejected s cc
+      (args code "(contract bad (params (x Int)) (returns u64)) (fn bad (x) 0))")
+      "runtime code")
+    (rejected s cc
+      (args code
+        "(contract bad (params) (returns bool)) (fn bad () (forall ((x u64)) true)))")
+      "runtime code")
+    (rejected s cc
+      (args code
+        "(contract io (params) (returns u64) (uses linux)) (fn io () (argc)) (contract bad (params) (returns u64) (ensures (== result (io)))) (fn bad () 7))")
+      "pure operation")
+    (rejected s cc
+      (args code "(contract bad (params) (returns u64) (ensures 7)) (fn bad () 7))")
+      "type mismatch")
+    (rejected s cc
+      (args code
+        "(contract bad (params) (returns u64) (ensures (== result (write 2 \"x\")))) (fn bad () 7))")
+      "pure operation")
+    (rejected s cc
+      (args code
+        "(contract bad (params) (returns u64) (ensures (== result (mid)))) (fn bad () 7) (contract mid (params) (returns u64)) (fn mid () (host)) (contract host (params) (returns u64)) (fn host () (argc)))")
+      "pure operation")
+    (let order
+      "(module Order (export (contract Relation)) (import) (contract Relation (generic U) (params (a U) (b U)) (returns bool) (uses) (ensures (forall ((x U))")
+    (rejected s cc (args order "(not (self x))))))") "invalid ghost term")
+    (save (path s "@/source.blade") (args order "(not (self x x))))))"))
+    (execute s (args cc "check @/source.blade") 0)
+    (let trust
+      "(module M (export main) (import) (axiom ax (trusted)) (contract main (params) (returns u64)")
+    (let body "(fn main () 7) (proof main (by trust ax) (show true)))")
+    (rejected s cc (args (args trust "(uses))") body) "missing trust dependency")
+    (rejected s cc
+      (args trust "(uses)) (fn main () 7) (proof main (show true) (by trust ax)))")
+      "missing trust dependency")
+    (compile s cc (args (args trust "(uses (trust ax)))") body) "@/trusted"))
+
+  (fn migration ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 262144) (heap 33554432) (steps 1729382256910270464))
+
+    (compile s cc
+      "(module M (export main) (import) (contract main (params) (returns u64) (uses) (ensures (legacy-predicate result))) (fn main () (let result (u64 7)) result))"
+      "@/predicate")
+    (compile s cc
+      "(module M (export main) (import) (enum Value u8 (Int 1 u64)) (contract main (params) (returns u64) (uses)) (fn main () (let v (Int 7)) (payload v Int)))"
+      "@/variant"))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 1048576) (heap 8589934592) (steps 18446744073709551615))
+
+    (need (== (argc) 2) "pass a fresh workspace path")
+    (let (mut session) (type Launch))
+    (start (ref session) (argv 1))
+    (images (ref session) dev)
+    (images (ref session) release)
+    (controls (ref session) dev)
+    (controls (ref session) release)
+    (migration (ref session) dev)
+    (migration (ref session) release)
+    (return 0)))
