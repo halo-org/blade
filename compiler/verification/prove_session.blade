@@ -1,0 +1,480 @@
+(module ProveSession
+  (export ProveSession ProofSlot session-key session-open session-hit session-store
+    session-batch session-close)
+  (import ProofKernel ProofCache ParallelProve Cache)
+
+  (axiom replace-table
+    (nr 264)
+    (args from-folder temporary to-folder destination)
+    (pre (c_string temporary) (c_string destination) (== from-folder to-folder))
+    (post
+      (or
+        (negative_errno rax 1 4095)
+        (and (== rax 0) (atomic_rename temporary destination)))))
+
+  (axiom discard-table
+    (nr 263)
+    (args folder temporary flags)
+    (pre (c_string temporary) (== flags 0))
+    (post (or (negative_errno rax 1 4095) (and (== rax 0) (unlinked temporary)))))
+
+  (struct ProofSlot (open-record)
+    (key (array u8 32))
+    (offset u64)
+    (size u64))
+
+  (struct ProveSession (open-record)
+    (file (mut-slice u8))
+    (store (mut-slice u32))
+    (index (mut-slice ProofSlot))
+    (name (array u8 79))
+    (folder i64)
+    (opened bool)
+    (writable bool)
+    (dirty bool)
+    (loaded u64)
+    (count u64)
+    (used u64)
+    (hits u64)
+    (misses u64))
+
+  (const CurrentDirectory u64 4294967196)
+
+  (const ReadNoFollow u64 0xa0800)
+
+  (const DirectoryNoFollow u64 0xb0800)
+
+  (const CreateExclusiveNoFollow u64 0xa08c1)
+
+  (struct Bytes
+    (data (slice u8)))
+
+  (fn address ((span (slice u8))) u64
+    (uses (read span))
+    (bounds (stack 64) (heap 0) (steps 19))
+
+    (let (mut box) (type (array Bytes 1)))
+    (set! (at box 0 data) span)
+    (return (at (view-as u64 box) 0)))
+
+  (fn overlaps ((a (slice u8)) (b (slice u8))) bool
+    (uses (read a b))
+    (bounds (stack 104) (heap 0) (steps 79))
+
+    (when (or (== (len a) 0) (== (len b) 0)) (return false))
+    (let left (address a))
+    (let right (address b))
+    (when (<= left right) (return (< (- right left) (len a))))
+    (return (< (- left right) (len b))))
+
+  (fn session-key
+    ((q (ref ProofInputs))
+      (vc (ref ProofContext))
+      (buf (mut-slice u8))
+      (out (mut-slice u8))) bool
+    (uses (read q vc) (write buf out))
+    (bounds (stack 2120) (heap 0) (steps 146292061680561))
+    (spec
+      (ensures
+        (implies result
+          (and (== (len out) 32) (== (len vc.digest) 8) (== (len q.context) 32)))))
+
+    (when (or (!= (len vc.digest) 8) (!= (len q.context) 32)) (return false))
+    (let (mut digest) (type (array u8 32)))
+    (when (not (context-digest vc buf digest)) (return false))
+    (when
+      (or
+        (not (same-bytes digest q.context))
+        (not (same-bytes digest (view-as u8 vc.digest))))
+      (return false))
+    (let (mut key) (type (array u8 176)))
+    (return (function-proof-key q buf key out)))
+
+  (fn module-name ((identity (slice u8)) (name (mut-slice u8))) bool
+    (uses (read identity) (write name))
+    (bounds (stack 1440) (heap 0) (steps 13266612692))
+
+    (when (or (== (len identity) 0) (> (len identity) 16777216)) (return false))
+    (let (mut hash) (type (array u8 32)))
+    (let (mut hex) (type (array u8 69)))
+    (sha256 identity hash)
+    (when (not (proof-file-name hash hex)) (return false))
+    (let prefix "proof2.")
+    (let suffix ".bproof")
+    (for i 0 7
+      (set! (at name i) (at prefix i))
+      (set! (at name (+ 71 i)) (at suffix i)))
+
+    (for i 0 64
+      (set! (at name (+ 7 i)) (at hex i)))
+
+    (set! (at name 78) 0)
+    (return true))
+
+  (fn open-folder ((directory (slice u8))) i64
+    (uses linux (read directory))
+    (bounds (stack 4168) (heap 0) (steps 86024))
+
+    (let n (len directory))
+    (when (> n 4095) (return (i64 0xffffffffffffffff)))
+    (let (mut path) (type (array u8 4096)))
+    (for i 0 n
+      (when (== (at directory i) 0) (return (i64 0xffffffffffffffff)))
+      (set! (at path i) (at directory i)))
+
+    (return (openat CurrentDirectory path DirectoryNoFollow 0)))
+
+  (fn read-table ((fd i64) (buf (mut-slice u8))) u64
+    (uses linux (write buf))
+    (bounds (stack 112) (heap 0) (steps 973080472))
+
+    (let (mut limit) (type u64 (len buf)))
+    (when (> limit 16777248) (set! limit 16777248))
+    (let (mut used) (type u64 0))
+    (let (mut last) (type (array u8 1)))
+    (for turn 0 16777249
+      (when (== used limit)
+        (when (== (read fd last) 0) (return used))
+        (return 0))
+      (let n (read fd (window buf used (- limit used))))
+      (when (or (< n 0) (> (u64 n) (- limit used))) (return 0))
+      (when (== n 0) (return used))
+      (set! used (+ used (u64 n))))
+
+    (return 0))
+
+  (fn read-word ((src (slice u8)) (pos u64)) u64
+    (uses (read src))
+    (bounds (stack 72) (heap 0) (steps 11))
+
+    (return (u64 (at (view-as u32 (window src pos 4)) 0))))
+
+  (fn less-key ((a (slice u8)) (b (slice u8))) bool
+    (uses (read a b))
+    (bounds (stack 40) (heap 0) (steps 712))
+
+    (for i 0 32
+      (when (!= (at a i) (at b i)) (return (< (at a i) (at b i)))))
+
+    (return false))
+
+  (fn table-size ((src (slice u8))) u64
+    (uses (read src))
+    (bounds (stack 1488) (heap 0) (steps 13387950953))
+
+    (when
+      (or
+        (< (len src) 44)
+        (> (len src) 16777248)
+        (!= (% (len src) 4) 0)
+        (not (same-bytes (window src 0 4) "BPT2"))
+        (!= (read-word src 4) 2))
+      (return 0))
+    (let n (u64 (read-word src 8)))
+    (when (> n 4096) (return 0))
+    (let stop (- (len src) 32))
+    (let base (+ 12 (* 36 n)))
+    (when (> base stop) (return 0))
+    (let (mut hash) (type (array u8 32)))
+    (sha256 (window src 0 stop) hash)
+    (when (not (same-bytes hash (window src stop 32))) (return 0))
+    (let total (/ (- stop base) 4))
+    (let (mut start) (type u64 0))
+    (for i 0 n
+      (let pos (+ 12 (* 36 i)))
+      (when
+        (and (> i 0) (not (less-key (window src (- pos 36) 32) (window src pos 32))))
+        (return 0))
+      (let end (read-word src (+ pos 32)))
+      (when (or (< end (+ start 16)) (> end total)) (return 0))
+      (let p (+ base (* 4 start)))
+      (let terms (read-word src (+ p 8)))
+      (let children (read-word src (+ p 12)))
+      (let steps (read-word src (+ p 16)))
+      (let literals (read-word src (+ p 20)))
+      (let premises (read-word src (+ p 24)))
+      (when
+        (or
+          (!= (read-word src p) 0x32435042)
+          (!= (read-word src (+ p 4)) 2)
+          (> terms 65536)
+          (> children (* 8 terms))
+          (== steps 0)
+          (> steps 65536)
+          (!= (- end start) (+ 16 (* 6 terms) children (* 6 steps) literals premises)))
+        (return 0))
+      (set! start end))
+
+    (when (!= start total) (return 0))
+    (return n))
+
+  (fn session-open
+    ((s (ref ProveSession)) (directory (slice u8)) (module-id (slice u8))) bool
+    (uses linux (write s) (read directory module-id))
+    (bounds (stack 4312) (heap 0) (steps 27627730495))
+    (spec
+      (ensures
+        (implies result (and s.opened (<= s.loaded 4096) (> (len directory) 0)))))
+
+    (when s.opened (return false))
+    (set! s.loaded 0)
+    (set! s.used 0)
+    (set! s.count 0)
+    (set! s.hits 0)
+    (set! s.misses 0)
+    (set! s.dirty false)
+    (set! s.writable false)
+    (when (or (== (len directory) 0) (not (module-name module-id s.name)))
+      (return false))
+    (let words (view-as u8 s.store))
+    (let slots (view-as u8 s.index))
+    (when (or (overlaps s.file words) (overlaps s.file slots) (overlaps slots words))
+      (return false))
+    (let folder (open-folder directory))
+    (when (< folder 0) (return false))
+    (set! s.folder folder)
+    (set! s.opened true)
+    (set! s.writable true)
+    (let fd (openat folder s.name ReadNoFollow 0))
+    (when (>= fd 0)
+      (let size (read-table fd s.file))
+      (when (== (close fd) 0) (set! s.loaded (table-size (window s.file 0 size)))))
+    (return true))
+
+  (fn lower-bound ((rows (slice u8)) (width u64) (n u64) (key (slice u8))) u64
+    (uses (read rows key))
+    (bounds (stack 144) (heap 0) (steps 9805))
+
+    (let (mut lo) (type u64 0))
+    (let (mut hi) (type u64 n))
+    (for turn 0 13
+      (when (>= lo hi) (return lo))
+      (let mid (/ (+ lo hi) 2))
+      (let candidate (window rows (* width mid) 32))
+      (if (less-key candidate key)
+        (body
+          (set! lo (+ mid 1)))
+        (body
+          (set! hi mid))))
+
+    (return lo))
+
+  (fn copy-words ((dst (mut-slice u32)) (src (slice u32))) unit
+    (uses (write dst) (read src))
+    (bounds (stack 56) (heap 0) (steps 46137358))
+
+    (let n (len src))
+    (assert (<= n 4194304))
+    (for i 0 n
+      (set! (at dst i) (at src i))))
+
+  (fn remember ((s (ref ProveSession)) (key (slice u8)) (words (slice u32))) unit
+    (uses (write s) (read key words))
+    (bounds (stack 336) (heap 0) (steps 46230434))
+
+    (when (not s.writable) (return unit))
+    (let n (u64 s.count))
+    (assert (<= n 4096))
+    (when (!= (len key) 32)
+      (set! s.writable false)
+      (return unit))
+    (let slots (view-as u8 s.index))
+    (when (== (len s.index) 0)
+      (set! s.writable false)
+      (return unit))
+    (let width (/ (len slots) (len s.index)))
+    (let pos (lower-bound slots width n key))
+    (when (and (< pos n) (not (less-key key (at s.index pos key)))) (return unit))
+    (let size (len words))
+    (when
+      (or
+        (>= n (len s.index))
+        (>= n 4096)
+        (> size 4194304)
+        (> (+ s.used size) 4194304)
+        (> (+ s.used size) (len s.store)))
+      (set! s.writable false)
+      (return unit))
+    (let shifted (u64 (- n pos)))
+    (assert (<= shifted 4096))
+    (for j 0 shifted
+      (let i (- (- n 1) j))
+      (set! (at s.index (+ i 1)) (at s.index i)))
+
+    (for j 0 32
+      (set! (at (at s.index pos key) j) (at key j)))
+
+    (set! (at s.index pos offset) s.used)
+    (set! (at s.index pos size) size)
+    (copy-words (window s.store s.used size) words)
+    (set! s.used (+ s.used size))
+    (set! s.count (+ n 1)))
+
+  (fn session-hit
+    ((s (ref ProveSession))
+      (key (slice u8))
+      (vc (ref ProofContext))
+      (scratch (mut-slice u64))) bool
+    (uses (write s scratch) (read key vc))
+    (bounds (stack 5696) (heap 0) (steps 7974092904240))
+    (spec
+      (ensures
+        (implies result (and (== (len key) 32) (== (len vc.digest) 8) (> s.loaded 0)))))
+
+    (set! s.misses (+ s.misses 1))
+    (when (or (not s.opened) (== s.loaded 0) (!= (len key) 32)) (return false))
+    (let rows (window s.file 12 (* 36 s.loaded)))
+    (let i (lower-bound rows 36 s.loaded key))
+    (when (or (>= i s.loaded) (less-key key (window rows (* i 36) 32))) (return false))
+    (let pos (+ 44 (* 36 i)))
+    (let (mut start) (type u64 0))
+    (when (> i 0) (set! start (read-word s.file (- pos 36))))
+    (let end (read-word s.file pos))
+    (let base (+ 12 (* 36 s.loaded)))
+    (when (or (<= end start) (> (+ base (* end 4) 32) (len s.file))) (return false))
+    (let cert (view-as u32 (window s.file (+ base (* 4 start)) (* 4 (- end start)))))
+    (when (not (check-proof vc cert scratch)) (return false))
+    (remember s key cert)
+    (set! s.hits (+ s.hits 1))
+    (set! s.misses (- s.misses 1))
+    (return true))
+
+  (fn session-store
+    ((s (ref ProveSession))
+      (key (slice u8))
+      (vc (ref ProofContext))
+      (words (slice u32))
+      (scratch (mut-slice u64))) bool
+    (uses (write s scratch) (read key vc words))
+    (bounds (stack 5560) (heap 0) (steps 7974092893574))
+    (spec
+      (ensures (implies result (and (>= (len words) 16) (== (len vc.digest) 8)))))
+
+    (when (not (check-proof vc words scratch)) (return false))
+    (remember s key words)
+    (set! s.dirty true)
+    (return true))
+
+  (fn session-batch
+    ((s (ref ProveSession))
+      (keys (slice u8))
+      (jobs (slice ProofJob))
+      (pool (slice u32))
+      (workers u64)
+      (stacks (mut-slice ProofStack))
+      (scratch (mut-slice u64))
+      (stride u64)
+      (results (mut-slice ProofResult))) ProofBatch
+    (uses linux (write s stacks scratch results) (read keys jobs pool))
+    (bounds (stack 6816) (heap 0) (steps 555249006636857821))
+    (spec
+      (ensures
+        (<= result.processed (len jobs))
+        (implies (<= (len jobs) 2) (== result.spawned 0))))
+
+    (let batch (parallel-prove jobs pool workers stacks scratch stride results))
+    (let n (len jobs))
+    (when (> n 4096) (return batch))
+    (when (or (not s.writable) (!= batch.processed n)) (return batch))
+    (when (!= (len keys) (* 32 n))
+      (set! s.writable false)
+      (return batch))
+    (for i 0 n
+      (let r (at results i))
+      (when (== r.status ProofStatus.Proved)
+        (remember s (window keys (* i 32) 32) (window pool r.cert-offset r.cert-len))
+        (set! s.dirty true)))
+
+    (return batch))
+
+  (fn pack ((s (ref ProveSession))) u64
+    (uses (write s))
+    (bounds (stack 1816) (heap 0) (steps 56277648969058))
+
+    (let n (u64 s.count))
+    (when (> n 4096) (return 0))
+    (let headers (* n 36))
+    (let size (+ 44 headers (* 4 s.used)))
+    (when
+      (or (== n 0) (> size 16777248) (> size (len s.file)) (> (/ size 4) (len s.store)))
+      (return 0))
+    (let keys (window s.file 0 (* 32 n)))
+    (let ends (view-as u32 (window s.file (* n 32) (* n 4))))
+    (let pool (view-as u32 (window s.file headers (* 4 s.used))))
+    (let (mut next) (type u64 0))
+    (for i 0 n
+      (let slot (ref (at s.index i)))
+      (for j 0 32
+        (set! (at keys (+ (* 32 i) j)) (at slot.key j)))
+
+      (copy-words (window pool next slot.size) (window s.store slot.offset slot.size))
+      (set! next (+ next slot.size))
+      (set! (at ends i) (u32 next)))
+
+    (return (encode-table keys ends pool (view-as u8 s.store))))
+
+  (fn write-table ((fd i64) (src (slice u8))) bool
+    (uses linux (read src))
+    (bounds (stack 104) (heap 0) (steps 704644439))
+
+    (let (mut used) (type u64 0))
+    (let size (len src))
+    (when (> size 16777248) (return false))
+    (for turn 0 size
+      (let n (write fd (window src used (- size used))))
+      (when (or (<= n 0) (> (u64 n) (- size used))) (return false))
+      (set! used (+ used (u64 n)))
+      (when (== used size) (return true)))
+
+    (return false))
+
+  (fn publish ((s (ref ProveSession)) (size u64)) bool
+    (uses linux (syscall replace-table) (syscall discard-table) (read s))
+    (bounds (stack 384) (heap 0) (steps 11274317932))
+
+    (let (mut tmp) (type (array u8 96)))
+    (for i 0 78
+      (set! (at tmp i) (at s.name i)))
+
+    (set! (at tmp 78) 46)
+    (let (mut ts) (type (array u64 2)))
+    (when (!= (clock_gettime 1 ts) 0) (return false))
+    (let tick (+ (* (at ts 0) 1000000000) (at ts 1)))
+    (let hex "0123456789abcdef")
+    (for turn 0 16
+      (let nonce (+ tick turn))
+      (for j 0 16
+        (set! (at tmp (+ j 79)) (at hex (& (>> nonce (* 4 j)) 15))))
+
+      (let fd (openat s.folder tmp CreateExclusiveNoFollow 384))
+      (when (>= fd 0)
+        (let ok (write-table fd (window (view-as u8 s.store) 0 size)))
+        (let closed (close fd))
+        (when
+          (and ok
+            (== closed 0)
+            (== (syscall4 264 s.folder (ptr tmp) s.folder (ptr s.name)) 0))
+          (return true))
+        (let _ (syscall3 263 s.folder (ptr tmp) 0))
+        (return false)))
+
+    (return false))
+
+  (fn session-close ((s (ref ProveSession)) (commit bool)) bool
+    (uses linux (write s))
+    (bounds (stack 1864) (heap 0) (steps 56288923287044))
+    (spec
+      (ensures (not s.opened) (implies (and result commit s.dirty) (> s.count 0))))
+
+    (when (not s.opened) (return false))
+    (let (mut ok) true)
+    (when (and commit s.dirty)
+      (set! ok false)
+      (when s.writable
+        (let size (pack s))
+        (when (> size 0) (set! ok (publish s size)))))
+    (set! s.opened false)
+    (set! s.loaded 0)
+    (set! s.writable false)
+    (let closed (close s.folder))
+    (return (and ok (== closed 0)))))

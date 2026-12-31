@@ -1,0 +1,354 @@
+(module ProveSessionTest
+  (export main)
+  (import ProveSession Cache ProofKernel ProofCache ParallelProve)
+
+  (axiom make-dir (nr 83) (args path mode))
+
+  (axiom unlink-path (nr 263) (args folder path flags))
+
+  (struct Fixture
+    (s ProveSession)
+    (file (array u8 10240))
+    (store (array u32 2560))
+    (index (array ProofSlot 64))
+    (terms (array u32 6))
+    (assumptions (array u32 2))
+    (literals (array u32 1))
+    (digest (array u32 8))
+    (vc ProofContext)
+    (pool (array u32 60))
+    (jobs (array ProofJob 64))
+    (keys (array u8 2048))
+    (revised (array u8 32))
+    (stale (array u8 32))
+    (stacks (mut-slice ProofStack))
+    (scratch (array u64 24))
+    (serial (array ProofResult 64))
+    (results (array ProofResult 64)))
+
+  (fn create-directory ((path (mut-slice u8))) bool
+    (uses linux (syscall make-dir) (write path))
+    (bounds (stack 136) (heap 0) (steps 563))
+
+    (let prefix "/tmp/blade-session-")
+    (let (mut ts) (type (array u64 2)))
+    (when (!= (clock_gettime 1 ts) 0) (return false))
+    (let tick (+ (* (at ts 0) 1000000000) (at ts 1)))
+    (let hex "0123456789abcdef")
+    (for i 0 19
+      (set! (at path i) (at prefix i)))
+
+    (for i 0 16
+      (set! (at path (+ 19 i)) (at hex (& (>> tick (* 4 i)) 15))))
+
+    (return (== (syscall2 83 (ptr path) 448) 0)))
+
+  (fn setup ((f (ref Fixture))) bool
+    (uses (write f))
+    (bounds (stack 4392) (heap 0) (steps 10094224326827823))
+
+    (set! f.s.file f.file)
+    (set! f.s.store f.store)
+    (set! f.s.index f.index)
+    (set! (at f.terms 0) 1)
+    (set! (at f.terms 1) 1)
+    (set! (at f.assumptions 1) 1)
+    (let empty (window f.terms 0 0))
+    (let (mut buf) (type (array u8 512)))
+    (set! f.vc (ProofContext f.terms empty f.assumptions f.literals empty 0 f.digest))
+    (let context (view-as u8 f.digest))
+    (when (not (context-digest (ref f.vc) buf context)) (return false))
+    (set! (at f.pool 0) 0x32435042)
+    (set! (at f.pool 1) 2)
+    (set! (at f.pool 2) 1)
+    (set! (at f.pool 4) 1)
+    (set! (at f.pool 5) 1)
+    (set! (at f.pool 6) 1)
+    (for i 0 8
+      (set! (at f.pool (+ i 8)) (at f.digest i)))
+
+    (for i 0 6
+      (set! (at f.pool (+ i 16)) (at f.terms i)))
+
+    (set! (at f.pool 22) 1)
+    (set! (at f.pool 24) 1)
+    (set! (at f.pool 27) 1)
+    (for i 0 30
+      (set! (at f.pool (+ i 30)) (at f.pool i)))
+
+    (set! (at f.pool 59) 1)
+    (let (mut policy) (type (array u8 32)))
+    (let (mut api) (type (array u8 32)))
+    (let (mut caller-api) (type (array u8 32)))
+    (let (mut types) (type (array u8 4)))
+    (let (mut deps) (type (array ProofDependency 1)))
+    (when (not (policy-digest "x86_64" "Core" "checked" types buf policy))
+      (return false))
+    (when (not (contract-digest "M.f" "x>=0" types buf api)) (return false))
+    (when (not (contract-digest "M.g" "x>=0" types buf caller-api)) (return false))
+    (let (mut callee) (ProofInputs 0 policy api "x" "" (window deps 0 0) context))
+    (let (mut caller) (ProofInputs 1 policy caller-api "f(x)" "" deps context))
+    (set! (at deps 0) (ProofDependency "M.f" "contract" api))
+    (when (not (session-key (ref callee) (ref f.vc) buf (window f.keys 0 32)))
+      (return false))
+    (for i 0 64
+      (set! (at f.jobs i) (ProofJob f.vc 0 30 1000))
+      (when (> i 0)
+        (set! caller.ordinal (u32 i))
+        (when
+          (not (session-key (ref caller) (ref f.vc) buf (window f.keys (* i 32) 32)))
+          (return false))))
+
+    (set! callee.body-tree "x+0")
+    (when (not (session-key (ref callee) (ref f.vc) buf f.revised)) (return false))
+    (when (same-bytes (window f.keys 0 32) f.revised) (return false))
+    (set! caller.ordinal 1)
+    (when (not (session-key (ref caller) (ref f.vc) buf f.stale)) (return false))
+    (when (not (same-bytes (window f.keys 32 32) f.stale)) (return false))
+    (when (not (contract-digest "M.f" "x>0" types buf api)) (return false))
+    (when (not (session-key (ref caller) (ref f.vc) buf f.stale)) (return false))
+    (when (same-bytes (window f.keys 32 32) f.stale) (return false))
+    (set! caller.context policy)
+    (when (session-key (ref caller) (ref f.vc) buf f.stale) (return false))
+    (return true))
+
+  (fn compare ((f (ref Fixture)) (dir (slice u8)) (mixed bool)) bool
+    (uses linux (write f) (read dir))
+    (bounds (stack 7320) (heap 0) (steps 1111120988522954812))
+
+    (for i 0 64
+      (when (and mixed (== (& i 1) 1)) (set! (at f.jobs i cert-offset) 30)))
+
+    (let s (ref f.s))
+    (when (not (session-open s dir "M")) (return false))
+    (when (not mixed)
+      (for i 0 64
+        (when (session-hit s (window f.keys (* 32 i) 32) (ref f.vc) f.scratch)
+          (return false)))
+
+      (when (!= s.misses 64) (return false)))
+    (let serial (session-batch s f.keys f.jobs f.pool 1 f.stacks f.scratch 3 f.serial))
+    (when (or (!= serial.spawned 0) (!= serial.processed 64)) (return false))
+    (when (not (session-close s false)) (return false))
+    (when (not (session-open s dir "M")) (return false))
+    (when (and (not mixed) (!= s.loaded 0)) (return false))
+    (let multi (session-batch s f.keys f.jobs f.pool 8 f.stacks f.scratch 3 f.results))
+    (when (or (!= multi.spawned 7) (!= multi.processed 64)) (return false))
+    (when (not (same-bytes (view-as u8 f.serial) (view-as u8 f.results)))
+      (return false))
+    (for i 0 64
+      (let r (at f.results i))
+      (if (and mixed (== (& i 1) 1))
+        (body
+          (when
+            (or
+              (!= r.status ProofStatus.Rejected)
+              (!= r.error-code ProofError.BadProof))
+            (return false)))
+        (body
+          (when (or (!= r.status ProofStatus.Proved) (!= r.error-code ProofError.None))
+            (return false))))
+      (set! (at f.jobs i cert-offset) 0))
+
+    (when (and mixed (!= s.count 32)) (return false))
+    (return (session-close s (not mixed))))
+
+  (fn edit ((f (ref Fixture)) (dir (slice u8))) bool
+    (uses linux (write f) (read dir))
+    (bounds (stack 7272) (heap 0) (steps 556398271816446895))
+
+    (let s (ref f.s))
+    (when (not (session-open s dir "M")) (return false))
+    (when (!= s.loaded 64) (return false))
+    (when (session-hit s f.revised (ref f.vc) f.scratch) (return false))
+    (for i 1 64
+      (when (not (session-hit s (window f.keys (* i 32) 32) (ref f.vc) f.scratch))
+        (return false)))
+
+    (when (or (!= s.hits 63) (!= s.misses 1)) (return false))
+    (let batch
+      (session-batch s f.revised
+        (window f.jobs 0 1) f.pool 8 f.stacks f.scratch 3 f.results))
+    (when
+      (or
+        (!= batch.spawned 0)
+        (!= batch.processed 1)
+        (!= (at f.results 0 status) ProofStatus.Proved))
+      (return false))
+    (when (not (session-close s true)) (return false))
+    (when (not (session-open s dir "M")) (return false))
+    (when (session-hit s (window f.keys 0 32) (ref f.vc) f.scratch) (return false))
+    (when (session-hit s f.stale (ref f.vc) f.scratch) (return false))
+    (when (not (session-hit s f.revised (ref f.vc) f.scratch)) (return false))
+    (for i 1 64
+      (when (not (session-hit s (window f.keys (* i 32) 32) (ref f.vc) f.scratch))
+        (return false)))
+
+    (when (or (!= s.hits 64) s.dirty) (return false))
+    (return (session-close s true)))
+
+  (fn damage ((f (ref Fixture)) (dir (slice u8)) (kind u64)) bool
+    (uses linux (write f) (read dir))
+    (bounds (stack 6160) (heap 0) (steps 259424000868175))
+
+    (let s (ref f.s))
+    (when (not (session-open s dir "M")) (return false))
+    (when (== s.loaded 0) (return false))
+    (let (mut n) (type u64 200))
+    (when (== kind 0)
+      (set! n 10028)
+      (when (not (replay-table f.revised (ref f.vc) (window f.file 0 n) f.scratch))
+        (return false))
+      (set! (at f.file 9900) (^ (at f.file 9900) 1)))
+    (when (or (== kind 1) (== kind 4) (== kind 5))
+      (when (== kind 1) (set! (at f.file 164) 1))
+      (when (== kind 4) (set! (at f.file 44) 31))
+      (when (== kind 5) (set! (at f.file 64) 255))
+      (let (mut hash) (type (array u8 32)))
+      (sha256 (window f.file 0 168) hash)
+      (for i 0 32
+        (set! (at f.file (+ i 168)) (at hash i))))
+    (when (== kind 2) (set! n 199))
+    (when (== kind 3) (set! n 201))
+    (when (== kind 6) (set! n 0))
+    (let fd (openat s.folder s.name 0xa0201 0))
+    (when (< fd 0) (return false))
+    (let size (write fd (window f.file 0 n)))
+    (when (or (!= (close fd) 0) (!= (u64 size) n)) (return false))
+    (when (not (session-close s false)) (return false))
+    (when (not (session-open s dir "M")) (return false))
+    (when (!= s.loaded (u64 (== kind 1))) (return false))
+    (when (session-hit s f.revised (ref f.vc) f.scratch) (return false))
+    (when (session-store s f.revised (ref f.vc) (window f.pool 30 30) f.scratch)
+      (return false))
+    (when (or s.dirty (!= s.count 0)) (return false))
+    (when (not (session-store s f.revised (ref f.vc) (window f.pool 0 30) f.scratch))
+      (return false))
+    (when (not (session-close s true)) (return false))
+    (when (not (session-open s dir "M")) (return false))
+    (when (not (session-hit s f.revised (ref f.vc) f.scratch)) (return false))
+    (return (session-close s true)))
+
+  (fn storage ((f (ref Fixture)) (dir (slice u8))) bool
+    (uses linux (write f) (read dir))
+    (bounds (stack 6424) (heap 0) (steps 297088295648208))
+
+    (let s (ref f.s))
+    (when (session-open s "" "M") (return false))
+    (when (session-hit s f.revised (ref f.vc) f.scratch) (return false))
+    (when (not (session-store s f.revised (ref f.vc) (window f.pool 0 30) f.scratch))
+      (return false))
+    (when (not (session-open s dir "Other")) (return false))
+    (when (or (!= s.loaded 0) (session-hit s f.revised (ref f.vc) f.scratch))
+      (return false))
+    (when (not (session-close s false)) (return false))
+    (set! s.store (view-as u32 f.file))
+    (when (session-open s dir "M") (return false))
+    (set! s.store (window f.store 0 49))
+    (when (not (session-open s dir "M")) (return false))
+    (when (not (session-store s f.stale (ref f.vc) (window f.pool 0 30) f.scratch))
+      (return false))
+    (when (session-close s true) (return false))
+    (set! s.store f.store)
+    (set! s.file (window f.file 0 199))
+    (when (not (session-open s dir "M")) (return false))
+    (when (session-hit s f.revised (ref f.vc) f.scratch) (return false))
+    (when (not (session-close s false)) (return false))
+    (set! s.file (window f.file 0 200))
+    (when (not (session-open s dir "M")) (return false))
+    (when (session-hit s f.stale (ref f.vc) f.scratch) (return false))
+    (let empty (window f.terms 0 0))
+    (let wrong (ProofContext f.terms empty empty empty empty 0 f.digest))
+    (when (session-hit s f.revised (ref wrong) f.scratch) (return false))
+    (when (session-hit s f.revised (ref f.vc) (window f.scratch 0 2)) (return false))
+    (when (not (session-hit s f.revised (ref f.vc) f.scratch)) (return false))
+    (return (session-close s true)))
+
+  (fn snapshot ((f (ref Fixture)) (dir (slice u8))) bool
+    (uses linux (write f) (read dir))
+    (bounds (stack 6648) (heap 0) (steps 216794210467552))
+
+    (let (mut image) (type (array u8 200)))
+    (let (mut store) (type (array u32 50)))
+    (let (mut slots) (type (array ProofSlot 1)))
+    (let (mut other) (type ProveSession))
+    (set! other.file image)
+    (set! other.store store)
+    (set! other.index slots)
+    (let reader (ref other))
+    (let writer (ref f.s))
+    (when (not (session-open reader dir "M")) (return false))
+    (when (not (session-open writer dir "M")) (return false))
+    (when (not (session-store writer f.stale (ref f.vc) (window f.pool 0 30) f.scratch))
+      (return false))
+    (when (not (session-close writer true)) (return false))
+    (when (not (session-hit reader f.revised (ref f.vc) f.scratch)) (return false))
+    (when (not (session-hit reader f.revised (ref f.vc) f.scratch)) (return false))
+    (when (or (!= reader.count 1) (not reader.writable)) (return false))
+    (when (session-hit reader f.stale (ref f.vc) f.scratch) (return false))
+    (when (not (session-close reader true)) (return false))
+    (when (not (session-open reader dir "M")) (return false))
+    (when (session-hit reader f.revised (ref f.vc) f.scratch) (return false))
+    (when (not (session-hit reader f.stale (ref f.vc) f.scratch)) (return false))
+    (return (session-close reader false)))
+
+  (fn benchmark ((f (ref Fixture)) (dir (slice u8))) bool
+    (uses linux (write f) (read dir))
+    (bounds (stack 7344) (heap 0) (steps 4451186174531580432))
+
+    (for i 0 8
+      (when (not (edit f dir)) (return false))
+      (for j 0 32
+        (let old-byte (at f.keys j))
+        (set! (at f.keys j) (at f.revised j))
+        (set! (at f.revised j) old-byte)))
+
+    (return true))
+
+  (fn run ((f (ref Fixture)) (dir (slice u8))) u64
+    (uses linux (write f) (read dir))
+    (bounds (stack 7408) (heap 0) (steps 7242250498434284781))
+
+    (when (not (setup f)) (return 1))
+    (when (not (compare f dir false)) (return 2))
+    (when (and (== (argc) 2) (same-bytes (argv 1) "incremental"))
+      (when (not (benchmark f dir)) (return 12))
+      (return 0))
+    (when (not (compare f dir true)) (return 3))
+    (when (not (edit f dir)) (return 4))
+    (for i 0 7
+      (when (not (damage f dir i)) (return (+ i 5))))
+
+    (when (not (storage f dir)) (return 9))
+    (when (not (snapshot f dir)) (return 13))
+    (return 0))
+
+  (fn exercise () u64
+    (uses linux (syscall unlink-path))
+    (bounds (stack 161008) (heap 0) (steps 7242363103908590017))
+
+    (let (mut path) (type (array u8 36)))
+    (when (not (create-directory path)) (return 10))
+    (let dir (window path 0 35))
+    (let (mut f) (type Fixture))
+    (let (mut stacks) (type (array ProofStack 7)))
+    (set! f.stacks stacks)
+    (let result (run (ref f) dir))
+    (when f.s.opened
+      (let _ (session-close (ref f.s) false)))
+    (when (session-open (ref f.s) dir "M")
+      (let _ (syscall3 263 f.s.folder (ptr f.s.name) 0))
+      (let _ (session-close (ref f.s) false)))
+    (let rc (syscall3 263 4294967196 (ptr path) 512))
+    (when (!= result 0) (return result))
+    (when (!= rc 0) (return 11))
+    (return 0))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 161024) (heap 0) (steps 7242363103908590027))
+    (spec
+      (ensures (<= result 1)))
+
+    (when (!= (exercise) 0) (return 1))
+    (return 0)))
