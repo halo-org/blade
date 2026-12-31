@@ -78,6 +78,10 @@
       (let flag (argv i))
       (let (mut duplicate) false)
       (cond
+        (on (equal flag "--tests")
+          (body
+            (set! duplicate c.tests)
+            (set! c.tests true)))
         (on (equal flag "--invariants")
           (body
             (set! duplicate c.invariants)
@@ -128,7 +132,7 @@
     (let stop inputs.stop)
     (let (mut directory) "")
     (when (not c.syntax-only)
-      (for option 0 2
+      (for option 0 3
         (when (< first stop)
           (let flag (argv first))
           (if (equal flag "--std-dir")
@@ -143,6 +147,9 @@
                 (return false))
               (set! first (+ first 1)))
             (body
+              (when (and (not (or worker query costing c.tests)) (equal flag "--tests"))
+                (set! c.tests true)
+                (set! first (+ first 1)))
               (when (zero-word c.std)
                 (when (equal flag "--std") (set! c.std 1))
                 (when (equal flag "--std=LinuxHost") (set! c.std 2))
@@ -157,8 +164,8 @@
     (when (and manifest (nonzero-word c.std))
       (explain-cli "--std and --manifest are mutually exclusive")
       (return false))
-    (when (and worker (or manifest (nonzero-word c.std) c.caching))
-      (explain-cli "session requires explicit files and no --cache")
+    (when (and worker (or manifest (nonzero-word c.std) c.caching c.tests))
+      (explain-cli "session requires explicit files and no --cache or --tests")
       (return false))
     (when (and query manifest)
       (explain-cli "semantic inspection expects source files, not a manifest")
@@ -239,6 +246,9 @@
     (uses (read c))
     (bounds (stack 32) (steps 256))
 
+    (when c.has-tests
+      (when c.trace (return 13))
+      (return (u8 (+ 12 (* 2 (u64 c.release)) (u64 checked)))))
     (when (not c.release) (return 0))
     (when c.trace (return 2))
     (when c.tuned (return (u8 (+ 6 (+ (* 2 (u64 checked)) (u64 c.extensions))))))
@@ -378,7 +388,7 @@
     (set! c.release (not (equal p.mode "dev")))
     (let (mut count) (type u64 p.count))
     (when (== count 0) (set! count (- (argc) first)))
-    (when (not (load-inputs c tokens table p first count)) (return 3))
+    (when (not (load-program c tokens table p first count)) (return 3))
     (when c.templates (inspect-instances c report))
     (let query (equal (argv 1) "inspect"))
     (let inspection (window (view-as u64 tokens) 196608 (* 2 (len c.decl))))
@@ -1134,6 +1144,72 @@
     (when costing (return (cost-report c peaks)))
     (return 0))
 
+  (fn load-program
+    ((c (ref Driver))
+      (tokens (mut-slice Token))
+      (table (ref Predictor))
+      (plan (ref Plan))
+      (first u64)
+      (count u64)) bool
+    (uses linux (write c tokens) (read table plan))
+    (bounds (stack 20080) (steps 189151184349560832))
+
+    (when (not (load-inputs c tokens table plan first count)) (return false))
+    (when (not c.has-tests) (return true))
+    (let module c.count)
+    (let unit-source c.size)
+    (let n (u64 c.globals))
+    (assert (<= n 4096))
+    (let runner
+      "(module BladeInlineTests (export main) (import) (fn main () u64 (spec (ensures (== result 0))) 0))")
+    (let end (+ unit-source 4 (len runner)))
+    (when (or (>= c.file-count 64) (>= end (len c.source)))
+      (diag-header 9 "insufficient workspace for inline test runner")
+      (return false))
+    (copy-snapshot (window c.source unit-source 4) "unit" 4)
+    (set! c.size (+ unit-source 4))
+    (copy-snapshot (window c.source c.size (len runner)) runner (len runner))
+    (when c.caching
+      (let row (ref (at c.memo c.file-count)))
+      (set! row.path "<tests>")
+      (set! row.src (window c.source 0 end))
+      (set! row.root module)
+      (set! row.name-start (+ c.size 8))
+      (set! row.name-size (len "BladeInlineTests")))
+    (set! (at c.files c.file-count end) end)
+    (set! c.entry 0)
+    (set! c.buffered true)
+    (when (not (load-module c "<tests>" tokens table)) (return false))
+    (set! c.buffered false)
+    (let body (last-child c c.entry))
+    (for j 0 n
+      (let d (at c.decl j))
+      (let name (+ 1 d))
+      (when (and (kind-is c d Tok.Fn) (== (at c.source (at c.nodes name start)) 34))
+        (let result-id (third-index d))
+        (set!
+          (at c.nodes result-id)
+          (Node Tok.Name unit-source 4 (next-index result-id) 4))
+        (when (zero-word c.unit-name)
+          (let _ (intern c result-id unit-source 4)))
+        (set! (at c.symbol result-id) c.unit-name)
+        (let end c.count)
+        (when (>= end (len c.nodes))
+          (diag-header 9 "inline test runner exceeds node capacity")
+          (return false))
+        (let zero (- end 1))
+        (let ret (- end 2))
+        (set! c.count (+ end 1))
+        (copy-token c end zero zero c.count)
+        (copy-token c zero ret ret c.count)
+        (copy-token c ret name name zero)
+        (set! (at c.nodes ret kind) Tok.Call)
+        (finish-form c module)
+        (finish-form c c.entry)
+        (finish-form c body)))
+
+    true)
+
   (fn build-core
     ((input-count u64)
       (mode (slice u8))
@@ -1231,15 +1307,15 @@
       (when (< (len slots) 64) (return 9))
       (set! state.memo (window slots 0 64)))
     (when inspect
-      (when (or query (!= state.std 0) state.strict-audit)
+      (when (or query (nonzero-word state.std) state.strict-audit)
         (return (inspect-row c plan-ref tokens table (view-as u8 tokens) report first)))
-      (return (inspect-files c tokens table first)))
+      (return (inspect-files c tokens table first report)))
     (let (mut memory) (type (mut-slice u8)))
     (when (or worker costing profiling state.caching)
       (set! memory (mmap 33554432))
       (when (< (len memory) 33554432) (return 9)))
     (when worker (return (serve state tokens table first stop memory)))
-    (when (not (load-inputs c tokens table plan-ref first count)) (return 3))
+    (when (not (load-program c tokens table plan-ref first count)) (return 3))
     (when state.caching (set! state.memo (window state.memo 0 state.file-count)))
     (when state.templates (inspect-instances c resources))
     (when (not (prepare-modules c tokens false)) (return 4))
@@ -1282,8 +1358,11 @@
     (return 0))
 
   (fn inspect-files
-    ((c (ref Driver)) (tokens (mut-slice Token)) (table (ref Predictor)) (first u64))
-    u64
+    ((c (ref Driver))
+      (tokens (mut-slice Token))
+      (table (ref Predictor))
+      (first u64)
+      (report bool)) u64
     (uses linux (read table) (write c tokens))
     (bounds (stack 260936) (steps 2305843009213693952))
 
@@ -1310,7 +1389,7 @@
         (body
           (if view
             (body
-              (when (not (prepare-module c start (== first 3))) (return 9))
+              (when (not (prepare-module c start report)) (return 9))
               (index-module c start base))
             (body
               (when (not (core-source c (argv i) start base)) (return 4))
@@ -1319,7 +1398,8 @@
                 (set! c.size 0)
                 (set! c.file-count 0)))))))
 
-    (when (and (or c.folding c.effects (nonzero-word c.pure-roots)) (not core))
+    (when
+      (and (or c.has-tests c.folding c.effects (nonzero-word c.pure-roots)) (not core))
       (clear-row c)
       (set! c.buffered true)
       (set! c.file-count 0)
@@ -1327,8 +1407,7 @@
       (set! c.size 0)
       (set! c.matches false)
       (let (mut plan) (type Plan))
-      (return
-        (inspect-row c (ref plan) tokens table (view-as u8 tokens) (== first 3) first)))
+      (return (inspect-row c (ref plan) tokens table (view-as u8 tokens) report first)))
     (when view
       (let (mut m) 1)
       (while (< m c.count)
@@ -1337,6 +1416,6 @@
           (let _ (exit-group 4)))
         (set! m (next c m)))
 
-      (when (== first 3) (return (clause-view c)))
+      (when report (return (clause-view c)))
       (return (send-output c)))
     (return 0)))
