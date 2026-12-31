@@ -1,0 +1,319 @@
+(module Expr
+  (pure)
+  (export ExprOp ExprNode Eval parse valid eval interpret)
+  (import)
+
+  (enum ExprOp u32
+    (Invalid 0)
+    (Const 1)
+    (Neg 2)
+    (BitNot 3)
+    (Add 4)
+    (Sub 5)
+    (Mul 6)
+    (BitAnd 7)
+    (BitOr 8)
+    (BitXor 9))
+
+  (struct ExprNode (open-record)
+    (op ExprOp)
+    (left u32)
+    (right u32)
+    (bits u64))
+
+  (struct Eval (open-record)
+    (ok bool)
+    (bits u64))
+
+  (const SignBit u64 0x8000000000000000)
+
+  (struct Roots
+    (id (array u32 64))
+    (height (array u32 64))
+    (count u64))
+
+  (fn space ((byte u8)) bool
+    (bounds (stack 16) (heap 0) (steps 17))
+
+    (or (== byte ' ') (== byte '\t') (== byte '\r') (== byte '\n')))
+
+  (fn operation ((word (slice u8))) ExprOp
+    (uses (read word))
+    (bounds (stack 40) (heap 0) (steps 89))
+
+    (when (== (len word) 1)
+      (let c (at word 0))
+      (when (== c '~') (return ExprOp.BitNot))
+      (when (== c '+') (return ExprOp.Add))
+      (when (== c '-') (return ExprOp.Sub))
+      (when (== c '*') (return ExprOp.Mul))
+      (when (== c '&') (return ExprOp.BitAnd))
+      (when (== c '|') (return ExprOp.BitOr))
+      (when (== c '^') (return ExprOp.BitXor)))
+    (when
+      (and
+        (== (len word) 3)
+        (== (at word 0) 'n')
+        (== (at word 1) 'e')
+        (== (at word 2) 'g'))
+      (return ExprOp.Neg))
+    ExprOp.Const)
+
+  (fn literal ((word (slice u8))) Eval
+    (uses (read word))
+    (bounds (stack 200) (heap 0) (steps 1266))
+
+    (let n (len word))
+    (when (or (== n 0) (> n 20)) (return (Eval false 0)))
+    (let negative (== (at word 0) '-'))
+    (let first (u64 negative))
+    (when (or (== n first) (> (- n first) 19)) (return (Eval false 0)))
+    (let limit (+ 0x7fffffffffffffff first))
+    (mut value (type u64 0))
+    (assert (<= n 20))
+    (for i first n
+      (invariant (<= i n) (<= n 20) (<= value limit))
+      (let c (at word i))
+      (when (or (< c '0') (> c '9')) (return (Eval false 0)))
+      (let digit (- (u64 c) '0'))
+      (when (> value (/ (- limit digit) 10)) (return (Eval false 0)))
+      (set! value (+ (* value 10) digit)))
+
+    (when negative (return (Eval true (- (u64 0) value))))
+    (Eval true value))
+
+  (fn invalid () ExprNode
+    (bounds (stack 48) (heap 0) (steps 7))
+
+    (ExprNode ExprOp.Invalid 0 0 0))
+
+  (fn reduce ((roots (ref Roots)) (id u32) (op ExprOp) (bits u64)) ExprNode
+    (uses (write roots))
+    (bounds (stack 272) (heap 0) (steps 169))
+
+    (let n roots.count)
+    (when (or (< op ExprOp.Const) (> op ExprOp.BitXor) (> n 64)) (return (invalid)))
+    (when (== op ExprOp.Const)
+      (when (== n 64) (return (invalid)))
+      (set! (at roots.id n) id)
+      (set! (at roots.height n) 1)
+      (set! roots.count (+ n 1))
+      (return (ExprNode op 0 0 bits)))
+    (let arity (+ (u64 1) (u64 (>= op ExprOp.Add))))
+    (when (< n arity) (return (invalid)))
+    (let base (- n arity))
+    (let left (at roots.id base))
+    (mut right (type u32 0))
+    (mut height (type u32 (at roots.height base)))
+    (when (== arity 2)
+      (set! right (at roots.id (+ base 1)))
+      (let other (at roots.height (+ base 1)))
+      (when (> other height) (set! height other)))
+    (when (>= height 64) (return (invalid)))
+    (set! (at roots.id base) id)
+    (set! (at roots.height base) (+ height 1))
+    (set! roots.count (+ base 1))
+    (ExprNode op left right 0))
+
+  (fn token ((roots (ref Roots)) (id u32) (word (slice u8))) ExprNode
+    (uses (read word) (write roots))
+    (bounds (stack 424) (heap 0) (steps 1732))
+
+    (let op (operation word))
+    (when (!= op ExprOp.Const) (return (reduce roots id op 0)))
+    (let number (literal word))
+    (when (not number.ok) (return (invalid)))
+    (reduce roots id op number.bits))
+
+  (fn parse ((text (slice u8)) (pool (mut-slice ExprNode))) u64
+    (uses (read text) (write pool))
+    (bounds (stack 1072) (heap 0) (steps 15017840))
+    (spec
+      (ensures (<= result (len pool)) (<= result 255)))
+
+    (when (> (len text) 8192) (return 0))
+    (let end (u64 (+ (len text) 1)))
+    (mut roots (type Roots))
+    (mut start (type u64 0))
+    (mut used (type u64 0))
+    (assert (<= end 8193))
+    (for i 0 end
+      (invariant
+        (<= start i)
+        (<= i end)
+        (<= used (len pool))
+        (<= used 255)
+        (<= roots.count 64))
+      (when (or (== i (len text)) (space (at text i)))
+        (when (> i start)
+          (when (or (>= used (len pool)) (>= used 255)) (return 0))
+          (let node (token (ref roots) (u32 used) (window text start (- i start))))
+          (when (== node.op ExprOp.Invalid) (return 0))
+          (set! (at pool used) node)
+          (set! used (+ used 1)))
+        (set! start (+ i 1))))
+
+    (when (!= roots.count 1) (return 0))
+    (assert (<= used 255))
+    (assert (<= used (len pool)))
+    used)
+
+  (fn valid ((expr (slice ExprNode))) bool
+    (uses (read expr))
+    (bounds (stack 920) (heap 0) (steps 54609))
+    (spec
+      (ensures (implies result (and (> (len expr) 0) (<= (len expr) 255)))))
+
+    (let n (len expr))
+    (when (or (== n 0) (> n 255)) (return false))
+    (mut roots (type Roots))
+    (assert (<= n 255))
+    (for i 0 n
+      (invariant (<= i n) (<= roots.count 64))
+      (let node (at expr i))
+      (let expected (reduce (ref roots) (u32 i) node.op node.bits))
+      (when
+        (or
+          (== expected.op ExprOp.Invalid)
+          (!= node.left expected.left)
+          (!= node.right expected.right)
+          (!= node.bits expected.bits))
+        (return false)))
+
+    (== roots.count 1))
+
+  (fn evaluate-node ((node ExprNode) (prior (slice u64))) u64
+    (uses (read node prior))
+    (bounds (stack 48) (heap 0) (steps 90))
+
+    (when (== node.op ExprOp.Const) (return node.bits))
+    (let x (at prior node.left))
+    (when (== node.op ExprOp.Neg) (return (- (u64 0) x)))
+    (when (== node.op ExprOp.BitNot) (return (^ x 0xffffffffffffffff)))
+    (let y (at prior node.right))
+    (when (== node.op ExprOp.Add) (return (+ x y)))
+    (when (== node.op ExprOp.Sub) (return (- x y)))
+    (when (== node.op ExprOp.Mul) (return (* x y)))
+    (when (== node.op ExprOp.BitAnd) (return (& x y)))
+    (when (== node.op ExprOp.BitOr) (return (| x y)))
+    (assert (== node.op ExprOp.BitXor))
+    (^ x y))
+
+  (fn eval ((expr (slice ExprNode))) Eval
+    (uses (read expr))
+    (bounds (stack 3064) (heap 0) (steps 84232))
+    (spec
+      (ensures
+        (== result.ok (valid expr))
+        (implies (not result.ok) (== result.bits 0))))
+
+    (when (not (valid expr)) (return (Eval false 0)))
+    (let n (len expr))
+    (mut values (type (array u64 255)))
+    (assert (<= n 255))
+    (for i 0 n
+      (invariant (<= i n) (<= n 255))
+      (let value (evaluate-node (at expr i) (window values 0 i)))
+      (set! (at values i) value))
+
+    (Eval true (at values (- n 1))))
+
+  (fn decimal ((bits u64) (out (mut-slice u8))) u64
+    (uses (write out))
+    (bounds (stack 120) (heap 0) (steps 1322))
+
+    (let negative (>= bits SignBit))
+    (let sign (u64 negative))
+    (mut x (type u64 bits))
+    (when negative (set! x (- (u64 0) x)))
+    (mut digits (type (array u8 19)))
+    (mut count (type u64 0))
+    (for i 0 19
+      (invariant (<= i 19) (<= count i))
+      (when (or (== i 0) (> x 0))
+        (set! (at digits i) (+ '0' (% x 10)))
+        (set! count (+ count 1))
+        (set! x (/ x 10))))
+
+    (assert (== x 0))
+    (let size (+ sign count 1))
+    (when (> size (len out)) (return 0))
+    (when negative (set! (at out 0) '-'))
+    (for i 0 19
+      (invariant (<= i 19))
+      (when (< i count) (set! (at out (+ sign i)) (at digits (- (- count 1) i)))))
+
+    (set! (at out (+ sign count)) '\n')
+    size)
+
+  (fn interpret ((expr (slice ExprNode)) (out (mut-slice u8))) u64
+    (uses (read expr) (write out))
+    (bounds (stack 3120) (heap 0) (steps 85581))
+    (spec
+      (ensures
+        (<= result 21)
+        (<= result (len out))
+        (implies (!= result 0) (== (at out (- result 1)) 10))))
+
+    (let answer (eval expr))
+    (when (not answer.ok) (return 0))
+    (let size (decimal answer.bits out))
+    (assert (<= size 21))
+    (assert (<= size (len out)))
+    size)
+
+  (test "Nodes refer to the left and right subtree roots in postfix order"
+    (mut pool (type (array ExprNode 6)))
+    (let n (parse "\t12 7 2 * - neg\r\n" pool))
+    (assert (== n 6))
+    (assert (== (at pool 3 op) ExprOp.Mul))
+    (assert (== (at pool 3 left) 1))
+    (assert (== (at pool 3 right) 2))
+    (assert (== (at pool 4 op) ExprOp.Sub))
+    (assert (== (at pool 4 left) 0))
+    (assert (== (at pool 4 right) 3))
+    (assert (== (at pool 5 left) 4))
+    (let answer (eval pool))
+    (assert (and answer.ok (== answer.bits 2)))
+    (set! (at pool 4 right) 5)
+    (assert (not (valid pool)))
+    (let bad (eval pool))
+    (assert (not bad.ok))
+    (set! (at pool 4 right) 0)
+    (assert (not (valid pool))))
+
+  (test "Reject malformed tokens, invalid stack transitions and insufficient storage"
+    (mut pool (type (array ExprNode 3)))
+    (assert (== (parse "" pool) 0))
+    (assert (== (parse "  \t\n" pool) 0))
+    (assert (== (parse "1 -" pool) 0))
+    (assert (== (parse "neg" pool) 0))
+    (assert (== (parse "2 3" pool) 0))
+    (assert (== (parse "3 2 + ~" pool) 0))
+    (assert (== (parse "1" (window pool 0 0)) 0))
+    (assert (== (parse "1x" pool) 0))
+    (assert (== (parse "--1" pool) 0))
+    (assert (== (parse "9223372036854775808" pool) 0))
+    (assert (== (parse "-9223372036854775809" pool) 0))
+    (assert (== (parse "00000000000000000000" pool) 0)))
+
+  (test "Signed boundaries, modulo arithmetic and no partial decimal output"
+    (mut pool (type (array ExprNode 3)))
+    (mut buf (type (array u8 21)))
+    (assert (== (parse "9223372036854775807 1 +" pool) 3))
+    (let wrapped (eval pool))
+    (assert (and wrapped.ok (== wrapped.bits 0x8000000000000000)))
+    (set! (at buf 0) 99)
+    (assert (== (interpret pool (window buf 0 20)) 0))
+    (assert (== (at buf 0) 99))
+    (assert (== (interpret pool buf) 21))
+    (assert (== (at buf 0) '-'))
+    (assert (== (at buf 19) '8'))
+    (assert (== (at buf 20) '\n'))
+    (assert (== (parse "-9223372036854775808 neg" pool) 2))
+    (let smallest (eval (window pool 0 2)))
+    (assert (and smallest.ok (== smallest.bits wrapped.bits)))
+    (assert (== (parse "-0" pool) 1))
+    (assert (== (interpret (window pool 0 1) buf) 2))
+    (assert (== (at buf 0) '0'))
+    (assert (== (at buf 1) '\n'))))
