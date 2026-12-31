@@ -2025,29 +2025,34 @@
     (when signed (return 0xf8))
     (return 0xe8))
 
-  (fn power-divisor ((c (ref Driver)) (k u64) (t u64) (n u64) (r u64)) bool
+  (fn power-op ((c (ref Driver)) (k u64) (t u64) (n u64) (r u64)) bool
     (uses (write c))
     (bounds (stack 1232) (steps 8796093022208))
 
     (when
-      (or
-        (not c.tuned)
+      (or c.trace
         (outside t 2 5)
         (zero-word n)
         (nonzero-word (& n (- n 1)))
+        (> n (maximum (u32 t)))
+        (and (not c.tuned) (nonzero-word r))
         (nonzero-word (machine-policy c c.current)))
       (return false))
-    (when (== k Tok.Rem)
-      (when (> n 0x80000000) (return false))
+    (when (and (== k Tok.Rem) (<= n 0x80000000))
       (emit-imm c 0xe08348 (- n 1))
       (return true))
-    (for count 0 64
+    (when (== n 1) (return true))
+    (for count 1 64
       (when (== (>> n count) 1)
-        (if (and (== t ValueType.U32) (zero-word r) (== count 1))
-          (body
-            (le16 c.out 0xe8d1))
-          (body
-            (le24-byte c.out (+ 0xe8c148 (<< r 16)) count)))
+        (when (== k Tok.Rem)
+          (le24-byte c.out 0xe0c148 (- 64 count))
+          (le24-byte c.out 0xe8c148 (- 64 count))
+          (return true))
+        (when (and c.tuned (== t ValueType.U32) (or (== count 1) (== k Tok.Mul)))
+          (return
+            (narrow-imm c.out (select-word (== k Tok.Mul) Tok.Shl Tok.Shr) count r)))
+        (le24-byte c.out
+          (+ (select-word (== k Tok.Mul) 0xe0c148 0xe8c148) (<< r 16)) count)
         (return true)))
 
     (return false))
@@ -2097,10 +2102,18 @@
             (mov c.out 0 r)
             (le24-byte c.out 0x148d48 (* 9 q))
             (reg-op c.out 0x29 0 2)
-            (return ValueType.I32))))
-      (when (reversible c k a b)
-        (set! a b)
-        (set! b (next-index id))))
+            (return ValueType.I32)))))
+    (when
+      (and
+        (or c.tuned
+          (and
+            (kind-is c a Tok.Integer)
+            (< (number c a) 0x80000000)
+            (not c.trace)
+            (unmarked c)))
+        (reversible c k a b))
+      (set! a b)
+      (set! b (next-index id)))
     (let o c.out)
     (let (mut op) (opcode (u32 k)))
     (when (and (between op 3 9) (kind-is c a Tok.Integer) (kind-is c b Tok.Integer))
@@ -2139,12 +2152,13 @@
       (when (and c.tuned (== k 3) (between t 2 9) (in-triple n 3 5 9))
         (le24-byte o 0x048d48 (* 64 (+ 1 (u64 (> n 3)) (u64 (> n 5)))))
         (return (cast-value o t)))
+      (when (and (in-triple k Tok.Div Tok.Rem Tok.Mul) (power-op c k t n 0))
+        (when (and (== k Tok.Mul) c.tuned (== t ValueType.U32)) (return t))
+        (return (cast-value o t)))
       (when (and c.tuned (== t 4) (narrow-imm o k n 0)) (return 4))
       (when (and c.tuned (== t 8) (either k 1 6) (either n 2 3))
         (small-divisor o k n)
         (return (cast-value o t)))
-      (when (and (either k Tok.Div Tok.Rem) (power-divisor c k t n 0))
-        (set! immediate true))
       (when (and (nonzero-word imm) (< n 0x80000000))
         (emit-imm c imm n)
         (when (and c.tuned (== t ValueType.I32) (in-triple k Tok.Band Tok.Bor Tok.Xor))
@@ -2940,7 +2954,11 @@
         (converted-value c arg (emission-type c (next-index p)) false)
         (if (> action 128)
           (body
-            (emit-imm c (u32 action) (>> action 32)))
+            (when
+              (or
+                (!= (u32 action) 0xc06b48)
+                (not (power-op c Tok.Mul t (>> action 32) 0)))
+              (emit-imm c (u32 action) (>> action 32))))
           (body
             (at-offset c.out (previous-index action) t true)))
         (return t)))
@@ -3254,7 +3272,7 @@
       (when
         (and
           (or (!= width 1) (== (machine-policy c c.current) 8))
-          (not (power-divisor c Tok.Div ValueType.U64 width 2)))
+          (not (power-op c Tok.Div ValueType.U64 width 2)))
         (le o 0xb9d231d0894850 7)
         (le32 o width)
         (le o 0x58c28948f1f748 7))
