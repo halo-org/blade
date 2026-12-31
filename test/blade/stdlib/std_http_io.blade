@@ -1,0 +1,375 @@
+(module HttpIntegration
+  (export main)
+  (import HttpIo HttpExchange Net LinuxNet)
+
+  (fn wire ((out (mut-slice u8)) (text (slice u8))) u64
+    (uses (write out) (read text))
+
+    (let n (len text))
+    (assert (<= n 512))
+    (assert (<= n (len out)))
+    (for i 0 n
+      (invariant (<= i n))
+      (let c (at text i))
+      (set! (at out i) (select (== c 94) (u8 13) c)))
+
+    (return n))
+
+  (fn same ((data (slice u8)) (text (slice u8))) unit
+    (uses (read data text))
+
+    (let n (len data))
+    (assert (== n (len text)))
+    (assert (<= n 512))
+    (for i 0 n
+      (invariant (<= i n))
+      (assert (== (at data i) (at text i))))
+
+    (return unit))
+
+  (fn check-request ((m (ref HttpMessage))) unit
+    (uses (read m))
+
+    (assert (== m.status HttpStatus.Complete))
+    (assert (== m.length 13))
+    (same m.method "POST")
+    (same m.path "/items?q=abc")
+    (same m.payload "Hello, Blade!")
+    (same (http-header m.headers "host") "localhost")
+    (same (http-header m.headers "X-Signature") "42a9")
+    (same (http-header m.headers "authorization") "Example token")
+    (same (http-header m.headers "content-length") "13")
+    (return unit))
+
+  (fn check-response ((m (ref HttpMessage))) unit
+    (uses (read m))
+
+    (assert (== m.status HttpStatus.Complete))
+    (assert (== m.code 201))
+    (assert (== m.length 11))
+    (same m.payload "hello world")
+    (same (http-header m.headers "CONTENT-type") "text/plain")
+    (same (http-header m.headers "retry-after") "19")
+    (return unit))
+
+  (fn round-trip ((listener u64) (port u16)) u64
+    (uses Network)
+
+    (let client (Network.net-connect Loopback port))
+    (assert (>= client 0))
+    (let (mut req-headers) (type (array u8 128)))
+    (let req-size
+      (wire req-headers "Authorization: Example token^\nx-signature: 42a9^\n"))
+    (let (mut request)
+      (type HttpRequest
+        (HttpRequest "POST" "/items?q=abc" "localhost"
+          (window req-headers 0 req-size) "Hello, Blade!")))
+    (let (mut res-headers) (type (array u8 128)))
+    (let res-size (wire res-headers "Content-Type: text/plain^\nRetry-After: 19"))
+    (let (mut response)
+      (type HttpResponse
+        (HttpResponse 201 "Created" (window res-headers 0 res-size) "hello world")))
+    (let (mut client-buf) (type (array u8 512)))
+    (let (mut server-buf) (type (array u8 512)))
+    (let (mut result) (type HttpMessage))
+    (let (mut incoming) (type HttpMessage))
+    (let sent (send-http-request client (ref request) client-buf))
+    (assert (> sent 13))
+    (let server (Network.net-accept listener))
+    (assert (>= server 0))
+    (assert (== (recv-http-request server server-buf (ref incoming)) sent))
+    (check-request (ref incoming))
+    (let reply (send-http-response server (ref response) server-buf))
+    (assert (> reply 11))
+    (assert (== (recv-http-response client client-buf false (ref result)) reply))
+    (check-response (ref result))
+    (assert (== (send-http-response server (ref response) server-buf) reply))
+    (assert (== (http-exchange client (ref request) client-buf (ref result)) reply))
+    (check-response (ref result))
+    (assert (== (send-http-request client (ref request) client-buf) sent))
+    (for i 0 2
+      (invariant (<= i 2))
+      (assert (== (recv-http-request server server-buf (ref incoming)) sent))
+      (check-request (ref incoming)))
+
+    (let size
+      (wire server-buf
+        "HTTP/1.1 200 OK^\nConnection: close^\nContent-Type: text/plain^\n^\nto the end"))
+    (assert (== (net-send-all server (window server-buf 0 size)) size))
+    (assert (== (Network.net-close server) 0))
+    (set! (at client-buf size) 165)
+    (assert
+      (==
+        (recv-http-response client (window client-buf 0 size) false (ref result)) size))
+    (assert (== (at client-buf size) 165))
+    (assert (and result.drain (== result.code 200) (== result.length 10)))
+    (same result.payload "to the end")
+    (assert (== (Network.net-close client) 0))
+    (return 0))
+
+  (fn events ((listener u64) (port u16)) u64
+    (uses Network)
+
+    (let source (Network.net-connect Loopback port))
+    (assert (>= source 0))
+    (let upstream (Network.net-accept listener))
+    (assert (>= upstream 0))
+    (let downstream (Network.net-connect Loopback port))
+    (assert (>= downstream 0))
+    (let sink (Network.net-accept listener))
+    (assert (>= sink 0))
+    (let content
+      "id: 1\nevent: price\ndata: one\n\n: keepalive\n\nid: 2\ndata: two\ndata: three\n\n")
+    (let n (len content))
+    (assert (== (net-send-all source content) n))
+    (assert (== (Network.net-close source) 0))
+    (let (mut chunk) (type (array u8 11)))
+    (let (mut stream) (type RelayStream))
+    (set! stream.cancelled true)
+    (assert (== (relay-stream-step upstream downstream chunk (ref stream)) 0))
+    (assert (== stream.status HttpStatus.Cancelled))
+    (set! stream.cancelled false)
+    (let first (relay-stream-step upstream downstream chunk (ref stream)))
+    (assert (and (> first 0) (<= first 11)))
+    (assert (== (relay-to-eof upstream downstream chunk (ref stream)) (- n first)))
+    (assert (== stream.status HttpStatus.Complete))
+    (assert (== stream.remaining 0))
+    (assert (== (Network.net-close upstream) 0))
+    (assert (== (Network.net-close downstream) 0))
+    (let (mut got) (type u64 0))
+    (let (mut dst) (type (array u8 128)))
+    (for i 0 128
+      (invariant (<= i 128))
+      (when (< got n)
+        (let count (Network.net-recv sink (window dst got (- n got))))
+        (assert (and (> count 0) (<= (u64 count) (- n got))))
+        (set! got (+ got (u64 count)))))
+
+    (assert (== got n))
+    (same (window dst 0 n) content)
+    (assert (== (Network.net-recv sink dst) 0))
+    (assert (== (Network.net-close sink) 0))
+    (return 0))
+
+  (fn bad-message ((listener u64) (port u16) (text (slice u8)) (want HttpStatus)) u64
+    (uses Network (read text))
+
+    (let client (Network.net-connect Loopback port))
+    (assert (>= client 0))
+    (let (mut src) (type (array u8 128)))
+    (let n (wire src text))
+    (assert (== (net-send-all client (window src 0 n)) n))
+    (assert (== (Network.net-close client) 0))
+    (let server (Network.net-accept listener))
+    (assert (>= server 0))
+    (let (mut buf) (type (array u8 128)))
+    (let (mut out) (type HttpMessage))
+    (assert (== (recv-http-request server buf (ref out)) 0))
+    (assert (== out.status want))
+    (assert (== (len out.payload) 0))
+    (assert (== (Network.net-close server) 0))
+    (return 0))
+
+  (fn exercise ((listener u64) (port u16)) u64
+    (uses Network)
+
+    (assert (== (round-trip listener port) 0))
+    (assert (== (events listener port) 0))
+    (assert
+      (==
+        (bad-message listener port
+          "POST / HTTP/1.1^\nHost: h^\nContent-Length: 9^\n^\nshort"
+          HttpStatus.PrematureEof) 0))
+    (assert
+      (==
+        (bad-message listener port "GET / HTTP/1.1^\nHost: a^\nhost: b^\n^\n"
+          HttpStatus.Invalid) 0))
+    (assert
+      (==
+        (bad-message listener port
+          "POST / HTTP/1.1^\nHost: h^\nContent-Length: 70000^\n^\n" HttpStatus.TooLarge)
+        0))
+    (assert (== (Network.net-close listener) 0))
+    (return 0))
+
+  (fn memory ((net (mut-ref MemNet)) (listener u64) (port u16)) u64
+    (uses (write net))
+
+    (return
+      (handle (exercise listener port)
+        (with Network (state net)
+          (op net-listen ((port u16) (backlog u32)) i64
+            (return (mem-net-listen net port backlog)))
+          (op net-accept ((listener u64)) i64
+            (return (mem-net-accept net listener)))
+          (op net-connect ((ip-be u32) (port u16)) i64
+            (return (mem-net-connect net ip-be port)))
+          (op net-send ((conn u64) (src (slice u8))) i64
+            (return (mem-net-send net conn src)))
+          (op net-recv ((conn u64) (dst (mut-slice u8))) i64
+            (return (mem-net-recv net conn dst)))
+          (op net-close ((handle u64)) i64
+            (return (mem-net-close net handle)))))))
+
+  (fn live ((net (mut-ref LinuxNet)) (listener u64) (port u16)) u64
+    (uses linux (write net))
+
+    (return
+      (handle (exercise listener port)
+        (with Network (state net)
+          (op net-listen ((port u16) (backlog u32)) i64
+            (return (linux-net-listen net port backlog)))
+          (op net-accept ((listener u64)) i64
+            (return (linux-net-accept listener)))
+          (op net-connect ((ip-be u32) (port u16)) i64
+            (return (linux-net-connect net ip-be port)))
+          (op net-send ((conn u64) (src (slice u8))) i64
+            (return (linux-net-send conn src)))
+          (op net-recv ((conn u64) (dst (mut-slice u8))) i64
+            (return (linux-net-recv conn dst)))
+          (op net-close ((handle u64)) i64
+            (return (linux-net-close handle)))))))
+
+  (fn schedule ((chunk u64)) unit
+    (let (mut listeners) (type (array MemListener 1)))
+    (let (mut pipes) (type (array MemPipe 2)))
+    (let (mut storage) (type (array u8 2048)))
+    (let (mut net) (type MemNet (mem-net-init listeners pipes storage)))
+    (mem-net-configure (mut-ref net) chunk 0)
+    (let listener (mem-net-listen (mut-ref net) 0 2))
+    (assert (>= (i64 listener) 0))
+    (let port (mem-net-port (ref net) listener))
+    (assert (!= port 0))
+    (assert (== (memory (mut-ref net) listener port) 0))
+    (assert (== (mem-net-connections (ref net)) 0))
+    (return unit))
+
+  (fn loopback () unit
+    (uses linux)
+
+    (let (mut net) (type LinuxNet))
+    (let listener (linux-net-listen (mut-ref net) 0 2))
+    (assert (>= (i64 listener) 0))
+    (let port (linux-net-port (mut-ref net) listener))
+    (assert (!= port 0))
+    (assert (== (live (mut-ref net) listener port) 0))
+    (return unit))
+
+  (fn reject ((text (slice u8)) (response bool) (capacity u64) (want HttpStatus)) unit
+    (uses (read text))
+
+    (let (mut listeners) (type (array MemListener 1)))
+    (let (mut pipes) (type (array MemPipe 1)))
+    (let (mut storage) (type (array u8 1024)))
+    (let (mut net) (type MemNet (mem-net-init listeners pipes storage)))
+    (let listener (mem-net-listen (mut-ref net) 80 1))
+    (let client (mem-net-connect (mut-ref net) Loopback 80))
+    (let server (mem-net-accept (mut-ref net) listener))
+    (let sender (select response server client))
+    (let reader (select response client server))
+    (let (mut raw) (type (array u8 512)))
+    (let n (wire raw text))
+    (mem-net-configure (mut-ref net) 7 0)
+    (assert (== (mem-net-send-all (mut-ref net) sender (window raw 0 n)) n))
+    (assert (== (mem-net-close (mut-ref net) sender) 0))
+    (let (mut job) (type HttpJob))
+    (set! job.action (select response HttpAction.ReadResponse HttpAction.ReadRequest))
+    (set! job.conn reader)
+    (let (mut buf) (type (array u8 514)))
+    (set! (at buf 0) 73)
+    (set! (at buf (+ capacity 1)) 89)
+    (assert (== (mem-http-run (mut-ref net) (mut-ref job) (window buf 1 capacity)) 0))
+    (let message job.message)
+    (assert (== message.status want))
+    (assert (== (len message.payload) 0))
+    (assert (== (at buf 0) 73))
+    (assert (== (at buf (+ capacity 1)) 89))
+    (assert (== (mem-net-close (mut-ref net) reader) 0))
+    (assert (== (mem-net-close (mut-ref net) listener) 0))
+    (return unit))
+
+  (fn invalid-frames () unit
+    (reject "GET / HTTP/1.1^\nHost: a^\n^\n" false 8 HttpStatus.TooLarge)
+    (reject "GET / HTTP/1.1^\nHost: a^\n" false 64 HttpStatus.PrematureEof)
+    (reject "GET / HTTP/1.1\nHost: a\n\n" false 64 HttpStatus.Invalid)
+    (reject "GET / HTTP/1.1^\n^\n" false 64 HttpStatus.Invalid)
+    (reject "POST / HTTP/1.1^\nHost: a^\nContent-Length: 7^\n^\nshort" false 64
+      HttpStatus.PrematureEof)
+    (reject "POST / HTTP/1.1^\nHost: a^\nContent-Length: 32^\n^\n" false 64
+      HttpStatus.TooLarge)
+    (reject "HTTP/1.1 200 OK^\nContent-Length: +1^\n^\nx" true 64 HttpStatus.Invalid)
+    (reject "HTTP/1.1 200 OK^\nContent-Length: 7^\n^\nshort" true 64
+      HttpStatus.PrematureEof)
+    (reject "HTTP/1.1 200 OK^\nConnection: close^\n^\n1234567890" true 42
+      HttpStatus.TooLarge)
+    (return unit))
+
+  (fn pressure () unit
+    (let (mut listeners) (type (array MemListener 1)))
+    (let (mut pipes) (type (array MemPipe 2)))
+    (let (mut storage) (type (array u8 32)))
+    (let (mut net) (type MemNet (mem-net-init listeners pipes storage)))
+    (let listener (mem-net-listen (mut-ref net) 80 1))
+    (let source (mem-net-connect (mut-ref net) Loopback 80))
+    (let up (mem-net-accept (mut-ref net) listener))
+    (let down (mem-net-connect (mut-ref net) Loopback 80))
+    (let sink (mem-net-accept (mut-ref net) listener))
+    (assert (== (mem-net-send (mut-ref net) source "payload!") 8))
+    (assert (== (mem-net-close (mut-ref net) source) 0))
+    (assert (== (mem-net-send (mut-ref net) down "prefix") 6))
+    (let (mut job) (type HttpJob))
+    (set! job.action HttpAction.RelayToEof)
+    (set! job.conn up)
+    (set! job.downstream down)
+    (let (mut chunk) (type (array u8 8)))
+    (assert (== (mem-http-run (mut-ref net) (mut-ref job) chunk) 2))
+    (let (mut retained) (type RelayStream job.stream))
+    (assert (== retained.status HttpStatus.Blocked))
+    (assert (== retained.offset 2))
+    (assert (== retained.remaining 6))
+    (set! retained.cancelled true)
+    (set! job.stream retained)
+    (assert (== (mem-http-run (mut-ref net) (mut-ref job) chunk) 0))
+    (let stopped job.stream)
+    (assert (== stopped.status HttpStatus.Cancelled))
+    (assert (== stopped.remaining 6))
+    (let (mut bytes) (type (array u8 8)))
+    (assert (== (mem-net-recv (mut-ref net) sink bytes) 8))
+    (same bytes "prefixpa")
+    (set! retained.cancelled false)
+    (set! job.stream retained)
+    (assert (== (mem-http-run (mut-ref net) (mut-ref job) chunk) 6))
+    (let finished job.stream)
+    (assert (== finished.status HttpStatus.Complete))
+    (assert (== finished.remaining 0))
+    (assert (== (mem-net-recv (mut-ref net) sink bytes) 6))
+    (same (window bytes 0 6) "yload!")
+    (mem-net-configure (mut-ref net) 7 NetReset)
+    (set! job.action HttpAction.RelayStep)
+    (assert (== (mem-http-run (mut-ref net) (mut-ref job) chunk) 0))
+    (let reset job.stream)
+    (assert (== reset.status HttpStatus.Reset))
+    (mem-net-configure (mut-ref net) 7 0)
+    (set! job.action HttpAction.ReadRequest)
+    (assert (== (mem-http-run (mut-ref net) (mut-ref job) chunk) 0))
+    (let failed job.message)
+    (assert (== failed.status HttpStatus.Reset))
+    (assert (== (mem-net-close (mut-ref net) up) 0))
+    (assert (== (mem-net-close (mut-ref net) down) 0))
+    (assert (== (mem-net-close (mut-ref net) sink) 0))
+    (assert (== (mem-net-close (mut-ref net) listener) 0))
+    (assert (== (mem-net-connections (ref net)) 0))
+    (return unit))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 5264) (heap 0) (steps 103033564445036))
+    (spec
+      (ensures (== result 0)))
+
+    (invalid-frames)
+    (pressure)
+    (schedule 1)
+    (schedule 7)
+    (loopback)
+    (return 0)))
