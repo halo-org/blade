@@ -1,5 +1,6 @@
 (module RunnerTree
-  (export source-catalog module-files file-type catalog ordered-sources target-type)
+  (export source-catalog module-files file-type catalog ordered-sources target-type
+    source-shards)
   (import Process NativeTest Fixtures)
 
   (axiom link-info (nr 6) (args name info))
@@ -8,6 +9,94 @@
 
   (struct PathName
     (name (slice u8)))
+
+  (struct Member
+    (file (slice u8))
+    (name (slice u8))
+    (imports (slice u8))
+    (component u64))
+
+  (fn connect-module ((members (mut-slice Member)) (i u64) (file (slice u8)) (sep u8))
+    unit
+    (uses linux (write members) (read file))
+    (bounds (stack 16384) (heap 33554432) (steps 18446744073709551615))
+
+    (let path-name (mmap (len file)))
+    (for j 0 (len file)
+      (let b (at file j))
+      (set! (at path-name j) (select (and (== sep 32) (== b 9)) (u8 32) b)))
+
+    (let (mut input) (Cursor (load path-name)))
+    (let header (split (ref input) 10))
+    (need (and (> (len header) 8) (== (find header "(module ") 0)) file)
+    (let name (rest header 8))
+    (let offset (find input.data "(import"))
+    (need (< offset (len input.data)) file)
+    (let (mut tail) (Cursor (rest input.data (+ offset 7))))
+    (let list (split (ref tail) 41))
+    (let imports (mmap (+ (len list) 1)))
+    (for j 0 (len list)
+      (let b (at list j))
+      (set! (at imports j) (select (<= b 32) (u8 10) b)))
+
+    (set! (at imports (len list)) 10)
+    (set! (at members i) (Member file name imports i))
+    (for j 0 i
+      (let other (at members j))
+      (when
+        (and
+          (!= other.component i)
+          (or (exact-line other.imports name) (exact-line imports other.name)))
+        (for k 0 i
+          (when (== (at members k component) other.component)
+            (set! (at members k component) i)))))
+
+    (return unit))
+
+  (fn source-shards ((files (slice u8)) (sep u8) (limit u64)) (slice Cursor)
+    (uses linux (read files))
+    (bounds (stack 65536) (heap 536870912) (steps 18446744073709551615))
+
+    (let (mut members) (type (array Member 256)))
+    (let (mut rows) (Cursor files))
+    (let (mut count) (type u64 0))
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (need (< count (len members)) "too many standard sources")
+      (connect-module members count (split (ref rows) sep) sep)
+      (set! count (+ count 1)))
+
+    (need (> count 0) "empty standard group")
+    (let shards (view-as Cursor (mmap (* count 16))))
+    (let (mut group) (type u64 0))
+    (let (mut size) (type u64 0))
+    (for i 0 count
+      (when (== i (at members i component))
+        (let (mut part) (type (slice u8) ""))
+        (let (mut total) (type u64 0))
+        (for j 0 count
+          (when (== i (at members j component))
+            (let file (at members j file))
+            (if (== sep 10)
+              (body
+                (set! part (join part (join file "\n"))))
+              (body
+                (set! part (args part file))))
+            (set! total (+ total 1))))
+
+        (need (<= total limit) "standard import component too large")
+        (when (> (+ size total) limit)
+          (set! group (+ group 1))
+          (set! size 0))
+        (let prior (at shards group data))
+        (if (== sep 10)
+          (body
+            (set! (at shards group data) (join prior part)))
+          (body
+            (set! (at shards group data) (args prior part))))
+        (set! size (+ size total))))
+
+    (return (window shards 0 (+ group 1))))
 
   (fn module-files ((dir (slice u8))) (slice u8)
     (uses linux (read dir))
