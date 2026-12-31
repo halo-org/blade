@@ -449,6 +449,77 @@
 
     (return unit))
 
+  (fn storage-control
+    ((s (ref Launch))
+      (totals (ref Counts))
+      (name (slice u8))
+      (scope (slice u8))
+      (before (slice u8))
+      (after (slice u8))
+      (clause (slice u8))) unit
+    (uses linux (write s totals) (read name scope before after clause))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let file (formatted "std/system/$1.blade" name))
+    (let test (formatted "test/blade/stdlib/std_$1.blade" name))
+    (let inputs (changed (lookup "test/runner/project.groups" test) file "@/bad.blade"))
+    (store s "@/bad.blade" (edit-source (source file) scope before after))
+    (if (== (find clause "(") 0)
+      (body
+        (execute s (args "build/blade_rel audit --status" inputs) 0)
+        (require s (has s.output (args "ensures [unproved]" clause)) scope))
+      (body
+        (execute s (args "build/blade_rel audit --strict" inputs) 6)
+        (require s (has s.errors clause) scope)))
+    (set! totals.controls (+ totals.controls 1))
+    (return unit))
+
+  (fn storage ((s (ref Launch)) (totals (ref Counts))) unit
+    (uses linux (write s totals))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let (mut cases) (Cursor "env fs fs_env linux_files"))
+    (while (> (len cases.data) 0)
+      (decreases (len cases.data))
+      (let name (next-item (ref cases)))
+      (let test (formatted "test/blade/stdlib/std_$1.blade" name))
+      (let inputs (lookup "test/runner/project.groups" test))
+      (need (has inputs test) test)
+      (execute s (args "build/blade_rel audit --strict --nonfunc" inputs) 0)
+      (require s
+        (and
+          (has s.output " unproved_clauses=0 ")
+          (has s.output " unproved_bounds=0\n")) test)
+      (set! totals.checks (+ totals.checks 1))
+      (for i 0 2
+        (let mode (select (== i 0) "dev" "build"))
+        (compile s totals (args (compile-mode mode) "--nonfunc") inputs)
+        (execute s "@/app" 0)
+        (set! totals.replays (+ totals.replays 1))
+        (when (same name "linux_files")
+          (execute-env s "@/app fixture" 0 "TESTING=first\nEMPTY=\nTEST=x=y\nLAST=!\n")
+          (set! totals.replays (+ totals.replays 1)))))
+
+    (let frame "(implies (not result) (unchanged m))")
+    (storage-control s totals "fs" "install" "(> (len path) 256))\n      (return false)"
+      "(> (len path) 256)) (set! m.opened 0) (return false)" frame)
+    (storage-control s totals "fs" "mem-fs-close" "(when (>= fd 16) (return false))"
+      "(when (>= fd 16) (set! m.opened 0) (return false))" frame)
+    (storage-control s totals "fs" "mem-fs-cursor" "(return (at m.handles fd position))"
+      "(return (at m.handles fd file))"
+      "error[E006]: unproved exported 'ensures' clause")
+    (storage-control s totals "fs" "advance" "(+ h.position n)" "n"
+      "(== h.position (+ (old h.position) n))")
+    (storage-control s totals "fs" "set-size" "(set! node.size size)"
+      "(set! node.size 1)" "(== node.size (old size))")
+    (storage-control s totals "env" "store-entry" "(when (>= slot 32) (return false))"
+      "(when (>= slot 32) (set! m.count 0) (return false))" frame)
+    (storage-control s totals "env" "add-entry" "(+ m.count 1)" "(+ m.count 2)"
+      "(== m.count (+ (old m.count) 1))")
+    (storage-control s totals "host_mem" "mem-console-init" "0 0 0 65 0" "0 0 0 64 0"
+      "Unproved VC: ensures mem-console-init: ==")
+    (return unit))
+
   (fn run-host ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -476,6 +547,7 @@
       (fragmented s (ref totals) command)
       (linux-blocks s (ref totals) command (== i 1)))
 
+    (storage s (ref totals))
     (report-counts "host_checks" totals.checks false)
     (report-counts "host_replays" totals.replays false)
     (return (report-counts "host_controls" totals.controls true))))
