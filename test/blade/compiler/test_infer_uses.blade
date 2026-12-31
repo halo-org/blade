@@ -1,0 +1,417 @@
+(module TestInferUses
+  (export main)
+  (import Diag DirectContext DirectEffects DirectLoans DirectSources DirectResources Lex
+    Parse X64)
+
+  (axiom clone-child (nr 56) (args flags stack ptid ctid tls))
+
+  (axiom wait-child (nr 61) (args pid status options usage))
+
+  (fn check-probe ((c (ref Driver)) (expected (slice u8))) bool
+    (uses (write c) (read expected))
+    (bounds (stack 4096) (steps 288230376151711744))
+
+    (when (== (len expected) 0) (return true))
+    (for j 0 c.globals
+      (let d (at c.decl j))
+      (when (and (kind-is c d Tok.Fn) (equal (word c (+ d 1)) "probe"))
+        (let row (slot c d Tok.Uses))
+        (when (== row 0) (return false))
+        (set! c.out.used 0)
+        (for i row (next c row)
+          (when (!= i row) (text c.out " "))
+          (text c.out (word c i)))
+
+        (return (equal (window c.out.data 0 c.out.used) expected))))
+
+    (return false))
+
+  (fn analyze ((src (slice u8)) (expected (slice u8))) u64
+    (uses linux (read src expected))
+    (bounds (stack 262144) (heap 8388608) (steps 2305843009213693952))
+
+    (let (mut state) (type Driver))
+    (let c (ref state))
+    (let (mut output) (Buffer (mmap 4096) 0 false))
+    (let table (make-predictor))
+    (let tokens (view-as Token (mmap 3145728)))
+    (set! c.out (ref output))
+    (set! c.calls (view-as Fixup (link-space tokens)))
+    (set! c.nodes (view-as Node (mmap 81920)))
+    (set! c.files (view-as SourceFile (mmap 4096)))
+    (set! c.source (mmap 16384))
+    (set! c.names (view-as NameKey (mmap 1048576)))
+    (set! c.module-id (view-as u32 (mmap 16384)))
+    (set! c.symbol (view-as u32 (mmap 16384)))
+    (set! c.binding (view-as u32 (mmap 16384)))
+    (set! c.decl (view-as u32 (mmap 16384)))
+    (set! c.pc (view-as u64 (mmap 32768)))
+    (set! c.values (view-as ProofSpan (mmap 131072)))
+    (set! c.scratch (view-as u64 (mmap 32768)))
+    (set! c.count 1)
+    (set! c.buffered true)
+    (let (mut split) (len src))
+    (for i 0 (len src)
+      (set! (at c.source i) (at src i))
+      (when (== (at src i) 64)
+        (set! split i)
+        (set! (at c.source i) 32)))
+
+    (set! (at c.files 0 end) split)
+    (when (not (load-module c "inference.blade" tokens (ref table))) (return 80))
+    (when (< split (len src))
+      (set! (at c.files 1 end) (len src))
+      (when (not (load-module c "caller.blade" tokens (ref table))) (return 80)))
+    (for j 0 c.globals
+      (let d (at c.decl j))
+      (when (and (kind-is c d Tok.Fn) (not (equal (word c (+ d 1)) "legacy")))
+        (set! (at c.nodes d flat) 0x01000000)
+        (when (published c d) (set! (at c.nodes d flat) 0x02000000))))
+
+    (when (not (prepare-modules c tokens false)) (return 81))
+    (when (!= c.pure-roots 0)
+      (let (mut checked) (type (array u64 64)))
+      (check-pure c checked))
+    (check-types c)
+    (check-loans c)
+    (when (not (check-probe c expected)) (return 82))
+    (return 0))
+
+  (fn trial ((src (slice u8)) (expected (slice u8)) (code u64)) bool
+    (uses linux (syscall clone-child) (syscall wait-child) (read src expected))
+    (bounds (stack 524288) (heap 8388608) (steps 4611686018427387904))
+
+    (let pid (i64 (syscall5 56 17 0 0 0 0)))
+    (when (== pid 0)
+      (when (!= code 0)
+        (let _ (close 2)))
+      (let _ (exit-group (analyze src expected))))
+    (when (< pid 0) (return false))
+    (let (mut status) (type (array u32 1)))
+    (let child (i64 (syscall4 61 pid (ptr (view-as u8 status)) 0 0)))
+    (return (and (== child pid) (== (at status 0) (<< code 8)))))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 1048576) (heap 536870912) (steps 18446744073709551615))
+
+    (when
+      (not (trial "(module M (export) (import) (fn probe ((n u64)) u64 n))" "uses" 0))
+      (return 1))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn probe ((src (slice u8)) (dst (mut-slice u8))) unit (set! (at dst 0) (at src 0))))"
+          "uses read src write dst" 0))
+      (return 2))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (struct Item (n u64)) (fn probe ((x (ref Item)) (y (mut-ref Item))) unit (set! y.n x.n)))"
+          "uses read x write y" 0))
+      (return 3))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (struct Box (n u64)) (fn probe ((box Box)) u64 box.n))"
+          "uses read box" 0))
+      (return 4))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn probe () u64 (middle)) (fn middle () u64 (leaf)) (fn leaf () u64 (argc)))"
+          "uses linux" 0))
+      (return 5))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn leaf () u64 (argc)) (fn middle () u64 (leaf)) (fn probe () u64 (middle)))"
+          "uses linux" 0))
+      (return 6))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn a () u64 (probe)) (fn probe () u64 (b)) (fn b () u64 (+ (a) (argc))))"
+          "uses linux" 0))
+      (return 7))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (axiom host (trusted)) (fn probe () u64 (middle)) (fn middle () u64 (leaf)) (fn leaf () u64 (uses linux (trust host)) 0))"
+          "uses linux trust M.host" 0))
+      (return 8))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn argc () u64 42) (fn probe () u64 (argc)))"
+          "uses" 0))
+      (return 9))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn probe ((src (slice u8)) (dst (mut-slice u8))) unit (copy src dst)) (fn copy ((a (slice u8)) (b (mut-slice u8))) unit (set! (at b 0) (at a 0))))"
+          "uses read src write dst" 0))
+      (return 10))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (effect E (op ask () u64)) (fn probe () u64 (handle (middle) (with E (op ask () u64 7)))) (fn middle () u64 (ask)) (fn ask () u64 (E.ask)))"
+          "uses" 0))
+      (return 11))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (effect E (op ask () u64)) (fn probe () u64 (handle (ask) (with E (op ask () u64 (argc))))) (fn ask () u64 (E.ask)))"
+          "uses linux" 0))
+      (return 12))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (struct X (n u64)) (fn probe ((x (ref X))) unit (uses (write x)) (set! x.n 1)) (fn call () u64 (let (mut x) (type X)) (probe (ref x)) x.n))"
+          "uses write x" 0))
+      (return 13))
+    (when
+      (not (trial "(module M (export) (import) (fn probe () u64 (uses) 0))" "uses" 0))
+      (return 14))
+    (when
+      (not
+        (trial
+          "(module M (export f) (import) (fn f () u64 (uses linux) (g)) (fn g () u64 (argc)))"
+          "" 0))
+      (return 15))
+    (when (not (trial "(module M (export f) (import) (fn f () u64 0))" "" 4))
+      (return 16))
+    (when
+      (not
+        (trial
+          "(module M (export f) (import) (fn f () u64 (uses) (g)) (fn g () u64 (argc)))"
+          "" 4))
+      (return 17))
+    (when
+      (not
+        (trial
+          "(module M (export f) (import) (fn f ((a (slice u8))) u64 (uses) (len a)))" ""
+          4))
+      (return 18))
+    (when
+      (not
+        (trial
+          "(module M (export f) (import) (fn f ((a (mut-slice u8))) u64 (uses (read a)) (len a)))"
+          "" 4))
+      (return 19))
+    (when
+      (not
+        (trial
+          "(module M (export f) (import) (axiom ax (trusted)) (fn f () u64 (uses) (g)) (fn g () u64 (h)) (fn h () u64 (uses (trust M.ax)) 0))"
+          "" 4))
+      (return 20))
+    (when
+      (not
+        (trial
+          "(module M (export f) (import) (effect E (op ask () u64)) (fn f () u64 (uses) (q)) (fn q () u64 (E.ask)))"
+          "" 4))
+      (return 21))
+    (when (not (trial "(module M (export) (import) (fn f () u64 (uses) (argc)))" "" 4))
+      (return 22))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn f () u64 (uses) (a)) (fn a () u64 (b)) (fn b () u64 (+ (a) (argc))))"
+          "" 4))
+      (return 23))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn f () u64 (uses) (legacy)) (fn legacy () u64 (argc)))"
+          "" 4))
+      (return 24))
+    (when
+      (not
+        (trial "(module M (export) (import) (fn f () u64 (uses (trust M.fake)) 0))" ""
+          4))
+      (return 25))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn f ((a (slice u8))) u64 (uses (write a)) (len a)))"
+          "" 4))
+      (return 26))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn f ((a (slice u8))) u64 (uses (read a a)) (len a)))"
+          "" 4))
+      (return 27))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn f ((a (slice u8))) u64 (uses (read a) (read a)) (len a)))"
+          "" 4))
+      (return 28))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn f ((a (slice u8))) u64 (uses (read b)) (len a)))"
+          "" 4))
+      (return 29))
+    (when
+      (not
+        (trial "(module M (export) (import) (fn f ((n u64)) u64 (uses (read n)) n))" ""
+          4))
+      (return 30))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (struct Item (x u64)) (fn f ((s Item)) u64 (uses) s.x))"
+          "" 4))
+      (return 31))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (effect E (op ask () u64)) (fn f () u64 (uses) (handle (ask) (with E (op ask () u64 (argc))))) (fn ask () u64 (E.ask)))"
+          "" 4))
+      (return 32))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (effect E (op ask () u64) (op other () u64)) (fn f () u64 (handle (ask) (with E (op ask () u64 1)))) (fn ask () u64 (E.ask)))"
+          "" 4))
+      (return 33))
+    (when (not (trial "(module M (pure) (export) (import) (fn f () u64 (argc)))" "" 56))
+      (return 34))
+    (when
+      (not
+        (trial
+          "(module M (pure) (export) (import) (fn f () u64 (g)) (fn g () u64 (argc)))"
+          "" 56))
+      (return 35))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (struct X (n u64)) (fn f ((x (ref X))) unit (set! x.n 1)))"
+          "" 24))
+      (return 36))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (struct X (n u64)) (fn f ((x (ref X))) unit (write-x x)) (fn write-x ((x (ref X))) unit (uses (write x)) (set! x.n 1)))"
+          "" 24))
+      (return 37))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (struct X (n u64)) (fn f ((x (ref X))) unit (let y x) (set! y.n 1)))"
+          "" 24))
+      (return 38))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn f ((a (slice u8))) unit (set! (at a 0) 1)))"
+          "" 24))
+      (return 39))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn f ((a (slice u8))) unit (let w (window a 0 1)) (set! (at w 0) 1)))"
+          "" 24))
+      (return 40))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn f ((a (mut-slice u8))) unit (g a a)) (fn g ((x (slice u8)) (y (mut-slice u8))) unit (set! (at y 0) (at x 0))))"
+          "" 24))
+      (return 41))
+    (when
+      (not (trial "(module M (export legacy) (import) (fn legacy () u64 (argc)))" "" 0))
+      (return 42))
+    (when
+      (not
+        (trial
+          "(module A (export leaf) (import) (axiom io (trusted)) (fn leaf () u64 (uses (trust io)) 1))@(module M (export) (import A) (fn probe () u64 (leaf)))"
+          "uses trust A.io" 0))
+      (return 43))
+    (when
+      (not
+        (trial
+          "(module A (export leaf) (import) (axiom io (trusted)) (fn leaf () u64 (uses (trust io)) 1))@(module M (export call) (import A) (axiom io (trusted)) (fn call () u64 (uses (trust M.io)) (leaf)))"
+          "" 4))
+      (return 44))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn legacy () u64 (uses (trust unresolved)) 0) (fn f () u64 (legacy)))"
+          "" 4))
+      (return 45))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (axiom ax (trusted)) (fn probe () u64 (proof (by trust ax)) 1))"
+          "uses trust M.ax" 0))
+      (return 46))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (axiom ax (trusted)) (fn f () u64 (uses) (proof (by trust ax)) 1))"
+          "" 4))
+      (return 47))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn probe ((n u64)) u64 (let (mut i) (+ n 1)) (set! i 3) i))"
+          "uses" 0))
+      (return 48))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (fn probe () u8 (let (mut x) (type (array u8 4))) (set! (at x 0) 1) (at x 0)))"
+          "uses" 0))
+      (return 49))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (struct Box (n u64)) (fn probe ((x Box)) u64 (let (mut y) x) (set! y.n 3) y.n))"
+          "uses read x" 0))
+      (return 50))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (struct X (n u64)) (fn legacy ((x (ref X))) unit (uses (write x)) (set! x.n 1)) (fn probe () u64 (let (mut x) (type X)) (legacy (ref x)) x.n))"
+          "uses" 0))
+      (return 51))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (struct X (n u64)) (fn f ((x (ref X)) (y (ref X))) unit (uses (write x) (read y)) (spec (requires (disjoint x y)) (ensures true)) (set! x.n y.n)))"
+          "" 0))
+      (return 52))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (struct Box (data (mut-slice u8))) (fn f ((b Box)) unit (let (mut tmp) b) (set! (at tmp.data 0) 1)))"
+          "" 24))
+      (return 53))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (struct Box (data (mut-slice u8))) (fn f ((b Box)) unit (let (mut tmp) (type Box b)) (set! (at tmp.data 0) 1)))"
+          "" 24))
+      (return 54))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (struct Box (data (mut-slice u8))) (struct Pair (first Box)) (fn f ((p Pair)) unit (let (mut tmp) p) (set! (at tmp.first.data 0) 1)))"
+          "" 24))
+      (return 55))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (struct Box (data (mut-slice u8))) (fn f ((b Box)) unit (let (mut tmp) b) (write-box (ref tmp))) (fn write-box ((p (ref Box))) unit (uses (write p)) (set! (at p.data 0) 1)))"
+          "" 24))
+      (return 56))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (struct X (n u64)) (fn f ((x (ref X))) unit (set-it (mut-ref x.n))) (fn set-it ((x (mut-ref u64))) unit unit))"
+          "" 24))
+      (return 57))
+    (return 0)))
