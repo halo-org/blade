@@ -1,5 +1,6 @@
 (module Normalize
-  (export normalize expand-control FoldPrefix Destination StepsLiteral StackLiteral)
+  (export normalize expand-control FoldPrefix Destination LocalTemp DeferredUse
+    StepsLiteral StackLiteral)
   (import Lex Parse Diag)
 
   (const FoldPrefix u32 0)
@@ -136,23 +137,20 @@
 
   (fn plan-body ((nodes (mut-slice Node)) (plans (mut-slice u8)) (i u64)) unit
     (uses (write nodes plans))
-    (bounds (stack 184) (steps 89128994))
+    (bounds (stack 184) (steps 50855963))
 
-    (let first (+ i 1))
-    (let (mut child) first)
+    (let (mut child) (+ i 1))
     (let limit (u64 (at nodes i end)))
     (assert (<= limit 262144))
-    (for step first limit
-      (invariant (>= step first))
+    (for step i limit
+      (invariant (>= step i))
       (when (>= child limit) (return unit))
-      (let item (ref (at nodes child)))
-      (if (== item.end limit)
-        (body
-          (plan-result nodes plans child (at nodes i flat) false))
-        (body
-          (when (or (== item.kind Tok.Head) (control item.kind))
-            (plan-result nodes plans child Destination.Statement false))))
-      (set! child item.end)))
+      (let (mut mode) (u32 Destination.Statement))
+      (when (== (at nodes child end) limit) (set! mode (at nodes i flat)))
+      (when (== (at nodes child kind) Tok.Call)
+        (set! (at nodes child flat) Destination.Statement))
+      (plan-result nodes plans child mode false)
+      (set! child (at nodes child end))))
 
   (fn plan-control ((nodes (mut-slice Node)) (plans (mut-slice u8)) (i u64)) bool
     (uses (write nodes plans))
@@ -255,7 +253,7 @@
       (offsets (mut-slice u32))
       (plans (mut-slice u8))) bool
     (uses linux (read path src) (write nodes offsets plans))
-    (bounds (stack 848) (steps 171152297965714))
+    (bounds (stack 848) (steps 161119329340210))
 
     (let (mut visit) (type (array u8 128)))
     (let tags (u64 101))
@@ -290,6 +288,7 @@
           (== tag Tok.Set))
         (set! (at visit tag) Visit.Binding)))
 
+    (set! (at visit Tok.Call) Visit.Plan)
     (set! (at visit Tok.OpenRecord) Visit.Drop)
     (set! (at visit Tok.Mut) Visit.Drop)
     (set! (at visit Tok.Steps) Visit.Drop)
@@ -421,7 +420,12 @@
               (diag-header 3 "invalid escape statement")
               (diag-span path src node.start node.size "expected exactly one value")
               (return false))
-            (when (== kind Tok.Body) (plan-body nodes plans i))
+            (when (and (== kind Tok.Call) (not (valid-call node.flat))) (return false))
+            (when
+              (or
+                (== kind Tok.Body)
+                (and (== kind Tok.Call) (== node.flat Destination.Statement)))
+              (plan-body nodes plans i))
             (when (and (control kind) (not (plan-control nodes plans i)))
               (diag-header 3 "invalid match payload binder")
               (diag-span path src node.start node.size
@@ -433,10 +437,12 @@
                 (set! (at nodes child flat) OpenRecordName)
                 (set! j (+ j 1))
                 (set! (at nodes child end) j))
-              (let first (at nodes j kind))
-              (when (and (!= first Tok.Layout) (!= first Tok.Generic))
+              (when
+                (and
+                  (!= (at nodes j kind) Tok.Layout)
+                  (!= (at nodes j kind) Tok.Generic))
                 (set! (at plans j) Gap.Layout)
-                (when (== first Tok.Inv) (set! j (at nodes j end)))
+                (when (== (at nodes j kind) Tok.Inv) (set! j (at nodes j end)))
                 (plan-offsets nodes plans j node.end))))
           (when (== role Visit.Fold)
             (set! total
@@ -535,6 +541,81 @@
                 (set! copy.end right)))))
         (set! right-edge target))))
 
+  (const LocalTemp u32 0x0d000000)
+
+  (const DeferredUse u32 0x03000000)
+
+  (enum Flow u32
+    (Try 0x0e000000)
+    (Coalesce 0x0e000001)
+    (Defer 0x0e000002))
+
+  (fn valid-call ((flat u32)) bool
+    (uses linux)
+    (bounds (stack 160) (steps 384))
+
+    (when (== flat Flow.Defer)
+      (diag-header 3 "'defer' must be a statement inside a body")
+      (return false))
+    (when (or (== flat Flow.Try) (== flat Flow.Coalesce))
+      (diag-header 3 "'try' and 'or-else' yield a value; use 'let _' to discard it")
+      (return false))
+    true)
+
+  (fn mark-exits
+    ((path (slice u8)) (src (slice u8)) (nodes (mut-slice Node)) (count u64)) bool
+    (uses linux (read path src) (write nodes))
+    (bounds (stack 640) (steps 1000000000))
+
+    (let (mut site) (type u64))
+    (let (mut error) "")
+    (let (mut scope) (type u64))
+    (let (mut cleanup) (type u64))
+    (assert (<= count 262144))
+    (for i 0 count
+      (invariant (<= i count))
+      (let n (ref (at nodes i)))
+      (when (and (== n.kind Tok.Body) (>= i scope)) (set! scope n.end))
+      (when (and (< i scope) (== (len error) 0))
+        (set! site i)
+        (when (and (< i cleanup) (or (== n.kind Tok.Return) (== n.kind Tok.Escape)))
+          (set! error "cannot exit a deferred cleanup"))
+        (when (== n.kind Tok.Head)
+          (let name (window src n.start n.size))
+          (cond
+            (on (matches-word name "defer")
+              (body
+                (set! n.kind Tok.Call)
+                (set! n.flat Flow.Defer)
+                (if (or (< i cleanup) (== (+ i 1) n.end))
+                  (body
+                    (set! error "expected a nonempty, non-nested cleanup"))
+                  (body
+                    (set! cleanup n.end)
+                    (when (== (at nodes (+ i 1) kind) Tok.Body)
+                      (set! (at nodes (+ i 1) flat) Destination.Statement))))))
+            (on (matches-word name "try")
+              (body
+                (set! n.flat Flow.Try)
+                (when (or (== (+ i 1) n.end) (!= (at nodes (+ i 1) end) n.end))
+                  (set! error "expected (try expression)"))
+                (when (< i cleanup) (set! error "cannot exit a deferred cleanup"))))
+            (body
+              (when (matches-word name "or-else")
+                (set! n.flat Flow.Coalesce)
+                (when
+                  (or
+                    (== (+ i 1) n.end)
+                    (== (at nodes (+ i 1) end) n.end)
+                    (!= (at nodes (at nodes (+ i 1) end) end) n.end))
+                  (set! error "expected (or-else expression fallback)"))))))))
+
+    (when (!= (len error) 0)
+      (diag-header 3 "invalid control form")
+      (diag-span path src (at nodes site start) (at nodes site size) error)
+      (return false))
+    true)
+
   (fn expand-tree
     ((path (slice u8))
       (src (slice u8))
@@ -555,6 +636,7 @@
       (invariant (<= chunk chunks))
       (set! (at blocks chunk) 0))
 
+    (when (not (mark-exits path src nodes count)) (return false))
     (when (not (plan-tree path src nodes count offsets plans)) (return false))
     (let total (at offsets count))
     (when (> total (len nodes))
@@ -770,6 +852,229 @@
     (let (mut empty) (type Node))
     (return empty))
 
+  (struct Unwind
+    (active u64)
+    (walk u64)
+    (resume u64)
+    (depth u32)
+    (action u32)
+    (name u32)
+    (leaves bool))
+
+  (fn fixed ((x (ref Expansion)) (n Node) (k u32) (width u64) (flat u64)) unit
+    (uses (write x))
+    (bounds (stack 56) (steps 96))
+
+    (when (>= x.count (len x.out))
+      (set! x.error true)
+      (return unit))
+    (set! (at x.out x.count) (Node k n.start n.size (+ x.count width) flat))
+    (set! x.count (+ x.count 1)))
+
+  (fn split-outcome ((x (ref Expansion)) (n Node) (name u32) (end u64)) unit
+    (uses (write x))
+    (bounds (stack 112) (steps 1280))
+
+    (when (> x.depth 253)
+      (set! x.error true)
+      (return unit))
+    (append-node x n Tok.If end 0)
+    (fixed x n Tok.On 3 2)
+    (fixed x n Tok.Name 1 name)
+    (fixed x n Tok.Name 1 0)
+    (fixed x n Tok.Body 4 0)
+    (fixed x n Tok.Case 3 0)
+    (fixed x n Tok.Name 1 name)
+    (fixed x n Tok.Name 1 0)
+    (append-node x n Tok.Body end 0))
+
+  (fn continue-exit ((x (ref Expansion)) (src (slice Node)) (s (ref Unwind))) u64
+    (uses (write x s) (read src))
+    (bounds (stack 152) (steps 512))
+
+    (let local (or (== s.action 0) (== s.action Tok.Name)))
+    (when
+      (and
+        (!= s.walk 0)
+        (or (not local) (== (at src s.walk size) (at x.open (- x.depth 1)))))
+      (when local (set! s.active (at src s.walk start)))
+      (let first (+ s.walk 1))
+      (return (+ first (u64 (== (at src first kind) Tok.Body)))))
+    (set! s.walk 0)
+    (when (!= s.action 0)
+      (let n (at x.out (& s.name 0x3ffff)))
+      (when (not local)
+        (when (>= x.depth 256) (set! x.error true))
+        (fixed x n s.action 2 0)
+        (set! s.leaves true))
+      (fixed x n Tok.Name 1 s.name))
+    s.resume)
+
+  (fn end-flow ((x (ref Expansion)) (src (slice Node)) (s (ref Unwind)) (i u64)) u64
+    (uses (write x s) (read src))
+    (bounds (stack 256) (steps 2500))
+
+    (let depth (- x.depth 1))
+    (let top (at x.open depth))
+    (let n (ref (at x.out top)))
+    (let (mut action) (u32 0))
+    (if (and (== n.kind Tok.Body) (!= s.active 0) (== (at src s.active size) top))
+      (body
+        (when s.leaves
+          (set! s.active (at src s.active start))
+          (return i)))
+      (body
+        (set! x.depth depth)
+        (set! n.end x.count)
+        (when (== n.kind Tok.Body)
+          (when (and s.leaves (!= depth 0))
+            (let parent (ref (at x.out (at x.open (- depth 1)))))
+            (when (and (== parent.kind Tok.If) (< i parent.end))
+              (set! parent.flat (| parent.flat LastArm))))
+          (return i))
+        (when (== n.kind Tok.If)
+          (set! s.leaves (and s.leaves (!= (& n.flat LastArm) 0)))
+          (set! n.flat (& n.flat 0x7fffffff))
+          (return i))
+        (set! s.leaves
+          (or
+            (== n.kind Tok.Return)
+            (== n.kind Tok.Escape)
+            (and (== n.kind Tok.Assert) (== n.flat MatchFallback))))
+        (when (or (== n.kind Tok.Fn) (== n.kind Tok.Op))
+          (set! s.active n.flat)
+          (set! n.flat 0))
+        (when (or (!= n.kind Tok.Let) (< n.flat Flow.Try)) (return i))
+        (set! action (- n.flat Flow.Try))
+        (set! n.flat ImmutableBinding)
+        (let name (at x.out (+ top 1) flat))
+        (when (or (== action 0) (== action 1))
+          (split-outcome x (at x.out top) name (at x.out (at x.open (- depth 1)) end))
+          (when (or x.error (== action 1)) (return i))
+          (set! action Tok.Return))
+        (set! s.name name)))
+    (set! s.action action)
+    (set! s.depth x.depth)
+    (set! s.walk s.active)
+    (set! s.resume i)
+    (continue-exit x src s))
+
+  (fn start-flow ((x (ref Expansion)) (src (mut-slice Node)) (s (ref Unwind)) (i u64))
+    u64
+    (uses (write x src s))
+    (bounds (stack 232) (steps 1152))
+
+    (let n (ref (at src i)))
+    (let k n.kind)
+    (let first (+ i 1))
+    (set! s.leaves false)
+    (let (mut owner) (type u64))
+    (when (!= x.depth 0) (set! owner (at x.open (- x.depth 1))))
+    (when (and (== k Tok.Call) (== n.flat Destination.Statement))
+      (when (!= (at x.out owner kind) Tok.Body) (set! x.error true))
+      (set! n.start s.active)
+      (set! n.size owner)
+      (set! s.active i)
+      (return n.end))
+    (when (and (!= s.active 0) (== s.walk 0))
+      (let parent (ref (at x.out owner)))
+      (let exit (or (== k Tok.Return) (== k Tok.Escape)))
+      (when
+        (or exit
+          (and
+            (== (at src s.active size) owner)
+            (== n.end parent.end)
+            (!= parent.flat Destination.Statement)
+            (!= parent.flat Destination.Tail)
+            (or (== k Tok.If) (not (is-statement k)))))
+        (let (mut action) (u32 Tok.Name))
+        (when exit (set! action k))
+        (append-node x (at src i) Tok.Let n.end (+ Flow.Try action))
+        (fixed x (at src i) Tok.Name 1 (| (u64 LocalTemp) x.count))
+        (when exit (return first))))
+    (when
+      (and
+        (or (== k Tok.Head) (== k Tok.Call))
+        (or (== n.flat Flow.Try) (== n.flat Flow.Coalesce)))
+      (when (!= k Tok.Head)
+        (set! x.error true)
+        (return first))
+      (append-node x (at src i) Tok.Body n.end 0)
+      (append-node x (at src i) Tok.Let (at src first end) n.flat)
+      (fixed x (at src i) Tok.Name 1 (| SyntheticName x.count))
+      (return first))
+    (let (mut flat) n.flat)
+    (when (or (== k Tok.Fn) (== k Tok.Op))
+      (set! flat s.active)
+      (set! s.active 0))
+    (when (and (== k Tok.Name) (>= flat SyntheticName))
+      (if (== (at src (- i 1) kind) Tok.Let)
+        (body
+          (set! flat (| SyntheticName x.count))
+          (set! n.flat flat))
+        (body
+          (set! flat (at src (& flat 0x3ffff) flat)))))
+    (when
+      (and
+        (!= s.walk 0)
+        (== (& flat 0xff000000) 0)
+        (or (== k Tok.Name) (== k Tok.Head) (== k Tok.Call)))
+      (set! flat (| DeferredUse flat)))
+    (append-node x (at src i) k (* n.end (u32 (is-head k))) flat)
+    first)
+
+  (fn has-exits ((nodes (slice Node)) (count u64)) bool
+    (uses (read nodes))
+    (bounds (stack 80) (steps 16000000))
+
+    (assert (<= count 262144))
+    (for i 0 count
+      (invariant (<= i count))
+      (let n (ref (at nodes i)))
+      (when
+        (or
+          (== n.flat Flow.Try)
+          (== n.flat Flow.Coalesce)
+          (and (== n.kind Tok.Call) (== n.flat Destination.Statement)))
+        (return true)))
+
+    false)
+
+  (fn run-exits ((x (ref Expansion)) (count u64) (src (mut-slice Node)) (fuel u64)) u64
+    (uses (write x src))
+    (bounds (stack 368) (steps 8000000000))
+
+    (let (mut s) (type Unwind))
+    (set! x.count 0)
+    (let (mut cursor) (u64 0))
+    (assert (<= fuel 1310720))
+    (for step 0 fuel
+      (invariant (<= step fuel))
+      (when x.error (return 0))
+      (cond
+        (on (and (!= s.walk 0) (== x.depth s.depth) (== cursor (at src s.walk end)))
+          (body
+            (set! s.walk (at src s.walk start))
+            (set! cursor (continue-exit x src (ref s)))))
+        (on (and (!= x.depth 0) (>= cursor (at x.out (at x.open (- x.depth 1)) end)))
+          (body
+            (set! cursor (end-flow x src (ref s) cursor))))
+        (on (>= cursor count) (body (return x.count)))
+        (body
+          (set! cursor (start-flow x src (ref s) cursor)))))
+
+    0)
+
+  (fn clear-exits ((scratch (mut-slice Node)) (total u64)) unit
+    (uses (write scratch))
+    (bounds (stack 136) (steps 10000000))
+
+    (let blank (blank-node))
+    (assert (<= total 262144))
+    (for clear 0 total
+      (invariant (<= clear total))
+      (set! (at scratch clear) blank)))
+
   (fn expand-control ((nodes (mut-slice Node)) (count u64) (scratch (mut-slice Node)))
     u64
     (uses (write nodes scratch))
@@ -783,13 +1088,15 @@
     (assert (<= count 262144))
     (let first (u64 (first-control nodes 0 count)))
     (assert (<= first 262144))
-    (when (== first count) (return count))
-    (when (> count (len scratch)) (return 0))
     (let (mut frames) (type (array u32 256)))
     (let (mut expansion) (type Expansion))
     (set! expansion.out nodes)
     (set! expansion.open (window frames 0 256))
     (let (mut start) 0)
+    (when (== first count)
+      (when (not (has-exits nodes count)) (return count))
+      (set! start count))
+    (when (> count (len scratch)) (return 0))
     (for position 0 first
       (invariant (<= position first))
       (when (== position start)
@@ -816,10 +1123,22 @@
         (set! next (expand-node (ref expansion) scratch cursor))))
 
     (close-lists (ref expansion) count)
-    (let blank (blank-node))
     (for j start count
       (invariant (>= j start))
-      (set! (at scratch j) blank))
+      (set! (at scratch j) (blank-node)))
 
+    (when
+      (and
+        (not expansion.error)
+        (or (== first count) (has-exits nodes expansion.count)))
+      (when (> expansion.count (len scratch)) (return 0))
+      (let total (u64 expansion.count))
+      (assert (<= total 262144))
+      (for copy 0 total
+        (invariant (<= copy total))
+        (set! (at scratch copy) (at nodes copy)))
+
+      (set! expansion.count (run-exits (ref expansion) total scratch 1310720))
+      (clear-exits scratch total))
     (when (!= (| expansion.depth (u64 expansion.error)) 0) (return 0))
     (return expansion.count)))
