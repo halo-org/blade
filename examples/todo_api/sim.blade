@@ -1,0 +1,195 @@
+(module TodoReplay
+  (export main)
+  (import TodoWire Net RecordStore Metrics FmtBuf)
+
+  (enum Failure u8
+    (None 0)
+    (Truncate 1)
+    (Drop 2))
+
+  (struct Link
+    (net MemNet)
+    (peer u64)
+    (drop bool))
+
+  (fn crlf ((out (ref Formatter))) unit
+    (uses (write out))
+
+    (let _ (fb-byte out 13))
+    (let _ (fb-byte out 10))
+    (return unit))
+
+  (fn request
+    ((net (mut-ref MemNet))
+      (client u64)
+      (line (slice u8))
+      (data (slice u8))
+      (short bool)) unit
+    (uses (write net) (read line data))
+
+    (let (mut buf) (type (array u8 512)))
+    (let (mut w) (type Formatter (fb-init buf)))
+    (let _ (fb-str (mut-ref w) line))
+    (let _ (fb-str (mut-ref w) " HTTP/1.1"))
+    (crlf (mut-ref w))
+    (let _ (fb-str (mut-ref w) "Host: localhost"))
+    (crlf (mut-ref w))
+    (when (!= (len data) 0)
+      (let _ (fb-str (mut-ref w) "Content-Type: application/json"))
+      (crlf (mut-ref w))
+      (let _ (fb-str (mut-ref w) "Content-Length: "))
+      (let _ (fb-u64 (mut-ref w) (+ (len data) (u64 short))))
+      (crlf (mut-ref w)))
+    (crlf (mut-ref w))
+    (let n (fb-str (mut-ref w) data))
+    (assert (fb-ok (ref w)))
+    (assert (== (mem-net-send-all net client (window buf 0 n)) n))
+    (return unit))
+
+  (fn check ((bytes (slice u8)) (code u64) (tail (slice u8))) unit
+    (uses (read bytes tail))
+
+    (assert (>= (len bytes) 12))
+    (assert (== (at bytes 9) (+ 48 (/ code 100))))
+    (assert (== (at bytes 10) (+ 48 (% (/ code 10) 10))))
+    (assert (== (at bytes 11) (+ 48 (% code 10))))
+    (let n (len tail))
+    (assert (<= n 128))
+    (assert (>= (len bytes) (+ n 4)))
+    (let start (- (len bytes) n))
+    (assert (== (at bytes (- start 4)) 13))
+    (assert (== (at bytes (- start 3)) 10))
+    (assert (== (at bytes (- start 2)) 13))
+    (assert (== (at bytes (- start 1)) 10))
+    (for i 0 n
+      (invariant (<= i n))
+      (assert (== (at bytes (+ start i)) (at tail i))))
+
+    (return unit))
+
+  (fn exchange
+    ((db (mut-ref Store))
+      (counter (mut-ref Counter))
+      (chunk u64)
+      (line (slice u8))
+      (data (slice u8))
+      (fault Failure)
+      (code u64)
+      (want (slice u8))) unit
+    (uses (write db counter) (read line data want))
+
+    (let (mut listeners) (type (array MemListener 1)))
+    (let (mut pipes) (type (array MemPipe 1)))
+    (let (mut pool) (type (array u8 4096)))
+    (let (mut link)
+      (type Link (Link (mem-net-init listeners pipes pool) 0 (== fault Failure.Drop))))
+    (let listener (mem-net-listen (mut-ref link.net) 8080 1))
+    (let client (mem-net-connect (mut-ref link.net) Loopback 8080))
+    (let server (mem-net-accept (mut-ref link.net) listener))
+    (assert (>= (i64 server) 0))
+    (set! link.peer client)
+    (mem-net-configure (mut-ref link.net) chunk 0)
+    (request (mut-ref link.net) client line data (== fault Failure.Truncate))
+    (let failed
+      (handle (serve db counter server)
+        (with Network (state link)
+          (op net-listen ((port u16) (backlog u32)) i64
+            (return (mem-net-listen (ref link.net) port backlog)))
+          (op net-accept ((listener u64)) i64
+            (return (mem-net-accept (ref link.net) listener)))
+          (op net-connect ((ip-be u32) (port u16)) i64
+            (return (mem-net-connect (ref link.net) ip-be port)))
+          (op net-send ((conn u64) (src (slice u8))) i64
+            (let sent (mem-net-send (ref link.net) conn src))
+            (when link.drop
+              (assert (> (i64 sent) 0))
+              (let peer link.peer)
+              (assert (== (mem-net-close (ref link.net) peer) 0))
+              (set! link.drop false))
+            (return (i64 sent)))
+          (op net-recv ((conn u64) (dst (mut-slice u8))) i64
+            (return (mem-net-recv (ref link.net) conn dst)))
+          (op net-close ((handle u64)) i64
+            (return (mem-net-close (ref link.net) handle))))))
+    (assert (== failed (u64 (== fault Failure.Drop))))
+    (assert (== (mem-net-close (mut-ref link.net) server) 0))
+    (when (!= fault Failure.Drop)
+      (mem-net-configure (mut-ref link.net) 2048 0)
+      (let (mut bytes) (type (array u8 2048)))
+      (let n (mem-net-recv (mut-ref link.net) client bytes))
+      (assert (<= n 2048))
+      (check (window bytes 0 n) code want)
+      (assert (== (mem-net-close (mut-ref link.net) client) 0)))
+    (assert (== (mem-net-close (mut-ref link.net) listener) 0))
+    (assert (== (mem-net-connections (ref link.net)) 0))
+    (return unit))
+
+  (fn scenario ((chunk u64)) unit
+    (let (mut rows) (type (array RecordSlot 1)))
+    (let (mut data) (type (array u8 48)))
+    (let (mut undo) (type (array u8 1)))
+    (let (mut db) (type Store (store-init rows data undo)))
+    (let (mut total) (type Counter (counter-init)))
+    (let add "POST /todos")
+    (let title "{\"title\":\"eat\"}")
+    (let patch "PATCH /todos/1")
+    (let done "{\"done\":true}")
+    (let result "{\"id\":1,\"title\":\"eat\",\"done\":true}")
+    (let err "{\"error\":true}")
+    (exchange (mut-ref db) (mut-ref total) chunk add title Failure.Truncate 400 err)
+    (exchange (mut-ref db) (mut-ref total) chunk add done Failure.None 400 err)
+    (exchange
+      (mut-ref db)
+      (mut-ref total) chunk add "{\"title\":\"  \"}" Failure.None 400 err)
+    (exchange
+      (mut-ref db)
+      (mut-ref total) chunk add "{\"title\":\"x\",\"title\":\"y\"}" Failure.None 400
+      err)
+    (exchange
+      (mut-ref db)
+      (mut-ref total) chunk add "{\"title\":\"x\"}1" Failure.None 400 err)
+    (exchange
+      (mut-ref db)
+      (mut-ref total) chunk add "{\"title\":\"one\\ntwo\"}" Failure.None 400 err)
+    (exchange
+      (mut-ref db)
+      (mut-ref total) chunk add
+      "{\"title\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}" Failure.None
+      413 err)
+    (assert (== (store-len (ref db)) 0))
+    (exchange
+      (mut-ref db)
+      (mut-ref total) chunk add title Failure.None 201
+      "{\"id\":1,\"title\":\"eat\",\"done\":false}")
+    (exchange (mut-ref db) (mut-ref total) chunk add title Failure.None 409 err)
+    (exchange
+      (mut-ref db)
+      (mut-ref total) chunk add "{\"title\":\"full\"}" Failure.None 409 err)
+    (exchange (mut-ref db) (mut-ref total) chunk patch done Failure.Drop 0 "")
+    (exchange
+      (mut-ref db)
+      (mut-ref total) chunk "GET /todos/1" "" Failure.None 200 result)
+    (exchange (mut-ref db) (mut-ref total) chunk patch done Failure.None 200 result)
+    (exchange
+      (mut-ref db)
+      (mut-ref total) chunk "GET /todos/1" "" Failure.None 200 result)
+    (assert (== (store-len (ref db)) 1))
+    (exchange
+      (mut-ref db)
+      (mut-ref total) chunk "DELETE /todos/1" "" Failure.None 204 "")
+    (exchange
+      (mut-ref db)
+      (mut-ref total) chunk "DELETE /todos/1" "" Failure.None 404 err)
+    (exchange (mut-ref db) (mut-ref total) chunk "GET /todos" "" Failure.None 200 "[]")
+    (assert (== (store-len (ref db)) 0))
+    (return unit))
+
+  (fn main () u64
+    (spec
+      (ensures (== result 0)))
+
+    (for i 0 64
+      (invariant (<= i 64))
+      (scenario (+ i 1)))
+
+    (return 0)))

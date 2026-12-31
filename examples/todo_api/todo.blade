@@ -1,0 +1,169 @@
+(module TodoApi
+  (pure)
+  (export TodoOp apply-todo)
+  (import RecordStore FmtBuf Metrics)
+
+  (enum TodoOp u8
+    (List 0)
+    (Get 1)
+    (Create 2)
+    (Rename 3)
+    (Complete 4)
+    (Reopen 5)
+    (Delete 6)
+    (Health 7)
+    (Stats 8))
+
+  (fn valid-title ((s (slice u8))) bool
+    (uses (read s))
+    (spec
+      (ensures (implies result (<= (len s) 48)) (implies result (!= (len s) 0))))
+
+    (let n (len s))
+    (when (== n 0) (return false))
+    (when (> n 48) (return false))
+    (let (mut visible) (type bool false))
+    (for i 0 n
+      (invariant (<= i n))
+      (let c (at s i))
+      (when (or (< c 32) (> c 126) (== c 34) (== c 92)) (return false))
+      (when (!= c 32) (set! visible true)))
+
+    (return visible))
+
+  (fn same ((s (slice u8)) (title (slice u8))) bool
+    (uses (read s title))
+
+    (let n (len s))
+    (when (!= n (len title)) (return false))
+    (assert (<= n 48))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (!= (at s i) (at title i)) (return false)))
+
+    (return true))
+
+  (fn duplicate ((db (ref Store)) (except u64) (title (slice u8))) bool
+    (uses (read db title))
+
+    (let rows (store-rows db))
+    (let n (len rows))
+    (assert (<= n 128))
+    (for i 0 n
+      (invariant (<= i n))
+      (let id (at rows i id))
+      (when (and (!= id except) (same (store-get db id) title)) (return true)))
+
+    (return false))
+
+  (fn emit-item ((db (ref Store)) (id u64) (out (ref Formatter))) unit
+    (uses (read db) (write out))
+
+    (let rows (store-rows db))
+    (let i (store-index-of db id))
+    (let text (store-get db id))
+    (let _ (fb-str out "{\"id\":"))
+    (let _ (fb-u64 out id))
+    (let _ (fb-str out ",\"title\":\""))
+    (let n (len text))
+    (assert (<= n 48))
+    (for j 0 n
+      (invariant (<= j n))
+      (let _ (fb-byte out (at text j))))
+
+    (let _ (fb-str out "\",\"done\":"))
+    (let _ (fb-bool out (!= (at rows i flags) 0)))
+    (let _ (fb-byte out 125))
+    (return unit))
+
+  (fn emit-list ((db (ref Store)) (out (ref Formatter))) unit
+    (uses (read db) (write out))
+
+    (let rows (store-rows db))
+    (let n (len rows))
+    (assert (<= n 128))
+    (let _ (fb-byte out 91))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (!= i 0)
+        (let _ (fb-byte out 44)))
+      (emit-item db (at rows i id) out))
+
+    (let _ (fb-byte out 93))
+    (return unit))
+
+  (fn flag ((db (ref Store)) (id u64)) u64
+    (uses (read db))
+
+    (let rows (store-rows db))
+    (return (at rows (store-index-of db id) flags)))
+
+  (fn copy-title ((db (ref Store)) (id u64) (copy (mut-slice u8))) u64
+    (uses (read db) (write copy))
+    (spec
+      (ensures (<= result (len copy))))
+
+    (let data (store-get db id))
+    (let n (len data))
+    (assert (<= n 48))
+    (for i 0 48
+      (invariant (<= i 48))
+      (when (< i n) (set! (at copy i) (at data i))))
+
+    (assert (<= n (len copy)))
+    (return n))
+
+  (fn edit ((db (mut-ref Store)) (id u64) (action TodoOp) (title (slice u8))) bool
+    (uses (write db) (read title))
+
+    (when (== action TodoOp.Rename)
+      (let done (flag db id))
+      (return (store-update db id done 0 title)))
+    (let (mut copy) (type (array u8 48)))
+    (let n (copy-title db id copy))
+    (return (store-update db id (u64 (== action TodoOp.Complete)) 0 (window copy 0 n))))
+
+  (fn apply-todo
+    ((db (mut-ref Store))
+      (requests (mut-ref Counter))
+      (action TodoOp)
+      (id u64)
+      (title (slice u8))
+      (out (mut-ref Formatter))) u64
+    (uses (write db requests out) (read title))
+    (spec
+      (ensures (>= result 200) (<= result 413)))
+
+    (let total (counter-add requests 1))
+    (when (== action TodoOp.Health)
+      (let _ (fb-str out "{\"ok\":true}"))
+      (return 200))
+    (when (== action TodoOp.Stats)
+      (let _ (fb-str out "{\"requests\":"))
+      (let _ (fb-u64 out total))
+      (let _ (fb-str out ",\"todos\":"))
+      (let count (store-len db))
+      (let _ (fb-u64 out count))
+      (let _ (fb-byte out 125))
+      (return 200))
+    (when (== action TodoOp.List)
+      (emit-list db out)
+      (return 200))
+    (when (or (== action TodoOp.Create) (== action TodoOp.Rename))
+      (when (> (len title) 48) (return 413))
+      (when (not (valid-title title)) (return 400)))
+    (when (== action TodoOp.Create)
+      (when (duplicate db 0 title) (return 409))
+      (let created (store-create db 0 0 0 title))
+      (when (== created 0) (return 409))
+      (emit-item db created out)
+      (return 201))
+    (when (>= (store-index-of db id) (store-len db)) (return 404))
+    (when (== action TodoOp.Delete)
+      (assert (store-delete db id))
+      (return 204))
+    (when (!= action TodoOp.Get)
+      (when (and (== action TodoOp.Rename) (duplicate db id title)) (return 409))
+      (when (not (edit db id action title)) (return 409)))
+    (emit-item db id out)
+    (return 200)))

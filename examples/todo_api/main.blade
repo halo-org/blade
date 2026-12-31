@@ -1,0 +1,70 @@
+(module TodoLinux
+  (export main)
+  (import TodoWire Net LinuxNet RecordStore Metrics CliArgs FmtBuf)
+
+  (fn listen ((port u16) (limit u64)) bool
+    (uses linux)
+
+    (let (mut net) (type LinuxNet))
+    (let listener (linux-net-listen (mut-ref net) port 8))
+    (when (< (i64 listener) 0) (return false))
+    (let actual (linux-net-port (mut-ref net) listener))
+    (let (mut buf) (type (array u8 8)))
+    (let (mut msg) (type Formatter (fb-init buf)))
+    (let _ (fb-u64 (mut-ref msg) actual))
+    (let length (fb-byte (mut-ref msg) 10))
+    (when (or (== actual 0) (!= (write 1 (window buf 0 length)) length))
+      (let _ (linux-net-close listener))
+      (return false))
+    (let (mut rows) (type (array RecordSlot 8)))
+    (let (mut data) (type (array u8 384)))
+    (let (mut undo) (type (array u8 1)))
+    (let (mut db) (type Store (store-init rows data undo)))
+    (let (mut counter) (type Counter (counter-init)))
+    (for i 0 64
+      (invariant (<= i 64))
+      (when (== i limit) (return (== (linux-net-close listener) 0)))
+      (let fd (linux-net-accept listener))
+      (when (< (i64 fd) 0)
+        (let _ (linux-net-close listener))
+        (return false))
+      (let _
+        (handle (serve (mut-ref db) (mut-ref counter) fd)
+          (with Network (state net)
+            (op net-listen ((port u16) (backlog u32)) i64
+              (return (linux-net-listen net port backlog)))
+            (op net-accept ((listener u64)) i64
+              (return (linux-net-accept listener)))
+            (op net-connect ((ip-be u32) (port u16)) i64
+              (return (linux-net-connect net ip-be port)))
+            (op net-send ((conn u64) (src (slice u8))) i64
+              (return (linux-net-send conn src)))
+            (op net-recv ((conn u64) (dst (mut-slice u8))) i64
+              (return (linux-net-recv conn dst)))
+            (op net-close ((handle u64)) i64
+              (return (linux-net-close handle))))))
+      (let _ (linux-net-close fd)))
+
+    (return (== (linux-net-close listener) 0)))
+
+  (fn main () u64
+    (uses linux)
+    (spec
+      (ensures (<= result 1)))
+
+    (when (== (argc) 1)
+      (when (listen 0 64) (return 0))
+      (return 1))
+    (when (!= (argc) 3) (return 1))
+    (let port (arg-u64 (argv 1)))
+    (let count (arg-u64 (argv 2)))
+    (when
+      (or
+        (not port.ok)
+        (> port.value 65535)
+        (not count.ok)
+        (== count.value 0)
+        (> count.value 64))
+      (return 1))
+    (when (listen (u16 port.value) count.value) (return 0))
+    (return 1)))
