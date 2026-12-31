@@ -1,4 +1,5 @@
 """Check EBNF predictions, native acceptance, erasure slots and canonical output."""
+from ast import literal_eval
 from itertools import chain
 from random import Random
 import re
@@ -379,6 +380,27 @@ def lexical_boundaries(exe, grammars):
         source = function(f'(return {malformed})')
         assert all(not g.accepts(tokens(source)) for g in grammars)
         exe.text('fmt', data=source, expected=3)
+    # Check the direct and comptime readers, then compare portable and
+    # instruction-level targets byte for byte against decimal immediates.
+    native = r"""(module Values (export main) (import)
+        (const Controls u64 (comptime (+ '\t' '\r' '\n')))
+        (fn main () u64 (mut x 'a') (set! x (+ x Controls)) (- x 129)))"""
+    assert exe.text('test', data=native) == ''
+    for target, source in [
+            ('wasm32', r"""(module Scan (export run) (import)
+                (fn run () u32 (uses) (bounds (stack 128) (steps 512))
+                    (mut x (type u32 'a')) (set! x (+ x '\t' '\n' '\r' '\0')) x))"""),
+            ('arm64', r"""(module Hello (export) (import)
+                (arm64 (movz 0 'a' 0) (movz 8 '\t' 0) (svc)
+                       (bytes ' ' 'A' '\\' '\'' '\0' '\n' '\r' '\t')))""")]:
+        decimal = re.sub(r"'(?:\\.|[^'\\])'", lambda m: str(ord(literal_eval(m[0]))), source)
+        images = []
+        for i, text in enumerate((source, decimal)):
+            exe.input.write_text(text)
+            image = exe.input.with_name(f'{target}-{i}')
+            exe.run('build', f'--target={target}', exe.input, '-o', image)
+            images.append(image.read_bytes())
+        assert images[0] and images[0] == images[1], target
     print(f'quoted_atom_pairs={len(examples)}')
 
 
