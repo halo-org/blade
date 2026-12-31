@@ -1,0 +1,595 @@
+(module Expand
+  (export expand-sources)
+  (import Diag DirectContext DirectProviders Lex Manifest Parse Session X64)
+
+  (struct Hole
+    (key u64)
+    (arg u64)
+    (limit u64)
+    (start u64)
+    (stop u64))
+
+  (struct Substitution
+    (holes (array Hole 64))
+    (used u64)
+    (fuel u64))
+
+  (fn require-form ((ok bool) (msg (slice u8))) unit
+    (uses linux (read msg))
+    (bounds (stack 136) (steps 1099511627776))
+
+    (when (not ok)
+      (diag-header 4 msg)
+      (let _ (exit-group 4))))
+
+  (fn separator ((c (ref Driver)) (i u64)) u64
+    (uses (read c))
+    (bounds (stack 56) (steps 128))
+
+    (- (next c i) 1))
+
+  (fn named-part ((c (ref Driver)) (id u64) (name (slice u8))) bool
+    (uses (read c name))
+    (bounds (stack 144) (steps 17592186044416))
+
+    (let start (u64 (next-index id)))
+    (for i start (next c id)
+      (invariant (>= i start))
+      (when (equal (word c i) name) (return true)))
+
+    false)
+
+  (fn lookup-form ((c (ref Driver)) (root u64) (name (slice u8)) (tag u32)) u64
+    (uses linux (read c name))
+    (bounds (stack 280) (steps 72057594037927936))
+
+    (let (mut result) 0)
+    (let size (u64 c.globals))
+    (for j 0 size
+      (invariant (<= j size))
+      (let d (at c.decl j))
+      (when (and (kind-is c d tag) (equal name (word c (next-index d))))
+        (let owner (u64 (at c.nodes d flat)))
+        (let exports (+ owner 2 (* 2 (u64 (kind-is c (second-index owner) Tok.Pure)))))
+        (let imports
+          (next c (+ root 2 (* 2 (u64 (kind-is c (second-index root) Tok.Pure))))))
+        (when
+          (or
+            (== owner root)
+            (and
+              (kind-is c exports Tok.Export)
+              (kind-is c imports Tok.Import)
+              (named-part c exports name)
+              (named-part c imports (word c (next-index owner)))))
+          (require-form (zero-word result) "ambiguous macro or reflected type")
+          (require-form
+            (or
+              (== owner root)
+              (!= tag Tok.Struct)
+              (kind-is c (second-index d) Tok.OpenRecord))
+            "reflection on an opaque record requires open-record")
+          (set! result d))))
+
+    result)
+
+  (fn capture-slot
+    ((s (ref Substitution)) (key u64) (arg u64) (limit u64) (first u64) (last u64)) unit
+    (uses linux (write s))
+    (bounds (stack 208) (steps 2199023255552))
+
+    (require-form (< s.used 64) "macro binding limit exceeded")
+    (set! (at s.holes s.used) (Hole key arg limit first last))
+    (set! s.used (+ s.used 1)))
+
+  (fn emit-token ((c (ref Driver)) (id u64)) unit
+    (uses (write c))
+    (bounds (stack 136) (steps 268435456))
+
+    (let k (kind c id))
+    (when (and (!= k Tok.Group) (is-head (u32 k))) (byte c.out 40))
+    (text c.out (word c id))
+    (byte c.out 32))
+
+  (fn substitute
+    ((c (ref Driver))
+      (s (ref Substitution))
+      (id u64)
+      (part (slice u8))
+      (component bool)) unit
+    (uses linux (write c s) (read part))
+    (bounds (stack 264) (steps 281474976710656))
+
+    (let used (u64 s.used))
+    (for step 0 used
+      (invariant (<= step used))
+      (let h (ref (at s.holes (- used (next-index step)))))
+      (when
+        (and
+          (or (== h.key id) (and (>= id h.start) (< id h.stop)))
+          (or (not component) (nonzero-word h.arg))
+          (equal part (word c h.key)))
+        (when (and (zero-word h.arg) (zero-word h.limit)) (return (text c.out "unit")))
+        (when (zero-word h.arg) (return (show-count c.out "__blade_" h.limit)))
+        (when (zero-word h.limit) (return (text c.out (word c h.arg))))
+        (let size (u64 (- h.limit h.arg)))
+        (require-form (<= size s.fuel) "macro argument exceeds token budget")
+        (set! s.fuel (- s.fuel size))
+        (for i 0 size
+          (invariant (<= i size))
+          (emit-token c (+ h.arg i)))
+
+        (when (nonzero-word size) (set! c.out.used (- c.out.used 1)))
+        (return unit)))
+
+    (text c.out part))
+
+  (fn render ((c (ref Driver)) (s (ref Substitution)) (first u64) (stop u64)) unit
+    (uses linux (write c s))
+    (bounds (stack 504) (steps 576460752303423488))
+
+    (let (mut i) first)
+    (while (< i stop)
+      (decreases (- stop i))
+      (require-form
+        (and (not c.out.error) (nonzero-word s.fuel))
+        "macro expansion exceeds token budget")
+      (set! s.fuel (- s.fuel 1))
+      (let k (kind c i))
+      (let key (next-index i))
+      (let parent (u64 (at c.nodes i flat)))
+      (when (in-triple k Tok.Let Tok.Mut Tok.For)
+        (let (mut until) parent)
+        (let (mut first-use) (next c i))
+        (when (== k Tok.For)
+          (set! until i)
+          (set! first-use (next c (after-second c i))))
+        (when (and (== k Tok.Mut) (kind-is c parent Tok.Let))
+          (set! first-use (next c parent))
+          (set! until (at c.nodes parent flat)))
+        (when (and (kind-is c key Tok.Name) (not (equal (word c key) "_")))
+          (set! c.fresh (+ c.fresh 1))
+          (capture-slot s key 0 c.fresh first-use (next c until))))
+      (if (in-pair k Tok.Name Tok.Head)
+        (body
+          (let name (word c i))
+          (let splice (and (== k Tok.Head) (equal name "splice")))
+          (if splice
+            (body
+              (require-form
+                (== (next c i) (third-index i)) "splice expects one parameter")
+              (substitute c s key (word c key) false)
+              (set! i (separator c i)))
+            (body
+              (when (== k Tok.Head) (byte c.out 40))
+              (let (mut start) 0)
+              (let width (len name))
+              (for j 0 width
+                (invariant (<= j width))
+                (when (== (at name j) 46)
+                  (substitute c s i
+                    (window name start (- j start))
+                    (nonzero-word start))
+                  (byte c.out 46)
+                  (set! start (next-index j))))
+
+              (substitute c s i
+                (window name start (- (len name) start))
+                (nonzero-word start))))
+          (byte c.out 32))
+        (body
+          (emit-token c i)))
+      (set! i (next-index i))))
+
+  (fn body-items ((c (ref Driver)) (s (ref Substitution)) (i u64) (end u64)) unit
+    (uses linux (write c s))
+    (bounds (stack 552) (steps 576460752303425536))
+
+    (when (and (kind-is c i Tok.Body) (== (next c i) end))
+      (return (render c s (next-index i) (- end 1))))
+    (render c s i end))
+
+  (fn template ((c (ref Driver)) (s (ref Substitution)) (id u64) (d u64)) unit
+    (uses linux (write c s))
+    (bounds (stack 752) (steps 1152921504606846976))
+
+    (let group (second-index d))
+    (let stop (separator c group))
+    (let (mut arg) (next-index id))
+    (let end (separator c id))
+    (set! s.used 0)
+    (let (mut p) (+ group (u64 (kind-is c group Tok.Group))))
+    (while (< p stop)
+      (decreases (- stop p))
+      (let rest (kind-is c p Tok.Rest))
+      (let key (+ p (u64 rest)))
+      (let used (u64 s.used))
+      (for j 0 used
+        (invariant (<= j used))
+        (require-form
+          (not (equal (word c key) (word c (at s.holes j key))))
+          "duplicate macro parameter"))
+
+      (if rest
+        (body
+          (require-form
+            (and (== (third-index p) stop) (kind-is c key Tok.Name))
+            "invalid rest parameter")
+          (capture-slot s key arg end 0 c.count)
+          (set! arg end)
+          (set! p stop))
+        (body
+          (require-form
+            (and (< arg end) (or (kind-is c p Tok.Name) (== p group)))
+            "invalid macro argument list")
+          (let after (next c arg))
+          (capture-slot s p arg after 0 c.count)
+          (set! arg after)
+          (set! p (next-index p)))))
+
+    (require-form (== arg end) "too many macro arguments")
+    (let first (next c group))
+    (let last (separator c d))
+    (require-form (< first last) "empty macro template")
+    (let context (kind c (at c.nodes id flat)))
+    (when
+      (or
+        (in-triple context Tok.Module Tok.Fn Tok.Body)
+        (in-triple context Tok.For Tok.While Tok.When))
+      (return (body-items c s first last)))
+    (let block (< (next c first) last))
+    (when block (text c.out "(body "))
+    (render c s first last)
+    (when block (text c.out ") ")))
+
+  (fn reflect
+    ((c (ref Driver))
+      (s (ref Substitution))
+      (root u64)
+      (id u64)
+      (variants bool)
+      (count bool)) unit
+    (uses linux (write c s))
+    (bounds (stack 680) (steps 1152921504606846976))
+
+    (let (mut tag) (type u32 Tok.Struct))
+    (when variants (set! tag Tok.Enum))
+    (let d (lookup-form c root (word c (next-index id)) tag))
+    (require-form (nonzero-word d) "unknown or inaccessible reflected type")
+    (let (mut slot) (second-index d))
+    (let (mut n) 0)
+    (when (kind-is c slot Tok.Generic) (set! slot (next c slot)))
+    (when variants (set! slot (next c slot)))
+    (let last (separator c d))
+    (while (< slot last)
+      (decreases (- last slot))
+      (let k (kind c slot))
+      (when
+        (not (or (in-pair k Tok.Inv Tok.Layout) (in-pair k Tok.OpenRecord Tok.Generic)))
+        (set! n (next-index n))
+        (when (not count)
+          (let names (second-index id))
+          (require-form
+            (and
+              (kind-is c (next-index names) Tok.Name)
+              (== (next c names) (+ names 3 (u64 variants)))
+              (< (next c names) (separator c id))) "invalid reflection binders")
+          (set! s.used 0)
+          (capture-slot s names slot 0 0 c.count)
+          (let after (next c (next-index slot)))
+          (capture-slot s (next-index names) (next-index slot) after 0 c.count)
+          (when variants
+            (if (== after (separator c slot))
+              (body
+                (capture-slot s (second-index names) 0 0 0 c.count))
+              (body
+                (capture-slot s (second-index names) after (next c after) 0 c.count))))
+          (body-items c s (next c names) (separator c id))))
+      (set! slot (next c slot)))
+
+    (when count
+      (show-count c.out "" n)
+      (byte c.out 32)))
+
+  (fn rewrite ((c (ref Driver)) (s (ref Substitution)) (root u64) (id u64)) bool
+    (uses linux (write c s))
+    (bounds (stack 1040) (steps 2305843009213693952))
+
+    (let name (word c id))
+    (let first (u64 (next-index id)))
+    (let end (separator c id))
+    (let d (lookup-form c root name Tok.Macro))
+    (when (nonzero-word d)
+      (template c s id d)
+      (return true))
+    (let count (or (equal name "field-count") (equal name "variant-count")))
+    (let variants (or (equal name "for-variants") (equal name "variant-count")))
+    (when (or count variants (equal name "for-fields"))
+      (when (and count (!= (next-index first) end)) (return false))
+      (require-form
+        (and (< first end) (or count (< (third-index first) end)))
+        "invalid reflection arguments")
+      (reflect c s root id variants count)
+      (return true))
+    (let predicate (equal name "type-is"))
+    (when (or predicate (equal name "when-type"))
+      (let b (next c first))
+      (require-form (< b end) "expected two type operands")
+      (let tail (next c b))
+      (require-form (== (== tail end) predicate) "invalid type dispatch arity")
+      (let (mut same) (== (- b first) (- tail b)))
+      (when same
+        (for i first b
+          (invariant (>= i first))
+          (when (not (equal (word c i) (word c (+ b (- i first))))) (set! same false))))
+      (if predicate
+        (body
+          (if same
+            (body
+              (text c.out "true "))
+            (body
+              (text c.out "false "))))
+        (body
+          (when same
+            (set! s.used 0)
+            (body-items c s tail end))))
+      (return true))
+    (when
+      (or
+        (equal name "stringify")
+        (and (equal name "type-name") (== end (next-index first))))
+      (when (kind-is c first Tok.Head) (return false))
+      (require-form
+        (and (== end (next-index first)) (kind-is c first Tok.Name))
+        "expected a symbol")
+      (byte c.out 34)
+      (text c.out (word c first))
+      (text c.out "\" ")
+      (return true))
+    (when (equal name "concat")
+      (require-form (< first end) "empty identifier")
+      (for part first end
+        (invariant (>= part first))
+        (let x (word c part))
+        (if (kind-is c part Tok.Bytes)
+          (body
+            (for j 1 (- (len x) 1)
+              (invariant (>= j 1))
+              (let ch (at x j))
+              (require-form
+                (or
+                  (<= (- ch 65) 25)
+                  (<= (- ch 97) 25)
+                  (<= (- ch 48) 9)
+                  (in-pair ch 45 95)) "invalid identifier fragment")
+              (byte c.out ch)))
+          (body
+            (require-form (kind-is c part Tok.Name) "concat expects identifiers")
+            (text c.out x))))
+
+      (byte c.out 32)
+      (return true))
+    false)
+
+  (fn index-forms
+    ((c (ref Driver)) (tokens (mut-slice Token)) (files u64) (initial bool)) unit
+    (uses linux (write c tokens))
+    (bounds (stack 528) (steps 144115188075855872))
+
+    (set! c.count 1)
+    (set! c.globals 0)
+    (for f 0 files
+      (invariant (<= f files))
+      (let row (ref (at c.files f)))
+      (let root c.count)
+      (set! row.root root)
+      (let n (lex (window c.source row.start (- row.end row.start)) tokens))
+      (require-form
+        (and (> n 4) (< (+ root n 4) (len c.nodes)))
+        "macro expansion exceeds token capacity or emits invalid tokens")
+      (let (mut open) 0)
+      (for i 0 n
+        (invariant (<= i n))
+        (let token (at tokens i))
+        (let k token.kind)
+        (let id (+ root i))
+        (set!
+          (at c.nodes id)
+          (Node k (+ row.start token.start) token.size (next-index id) open))
+        (when
+          (and initial
+            (>= token.size 8)
+            (== (at c.source (+ row.start token.start)) 95))
+          (require-form
+            (not (equal (window c.source (+ row.start token.start) 8) "__blade_"))
+            "reserved macro hygiene prefix"))
+        (when (and (== open root) (in-triple k Tok.Macro Tok.Struct Tok.Enum))
+          (require-form (< c.globals (len c.decl)) "macro declaration table full")
+          (set! (at c.decl c.globals) id)
+          (set! c.globals (+ c.globals 1)))
+        (when (is-head k) (set! open id))
+        (when (== k Tok.Close)
+          (require-form
+            (nonzero-word open) "unexpected closing delimiter in macro input")
+          (set! (at c.nodes open end) (next-index id))
+          (set! open (at c.nodes open flat))))
+
+      (set! c.count (+ root n))
+      (require-form
+        (and (zero-word open) (kind-is c root Tok.Module) (== (next c root) c.count))
+        "incomplete macro module")))
+
+  (fn pass-forms ((c (ref Driver)) (s (ref Substitution)) (files u64) (strip bool)) bool
+    (uses linux (write c s))
+    (bounds (stack 1248) (steps 4611686018427387904))
+
+    (let (mut changed) false)
+    (set! c.out.used 0)
+    (for f 0 files
+      (invariant (<= f files))
+      (let file (ref (at c.files f)))
+      (let root file.root)
+      (set! file.start c.out.used)
+      (let (mut i) root)
+      (let end (next c root))
+      (let (mut last) 0)
+      (while (< i end)
+        (decreases (- end i))
+        (let k (kind c i))
+        (let parent (u64 (at c.nodes i flat)))
+        (when (and (== parent root) (!= k Tok.Macro) (is-head (u32 k))) (set! last k))
+        (when (and strip (== last Tok.Import) (== (next-index i) end))
+          (text c.out "(const __blade_macros u64 0) "))
+        (cond
+          (on (and (== parent root) (== k Tok.Macro))
+            (body
+              (require-form
+                (and
+                  (kind-is c (next-index i) Tok.Name)
+                  (is-head (u32 (kind c (second-index i))))
+                  (< (after-second c i) (separator c i))) "invalid macro definition")
+              (when (not strip)
+                (let first (u64 i))
+                (for j first (next c i)
+                  (invariant (>= j first))
+                  (emit-token c j)))
+              (set! i (next c i))))
+          (on
+            (and strip
+              (== k Tok.Name)
+              (kind-is c parent Tok.Export)
+              (!= (lookup-form c root (word c i) Tok.Macro) 0))
+            (body
+              (set! i (next-index i))))
+          (on
+            (and
+              (not strip)
+              (== k Tok.Head)
+              (or
+                (not (in-triple (kind c parent) Tok.Group Tok.Struct Tok.Enum))
+                (equal (word c i) "concat"))
+              (rewrite c s root i))
+            (body
+              (set! changed true)
+              (set! i (next c i))))
+          (body
+            (emit-token c i)
+            (set! i (next-index i)))))
+
+      (set! file.end c.out.used))
+
+    (require-form
+      (and (not c.out.error) (< c.out.used (len c.source)))
+      "macro expansion exceeds source buffer")
+    (let size (u64 c.out.used))
+    (for i 0 size
+      (invariant (<= i size))
+      (set! (at c.source i) (at c.out.data i)))
+
+    (set! c.out.used 0)
+    changed)
+
+  (fn requested ((src (slice u8)) (tokens (mut-slice Token))) bool
+    (uses (read src) (write tokens))
+    (bounds (stack 632) (steps 1125899906842624))
+
+    (let (mut candidate) false)
+    (for i 0 (len src)
+      (invariant (<= i (len src)))
+      (when (and (== (at src i) 40) (< (+ i 10) (len src)))
+        (let a (next-index i))
+        (let ch (at src a))
+        (when
+          (or
+            (<= ch 32)
+            (and (== ch 109) (matches-word (window src a 5) "macro"))
+            (and
+              (== ch 102)
+              (or
+                (matches-word (window src a 8) "for-fiel")
+                (matches-word (window src a 8) "for-vari")
+                (matches-word (window src a 9) "field-cou")))
+            (and
+              (== ch 116)
+              (or
+                (matches-word (window src a 9) "type-name")
+                (matches-word (window src a 7) "type-is")))
+            (and (== ch 115) (matches-word (window src a 9) "stringify"))
+            (and (== ch 119) (matches-word (window src a 9) "when-type"))
+            (and (== ch 118) (matches-word (window src a 10) "variant-co")))
+          (set! candidate true))))
+
+    (when (not candidate) (return false))
+    (let n (lex src tokens))
+    (for i 0 n
+      (invariant (<= i n))
+      (let t (at tokens i))
+      (when (== t.kind Tok.Macro) (return true))
+      (when (and (== t.kind Tok.Head) (>= t.size 7))
+        (let x (window src t.start t.size))
+        (when
+          (or
+            (matches-word x "for-fields")
+            (matches-word x "for-variants")
+            (matches-word x "stringify")
+            (matches-word x "type-is")
+            (matches-word x "when-type")
+            (and
+              (or
+                (matches-word x "type-name")
+                (matches-word x "field-count")
+                (matches-word x "variant-count"))
+              (< (second-index i) n)
+              (== (at tokens (second-index i) kind) Tok.Close)))
+          (return true))))
+
+    false)
+
+  (fn expand-sources
+    ((seed Driver)
+      (tokens (mut-slice Token))
+      (table (ref Predictor))
+      (plan (ref Plan))
+      (first u64)
+      (inputs u64)) u64
+    (uses linux (write seed tokens) (read table plan))
+    (bounds (stack 23360) (steps 9223372036854775808))
+    (spec
+      (ensures (<= result inputs)))
+
+    (let (mut files) inputs)
+    (let (mut work) (type Driver seed))
+    (let c (ref work))
+    (when (nonzero-word c.std)
+      (set! c.syntax-only true)
+      (when (not (load-inputs c tokens table plan first files)) (return 0))
+      (set! files c.file-count)
+      (clear-row c))
+    (when (> files 64) (return 0))
+    (let (mut base) 0)
+    (let (mut active) false)
+    (for f 0 files
+      (invariant (<= f files))
+      (let row (ref (at c.files f)))
+      (set! row.start base)
+      (when (zero-word c.std)
+        (let path (argv (+ first f)))
+        (set! row.end (read-source path c.source base))
+        (when (>= row.end (len c.source)) (return 0)))
+      (when
+        (and (not active) (requested (window c.source base (- row.end base)) tokens))
+        (set! active true))
+      (set! base row.end))
+
+    (when (not active) (return inputs))
+    (let (mut env) (type Substitution))
+    (set! env.fuel 262144)
+    (let (mut strip) false)
+    (for round 0 34
+      (invariant (<= round 34))
+      (index-forms c tokens files (zero-word round))
+      (let changed (pass-forms c (ref env) files strip))
+      (when strip (return inputs))
+      (set! strip (not changed)))
+
+    (require-form false "macro expansion depth exceeds 32")
+    0))
