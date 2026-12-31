@@ -86,6 +86,26 @@ def predict(rules, terms):
     return table
 
 
+def classify(tokens):
+    """Disambiguate declaration headers; synthetic terminals cannot be spelled."""
+    words = list(tokens)
+    functions, contracts = [], set()
+    depth = 0
+    for i, text in enumerate(words):
+        if depth == 1 and i + 1 < len(words):
+            if text == '(contract':
+                contracts.add(words[i + 1])
+            elif text == '(fn':
+                functions.append(i)
+        if text in ('(legacy-fn', '(input-node'):
+            words[i] = '(f'
+        depth += text.startswith('(') - (text == ')')
+    for i in functions:
+        if words[i + 1] not in contracts:
+            words[i] = '(legacy-fn'
+    return words
+
+
 class Grammar:
     def __init__(self, filename):
         self.rules, self.lexical, terms, self.count = read(ROOT/'grammar'/filename)
@@ -94,12 +114,15 @@ class Grammar:
         heads = 'inv cond on match case generic needs instance pure effect op handle with state escape open-record mut-ref'
         heads += ' mut ct stack-fuel intrinsic checked-slices linear-memory arm64-linux arm64 rows source comptime'
         heads += ' macro rest test defer'
+        heads += ' Map Seq calc cases contract else exists extern forall ghost-enum ghost-fn'
+        heads += ' returns reveal rw spec-fn then unfold'
         extra = [f'"({name}"' for name in heads.split()]
         if '"("' in terms:
             extra.append('"("')
+        extra += ['"(input-node"', '"(legacy-fn"']
         # The lexer retains these kinds for lowered nodes. Their source
         # spellings are reserved, with no parser action in any state.
-        internal = {f'"({name}"' for name in ('var', 'put', 'field', 'call', 'meta', 'params')}
+        internal = {f'"({name}"' for name in ('var', 'put', 'field', 'call', 'meta')}
         assert terms.isdisjoint(internal)
         assert all(not self.lexical['head'].fullmatch(t[1:-1]) for t in internal)
         self.terms = sorted((terms | internal).difference(extra)) + extra
@@ -115,6 +138,9 @@ class Grammar:
 
     def first_error(self, tokens):
         """Index of the first invalid token, len(tokens) at early EOF, or None."""
+        return self.classified_error(classify(tokens))
+
+    def classified_error(self, tokens):
         pending = ('module',)
         for i, text in enumerate(tokens):
             t = self.literal.get(text)
@@ -179,6 +205,8 @@ def tag(token):
         return SIMPLE[token[1:-1]].title()
     assert token.startswith('"('), token
     name = token[2:-1]
+    if name == 'input-node':
+        return 'Inputs'
     return OPERATORS.get(name, name).replace('!', '').title().replace('-', '')
 
 
@@ -193,17 +221,22 @@ def check_tables(grammar):
             assert name not in constants, name
             constants[name] = value[1:-1] if value.startswith('"') else value
     # Keyword rows 65 and up skip close, literals and general identifiers.
-    heads = [x[2:-1] for x in grammar.terms[:65] + grammar.terms[72:-1]]
+    heads = [x[2:-1] for x in grammar.terms[:65] + grammar.terms[72:-3]]
     assert heads[:65] == sorted(heads[:65]) and heads[65] == "inv" and all(len(h) < 15 for h in heads)
     assert constants['Heads'] == ''.join(h.ljust(15) for h in heads)
-    # Bias each row by head length to keep all ordinals printable.
-    slots = ['~']*512
+    # Store printable row numbers relative to the first head with this initial.
+    first = [0] * 128
+    for i, word in reversed(list(enumerate(heads))):
+        first[ord(word[0])] = min(i, 64)
+    slots = ['~'] * 1024
     for i, word in enumerate(heads):
         second = word[1] if len(word) > 1 else word[0]
-        h = (125*len(word)+((11*ord(word[0])) ^ (258*ord(second)) ^ (190*ord(word[-1])))) & 511
+        h = (486*len(word)+((381*ord(word[0])) ^ (288*ord(second)) ^ (70*ord(word[-1])))) & 1023
         assert slots[h] == '~'
-        slots[h] = chr(34+i-len(word))
+        slots[h] = chr(32 + i - first[ord(word[0])])
         assert 32 <= ord(slots[h]) < 126
+    initial = ''.join(chr(32 + n) for n in first)
+    assert constants['InitialBase'] == initial.replace(chr(92), chr(92)*2).replace('"', chr(92) + '"')
     escaped = ''.join(slots).replace(chr(92), chr(92)*2).replace('"', chr(92) + '"')
     assert constants['Slots'] == escaped
     assert 'ExtraSlots' not in constants
@@ -238,6 +271,18 @@ def check_tables(grammar):
                 edges.extend((i, action >> 8, action & 255))
     for key, data in [('Column', labels), ('Row', packed), ('Edges', edges)]:
         assert data.hex() == constants[key], key
+    # Pack denser rows first. The high half of each occupied cell identifies
+    # its owner, so every missing transition still decodes to zero.
+    cells = [[i for i, value in enumerate(row) if value] for row in zip(*unique, strict=True)]
+    offsets, taken = [0] * len(rows), set()
+    for state in sorted(range(1, len(rows)), key=lambda i: -len(cells[i])):
+        start = 0
+        while any(start + j in taken for j in cells[state]):
+            start += 1
+        offsets[state] = start
+        taken.update(start + j for j in cells[state])
+    assert constants['Placement'] == ''.join(f'{start:04x}' for start in offsets)
+    assert max(offsets) + len(unique) <= 3959
     return b''.join(action.to_bytes(2,'little') for row in rows for action in row)
 
 def witness_words(grammar):
@@ -336,7 +381,7 @@ def span_machine(grammar):
 
     def scan(stream):
         state, stack = 1, []
-        for i, word in enumerate(stream):
+        for i, word in enumerate(classify(stream)):
             term = grammar.literal.get(word)
             if term is None:
                 term, = (kind for kind, pattern in grammar.lexical.items()
@@ -395,7 +440,7 @@ def check_continuations(grammar, valid):
     edits.difference_update(valid)
     accepted = 0
     for stream in edits:
-        expected = grammar.first_error(stream)
+        expected = grammar.classified_error(stream)
         assert error_at(stream) == expected, (stream, expected)
         accepted += expected is None
     assert 0 < accepted < len(edits)
@@ -407,7 +452,7 @@ def check_continuations(grammar, valid):
     group_cases.difference_update(valid, edits)
     complete = premature = missing = 0
     for stream in group_cases:
-        expected = grammar.first_error(stream)
+        expected = grammar.classified_error(stream)
         assert error_at(stream) == expected, (stream, expected)
         if expected is None:
             complete += 1
@@ -472,11 +517,25 @@ def check_resume_stacks(grammar, valid):
     print(f'resume_stacks={len(contexts)} enabled={enabled} disabled={disabled}')
 
 
+def spell_witness(stream):
+    """Make the classifier reproduce the intended top-level machine action."""
+    out = []
+    depth = 0
+    for i, word in enumerate(stream):
+        if depth == 1 and word == '(fn':
+            out.extend('(contract paired (params ) (returns u64 ) )'.split())
+        if depth == 2 and word == 'x' and stream[i - 1] in ('(fn', '(legacy-fn'):
+            word = 'paired' if stream[i - 1] == '(fn' else 'legacy'
+        out.append('(fn' if word == '(legacy-fn' else word)
+        depth += word.startswith('(') - (word == ')')
+    return tuple(out)
+
+
 def check_predictions(grammar):
     # Compare packed machine witnesses to a direct walk over productions.
     valid, invalid = set(), set()
     for state, word, stream, accepted in machine_cases(grammar):
-        assert grammar.accepts(stream) == accepted, (state, word, stream)
+        assert (grammar.classified_error(stream) is None) == accepted, (state, word, stream)
         if accepted:
             valid.add(stream)
         elif word in ('x', '(f', '1', ')'):
@@ -486,7 +545,7 @@ def check_predictions(grammar):
     check_resume_stacks(grammar, valid)
     print(f'prediction_cells={len(grammar.states) * len(grammar.terms)} '
           f'unique_witnesses={len(valid)} rejection_samples={len(invalid)}')
-    return valid, invalid
+    return {spell_witness(s) for s in valid}, {spell_witness(s) for s in invalid}
 
 
 if __name__ == '__main__':

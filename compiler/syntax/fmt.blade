@@ -8,7 +8,9 @@
     (output (mut-slice u8))
     (count u64)
     (column u64)
-    (audit-only bool))
+    (audit-only bool)
+    (pending u32)
+    (resume u32))
 
   (const Unlimited u64 16777217)
 
@@ -16,16 +18,24 @@
 
   (const HeaderWidths
     (slice u8)
-    "....................0..........3.1......1.....0...............11.........0111....131................2..0.")
+    "....................0..........3.1......1.....................11.........0111....131................2..0..11.0...1.....0....")
 
   (fn header-length ((writer (ref Writer)) (position u64) (k u32)) u64
     (uses (read writer))
-    (bounds (stack 56) (steps 195))
+    (bounds (stack 56) (steps 300))
 
+    (when (== k Tok.Proof)
+      (return (u64 (== (at writer.nodes (+ position 1) kind) Tok.Name))))
     (when (== k Tok.Spec) (return (* 2 (u64 writer.audit-only))))
     (when (>= (at HeaderWidths k) 48) (return (- (at HeaderWidths k) 48)))
     (when (>= (+ position 2) (at writer.nodes position end)) (return Unlimited))
     (let second (at writer.nodes (+ position 2) kind))
+    (when (== k Tok.Contract)
+      (when (== (at writer.nodes (+ position 1) kind) Tok.Inputs) (return 2))
+      (when (== second Tok.Name) (return 2))
+      (return (+ 3 (u64 (== second Tok.Generic)))))
+    (when (== k Tok.SpecFn) (return (+ 3 (u64 (== second Tok.Generic)))))
+    (when (== k Tok.GhostFn) (return (+ 2 (u64 (== second Tok.Generic)))))
     (when (== k Tok.Test) (return (+ 1 (u64 (== second Tok.Params)))))
     (when (== k Tok.Struct)
       (let marker (u64 (== second Tok.OpenRecord)))
@@ -186,11 +196,18 @@
 
   (fn displayed ((nodes (slice Node)) (i u64)) bool
     (uses (read nodes))
-    (bounds (stack 56) (steps 73))
+    (bounds (stack 56) (steps 100))
 
     (let node (ref (at nodes i)))
     (when (!= node.kind Tok.Struct)
-      (return (or (== node.kind Tok.Fn) (== node.kind Tok.Axiom))))
+      (return
+        (or
+          (== node.kind Tok.Fn)
+          (== node.kind Tok.Axiom)
+          (== node.kind Tok.Contract)
+          (== node.kind Tok.GhostEnum)
+          (== node.kind Tok.GhostFn)
+          (== node.kind Tok.SpecFn))))
     (let (mut header) (type u64 (+ i 2)))
     (when (and (< header node.end) (== (at nodes header kind) Tok.OpenRecord))
       (set! header (+ header 1)))
@@ -215,9 +232,44 @@
 
     (Parent kind end keep tail 0 BadToken wide))
 
+  (fn moves-before ((pending u32) (next u32)) bool
+    (bounds (stack 16) (steps 32))
+
+    (when (== pending Tok.Ct)
+      (return (or (== next Tok.Extern) (== next Tok.Uses) (== next Tok.Bounds))))
+    (and (== pending Tok.Intrinsic) (== next Tok.StackFuel)))
+
+  (fn contract-order ((writer (ref Writer)) (i u64) (end u64)) u64
+    (uses (write writer))
+    (bounds (stack 88) (steps 256))
+
+    (let (mut cursor) (type u64 i))
+    (when (!= writer.resume 0)
+      (set! cursor writer.resume)
+      (set! writer.resume 0))
+    (when (!= writer.pending 0)
+      (let pending writer.pending)
+      (when
+        (or
+          (== cursor end)
+          (not
+            (moves-before
+              (at writer.nodes pending kind)
+              (at writer.nodes cursor kind))))
+        (set! writer.resume cursor)
+        (set! writer.pending 0)
+        (return pending)))
+    (when (< cursor end)
+      (let node (at writer.nodes cursor))
+      (when
+        (and (< node.end end) (moves-before node.kind (at writer.nodes node.end kind)))
+        (set! writer.pending cursor)
+        (return node.end)))
+    (return cursor))
+
   (fn emit ((writer (ref Writer))) bool
     (uses (write writer))
-    (bounds (stack 7496) (steps 412920459324))
+    (bounds (stack 7496) (steps 427545145839))
     (spec
       (requires (valid-writer writer) (ast-of writer.source writer.nodes))
       (ensures
@@ -242,6 +294,8 @@
       (invariant (<= step events) (<= depth 256) (valid-writer writer))
       (let (mut skip) (type bool))
       (when (== remaining 0)
+        (when (and (!= depth 0) (== parent.kind Tok.Contract))
+          (set! i (contract-order writer i parent.end)))
         (if (and (!= depth 0) (== i parent.end))
           (body
             (set! depth (- depth 1))
@@ -275,7 +329,13 @@
                     (set! skip true)
                     (set! i (+ i 1))))
                 (body
-                  (when (== child.end parent.end) (set! tail (+ parent.tail 1)))
+                  (when
+                    (or
+                      (and
+                        (== child.end parent.end)
+                        (or (!= parent.kind Tok.Contract) (== writer.pending 0)))
+                      (and (== parent.kind Tok.Contract) (== writer.resume parent.end)))
+                    (set! tail (+ parent.tail 1)))
                   (when
                     (and writer.audit-only
                       (== parent.kind Tok.Fn)
@@ -308,6 +368,8 @@
                         (not wide)
                         (or
                           (and (== child.kind Tok.Fn) (<= parent.keep 2))
+                          (and (== child.kind Tok.Proof) (== parent.keep 1))
+                          (and (>= child.kind Tok.Calc) (< child.kind Tok.Group))
                           (compact-control writer.nodes i)))
                       (set! parent.keep Unlimited)))
                   (assert (<= tail 256))
@@ -336,20 +398,20 @@
   (fn render ((src (slice u8)) (nodes (slice Node)) (out (mut-slice u8)) (specs bool))
     u64
     (uses (read src nodes) (write out))
-    (bounds (stack 7664) (steps 412920459345))
+    (bounds (stack 7680) (steps 427545145862))
     (spec
       (requires (ast-of src nodes) (disjoint src nodes out))
       (ensures
         (<= result (len out))
         (implies (> result 0) (canonical-output src nodes out result specs))))
 
-    (let (mut writer) (type Writer (Writer src nodes out 0 0 specs)))
+    (let (mut writer) (type Writer (Writer src nodes out 0 0 specs 0 0)))
     (when (not (emit (ref writer))) (return 0))
     (return writer.count))
 
   (fn fmt ((src (slice u8)) (nodes (slice Node)) (out (mut-slice u8))) u64
     (uses (read src nodes) (write out))
-    (bounds (stack 7720) (steps 412920459360))
+    (bounds (stack 7736) (steps 427545145877))
     (spec
       (requires (ast-of src nodes) (disjoint src nodes out))
       (ensures
@@ -364,7 +426,7 @@
 
   (fn audit ((src (slice u8)) (nodes (slice Node)) (out (mut-slice u8))) u64
     (uses (read src nodes) (write out))
-    (bounds (stack 7720) (steps 412920459360))
+    (bounds (stack 7736) (steps 427545145877))
     (spec
       (requires (ast-of src nodes) (disjoint src nodes out))
       (ensures

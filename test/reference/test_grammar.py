@@ -273,10 +273,10 @@ def positives():
 
 
 def grammar_controls(grammar):
-    assert grammar.count == 50
+    assert grammar.count == 71
     # None of the old heads may have an action, even in unreachable contexts.
     rows = grammar.machine()
-    for word in ('call', 'put', 'var', 'field', 'meta', 'params'):
+    for word in ('call', 'put', 'var', 'field', 'meta', 'input-node'):
         index = grammar.terms.index(f'"({word}"')
         assert all(row[index] == 0 for row in rows), word
     # Introduce FIRST/FIRST and FIRST/FOLLOW collisions. Each must
@@ -321,6 +321,27 @@ def legacy_controls(exe, grammars):
     print(f'legacy_rejections={2 * len(pairs) * len(commands)}')
 
 
+def canonical_tokens(stream):
+    """The writer moves ct to the end of options and emits stack-fuel first."""
+    stack = [[]]
+    for token in stream:
+        if token.startswith('('):
+            stack.append([[token]])
+        elif token == ')':
+            form = stack.pop()
+            if form[0] == ['(contract']:
+                for index in range(1, len(form) - 1):
+                    key, following = form[index][0], form[index + 1][0]
+                    if (key == '(ct' and following in ('(extern', '(uses', '(bounds') or
+                            key == '(intrinsic' and following == '(stack-fuel'):
+                        form[index], form[index + 1] = form[index + 1], form[index]
+            stack[-1].append(list(chain.from_iterable(form)) + [token])
+        else:
+            stack[-1].append([token])
+    assert len(stack) == 1
+    return list(chain.from_iterable(stack[0]))
+
+
 def check_machine(exe, full, core):
     valid, invalid = predict.check_predictions(full)
     core_valid, core_invalid = predict.check_predictions(core)
@@ -332,10 +353,13 @@ def check_machine(exe, full, core):
         for stream in sorted(streams):
             source = ' '.join(stream)
             scanned = tokens(source)
-            assert full.accepts(scanned) == accepted, source
-            formatted = exe.text('fmt', data=source, expected=0 if accepted else 3)
-            if accepted:
-                assert tokens(formatted) == scanned, (source, formatted)
+            expected = full.accepts(scanned)
+            if expected != accepted:
+                # A bare group token followed by x fuses into a legal call.
+                assert '( x' in source and '(x' in scanned and not accepted, source
+            formatted = exe.text('fmt', data=source, expected=0 if expected else 3)
+            if expected:
+                assert tokens(formatted) == canonical_tokens(scanned), (source, formatted)
     for declaration in ['(macro twice (x) (+ x x))', '(macro zero () 0)',
                         '(macro sum (x y (rest tail)) (+ x y tail))',
                         '(macro all ((rest args)) (run args))',
