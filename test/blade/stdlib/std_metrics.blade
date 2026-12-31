@@ -1,0 +1,278 @@
+(module StdMetrics
+  (export main)
+  (import Metrics)
+
+  (const Max u64 0xffffffffffffffff)
+
+  (fn counters () unit
+    (bounds (stack 512) (heap 0) (steps 34000000))
+
+    (let (mut events) (type Counter (counter-init)))
+    (let c (ref events))
+    (assert (== (counter-read c) 0))
+    (assert (== (counter-add c 0) 0))
+    (assert (== (counter-add c 1) 1))
+    (assert (== (counter-add c (- Max 1)) Max))
+    (assert (== (counter-add c Max) Max))
+    (assert (== (counter-add c 1) Max))
+    (let (mut live) (type Gauge (gauge-init Max)))
+    (let g (ref live))
+    (assert (== (gauge-read g) Max))
+    (assert (== (gauge-add g 1) Max))
+    (assert (== (gauge-sub g 1) (- Max 1)))
+    (assert (== (gauge-sub g Max) 0))
+    (assert (== (gauge-sub g 1) 0))
+    (assert (== (gauge-add g Max) Max))
+    (assert (== (gauge-sub g Max) 0))
+    (for i 0 256
+      (for n 0 256
+        (gauge-set g i)
+        (let actual (gauge-sub g n))
+        (assert (== actual (select (> i n) (- i n) (u64 0))))
+        (gauge-set g (- Max i))
+        (let next (gauge-add g n))
+        (assert (== next (select (> i n) (- Max (- i n)) Max)))
+        (assert (== (gauge-read g) next))))
+
+    (return unit))
+
+  (fn verify-percentiles ((h (ref Histogram))) unit
+    (uses (read h))
+    (bounds (stack 640) (heap 0) (steps 43000))
+
+    (let (mut p) (type Percentiles))
+    (assert (== (hist-percentiles h (ref p)) (hist-count h)))
+    (assert (percentiles-ordered (ref p)))
+    (assert (<= p.p50 p.p95))
+    (assert (<= p.p95 p.p99))
+    (assert (== p.p50 (hist-percentile h 50)))
+    (assert (== p.p95 (hist-percentile h 95)))
+    (assert (== p.p99 (hist-percentile h 99)))
+    (set! p.p50 10)
+    (set! p.p95 9)
+    (set! p.p99 11)
+    (assert (not (percentiles-ordered (ref p))))
+    (set! p.p95 12)
+    (assert (not (percentiles-ordered (ref p))))
+    (return unit))
+
+  (fn linear () unit
+    (bounds (stack 3008) (heap 0) (steps 165000000))
+
+    (let (mut dist) (type Histogram (hist-init 3)))
+    (let h (ref dist))
+    (assert (== (hist-width h) 3))
+    (assert (hist-ok h))
+    (assert (== (hist-count h) 0))
+    (assert (== (hist-min h) 0))
+    (assert (== (hist-max h) 0))
+    (assert (== (hist-percentile h 50) 0))
+    (verify-percentiles h)
+    (for i 0 200
+      (let n (+ i 1))
+      (assert (== (hist-record h i) n))
+      (assert (== (hist-min h) 0))
+      (assert (== (hist-max h) i))
+      (assert (== (hist-sum-lo h) (/ (* n i) 2)))
+      (assert (== (hist-sum-hi h) 0))
+      (let (mut prior) (type u64 0))
+      (for percent 1 101
+        (let rank (/ (+ (* n percent) 99) 100))
+        (let slot (/ (- rank 1) 3))
+        (let expected (select (>= slot 63) Max (+ (* slot 3) 2)))
+        (let actual (hist-percentile h percent))
+        (assert (== actual expected))
+        (assert (>= actual prior))
+        (set! prior actual))
+
+      (verify-percentiles h))
+
+    (for i 0 63
+      (assert (== (hist-bucket h i) 3)))
+
+    (assert (== (hist-bucket h 63) 11))
+    (assert (== (hist-bucket h 64) 0))
+    (assert (== (hist-bucket h Max) 0))
+    (assert (== (hist-percentile h 0) 0))
+    (assert (== (hist-percentile h 101) 0))
+    (assert (== (hist-percentile h Max) 0))
+    (return unit))
+
+  (fn logarithmic () unit
+    (bounds (stack 4480) (heap 0) (steps 5000000))
+
+    (let (mut dist) (type Histogram (hist-init 0)))
+    (let h (ref dist))
+    (assert (== (hist-record h 0) 1))
+    (assert (== (hist-percentile h 1) 1))
+    (for i 0 64
+      (let a (<< (u64 1) i))
+      (let b (| a (- a 1)))
+      (let _ (hist-record h a))
+      (let _ (hist-record h b))
+      (assert (== (hist-percentile h 100) b))
+      (assert (== (hist-bucket h i) (+ 2 (u64 (== i 0)))))
+      (verify-percentiles h))
+
+    (assert (== (hist-count h) 129))
+    (assert (== (hist-max h) Max))
+    (assert (== (hist-min h) 0))
+    (let (mut big) (type Histogram (hist-init Max)))
+    (assert (== (hist-record (ref big) 0) 1))
+    (assert (== (hist-percentile (ref big) 100) (- Max 1)))
+    (assert (== (hist-record (ref big) Max) 2))
+    (assert (== (hist-percentile (ref big) 100) Max))
+    (assert (== (hist-bucket (ref big) 1) 1))
+    (let (mut half) (type Histogram (hist-init 0x8000000000000000)))
+    (assert (== (hist-record (ref half) Max) 1))
+    (assert (== (hist-percentile (ref half) 50) Max))
+    (return unit))
+
+  (fn shards ((width u64)) unit
+    (bounds (stack 5744) (heap 0) (steps 6000000))
+
+    (let (mut all) (type Histogram (hist-init width)))
+    (let (mut merged) (type Histogram (hist-init width)))
+    (let h (ref merged))
+    (for lane 0 8
+      (let (mut part) (type Histogram (hist-init width)))
+      (for i 0 128
+        (let x (| (<< (u64 1) (% (+ i lane) 64)) lane))
+        (let _ (hist-record (ref part) x))
+        (let _ (hist-record (ref all) x)))
+
+      (assert (hist-can-merge h (ref part)))
+      (assert (== (hist-merge h (ref part)) (* 128 (+ lane 1))))
+      (assert (== (hist-count (ref part)) 128)))
+
+    (assert (== (hist-count h) 1024))
+    (assert (== (hist-min h) (hist-min (ref all))))
+    (assert (== (hist-max h) (hist-max (ref all))))
+    (assert (== (hist-sum-lo h) (hist-sum-lo (ref all))))
+    (assert (== (hist-sum-hi h) (hist-sum-hi (ref all))))
+    (for i 0 64
+      (assert (== (hist-bucket h i) (hist-bucket (ref all) i))))
+
+    (for i 1 101
+      (assert (== (hist-percentile h i) (hist-percentile (ref all) i))))
+
+    (verify-percentiles h)
+    (let (mut empty) (type Histogram (hist-init width)))
+    (assert (== (hist-merge h (ref empty)) 1024))
+    (assert (hist-ok h))
+    (let (mut bad) (type Histogram (hist-init (^ width 1))))
+    (let _ (hist-record (ref bad) 0))
+    (assert (not (hist-can-merge h (ref bad))))
+    (assert (== (hist-merge h (ref bad)) 1024))
+    (assert (not (hist-ok h)))
+    (assert (== (hist-min h) (hist-min (ref all))))
+    (assert (== (hist-record h 5) 1024))
+    (assert (not (hist-can-merge (ref empty) h)))
+    (return unit))
+
+  (fn report ((c (ref Counter)) (g (ref Gauge)) (h (ref Histogram)) (want (slice u8)))
+    unit
+    (uses (read c g h want))
+    (bounds (stack 2720) (heap 0) (steps 26000000))
+
+    (let (mut bytes) (type (array u8 260)))
+    (assert (<= (len want) 257))
+    (for cap 0 259
+      (for i 0 260
+        (set! (at bytes i) 255))
+
+      (let n (metrics-snapshot (window bytes 1 cap) c g h))
+      (assert (<= n cap))
+      (assert (== n (select (< cap (len want)) (u64 0) (len want))))
+      (assert (== (at bytes 0) 255))
+      (for i 0 259
+        (if (< i n)
+          (body
+            (assert (== (at bytes (+ i 1)) (at want i))))
+          (body
+            (assert (== (at bytes (+ i 1)) 255))))))
+
+    (return unit))
+
+  (fn snapshots () unit
+    (bounds (stack 4896) (heap 0) (steps 80000000))
+
+    (let (mut events) (type Counter (counter-init)))
+    (let (mut level) (type Gauge (gauge-init 0)))
+    (let (mut dist) (type Histogram (hist-init 0)))
+    (let c (ref events))
+    (let g (ref level))
+    (let h (ref dist))
+    (report c g h
+      "counter=0 gauge=0 count=0 min=0 max=0 sum=0 p50=0 p95=0 p99=0 ok=1\n")
+    (let _ (counter-add c 42))
+    (let _ (gauge-add g 5))
+    (let _ (hist-record h 10))
+    (let _ (hist-record h 40))
+    (let _ (hist-record h 2))
+    (report c g h
+      "counter=42 gauge=5 count=3 min=2 max=40 sum=52 p50=15 p95=63 p99=63 ok=1\n")
+    (let (mut other) (type Histogram (hist-init 2)))
+    (let _ (hist-merge h (ref other)))
+    (report c g h
+      "counter=42 gauge=5 count=3 min=2 max=40 sum=52 p50=15 p95=63 p99=63 ok=0\n")
+    (return unit))
+
+  (fn saturation () unit
+    (bounds (stack 6656) (heap 0) (steps 30000000))
+
+    (let (mut total) (type Histogram (hist-init 0)))
+    (let (mut part) (type Histogram (hist-init 0)))
+    (let h (ref total))
+    (let _ (hist-record (ref part) Max))
+    (for i 0 64
+      (let n (<< (u64 1) i))
+      (assert (== (hist-count (ref part)) n))
+      (assert (hist-can-merge h (ref part)))
+      (assert (== (hist-merge h (ref part)) (| n (- n 1))))
+      (when (< i 63)
+        (let (mut other) (type Histogram part))
+        (assert (== (hist-merge (ref part) (ref other)) (+ n n)))))
+
+    (assert (== (hist-count h) Max))
+    (assert (== (hist-bucket h 63) Max))
+    (assert (== (hist-min h) Max))
+    (assert (== (hist-max h) Max))
+    (assert (== (hist-sum-lo h) 1))
+    (assert (== (hist-sum-hi h) (- Max 1)))
+    (assert (hist-ok h))
+    (verify-percentiles h)
+    (for p 1 101
+      (assert (== (hist-percentile h p) Max)))
+
+    (let (mut events) (type Counter (counter-init)))
+    (let (mut level) (type Gauge (gauge-init Max)))
+    (let _ (counter-add (ref events) Max))
+    (report
+      (ref events)
+      (ref level) h
+      "counter=18446744073709551615 gauge=18446744073709551615 count=18446744073709551615 min=18446744073709551615 max=18446744073709551615 sum=340282366920938463426481119284349108225 p50=18446744073709551615 p95=18446744073709551615 p99=18446744073709551615 ok=1\n")
+    (assert (not (hist-can-merge h (ref part))))
+    (assert (== (hist-merge (ref part) h) 0x8000000000000000))
+    (assert (not (hist-ok (ref part))))
+    (assert (== (hist-record h 0) Max))
+    (assert (not (hist-ok h)))
+    (assert (== (hist-min h) Max))
+    (assert (== (hist-bucket h 0) 0))
+    (assert (== (hist-sum-lo h) 1))
+    (assert (== (hist-sum-hi h) (- Max 1)))
+    (return unit))
+
+  (fn main () u64
+    (bounds (stack 7168) (heap 0) (steps 332000000))
+    (spec
+      (ensures (== result 0)))
+
+    (counters)
+    (linear)
+    (logarithmic)
+    (shards 0)
+    (shards 10)
+    (snapshots)
+    (saturation)
+    (return 0)))
