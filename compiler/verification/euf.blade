@@ -1,0 +1,1059 @@
+(module Euf
+  (pure)
+  (export Euf EufReason EufNode EufEdge EufNeq EufLevel EufTerm EufKind EufStatus
+    EufNone euf-init euf-size euf-status euf-term euf-child euf-intern euf-equal
+    euf-start euf-push euf-pop euf-assume EufRule EufStep euf-explain
+    euf-explain-conflict)
+  (import)
+
+  (const EufNone u32 0xffffffff)
+
+  (enum EufKind u32
+    (Var 1)
+    (Const 2)
+    (App 3)
+    (Ctor 4)
+    (Proj 5))
+
+  (enum EufStatus u32
+    (Invalid 0)
+    (Building 1)
+    (Open 2)
+    (Conflict 3)
+    (Limit 4))
+
+  (enum EufRule u32
+    (Assume 1)
+    (Resolution 3)
+    (Refl 10)
+    (Sym 11)
+    (Trans 12)
+    (Cong 13)
+    (CtorInj 14)
+    (CtorDisj 15)
+    (ProjBeta 16))
+
+  (struct EufTerm (open-record)
+    (kind u32)
+    (sort u32)
+    (symbol u32)
+    (first u32)
+    (arity u8)
+    (aux u32))
+
+  (struct EufEdge (open-record)
+    (child u32)
+    (owner u32)
+    (next u32))
+
+  (struct EufNeq (open-record)
+    (left u32)
+    (right u32)
+    (clause u32))
+
+  (struct EufLevel (open-record)
+    (trail u32)
+    (neq u32))
+
+  (struct EufReason (open-record)
+    (rule u32)
+    (left u32)
+    (right u32)
+    (a u32)
+    (b u32)
+    (data u32))
+
+  (struct EufNode (open-record)
+    (term EufTerm)
+    (bucket u32)
+    (next u32)
+    (signature u32)
+    (sig-prev u32)
+    (sig-next u32)
+    (sig-slot u32)
+    (parent u32)
+    (size u32)
+    (head u32)
+    (ctor u32)
+    (trail u32)
+    (stamp u32)
+    (cause EufReason)
+    (old-head u32)
+    (old-ctor u32)
+    (todo u32)
+    (queued bool)
+    (inject u32)
+    (prior u32)
+    (evidence u32))
+
+  (type Euf EufArena)
+
+  (struct EufArena
+    (nodes (mut-slice EufNode))
+    (edges (mut-slice EufEdge))
+    (diseqs (mut-slice EufNeq))
+    (levels (mut-slice EufLevel))
+    (count u64)
+    (used u64)
+    (neq u64)
+    (depth u64)
+    (status EufStatus)
+    (trail u32)
+    (dirty u32)
+    (pending u32)
+    (conflict-left u32)
+    (conflict-right u32)
+    (conflict-clause u32))
+
+  (fn arena-fits ((g (ref Euf))) bool
+    (uses (read g))
+    (bounds (stack 32) (heap 0) (steps 43))
+    (spec
+      (ensures
+        (unchanged g)
+        (== result
+          (and
+            (<= g.count (len g.nodes))
+            (<= g.count 4096)
+            (<= g.used (len g.edges))
+            (<= g.used (* 8 g.count))
+            (<= g.trail g.count)
+            (<= g.dirty g.count)
+            (<= g.neq (len g.diseqs))
+            (<= g.neq 4096)
+            (<= g.depth (len g.levels))))))
+
+    (return
+      (and
+        (<= g.count (len g.nodes))
+        (<= g.count 4096)
+        (<= g.used (len g.edges))
+        (<= g.used (* 8 g.count))
+        (<= g.trail g.count)
+        (<= g.dirty g.count)
+        (<= g.neq (len g.diseqs))
+        (<= g.neq 4096)
+        (<= g.depth (len g.levels)))))
+
+  (fn init-buckets ((nodes (mut-slice EufNode))) unit
+    (uses (write nodes))
+    (bounds (stack 48) (heap 0) (steps 81942))
+
+    (let n (len nodes))
+    (assert (<= n 4096))
+    (for i 0 n
+      (invariant (<= i n) (<= i (len nodes)))
+      (set! (at nodes i bucket) EufNone)))
+
+  (fn euf-init
+    ((nodes (mut-slice EufNode))
+      (edges (mut-slice EufEdge))
+      (diseqs (mut-slice EufNeq))
+      (levels (mut-slice EufLevel))) Euf
+    (uses (write nodes edges diseqs levels))
+    (bounds (stack 168) (heap 0) (steps 18))
+    (spec
+      (ensures
+        (== result
+          (Euf nodes edges diseqs levels 0 0 0 0 EufStatus.Building 0 0 0xffffffff 0 0
+            0))
+        (== result.count 0)
+        (== result.used 0)
+        (== result.neq 0)
+        (== result.depth 0)))
+
+    (return
+      (EufArena nodes edges diseqs levels 0 0 0 0 EufStatus.Building 0 0 0xffffffff 0 0
+        0)))
+
+  (fn euf-size ((g (ref Euf))) u64
+    (uses (read g))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (unchanged g) (== result g.count) (== result (old g.count))))
+
+    (return g.count))
+
+  (fn euf-status ((g (ref Euf))) EufStatus
+    (uses (read g))
+    (bounds (stack 24) (heap 0) (steps 3))
+    (spec
+      (ensures (unchanged g) (== result g.status) (== result (old g.status))))
+
+    (return g.status))
+
+  (fn euf-term ((g (ref Euf)) (id u32)) EufTerm
+    (uses (read g))
+    (bounds (stack 48) (heap 0) (steps 20))
+    (spec
+      (ensures (unchanged g)))
+
+    (when (>= id g.count) (return (EufTerm 0 0 0 0 0 0)))
+    (return (at g.nodes id term)))
+
+  (fn euf-child ((g (ref Euf)) (id u32) (i u32)) u32
+    (uses (read g))
+    (bounds (stack 136) (heap 0) (steps 41))
+    (spec
+      (ensures (unchanged g)))
+
+    (let t (euf-term g id))
+    (when (>= i t.arity) (return 0xffffffff))
+    (return (at g.edges (+ t.first i) child)))
+
+  (fn mix ((h u32) (v u32)) u32
+    (bounds (stack 24) (heap 0) (steps 8))
+    (spec
+      (ensures (== result (u32 (* (^ h v) 16777619)))))
+
+    (return (u32 (* (^ h v) 16777619))))
+
+  (fn head-hash ((t EufTerm)) u32
+    (uses (read t))
+    (bounds (stack 56) (heap 0) (steps 43))
+
+    (return (mix (mix (mix (mix t.kind t.sort) t.symbol) t.aux) t.arity)))
+
+  (fn same-head ((s EufTerm) (t EufTerm)) bool
+    (uses (read s t))
+    (bounds (stack 24) (heap 0) (steps 21))
+    (spec
+      (ensures
+        (== result
+          (and
+            (== s.kind t.kind)
+            (== s.sort t.sort)
+            (== s.symbol t.symbol)
+            (== s.arity t.arity)
+            (== s.aux t.aux)))))
+
+    (return
+      (and
+        (== s.kind t.kind)
+        (== s.sort t.sort)
+        (== s.symbol t.symbol)
+        (== s.arity t.arity)
+        (== s.aux t.aux))))
+
+  (fn identical ((g (ref Euf)) (id u32) (t EufTerm) (args (slice u32))) bool
+    (uses (read g t args))
+    (bounds (stack 96) (heap 0) (steps 304))
+    (spec
+      (ensures (unchanged g) (unchanged args)))
+
+    (let s (at g.nodes id term))
+    (when (not (same-head s t)) (return false))
+    (for i 0 8
+      (invariant (<= i 8))
+      (when (== i s.arity) (return true))
+      (when (!= (at g.edges (+ (u64 s.first) i) child) (at args i)) (return false)))
+
+    (return true))
+
+  (fn attach ((g (mut-ref Euf)) (owner u32) (child u32) (edge u32)) unit
+    (uses (write g))
+    (bounds (stack 64) (heap 0) (steps 45))
+
+    (let head (at g.nodes child head))
+    (let (mut next) (type u32 edge))
+    (when (!= head EufNone)
+      (set! next (at g.edges head next))
+      (set! (at g.edges head next) edge))
+    (set! (at g.edges edge) (EufEdge child owner next))
+    (set! (at g.nodes child head) edge))
+
+  (fn choose-id ((take-left bool) (left u32) (right u32)) u32
+    (bounds (stack 16) (heap 0) (steps 8))
+
+    (when take-left (return left))
+    (return right))
+
+  (fn capacity-limit ((capacity u64)) u64
+    (bounds (stack 16) (heap 0) (steps 10))
+
+    (when (< capacity 4096) (return capacity))
+    (return 4096))
+
+  (fn euf-intern
+    ((g (mut-ref Euf)) (kind u32) (sort u32) (symbol u32) (aux u32) (args (slice u32)))
+    u64
+    (uses (write g) (read args))
+    (bounds (stack 336) (heap 0) (steps 4403785))
+    (spec
+      (ensures
+        (implies
+          (!= result 0xffffffff)
+          (and (<= (len args) 8) (!= sort 0) (>= kind 1) (<= kind 5)))))
+
+    (when (or (> (len args) 8) (== sort 0) (< kind 1) (> kind 5)) (return 0xffffffff))
+    (let n (len args))
+    (assert (<= n 8))
+    (when (or (!= g.status EufStatus.Building) (== (len g.nodes) 0))
+      (return 0xffffffff))
+    (when (or (== sort EufNone) (and (> sort 2) (< sort 256))) (return 0xffffffff))
+    (when (and (== kind EufKind.Const) (== sort 1) (or (> symbol 1) (!= aux 0)))
+      (return 0xffffffff))
+    (when
+      (and
+        (== kind EufKind.App)
+        (< symbol 256)
+        (or (== symbol 0) (and (> symbol 10) (< symbol 32)) (> symbol 40)))
+      (return 0xffffffff))
+    (when (and (>= kind EufKind.Ctor) (< symbol 256)) (return 0xffffffff))
+    (when (and (== kind EufKind.Ctor) (or (< sort 256) (>= sort 0x80000000)))
+      (return 0xffffffff))
+    (when (and (<= kind EufKind.Const) (!= n 0)) (return 0xffffffff))
+    (when (and (== kind EufKind.Proj) (or (!= n 1) (>= aux 8))) (return 0xffffffff))
+    (when (and (!= kind EufKind.Proj) (!= kind EufKind.Const) (!= aux 0))
+      (return 0xffffffff))
+    (let t (EufTerm kind sort symbol (u32 g.used) (u8 n) aux))
+    (let (mut h) (type u32 (head-hash t)))
+    (for i 0 n
+      (invariant (<= i n))
+      (let child (at args i))
+      (when (>= child g.count) (return 0xffffffff))
+      (set! h (mix h child)))
+
+    (let capacity (capacity-limit (len g.nodes)))
+    (when (== g.count 0) (init-buckets (window g.nodes 0 capacity)))
+    (let slot (% (u64 h) capacity))
+    (let head (at g.nodes slot bucket))
+    (let (mut cursor) (type u32 head))
+    (for probe 0 4096
+      (invariant (<= probe 4096))
+      (when (== cursor EufNone)
+        (let id (u32 g.count))
+        (when (and (== kind EufKind.Var) (!= symbol id)) (return 0xffffffff))
+        (let end (+ g.used n))
+        (when (or (>= g.count capacity) (> end (len g.edges))) (return 0xffffffff))
+        (set! (at g.nodes id term) t)
+        (set! (at g.nodes id next) head)
+        (set! (at g.nodes id parent) id)
+        (set! (at g.nodes id size) 1)
+        (set! (at g.nodes id head) EufNone)
+        (set! (at g.nodes id ctor) (choose-id (== kind EufKind.Ctor) id EufNone))
+        (set! (at g.nodes slot bucket) id)
+        (for i 0 n
+          (invariant (<= i n))
+          (let k (u32 (+ g.used i)))
+          (attach g id (at args i) k))
+
+        (assert (<= end 32768))
+        (assert (<= end (len g.edges)))
+        (set! g.used end)
+        (assert (< g.count 4096))
+        (assert (< g.count (len g.nodes)))
+        (set! g.count (+ g.count 1))
+        (assert (arena-fits g))
+        (return id))
+      (when (identical g cursor t args) (return cursor))
+      (set! cursor (at g.nodes cursor next)))
+
+    (return 0xffffffff))
+
+  (fn representative ((g (ref Euf)) (x u32)) u32
+    (uses (read g))
+    (bounds (stack 56) (heap 0) (steps 362))
+
+    (let (mut id) (type u32 x))
+    (for depth 0 13
+      (invariant (<= depth 13))
+      (let p (at g.nodes id parent))
+      (when (== p id) (return id))
+      (set! id p))
+
+    (assert (== (at g.nodes id parent) id))
+    (return id))
+
+  (fn euf-equal ((g (ref Euf)) (a u32) (b u32)) bool
+    (uses (read g))
+    (bounds (stack 96) (heap 0) (steps 755))
+    (spec
+      (ensures (unchanged g)))
+
+    (when (or (>= a g.count) (>= b g.count)) (return false))
+    (when (and (!= g.status EufStatus.Open) (!= g.status EufStatus.Conflict))
+      (return false))
+    (return (== (representative g a) (representative g b))))
+
+  (fn class-arg ((g (ref Euf)) (t EufTerm) (i u64)) u32
+    (uses (read g t))
+    (bounds (stack 88) (heap 0) (steps 374))
+    (spec
+      (ensures (unchanged g)))
+
+    (return (representative g (at g.edges (+ (u64 t.first) i) child))))
+
+  (fn signature-hash ((g (ref Euf)) (t EufTerm)) u32
+    (uses (read g t))
+    (bounds (stack 160) (heap 0) (steps 3308))
+
+    (let (mut h) (type u32 (head-hash t)))
+    (for i 0 8
+      (invariant (<= i 8))
+      (when (== i t.arity) (return h))
+      (set! h (mix h (class-arg g t i))))
+
+    (return h))
+
+  (fn congruent ((g (ref Euf)) (s EufTerm) (t EufTerm)) bool
+    (uses (read g s t))
+    (bounds (stack 152) (heap 0) (steps 6257))
+    (spec
+      (ensures (unchanged g)))
+
+    (when (not (same-head s t)) (return false))
+    (for i 0 8
+      (invariant (<= i 8))
+      (when (== i t.arity) (return true))
+      (when (!= (class-arg g s i) (class-arg g t i)) (return false)))
+
+    (return true))
+
+  (fn unlink-signature ((g (mut-ref Euf)) (id u32)) unit
+    (uses (write g))
+    (bounds (stack 48) (heap 0) (steps 68))
+
+    (let slot (at g.nodes id sig-slot))
+    (when (== slot EufNone) (return unit))
+    (let prev (at g.nodes id sig-prev))
+    (let next (at g.nodes id sig-next))
+    (if (== prev EufNone)
+      (body
+        (set! (at g.nodes slot signature) next))
+      (body
+        (set! (at g.nodes prev sig-next) next)))
+    (when (!= next EufNone) (set! (at g.nodes next sig-prev) prev))
+    (set! (at g.nodes id sig-slot) EufNone))
+
+  (fn reindex ((g (mut-ref Euf)) (id u32)) u32
+    (uses (write g))
+    (bounds (stack 264) (heap 0) (steps 25939294))
+
+    (unlink-signature g id)
+    (let t (at g.nodes id term))
+    (let slot (u32 (% (u64 (signature-hash g t)) g.count)))
+    (let head (at g.nodes slot signature))
+    (let (mut cursor) (type u32 head))
+    (for probe 0 4096
+      (invariant (<= probe 4096))
+      (when (== cursor EufNone)
+        (when (!= head EufNone) (set! (at g.nodes head sig-prev) id))
+        (set! (at g.nodes id sig-slot) slot)
+        (set! (at g.nodes id sig-prev) EufNone)
+        (set! (at g.nodes id sig-next) head)
+        (set! (at g.nodes slot signature) id)
+        (return EufNone))
+      (when (congruent g t (at g.nodes cursor term)) (return cursor))
+      (set! cursor (at g.nodes cursor sig-next)))
+
+    (set! g.status EufStatus.Limit)
+    (return EufNone))
+
+  (fn queue-uses ((g (mut-ref Euf)) (head u32)) unit
+    (uses (write g))
+    (bounds (stack 72) (heap 0) (steps 1998872))
+
+    (when (== head EufNone) (return unit))
+    (let (mut edge) (type u32 head))
+    (for fuel 0 32768
+      (invariant (<= fuel 32768))
+      (let owner (at g.edges edge owner))
+      (when (not (at g.nodes owner queued))
+        (assert (< g.dirty g.count))
+        (set! (at g.nodes g.dirty todo) owner)
+        (set! (at g.nodes owner queued) true)
+        (set! g.dirty (+ g.dirty 1)))
+      (set! edge (at g.edges edge next))
+      (when (== edge head) (return unit)))
+
+    (set! g.status EufStatus.Limit))
+
+  (fn splice-uses ((g (mut-ref Euf)) (a u32) (b u32)) unit
+    (uses (write g))
+    (bounds (stack 40) (heap 0) (steps 37))
+
+    (when (or (== a EufNone) (== b EufNone)) (return unit))
+    (let next (at g.edges a next))
+    (set! (at g.edges a next) (at g.edges b next))
+    (set! (at g.edges b next) next))
+
+  (fn check-constructors ((g (mut-ref Euf)) (small u32) (large u32) (x u32) (y u32))
+    unit
+    (uses (write g))
+    (bounds (stack 176) (heap 0) (steps 1998970))
+
+    (when (== x EufNone) (return unit))
+    (when (== y EufNone)
+      (let uses-head (at g.nodes large head))
+      (queue-uses g uses-head)
+      (set! (at g.nodes large ctor) x)
+      (return unit))
+    (let a (at g.nodes x term))
+    (let b (at g.nodes y term))
+    (when (!= a.symbol b.symbol)
+      (set! g.conflict-left x)
+      (set! g.conflict-right y)
+      (set! g.conflict-clause EufNone)
+      (set! g.status EufStatus.Conflict)
+      (return unit))
+    (when (!= a.arity b.arity)
+      (set! g.status EufStatus.Invalid)
+      (return unit))
+    (when (!= a.arity 0)
+      (set! (at g.nodes small inject) a.arity)
+      (set! (at g.nodes small prior) g.pending)
+      (set! g.pending small)))
+
+  (fn join ((g (mut-ref Euf)) (cause EufReason)) unit
+    (uses (write g) (read cause))
+    (bounds (stack 360) (heap 0) (steps 3998810))
+
+    (let a (representative g cause.left))
+    (let b (representative g cause.right))
+    (when (== a b) (return unit))
+    (let s (at g.nodes a term))
+    (let t (at g.nodes b term))
+    (when (!= s.sort t.sort)
+      (set! g.status EufStatus.Invalid)
+      (return unit))
+    (let swap (> (at g.nodes a size) (at g.nodes b size)))
+    (let small (choose-id swap b a))
+    (let large (choose-id swap a b))
+    (let x (at g.nodes small ctor))
+    (let y (at g.nodes large ctor))
+    (let left (at g.nodes small head))
+    (let right (at g.nodes large head))
+    (assert (< g.trail g.count))
+    (set! (at g.nodes g.trail trail) small)
+    (set! (at g.nodes small stamp) g.trail)
+    (set! (at g.nodes small cause) cause)
+    (set! (at g.nodes small old-head) right)
+    (set! (at g.nodes small old-ctor) y)
+    (set! g.trail (+ g.trail 1))
+    (set! (at g.nodes small parent) large)
+    (set! (at g.nodes large size) (+ (at g.nodes large size) (at g.nodes small size)))
+    (queue-uses g left)
+    (check-constructors g small large x y)
+    (splice-uses g left right)
+    (when (== right EufNone) (set! (at g.nodes large head) left)))
+
+  (fn inject-next ((g (mut-ref Euf))) unit
+    (uses (write g))
+    (bounds (stack 464) (heap 0) (steps 3998960))
+
+    (let small g.pending)
+    (let a (at g.nodes small ctor))
+    (let b (at g.nodes small old-ctor))
+    (let i (- (at g.nodes small inject) 1))
+    (set! (at g.nodes small inject) i)
+    (when (== i 0) (set! g.pending (at g.nodes small prior)))
+    (let x (euf-child g a i))
+    (let y (euf-child g b i))
+    (join g (EufReason EufRule.CtorInj x y a b i)))
+
+  (fn project ((g (mut-ref Euf)) (id u32) (t EufTerm)) unit
+    (uses (write g) (read t))
+    (bounds (stack 472) (heap 0) (steps 3999277))
+
+    (let child (at g.edges t.first child))
+    (let ctor (at g.nodes (representative g child) ctor))
+    (when (== ctor EufNone) (return unit))
+    (let c (at g.nodes ctor term))
+    (when (!= c.symbol t.symbol) (return unit))
+    (when (>= t.aux c.arity)
+      (set! g.status EufStatus.Invalid)
+      (return unit))
+    (let field (euf-child g ctor t.aux))
+    (join g (EufReason EufRule.ProjBeta id field child ctor 0)))
+
+  (fn recheck ((g (mut-ref Euf))) unit
+    (uses (write g))
+    (bounds (stack 576) (heap 0) (steps 33937442))
+
+    (set! g.dirty (- g.dirty 1))
+    (let id (at g.nodes g.dirty todo))
+    (set! (at g.nodes id queued) false)
+    (let match-id (reindex g id))
+    (when (!= match-id EufNone) (join g (EufReason EufRule.Cong id match-id 0 0 0)))
+    (let t (at g.nodes id term))
+    (when (and (== g.status EufStatus.Open) (== t.kind EufKind.Proj)) (project g id t)))
+
+  (fn check-diseqs ((g (mut-ref Euf))) unit
+    (uses (write g))
+    (bounds (stack 184) (heap 0) (steps 3231762))
+
+    (let n (u64 g.neq))
+    (assert (<= n 4096))
+    (for i 0 n
+      (invariant (<= i n))
+      (let d (at g.diseqs i))
+      (when (euf-equal g d.left d.right)
+        (set! g.conflict-left d.left)
+        (set! g.conflict-right d.right)
+        (set! g.conflict-clause d.clause)
+        (set! g.status EufStatus.Conflict)
+        (return unit))))
+
+  (fn close-graph ((g (mut-ref Euf))) unit
+    (uses (write g))
+    (bounds (stack 624) (heap 0) (steps 21583996387341))
+
+    (for fuel 0 524288
+      (invariant (<= fuel 524288))
+      (when (!= g.status EufStatus.Open) (return unit))
+      (when (and (== g.dirty 0) (== g.pending EufNone))
+        (check-diseqs g)
+        (return unit))
+      (if (!= g.pending EufNone)
+        (body
+          (inject-next g))
+        (body
+          (recheck g))))
+
+    (set! g.status EufStatus.Limit))
+
+  (fn rebuild-index ((g (mut-ref Euf))) unit
+    (uses (write g))
+    (bounds (stack 712) (heap 0) (steps 21583996649515))
+
+    (set! g.pending EufNone)
+    (set! g.status EufStatus.Open)
+    (set! g.dirty 0)
+    (let n (u64 g.count))
+    (assert (<= n 4096))
+    (for i 0 n
+      (invariant (<= i n))
+      (let id (u32 (- (- n 1) i)))
+      (let t (at g.nodes id term))
+      (set! (at g.nodes id sig-slot) EufNone)
+      (set! (at g.nodes id signature) EufNone)
+      (set! (at g.nodes id queued) (!= t.arity 0))
+      (when (!= t.arity 0)
+        (set! (at g.nodes g.dirty todo) id)
+        (set! g.dirty (+ g.dirty 1))))
+
+    (close-graph g))
+
+  (fn euf-start ((g (mut-ref Euf))) bool
+    (uses (write g))
+    (bounds (stack 736) (heap 0) (steps 21583996649574))
+    (spec
+      (ensures (implies (not result) (unchanged g))))
+
+    (when (!= g.status EufStatus.Building) (return false))
+    (rebuild-index g)
+    (assert (arena-fits g))
+    (return true))
+
+  (fn euf-push ((g (mut-ref Euf))) bool
+    (uses (write g))
+    (bounds (stack 56) (heap 0) (steps 73))
+    (spec
+      (ensures (implies (not result) (unchanged g))))
+
+    (when (or (!= g.status EufStatus.Open) (>= g.depth (len g.levels))) (return false))
+    (set! (at g.levels g.depth) (EufLevel g.trail (u32 g.neq)))
+    (set! g.depth (+ g.depth 1))
+    (assert (arena-fits g))
+    (return true))
+
+  (fn undo ((g (mut-ref Euf)) (stop u32)) unit
+    (uses (write g))
+    (bounds (stack 120) (heap 0) (steps 544778))
+
+    (for i 0 4096
+      (invariant (<= i 4096))
+      (when (<= g.trail stop) (return unit))
+      (set! g.trail (- g.trail 1))
+      (let small (at g.nodes g.trail trail))
+      (let large (at g.nodes small parent))
+      (let left (at g.nodes small head))
+      (let right (at g.nodes small old-head))
+      (splice-uses g left right)
+      (set! (at g.nodes large head) right)
+      (set! (at g.nodes large ctor) (at g.nodes small old-ctor))
+      (set! (at g.nodes large size) (- (at g.nodes large size) (at g.nodes small size)))
+      (set! (at g.nodes small parent) small)))
+
+  (fn euf-pop ((g (mut-ref Euf))) bool
+    (uses (write g))
+    (bounds (stack 744) (heap 0) (steps 21583997194369))
+    (spec
+      (ensures (implies (not result) (unchanged g))))
+
+    (when (== g.depth 0) (return false))
+    (set! g.depth (- g.depth 1))
+    (let level (at g.levels g.depth))
+    (undo g level.trail)
+    (set! g.neq level.neq)
+    (rebuild-index g)
+    (assert (arena-fits g))
+    (return true))
+
+  (fn euf-assume ((g (mut-ref Euf)) (a u32) (b u32) (negative bool) (clause u32)) u64
+    (uses (write g))
+    (bounds (stack 752) (heap 0) (steps 21584000386308))
+    (spec
+      (ensures (<= result 4) (implies (!= result 0) (!= (old clause) 0xffffffff))))
+
+    (when
+      (or
+        (== clause 0xffffffff)
+        (!= g.status EufStatus.Open)
+        (>= a g.count)
+        (>= b g.count))
+      (return 0))
+    (let s (at g.nodes a term))
+    (let t (at g.nodes b term))
+    (when (!= s.sort t.sort) (return 0))
+    (if negative
+      (body
+        (when (or (>= g.neq (len g.diseqs)) (>= g.neq 4096))
+          (set! g.status EufStatus.Limit)
+          (return 4))
+        (set! (at g.diseqs g.neq) (EufNeq a b clause))
+        (set! g.neq (+ g.neq 1)))
+      (body
+        (join g (EufReason EufRule.Assume a b 0 0 clause))))
+    (close-graph g)
+    (assert (arena-fits g))
+    (let status g.status)
+    (when (== status EufStatus.Open) (return 2))
+    (when (== status EufStatus.Conflict) (return 3))
+    (when (== status EufStatus.Limit) (return 4))
+    (return 0))
+
+  (struct EufStep (open-record)
+    (rule u32)
+    (left u32)
+    (right u32)
+    (first u32)
+    (count u32)
+    (data u32)
+    (negative bool))
+
+  (struct Explanation
+    (code (mut-slice EufStep))
+    (refs (mut-slice u32))
+    (used u64)
+    (words u64)
+    (failed bool))
+
+  (const Wanted u32 0xfffffffe)
+
+  (fn age ((g (ref Euf)) (id u32)) u32
+    (uses (read g))
+    (bounds (stack 24) (heap 0) (steps 18))
+    (spec
+      (ensures (unchanged g)))
+
+    (when (== (at g.nodes id parent) id) (return EufNone))
+    (return (at g.nodes id stamp)))
+
+  (fn before-link ((g (ref Euf)) (id u32) (k u32)) u32
+    (uses (read g))
+    (bounds (stack 80) (heap 0) (steps 575))
+
+    (let (mut x) (type u32 id))
+    (for depth 0 13
+      (invariant (<= depth 13))
+      (when (>= (age g x) k) (return x))
+      (set! x (at g.nodes x parent)))
+
+    (return EufNone))
+
+  (fn meet ((g (ref Euf)) (a u32) (b u32)) u32
+    (uses (read g))
+    (bounds (stack 96) (heap 0) (steps 1920))
+
+    (let (mut x) (type u32 a))
+    (let (mut y) (type u32 b))
+    (for depth 0 25
+      (invariant (<= depth 25))
+      (when (== x y) (return x))
+      (if (< (age g x) (age g y))
+        (body
+          (set! x (at g.nodes x parent)))
+        (body
+          (set! y (at g.nodes y parent)))))
+
+    (return EufNone))
+
+  (fn mark-path ((g (mut-ref Euf)) (start u32) (stop u32)) unit
+    (uses (write g))
+    (bounds (stack 48) (heap 0) (steps 374))
+
+    (let (mut id) (type u32 start))
+    (for depth 0 12
+      (invariant (<= depth 12))
+      (when (== id stop) (return unit))
+      (set! (at g.nodes id evidence) Wanted)
+      (set! id (at g.nodes id parent))))
+
+  (fn mark-pair ((g (mut-ref Euf)) (a u32) (b u32)) unit
+    (uses (write g))
+    (bounds (stack 144) (heap 0) (steps 2685))
+
+    (let common (meet g a b))
+    (mark-path g a common)
+    (mark-path g b common))
+
+  (fn mark-cause ((g (mut-ref Euf)) (r EufReason) (k u32)) unit
+    (uses (write g) (read r))
+    (bounds (stack 256) (heap 0) (steps 27057))
+
+    (let left (before-link g r.left k))
+    (let right (before-link g r.right k))
+    (mark-path g r.left left)
+    (mark-path g r.right right)
+    (when (or (== r.rule EufRule.CtorInj) (== r.rule EufRule.ProjBeta))
+      (mark-pair g r.a r.b))
+    (when (== r.rule EufRule.Cong)
+      (let t (at g.nodes r.left term))
+      (for i 0 8
+        (invariant (<= i 8))
+        (when (== i t.arity) (return unit))
+        (let x (euf-child g r.left (u32 i)))
+        (let y (euf-child g r.right (u32 i)))
+        (mark-pair g x y))))
+
+  (fn needed-links ((g (mut-ref Euf)) (a u32) (b u32)) unit
+    (uses (write g))
+    (bounds (stack 384) (heap 0) (steps 111106717))
+
+    (let n (u64 g.trail))
+    (assert (<= n 4096))
+    (for k 0 n
+      (invariant (<= k n))
+      (let id (at g.nodes k trail))
+      (set! (at g.nodes id evidence) EufNone))
+
+    (mark-pair g a b)
+    (for i 0 n
+      (invariant (<= i n))
+      (let k (u32 (- (- n 1) i)))
+      (let id (at g.nodes k trail))
+      (when (== (at g.nodes id evidence) Wanted)
+        (let cause (at g.nodes id cause))
+        (mark-cause g cause k))))
+
+  (fn emit
+    ((p (mut-ref Explanation))
+      (rule u32)
+      (a u32)
+      (b u32)
+      (data u32)
+      (negative bool)
+      (refs (slice u32))) u32
+    (uses (write p) (read refs))
+    (bounds (stack 104) (heap 0) (steps 317))
+
+    (let n (len refs))
+    (assert (<= n 8))
+    (when
+      (or p.failed
+        (>= p.used (len p.code))
+        (>= p.used Wanted)
+        (> (+ p.words n) (len p.refs))
+        (>= (+ p.words n) EufNone))
+      (set! p.failed true)
+      (return EufNone))
+    (let index (u32 p.used))
+    (for j 0 n
+      (invariant (<= j n))
+      (let premise (at refs j))
+      (when (>= premise index)
+        (set! p.failed true)
+        (return EufNone))
+      (set! (at p.refs (+ p.words j)) premise))
+
+    (set! (at p.code index) (EufStep rule a b (u32 p.words) (u32 n) data negative))
+    (set! p.used (+ p.used 1))
+    (set! p.words (+ p.words n))
+    (return index))
+
+  (fn direct
+    ((p (mut-ref Explanation)) (rule u32) (a u32) (b u32) (data u32) (negative bool))
+    u32
+    (uses (write p))
+    (bounds (stack 200) (heap 0) (steps 335))
+
+    (let (mut refs) (type (array u32 1)))
+    (return (emit p rule a b data negative (window refs 0 0))))
+
+  (fn single
+    ((p (mut-ref Explanation)) (rule u32) (a u32) (b u32) (data u32) (ref-id u32)) u32
+    (uses (write p))
+    (bounds (stack 200) (heap 0) (steps 336))
+
+    (let (mut refs) (type (array u32 1)))
+    (set! (at refs 0) ref-id)
+    (return (emit p rule a b data false refs)))
+
+  (fn pair ((p (mut-ref Explanation)) (rule u32) (a u32) (b u32) (x u32) (y u32)) u32
+    (uses (write p))
+    (bounds (stack 200) (heap 0) (steps 340))
+
+    (let (mut refs) (type (array u32 2)))
+    (set! (at refs 0) x)
+    (set! (at refs 1) y)
+    (return (emit p rule a b 0 false refs)))
+
+  (fn reverse ((p (mut-ref Explanation)) (ref-id u32)) u32
+    (uses (write p))
+    (bounds (stack 296) (heap 0) (steps 359))
+
+    (when (or p.failed (== ref-id EufNone)) (return EufNone))
+    (let step (at p.code ref-id))
+    (return (single p EufRule.Sym step.right step.left 0 ref-id)))
+
+  (fn compose ((p (mut-ref Explanation)) (x u32) (y u32)) u32
+    (uses (write p))
+    (bounds (stack 280) (heap 0) (steps 382))
+
+    (when p.failed (return EufNone))
+    (when (== x EufNone) (return y))
+    (when (== y EufNone) (return x))
+    (let a (at p.code x left))
+    (let b (at p.code y right))
+    (return (pair p EufRule.Trans a b x y)))
+
+  (fn path-proof ((g (ref Euf)) (p (mut-ref Explanation)) (start u32) (stop u32)) u32
+    (uses (read g) (write p))
+    (bounds (stack 360) (heap 0) (steps 5180))
+
+    (let (mut id) (type u32 start))
+    (let (mut chain) (type u32 EufNone))
+    (for depth 0 12
+      (invariant (<= depth 12))
+      (when (or p.failed (== id stop)) (return chain))
+      (let edge (at g.nodes id evidence))
+      (when (>= edge p.used)
+        (set! p.failed true)
+        (return EufNone))
+      (set! chain (compose p chain edge))
+      (set! id (at g.nodes id parent)))
+
+    (return chain))
+
+  (fn equality-proof ((g (ref Euf)) (p (mut-ref Explanation)) (a u32) (b u32)) u32
+    (uses (read g) (write p))
+    (bounds (stack 440) (heap 0) (steps 13400))
+
+    (when (== a b) (return (direct p EufRule.Refl a b 0 false)))
+    (let common (meet g a b))
+    (let x (path-proof g p a common))
+    (let y (path-proof g p b common))
+    (let rev (reverse p y))
+    (return (compose p x rev)))
+
+  (fn cause-proof ((g (ref Euf)) (p (mut-ref Explanation)) (r EufReason)) u32
+    (uses (read g r) (write p))
+    (bounds (stack 616) (heap 0) (steps 122575))
+
+    (when
+      (or (== r.rule EufRule.Assume) (and (== r.rule EufRule.ProjBeta) (== r.a r.b)))
+      (return (direct p r.rule r.left r.right r.data false)))
+    (when (== r.rule EufRule.Cong)
+      (let t (at g.nodes r.left term))
+      (let (mut refs) (type (array u32 8)))
+      (let n (u64 t.arity))
+      (assert (<= n 8))
+      (for i 0 n
+        (invariant (<= i n))
+        (let a (euf-child g r.left (u32 i)))
+        (let b (euf-child g r.right (u32 i)))
+        (set! (at refs i) (equality-proof g p a b)))
+
+      (return (emit p r.rule r.left r.right 0 false (window refs 0 n))))
+    (let premise (equality-proof g p r.a r.b))
+    (return (single p r.rule r.left r.right r.data premise)))
+
+  (fn link-proof ((g (ref Euf)) (p (mut-ref Explanation)) (id u32) (k u32)) u32
+    (uses (read g) (write p))
+    (bounds (stack 744) (heap 0) (steps 135635))
+
+    (let r (at g.nodes id cause))
+    (let step (cause-proof g p r))
+    (let left (before-link g r.left k))
+    (let right (before-link g r.right k))
+    (let x (path-proof g p r.left left))
+    (let y (path-proof g p r.right right))
+    (let rev (reverse p x))
+    (let lhs (compose p rev step))
+    (let whole (compose p lhs y))
+    (when (== left id) (return whole))
+    (return (reverse p whole)))
+
+  (fn new-explanation ((code (mut-slice EufStep)) (refs (mut-slice u32))) Explanation
+    (uses (write code refs))
+    (bounds (stack 80) (heap 0) (steps 8))
+
+    (return (Explanation code refs 0 0 false)))
+
+  (fn explain
+    ((g (mut-ref Euf))
+      (a u32)
+      (b u32)
+      (contradiction bool)
+      (code (mut-slice EufStep))
+      (refs (mut-slice u32))) u64
+    (uses (write g code refs))
+    (bounds (stack 960) (heap 0) (steps 666871364))
+
+    (when (not (euf-equal g a b)) (return 0))
+    (needed-links g a b)
+    (let (mut p) (type Explanation (new-explanation code refs)))
+    (let n (u64 g.trail))
+    (assert (<= n 4096))
+    (for k 0 n
+      (invariant (<= k n))
+      (let id (at g.nodes k trail))
+      (when (== (at g.nodes id evidence) Wanted)
+        (let step (link-proof g (mut-ref p) id (u32 k)))
+        (when p.failed (return 0))
+        (set! (at g.nodes id evidence) step)))
+
+    (let eq (equality-proof g (mut-ref p) a b))
+    (when p.failed (return 0))
+    (when contradiction
+      (if (== g.conflict-clause EufNone)
+        (body
+          (let _ (single (mut-ref p) EufRule.CtorDisj EufNone EufNone 0 eq)))
+        (body
+          (let neq (direct (mut-ref p) EufRule.Assume a b g.conflict-clause true))
+          (let _ (pair (mut-ref p) EufRule.Resolution EufNone EufNone eq neq)))))
+    (when p.failed (return 0))
+    (return p.used))
+
+  (fn euf-explain
+    ((g (mut-ref Euf))
+      (a u32)
+      (b u32)
+      (code (mut-slice EufStep))
+      (refs (mut-slice u32))) u64
+    (uses (write g code refs))
+    (bounds (stack 1032) (heap 0) (steps 666871389))
+    (spec
+      (ensures (<= result (len code)) (implies (!= result 0) (!= (len (old code)) 0))))
+
+    (when (== (len code) 0) (return 0))
+    (let n (explain g a b false code refs))
+    (assert (<= n (len code)))
+    (return n))
+
+  (fn euf-explain-conflict
+    ((g (mut-ref Euf)) (code (mut-slice EufStep)) (refs (mut-slice u32))) u64
+    (uses (write g code refs))
+    (bounds (stack 1048) (heap 0) (steps 666871402))
+    (spec
+      (ensures (<= result (len code)) (implies (!= result 0) (!= (len (old code)) 0))))
+
+    (when (== (len code) 0) (return 0))
+    (when (!= g.status EufStatus.Conflict) (return 0))
+    (let a g.conflict-left)
+    (let b g.conflict-right)
+    (let n (explain g a b true code refs))
+    (assert (<= n (len code)))
+    (return n)))
