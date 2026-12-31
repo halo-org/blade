@@ -1,0 +1,380 @@
+(module SimpleCodec
+  (pure)
+  (export encoded-limit deflate-stored deflate-fixed deflate-simple inflate-simple Fixed
+    fixed-begin fixed-pos emit-token fixed-end match-prefix reverse-code peek-bits
+    buffered-symbol)
+  (import RawSpec)
+
+  (fn encoded-limit ((n u64)) u64
+    (bounds (stack 144) (heap 0) (steps 25))
+    (spec
+      (ensures (implies (<= n 1048576) (and (>= result (+ n 5)) (<= result (+ n 85))))))
+
+    (when (> n RawLimit) (return 0))
+    (when (== n 0) (return 5))
+    (return (+ n (* 5 (/ (+ n 65534) 65535)))))
+
+  (fn deflate-stored ((src (slice u8)) (dst (mut-slice u8))) RawResult
+    (uses (read src) (write dst))
+    (bounds (stack 320) (heap 0) (steps 21169804))
+    (spec
+      (requires (disjoint src dst))
+      (ensures
+        (<= result.size (len dst))
+        (implies
+          (== result.status RawStatus.Ok)
+          (== result.size (encoded-limit (len src))))))
+
+    (let n (len src))
+    (when (> n RawLimit) (return (RawResult 0 RawStatus.TooLarge)))
+    (when (< (len dst) (encoded-limit n)) (return (RawResult 0 RawStatus.NoSpace)))
+    (let (mut pos) (type u64 0))
+    (let (mut used) (type u64 0))
+    (for block 0 17
+      (invariant (<= block 17) (<= pos n) (<= used (len dst)))
+      (let left (- n pos))
+      (let count (u64 (select (< left 65535) left (u64 65535))))
+      (assert (<= count 65535))
+      (let final (== count left))
+      (let complement (^ count 65535))
+      (set! (at dst used) (u8 final))
+      (set! (at dst (+ used 1)) (u8 count))
+      (set! (at dst (+ used 2)) (u8 (>> count 8)))
+      (set! (at dst (+ used 3)) (u8 complement))
+      (set! (at dst (+ used 4)) (u8 (>> complement 8)))
+      (set! used (+ used 5))
+      (for i 0 count
+        (invariant (<= i count))
+        (set! (at dst (+ used i)) (at src (+ pos i))))
+
+      (set! pos (+ pos count))
+      (set! used (+ used count))
+      (when final (return (RawResult used RawStatus.Ok))))
+
+    (return (RawResult 0 RawStatus.TooLarge)))
+
+  (fn reverse-code ((value u64) (width u64)) u64
+    (bounds (stack 160) (heap 0) (steps 65))
+    (spec
+      (ensures
+        (implies (!= result 0) (and (<= width 16) (>= width 1)))
+        (<= result 65535)))
+
+    (when (or (> width 16) (< width 1)) (return 0))
+    (let pairs (| (<< (& value 0x5555) 1) (& (>> value 1) 0x5555)))
+    (let groups (| (<< (& pairs 0x3333) 2) (& (>> pairs 2) 0x3333)))
+    (let halves (| (<< (& groups 0x0f0f) 4) (& (>> groups 4) 0x0f0f)))
+    (return (>> (| (<< (& halves 255) 8) (>> halves 8)) (- 16 width))))
+
+  (type Fixed FixedWriter)
+
+  (struct FixedWriter
+    (consumed u64)
+    (written u64)
+    (pending u64)
+    (width u64))
+
+  (fn fixed-begin () Fixed
+    (bounds (stack 176) (heap 0) (steps 7))
+    (spec
+      (ensures
+        (== result (Fixed 0 0 3 3))
+        (== result.consumed 0)
+        (== result.written 0)))
+
+    (return (FixedWriter 0 0 3 3)))
+
+  (fn fixed-pos ((w (ref Fixed))) u64
+    (uses (read w))
+    (bounds (stack 128) (heap 0) (steps 3))
+    (spec
+      (ensures (unchanged w) (== result w.consumed)))
+
+    (return w.consumed))
+
+  (fn put-bits ((dst (mut-slice u8)) (w (ref Fixed)) (value u64) (width u64)) bool
+    (uses (write dst w))
+    (bounds (stack 176) (heap 0) (steps 102))
+    (spec
+      (requires (disjoint dst w) (< w.width 8) (<= width 31))
+      (ensures (implies result (and (< w.width 8) (<= w.written (len dst))))))
+
+    (let word (| w.pending (<< value w.width)))
+    (let bits (+ w.width width))
+    (let bytes (>> bits 3))
+    (let p w.written)
+    (when (> (+ p bytes) (len dst)) (return false))
+    (when (>= bytes 1) (set! (at dst p) (u8 word)))
+    (when (>= bytes 2) (set! (at dst (+ p 1)) (u8 (>> word 8))))
+    (when (>= bytes 3) (set! (at dst (+ p 2)) (u8 (>> word 16))))
+    (when (>= bytes 4) (set! (at dst (+ p 3)) (u8 (>> word 24))))
+    (set! w.written (+ p bytes))
+    (set! w.pending (>> word (* 8 bytes)))
+    (set! w.width (& bits 7))
+    (return true))
+
+  (fn literal-bits ((dst (mut-slice u8)) (w (ref Fixed)) (byte u64)) bool
+    (uses (write dst w))
+    (bounds (stack 224) (heap 0) (steps 360))
+    (spec
+      (requires (disjoint dst w) (< w.width 8) (<= byte 255))
+      (ensures (implies result (and (< w.width 8) (<= w.written (len dst))))))
+
+    (when (< byte 144) (return (put-bits dst w (reverse-code (+ 48 byte) 8) 8)))
+    (return (put-bits dst w (reverse-code (+ 256 byte) 9) 9)))
+
+  (fn log-two ((value u64)) u64
+    (bounds (stack 160) (heap 0) (steps 59))
+    (spec
+      (ensures (implies (<= (old value) 32767) (<= result 14))))
+
+    (let (mut n) (type u64 value))
+    (let (mut k) (type u64 0))
+    (when (>= n 256)
+      (set! n (>> n 8))
+      (set! k 8))
+    (when (>= n 16)
+      (set! n (>> n 4))
+      (set! k (+ k 4)))
+    (when (>= n 4)
+      (set! n (>> n 2))
+      (set! k (+ k 2)))
+    (return (+ k (u64 (>= n 2)))))
+
+  (fn match-bits ((dst (mut-slice u8)) (w (ref Fixed)) (length u64) (distance u64)) bool
+    (uses (write dst w))
+    (bounds (stack 304) (heap 0) (steps 504))
+    (spec
+      (requires
+        (disjoint dst w)
+        (< w.width 8)
+        (<= 3 length)
+        (<= length 258)
+        (<= 1 distance)
+        (<= distance 32768))
+      (ensures (implies result (and (< w.width 8) (<= w.written (len dst))))))
+
+    (let run (- length 3))
+    (let (mut le) (type u64 0))
+    (let (mut symbol) (type u64 (+ 257 run)))
+    (when (and (>= run 8) (< run 255))
+      (set! le (- (log-two run) 2))
+      (set! symbol (+ 257 (* 4 le) (>> run le))))
+    (when (== run 255) (set! symbol 285))
+    (let (mut width) (type u64 7))
+    (let (mut code) (type u64 (- symbol 256)))
+    (when (>= symbol 280)
+      (set! width 8)
+      (set! code (- symbol 88)))
+    (let d (- distance 1))
+    (let (mut de) (type u64 0))
+    (let (mut ds) (type u64 d))
+    (when (>= d 4)
+      (set! de (- (log-two d) 1))
+      (set! ds (+ (* 2 de) (>> d de))))
+    (let lo (| (reverse-code code width) (<< (& run (- (<< 1 le) 1)) width)))
+    (let hi (| (reverse-code ds 5) (<< (& d (- (<< 1 de) 1)) 5)))
+    (return (put-bits dst w (| lo (<< hi (+ width le))) (+ width le 5 de))))
+
+  (fn match-prefix ((src (slice u8)) (a u64) (b u64) (limit u64)) u64
+    (uses (read src))
+    (bounds (stack 176) (heap 0) (steps 6230))
+    (spec
+      (ensures (unchanged src) (<= result 258) (<= result limit)))
+
+    (when (> limit 258) (return 0))
+    (when (or (>= a b) (> b (len src)) (> limit (- (len src) b))) (return 0))
+    (for i 0 limit
+      (invariant (<= i limit))
+      (when (!= (at src (+ a i)) (at src (+ b i))) (return i)))
+
+    (return limit))
+
+  (fn emit-token
+    ((src (slice u8)) (dst (mut-slice u8)) (w (ref Fixed)) (length u64) (distance u64))
+    bool
+    (uses (read src) (write dst w))
+    (bounds (stack 368) (heap 0) (steps 7186))
+    (spec
+      (requires (disjoint src dst w))
+      (ensures
+        (implies result
+          (and
+            (<= w.consumed (len src))
+            (<= w.written (len dst))
+            (== w.consumed (+ (old w.consumed) length))
+            (< w.width 8)))))
+
+    (let pos w.consumed)
+    (when (or (>= pos (len src)) (> length (- (len src) pos))) (return false))
+    (if (== distance 0)
+      (body
+        (when (!= length 1) (return false))
+        (when (not (literal-bits dst w (at src pos))) (return false)))
+      (body
+        (when (or (< length 3) (> length 258) (> distance 32768) (> distance pos))
+          (return false))
+        (when (!= (match-prefix src (- pos distance) pos length) length) (return false))
+        (when (not (match-bits dst w length distance)) (return false))))
+    (set! w.consumed (+ pos length))
+    (return true))
+
+  (fn fixed-end ((dst (mut-slice u8)) (w (ref Fixed))) RawResult
+    (uses (write dst w))
+    (bounds (stack 288) (heap 0) (steps 242))
+    (spec
+      (requires (disjoint dst w))
+      (ensures
+        (<= result.size (len dst))
+        (implies (== result.status RawStatus.Ok) (== w.width 0))))
+
+    (when (not (put-bits dst w 0 7)) (return (RawResult 0 RawStatus.NoSpace)))
+    (let bits w.width)
+    (when (and (!= bits 0) (not (put-bits dst w 0 (- 8 bits))))
+      (return (RawResult 0 RawStatus.NoSpace)))
+    (return (RawResult w.written RawStatus.Ok)))
+
+  (fn deflate-fixed ((src (slice u8)) (dst (mut-slice u8))) RawResult
+    (uses (read src) (write dst))
+    (bounds (stack 592) (heap 0) (steps 21959278879))
+    (spec
+      (requires (disjoint src dst))
+      (ensures
+        (<= result.size (len dst))
+        (implies (!= result.status RawStatus.Ok) (== result.size 0))))
+
+    (let n (len src))
+    (when (> n 1048576) (return (RawResult 0 RawStatus.TooLarge)))
+    (let (mut writer) (type Fixed (fixed-begin)))
+    (for token 0 n
+      (invariant (<= token n) (<= token writer.consumed) (<= writer.consumed n))
+      (let pos writer.consumed)
+      (when (== pos n) (return (fixed-end dst (ref writer))))
+      (let left (- n pos))
+      (let limit (select (< left 258) left (u64 258)))
+      (let (mut run) (type u64 0))
+      (when (and (!= pos 0) (>= left 3))
+        (set! run (match-prefix src (- pos 1) pos limit)))
+      (if (>= run 3)
+        (body
+          (when (not (emit-token src dst (ref writer) run 1))
+            (return (RawResult 0 RawStatus.NoSpace))))
+        (body
+          (when (not (emit-token src dst (ref writer) 1 0))
+            (return (RawResult 0 RawStatus.NoSpace))))))
+
+    (return (fixed-end dst (ref writer))))
+
+  (fn deflate-simple ((src (slice u8)) (dst (mut-slice u8))) RawResult
+    (uses (read src) (write dst))
+    (bounds (stack 656) (heap 0) (steps 21980448731))
+    (spec
+      (requires (disjoint src dst))
+      (ensures
+        (<= result.size (len dst))
+        (implies
+          (and (<= (len src) RawLimit) (>= (len dst) (encoded-limit (len src))))
+          (== result.status RawStatus.Ok))))
+
+    (let fixed (deflate-fixed src dst))
+    (when
+      (or (== fixed.status RawStatus.NoSpace) (> fixed.size (encoded-limit (len src))))
+      (return (deflate-stored src dst)))
+    (return fixed))
+
+  (fn peek-bits ((src (slice u8)) (bit u64)) u64
+    (uses (read src))
+    (bounds (stack 176) (heap 0) (steps 111))
+    (spec
+      (ensures (unchanged src) (<= result 0xffffffff)))
+
+    (let pos (>> bit 3))
+    (let shift (& bit 7))
+    (when (>= pos (len src)) (return 0))
+    (when (<= (+ pos 4) (len src))
+      (return
+        (>>
+          (|
+            (u64 (at src pos))
+            (<< (u64 (at src (+ pos 1))) 8)
+            (<< (u64 (at src (+ pos 2))) 16)
+            (<< (u64 (at src (+ pos 3))) 24)) shift)))
+    (let (mut word) (type u64 (at src pos)))
+    (when (< (+ pos 1) (len src)) (set! word (| word (<< (u64 (at src (+ pos 1))) 8))))
+    (when (< (+ pos 2) (len src)) (set! word (| word (<< (u64 (at src (+ pos 2))) 16))))
+    (return (>> word shift)))
+
+  (fn buffered-symbol ((src (slice u8)) (c (ref Cursor)) (book (ref Codes))) u64
+    (uses (read src book) (write c))
+    (bounds (stack 240) (heap 0) (steps 1230))
+    (spec
+      (ensures (implies (!= result BadCode) (< result 288))))
+
+    (let bits (reverse-code (peek-bits src c.bit) 15))
+    (for width 1 16
+      (invariant (<= width 16))
+      (when (> width book.longest) (return BadCode))
+      (let code (>> bits (- 15 width)))
+      (let first (u64 (at book.first width)))
+      (when (and (>= code first) (< (- code first) (at book.count width)))
+        (when (> (+ c.bit width) (* 8 (len src))) (return BadCode))
+        (set! c.bit (+ c.bit width))
+        (return (at book.ordered (+ (- code first) (at book.offset width))))))
+
+    (return BadCode))
+
+  (fn simple-token
+    ((src (slice u8))
+      (dst (mut-slice u8))
+      (c (ref Cursor))
+      (lit (ref Codes))
+      (dist (ref Codes))) bool
+    (uses (read src lit dist) (write dst c))
+    (bounds (stack 336) (heap 0) (steps 8782))
+    (spec
+      (ensures
+        (implies result
+          (and
+            (> c.bit (old c.bit))
+            (<= c.bit (* 8 (len src)))
+            (>= c.size (old c.size))
+            (<= (- c.size (old c.size)) 258)))))
+
+    (let code (buffered-symbol src c lit))
+    (when (< code 256)
+      (append-byte dst c (u8 code))
+      (return true))
+    (when (== code 256)
+      (set! c.inside false)
+      (return true))
+    (let n (read-length src c code))
+    (when (== n BadCode) (return false))
+    (let index (buffered-symbol src c dist))
+    (let back (read-distance src c index))
+    (return (copy-match dst c n back)))
+
+  (fn inflate-simple ((src (slice u8)) (dst (mut-slice u8))) RawResult
+    (uses (read src) (write dst))
+    (bounds (stack 3104) (heap 0) (steps 51794470240292))
+    (spec
+      (requires (disjoint src dst))
+      (ensures
+        (<= result.size (len dst))
+        (implies (!= result.status RawStatus.Ok) (== result.size 0))))
+
+    (when (> (len src) StreamLimit) (return (RawResult 0 RawStatus.TooLarge)))
+    (let (mut c) (type Cursor))
+    (let (mut lit) (type Codes))
+    (let (mut dist) (type Codes))
+    (for action 0 16777216
+      (invariant (<= action 16777216) (<= action c.bit))
+      (if c.inside
+        (body
+          (when (not (simple-token src dst (ref c) (ref lit) (ref dist)))
+            (return (RawResult 0 RawStatus.Malformed))))
+        (body
+          (when (not (read-block src dst (ref c) (ref lit) (ref dist)))
+            (return (RawResult 0 RawStatus.Malformed)))))
+      (when (and c.final (not c.inside)) (return (finish-stream src dst (ref c)))))
+
+    (return (RawResult 0 RawStatus.Malformed))))
