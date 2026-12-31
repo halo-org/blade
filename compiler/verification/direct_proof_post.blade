@@ -1,8 +1,7 @@
 (module DirectProofPost
   (export proof-error proof-pair range-witness bound-local replay-interval
     reverse-relation replay-complement boolean-clause immutable-source getter-clause
-    builtin-call enum-literal initialized-field guarded-payload TrackOrder
-    observe-order)
+    enum-literal initialized-field guarded-payload TrackOrder ReadsOnly observe-order)
   (import DirectProofOrder DirectContext Check Diag Lex Mir Vcgen)
 
   (fn proof-error ((c (ref Driver)) (id u64) (goal u64)) unit
@@ -140,7 +139,7 @@
 
   (fn bound-local ((c (ref Driver)) (id u64)) u64
     (uses (read c))
-    (bounds (stack 56) (steps 134217728))
+    (bounds (stack 48) (steps 134217728))
     (spec
       (ensures (implies (!= result 0) (!= id 0))))
 
@@ -152,8 +151,7 @@
     (while (> slot c.base)
       (decreases slot)
       (set! slot (- slot 1))
-      (let entry (ref (at c.locals slot)))
-      (when (== entry.key key) (return entry.pos)))
+      (when (== (at c.locals slot key) key) (return (at c.locals slot pos))))
 
     (return 0))
 
@@ -218,7 +216,9 @@
         (and
           (resolved-as c d Tok.Const)
           (== (resolve-key c test (at c.symbol test)) d)
-          (== (span-type c (second-index d)) 5)
+          (one-of
+            (primitive-scalar c (second-index d) ValueType.I64) ValueType.U64
+            ValueType.I64)
           (tagged c (after-second c d) Tok.Integer)))
       (return false))
     (let first (u64 (next-index (last-child c c.subject))))
@@ -250,7 +250,12 @@
     (let p (bound-local c name))
     (when (zero-word p) (return (and (== name claim) (guard-constant c test claim))))
     (let ty (span-type c (next-index p)))
-    (when (or (and length (!= ty 12)) (and (not length) (not (unsigned-word ty))))
+    (when
+      (or
+        (and length (!= ty 12))
+        (and
+          (not length)
+          (< (primitive-scalar c (next-index p) ValueType.I64) ValueType.U8)))
       (return false))
     (when (and length (value-name c test)) (set! test (immutable-source c test 0)))
     (when (or (zero-word test) (!= (tagged c test Tok.Len) length)) (return false))
@@ -356,7 +361,17 @@
                     (and (== op Tok.Head) (observe-order c))))
                 (return false)))
 
-            (when (complement-proof c test clause) (return true))
+            (when
+              (or
+                (complement-proof c test clause)
+                (and
+                  (tagged c test Tok.And)
+                  (tagged c clause Tok.Or)
+                  (binary c test)
+                  (binary c clause)
+                  (complement-proof c (next-index test) (next-index clause))
+                  (complement-proof c (first-end c test) (first-end c clause))))
+              (return true))
             (set! test (next c test)))))
 
       (set! j (guard-position c (next c j) end)))
@@ -367,7 +382,7 @@
     (uses (write c))
     (bounds (stack 1664) (steps 6755399441055744))
 
-    (when (not (and (builtin-call c i "implies" 0) (binary c i))) (return false))
+    (when (not (builtin-call c i "implies" 2)) (return false))
     (let condition (next-index i))
     (let ty (span-type c (after-second c c.subject)))
     (let (mut failure) 0)
@@ -397,12 +412,7 @@
           (when (< (count-list c (next-index clause) (next c clause)) 2)
             (return false)))
         (body
-          (when
-            (not
-              (and
-                (comparison (kind c clause))
-                (required-guard c first clause failure)))
-            (return false))))
+          (when (not (required-guard c first clause failure)) (return false))))
       (set! clause (next-conjunct c clause)))
 
     (return true))
@@ -597,45 +607,45 @@
     (post-bool c 4 Opcode.Postcondition 3 0)
     (return (try-replay c 5)))
 
-  (fn builtin-call ((c (ref Driver)) (id u64) (name (slice u8)) (arity u64)) bool
-    (uses (read c name))
-    (bounds (stack 896) (steps 140737488355328))
-    (spec
-      (ensures (implies result (!= id 0))))
+  (fn direct-member ((text (slice u8)) (root (slice u8)) (avoid (slice u8))) bool
+    (uses (read text root avoid))
+    (bounds (stack 128) (steps 17179869184))
 
-    (when (== id 0) (return false))
-    (return
-      (and
-        (tagged c id Tok.Head)
-        (equal (word c id) name)
-        (zero-word (resolve-key c id (at c.symbol id)))
-        (or (zero-word arity) (== (count-list c (next-index id) (next c id)) arity)))))
-
-  (fn direct-member ((text (slice u8)) (root (slice u8))) bool
-    (uses (read text root))
-    (bounds (stack 144) (steps 17179869184))
-
-    (when (not (prefixed text root)) (return false))
-    (for j (+ (len root) 1) (len text)
+    (let n (len root))
+    (when
+      (or
+        (<= (len text) (+ n 1))
+        (!= (at text n) 46)
+        (not (equal (window text 0 n) root)))
+      (return false))
+    (for j (+ n 1) (len text)
       (when (== (at text j) 46) (return false)))
 
-    true)
+    (not (equal (window text (+ n 1) (- (len text) (+ n 1))) avoid)))
 
-  (fn read-path ((c (ref Driver)) (i u64) (stop u64) (protected u64)) bool
-    (uses (read c))
-    (bounds (stack 272) (steps 1125899906842624))
+  (fn read-path ((c (ref Driver)) (i u64) (stop u64) (protected (slice u8)) (param u64))
+    bool
+    (uses (read c protected))
+    (bounds (stack 240) (steps 1125899906842624))
 
+    (let (mut skip) 0)
     (while (< i stop)
       (decreases (- stop i))
-      (if (== (kind c i) Tok.Set)
+      (when
+        (and
+          (== (kind c i) Tok.If)
+          (before-end c stop i)
+          (>= stop (next c (first-end c i))))
+        (set! skip (first-end c i)))
+      (if (one-of (kind c i) Tok.Set Tok.Put)
         (body
+          (when (child-tagged c i Tok.At) (set! i (next-index i)))
           (when
             (not
               (and
-                (nonzero-word protected)
+                (nonzero-word (len protected))
                 (value-name c (next-index i))
-                (direct-member (word c (next-index i)) (word c (third-index c.subject)))
-                (not (same c (next-index i) protected))))
+                (direct-member (word c (next-index i)) (word c param) protected)))
             (return false)))
         (body
           (when
@@ -643,45 +653,107 @@
               (or
                 (read-only-node c i)
                 (among (kind c i) Tok.Body Tok.Assert Tok.Return)
-                (one-of (kind c i) Tok.When Tok.If)
-                (== (kind c i) Tok.Invariant)
+                (among (kind c i) Tok.When Tok.If Tok.Invariant)
+                (one-of (kind c i) Tok.Case Tok.On)
                 (and
-                  (== (kind c i) Tok.Let)
-                  (or
-                    (zero-word protected)
-                    (not (same c (next-index i) (third-index c.subject)))))
-                (and (== (kind c i) Tok.Ref) (zero-word protected))
-                (and (== (kind c i) Tok.For) (zero-word protected) (<= (next c i) stop))
+                  (nonzero-word (len c.evidence))
+                  (nonzero-word (& (at c.evidence i) ReadsOnly)))
                 (and
-                  (== (kind c i) Tok.Head)
                   (or
-                    (not c.effects)
-                    (!= (& (at c.nodes i flat) 0xfffff000) 0x40000000))
-                  (zero-word (& (at c.binding (at c.symbol i)) (u32 ProofNodeMask)))
-                  (or
-                    (equal (word c i) "window")
-                    (unsigned-word (primitive (word c i)))))))
+                    (== (kind c i) Tok.Let)
+                    (and (== (kind c i) Tok.For) (<= (next c i) stop)))
+                  (or (zero-word (len protected)) (not (same c (next-index i) param))))
+                (and (== (kind c i) Tok.Ref) (zero-word (len protected)))))
             (return false))))
-      (set! i (select-word (== (kind c i) Tok.Invariant) (next c i) (next-index i))))
+      (set! i
+        (select-word
+          (or (== (kind c i) Tok.Invariant) (== i skip))
+          (next c i)
+          (next-index i))))
 
     true)
 
+  (fn frame-exit ((c (ref Driver)) (value u64) (guard u64)) u64
+    (uses (read c))
+    (bounds (stack 992) (steps 281474976710656))
+
+    (let ret (after-second c c.subject))
+    (when (nonzero-word value)
+      (when
+        (and
+          (sized-form c guard Tok.Not 2)
+          (result-name c (next-index guard))
+          (== (span-type c ret) ValueType.Bool)
+          (one-of (kind c value) Tok.True Tok.False))
+        (return (select-word (tagged c value Tok.False) value 0)))
+      (when
+        (and
+          (builtin-call c guard "is" 2)
+          (result-name c (next-index guard))
+          (value-name c (second-index guard))
+          (tagged c ret Tok.Name)
+          (tagged c value Tok.Head)
+          (zero-word (find-decl c value)))
+        (let d (nominal-type c ret))
+        (when
+          (and
+            (nonzero-word d)
+            (has-payload c d)
+            (nonzero-word (named-member c d (second-index guard) "" 0))
+            (nonzero-word (named-member c d value "" 0)))
+          (when (not (same c value (second-index guard))) (return 0))
+          (when (read-only-range c (next-index value) (next c value)) (return value)))))
+    (next c c.subject))
+
+  (fn frame-call ((c (ref Driver)) (site u64) (f u64)) bool
+    (uses (read c))
+    (bounds (stack 1032) (steps 1688849860263936))
+
+    (let actual (next-index site))
+    (when
+      (or
+        (not (before-end c actual site))
+        (not (value-name c actual))
+        (not (same c actual (third-index c.subject)))
+        (not (read-only-range c actual (next c site))))
+      (return false))
+    (let d (verified-callee c site))
+    (when (zero-word d) (return false))
+    (let p (third-index d))
+    (let spec-id (& (at c.pc (second-index d)) ProofNodeMask))
+    (when (or (>= p (after-second c d)) (not (child-tagged c p Tok.Ref)))
+      (return false))
+    (when (read-path c (last-child c d) (next c d) (word c f) p) (return true))
+    (when (zero-word spec-id) (return false))
+    (let (mut i) (second-index spec-id))
+    (while (before-end c i spec-id)
+      (decreases (- (next c spec-id) i))
+      (let name (next-index i))
+      (when
+        (and
+          (== (at c.evidence i) 1)
+          (builtin-call c i "unchanged" 1)
+          (value-name c name)
+          (or
+            (same c name p)
+            (and
+              (zero-word (find-parameter c (second-index d) name))
+              (member-name c name f (word c p)))))
+        (return true))
+      (set! i (next-conjunct c i)))
+
+    false)
+
   (fn frame-clause ((c (ref Driver)) (value u64) (i u64)) bool
-    (uses (write c))
-    (bounds (stack 1536) (steps 2251799813685248))
+    (uses (read c))
+    (bounds (stack 1488) (steps 2251799813685248))
 
     (when (not (one-of (kind c i) Tok.Head Tok.Eq)) (return false))
     (let (mut stop) (next c c.subject))
-    (when
-      (and
-        (builtin-call c i "implies" 2)
-        (sized-form c (next-index i) Tok.Not 2)
-        (result-name c (second-index i))
-        (== (span-type c (after-second c c.subject)) ValueType.Bool))
-      (set! i (third-index i))
-      (when (not (and (nonzero-word value) (one-of (kind c value) Tok.True Tok.False)))
-        (return false))
-      (set! stop (select-word (tagged c value Tok.False) value 0)))
+    (when (builtin-call c i "implies" 2)
+      (set! stop (frame-exit c value (next-index i)))
+      (when (== stop (next c c.subject)) (return false))
+      (set! i (first-end c i)))
     (let name (next-index i))
     (when (or (>= name (next c i)) (not (value-name c name)) (result-name c name))
       (return false))
@@ -689,7 +761,7 @@
     (let p (third-index c.subject))
     (let unchanged (builtin-call c i "unchanged" 1))
     (when (and unchanged (nonzero-word (bound-local c name)))
-      (return (and (read-path c start stop 0) (replay-identity c ValueType.U64))))
+      (return (read-path c start stop "" p)))
     (when (or (>= p (after-second c c.subject)) (not (child-tagged c p Tok.Ref)))
       (return false))
     (let f (getter-field c name p true))
@@ -725,7 +797,15 @@
               (== (at c.nodes (+ start 4) flat) (at c.nodes delta flat))))
           (return false))
         (set! start (next c start))))
-    (return (and (read-path c start stop name) (replay-identity c ValueType.U64))))
+    (when (and (< start stop) (tagged c start Tok.Return))
+      (set! start (next-index start)))
+    (when
+      (and
+        (< start stop)
+        (one-of (kind c start) Tok.Call Tok.Head)
+        (frame-call c start f))
+      (set! start (next c start)))
+    (return (read-path c start stop (word c f) p)))
 
   (fn same-read ((c (ref Driver)) (id u64) (claim u64) (constructor bool)) bool
     (uses (read c))
@@ -755,7 +835,7 @@
                 (or constructor
                   (ambient (word c j))
                   (not (resolved-as c d Tok.Fn))
-                  (not (read-path c (last-child c d) (next c d) 0)))))
+                  (not (read-path c (last-child c d) (next c d) "" 0)))))
             (return false)))
         (body
           (when (not (or (tagged c j Tok.Bytes) (read-only-node c j)))
@@ -1087,7 +1167,7 @@
           (and
             (sized-form c j Tok.Set 3)
             (value-name c lhs)
-            (direct-member (word c lhs) (word c record))
+            (direct-member (word c lhs) (word c record) "")
             (scalar-leaf c (second-index j))))
         (return stop))
       (when (member-name c lhs f (word c record)) (set! arg (second-index j)))
@@ -1288,7 +1368,11 @@
 
     (when (== i 0) (return false))
     (when observe
-      (when (or (frame-clause c value i) (selected-result c i) (success-clause c i))
+      (when
+        (or
+          (and (frame-clause c value i) (replay-identity c ValueType.U64))
+          (selected-result c i)
+          (success-clause c i))
         (return true))
       (when (not (or returned (resolved-as c value Tok.Head))) (return false))
       (when (and sole (or (variant-clause c value i) (accessor-clause c value i)))
@@ -1563,6 +1647,8 @@
     (when (!= ty ValueType.U64) (return false))
     (let item (copied-type c value true))
     (return (and (unsigned-word item) (replay-identity c item))))
+
+  (const ReadsOnly u8 32)
 
   (const TrackOrder u8 4)
 

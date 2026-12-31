@@ -408,7 +408,9 @@
     (when (== op 6) (return (interval (/ x.lo y.hi) (/ x.hi y.lo) ty)))
     (when (== op 7)
       (when known (return (point-span (% x.lo y.lo) ty)))
-      (return (interval 0 (preceding y.hi) ty)))
+      (set! root (parameter-root c y))
+      (when (nonzero-word root) (set! root (| root StrictRoot)))
+      (return (span-record 0 (preceding y.hi) ty root)))
     (when (== op 8) (return (interval (<< x.lo y.lo) (<< x.hi y.hi) ty)))
     (return (interval (>> x.lo y.hi) (>> x.hi y.lo) ty)))
 
@@ -588,7 +590,11 @@
     (let pre (next-index spec-id))
     (let (mut post) pre)
     (when (tagged c pre Tok.Requires) (set! post (next c pre)))
-    (when (not (and (integral-clauses c pre) (integral-clauses c post))) (return false))
+    (when
+      (or
+        (not (integral-clauses c pre))
+        (and (!= pre post) (not (integral-clauses c post))))
+      (return false))
     (let (mut j) (next-index pre))
     (while (< j post)
       (decreases (- post j))
@@ -1892,7 +1898,7 @@
 
   (fn guarded-slot ((c (ref Driver)) (id u64)) u64
     (uses (read c))
-    (bounds (stack 88) (steps 536870912))
+    (bounds (stack 80) (steps 536870912))
 
     (when
       (and c.strict-vc
@@ -2173,7 +2179,9 @@
     (let (mut counter) 0)
     (when
       (and
-        (or (nonzero-word clause) (nonzero-word (slot c c.subject Tok.Spec)))
+        (or
+          (nonzero-word clause)
+          (nonzero-word (& (at c.pc (second-index c.subject)) ProofNodeMask)))
         (stable-counter c id)
         (initial-order c id))
       (replay-counter c id false)
@@ -2488,62 +2496,75 @@
 
   (const ExitBound u8 8)
 
-  (fn borrows-descriptors ((c (ref Driver)) (id u64)) bool
+  (fn call-stability ((c (ref Driver)) (id u64) (d u64)) u8
     (uses (read c))
-    (bounds (stack 920) (steps 35184372088832))
+    (bounds (stack 160) (steps 35184372088832))
 
-    (let d (resolve-key c id (at c.symbol id)))
-    (when (zero-word d)
-      (let w (word c id))
-      (return
-        (or
-          (nonzero-word (primitive w))
-          (equal w "select")
-          (equal w "window")
-          (equal w "argc")
-          (equal w "sub64")
-          (equal w "add32")
-          (equal w "ror32")
-          (equal w "not32")
-          (equal w "not64")
-          (equal w "be32")
-          (equal w "u32s")
-          (equal w "zeros8")
-          (equal w "zeros32"))))
-    (or
-      (tagged c d Tok.Struct)
-      (and (tagged c d Tok.Fn) (nonzero-word (& (at c.evidence d) PreservesLengths)))))
+    (when (nonzero-word d)
+      (when (tagged c d Tok.Fn)
+        (return (& (at c.evidence d) (| PreservesLengths ReadsOnly MayWrite))))
+      (when (tagged c d Tok.Struct) (return (| PreservesLengths ReadsOnly)))
+      (return 0))
+    (let w (word c id))
+    (when
+      (or
+        (nonzero-word (primitive w))
+        (equal w "select")
+        (equal w "window")
+        (equal w "argc")
+        (equal w "sub64")
+        (equal w "add32")
+        (equal w "ror32")
+        (equal w "not32")
+        (equal w "not64")
+        (equal w "be32")
+        (equal w "u32s")
+        (equal w "zeros8")
+        (equal w "zeros32"))
+      (return (| PreservesLengths ReadsOnly)))
+    0)
 
-  (fn descriptor-stable ((c (ref Driver)) (d u64)) bool
+  (const MayWrite u8 64)
+
+  (fn descriptor-stable ((c (ref Driver)) (d u64)) u8
     (uses (read c))
-    (bounds (stack 1040) (steps 281474976710656))
+    (bounds (stack 1032) (steps 281474976710656))
 
-    (let (mut borrowed) false)
+    (let (mut fallback) (| PreservesLengths MayWrite))
     (let first-param (u64 (third-index d)))
     (for p first-param (after-second c d)
       (invariant (>= p first-param))
-      (when (one-of (kind c p) Tok.MutSlice Tok.Slice) (set! borrowed true)))
+      (when (one-of (kind c p) Tok.MutSlice Tok.Slice) (set! fallback 0)))
 
-    (when (not borrowed) (return true))
+    (let (mut reads) ReadsOnly)
     (let (mut skip) 0)
     (let body-start (u64 (last-child c d)))
     (for j body-start (next c d)
       (invariant (>= j body-start))
       (let k (at c.nodes j kind))
       (when (one-of k Tok.Invariant Tok.Decreases) (set! skip (next c j)))
+      (when (one-of k Tok.Ref Tok.Handle) (return fallback))
       (when
         (or
-          (one-of k Tok.Ref Tok.Handle)
-          (and
-            (or (== k Tok.Call) (and (== k Tok.Head) (>= j skip)))
-            (not (borrows-descriptors c j))))
-        (return false))
+          (one-of k Tok.Put Tok.Escape)
+          (and (== k Tok.Set) (not (local-target c (next-index j)))))
+        (set! reads MayWrite))
+      (when (or (== k Tok.Call) (and (== k Tok.Head) (>= j skip)))
+        (let flags (call-stability c j (find-decl c j)))
+        (when (and (zero-word fallback) (zero-word (& flags PreservesLengths)))
+          (return 0))
+        (when (and (!= reads MayWrite) (zero-word (& flags ReadsOnly)))
+          (set! reads (& flags MayWrite))))
       (when (and (== k Tok.Set) (child-tagged c j Tok.Name))
         (for param first-param (after-second c d)
           (invariant (>= param first-param))
-          (when (same c param (next-index j)) (return false)))))
+          (when (same c param (next-index j))
+            (when (not (unsigned-word (>> (at c.pc param) FormalTypeShift)))
+              (return fallback))
+            (set! reads MayWrite))))
+      (when (and (nonzero-word fallback) (== reads MayWrite)) (return fallback)))
 
-    (return true))
+    (| PreservesLengths reads))
 
   (fn mark-preservation ((c (ref Driver))) unit
     (uses (write c))
@@ -2556,40 +2577,50 @@
       (for j 0 globals
         (invariant (<= j globals))
         (let d (at c.decl j))
-        (when
-          (and
-            (zero-word (at c.evidence d))
-            (tagged c d Tok.Fn)
-            (descriptor-stable c d))
-          (set! (at c.evidence d) PreservesLengths)
-          (set! changed true)))
+        (when (and (< (at c.evidence d) ReadsOnly) (tagged c d Tok.Fn))
+          (let flags (descriptor-stable c d))
+          (when (!= flags (at c.evidence d))
+            (set! (at c.evidence d) flags)
+            (set! changed true))))
 
       (when (not changed) (return unit))))
 
-  (fn stable-parameters ((c (ref Driver))) bool
+  (fn local-target ((c (ref Driver)) (id u64)) bool
     (uses (read c))
-    (bounds (stack 992) (steps 1125899906842624))
+    (bounds (stack 152) (steps 17179869184))
 
+    (when (wrong-tag c id Tok.Name) (return false))
+    (let name (word c id))
+    (for j 0 (len name)
+      (when (== (at name j) 46) (return false)))
+
+    true)
+
+  (fn stable-parameters ((c (ref Driver))) bool
+    (uses (write c))
+    (bounds (stack 984) (steps 1125899906842624))
+
+    (let (mut stable) true)
     (let (mut skip) 0)
     (let body-start (u64 (last-child c c.subject)))
     (for j body-start (next c c.subject)
       (invariant (>= j body-start))
       (let k (at c.nodes j kind))
       (when (one-of k Tok.Invariant Tok.Decreases) (set! skip (next c j)))
+      (when (or (== k Tok.Call) (and (== k Tok.Head) (>= j skip)))
+        (set! (at c.evidence j) (call-stability c j (find-decl c j)))
+        (when (zero-word (& (at c.evidence j) PreservesLengths)) (set! stable false)))
       (when
         (or
           (among k Tok.Case Tok.Escape Tok.Handle)
           (and (== k Tok.Ref) (not (child-tagged c j Tok.At)))
           (and
-            (or (== k Tok.Call) (and (== k Tok.Head) (>= j skip)))
-            (not (borrows-descriptors c j)))
-          (and
             (== k Tok.Set)
             (child-tagged c j Tok.Name)
             (nonzero-word (bound-local c (next-index j)))))
-        (return false)))
+        (set! stable false)))
 
-    (return true))
+    stable)
 
   (fn check-body ((c (ref Driver)) (d u64)) unit
     (uses linux (write c))
@@ -2602,7 +2633,7 @@
       (return unit))
     (set! c.strict-vc (nonzero-word (at c.pc d)))
     (bind-params c d 0)
-    (when (and (nonzero-word (len c.evidence)) (not c.strict-vc) (stable-parameters c))
+    (when (and (nonzero-word (len c.evidence)) (stable-parameters c) (not c.strict-vc))
       (let parameters (u64 c.parameters))
       (for i 0 parameters
         (invariant (<= i parameters))
