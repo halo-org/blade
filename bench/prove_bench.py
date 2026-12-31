@@ -108,6 +108,10 @@ def cli(blade, tmp, trials):
         'build derive_config': ['build', '--nonfunc', 'examples/derive_config/main.blade',
                                 'examples/derive_config/records.derive', 'std/macros/derive.blade',
                                 '-o', tmp / 'derive_config'],
+        'build derive_config roundtrip': [
+            'build', '--nonfunc', '--std', 'examples/derive_config/roundtrip.blade',
+            'examples/derive_config/decode.derive', 'examples/derive_config/records.derive',
+            'std/macros/derive.blade', '-o', tmp / 'roundtrip'],
         'test status_app replay': ['test', '--nonfunc', '--std',
                                    *[f'examples/status_app/{f}.blade'
                                      for f in ('page', 'status', 'driver', 'replay')]],
