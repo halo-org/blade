@@ -87,12 +87,12 @@
     (die-note-core c i)
     (let _ (exit-group status)))
 
-  (fn arity ((c (ref Driver)) (id u64) (end u64) (count u64)) unit
+  (fn arity ((c (ref Driver)) (id u64) (count u64)) unit
     (uses linux (read c))
     (bounds (stack 792) (steps 2199023255552))
 
-    (when (!= (count-list c (next-index id) end) count)
-      (die-arity c id 0 34 count end)))
+    (when (!= (count-list c (next-index id) (next c id)) count)
+      (die-arity c id 0 34 count (next c id))))
 
   (fn le16 ((o (ref Buffer)) (bits u64)) unit
     (uses (write o))
@@ -379,8 +379,7 @@
         (body
           (le24 o (| 0x5e006a (<< stride 8))))
         (body
-          (byte o 0xbe)
-          (le32 o stride))))
+          (reg-literal c 6 stride))))
     (let site o.used)
     (mark-site c 1)
     (rel o (branch o 0xe8) 153)
@@ -449,6 +448,11 @@
     (uses (write o))
     (bounds (stack 72) (steps 1024))
 
+    (when (> base 255)
+      (when (outside pos 128 0xffffff7f)
+        (return (le32 o (| (+ base 0x400000) (<< pos 24)))))
+      (le16 o base)
+      (set! base (>> base 16)))
     (when (outside pos 128 0xffffff7f)
       (set! base (& (+ base 0x40) 255))
       (when (<= (second-index o.used) (len o.data))
@@ -458,15 +462,6 @@
     (byte o (+ base 0x80))
     (le32 o pos))
 
-  (fn frame-op ((o (ref Buffer)) (op u64) (base u64) (pos u64)) unit
-    (uses (write o))
-    (bounds (stack 112) (steps 1664))
-
-    (when (outside pos 128 0xffffff7f)
-      (return (le32 o (| op (<< (+ base 0x40) 16) (<< pos 24)))))
-    (le16 o op)
-    (return (offset o base pos)))
-
   (fn fresh-object ((c (ref Driver)) (n u64)) u64
     (uses (write c))
     (bounds (stack 1056) (steps 2199023259661))
@@ -474,38 +469,34 @@
     (let pos (reserve c n))
     (if (and c.tuned (> n 32) (>= pos 0xffffff80))
       (body
-        (frame-op c.out 0x8d48 5 pos)
+        (offset c.out 0x058d48 pos)
         (le24 c.out 0xc78948))
       (body
-        (frame-op c.out 0x8d48 0x3d pos)))
+        (offset c.out 0x3d8d48 pos)))
     (le16 c.out 0xc031)
     (if (and (<= n 32) (zero-word (& n 7)))
       (body
         (le c.out 0xab48ab48ab48ab48 (>> n 2)))
       (body
-        (reg-literal c.out 1 n)
+        (reg-literal c 1 n)
         (le16 c.out 0xaaf3)))
     (return pos))
 
-  (fn reg-literal ((o (ref Buffer)) (r u64) (n u64)) unit
-    (uses (write o))
+  (const FreeAccumulator u64 8)
+
+  (fn reg-literal ((c (ref Driver)) (r u64) (n u64)) unit
+    (uses (write c))
     (bounds (stack 96) (steps 1024))
 
-    (when (>= n 0x100000000) (byte o 0x48))
-    (byte o (+ 0xb8 r))
-    (le o n (select-word (< n 0x100000000) 4 8)))
-
-  (fn literal ((c (ref Driver)) (n u64)) unit
-    (uses (write c))
-    (bounds (stack 96) (steps 593))
-
-    (when (zero-word n) (return (le16 c.out 0xc031)))
-    (when (and (or c.release (!= n 1)) (< n 256))
-      (return (le32 c.out (| 0xb0c031 (<< n 24)))))
-    (when (< n 4294967296)
-      (byte c.out 184)
+    (when (== r FreeAccumulator)
+      (when (zero-word n) (return (le16 c.out 0xc031)))
+      (when (and (or c.release (!= n 1)) (< n 256))
+        (return (le32 c.out (| 0xb0c031 (<< n 24)))))
+      (set! r 0))
+    (when (< n 0x100000000)
+      (byte c.out (+ 0xb8 r))
       (return (le32 c.out n)))
-    (le16 c.out 0xb848)
+    (le16 c.out (+ 0xb848 (<< r 8)))
     (le c.out n 8))
 
   (fn flag ((o (ref Buffer)) (cc u64)) u64
@@ -562,7 +553,7 @@
     (let n (type-width c t))
     (when (zero-word pos) (byte c.out 0x5f))
     (when (aggregate-value t)
-      (when (nonzero-word pos) (frame-op c.out 0x8d48 0x3d pos))
+      (when (nonzero-word pos) (offset c.out 0x3d8d48 pos))
       (return
         (copy-object c n
           (or (nonzero-word pos) (and (nonzero-word rhs) (== rhs (>> c.fresh 32)))))))
@@ -570,7 +561,7 @@
     (when (== n 2) (le16 c.out 0x8966))
     (when (== n 4) (byte c.out 0x89))
     (when (== n 8)
-      (when (nonzero-word pos) (return (frame-op c.out 0x8948 5 pos)))
+      (when (nonzero-word pos) (return (offset c.out 0x058948 pos)))
       (le16 c.out 0x8948))
     (when (zero-word pos) (return (byte c.out 7)))
     (offset c.out 5 pos))
@@ -592,7 +583,7 @@
     (uses (write c))
     (bounds (stack 160) (steps 4096))
 
-    (frame-op c.out 0x8d48 5 off)
+    (offset c.out 0x058d48 off)
     (set! c.fresh (tagged-word id off)))
 
   (const PackedSlice u64 0x80000000)
@@ -605,8 +596,8 @@
 
     (let start c.out.used)
     (let off (reserve c 16))
-    (frame-op c.out 0x8948 5 off)
-    (frame-op c.out 0x8948 0x15 (+ off 8))
+    (offset c.out 0x058948 off)
+    (offset c.out 0x158948 (+ off 8))
     (result-slot c id off)
     (when
       (and c.tuned
@@ -667,7 +658,7 @@
     (uses (write c))
     (bounds (stack 1112) (steps 333381427748))
 
-    (let _ (unpack c id (read-location c id true 0 false) false)))
+    (let _ (unpack c id (read-location c id 0) false)))
 
   (fn convert ((c (ref Driver)) (t u64) (from u64) (id u64) (store-only bool)) unit
     (uses (write c))
@@ -702,7 +693,7 @@
         (between t ValueType.U8 ValueType.U32)
         (kind-is c id Tok.Integer)
         (<= (number c id) (maximum (u32 t))))
-      (return (literal c (number c id))))
+      (return (reg-literal c FreeAccumulator (number c id))))
     (return (convert c t (expression c id) id store-only)))
 
   (fn zero-scalar ((c (ref Driver)) (v u64) (t u64)) bool
@@ -814,9 +805,9 @@
                 (and
                   (!= pos ElementHome)
                   (or (zero-word init) (!= init (>> c.fresh 32))))
-                (frame-op c.out 0x8d48 5 pos)))
+                (offset c.out 0x058d48 pos)))
             (body
-              (when (zero-word init) (literal c 0))))
+              (when (zero-word init) (le16 c.out 0xc031))))
           (mov c.out r 0)
           (when clean (set! c.held-word (tagged-word c.out.used r)))))
       (activate c r))
@@ -833,51 +824,59 @@
 
     (return (ref (at c.locals (- index 1)))))
 
-  (fn read-location ((c (ref Driver)) (id u64) (value bool) (reg u64) (project bool))
-    u64
+  (const AddressOperand u64 1)
+
+  (const ProjectOperand u64 2)
+
+  (fn read-location ((c (ref Driver)) (id u64) (operand u64)) u64
     (uses (write c))
     (bounds (stack 1040) (steps 332307684339))
 
     (let index (find-slot c id))
     (when (zero-word index) (return 0))
     (let slot (local-at c index))
+    (let (mut value) (!= operand AddressOperand))
     (when (> slot.pos 0xffffffff)
       (when (and (not value) (not (aggregate-value slot.ty))) (die c id 24))
       (when
         (and value
-          (zero-word reg)
+          (< operand 8)
           (== c.held-word (tagged-word c.out.used (>> slot.pos 32))))
         (return slot.ty))
-      (mov c.out (>> reg 3) (>> slot.pos 32))
+      (mov c.out (>> operand 3) (>> slot.pos 32))
       (return slot.ty))
-    (let base (+ 5 reg))
     (if (aggregate-value slot.ty)
       (body
-        (when (and project c.frame-ops (>= slot.pos 1048576) (< slot.ty 0x100000))
+        (when
+          (and
+            (== operand ProjectOperand) c.frame-ops
+            (>= slot.pos 1048576)
+            (< slot.ty 0x100000))
           (return (tagged-word slot.pos slot.ty)))
         (set! value (< slot.pos 1048576)))
       (body
         (when
-          (and value (zero-word reg) (== c.held-word (tagged-word c.out.used slot.pos)))
+          (and value (< operand 8) (== c.held-word (tagged-word c.out.used slot.pos)))
           (return slot.ty))
         (when (and value (< slot.ty 256) (neither slot.ty 5 9))
           (load-op c.out slot.ty)
-          (offset c.out base slot.pos)
+          (offset c.out (+ 5 (& operand 56)) slot.pos)
           (return slot.ty))))
-    (frame-op c.out (select-word value 0x8b48 0x8d48) base slot.pos)
+    (offset c.out
+      (| (select-word value 0x8b48 0x8d48) (<< (+ 5 (& operand 56)) 16)) slot.pos)
     (return slot.ty))
 
   (fn load-rax ((c (ref Driver)) (id u64)) unit
     (uses (write c))
     (bounds (stack 1096) (steps 332307684348))
 
-    (let _ (read-location c id true 0 false)))
+    (let _ (read-location c id 0)))
 
   (fn load-rcx ((c (ref Driver)) (id u64)) unit
     (uses (write c))
     (bounds (stack 1096) (steps 332307684348))
 
-    (let _ (read-location c id true 8 false)))
+    (let _ (read-location c id 8)))
 
   (fn advance ((o (ref Buffer)) (w u64) (tuned bool)) unit
     (uses (write o))
@@ -947,7 +946,7 @@
     (prove-prefix c id n (>> base 24))
     (checked-access c 1)
     (load-rcx c start)
-    (reg-literal c.out 2 n)
+    (reg-literal c 2 n)
     (le24 c.out 0xca2948)
     (trap-edge c 0x820f)
     (advance c.out (type-width c (elem base)) true)
@@ -976,7 +975,7 @@
     (prove-prefix c id (+ i count) n)
     (when (nonzero-word reg) (mov c.out 0 reg))
     (at-offset c.out off (elem ty) reading)
-    (when (kind-is c id Tok.Head) (reg-literal c.out 2 count))
+    (when (kind-is c id Tok.Head) (reg-literal c 2 count))
     (return true))
 
   (fn emission-field ((c (ref Driver)) (site u64) (t u64) (key u64)) u64
@@ -1019,7 +1018,7 @@
           (load-op c.out ft)
           (offset c.out 5 (+ (>> ty 32) off)))
         (body
-          (frame-op c.out 0x8d48 5 (+ (>> ty 32) off))))
+          (offset c.out 0x058d48 (+ (>> ty 32) off))))
       (return ft))
     (at-offset c.out off ft value)
     (return ft))
@@ -1031,7 +1030,7 @@
     (reject-if c id 36 (other-tag c d Tok.Enum))
     (let v (field-id c d key))
     (when c.matches (set! (at c.nodes id flat) (| 0x40000000 d)))
-    (literal c (number c (next-index v)))
+    (reg-literal c FreeAccumulator (number c (next-index v)))
     (return (resolve-type c (second-index d))))
 
   (fn dotted ((c (ref Driver)) (id u64) (value bool)) u64
@@ -1053,7 +1052,7 @@
           (body
             (reject-if c id 12 (== i (len s)))
             (set! root key)
-            (set! t (read-location c key true 0 true))
+            (set! t (read-location c key ProjectOperand))
             (when (and value (zero-word t) c.folding)
               (let d (resolve-key c id key))
               (when (and (nonzero-word d) (kind-is c d Tok.Const))
@@ -1269,7 +1268,7 @@
         (when (> n (>> t 24)) (return 0))
         (prove-prefix c id n (>> t 24))
         (load-rax c base)))
-    (reject-if c id 8 (!= (read-location c idx true 8 false) 5))
+    (reject-if c id 8 (!= (read-location c idx 8) 5))
     (let item (elem t))
     (when (shape-is t 2) (mark-shared c id))
     (scaled-address c item (not writing))
@@ -1297,8 +1296,8 @@
     (let o c.out)
     (reject-if c id 8
       (or
-        (!= (read-location c index true 8 false) ValueType.U64)
-        (!= (read-location c base true 0 false) bt)))
+        (!= (read-location c index 8) ValueType.U64)
+        (!= (read-location c base 0) bt)))
     (let start o.used)
     (le o 0xea834808508b48 7)
     (byte o width)
@@ -1330,7 +1329,7 @@
 
     (let k (kind c id))
     (when (== k Tok.Name)
-      (let t (read-location c id false 0 false))
+      (let t (read-location c id AddressOperand))
       (when (zero-word t) (return (dotted c id reading)))
       (return t))
     (let base (next-index id))
@@ -1352,7 +1351,7 @@
       (when (>= (expression c idx) 256) (die c idx 27))
       (le24 c.out 0xc18948))
     (when (and (== k 29) (value-name c base))
-      (set! ty (read-location c base true 0 true)))
+      (set! ty (read-location c base ProjectOperand)))
     (when (zero-word ty) (set! ty (expression c base)))
     (when (== k 29) (return (field-slot c id ty idx reading)))
     (reject-if c id 26 (neither k Tok.At Tok.Put))
@@ -1373,7 +1372,7 @@
             (< (>> ty 24) 128)
             (<= item 9)
             (!= (type-width c item) 1))))
-      (let t (read-location c idx true 8 false))
+      (let t (read-location c idx 8))
       (reject-if c idx 27 (>= t 256))
       (set! short (nonzero-word t)))
     (let fresh (and c.tuned (descriptor ty) (== (>> c.fresh 32) base)))
@@ -1476,7 +1475,7 @@
     (when (nonzero-word (len c.string-log)) (note-string c id false))
     (when raw
       (let size (- o.used first))
-      (reg-literal o 0 address)
+      (reg-literal c 0 address)
       (return size))
     (return address))
 
@@ -1491,7 +1490,7 @@
         (byte c.out 0x68)
         (le32 c.out addr))
       (body
-        (literal c addr)))
+        (reg-literal c FreeAccumulator addr)))
     (return 0x200002))
 
   (fn table-value ((c (ref Driver)) (id u64) (ty u64)) u64
@@ -1538,7 +1537,7 @@
           (le c.out x w))))
     (bind c.out skip)
     (mark-site c 8)
-    (literal c (+ first 0x400000))
+    (reg-literal c FreeAccumulator (+ first 0x400000))
     (return (select-word table (+ 0x200000 item) ty)))
 
   (fn membership ((c (ref Driver)) (id u64)) bool
@@ -1561,7 +1560,7 @@
     (when (not c.tuned)
       (fixed c.out "4889c1 31c0 4883f940")
       (let high (jump c 0x830f))
-      (literal c mask)
+      (reg-literal c FreeAccumulator mask)
       (le c.out 0x1e08348e8d348 7)
       (bind c.out high)
       (when outside (le32 c.out 0x1f08348))
@@ -1625,7 +1624,7 @@
           (le16 c.out 0xc931)
           (return 11))
         (when (< val 0x100000000)
-          (reg-literal c.out 1 val)
+          (reg-literal c 1 val)
           (return 11)))
       (when (either (kind c id) Tok.Add Tok.Sub) (set! name (next-index id)))
       (when (not (value-name c name)) (return 0)))
@@ -1799,7 +1798,7 @@
       (when (and (or c.tuned (and c.inline-guards c.frame-ops)) (< bound 0x80000000))
         (byte c.out 0x48)
         (return (compare-immediate c.out 0 pos bound)))
-      (frame-op c.out 0x8b48 5 pos))
+      (offset c.out 0x058b48 pos))
     (when (< bound 0x80000000) (return (compare-immediate c.out r 0 bound)))
     (return (compare-limit c.out r limit)))
 
@@ -2169,7 +2168,7 @@
     (when (not immediate)
       (if (and c.tuned (kind-is c b Tok.Integer))
         (body
-          (reg-literal o 1 (number c b)))
+          (reg-literal c 1 (number c b)))
         (body
           (set! rhs (simple-operand c b false 0))
           (when (and c.tuned (zero-word rhs) (== (next c b) (third-index b)))
@@ -2187,8 +2186,7 @@
                   (set! rhs 4))
                 (body
                   (set! o.used saved)))))))
-      (when (and (zero-word rhs) (value-name c b))
-        (set! rhs (read-location c b true 8 false)))
+      (when (and (zero-word rhs) (value-name c b)) (set! rhs (read-location c b 8)))
       (when (zero-word rhs)
         (if
           (and c.frame-ops
@@ -2248,7 +2246,7 @@
       (fixed o "0f1000 0f104810 0f1011 0f105910")
       (le24 o (+ 0xc2000f (<< scalar 8)))
       (le24 o (+ 0xcb000f (<< scalar 8)))
-      (frame-op o 0x8d48 5 (reserve c 32))
+      (offset o 0x058d48 (reserve c 32))
       (fixed o "0f1100 0f114810")
       (return t))
     (when (== rhs 13) (die-type c id 28 "cannot mix integer and f32 operands" t rhs))
@@ -2722,10 +2720,10 @@
       (return false))
     (let saved c.out.used)
     (let (mut ty) (type u64))
-    (when (value-name c p) (set! ty (read-location c p true 8 false)))
+    (when (value-name c p) (set! ty (read-location c p 8)))
     (let part (local-projection c p))
     (when (nonzero-word part)
-      (let bt (read-location c (& part 0xffffffff) true 0 false))
+      (let bt (read-location c (& part 0xffffffff) 0))
       (when (nonzero-word bt)
         (set! ty (field-slot c p bt (>> part 32) true))
         (le16 c.out 0xc189)))
@@ -2780,7 +2778,7 @@
     (bounds (stack 1256) (steps 2251799813685248))
 
     (let d (at c.locals (previous-index (find-slot c (next-index id))) nominal))
-    (when (>= (read-location c (next-index id) true 0 false) 256)
+    (when (>= (read-location c (next-index id) 0) 256)
       (at-offset c.out 0 (primitive (word c (second-index d))) true))
     (let wildcard (== (case-pattern c.source c.nodes id) CasePattern.Wildcard))
     (let (mut i) (second-index id))
@@ -2866,14 +2864,14 @@
       (let parent (variant-match c id false))
       (reject-if c id 12 (zero-word parent))
       (let v (field-id c parent id))
-      (arity c id end (u64 (< (second-index v) (next c v))))
+      (arity c id (u64 (< (second-index v) (next c v))))
       (let layout (at c.pc parent))
       (let off (fresh-object c (>> layout 8)))
       (when
         (not
           (and c.inline-guards c.frame-ops
             (zero-scalar c (next-index v) ValueType.U64)))
-        (literal c (number c (next-index v)))
+        (reg-literal c FreeAccumulator (number c (next-index v)))
         (store c (primitive (word c (second-index parent))) off 0))
       (when (< (second-index v) (next c v))
         (let t (resolve-type c (second-index v)))
@@ -2966,7 +2964,7 @@
         (body
           (result-slot c id off))
         (body
-          (frame-op c.out 0x8d48 5 off)))
+          (offset c.out 0x058d48 off)))
       (byte c.out 0x50)
       (set! bytes (+ bytes 8)))
     (reject-if c id 33 (>= c.links (len c.calls)))
@@ -3042,7 +3040,7 @@
       (let n (number c (+ id (u64 (== k Tok.Head)))))
       (when (and (!= ty 11) (> n (maximum (u32 ty)))) (return 0))
       (when (== r ChoiceTypeOnly) (return ty))
-      (reg-literal c.out r n)
+      (reg-literal c r n)
       (return ty))
     (when (not (value-name c id)) (return 0))
     (let ix (find-slot c id))
@@ -3128,7 +3126,7 @@
     (let s (word c id))
     (let (mut t) (primitive s))
     (when (nonzero-word t)
-      (arity c id end 1)
+      (arity c id 1)
       (let from (expression c (next-index id)))
       (when (or (>= from 256) (== from 14) (== t 14))
         (die-type c id 35 "invalid type conversion" t from))
@@ -3200,7 +3198,7 @@
     (let (mut b) end)
     (when (< a end) (set! b (next c a)))
     (when (equal s "window")
-      (arity c id end 3)
+      (arity c id 3)
       (let base (expression c a))
       (when
         (and c.tuned
@@ -3233,7 +3231,7 @@
       (pack c id PackedSlice)
       (return (view-type c a base item)))
     (when (equal s "view-as")
-      (arity c id end 2)
+      (arity c id 2)
       (let ty (resolve-type c a))
       (let base (expression c b))
       (let stride (type-width c (raw-item c b base)))
@@ -3268,14 +3266,14 @@
       (reject-if c id 46 c.web)
       (let n (- (u64 (at s 7)) 48))
       (reject-if c id 46 (outside n 1 6))
-      (arity c id end (next-index n))
+      (arity c id (next-index n))
       (let nr (number c a))
       (reject-if c id 46 (not (admits-call c nr n)))
       (while (< b end)
         (decreases (- end b))
         (if (and (kind-is c b Tok.Head) (equal (word c b) "ptr"))
           (body
-            (arity c b (next c b) 1)
+            (arity c b 1)
             (let ty (expression c (next-index b)))
             (reject-if c b 43
               (or
@@ -3299,7 +3297,7 @@
         (return 14))
       (return 5))
     (when (or (equal s "not64") (equal s "not32"))
-      (arity c id end 1)
+      (arity c id 1)
       (converted-value c a 5 false)
       (when (equal s "not32")
         (le16 o 0xd0f7)
@@ -3319,7 +3317,7 @@
 
       (return 4))
     (when (or (equal s "sub64") (equal s "ror32"))
-      (arity c id end 2)
+      (arity c id 2)
       (converted-value c a 5 false)
       (push-value c)
       (converted-value c b 5 false)
@@ -3333,7 +3331,7 @@
       (le16 o 0xc8d3)
       (return 4))
     (when (equal s "be32")
-      (arity c id end 2)
+      (arity c id 2)
       (reject-if c a 27 (!= (unpack c a (expression c a) false) 2))
       (checked-access c 1)
       (le32 o 0x03ea8348)
@@ -3346,7 +3344,7 @@
       (le32 o 0xc80f008b)
       (return 4))
     (when (or (equal s "zeros32") (equal s "zeros8"))
-      (arity c id end 1)
+      (arity c id 1)
       (let n (number c a))
       (reject-if c a 17 (outside n 1 65536))
       (let elem-type (select-word (equal s "zeros32") 4 2))
@@ -3359,7 +3357,7 @@
       (result-slot c id (stash c ty))
       (return ty))
     (when (equal s "select")
-      (arity c id end 3)
+      (arity c id 3)
       (let (mut start) o.used)
       (when c.tuned
         (let choice (choice-tree c a b))
@@ -3398,7 +3396,7 @@
         (mark-shared c id))
       (return ty))
     (when (equal s "ref-window")
-      (arity c id end 1)
+      (arity c id 1)
       (let ty (expression c a))
       (reject-if c a 44 (!= (shape ty) 1))
       (le o 0x1ba 5)
@@ -3406,7 +3404,7 @@
       (return (view-type c a ty (elem ty))))
     (let test (equal s "is"))
     (when (or (kind-is c id Tok.Case) test (equal s "payload"))
-      (arity c id end 2)
+      (arity c id 2)
       (let ty (expression c a))
       (when (or (< ty 256) (nonzero-word (shape ty)))
         (die-msg c b 36 "'is'/'payload' requires a payload enum value"
@@ -3428,15 +3426,15 @@
       (trap-edge c 0x850f)
       (return (payload-load c d v)))
     (when (equal s "tag")
-      (arity c id end 2)
+      (arity c id 2)
       (return (tag-value c a (resolve c a) b)))
     (reject-if c id 46 (and c.web (ambient s)))
     (when (equal s "argc")
-      (arity c id end 0)
+      (arity c id 0)
       (le24 o 0x078b49)
       (return 5))
     (when (equal s "argv")
-      (arity c id end 1)
+      (arity c id 1)
       (let _ (expression c a))
       (checked-access c 1)
       (le24 o 0x073b49)
@@ -3445,7 +3443,7 @@
       (pack c id PackedSlice)
       (return 0x300002))
     (when (equal s "mmap")
-      (arity c id end (select-word (< b end) 2 1))
+      (arity c id (select-word (< b end) 2 1))
       (when (< b end) (reject-if c a 44 (!= (expression c a) 12)))
       (reject-if c id 44 (>= (expression c (last-child c id)) 256))
       (fixed o
@@ -3455,13 +3453,13 @@
     (let reading (equal s "read"))
     (let opening (equal s "openat"))
     (when (or reading (equal s "write") opening)
-      (arity c id end (select-word opening 4 2))
+      (arity c id (select-word opening 4 2))
       (when (not (push-integer c (constant-rhs c a ValueType.U64)))
         (let _ (expression c a))
         (byte o 0x50))
       (if (and c.tuned (not reading) (not opening) (kind-is c b Tok.Bytes) (unmarked c))
         (body
-          (reg-literal o 2 (emit-string c b true)))
+          (reg-literal c 2 (emit-string c b true)))
         (body
           (set! c.prefix (next-index prefix))
           (let ty (expression c b))
@@ -3489,7 +3487,7 @@
       (syscall o (u64 (not reading)))
       (return 9))
     (when (equal s "clock_gettime")
-      (arity c id end 2)
+      (arity c id 2)
       (when (not (push-integer c a))
         (converted-value c a 5 false)
         (byte o 0x50))
@@ -3500,7 +3498,7 @@
           (>= (>> (local-type c b) 24) 2)
           (unmarked c))
         (body
-          (let _ (read-location c b true 48 false)))
+          (let _ (read-location c b 48)))
         (body
           (set! c.prefix (next-index prefix))
           (let buf (expression c b))
@@ -3515,7 +3513,7 @@
       (return 9))
     (let closing (equal s "close"))
     (when (or closing (equal s "exit-group"))
-      (arity c id end 1)
+      (arity c id 1)
       (let _ (expression c a))
       (le24 o 0xc78948)
       (syscall o (select-word closing 3 231))
@@ -3668,9 +3666,9 @@
     (let k (expression-kind c id))
     (when (== k Tok.Name)
       (when (unit-name c id)
-        (literal c 0)
+        (le16 c.out 0xc031)
         (return 10))
-      (let (mut ty) (read-location c id true 0 false))
+      (let (mut ty) (read-location c id 0))
       (when (nonzero-word ty) (return ty))
       (let d (find-decl c id))
       (when (zero-word d) (return (dotted c id true)))
@@ -3682,14 +3680,14 @@
       (if (kind-is c v Tok.Integer)
         (body
           (when (and (numeric (u32 ty)) (<= (number c v) (maximum (u32 ty))))
-            (literal c (number c v))
+            (reg-literal c FreeAccumulator (number c v))
             (return ty)))
         (body
           (reject-if c v 38 (not (in-triple (kind c v) Tok.Bytes Tok.True Tok.False)))))
       (converted-value c v ty false)
       (return ty))
     (when (== k Tok.Integer)
-      (literal c (number c id))
+      (reg-literal c FreeAccumulator (number c id))
       (return 11))
     (when (or (< k Tok.And) (== k Tok.Bor)) (return (arith c id k false)))
     (when (either k Tok.Head Tok.Case)
@@ -3700,7 +3698,7 @@
     (when (either k Tok.At Tok.Field) (return (place c id true)))
     (when (== k Tok.Bytes) (return (string-value c id false)))
     (when (either k Tok.True Tok.False)
-      (literal c (u64 (== k Tok.True)))
+      (reg-literal c FreeAccumulator (u64 (== k Tok.True)))
       (return 1))
     (let a (next-index id))
     (when (== k Tok.If) (return (value-if c id)))
@@ -3740,7 +3738,7 @@
     (when (== k Tok.Len)
       (let t (expression c a))
       (when (shape-is t 4)
-        (literal c (>> t 24))
+        (reg-literal c FreeAccumulator (>> t 24))
         (return 5))
       (when (not (descriptor t)) (die-slice c a t))
       (le32 c.out 0x08408b48)
@@ -3782,7 +3780,7 @@
       (le24 c.out 0xc78948)
       (if (kind-is c v Tok.Integer)
         (body
-          (literal c (number c v)))
+          (reg-literal c FreeAccumulator (number c v)))
         (body
           (load-rax c v)))
       (memory-store c.out n 7 0 0 false)
@@ -3910,23 +3908,28 @@
     (set! c.prefix (previous-index c.prefix))
     (return (store c t 0 v)))
 
-  (fn sum-slot ((c (ref Driver)) (i u64) (lanes u64) (store bool)) unit
-    (uses (write c))
-    (bounds (stack 120) (steps 4096))
+  (fn sum-slots ((c (ref Driver)) (plan (ref LoopPlan)) (store bool)) unit
+    (uses (write c) (read plan))
+    (bounds (stack 1128) (steps 1330000000000))
 
     (let move (+ 0x10 (u64 store)))
     (let op (select-word c.tuned (| 0x78c5 (<< move 16)) (| 0x0f (<< move 8))))
     (let size (+ 2 (u64 c.tuned)))
-    (if (and c.tuned (< lanes 3))
-      (body
-        (le24 c.out (+ op 0x8400))
-        (byte c.out (* i 8)))
-      (body
-        (le c.out op size)
-        (byte c.out (* i 16))
-        (le c.out op size)
-        (byte c.out (+ 0x48 (* i 16)))
-        (byte c.out 16))))
+    (assert (<= plan.lanes 4))
+    (for binding 16 20
+      (invariant (>= binding 16) (<= binding 20))
+      (let i (- binding 16))
+      (when (>= i plan.lanes) (return unit))
+      (let _ (read-location c (at plan.bindings binding) AddressOperand))
+      (if (and c.tuned (< plan.lanes 3))
+        (body
+          (le24-byte c.out (+ op 0x8400) (* i 8)))
+        (body
+          (le c.out op size)
+          (byte c.out (* i 16))
+          (le c.out op size)
+          (byte c.out (+ 0x48 (* i 16)))
+          (byte c.out 16)))))
 
   (fn guarded-loop ((c (ref Driver)) (plan (ref LoopPlan))) u64
     (uses (write c) (read plan))
@@ -3934,10 +3937,7 @@
 
     (let lanes (u64 plan.lanes))
     (let (mut count) plan.trips)
-    (let (mut bytes) plan.trips)
-    (when (nonzero-word lanes)
-      (set! count (* plan.trips (* lanes 8)))
-      (set! bytes (* count 4)))
+    (when (nonzero-word lanes) (set! count (* plan.trips (* lanes 8))))
     (let o c.out)
     (let (mut slow) (type u64))
     (when c.tuned
@@ -3961,20 +3961,17 @@
       (on (nonzero-word lanes)
         (body
           (vector-path c (select-word c.tuned VectorPath.Avx2 VectorPath.Sse2))
-          (for i 0 lanes
-            (invariant (<= i lanes))
-            (let _ (read-location c (at plan.bindings (+ 16 i)) false 0 false))
-            (sum-slot c i lanes false))))
+          (sum-slots c plan false)))
       (on c.tuned
         (body
           (le o 0x3d48f02948f88948 8)
-          (le32 o bytes)
+          (le32 o count)
           (set! slow (chain-jump c slow 0x820f))
           (vector-path c VectorPath.Avx2)))
       (body
         (mov o 1 0)
         (for i 0 3
-          (let source-size (select-word (< i 2) 16 bytes))
+          (let source-size (select-word (< i 2) 16 count))
           (if (< i 2)
             (body
               (load-rax c (at plan.bindings (+ 23 i))))
@@ -3983,15 +3980,12 @@
           (fixed o "4829c8 4805")
           (le32 o (previous-index source-size))
           (fixed o "4889c2 4881fa")
-          (le32 o (- (+ source-size bytes) 1))
+          (le32 o (- (+ source-size count) 1))
           (set! slow (chain-jump c slow 0x820f)))))
-    (let top (loop-kernel c lanes bytes plan))
+    (let top
+      (loop-kernel c lanes (select-word (zero-word lanes) count (* count 4)) plan))
     (back-edge c top 0x820f)
-    (when (nonzero-word lanes)
-      (for i 0 lanes
-        (invariant (<= i lanes))
-        (let _ (read-location c (at plan.bindings (+ 16 i)) false 0 false))
-        (sum-slot c i lanes true)))
+    (when (nonzero-word lanes) (sum-slots c plan true))
     (when c.tuned (le24 o 0x77f8c5))
     (return slow))
 
@@ -4156,7 +4150,7 @@
                 (when (!= (local-type c (third-index id)) 5) (return 0))
                 (load-rcx c (third-index id)))
               (body
-                (reg-literal o 1 plan.trips))))
+                (reg-literal c 1 plan.trips))))
           (body
             (load-rax c (at plan.bindings 13))
             (le24 o 0xf88148)
@@ -4594,7 +4588,7 @@
     (when (zero-word seed)
       (if (zero-word flag-reg)
         (body
-          (let _ (read-location c g false 0 false))
+          (let _ (read-location c g AddressOperand))
           (le24 o 0xc6))
         (body
           (reg-op o 0x31 flag-reg flag-reg)))
@@ -5268,7 +5262,7 @@
     (set! c.traced (trace-function c d))
     (set! c.frame-ops (and (not c.tuned) (!= (machine-policy c d) 8)))
     (when c.traced
-      (literal c 0)
+      (le16 c.out 0xc031)
       (trace-point c d))
     (set! c.saves 0)
     (set! c.spills 0)
@@ -5298,7 +5292,7 @@
               (< slot.pos 128)
               (unmarked c))
             (body
-              (frame-op o 0x8b4c 5 slot.pos))
+              (offset o 0x058b4c slot.pos))
             (body
               (load-op o slot.ty)
               (offset o 5 slot.pos)
