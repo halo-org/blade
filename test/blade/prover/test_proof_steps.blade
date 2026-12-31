@@ -1,0 +1,592 @@
+(module StepsTest
+  (export main)
+  (import ProofKernel SmtCore ProofSteps)
+
+  (const Seq u32 0x80000002)
+
+  (struct Plan
+    (script (array ProofCommand 64))
+    (count u32)
+    (links (array u32 32))
+    (size u32))
+
+  (fn node ((q (ref SmtInput)) (kind u32) (sort u32) (symbol u32)) u32
+    (uses (write q))
+    (bounds (stack 2096) (heap 0) (steps 38))
+
+    (let t q.n)
+    (let p (* t 6))
+    (set! (at q.terms p) kind)
+    (set! (at q.terms (+ p 1)) sort)
+    (set! (at q.terms (+ p 2)) symbol)
+    (set! (at q.terms (+ p 3)) q.nc)
+    (set! q.n (+ q.n 1))
+    (return t))
+
+  (fn variable ((q (ref SmtInput)) (sort u32)) u32
+    (uses (write q))
+    (bounds (stack 2152) (heap 0) (steps 48))
+
+    (let id q.n)
+    (return (node q ProofKind.Var sort id)))
+
+  (fn num ((q (ref SmtInput)) (value u32)) u32
+    (uses (write q))
+    (bounds (stack 2144) (heap 0) (steps 45))
+
+    (return (node q ProofKind.Const 2 value)))
+
+  (fn unary ((q (ref SmtInput)) (sort u32) (symbol u32) (x u32)) u32
+    (uses (write q))
+    (bounds (stack 2152) (heap 0) (steps 65))
+
+    (let t (node q ProofKind.App sort symbol))
+    (set! (at q.terms (+ (* t 6) 4)) 1)
+    (set! (at q.children q.nc) x)
+    (set! q.nc (+ q.nc 1))
+    (return t))
+
+  (fn binary ((q (ref SmtInput)) (sort u32) (symbol u32) (x u32) (y u32)) u32
+    (uses (write q))
+    (bounds (stack 2208) (heap 0) (steps 92))
+
+    (let t (unary q sort symbol x))
+    (set! (at q.terms (+ (* t 6) 4)) 2)
+    (set! (at q.children q.nc) y)
+    (set! q.nc (+ q.nc 1))
+    (return t))
+
+  (fn pred ((q (ref SmtInput)) (symbol u32) (x u32) (y u32)) u32
+    (uses (write q))
+    (bounds (stack 2264) (heap 0) (steps 100))
+
+    (return (binary q 1 symbol x y)))
+
+  (fn eq ((q (ref SmtInput)) (x u32) (y u32)) u32
+    (uses (write q))
+    (bounds (stack 2312) (heap 0) (steps 107))
+
+    (return (pred q ProofOp.Eq x y)))
+
+  (fn given ((q (ref SmtInput)) (t u32)) unit
+    (uses (write q))
+    (bounds (stack 2080) (heap 0) (steps 31))
+
+    (set! (at q.assumptions (* q.na 2)) q.nl)
+    (set! (at q.assumptions (+ (* q.na 2) 1)) 1)
+    (set! (at q.literals q.nl) (<< t 1))
+    (set! q.na (+ q.na 1))
+    (set! q.nl (+ q.nl 1)))
+
+  (fn admit-equation ((q (ref SmtInput)) (t u32)) unit
+    (uses (write q))
+    (bounds (stack 2080) (heap 0) (steps 10))
+
+    (set! (at q.definitions q.nd) t)
+    (set! q.nd (+ q.nd 1)))
+
+  (fn push ((p (ref Plan)) (code ProofTactic) (goal u32) (src u32) (arg u32)) unit
+    (uses (write p))
+    (bounds (stack 2096) (heap 0) (steps 14))
+
+    (set! (at p.script p.count) (ProofCommand code goal src arg))
+    (set! p.count (+ p.count 1)))
+
+  (fn claim ((p (ref Plan)) (t u32)) unit
+    (uses (write p))
+    (bounds (stack 2152) (heap 0) (steps 22))
+
+    (push p ProofTactic.Show t 0 0))
+
+  (fn link ((p (ref Plan)) (t u32)) unit
+    (uses (write p))
+    (bounds (stack 2080) (heap 0) (steps 10))
+
+    (set! (at p.links p.size) t)
+    (set! p.size (+ p.size 1)))
+
+  (fn replay ((q (ref SmtInput)) (stream (slice u32))) bool
+    (uses (read q stream))
+    (bounds (stack 19832) (heap 0) (steps 7974046663214))
+
+    (let vc (smt-context q))
+    (let (mut scratch) (type (array u64 1536)))
+    (return (check-proof (ref vc) stream scratch)))
+
+  (fn expect ((q (ref SmtInput)) (p (ref Plan)) (hint StepHint) (rule u32)) unit
+    (uses (read q p))
+    (bounds (stack 919528) (heap 0) (steps 449882875723641044))
+
+    (let (mut words) (type (array u32 33792)))
+    (let fuel (smt-fuel))
+    (let r
+      (prove-steps q
+        (window p.script 0 p.count)
+        (window p.links 0 p.size)
+        (ref fuel) words))
+    (assert (== r.hint hint))
+    (assert (<= r.at-step p.count))
+    (when (!= hint StepHint.None)
+      (assert (and (not r.ok) (== r.words 0)))
+      (return unit))
+    (assert (and r.ok (> r.words 16) (== r.at-step p.count)))
+    (let stream (window words 0 r.words))
+    (assert (replay q stream))
+    (let count (u64 (at stream 4)))
+    (assert (<= count 2048))
+    (let base (+ 16 (* (u64 q.n) 6) q.nc))
+    (let (mut found) (type bool false))
+    (for i 0 count
+      (when (== (at stream (+ base (* i 6))) rule) (set! found true)))
+
+    (assert found)
+    (set! (at stream (+ base (* (- count 1) 6))) 0)
+    (assert (not (replay q stream))))
+
+  (fn unfolding () unit
+    (bounds (stack 978464) (heap 0) (steps 449882875723641543))
+
+    (let (mut input) (type SmtInput))
+    (let (mut plan) (type Plan))
+    (let q (mut-ref input))
+    (let p (mut-ref plan))
+    (let x (variable q 2))
+    (let f (unary q 2 256 x))
+    (let law (eq q f x))
+    (let prior (unary q 1 257 f))
+    (let goal (unary q 1 257 x))
+    (set! q.goal (<< goal 1))
+    (given q prior)
+    (admit-equation q law)
+    (push p ProofTactic.Unfold law 0 0)
+    (push p ProofTactic.Rw goal law prior)
+    (expect q p StepHint.None CertRule.Rewrite))
+
+  (test "One unfolded equation rewrites a subterm"
+    (unfolding))
+
+  (test "A revealed symbol supplies its equations for a reverse rewrite"
+    (let (mut input) (type SmtInput))
+    (let (mut plan) (type Plan))
+    (let q (mut-ref input))
+    (let p (mut-ref plan))
+    (let x (variable q 2))
+    (let y (variable q 2))
+    (let fx (unary q 2 256 x))
+    (let fy (unary q 2 256 y))
+    (let first (eq q fx x))
+    (let second (eq q fy y))
+    (let _ (eq q y fy))
+    (let prior (unary q 1 257 y))
+    (let goal (unary q 1 257 fy))
+    (set! q.goal (<< goal 1))
+    (given q prior)
+    (admit-equation q first)
+    (admit-equation q second)
+    (push p ProofTactic.Reveal first 256 0)
+    (push p ProofTactic.RwRev goal second prior)
+    (expect q p StepHint.None CertRule.Sym))
+
+  (test "An opaque equation is unavailable even to automatic leaf search"
+    (let (mut input) (type SmtInput))
+    (let (mut plan) (type Plan))
+    (let q (mut-ref input))
+    (let x (variable q 256))
+    (let fx (unary q 256 300 x))
+    (let law (eq q fx x))
+    (admit-equation q law)
+    (set! q.goal (<< law 1))
+    (let fuel (smt-fuel))
+    (assert (smt-prepare q (ref fuel)))
+    (claim (mut-ref plan) law)
+    (expect q (ref plan) StepHint.Unknown 0))
+
+  (test "An unavailable definition and an unrelated rewrite are rejected"
+    (let (mut input) (type SmtInput))
+    (let (mut plan) (type Plan))
+    (let q (mut-ref input))
+    (let x (variable q 2))
+    (let y (variable q 2))
+    (let predicate (unary q 1 301 x))
+    (let unrelated (unary q 1 302 y))
+    (let law (eq q x y))
+    (given q predicate)
+    (given q law)
+    (set! q.goal (<< unrelated 1))
+    (push (mut-ref plan) ProofTactic.Unfold law 0 0)
+    (expect q (ref plan) StepHint.Opaque 0)
+    (set! plan.count 0)
+    (push (mut-ref plan) ProofTactic.Rw unrelated law predicate)
+    (expect q (ref plan) StepHint.Rewrite 0))
+
+  (fn split-case ((complete bool)) unit
+    (bounds (stack 978544) (heap 0) (steps 899766099736262228))
+
+    (let (mut input) (type SmtInput))
+    (let (mut plan) (type Plan))
+    (let q (mut-ref input))
+    (let p (mut-ref plan))
+    (let cond-var (variable q 1))
+    (let inverse (unary q 1 ProofOp.Not cond-var))
+    (let a (variable q 1))
+    (let b (variable q 1))
+    (let goal (variable q 1))
+    (let yes (pred q ProofOp.Imp cond-var goal))
+    (let no (pred q ProofOp.Imp inverse goal))
+    (let ca (pred q ProofOp.Imp cond-var a))
+    (let cb (pred q ProofOp.Imp inverse b))
+    (let ga (pred q ProofOp.Imp a goal))
+    (let gb (pred q ProofOp.Imp b goal))
+    (given q ca)
+    (given q cb)
+    (given q ga)
+    (when complete (given q gb))
+    (set! q.goal (<< goal 1))
+    (let fuel (smt-fuel))
+    (assert (smt-prepare q (ref fuel)))
+    (claim p yes)
+    (when complete (claim p no))
+    (push p ProofTactic.Cases goal yes no)
+    (if complete
+      (body
+        (expect q p StepHint.None CertRule.CaseSplit))
+      (body
+        (expect q p StepHint.Branch 0))))
+
+  (test "Case split proves each guarded conclusion before joining"
+    (split-case true))
+
+  (test "The first case does not grant the conclusion in the other branch"
+    (split-case false))
+
+  (fn lemma-call ((enough bool)) unit
+    (bounds (stack 978560) (heap 0) (steps 899766099736262335))
+
+    (let (mut input) (type SmtInput))
+    (let (mut plan) (type Plan))
+    (let q (mut-ref input))
+    (let p (mut-ref plan))
+    (let x (variable q 2))
+    (let y (variable q 2))
+    (let z (variable q 2))
+    (let zero (num q 0))
+    (let body-x (unary q 1 401 x))
+    (let body-y (unary q 1 401 y))
+    (let req-x (pred q ProofOp.Le zero x))
+    (let req-y (pred q ProofOp.Le zero y))
+    (let first (pred q ProofOp.Le zero z))
+    (let second (pred q ProofOp.Le z y))
+    (let law-x (pred q ProofOp.Imp req-x body-x))
+    (let law-y (pred q ProofOp.Imp req-y body-y))
+    (let theorem (pred q ProofOp.Forall x law-x))
+    (given q theorem)
+    (given q first)
+    (when enough (given q second))
+    (set! q.goal (<< body-y 1))
+    (let fuel (smt-fuel))
+    (assert (smt-prepare q (ref fuel)))
+    (push p ProofTactic.Instantiate law-y theorem y)
+    (push p ProofTactic.By body-y law-y 0)
+    (if enough
+      (body
+        (expect q p StepHint.None CertRule.Farkas))
+      (body
+        (expect q p StepHint.Precondition 0))))
+
+  (test "A quantified lemma requires a verified arithmetic subgoal"
+    (lemma-call true))
+
+  (test "By cannot use the conclusion to assume its missing precondition"
+    (lemma-call false))
+
+  (test "A leaf cannot import a prior unfold as a fresh trusted assumption"
+    (let (mut input) (type SmtInput))
+    (let (mut plan) (type Plan))
+    (let q (mut-ref input))
+    (let p (mut-ref plan))
+    (let x (variable q 2))
+    (let y (variable q 2))
+    (let z (variable q 2))
+    (let value (unary q 2 257 x))
+    (let law (eq q value y))
+    (let bound (pred q ProofOp.Le y z))
+    (let goal (pred q ProofOp.Le value z))
+    (given q bound)
+    (admit-equation q law)
+    (set! q.goal (<< goal 1))
+    (let fuel (smt-fuel))
+    (assert (smt-prepare q (ref fuel)))
+    (push p ProofTactic.Unfold law 0 0)
+    (claim p goal)
+    (expect q p StepHint.None CertRule.Farkas))
+
+  (test "An eigenvariable becomes universal, then supplies an existential witness"
+    (let (mut input) (type SmtInput))
+    (let (mut plan) (type Plan))
+    (let q (mut-ref input))
+    (let p (mut-ref plan))
+    (let x (variable q 2))
+    (let k (num q 13))
+    (let xx (eq q x x))
+    (let kk (eq q k k))
+    (let all (pred q ProofOp.Forall x xx))
+    (let some (pred q ProofOp.Exists x xx))
+    (set! q.goal (<< some 1))
+    (claim p xx)
+    (push p ProofTactic.ForallIntro all xx 0)
+    (push p ProofTactic.Instantiate kk all k)
+    (push p ProofTactic.Witness some kk k)
+    (expect q p StepHint.None CertRule.ExistsIntro)
+    (given q xx)
+    (expect q p StepHint.Quantifier 0))
+
+  (test "A substitution cannot capture an intervening binder"
+    (let (mut input) (type SmtInput))
+    (let (mut plan) (type Plan))
+    (let q (mut-ref input))
+    (let p (mut-ref plan))
+    (let x (variable q 2))
+    (let y (variable q 2))
+    (let xy (eq q x y))
+    (let yy (eq q y y))
+    (let body-x (pred q ProofOp.Forall y xy))
+    (let body-y (pred q ProofOp.Forall y yy))
+    (let all (pred q ProofOp.Forall x body-x))
+    (given q all)
+    (set! q.goal (<< body-y 1))
+    (push p ProofTactic.Instantiate body-y all y)
+    (expect q p StepHint.Quantifier 0))
+
+  (fn recursive-call ((decreasing bool)) unit
+    (bounds (stack 978528) (heap 0) (steps 899766099736262010))
+
+    (let (mut input) (type SmtInput))
+    (let (mut plan) (type Plan))
+    (let q (mut-ref input))
+    (let p (mut-ref plan))
+    (let n (variable q 2))
+    (let k (variable q 2))
+    (let zero (num q 0))
+    (let entry (pred q ProofOp.Le zero n))
+    (let lower (pred q ProofOp.Le zero k))
+    (let less (pred q ProofOp.Lt k n))
+    (let guard (pred q ProofOp.And lower less))
+    (let conclusion (unary q 1 320 k))
+    (let hyp (pred q ProofOp.Imp guard conclusion))
+    (given q hyp)
+    (given q entry)
+    (given q lower)
+    (when decreasing (given q less))
+    (set! q.goal (<< conclusion 1))
+    (let fuel (smt-fuel))
+    (assert (smt-prepare q (ref fuel)))
+    (push p ProofTactic.Recur conclusion hyp n)
+    (if decreasing
+      (body
+        (expect q p StepHint.None CertRule.Rup))
+      (body
+        (expect q p StepHint.Decrease 0))))
+
+  (test "A guarded recursive call has a smaller nonnegative measure"
+    (recursive-call true))
+
+  (test "The induction hypothesis alone does not prove strict decrease"
+    (recursive-call false))
+
+  (fn assoc ((q (ref SmtInput)) (a u32) (b u32) (bc u32) (c u32) (i u32)) u32
+    (uses (write q))
+    (bounds (stack 2384) (heap 0) (steps 513))
+
+    (let prefix (binary q Seq ProofOp.Take a i))
+    (let ab (binary q Seq ProofOp.Concat prefix b))
+    (let lhs (binary q Seq ProofOp.Concat ab c))
+    (let rhs (binary q Seq ProofOp.Concat prefix bc))
+    (return (eq q lhs rhs)))
+
+  (fn induction-case ((relation u32)) unit
+    (bounds (stack 978584) (heap 0) (steps 899765751447284818))
+
+    (let (mut input) (type SmtInput))
+    (let (mut plan) (type Plan))
+    (let q (mut-ref input))
+    (let p (mut-ref plan))
+    (let n (variable q 2))
+    (let m (variable q 2))
+    (let zero (num q 0))
+    (let a (variable q Seq))
+    (let b (variable q Seq))
+    (let c (variable q Seq))
+    (let bc (binary q Seq ProofOp.Concat b c))
+    (let pn (assoc q a b bc c n))
+    (let pm (assoc q a b bc c m))
+    (let domain (pred q ProofOp.Le zero n))
+    (let lower (pred q ProofOp.Le zero m))
+    (let smaller (pred q relation m n))
+    (let guard (pred q ProofOp.And lower smaller))
+    (let step (pred q ProofOp.Imp guard pm))
+    (let hyp (pred q ProofOp.Forall m step))
+    (let next (pred q ProofOp.Imp hyp pn))
+    (let base (pred q ProofOp.Imp domain next))
+    (let premise (pred q ProofOp.Forall n base))
+    (let body-n (pred q ProofOp.Imp domain pn))
+    (let goal (pred q ProofOp.Forall n body-n))
+    (set! q.goal (<< goal 1))
+    (given q premise)
+    (push p ProofTactic.Induct goal premise 0)
+    (if (== relation ProofOp.Lt)
+      (body
+        (expect q p StepHint.None CertRule.WellFoundedInd))
+      (body
+        (expect q p StepHint.Induction 0))))
+
+  (test "A proved induction premise yields append associativity on every prefix"
+    (induction-case ProofOp.Lt))
+
+  (test "A nondecreasing induction premise is invalid even when imported"
+    (induction-case ProofOp.Le))
+
+  (test "Append associativity on a symbolic prefix also has a direct sequence proof"
+    (let (mut input) (type SmtInput))
+    (let (mut plan) (type Plan))
+    (let q (mut-ref input))
+    (let n (variable q 2))
+    (let a (variable q Seq))
+    (let b (variable q Seq))
+    (let c (variable q Seq))
+    (let bc (binary q Seq ProofOp.Concat b c))
+    (let pn (assoc q a b bc c n))
+    (set! q.goal (<< pn 1))
+    (let fuel (smt-fuel))
+    (assert (smt-prepare q (ref fuel)))
+    (claim (mut-ref plan) pn)
+    (expect q (ref plan) StepHint.None CertRule.ConcatAssoc))
+
+  (fn residue ((q (ref SmtInput)) (x u32) (y u32) (multiple u32)) u32
+    (uses (write q))
+    (bounds (stack 2272) (heap 0) (steps 200))
+
+    (let prod (binary q 2 ProofOp.Mul x y))
+    (return (binary q 2 ProofOp.Sub prod multiple)))
+
+  (fn modular-calc () unit
+    (bounds (stack 978640) (heap 0) (steps 899766099736263887))
+
+    (let (mut input) (type SmtInput))
+    (let (mut plan) (type Plan))
+    (let q (mut-ref input))
+    (let p (mut-ref plan))
+    (let three (num q 3))
+    (let x (unary q 2 257 three))
+    (let y (unary q 2 258 three))
+    (let four (num q 4))
+    (let five (num q 5))
+    (let seven (num q 7))
+    (let multiple (binary q 2 ProofOp.Mul three seven))
+    (let a (residue q x y multiple))
+    (let b (residue q five y multiple))
+    (let c (residue q five five multiple))
+    (let xf (eq q x five))
+    (let yf (eq q y five))
+    (let cf (eq q c four))
+    (let le (pred q ProofOp.Le c four))
+    (let ge (pred q ProofOp.Le four c))
+    (let zero (num q 0))
+    (let lower (pred q ProofOp.Le zero four))
+    (let upper (pred q ProofOp.Lt four seven))
+    (let aa (eq q a a))
+    (let bb (eq q b b))
+    (let ab (eq q a b))
+    (let bc (eq q b c))
+    (let goal (eq q a four))
+    (admit-equation q xf)
+    (admit-equation q yf)
+    (set! q.goal (<< goal 1))
+    (let fuel (smt-fuel))
+    (assert (smt-prepare q (ref fuel)))
+    (claim p lower)
+    (claim p upper)
+    (claim p le)
+    (claim p ge)
+    (claim p cf)
+    (push p ProofTactic.Unfold xf 0 0)
+    (push p ProofTactic.Unfold yf 0 0)
+    (claim p aa)
+    (push p ProofTactic.Rw ab xf aa)
+    (claim p bb)
+    (push p ProofTactic.Rw bc yf bb)
+    (link p ab)
+    (link p bc)
+    (link p cf)
+    (push p ProofTactic.Calc goal 0 3)
+    (expect q p StepHint.None CertRule.CalcChain)
+    (set! (at p.links 1) cf)
+    (expect q p StepHint.Link 0))
+
+  (test "Calc verifies nonlinear x*y - 3*7 = 4 with the modulus bounds 0 <= 4 < 7"
+    (modular-calc))
+
+  (test "Calc preserves the strict edge and rejects an incorrectly composed relation"
+    (let (mut input) (type SmtInput))
+    (let (mut plan) (type Plan))
+    (let q (mut-ref input))
+    (let p (mut-ref plan))
+    (let x (variable q 2))
+    (let y (variable q 2))
+    (let z (variable q 2))
+    (let xy (pred q ProofOp.Le x y))
+    (let yz (pred q ProofOp.Lt y z))
+    (let goal (pred q ProofOp.Lt x z))
+    (let wrong (pred q ProofOp.Le x z))
+    (given q xy)
+    (given q yz)
+    (link p xy)
+    (link p yz)
+    (push p ProofTactic.Calc goal 0 2)
+    (set! q.goal (<< goal 1))
+    (expect q p StepHint.None CertRule.CalcChain)
+    (set! q.goal (<< wrong 1))
+    (set! (at p.script 0 goal) wrong)
+    (expect q p StepHint.Link 0))
+
+  (test "Kernel replay rejects an incomplete substitution before publishing any proof"
+    (let (mut input) (type SmtInput))
+    (let (mut plan) (type Plan))
+    (let q (mut-ref input))
+    (let p (mut-ref plan))
+    (let x (variable q 2))
+    (let k (num q 7))
+    (let xx (eq q x x))
+    (let kx (eq q k x))
+    (let law (pred q ProofOp.Forall x xx))
+    (given q law)
+    (set! q.goal (<< kx 1))
+    (push p ProofTactic.Instantiate kx law k)
+    (expect q p StepHint.Replay 0))
+
+  (test "A short output, bad term ID or unfinished script fails closed"
+    (let (mut input) (type SmtInput))
+    (let (mut plan) (type Plan))
+    (let q (mut-ref input))
+    (let p (mut-ref plan))
+    (let x (variable q 2))
+    (let xx (eq q x x))
+    (let y (variable q 1))
+    (set! q.goal (<< xx 1))
+    (claim p xx)
+    (let fuel (smt-fuel))
+    (let (mut tiny) (type (array u32 15)))
+    (let fail (prove-steps q (window p.script 0 p.count) p.links (ref fuel) tiny))
+    (assert (and (not fail.ok) (== fail.hint StepHint.Capacity) (== fail.words 0)))
+    (set! q.goal (<< y 1))
+    (expect q p StepHint.Goal 0)
+    (set! (at p.script 0 goal) 0xffffffff)
+    (expect q p StepHint.Goal 0)
+    (set! q.nc 2049)
+    (expect q p StepHint.Context 0))
+
+  (fn main () u64
+    (spec
+      (ensures (== result 0)))
+
+    (unfolding)
+    (return 0)))
