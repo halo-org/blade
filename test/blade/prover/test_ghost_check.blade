@@ -1,0 +1,443 @@
+(module GhostCheckTests
+  (export main)
+  (import Lex Parse GhostCheck)
+
+  (fn check ((src (slice u8)) (expected GhostError) (transparent u32)) unit
+    (uses (read src))
+    (bounds (stack 65536) (heap 0) (steps 36028797018963968))
+
+    (let (mut tokens) (type (array Token 256)))
+    (let (mut nodes) (type (array Node 256)))
+    (let (mut facts) (type (array GhostFact 256)))
+    (let count (lex src tokens))
+    (assert (and (!= count 0) (<= count 256)))
+    (let n (u64 (parse (window tokens 0 count) nodes)))
+    (assert (and (!= n 0) (<= n 256)))
+    (let r (ghost-check src (window nodes 0 n) (window facts 0 n)))
+    (assert (== r.code expected))
+    (assert (< r.node n))
+    (assert (> (len (ghost-message r.code)) 0))
+    (when (!= r.code GhostError.Ok) (return unit))
+    (assert (<= n 256))
+    (let (mut mask) (type u32 0))
+    (let (mut bit) (type u32 1))
+    (for i 1 n
+      (invariant (<= i n))
+      (let k (at nodes i kind))
+      (when
+        (and
+          (== (at facts i parent) 0)
+          (or (== k Tok.Fn) (== k Tok.GhostFn) (== k Tok.SpecFn)))
+        (when (== (at facts i visibility) Visibility.Transparent)
+          (set! mask (| mask bit)))
+        (set! bit (<< bit 1))))
+
+    (assert (== mask transparent)))
+
+  (fn workspace () unit
+    (bounds (stack 65536) (heap 0) (steps 72057594037927936))
+
+    (let src
+      "(module Test (export) (import) (spec-fn id (params (x Int)) (returns Int) x))")
+    (let (mut tokens) (type (array Token 64)))
+    (let (mut nodes) (type (array Node 64)))
+    (let (mut facts) (type (array GhostFact 64)))
+    (let n (parse (window tokens 0 (lex src tokens)) nodes))
+    (assert (> n 4))
+    (let small (ghost-check src (window nodes 0 n) (window facts 0 (- n 1))))
+    (assert (== small.code GhostError.Capacity))
+    (set! (at nodes 3 end) 100)
+    (let invalid (ghost-check src (window nodes 0 n) facts))
+    (assert (== invalid.code GhostError.Tree)))
+
+  (fn ghost-values () unit
+    (bounds (stack 65664) (heap 0) (steps 324259173170676736))
+
+    (check
+      "(module X (export) (import) (ghost-enum Expr (Literal Int) (Plus Expr Expr)) (spec-fn tree (params (x Int)) (returns Expr) (Plus (Literal x) (Literal 0))))"
+      GhostError.Ok 1)
+    (check
+      "(module X (export) (import) (ghost-enum Tree (Leaf Int) (Node Tree Tree)) (spec-fn leaf (params (x Int)) (returns Tree) (Tree.Leaf x)))"
+      GhostError.Ok 1)
+    (check
+      "(module X (export) (import) (ghost-enum List (Nil) (Cons Int List)) (spec-fn empty (params) (returns List) (Nil)))"
+      GhostError.Ok 1)
+    (check
+      "(module X (export) (import) (spec-fn slice (params (xs (Seq Int)) (n Int)) (returns (Seq Int)) (concat (take xs n) (drop xs n))))"
+      GhostError.Ok 1)
+    (check
+      "(module X (export) (import) (spec-fn set (params (xs (Seq Int)) (x Int)) (returns (Seq Int)) (update xs 0 x)))"
+      GhostError.Ok 1)
+    (check
+      "(module X (export) (import) (spec-fn add (params (m (Map Int (Seq bool))) (xs (Seq bool))) (returns (Map Int (Seq bool))) (update m 1 xs)))"
+      GhostError.Ok 1)
+    (check
+      "(module X (export) (import) (spec-fn find (params (m (Map Int bool))) (returns bool) (at m 0)))"
+      GhostError.Ok 1)
+    (check
+      "(module X (export) (import) (spec-fn elems (params (xs (Seq Int))) (returns bool) (forall x xs (exists ((i Int)) (== (at xs i) x)))))"
+      GhostError.Ok 1)
+    (check
+      "(module X (export) (import) (spec-fn foo (params (xs (Seq Int))) (returns bool) (forall i 0 (len xs) (>= (at xs i) 0))))"
+      GhostError.Ok 1))
+
+  (fn steps-and-binders () unit
+    (bounds (stack 65664) (heap 0) (steps 396316767208604672))
+
+    (check
+      "(module X (export) (import) (ghost-fn cases-ok (params (n Int)) (ensures (== n n)) (cases (> n 0) (then (show true)) (else (show true)))))"
+      GhostError.Ok 0)
+    (check
+      "(module X (export) (import) (spec-fn twice (params (x Int)) (returns Int) (+ x x)) (ghost-fn twice-zero (params) (ensures (== (twice 0) 0)) (unfold twice 0) (calc (twice 0) (== (+ 0 0)) (== 0))))"
+      GhostError.Ok 1)
+    (check
+      "(module X (export) (import) (spec-fn hidden (params (x Int)) (returns Int) (+ x 1)) (ghost-fn try (params (n Int)) (ensures (> (hidden n) n)) (reveal hidden) (show (> (hidden n) n))))"
+      GhostError.Ok 1)
+    (check
+      "(module X (export) (import) (contract id (params (x u64)) (returns u64) (uses) (ensures (== result x))) (fn id (x) x) (proof id (show (== result x))))"
+      GhostError.Ok 0)
+    (check
+      "(module X (export) (import) (spec-fn list-len (params (xs (Seq Int))) (returns Int) (decreases (len xs)) (if (== (len xs) 0) 0 (+ 1 (list-len (drop xs 1))))))"
+      GhostError.Ok 0)
+    (check
+      "(module X (export) (import) (spec-fn even (params (n Int)) (returns bool) (requires (>= n 0)) (decreases n) (if (== n 0) true (odd (- n 1)))) (spec-fn odd (params (n Int)) (returns bool) (requires (>= n 0)) (decreases n) (if (== n 0) false (even (- n 1)))))"
+      GhostError.Ok 0)
+    (check
+      "(module X (export) (import) (contract foo (params (n u64)) (returns u64)) (fn foo (n) (+ n 1)) (spec-fn succ (params (a u64)) (returns u64) (foo a)))"
+      GhostError.Ok 3)
+    (check
+      "(module X (export) (import) (spec-fn test (params (n Int)) (returns bool) (forall ((x Int) (y Int) (z bool)) (or z (== x y)))))"
+      GhostError.Ok 1)
+    (check
+      "(module X (export) (import) (spec-fn p (params (n u64)) (returns bool) (> n 1)) (contract f (params (x u64)) (returns u64) (requires (p x))) (fn f (x) (assert (p x)) x))"
+      GhostError.Ok 3)
+    (check
+      "(module X (export) (import) (spec-fn g (params (n Int)) (returns Int) (body (let k n) (+ k 1))))"
+      GhostError.Ok 1)
+    (check
+      "(module X (export) (import) (contract inc (params (x u64)) (returns u64)) (fn inc (x) (+ x 1)) (contract f (params) (returns u64)) (fn f () (inc 3)))"
+      GhostError.Ok 3))
+
+  (fn wrong-types () unit
+    (bounds (stack 65664) (heap 0) (steps 504403158265496576))
+
+    (check
+      "(module X (export) (import) (spec-fn w (params (n Int)) (returns bool) (+ n n)))"
+      GhostError.Type 0)
+    (check
+      "(module X (export) (import) (spec-fn w (params (n Int)) (returns Int) (if n 0 1)))"
+      GhostError.Type 0)
+    (check
+      "(module X (export) (import) (spec-fn w (params (xs (Seq Int))) (returns bool) (at xs 0)))"
+      GhostError.Type 0)
+    (check
+      "(module X (export) (import) (spec-fn w (params (m (Map Int bool))) (returns bool) (at m false)))"
+      GhostError.Type 0)
+    (check
+      "(module X (export) (import) (spec-fn w (params (m (Map Int bool))) (returns (Map Int bool)) (update m 0 3)))"
+      GhostError.Type 0)
+    (check
+      "(module X (export) (import) (spec-fn wrong (params (xs (Seq Int)) (ys (Seq bool))) (returns (Seq Int)) (concat xs ys)))"
+      GhostError.Type 0)
+    (check
+      "(module X (export) (import) (spec-fn w (params (xs (Seq Int))) (returns (Seq Int)) (update xs 0 false)))"
+      GhostError.Type 0)
+    (check
+      "(module X (export) (import) (spec-fn w (params (n Int)) (returns bool) (forall x n true)))"
+      GhostError.Type 0)
+    (check
+      "(module X (export) (import) (spec-fn w (params (n Int)) (returns bool) (forall ((x Int)) x)))"
+      GhostError.Type 0)
+    (check
+      "(module X (export) (import) (spec-fn w (params (n Int)) (returns bool) (exists i 0 false true)))"
+      GhostError.Type 0)
+    (check
+      "(module X (export) (import) (ghost-fn t (params) (ensures true) (cases 3 (then (show true)) (else (show true)))))"
+      GhostError.Type 0)
+    (check
+      "(module X (export) (import) (ghost-fn t (params) (ensures true) (calc 1 (== false))))"
+      GhostError.Type 0)
+    (check
+      "(module X (export) (import) (ghost-fn t (params) (ensures true) (assert 0)))"
+      GhostError.Type 0)
+    (check "(module X (export) (import) (ghost-fn t (params) (ensures true) (show 1)))"
+      GhostError.Type 0))
+
+  (fn purity-and-isolation () unit
+    (bounds (stack 65664) (heap 0) (steps 504403158265496576))
+
+    (check
+      "(module X (export) (import) (ghost-fn t (params) (ensures true) (show (forall ((x Int)) (== x x))) (show (== x 1))))"
+      GhostError.Unbound 0)
+    (check
+      "(module X (export) (import) (ghost-fn t (params) (ensures true) (show (forall ((x Int) (x Int)) (== x x)))))"
+      GhostError.Duplicate 0)
+    (check "(module X (export) (import) (ghost-enum T (K) (K)))" GhostError.Duplicate 0)
+    (check "(module X (export) (import) (spec-fn x (params) (returns u64) (argc)))"
+      GhostError.Effect 0)
+    (check
+      "(module X (export) (import) (spec-fn x (params (i Int)) (returns Int) (body (set! i 1) i)))"
+      GhostError.Effect 0)
+    (check
+      "(module X (export) (import) (contract g (params) (returns u64) (uses linux)) (fn g () (argc)) (contract f (params) (returns u64)) (fn f () (g)) (spec-fn t (params) (returns u64) (f)))"
+      GhostError.Effect 0)
+    (check
+      "(module X (export) (import) (contract g (params) (returns u64) (uses linux)) (fn g () (argc)) (ghost-fn t (params) (ensures true) (assert (== (g) 0))))"
+      GhostError.Effect 0)
+    (check
+      "(module X (export) (import) (contract x (params (a Int)) (returns u64)) (fn x (a) 0))"
+      GhostError.Escape 0)
+    (check
+      "(module X (export) (import) (contract x (params) (returns (Seq Int))) (fn x () 0))"
+      GhostError.Escape 0)
+    (check
+      "(module X (export) (import) (ghost-enum Tree (Leaf Int)) (contract x (params) (returns u64)) (fn x () (let a (type (array Tree 4))) 0))"
+      GhostError.Escape 0)
+    (check
+      "(module X (export) (import) (ghost-enum Tree (Leaf Int)) (contract x (params) (returns u64)) (fn x () (let a (Leaf 1)) 0))"
+      GhostError.Escape 0)
+    (check
+      "(module X (export) (import) (ghost-enum Tree (Leaf Int)) (contract x (params) (returns u64)) (fn x () (let a (Tree.Leaf 1)) 0))"
+      GhostError.Escape 0)
+    (check
+      "(module X (export) (import) (spec-fn x (params) (returns u64) 7) (contract f (params) (returns u64)) (fn f () (X.x)))"
+      GhostError.Escape 0)
+    (check "(module X (export) (import) (struct R (items (array (Map u8 u8) 3))))"
+      GhostError.Escape 0))
+
+  (fn bad-tactics-and-recursion () unit
+    (bounds (stack 65664) (heap 0) (steps 504403158265496576))
+
+    (check "(module X (export) (import) (fn f ((x Int)) u64 (return 0)))"
+      GhostError.Escape 0)
+    (check "(module X (export) (import) (proof missing (show true)))" GhostError.Proof
+      0)
+    (check
+      "(module X (export) (import) (contract foo (params) (returns u64) (ensures (== result 1))) (fn foo () 1) (proof foo (reveal foo)))"
+      GhostError.Opaque 0)
+    (check
+      "(module X (export) (import) (ghost-fn lemma (params (n Int)) (ensures (== n n)) (show (== n n))) (ghost-fn apply (params) (ensures true) (by lemma false)))"
+      GhostError.Type 0)
+    (check
+      "(module X (export) (import) (ghost-fn lemma (params (n Int)) (ensures (== n n)) (show (== n n))) (ghost-fn apply (params) (ensures true) (by lemma)))"
+      GhostError.Arity 0)
+    (check
+      "(module X (export) (import) (ghost-fn lemma (params (n Int)) (ensures (>= n 0)) (show (>= n 0))) (ghost-fn apply (params) (ensures true) (rw lemma 0)))"
+      GhostError.Proof 0)
+    (check
+      "(module X (export) (import) (ghost-enum A (Base) (Node (Map B Int))) (ghost-enum B (Pair A)))"
+      GhostError.Negative 0)
+    (check
+      "(module X (export) (import) (ghost-enum A (Left B)) (ghost-enum B (Right A)))"
+      GhostError.Empty 0)
+    (check
+      "(module X (export) (import) (spec-fn down (params (n Int)) (returns Int) (decreases n) (if (== n 0) 0 (down (- n 1)))))"
+      GhostError.Measure 0)
+    (check
+      "(module X (export) (import) (spec-fn down (params (n Int)) (returns Int) (requires (>= n 0)) (decreases n) (down (- n 1))))"
+      GhostError.Decrease 0)
+    (check
+      "(module X (export) (import) (spec-fn down (params (n Int)) (returns Int) (requires (>= n 0)) (decreases n) (if (== n 0) 0 (down (- n 2)))))"
+      GhostError.Decrease 0)
+    (check
+      "(module X (export) (import) (spec-fn down (params (n Int)) (returns Int) (requires (>= n 0)) (decreases n) (if (> n 0) (down n) 0)))"
+      GhostError.Decrease 0)
+    (check
+      "(module X (export) (import) (spec-fn down (params (n Int)) (returns Int) (requires (>= n 0)) (decreases n) (if (> n 0) (body (let n 20) (down (- n 1))) 0)))"
+      GhostError.Decrease 0)
+    (check
+      "(module X (export) (import) (ghost-fn a (params (x Int)) (requires (>= x 0)) (ensures true) (decreases x) (cases (> x 0) (then (by b (- x 1))) (else (show true)))) (ghost-fn b (params (x Int)) (requires (>= x 0)) (ensures true) (decreases x) (by a x)))"
+      GhostError.Decrease 0))
+
+  (fn paired-controls () unit
+    (bounds (stack 65664) (heap 0) (steps 864691128455136256))
+
+    (check
+      "(module Soundness (export) (import) (contract count (params) (returns u64) (uses linux)) (fn count () (argc)) (spec-fn pure-count (params) (returns u64) 0))"
+      GhostError.Ok 2)
+    (check
+      "(module Soundness (export) (import) (contract count (params) (returns u64) (uses linux)) (fn count () (argc)) (spec-fn pure-count (params) (returns u64) (count)))"
+      GhostError.Effect 0)
+    (check
+      "(module Soundness (export) (import) (spec-fn countdown (params (n Int)) (returns Int) (requires (>= n 0)) (decreases n) (if (== n 0) 0 (countdown (- n 1)))))"
+      GhostError.Ok 0)
+    (check
+      "(module Soundness (export) (import) (spec-fn countdown (params (n Int)) (returns Int) (requires (>= n 0)) (if (== n 0) 0 (countdown (- n 1)))))"
+      GhostError.Measure 0)
+    (check
+      "(module Soundness (export) (import) (ghost-fn first (params (n Int)) (ensures (== n n)) (show (== n n))) (ghost-fn second (params (n Int)) (ensures (== n n)) (by first n)))"
+      GhostError.Ok 0)
+    (check
+      "(module Soundness (export) (import) (ghost-fn first (params (n Int)) (ensures (== n n)) (by second n)) (ghost-fn second (params (n Int)) (ensures (== n n)) (by first n)))"
+      GhostError.Measure 0)
+    (check
+      "(module Soundness (export) (import) (spec-fn descend (params (n Int)) (returns Int) (requires (>= n 0)) (decreases n) (if (== n 0) 0 (descend (- n 1)))))"
+      GhostError.Ok 0)
+    (check
+      "(module Soundness (export) (import) (spec-fn descend (params (n Int)) (returns Int) (requires (>= n 0)) (decreases (- n 1)) (if (== n 0) 0 (descend (- n 1)))))"
+      GhostError.Measure 0)
+    (check
+      "(module Soundness (export) (import) (ghost-enum Tree (Leaf Int) (Node (Map Int Tree))))"
+      GhostError.Ok 0)
+    (check
+      "(module Soundness (export) (import) (ghost-enum Tree (Leaf Int) (Node (Map Tree Int))))"
+      GhostError.Negative 0)
+    (check
+      "(module Soundness (export) (import) (ghost-fn descend (params (n Int)) (requires (>= n 0)) (ensures (== n n)) (decreases n) (cases (== n 0) (then (show (== n n))) (else (by descend (- n 1)) (show (== n n))))))"
+      GhostError.Ok 0)
+    (check
+      "(module Soundness (export) (import) (ghost-fn descend (params (n Int)) (requires (>= n 0)) (ensures (== n n)) (decreases n) (cases (== n 0) (then (show (== n n))) (else (by descend n) (show (== n n))))))"
+      GhostError.Decrease 0)
+    (check
+      "(module Soundness (export) (import) (spec-fn choose (params) (returns bool) true) (contract f (params (b bool)) (returns u64)) (fn f (b) (if b 1 2)))"
+      GhostError.Ok 3)
+    (check
+      "(module Soundness (export) (import) (spec-fn choose (params) (returns bool) true) (contract f (params (b bool)) (returns u64)) (fn f (b) (if (choose) 1 2)))"
+      GhostError.Escape 0)
+    (check
+      "(module Soundness (export) (import) (ghost-enum Tree (Leaf Int) (Node Tree Tree)) (struct Box (number u64)))"
+      GhostError.Ok 0)
+    (check
+      "(module Soundness (export) (import) (ghost-enum Tree (Leaf Int) (Node Tree Tree)) (struct Box (number Tree)))"
+      GhostError.Escape 0)
+    (check "(module Soundness (export) (import) (struct Box (data (array u8 8))))"
+      GhostError.Ok 0)
+    (check "(module Soundness (export) (import) (struct Box (data (Seq u8))))"
+      GhostError.Escape 0)
+    (check
+      "(module Soundness (export) (import) (spec-fn answer (params) (returns u64) 7) (contract f (params) (returns u64)) (fn f () 7))"
+      GhostError.Ok 3)
+    (check
+      "(module Soundness (export) (import) (spec-fn answer (params) (returns u64) 7) (contract f (params) (returns u64)) (fn f () (answer)))"
+      GhostError.Escape 0)
+    (check
+      "(module Soundness (export) (import) (spec-fn next (params (x Int)) (returns Int) (body (let y (+ x 1)) y)))"
+      GhostError.Ok 1)
+    (check
+      "(module Soundness (export) (import) (spec-fn next (params (x Int)) (returns Int) (body (mut y x) (set! y (+ x 1)) y)))"
+      GhostError.Effect 0)
+    (check
+      "(module Soundness (export) (import) (ghost-enum Tree (Leaf Int) (Node Tree Tree)))"
+      GhostError.Ok 0)
+    (check "(module Soundness (export) (import) (ghost-enum Tree (Node Tree Tree)))"
+      GhostError.Empty 0))
+
+  (fn proof-context () unit
+    (bounds (stack 65664) (heap 0) (steps 324259173170676736))
+
+    (check
+      "(module X (export) (import) (spec-fn head (generic T) (params (xs (Seq T))) (returns T) (at xs 0)))"
+      GhostError.Ok 1)
+    (check
+      "(module X (export) (import) (contract id (params (n u64)) (returns u64)) (fn id (n) n) (ghost-fn idem (params (x u64)) (ensures (== (id x) x)) (unfold id x) (show (== (id x) x))))"
+      GhostError.Ok 1)
+    (check
+      "(module X (export) (import) (ghost-fn a (params (b bool) (x Int)) (requires (>= x 0)) (ensures true) (decreases x) (cases (> x 0) (then (by a b (- x 1))) (else (show true)))))"
+      GhostError.Ok 0)
+    (check
+      "(module X (export) (import) (ghost-fn l (params (n Int)) (ensures (== (+ n 0) n)) (show (== (+ n 0) n))) (ghost-fn q (params (n Int)) (ensures (== (+ n 0) n)) (calc (+ n 0) (== n (by l n))) (rw l n) (show (== n n))))"
+      GhostError.Ok 0)
+    (check
+      "(module X (export) (import) (ghost-fn scoped (params (x Int)) (ensures (forall ((x bool)) (== x x))) (show (forall ((x bool)) (== x x))) (show (== (+ x 0) x))))"
+      GhostError.Ok 0)
+    (check
+      "(module X (export) (import) (ghost-enum A (Base Int) (Left B)) (ghost-enum B (Right A)))"
+      GhostError.Ok 0)
+    (check
+      "(module X (export) (import) (contract id (params (x u64)) (returns u64) (ensures (== result (old x)))) (fn id (x) x) (proof id (decreases x) (show (== result x))))"
+      GhostError.Ok 0)
+    (check
+      "(module X (export) (import) (contract a (params) (returns u64)) (fn a () (b)) (contract b (params) (returns u64)) (fn b () (a)))"
+      GhostError.Ok 0)
+    (check
+      "(module X (export) (import) (contract f (params (p bool)) (returns u64) (uses) (ensures (>= result 0))) (fn f (p) (if p 1 0)) (proof f (cases p (then (show (== result 1))) (else (show (== result 0))))))"
+      GhostError.Ok 0))
+
+  (fn isolation () unit
+    (bounds (stack 65664) (heap 0) (steps 324259173170676736))
+
+    (check
+      "(module X (export) (import) (contract f (params (n u64)) (returns u64)) (fn f (n) (old n)))"
+      GhostError.Escape 0)
+    (check
+      "(module X (export) (import) (spec-fn p (params) (returns bool) true) (contract f (params) (returns bool)) (fn f () (let x (p)) x))"
+      GhostError.Escape 0)
+    (check
+      "(module X (export) (import) (contract f (params) (returns bool)) (fn f () (forall ((x Int)) (== x x))))"
+      GhostError.Escape 0)
+    (check
+      "(module X (export) (import) (spec-fn x (params) (returns u64) 1) (const C u64 (x)))"
+      GhostError.Escape 0)
+    (check "(module X (export) (import) (ghost-enum T (Unit)) (type R (Seq T)))"
+      GhostError.Escape 0)
+    (check
+      "(module X (export) (import) (contract f (params) (returns u64)) (fn f () (let s (type (Seq u8))) 0))"
+      GhostError.Escape 0)
+    (check
+      "(module X (export) (import) (spec-fn impure (params) (returns Int) (body (let (mut x) 1) x)))"
+      GhostError.Effect 0)
+    (check
+      "(module X (export) (import) (contract bad (params) (returns u64)) (fn bad () (argc)) (spec-fn w (params) (returns u64) (bad)))"
+      GhostError.Effect 0)
+    (check
+      "(module X (export f) (import) (contract f (params) (returns u64)) (fn f () 7) (ghost-fn l (params) (ensures true) (unfold f)))"
+      GhostError.Opaque 0))
+
+  (fn guarded-calls () unit
+    (bounds (stack 65664) (heap 0) (steps 288230376151712768))
+
+    (check
+      "(module X (export) (import) (spec-fn no-proof (params (n u64)) (returns u64) (decreases n) (if (== n 0) 0 (no-proof (- n 1)))))"
+      GhostError.Measure 0)
+    (check
+      "(module X (export) (import) (spec-fn fake (params (n Int)) (returns Int) (requires (>= n 0)) (decreases n) (if (== n 0) (fake (- n 1)) 0)))"
+      GhostError.Decrease 0)
+    (check
+      "(module X (export) (import) (spec-fn fake (params (n Int)) (returns Int) (requires (>= n 0)) (decreases n) (if (> n 0) (fake (- n 0)) 0)))"
+      GhostError.Decrease 0)
+    (check
+      "(module X (export) (import) (spec-fn fake (params (xs (Seq Int))) (returns Int) (decreases (len xs)) (if (== (len xs) 0) 0 (fake (take xs 1)))))"
+      GhostError.Decrease 0)
+    (check
+      "(module X (export) (import) (spec-fn fake (params (xs (Seq Int))) (returns Int) (decreases (len xs)) (if (== (len xs) 0) 0 (fake (drop xs 2)))))"
+      GhostError.Decrease 0)
+    (check "(module X (export) (import) (ghost-enum Rose (Branch (Seq Rose))))"
+      GhostError.Ok 0)
+    (check
+      "(module X (export) (import) (const Size u64 4) (spec-fn size (params) (returns u64) Size))"
+      GhostError.Ok 1)
+    (check
+      "(module X (export) (import) (contract f (params) (returns u64)) (fn f () (let (mut i) (type u64 1)) (assert (> i 0)) i))"
+      GhostError.Ok 0))
+
+  (fn opacity () unit
+    (bounds (stack 65664) (heap 0) (steps 144115188075856896))
+
+    (check
+      "(module M (export public) (import) (contract public (params) (returns u64) (uses)) (fn public () 5) (contract a (params) (returns u64)) (fn a () (public)) (contract b (params) (returns u64) (ensures true)) (fn b () 42))"
+      GhostError.Ok 2)
+    (check
+      "(module X (export) (import) (contract cyc (params) (returns u64)) (fn cyc () (cyc)))"
+      GhostError.Ok 0)
+    (check
+      "(module M (export exported) (import) (spec-fn exported (params) (returns Int) 1))"
+      GhostError.Ok 0)
+    (check
+      "(module X (export) (import) (contract f (params) (returns u64)) (fn f () (for i 0 1 (assert true)) 1))"
+      GhostError.Ok 0))
+
+  (fn main () u64
+    (bounds (stack 66000) (heap 0) (steps 9223372036854775808))
+
+    (workspace)
+    (ghost-values)
+    (steps-and-binders)
+    (wrong-types)
+    (purity-and-isolation)
+    (bad-tactics-and-recursion)
+    (paired-controls)
+    (proof-context)
+    (isolation)
+    (guarded-calls)
+    (opacity)
+    (return 0)))
