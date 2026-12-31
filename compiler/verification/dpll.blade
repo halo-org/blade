@@ -1,0 +1,777 @@
+(module Dpll
+  (pure)
+  (export DpllState DpllVar DpllClause Result NoID dpll-empty dpll-init dpll-size
+    dpll-trail dpll-level dpll-depth dpll-common dpll-model dpll-push dpll-pop
+    dpll-assume dpll-solve dpll-start dpll-consistent dpll-lemma dpll-steps dpll-lits
+    dpll-refs dpll-proof)
+  (import)
+
+  (const NoID u32 0xffffffff)
+
+  (enum Result u32
+    (Idle 0)
+    (CheckTheory 1)
+    (Sat 2)
+    (Unsat 3)
+    (FuelExceeded 4))
+
+  (struct DpllVar (open-record)
+    (assigned u32)
+    (level u32)
+    (reason u32)
+    (positive u32)
+    (negative u32)
+    (trail u32)
+    (stamp u32)
+    (learnt u32)
+    (hint u32))
+
+  (struct DpllClause (open-record)
+    (rule u32)
+    (start u32)
+    (width u32)
+    (refs u32)
+    (data u32)
+    (first u32)
+    (second u32)
+    (next-first u32)
+    (next-second u32))
+
+  (struct DpllState
+    (vars (mut-slice DpllVar))
+    (clauses (mut-slice DpllClause))
+    (words (mut-slice u32))
+    (inputs u32)
+    (count u32)
+    (used u32)
+    (literals u32)
+    (status Result)
+    (depth u32)
+    (size u32)
+    (head u32)
+    (common u32)
+    (conflict u32)
+    (decisions u32)
+    (propagations u32)
+    (learned u32)
+    (pending u32)
+    (width u32)
+    (jump u32))
+
+  (fn dpll-empty () DpllState
+    (bounds (stack 136) (heap 0) (steps 6))
+    (spec
+      (ensures (== result.inputs 0) (== result.count 0) (== result.size 0)))
+
+    (let (mut s) (type DpllState))
+    (return s))
+
+  (fn dpll-init
+    ((s (mut-ref DpllState))
+      (vars (mut-slice DpllVar))
+      (clauses (mut-slice DpllClause))
+      (words (mut-slice u32))) bool
+    (uses (write s vars clauses words))
+    (bounds (stack 40) (heap 0) (steps 54))
+    (spec
+      (ensures
+        (== result
+          (and
+            (<= (len vars) 2048)
+            (<= (len clauses) 8192)
+            (<= (len words) 0x7fffffff)))
+        (implies result (== s.inputs 0))))
+
+    (when (or (> (len vars) 2048) (> (len clauses) 8192) (> (len words) 0x7fffffff))
+      (return false))
+    (set! s.vars vars)
+    (set! s.clauses clauses)
+    (set! s.words words)
+    (set! s.inputs 0)
+    (set! s.count 0)
+    (set! s.used 0)
+    (set! s.literals 0)
+    (set! s.size 0)
+    (set! s.depth 0)
+    (set! s.common 0)
+    (set! s.status Result.Idle)
+    (return true))
+
+  (fn dpll-depth ((s (ref DpllState))) u32
+    (uses (read s))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (== result s.depth)))
+
+    (return s.depth))
+
+  (fn dpll-size ((s (ref DpllState))) u32
+    (uses (read s))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (== result s.size)))
+
+    (return s.size))
+
+  (fn dpll-common ((s (ref DpllState))) u32
+    (uses (read s))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (== result s.common)))
+
+    (return s.common))
+
+  (fn dpll-trail ((s (ref DpllState)) (i u32)) u32
+    (uses (read s))
+    (bounds (stack 24) (heap 0) (steps 14))
+    (spec
+      (ensures
+        (implies (>= i s.size) (== result NoID))
+        (implies (< i s.size) (== result (at s.vars i trail)))))
+
+    (when (>= i s.size) (return NoID))
+    (return (at s.vars i trail)))
+
+  (fn dpll-model ((s (ref DpllState)) (v u32)) u32
+    (uses (read s))
+    (bounds (stack 24) (heap 0) (steps 19))
+    (spec
+      (ensures
+        (implies
+          (!= result NoID)
+          (and (< v (len s.vars)) (== result (at s.vars v assigned))))))
+
+    (when (or (>= v (len s.vars)) (== s.status Result.Idle)) (return NoID))
+    (return (at s.vars v assigned)))
+
+  (fn dpll-level ((s (ref DpllState)) (v u32)) u32
+    (uses (read s))
+    (bounds (stack 56) (heap 0) (steps 35))
+    (spec
+      (ensures
+        (implies (== (dpll-model s v) NoID) (== result NoID))
+        (implies (!= result NoID) (== result (at s.vars v level)))))
+
+    (when (== (dpll-model s v) NoID) (return NoID))
+    (return (at s.vars v level)))
+
+  (fn dpll-push ((s (ref DpllState))) u32
+    (uses (read s))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (== result s.inputs)))
+
+    (return s.inputs))
+
+  (fn dpll-pop ((s (mut-ref DpllState)) (mark u32)) bool
+    (uses (write s))
+    (bounds (stack 40) (heap 0) (steps 45))
+    (spec
+      (ensures
+        (== result (<= mark (old s.inputs)))
+        (implies result (and (== s.inputs mark) (== s.count mark) (== s.size 0)))))
+
+    (when (> mark s.inputs) (return false))
+    (when (< mark s.count) (set! s.used (at s.clauses mark start)))
+    (set! s.literals (- s.used mark))
+    (set! s.count mark)
+    (set! s.inputs mark)
+    (set! s.size 0)
+    (set! s.depth 0)
+    (set! s.common 0)
+    (set! s.status Result.Idle)
+    (return true))
+
+  (fn reserve ((s (ref DpllState)) (width u32) (extra u32)) bool
+    (uses (read s))
+    (bounds (stack 24) (heap 0) (steps 16))
+
+    (return
+      (and
+        (< s.count (len s.clauses))
+        (<= (+ (u64 s.used) width extra) (len s.words)))))
+
+  (fn valid-literals ((s (mut-ref DpllState)) (xs (slice u32))) bool
+    (uses (write s) (read xs))
+    (bounds (stack 80) (heap 0) (steps 14616))
+
+    (let n (len xs))
+    (when (> n 256) (return false))
+    (for i 0 n
+      (let v (>> (at xs i) 1))
+      (when (>= v (len s.vars)) (return false))
+      (set! (at s.vars v stamp) 0))
+
+    (for i 0 n
+      (let v (>> (at xs i) 1))
+      (when (!= (at s.vars v stamp) 0) (return false))
+      (set! (at s.vars v stamp) NoID))
+
+    (return true))
+
+  (fn append ((s (mut-ref DpllState)) (rule u32) (width u32) (refs u32) (data u32)) unit
+    (uses (write s))
+    (bounds (stack 72) (heap 0) (steps 35))
+
+    (set! (at s.clauses s.count) (DpllClause rule s.used width refs data 0 1 NoID NoID))
+    (set! s.literals (+ s.literals width))
+    (set! s.used (+ s.used width refs data))
+    (set! s.count (+ s.count 1))
+    (return unit))
+
+  (fn dpll-assume ((s (mut-ref DpllState)) (xs (slice u32))) bool
+    (uses (write s) (read xs))
+    (bounds (stack 168) (heap 0) (steps 18105))
+    (spec
+      (ensures
+        (implies result (== s.inputs (+ (old s.inputs) 1)))
+        (implies result (<= (len xs) 256))))
+
+    (when (not (valid-literals s xs)) (return false))
+    (let width (u32 (len xs)))
+    (let mark s.inputs)
+    (when (not (dpll-pop s mark)) (return false))
+    (when (not (reserve s width 1)) (return false))
+    (let n (len xs))
+    (assert (<= n 256))
+    (for i 0 n
+      (set! (at s.words (+ i s.used)) (at xs i)))
+
+    (set! (at s.words (+ s.used width)) mark)
+    (append s 1 width 0 1)
+    (set! s.inputs s.count)
+    (return true))
+
+  (fn assign ((s (mut-ref DpllState)) (lit u32) (reason u32)) unit
+    (uses (write s))
+    (bounds (stack 56) (heap 0) (steps 85))
+
+    (let v (>> lit 1))
+    (let assigned (at s.vars v assigned))
+    (when (== assigned lit) (return unit))
+    (when (!= assigned NoID)
+      (set! s.conflict reason)
+      (return unit))
+    (when (!= reason NoID)
+      (when (== s.propagations 0)
+        (set! s.status Result.FuelExceeded)
+        (return unit))
+      (set! s.propagations (- s.propagations 1)))
+    (set! (at s.vars v assigned) lit)
+    (set! (at s.vars v reason) reason)
+    (set! (at s.vars v level) s.depth)
+    (set! (at s.vars s.size trail) lit)
+    (set! s.size (+ s.size 1))
+    (return unit))
+
+  (fn backjump ((s (mut-ref DpllState)) (depth u32)) unit
+    (uses (write s))
+    (bounds (stack 64) (heap 0) (steps 112659))
+
+    (set! s.depth depth)
+    (let n (u64 s.size))
+    (assert (<= n 2048))
+    (for i 0 n
+      (let v (>> (at s.vars (- s.size 1) trail) 1))
+      (when (<= (at s.vars v level) depth) (return unit))
+      (set! (at s.vars v assigned) NoID)
+      (set! s.size (- s.size 1))
+      (when (> s.head s.size) (set! s.head s.size))
+      (when (> s.common s.size) (set! s.common s.size)))
+
+    (return unit))
+
+  (fn watch-list ((s (ref DpllState)) (lit u32)) u32
+    (uses (read s))
+    (bounds (stack 32) (heap 0) (steps 25))
+
+    (let v (>> lit 1))
+    (when (== (& lit 1) 0) (return (at s.vars v positive)))
+    (return (at s.vars v negative)))
+
+  (fn link ((s (mut-ref DpllState)) (lit u32) (prev u32) (next u32)) unit
+    (uses (write s))
+    (bounds (stack 40) (heap 0) (steps 64))
+
+    (when (== prev NoID)
+      (let v (>> lit 1))
+      (if (== (& lit 1) 0)
+        (body
+          (set! (at s.vars v positive) next))
+        (body
+          (set! (at s.vars v negative) next)))
+      (return unit))
+    (let c (>> prev 1))
+    (if (== (& prev 1) 0)
+      (body
+        (set! (at s.clauses c next-first) next))
+      (body
+        (set! (at s.clauses c next-second) next)))
+    (return unit))
+
+  (fn watch ((s (mut-ref DpllState)) (node u32) (pos u32)) unit
+    (uses (write s))
+    (bounds (stack 112) (heap 0) (steps 211))
+
+    (let c (>> node 1))
+    (let lit (at s.words (+ (at s.clauses c start) pos)))
+    (let prev (watch-list s lit))
+    (if (== (& node 1) 0)
+      (body
+        (set! (at s.clauses c first) pos))
+      (body
+        (set! (at s.clauses c second) pos)))
+    (link s lit node prev)
+    (link s lit NoID node)
+    (return unit))
+
+  (fn attach ((s (mut-ref DpllState)) (id u32) (a u32) (b u32)) unit
+    (uses (write s))
+    (bounds (stack 168) (heap 0) (steps 564))
+
+    (let width (at s.clauses id width))
+    (when (== width 0)
+      (set! s.conflict id)
+      (return unit))
+    (when (== width 1)
+      (let lit (at s.words (at s.clauses id start)))
+      (assign s lit id)
+      (return unit))
+    (watch s (<< id 1) a)
+    (watch s (+ (<< id 1) 1) b)
+    (return unit))
+
+  (fn replacement ((s (ref DpllState)) (id u32)) u32
+    (uses (read s))
+    (bounds (stack 96) (heap 0) (steps 9513))
+
+    (let start (at s.clauses id start))
+    (let a (at s.clauses id first))
+    (let b (at s.clauses id second))
+    (let n (u64 (at s.clauses id width)))
+    (assert (<= n 256))
+    (for i 0 n
+      (when (and (!= i a) (!= i b))
+        (let lit (at s.words (+ i start)))
+        (when (!= (at s.vars (>> lit 1) assigned) (^ lit 1)) (return (u32 i)))))
+
+    (return NoID))
+
+  (fn propagate ((s (mut-ref DpllState))) unit
+    (uses (write s))
+    (bounds (stack 248) (heap 0) (steps 81961029))
+
+    (let lit (^ (at s.vars s.head trail) 1))
+    (set! s.head (+ s.head 1))
+    (let (mut prev) (type u32 NoID))
+    (let (mut node) (type u32 (watch-list s lit)))
+    (let count (u64 s.count))
+    (assert (<= count 8192))
+    (for i 0 count
+      (when (== node NoID) (return unit))
+      (let id (>> node 1))
+      (let first (== (& node 1) 0))
+      (let (mut next) (type u32 (at s.clauses id next-second)))
+      (let (mut pos) (type u32 (at s.clauses id first)))
+      (when first
+        (set! next (at s.clauses id next-first))
+        (set! pos (at s.clauses id second)))
+      (let other (at s.words (+ (at s.clauses id start) pos)))
+      (let (mut move) (type u32 NoID))
+      (when (!= (at s.vars (>> other 1) assigned) other)
+        (set! move (replacement s id))
+        (when (== move NoID)
+          (assign s other id)
+          (when (or (!= s.conflict NoID) (== s.status Result.FuelExceeded))
+            (return unit))))
+      (if (== move NoID)
+        (body
+          (set! prev node))
+        (body
+          (link s lit prev next)
+          (watch s node move)))
+      (set! node next))
+
+    (assert (== node NoID))
+    (return unit))
+
+  (fn resolve-reason ((s (mut-ref DpllState)) (id u32)) unit
+    (uses (write s))
+    (bounds (stack 104) (heap 0) (steps 22816))
+
+    (let start (at s.clauses id start))
+    (let n (u64 (at s.clauses id width)))
+    (assert (<= n 256))
+    (let stamp (+ s.count 1))
+    (for i 0 n
+      (let lit (at s.words (+ i start)))
+      (let v (>> lit 1))
+      (when (!= (at s.vars v stamp) stamp)
+        (set! (at s.vars v stamp) stamp)
+        (let level (at s.vars v level))
+        (if (== level s.depth)
+          (body
+            (set! s.pending (+ s.pending 1)))
+          (body
+            (set! (at s.vars s.width learnt) lit)
+            (when (> level s.jump)
+              (set! s.jump level)
+              (set! (at s.vars s.width learnt) (at s.vars 1 learnt))
+              (set! (at s.vars 1 learnt) lit))
+            (set! s.width (+ s.width 1))))))
+
+    (return unit))
+
+  (fn learn ((s (mut-ref DpllState))) bool
+    (uses (write s))
+    (bounds (stack 376) (heap 0) (steps 47079300))
+
+    (when (== s.learned 0) (return false))
+    (set! s.learned (- s.learned 1))
+    (set! s.width (u32 (!= s.depth 0)))
+    (set! s.pending 0)
+    (set! s.jump 0)
+    (let conflict s.conflict)
+    (resolve-reason s conflict)
+    (let n (u64 s.size))
+    (assert (<= n 2048))
+    (let (mut hints) (type u32))
+    (for i 0 n
+      (let lit (at s.vars (- (- n 1) i) trail))
+      (let v (>> lit 1))
+      (when
+        (and (== (at s.vars v stamp) (+ s.count 1)) (== (at s.vars v level) s.depth))
+        (set! s.pending (- s.pending 1))
+        (if (and (== s.pending 0) (!= s.depth 0))
+          (body
+            (set! (at s.vars 0 learnt) (^ lit 1)))
+          (body
+            (let reason (at s.vars v reason))
+            (when (== reason NoID) (return false))
+            (set! (at s.vars hints hint) reason)
+            (set! hints (+ hints 1))
+            (resolve-reason s reason)))))
+
+    (when
+      (or
+        (!= s.pending 0)
+        (> s.width 256)
+        (>= hints 1024)
+        (not (reserve s s.width (+ hints 1))))
+      (return false))
+    (let width (u64 s.width))
+    (assert (<= width 256))
+    (for i 0 width
+      (set! (at s.words (+ i s.used)) (at s.vars i learnt)))
+
+    (let base (+ s.used s.width))
+    (let refs (u64 hints))
+    (assert (<= refs 1023))
+    (for i 0 refs
+      (set! (at s.words (+ i base)) (at s.vars (- (- refs i) 1) hint)))
+
+    (set! (at s.words (+ base hints)) s.conflict)
+    (let id s.count)
+    (let size s.width)
+    (append s 2 size (+ hints 1) 0)
+    (set! s.conflict NoID)
+    (when (== size 0)
+      (set! s.status Result.Unsat)
+      (return true))
+    (let jump s.jump)
+    (backjump s jump)
+    (attach s id 0 1)
+    (when (> size 1)
+      (let lit (at s.vars 0 learnt))
+      (assign s lit id))
+    (return true))
+
+  (fn decide ((s (mut-ref DpllState))) unit
+    (uses (write s))
+    (bounds (stack 144) (heap 0) (steps 223284))
+
+    (set! s.common s.size)
+    (let n (len s.vars))
+    (when (== n s.size)
+      (set! s.status Result.Sat)
+      (return unit))
+    (when (== s.decisions 0)
+      (set! s.status Result.FuelExceeded)
+      (return unit))
+    (set! s.decisions (- s.decisions 1))
+    (set! s.depth (+ s.depth 1))
+    (assert (<= n 2048))
+    (for i 0 n
+      (when (== (at s.vars i assigned) NoID)
+        (assign s (u32 (<< i 1)) NoID)
+        (return unit)))
+
+    (set! s.status Result.FuelExceeded)
+    (return unit))
+
+  (fn poll ((s (mut-ref DpllState)) (theory bool)) Result
+    (uses (write s))
+    (bounds (stack 440) (heap 0) (steps 8471422959627))
+
+    (for turn 0 65536
+      (when (!= s.status Result.CheckTheory) (return s.status))
+      (if (!= s.conflict NoID)
+        (body
+          (when (not (learn s)) (set! s.status Result.FuelExceeded)))
+        (body
+          (if (< s.head s.size)
+            (body
+              (propagate s))
+            (body
+              (when theory (return Result.CheckTheory))
+              (decide s))))))
+
+    (set! s.status Result.FuelExceeded)
+    (return s.status))
+
+  (fn begin ((s (mut-ref DpllState)) (decisions u32) (propagations u32) (learned u32))
+    unit
+    (uses (write s))
+    (bounds (stack 280) (heap 0) (steps 4876388))
+
+    (let mark s.inputs)
+    (let _ (dpll-pop s mark))
+    (set! s.conflict NoID)
+    (set! s.head 0)
+    (set! s.status Result.CheckTheory)
+    (set! s.decisions decisions)
+    (set! s.propagations propagations)
+    (set! s.learned learned)
+    (let n (len s.vars))
+    (assert (<= n 2048))
+    (for i 0 n
+      (set! (at s.vars i assigned) NoID)
+      (set! (at s.vars i stamp) 0)
+      (set! (at s.vars i positive) NoID)
+      (set! (at s.vars i negative) NoID))
+
+    (let count (u64 s.inputs))
+    (assert (<= count 8192))
+    (for i 0 count
+      (attach s (u32 i) 0 1)
+      (when (or (!= s.conflict NoID) (== s.status Result.FuelExceeded)) (return unit)))
+
+    (return unit))
+
+  (fn dpll-solve
+    ((s (mut-ref DpllState)) (decisions u32) (propagations u32) (learned u32)) Result
+    (uses (write s))
+    (bounds (stack 488) (heap 0) (steps 8471427836026))
+    (spec
+      (ensures
+        (== result s.status)
+        (implies (== result Result.Sat) (== s.size (len s.vars)))
+        (implies (== result Result.Unsat) (> s.count s.inputs))))
+
+    (begin s decisions propagations learned)
+    (return (poll s false)))
+
+  (fn dpll-start
+    ((s (mut-ref DpllState)) (decisions u32) (propagations u32) (learned u32)) Result
+    (uses (write s))
+    (bounds (stack 488) (heap 0) (steps 8471427836026))
+    (spec
+      (ensures
+        (== result s.status)
+        (implies (== result Result.Sat) (== s.size (len s.vars)))
+        (implies (== result Result.Unsat) (> s.count s.inputs))))
+
+    (begin s decisions propagations learned)
+    (return (poll s true)))
+
+  (fn dpll-consistent ((s (mut-ref DpllState))) Result
+    (uses (write s))
+    (bounds (stack 488) (heap 0) (steps 8471423182926))
+    (spec
+      (ensures
+        (== result s.status)
+        (implies (== result Result.Sat) (== s.size (len s.vars)))
+        (implies (== result Result.Unsat) (> s.count s.inputs))))
+
+    (when (!= s.status Result.CheckTheory) (return s.status))
+    (decide s)
+    (return (poll s true)))
+
+  (fn explanation
+    ((s (mut-ref DpllState))
+      (xs (slice u32))
+      (rule u32)
+      (refs (slice u32))
+      (data (slice u32))) bool
+    (uses (write s) (read xs refs data))
+    (bounds (stack 376) (heap 0) (steps 212186))
+
+    (let width (len xs))
+    (let n (len refs))
+    (let m (len data))
+    (when
+      (or
+        (== s.learned 0)
+        (not
+          (or
+            (== rule 3)
+            (== rule 4)
+            (and (>= rule 10) (<= rule 16))
+            (== rule 20)
+            (== rule 21)
+            (and (>= rule 32) (<= rule 56))))
+        (> n 1024)
+        (> m 2048)
+        (> width 256))
+      (return false))
+    (when (not (reserve s (u32 width) (u32 (+ n m)))) (return false))
+    (when (not (valid-literals s xs)) (return false))
+    (let (mut free) (type u32 NoID))
+    (let (mut high) (type u32 NoID))
+    (let (mut low) (type u32 NoID))
+    (let (mut depth) (type u32))
+    (let (mut second) (type u32))
+    (assert (<= width 256))
+    (assert (<= n 1024))
+    (assert (<= m 2048))
+    (for i 0 width
+      (let lit (at xs i))
+      (let v (>> lit 1))
+      (let assigned (at s.vars v assigned))
+      (when (== assigned lit) (return false))
+      (if (== assigned NoID)
+        (body
+          (when (!= free NoID) (return false))
+          (set! free (u32 i)))
+        (body
+          (let level (at s.vars v level))
+          (if (>= level depth)
+            (body
+              (set! low high)
+              (set! second depth)
+              (set! high (u32 i))
+              (set! depth level))
+            (body
+              (when (>= level second)
+                (set! second level)
+                (set! low (u32 i)))))))
+      (set! (at s.words (+ i s.used)) lit))
+
+    (for i 0 n
+      (let ref-id (at refs i))
+      (when (>= ref-id s.count) (return false))
+      (set! (at s.words (+ i s.used width)) ref-id))
+
+    (for i 0 m
+      (set! (at s.words (+ i s.used width n)) (at data i)))
+
+    (let id s.count)
+    (append s rule (u32 width) (u32 n) (u32 m))
+    (set! s.learned (- s.learned 1))
+    (set! s.common s.size)
+    (backjump s depth)
+    (if (== free NoID)
+      (body
+        (attach s id high low)
+        (set! s.conflict id))
+      (body
+        (attach s id free high)
+        (when (> width 1) (assign s (at xs free) id))))
+    (return true))
+
+  (fn dpll-lemma
+    ((s (mut-ref DpllState))
+      (xs (slice u32))
+      (rule u32)
+      (refs (slice u32))
+      (data (slice u32))) Result
+    (uses (write s) (read xs refs data))
+    (bounds (stack 504) (heap 0) (steps 8471423171839))
+    (spec
+      (ensures
+        (== result s.status)
+        (implies (== result Result.Sat) (== s.size (len s.vars)))
+        (implies (== result Result.Unsat) (> s.count s.inputs))))
+
+    (when (!= s.status Result.CheckTheory) (return s.status))
+    (when (not (explanation s xs rule refs data))
+      (set! s.status Result.FuelExceeded)
+      (return Result.FuelExceeded))
+    (return (poll s true)))
+
+  (fn dpll-steps ((s (ref DpllState))) u32
+    (uses (read s))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (== result s.count)))
+
+    (return s.count))
+
+  (fn dpll-lits ((s (ref DpllState))) u32
+    (uses (read s))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (== result s.literals)))
+
+    (return s.literals))
+
+  (fn dpll-refs ((s (ref DpllState))) u32
+    (uses (read s))
+    (bounds (stack 48) (heap 0) (steps 9))
+    (spec
+      (ensures (== result (- s.used (dpll-lits s)))))
+
+    (return (- s.used (dpll-lits s))))
+
+  (fn dpll-proof
+    ((s (ref DpllState))
+      (records (mut-slice u32))
+      (lits (mut-slice u32))
+      (refs (mut-slice u32))) bool
+    (uses (read s) (write records lits refs))
+    (bounds (stack 176) (heap 0) (steps 460210242))
+    (spec
+      (ensures
+        (implies result (<= (* s.count 6) (len records)))
+        (implies result (<= (dpll-lits s) (len lits)))
+        (implies result (<= (dpll-refs s) (len refs)))))
+
+    (when (or (== s.status Result.FuelExceeded) (== s.status Result.Idle))
+      (return false))
+    (let n (u64 s.count))
+    (let size (dpll-lits s))
+    (when
+      (or
+        (> n 8192)
+        (> (* n 6) (len records))
+        (> size (len lits))
+        (> (- s.used size) (len refs)))
+      (return false))
+    (assert (<= n 8192))
+    (let (mut x) (type u32))
+    (let (mut y) (type u32))
+    (for i 0 n
+      (let offset (* i 6))
+      (let start (at s.clauses i start))
+      (let width (u64 (at s.clauses i width)))
+      (let count (at s.clauses i refs))
+      (let data (at s.clauses i data))
+      (let extra (u64 (+ count data)))
+      (set! (at records offset) (at s.clauses i rule))
+      (set! (at records (+ offset 1)) x)
+      (set! (at records (+ offset 2)) (u32 width))
+      (set! (at records (+ offset 3)) y)
+      (set! (at records (+ offset 4)) count)
+      (set! (at records (+ offset 5)) data)
+      (assert (<= width 256))
+      (assert (<= extra 3072))
+      (for j 0 width
+        (set! (at lits (+ j x)) (at s.words (+ j start))))
+
+      (for j 0 extra
+        (set! (at refs (+ j y)) (at s.words (+ j start width))))
+
+      (set! x (+ x (u32 width)))
+      (set! y (+ y (u32 extra))))
+
+    (return true)))
