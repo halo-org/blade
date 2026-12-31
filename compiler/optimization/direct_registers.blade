@@ -130,7 +130,7 @@
     (when c.extensions (set! limit 7))
     (when (and c.effects (zero-word c.tags) ordinary) (set! limit 4))
     (let (mut forwarding)
-      (and (> n 0) (<= n (- limit 4)) (not (aggregate-value c.result-type))))
+      (and (nonzero-word n) (<= n (- limit 4)) (not (aggregate-value c.result-type))))
     (let (mut shared) false)
     (let (mut min-uses) 2)
     (let (mut counted) false)
@@ -200,7 +200,7 @@
               (kind-is c (second-index i) Tok.Name)
               (byte-source c (second-index i)) ordinary)
             (set! byte-load true)
-            (set! score (+ score 2)))
+            (set! score (second-index score)))
           (when (and leaf (kind-is c (- i 2) Tok.For) (== score 0x10000000))
             (set! score (next-index score)))
           (when (== before Tok.Ref) (set! score (| score 0x20000000)))
@@ -271,7 +271,7 @@
             (== before Tok.For)
             (kind-is c (next-index i) Tok.Integer)
             (either (kind c (second-index i)) Tok.Len Tok.Name) ordinary)
-          (set! score (+ score 3)))
+          (set! score (third-index score)))
         (when
           (and
             (> score max-score)
@@ -342,7 +342,7 @@
 
   (fn referenced ((c (ref Driver)) (lo u64) (hi u64)) u64
     (uses (read c))
-    (bounds (stack 320) (steps 2147483648))
+    (bounds (stack 312) (steps 2147483648))
     (spec
       (ensures
         (implies (!= result 0) (< (old lo) (old hi)))
@@ -351,27 +351,25 @@
 
     (when (>= lo hi) (return 0))
     (let (mut result) 0)
-    (let (mut i) lo)
-    (while (< i hi)
-      (invariant (<= i hi))
-      (decreases (- hi i))
-      (when (kind-is c i Tok.Name) (set! result (| result (volatile-bit c i))))
-      (set! i (next-register-node c i)))
+    (while (< lo hi)
+      (invariant (<= lo hi))
+      (decreases (- hi lo))
+      (when (kind-is c lo Tok.Name) (set! result (| result (volatile-bit c lo))))
+      (set! lo (next-register-node c lo)))
 
     result)
 
   (fn overwritten ((c (ref Driver)) (lo u64) (hi u64)) u64
     (uses (read c))
-    (bounds (stack 432) (steps 8589934592))
+    (bounds (stack 416) (steps 8589934592))
 
     (let (mut dead) 0)
     (let (mut seen) 0)
-    (let (mut i) lo)
-    (while (< i hi)
-      (decreases (- hi i))
-      (let end (next c i))
-      (when (and (kind-is c i Tok.Set) (kind-is c (next-index i) Tok.Name))
-        (let slot (find-slot c (next-index i)))
+    (while (< lo hi)
+      (decreases (- hi lo))
+      (let end (next c lo))
+      (when (and (kind-is c lo Tok.Set) (kind-is c (next-index lo) Tok.Name))
+        (let slot (find-slot c (next-index lo)))
         (when (nonzero-word slot)
           (let target (ref (at c.locals (previous-index slot))))
           (let r (>> target.pos 32))
@@ -380,10 +378,10 @@
             (when
               (and
                 (zero-word (& seen bit))
-                (zero-word (& (referenced c (second-index i) end) bit)))
+                (zero-word (& (referenced c (second-index lo) end) bit)))
               (set! dead (| dead bit))))))
-      (set! seen (| seen (referenced c i end)))
-      (set! i end))
+      (set! seen (| seen (referenced c lo end)))
+      (set! lo end))
 
     dead)
 
@@ -410,7 +408,7 @@
 
   (fn call-spills ((c (ref Driver)) (id u64)) u64
     (uses (read c))
-    (bounds (stack 576) (steps 34359738368))
+    (bounds (stack 560) (steps 34359738368))
     (spec
       (ensures (== result (& c.spills result))))
 
@@ -427,6 +425,7 @@
       (set! param (next c param)))
 
     (let (mut live) 0)
+    (let shared (nonzero-word (score-of c (second-index d))))
     (while (< scope id)
       (decreases (- id scope))
       (let (mut stmt) (next-index scope))
@@ -439,10 +438,7 @@
       (let end (next c stmt))
       (let k (kind c stmt))
       (set! live (| live (referenced c end (next c scope))))
-      (when
-        (and
-          (nonzero-word (score-of c (second-index d)))
-          (or (!= id stmt) (== k Tok.Call)))
+      (when (and shared (or (!= id stmt) (== k Tok.Call)))
         (set! live (& live (^ 0xffffffffffffffff (overwritten c end (next c scope))))))
       (when (either k Tok.For Tok.While)
         (when (== k Tok.For)
@@ -450,18 +446,16 @@
           (set! live (| live iter))
           (set! defined (| defined iter)))
         (set! live (| live (& defined (referenced c stmt end)))))
-      (when (and (zero-word (score-of c (second-index d))) (== (& live all) all))
-        (return all))
+      (when (and (not shared) (== (& live all) all)) (return all))
       (when (or (== stmt id) (and (== k Tok.Let) (== (second-index stmt) id)))
         (return (& live all)))
-      (let (mut child) (next-index stmt))
-      (while (and (< child end) (<= (next c child) id))
-        (decreases (- end child))
-        (set! child (next c child)))
+      (set! scope (next-index stmt))
+      (while (and (< scope end) (<= (next c scope) id))
+        (decreases (- end scope))
+        (set! scope (next c scope)))
 
-      (when (or (>= child end) (!= (kind c child) Tok.Body))
-        (return (& all (| live (referenced c stmt end)))))
-      (set! scope child))
+      (when (or (>= scope end) (not (kind-is c scope Tok.Body)))
+        (return (& all (| live (referenced c stmt end))))))
 
     all)
 
@@ -573,7 +567,7 @@
 
   (fn inherit-home ((c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 680) (steps 70368744177664))
+    (bounds (stack 664) (steps 70368744177664))
     (spec
       (ensures
         (<= result 11)
