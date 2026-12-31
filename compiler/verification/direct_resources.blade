@@ -1236,6 +1236,90 @@
         (contract-access c cursor)
         (set! cursor (next c cursor)))))
 
+  (const ContractRole u32 0x03000000)
+
+  (const PrivateContract u32 0x01000000)
+
+  (const ExportContract u32 0x02000000)
+
+  (const InferredCt u32 0x00800000)
+
+  (fn canonical-functions ((c (ref Driver)) (count u64)) bool
+    (uses (write c))
+    (bounds (stack 96) (steps 1048576))
+
+    (let (mut active) false)
+    (assert (<= count 4096))
+    (for i 0 count
+      (let node (ref (at c.nodes (at c.decl i))))
+      (when (== node.kind Tok.Fn)
+        (let role (& node.flat ContractRole))
+        (when (in-pair role PrivateContract ExportContract)
+          (set! node.flat (& node.flat (^ InferredCt 0xffffffff)))
+          (set! active true))))
+
+    active)
+
+  (fn ct-callee ((c (ref Driver)) (site u64)) u64
+    (uses linux (write c))
+    (bounds (stack 1256) (steps 8796093022208))
+
+    (when (nonzero-word (primitive (word c site))) (return 0))
+    (let target (find-decl c site))
+    (when (or (zero-word target) (!= (kind c target) Tok.Fn)) (return 0))
+    (let flags (at c.nodes target flat))
+    (let role (& flags ContractRole))
+    (when (not (in-pair role PrivateContract ExportContract)) (return 0))
+    (when (or (== (& flags InferredCt) InferredCt) (== (machine-policy c target) 8))
+      (return 0))
+    (when (or (== role ExportContract) (published c target))
+      (die-msg c site 8 "constant-time call to export without (ct)"
+        "an exported function requires an explicit guarantee"
+        "add (ct) to the callee contract or remove the constant-time call"))
+    (when (kind-is c (next c (after-second c target)) Tok.Meta)
+      (die-msg c site 8 "cannot infer constant-time policy"
+        "this function already has a machine policy"
+        "call a private helper without conflicting attributes"))
+    (set! (at c.nodes target flat) (| flags InferredCt))
+    (set! c.inferred true)
+    (return target))
+
+  (fn infer-ct ((c (ref Driver)) (count u64)) unit
+    (uses linux (write c))
+    (bounds (stack 17784) (steps 144115188075855872))
+
+    (when (not (canonical-functions c count)) (return unit))
+    (let (mut queue) (type (array u32 4096)))
+    (let (mut used) (type u64 0))
+    (assert (<= count 4096))
+    (for i 0 count
+      (invariant (<= used i))
+      (let d (at c.decl i))
+      (when (and (kind-is c d Tok.Fn) (== (machine-policy c d) 8))
+        (when (nonzero-word (& (at c.nodes d flat) ContractRole))
+          (set! c.inferred true))
+        (set! (at queue used) d)
+        (set! used (next-index used))))
+
+    (for head 0 count
+      (when (>= head used) (return unit))
+      (let d (at queue head))
+      (let stop (u64 (next c d)))
+      (let (mut skip) (type u64 0))
+      (assert (<= stop 1048576))
+      (let start (last-child c d))
+      (for i start stop
+        (when (>= i skip)
+          (let k (kind c i))
+          (when (in-triple k Tok.Invariant Tok.Decreases Tok.Proof)
+            (set! skip (next c i)))
+          (when (in-pair k Tok.Call Tok.Head)
+            (let callee (ct-callee c i))
+            (when (nonzero-word callee)
+              (when (>= used count) (die c i 8))
+              (set! (at queue used) callee)
+              (set! used (next-index used))))))))
+
   (fn check-types ((c (ref Driver))) unit
     (uses linux (write c))
     (bounds (stack 51496) (steps 288230376151711744))
@@ -1245,6 +1329,7 @@
     (let declarations (u64 c.globals))
     (assert (<= declarations 4096))
     (when (zero-word declarations) (return unit))
+    (infer-ct c declarations)
     (for j 0 declarations
       (invariant (<= j declarations))
       (let d (at c.decl j))
