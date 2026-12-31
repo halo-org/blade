@@ -1,0 +1,148 @@
+(module WebhookRelay
+  (export hub-scenario hub-input Batch)
+  (import Webhook HttpIo HttpExchange Net RateLimit Metrics Tasks)
+
+  (struct Batch (open-record)
+    (data (array u8 76)))
+
+  (const demo
+    (slice u8)
+    "100000000-03ca-7000-8000-000000000001\n200000000-03e8-7000-8000-000000000001\n")
+
+  (fn matches ((a (slice u8)) (b (slice u8))) bool
+    (uses (read a b))
+    (bounds (stack 40) (heap 0) (steps 1544))
+
+    (let n (len a))
+    (when (or (!= n (len b)) (> n 76)) (return false))
+    (for i 0 76
+      (when (and (< i n) (!= (at a i) (at b i))) (return false)))
+
+    (return true))
+
+  (fn hub-input ((batch (ref Batch))) u64
+    (uses linux (write batch))
+    (bounds (stack 96) (heap 0) (steps 2444))
+    (spec
+      (ensures (<= result 76) (implies (!= result 0) (== result 76))))
+
+    (when (== (argc) 1)
+      (for i 0 76
+        (set! (at batch.data i) (at demo i)))
+
+      (return 76))
+    (when (or (!= (argc) 2) (not (matches (argv 1) "-"))) (return 0))
+    (when (!= (read 0 batch.data) 76) (return 0))
+    (when
+      (and
+        (== (at batch.data 0) 49)
+        (== (at batch.data 37) 10)
+        (== (at batch.data 38) 50)
+        (== (at batch.data 75) 10))
+      (return 76))
+    (return 0))
+
+  (fn respond ((server u64) (client u64) (code u64)) u64
+    (uses Network)
+    (bounds (stack 1440) (heap 0) (steps 1396823212759))
+
+    (let (mut response) (type HttpResponse (HttpResponse (u16 code) "Demo" "" "ok")))
+    (let (mut wire) (type (array u8 512)))
+    (let n (send-http-response server (ref response) wire))
+    (when (== n 0) (return 0))
+    (let (mut m) (type HttpMessage))
+    (when (!= (recv-http-response client wire false (ref m)) n) (return 0))
+    (return m.code))
+
+  (fn forward
+    ((client u64) (server u64) (payload (slice u8)) (path (slice u8)) (reply u64)) u64
+    (uses Network (read payload path))
+    (bounds (stack 2208) (heap 0) (steps 2793628003592))
+
+    (let (mut request)
+      (type HttpRequest (HttpRequest "POST" path "localhost" "" payload)))
+    (let (mut wire) (type (array u8 512)))
+    (let n (send-http-request client (ref request) wire))
+    (when (== n 0) (return 0))
+    (let (mut m) (type HttpMessage))
+    (when (!= (recv-http-request server wire (ref m)) n) (return 0))
+    (assert (matches m.method "POST"))
+    (assert (matches m.path path))
+    (assert (matches m.payload payload))
+    (return (respond server client reply)))
+
+  (struct Envelope
+    (route u64)
+    (bytes (array u8 36)))
+
+  (fn send-stored ((client u64) (server u64) (payload (ref Envelope)) (attempt u64)) u64
+    (uses Network (read payload))
+    (bounds (stack 2312) (heap 0) (steps 5587256007218))
+
+    (let route payload.route)
+    (when (== route 1)
+      (return
+        (forward client server payload.bytes "/warehouse"
+          (select (== attempt 0) 503 200))))
+    (assert (== route 2))
+    (return (forward client server payload.bytes "/pager" 503)))
+
+  (fn dispatch
+    ((client u64) (server u64) (envelope (ref Envelope)) (metrics (mut-ref Histogram)))
+    u64
+    (uses Network (read envelope) (write metrics))
+    (bounds (stack 2456) (heap 0) (steps 16761768024219))
+
+    (let (mut policy) (type RetryPolicy (rl-policy-init 10 40 3)))
+    (let (mut job) (type DeliveryState (rl-delivery-init)))
+    (let d (mut-ref job))
+    (let (mut now) (type u64 1000))
+    (for i 0 3
+      (let status (send-stored client server envelope i))
+      (let delay (+ 1 i))
+      (set! now (+ now delay))
+      (assert (hub-result d (ref policy) metrics now delay status))
+      (when (>= (rl-delivery-status d) rl-delivered) (return (rl-delivery-status d)))
+      (set! now (rl-delivery-next-ms d)))
+
+    (return (rl-delivery-status d)))
+
+  (fn hub-scenario ((listener u64) (port u16) (batch (ref Batch))) u64
+    (uses Network (read batch))
+    (bounds (stack 3280) (heap 0) (steps 33523536354721))
+    (spec
+      (ensures (== result 0)))
+
+    (let (mut work) (type (array u8 8)))
+    (let (mut queue) (type Channel (chan-init work)))
+    (for i 0 2
+      (assert (chan-try-send (mut-ref queue) (u8 i))))
+
+    (let upstream (Network.net-connect Loopback port))
+    (assert (>= upstream 0))
+    (let sink (Network.net-accept listener))
+    (assert (>= sink 0))
+    (let (mut metrics) (type Histogram (hist-init 1)))
+    (for i 0 2
+      (let row (chan-try-recv (mut-ref queue)))
+      (assert (< row 2))
+      (let base (* row 38))
+      (let (mut envelope) (type Envelope))
+      (set! envelope.route (- (u64 (at batch.data base)) 48))
+      (for j 0 36
+        (set! (at envelope.bytes j) (at batch.data (+ base (+ 1 j)))))
+
+      (let state (dispatch upstream sink (ref envelope) (mut-ref metrics)))
+      (assert (== state (select (== i 0) rl-delivered rl-dead-letter))))
+
+    (assert (== (chan-len (ref queue)) 0))
+    (let (mut p) (type Percentiles))
+    (assert (== (hist-percentiles (ref metrics) (mut-ref p)) 5))
+    (assert (percentiles-ordered (ref p)))
+    (assert (and (== p.p50 2) (== p.p95 3) (== p.p99 3)))
+    (assert (== (hist-sum-hi (ref metrics)) 0))
+    (assert (== (hist-sum-lo (ref metrics)) 9))
+    (assert (== (Network.net-close upstream) 0))
+    (assert (== (Network.net-close sink) 0))
+    (assert (== (Network.net-close listener) 0))
+    (return 0)))

@@ -1,0 +1,107 @@
+(module WebhookReplay
+  (export main)
+  (import WebhookRelay Webhook Net HttpIo HttpExchange RateLimit Metrics Tasks Timers)
+
+  (fn memory ((net (mut-ref MemNet)) (listener u64) (port u16) (batch (ref Batch))) u64
+    (uses (write net) (read batch))
+    (bounds (stack 3328) (heap 0) (steps 33523536354728))
+
+    (return
+      (handle (hub-scenario listener port batch)
+        (with Network (state net)
+          (op net-listen ((port u16) (backlog u32)) i64
+            (return (mem-net-listen net port backlog)))
+          (op net-accept ((listener u64)) i64
+            (return (mem-net-accept net listener)))
+          (op net-connect ((ip-be u32) (port u16)) i64
+            (return (mem-net-connect net ip-be port)))
+          (op net-send ((conn u64) (src (slice u8))) i64
+            (return (mem-net-send net conn src)))
+          (op net-recv ((conn u64) (dst (mut-slice u8))) i64
+            (return (mem-net-recv net conn dst)))
+          (op net-close ((handle u64)) i64
+            (return (mem-net-close net handle)))))))
+
+  (fn schedule ((chunk u64) (batch (ref Batch))) unit
+    (uses (read batch))
+    (bounds (stack 5776) (heap 0) (steps 33523536565720))
+
+    (let (mut listeners) (type (array MemListener 1)))
+    (let (mut pipes) (type (array MemPipe 2)))
+    (let (mut storage) (type (array u8 2048)))
+    (let (mut net) (type MemNet (mem-net-init listeners pipes storage)))
+    (mem-net-configure (mut-ref net) chunk 0)
+    (let listener (mem-net-listen (mut-ref net) 0 2))
+    (assert (>= (i64 listener) 0))
+    (let port (mem-net-port (ref net) listener))
+    (assert (!= port 0))
+    (assert (== (memory (mut-ref net) listener port batch) 0))
+    (assert (== (mem-net-connections (ref net)) 0))
+    (return unit))
+
+  (fn timeout-ms () u64
+    (bounds (stack 4888) (heap 0) (steps 272853460))
+
+    (let (mut scope) (type DetScope (scope-with-timeout (clock-init) 50)))
+    (let (mut slots) (type (array TaskSlot 1)))
+    (let (mut jobs) (type (array TaskDelay 1)))
+    (set! (at jobs 0) (TaskDelay 51 true 200))
+    (let result (scope-delays (mut-ref scope) slots jobs))
+    (assert (== result.status ScopeStatus.TimedOut))
+    (assert (== result.cancelled 1))
+    (return (scope-now (ref scope))))
+
+  (fn faults () unit
+    (bounds (stack 7720) (heap 0) (steps 10168311069054))
+
+    (let (mut listeners) (type (array MemListener 1)))
+    (let (mut pipes) (type (array MemPipe 1)))
+    (let (mut storage) (type (array u8 1024)))
+    (let (mut net) (type MemNet (mem-net-init listeners pipes storage)))
+    (let listener (mem-net-listen (mut-ref net) 80 1))
+    (let client (mem-net-connect (mut-ref net) Loopback 80))
+    (let server (mem-net-accept (mut-ref net) listener))
+    (let (mut policy) (type RetryPolicy (rl-policy-init 10 40 2)))
+    (let (mut job) (type DeliveryState (rl-delivery-init)))
+    (let (mut metrics) (type Histogram (hist-init 1)))
+    (let (mut buf) (type (array u8 512)))
+    (let (mut request) (type HttpJob))
+    (set! request.conn client)
+    (set! request.action HttpAction.ReadResponse)
+    (for i 0 2
+      (mem-net-configure (mut-ref net) 1 (select (== i 0) (u64 0) NetReset))
+      (assert (== (mem-http-run (mut-ref net) (mut-ref request) buf) 0))
+      (let reply request.message)
+      (assert (== reply.status (select (== i 0) HttpStatus.Blocked HttpStatus.Reset)))
+      (let delay (if (== reply.status HttpStatus.Blocked) (timeout-ms) (u64 1)))
+      (let now (select (== i 0) 50 61))
+      (assert
+        (hub-result (mut-ref job) (ref policy) (mut-ref metrics) now delay reply.code)))
+
+    (assert (== (rl-delivery-status (ref job)) rl-dead-letter))
+    (assert (== (hist-percentile (ref metrics) 95) 50))
+    (assert (== (mem-net-close (mut-ref net) server) 0))
+    (assert (== (mem-net-close (mut-ref net) client) 0))
+    (assert (== (mem-net-close (mut-ref net) listener) 0))
+    (return unit))
+
+  (fn run () u64
+    (uses linux)
+    (bounds (stack 7824) (heap 0) (steps 580068432688964))
+
+    (let (mut batch) (type Batch))
+    (when (!= (hub-input (ref batch)) 76) (return 1))
+    (faults)
+    (for i 0 17
+      (schedule (+ i 1) (ref batch)))
+
+    (return 0))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 7840) (heap 0) (steps 580068432688974))
+    (spec
+      (ensures (<= result 1)))
+
+    (when (!= (run) 0) (return 1))
+    (return 0)))
