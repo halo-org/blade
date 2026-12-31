@@ -1,7 +1,7 @@
 (module GhostCheck
   (pure)
   (export GhostFact GhostDiagnostic GhostError Visibility GhostSort ghost-check
-    ghost-message)
+    ghost-linked ghost-message)
   (import Lex Parse)
 
   (enum GhostError u32
@@ -69,7 +69,9 @@
     (Link 9)
     (Signature 10)
     (Declaration 11)
-    (Machine 12))
+    (Machine 12)
+    (Pattern 13)
+    (Member 14))
 
   (struct Env
     (src (slice u8))
@@ -78,7 +80,8 @@
     (error GhostDiagnostic)
     (root u32)
     (signature u32)
-    (strict bool))
+    (strict bool)
+    (linked bool))
 
   (fn ghost-message ((code GhostError)) (slice u8)
     (bounds (stack 24) (heap 0) (steps 101))
@@ -152,12 +155,14 @@
 
   (fn global ((s (ref Env)) (i u32)) u32
     (uses (read s))
-    (bounds (stack 32) (heap 0) (steps 34))
+    (bounds (stack 40) (heap 0) (steps 45))
 
     (when (>= i (len s.tree)) (return 0))
     (let symbol (at s.info i symbol))
     (when (or (== symbol 0) (>= symbol (len s.tree))) (return 0))
-    (return (at s.info symbol slot)))
+    (let d (at s.info symbol slot))
+    (when (>= d (len s.tree)) (return 0))
+    (return d))
 
   (fn word ((s (ref Env)) (i u32) (name (slice u8))) bool
     (uses (read s name))
@@ -251,7 +256,7 @@
 
   (fn qualify ((s (ref Env)) (i u32)) unit
     (uses (write s))
-    (bounds (stack 336) (heap 0) (steps 25480906))
+    (bounds (stack 352) (heap 0) (steps 25497621))
 
     (let n (u64 (at s.tree i size)))
     (assert (<= n 4096))
@@ -259,18 +264,54 @@
     (let (mut split) (type u32 0))
     (for j 1 n
       (invariant (<= j n))
-      (when (== (at s.src (+ j start)) 46) (set! split (u32 j))))
+      (when (and (== split 0) (== (at s.src (+ j start)) 46)) (set! split (u32 j))))
 
     (when (== split 0) (return unit))
     (let owner (symbol-for s start split))
     (let tail (symbol-for s (+ start split 1) (- (- (u32 n) split) 1)))
-    (when (and (!= owner 0) (!= tail 0))
-      (set! (at s.info i binding) owner)
-      (set! (at s.info i work) tail)))
+    (if (matches-word (window s.src start split) "result")
+      (body
+        (set! (at s.info i binding) i))
+      (body
+        (set! (at s.info i binding) owner)))
+    (set! (at s.info i work) tail))
+
+  (fn variant-start ((s (ref Env)) (d u32)) u32
+    (uses (read s))
+    (bounds (stack 56) (heap 0) (steps 55))
+
+    (when (== (node-kind s d) Tok.Enum) (return (+ d 3)))
+    (when (== (node-kind s d) Tok.GhostEnum) (return (+ d 2)))
+    (return 0))
+
+  (fn find-tag ((s (ref Env)) (owner u32) (symbol u32)) u32
+    (uses (read s))
+    (bounds (stack 120) (heap 0) (steps 6378))
+
+    (let (mut v) (type u32 (variant-start s owner)))
+    (let end (after s owner))
+    (when (or (== v 0) (== symbol 0)) (return 0))
+    (for j 0 128
+      (invariant (<= j 128))
+      (when (>= v end) (return 0))
+      (when (== (at s.info v symbol) symbol) (return v))
+      (set! v (after s v)))
+
+    (return 0))
+
+  (fn payload-start ((s (ref Env)) (d u32)) u32
+    (uses (read s))
+    (bounds (stack 104) (heap 0) (steps 122))
+
+    (let p (parent s d))
+    (let first (variant-start s p))
+    (when (or (== first 0) (< d first)) (return 0))
+    (when (== (node-kind s p) Tok.Enum) (return (+ d 2)))
+    (return (+ d 1)))
 
   (fn aliases ((s (ref Env))) unit
     (uses (write s))
-    (bounds (stack 120) (heap 0) (steps 155189118))
+    (bounds (stack 224) (heap 0) (steps 6942615093))
 
     (let n (len s.tree))
     (assert (<= n 1048576))
@@ -279,22 +320,23 @@
       (let i (u32 index))
       (let owner (resolved s i))
       (let tail (at s.info i work))
-      (when (and (== i (at s.info i symbol)) (!= owner 0) (!= tail 0))
+      (when (and (== i (at s.info i symbol)) (!= owner 0) (!= owner i) (!= tail 0))
         (let prefix (at s.info owner slot))
-        (let d (at s.info tail slot))
+        (let (mut d) (type u32 (at s.info tail slot)))
+        (when (== (node-kind s prefix) Tok.Enum) (set! d (find-tag s prefix tail)))
         (when
           (and
             (== (at s.info i slot) 0)
             (!= d 0)
             (or
               (== owner (at s.info 1 symbol))
-              (and (== (node-kind s prefix) Tok.GhostEnum) (== (parent s d) prefix))))
+              (and (!= (variant-start s prefix) 0) (== (parent s d) prefix))))
           (set! (at s.info i slot) d))
-        (set! (at s.info i binding) 0))))
+        (when (!= (node-kind s i) Tok.Name) (set! (at s.info i binding) 0)))))
 
   (fn prepare ((s (ref Env))) bool
     (uses (write s))
-    (bounds (stack 560) (heap 0) (steps 40046710832891))
+    (bounds (stack 576) (heap 0) (steps 40064281804166))
 
     (let n (len s.tree))
     (when (or (< n 4) (> n 1048576) (> (len s.src) 2097152) (> n (len s.info)))
@@ -324,6 +366,8 @@
           (== k Tok.Name)
           (== k Tok.Head)
           (== (node-kind s p) Tok.GhostEnum)
+          (== (node-kind s p) Tok.Struct)
+          (== (node-kind s p) Tok.Enum)
           (== (node-kind s p) Tok.Inputs)
           (== (node-kind s p) Tok.Group)
           (== (node-kind s p) Tok.Params))
@@ -333,7 +377,7 @@
 
     (for j 1 n
       (invariant (<= j n))
-      (when (and (== j (at s.info j symbol)) (> (at s.tree j size) 2))
+      (when (and (!= (at s.info j symbol) 0) (> (at s.tree j size) 2))
         (qualify s (u32 j))))
 
     (for i 0 n
@@ -344,9 +388,9 @@
 
   (fn open-env ((src (slice u8)) (nodes (slice Node)) (facts (mut-slice GhostFact))) Env
     (uses (read src nodes) (write facts))
-    (bounds (stack 128) (heap 0) (steps 12))
+    (bounds (stack 128) (heap 0) (steps 13))
 
-    (return (Env src nodes facts (GhostDiagnostic GhostError.Ok 0) 0 0 false)))
+    (return (Env src nodes facts (GhostDiagnostic GhostError.Ok 0) 0 0 false false)))
 
   (fn child-kind ((s (ref Env)) (i u32) (k u32)) u32
     (uses (read s))
@@ -374,7 +418,7 @@
 
   (fn signature-of ((s (ref Env)) (decl u32)) u32
     (uses (read s))
-    (bounds (stack 96) (heap 0) (steps 6564))
+    (bounds (stack 104) (heap 0) (steps 7268))
 
     (let (mut d) (type u32 decl))
     (when (== (node-kind s d) Tok.Proof) (set! d (resolved s d)))
@@ -413,7 +457,7 @@
 
   (fn declarations ((s (ref Env))) bool
     (uses (write s))
-    (bounds (stack 296) (heap 0) (steps 1064302639))
+    (bounds (stack 344) (heap 0) (steps 1219491600))
 
     (let n (len s.tree))
     (assert (<= n 1048576))
@@ -438,6 +482,17 @@
         (when (not (introduce s i (+ i 1))) (return false)))
       (when (and (== (node-kind s p) Tok.GhostEnum) (> i (+ p 1)))
         (when (not (introduce s i i)) (return false))))
+
+    (for index 2 n
+      (invariant (<= index n))
+      (let i (u32 index))
+      (let owner (parent s i))
+      (when (and (== (node-kind s owner) Tok.Enum) (>= i (+ owner 3)))
+        (let sym (at s.info i symbol))
+        (let prior (at s.info sym slot))
+        (when (== prior 0) (set! (at s.info sym slot) i))
+        (when (and (!= prior 0) (== (node-kind s (parent s prior)) Tok.Enum))
+          (set! (at s.info sym slot) 0xffffffff))))
 
     (for index 2 n
       (invariant (<= index n))
@@ -490,10 +545,21 @@
 
   (fn declaration-role ((s (ref Env)) (i u32) (p u32) (k u32) (pk u32)) u32
     (uses (read s))
-    (bounds (stack 112) (heap 0) (steps 390))
+    (bounds (stack 112) (heap 0) (steps 442))
 
     (when (== i (+ p 1)) (return Role.Label))
     (when (== pk Tok.GhostEnum) (return Role.Label))
+    (when (== pk Tok.Enum)
+      (when (== i (+ p 2)) (return Role.Machine))
+      (return Role.Member))
+    (when
+      (and
+        (== pk Tok.Struct)
+        (!= k Tok.Inv)
+        (!= k Tok.Layout)
+        (!= k Tok.OpenRecord)
+        (!= k Tok.Generic))
+      (return Role.Member))
     (when (or (== k Tok.Inputs) (== k Tok.Params) (== k Tok.Returns) (== k Tok.Spec))
       (return Role.Signature))
     (when (== k Tok.Generic)
@@ -506,13 +572,14 @@
     (when (and (== pk Tok.Fn) (== i (after s (inputs s p))) (!= (inputs s p) 0))
       (return Role.Machine))
     (when (and (== pk Tok.Const) (== i (+ p 2))) (return Role.Machine))
+    (when (and (== pk Tok.Type) (== i (+ p 2))) (return Role.Machine))
     (when (or (== pk Tok.Struct) (== pk Tok.Type) (== pk Tok.Const) (== pk Tok.Enum))
       (return Role.Runtime))
     (return Role.Ignore))
 
   (fn node-role ((s (ref Env)) (i u32) (p u32)) u32
     (uses (read s))
-    (bounds (stack 192) (heap 0) (steps 933))
+    (bounds (stack 192) (heap 0) (steps 1033))
 
     (let k (node-kind s i))
     (let pk (node-kind s p))
@@ -532,11 +599,20 @@
       (when (or (== k Tok.Op) (== k Tok.Effect) (== k Tok.Test) (== k Tok.Instance))
         (return Role.Runtime))
       (return Role.Ignore))
+    (when (== role Role.Member) (return Role.Machine))
+    (when (== role Role.Pattern) (return Role.Pattern))
+    (when
+      (and
+        (or (== role Role.Formula) (== role Role.Runtime))
+        (== pk Tok.Case)
+        (== i (+ p 1)))
+      (return Role.Pattern))
     (when (== role Role.Declaration) (return (declaration-role s i p k pk)))
     (when (== role Role.Label)
       (when (== (node-kind s s.root) Tok.GhostEnum) (return Role.Type))
       (return Role.Ignore))
     (when (== role Role.Runtime)
+      (when (and (== pk Tok.Type) (== i (+ p 1))) (return Role.Machine))
       (when (and (== pk Tok.Contract) (or (== k Tok.Inputs) (== k Tok.Returns)))
         (return Role.Signature))
       (when (clause k) (return Role.Clause))
@@ -607,7 +683,7 @@
 
   (fn roles ((s (ref Env))) bool
     (uses (write s))
-    (bounds (stack 320) (heap 0) (steps 12701388365))
+    (bounds (stack 328) (heap 0) (steps 12992892215))
 
     (let (mut record-domain) (type bool false))
     (let tagged (has-int-tag s))
@@ -651,6 +727,12 @@
         (set! s.strict true))
       (set! (at s.info i role) role)
       (set! (at s.info i work) 0)
+      (when
+        (and
+          (== role Role.Pattern)
+          (== (node-kind s s.root) Tok.Fn)
+          (ghost-target s (global s i)))
+        (return (reject s GhostError.Escape i)))
       (when (or (== role Role.Runtime) (== role Role.Machine))
         (when
           (or
@@ -753,7 +835,7 @@
 
   (fn type-parameter ((s (ref Env)) (i u32)) u32
     (uses (read s))
-    (bounds (stack 200) (heap 0) (steps 3227664))
+    (bounds (stack 208) (heap 0) (steps 3407888))
 
     (let (mut d) (type u32 i))
     (for depth 0 256
@@ -781,7 +863,7 @@
 
   (fn declare-type ((s (ref Env)) (i u32) (role u32)) bool
     (uses (write s))
-    (bounds (stack 296) (heap 0) (steps 3234349))
+    (bounds (stack 304) (heap 0) (steps 3415227))
 
     (let k (node-kind s i))
     (let (mut ty) (type u32 (+ GhostSort.Node i)))
@@ -812,14 +894,33 @@
             (!= k Tok.Map)
             (!= k Tok.Slice)
             (!= k Tok.Array)
+            (not
+              (and
+                (== k Tok.Ref)
+                (word s i "ref")
+                (== (node-kind s (parent s (parent s i))) Tok.Inputs)))
             (!= k Tok.Integer))
           (return (reject s GhostError.Type i)))))
     (set! (at s.info i sort) ty)
     (return true))
 
+  (fn unalias ((s (ref Env)) (t u32)) u32
+    (uses (read s))
+    (bounds (stack 144) (heap 0) (steps 1552))
+
+    (let (mut ty) (type u32 t))
+    (for depth 0 16
+      (invariant (<= depth 16))
+      (when (!= (shape s ty) Tok.Type) (return ty))
+      (let decl (- ty GhostSort.Node))
+      (when (!= (parent s decl) 0) (return ty))
+      (set! ty (sort-of s decl)))
+
+    (return 0))
+
   (fn types ((s (ref Env))) bool
     (uses (write s))
-    (bounds (stack 440) (heap 0) (steps 3391886369870))
+    (bounds (stack 504) (heap 0) (steps 3585109382279))
 
     (let n (len s.tree))
     (assert (<= n 1048576))
@@ -830,16 +931,23 @@
       (let k (node-kind s i))
       (when (or (== role Role.Type) (== role Role.Machine))
         (when (not (declare-type s i role)) (return false)))
+      (when (and (== role Role.Declaration) (== k Tok.Type))
+        (let ty (sort-of s (+ i 2)))
+        (set! (at s.info i sort) ty))
       (when (== role Role.Formal)
         (when (or (== (at s.info i symbol) 0) (>= (+ i 1) (after s i)))
           (return (reject s GhostError.Tree i)))
+        (let ty (sort-of s (+ i 1)))
+        (set! (at s.info i sort) ty))
+      (when (and (== role Role.Member) (== (node-kind s (parent s i)) Tok.Struct))
         (let ty (sort-of s (+ i 1)))
         (set! (at s.info i sort) ty))
       (when (== role Role.Declaration)
         (when (== k Tok.Const)
           (let ty (sort-of s (+ i 2)))
           (set! (at s.info i sort) ty))
-        (when (== k Tok.GhostEnum) (set! (at s.info i sort) (+ GhostSort.Node i)))
+        (when (or (== k Tok.Enum) (== k Tok.Struct) (== k Tok.GhostEnum))
+          (set! (at s.info i sort) (+ GhostSort.Node i)))
         (when (== k Tok.GhostFn) (set! (at s.info i sort) GhostSort.Unit))
         (when (or (== k Tok.Contract) (== k Tok.SpecFn) (== k Tok.Fn))
           (let group (inputs s i))
@@ -849,20 +957,33 @@
             (let ty (sort-of s out))
             (set! (at s.info i sort) ty)))))
 
+    (for i 1 n
+      (invariant (<= i n))
+      (let ty (at s.info i sort))
+      (when (== (shape s ty) Tok.Type)
+        (let nominal (unalias s ty))
+        (set! (at s.info i sort) nominal))
+      (when
+        (and s.strict
+          (== (at s.info i role) Role.Type)
+          (== (node-kind s i) Tok.Ref)
+          (!= (shape s (unalias s (sort-of s (+ (u32 i) 1)))) Tok.Struct))
+        (return (reject s GhostError.Type (u32 i)))))
+
     (return true))
 
-  (fn literal-fits ((s (ref Env)) (i u32) (expected u32)) bool
+  (fn literal-width ((s (ref Env)) (i u32)) u32
     (uses (read s))
-    (bounds (stack 144) (heap 0) (steps 7428))
+    (bounds (stack 152) (heap 0) (steps 8831))
 
-    (when (or (not (machine-int expected)) (!= (node-kind s i) Tok.Integer))
-      (return true))
-    (let bits (<< (u64 8) (& (- expected GhostSort.U8) 3)))
-    (let shift (+ (- (u64 64) bits) (u64 (>= expected GhostSort.I8))))
-    (let limit (>> (u64 0xffffffffffffffff) shift))
+    (let k (node-kind s i))
+    (when (or (== k Tok.Match) (== k Tok.If) (== k Tok.Body))
+      (return (at s.info i work)))
+    (when (!= k Tok.Integer) (return 0))
+    (let limit (u64 0xffffffffffffffff))
     (let n (u64 (at s.tree i size)))
     (let start (at s.tree i start))
-    (when (> n 128) (return false))
+    (when (> n 128) (return 65))
     (let (mut base) (type u64 10))
     (let (mut offset) (type u64 0))
     (when (and (> n 2) (== (at s.src (+ start 1)) 120))
@@ -873,14 +994,44 @@
       (invariant (<= j n) (<= value limit))
       (let (mut digit) (type u64 (- (u64 (at s.src (+ j start))) 48)))
       (when (> digit 9) (set! digit (- (| digit 32) 39)))
-      (when (or (>= digit base) (> value (/ (- limit digit) base))) (return false))
+      (when (or (>= digit base) (> value (/ (- limit digit) base))) (return 65))
       (set! value (+ (* value base) digit)))
 
-    (return true))
+    (for j 0 64
+      (invariant (<= j 64))
+      (when (== value 0) (return (u32 j)))
+      (set! value (>> value 1)))
+
+    (return 64))
+
+  (fn literal-fits ((s (ref Env)) (i u32) (expected u32)) bool
+    (uses (read s))
+    (bounds (stack 192) (heap 0) (steps 8869))
+
+    (when (not (machine-int expected)) (return true))
+    (let bits (<< (u32 8) (& (- expected GhostSort.U8) 3)))
+    (return (<= (+ (literal-width s i) (u32 (>= expected GhostSort.I8))) bits)))
+
+  (fn choice-width ((s (ref Env)) (i u32)) u32
+    (uses (read s))
+    (bounds (stack 232) (heap 0) (steps 572905))
+
+    (let (mut arm) (type u32 (after s (+ i 1))))
+    (let (mut width) (type u32 0))
+    (for j 0 64
+      (invariant (<= j 64))
+      (when (>= arm (after s i)) (return width))
+      (let (mut result-id) (type u32 arm))
+      (when (== (node-kind s arm) Tok.Case) (set! result-id (after s (+ arm 1))))
+      (let w (literal-width s result-id))
+      (when (> w width) (set! width w))
+      (set! arm (after s arm)))
+
+    (return 65))
 
   (fn accepts ((s (ref Env)) (ty u32) (i u32)) bool
     (uses (read s))
-    (bounds (stack 192) (heap 0) (steps 26570))
+    (bounds (stack 232) (heap 0) (steps 28011))
 
     (return (and (compatible s ty (sort-of s i)) (literal-fits s i ty))))
 
@@ -894,11 +1045,10 @@
       (return (parent s (parent s p))))
     (return (parent s p)))
 
-  (fn live-binder ((s (ref Env)) (i u32)) u32
+  (fn live-binder ((s (ref Env)) (i u32) (sym u32)) u32
     (uses (read s))
-    (bounds (stack 152) (heap 0) (steps 65051))
+    (bounds (stack 144) (heap 0) (steps 65044))
 
-    (let sym (at s.info i symbol))
     (let (mut b) (type u32 (at s.info sym work)))
     (for depth 0 256
       (invariant (<= depth 256))
@@ -909,10 +1059,10 @@
 
   (fn bind-local ((s (ref Env)) (name u32) (ty u32)) bool
     (uses (write s))
-    (bounds (stack 224) (heap 0) (steps 66133))
+    (bounds (stack 224) (heap 0) (steps 66127))
 
     (let sym (at s.info name symbol))
-    (let b (live-binder s name))
+    (let b (live-binder s name sym))
     (when (== b 0xffffffff) (return (reject s GhostError.Capacity name)))
     (when
       (or
@@ -926,9 +1076,59 @@
     (set! (at s.info sym work) name)
     (return true))
 
+  (fn same-name ((s (ref Env)) (i u32) (start u32) (size u32)) bool
+    (uses (read s))
+    (bounds (stack 80) (heap 0) (steps 1578))
+
+    (when (or (!= size (at s.tree i size)) (> size 64)) (return false))
+    (let p (at s.tree i start))
+    (let n (u64 size))
+    (assert (<= n 64))
+    (for j 0 n
+      (invariant (<= j n))
+      (when (!= (at s.src (+ j p)) (at s.src (+ j start))) (return false)))
+
+    (return true))
+
+  (fn underlying ((s (ref Env)) (ty u32)) u32
+    (uses (read s))
+    (bounds (stack 216) (heap 0) (steps 3456))
+
+    (let (mut t) (type u32 ty))
+    (for depth 0 16
+      (invariant (<= depth 16))
+      (when (< t GhostSort.Node) (return 0))
+      (let k (shape s t))
+      (when (and (!= k Tok.Type) (!= k Tok.Ref) (!= k Tok.MutRef))
+        (return (- t GhostSort.Node)))
+      (if (== k Tok.Type)
+        (body
+          (set! t (sort-of s (- t GhostSort.Node))))
+        (body
+          (set! t (element s t)))))
+
+    (return 0))
+
+  (fn member-id ((s (ref Env)) (ty u32) (start u32) (size u32)) u32
+    (uses (read s))
+    (bounds (stack 288) (heap 0) (steps 212549))
+
+    (let d (underlying s ty))
+    (when (!= (node-kind s d) Tok.Struct) (return 0))
+    (let end (after s d))
+    (let (mut f) (type u32 (+ d 2)))
+    (for j 0 128
+      (invariant (<= j 128))
+      (when (>= f end) (return 0))
+      (when (and (== (at s.info f role) Role.Member) (same-name s f start size))
+        (return f))
+      (set! f (after s f)))
+
+    (return 0))
+
   (fn parameter ((s (ref Env)) (i u32)) u32
     (uses (read s))
-    (bounds (stack 136) (heap 0) (steps 6934))
+    (bounds (stack 168) (heap 0) (steps 210966))
 
     (let group (inputs s s.signature))
     (when (== group 0) (return 0))
@@ -937,7 +1137,11 @@
     (for j 0 128
       (invariant (<= j 128))
       (when (>= p end) (return 0))
-      (when (== (at s.info p symbol) (at s.info i symbol)) (return p))
+      (when
+        (or
+          (== (at s.info p symbol) (at s.info i symbol))
+          (and s.linked (same-name s p (at s.tree i start) (at s.tree i size))))
+        (return p))
       (set! p (after s p)))
 
     (return 0))
@@ -958,31 +1162,82 @@
 
     (return false))
 
+  (fn dotted ((s (ref Env)) (i u32) (owner u32)) u32
+    (uses (write s))
+    (bounds (stack 440) (heap 0) (steps 1178666))
+
+    (let (mut b) (type u32 0))
+    (let (mut len-base) (type u32 6))
+    (if (== owner i)
+      (body
+        (when (or (not (post-state s i)) (== (node-kind s s.signature) Tok.GhostFn))
+          (return 0))
+        (set! b s.signature))
+      (body
+        (when (or (== owner 0) (>= owner (len s.tree))) (return 0))
+        (set! len-base (at s.tree owner size))
+        (set! b (live-binder s i (at s.info owner symbol)))
+        (when (== b 0xffffffff) (return 0))
+        (when (== b 0) (set! b (parameter s owner)))
+        (when (== b 0) (return 0))))
+    (let p (at s.tree i start))
+    (let end (+ p (at s.tree i size)))
+    (let (mut first) (type u32 (+ p len-base 1)))
+    (let (mut ty) (type u32 (sort-of s b)))
+    (for j 0 4
+      (invariant (<= j 4))
+      (when (>= first end) (return 0))
+      (let (mut last) (type u32 first))
+      (for k 0 64
+        (invariant (<= k 64))
+        (when (and (< last end) (!= (at s.src last) 46)) (set! last (+ last 1))))
+
+      (let field-id (member-id s ty first (- last first)))
+      (when (== field-id 0)
+        (when
+          (and
+            (== (at s.info i role) Role.Formula)
+            (== (node-kind s (underlying s ty)) Tok.Struct))
+          (let _ (reject s GhostError.Unbound i)))
+        (return 0))
+      (set! ty (sort-of s field-id))
+      (when (== last end)
+        (set! (at s.info i binding) b)
+        (return ty))
+      (when (!= (at s.src last) 46) (return 0))
+      (set! first (+ last 1)))
+
+    (return 0))
+
   (fn value-name ((s (ref Env)) (i u32)) u32
     (uses (write s))
-    (bounds (stack 200) (heap 0) (steps 104932))
+    (bounds (stack 504) (heap 0) (steps 1487838))
 
+    (let prefix (resolved s i))
+    (set! (at s.info i binding) 0)
+    (when (and (!= prefix 0) (== (global s i) 0)) (return (dotted s i prefix)))
     (when (word s i "unit") (return GhostSort.Unit))
     (when (and (word s i "result") (!= (at s.info i role) Role.Runtime))
       (when (or (not (post-state s i)) (== (node-kind s s.signature) Tok.GhostFn))
         (return 0))
       (set! (at s.info i binding) s.signature)
       (return (sort-of s s.signature)))
-    (let (mut b) (type u32 (live-binder s i)))
+    (let (mut b) (type u32 (live-binder s i (at s.info i symbol))))
     (when (== b 0xffffffff) (return 0))
     (when (== b 0) (set! b (parameter s i)))
     (when (== b 0)
       (let d (global s i))
       (when (== (node-kind s d) Tok.Const) (set! b d))
-      (when (and (== (node-kind s (parent s d)) Tok.GhostEnum) (== (after s d) (+ d 1)))
-        (set! b (parent s d))))
+      (when (and (!= d 0) (== (payload-start s d) (after s d)))
+        (set! (at s.info i binding) d)
+        (return (sort-of s (parent s d)))))
     (when (== b 0) (return 0))
     (set! (at s.info i binding) b)
     (return (sort-of s b)))
 
   (fn range-binder ((s (ref Env)) (p u32) (predicate u32)) bool
     (uses (write s))
-    (bounds (stack 328) (heap 0) (steps 132683))
+    (bounds (stack 328) (heap 0) (steps 132671))
 
     (let name (+ p 1))
     (let first (+ name 1))
@@ -1012,7 +1267,7 @@
 
   (fn operation ((s (ref Env)) (i u32) (k u32)) u32
     (uses (read s))
-    (bounds (stack 320) (heap 0) (steps 2511556))
+    (bounds (stack 360) (heap 0) (steps 2514473))
 
     (let first (+ i 1))
     (let end (after s i))
@@ -1040,7 +1295,14 @@
       (when
         (or
           (!= (after s second) end)
-          (not (accepts s a second))
+          (not
+            (or
+              (accepts s a second)
+              (and
+                (not s.strict)
+                (machine-int a)
+                (machine-int b)
+                (== (< a GhostSort.I8) (< b GhostSort.I8)))))
           (not (literal-fits s first b)))
         (return 0))
       (when (or (== k Tok.Eq) (== k Tok.Ne) (number-sort a)) (return GhostSort.Bool))
@@ -1071,7 +1333,7 @@
 
   (fn collection ((s (ref Env)) (i u32) (k u32)) u32
     (uses (read s))
-    (bounds (stack 304) (heap 0) (steps 79369))
+    (bounds (stack 344) (heap 0) (steps 82251))
 
     (let a (+ i 1))
     (let end (after s i))
@@ -1117,15 +1379,23 @@
 
   (fn arguments ((s (ref Env)) (args u32) (end u32) (decl u32)) GhostError
     (uses (read s))
-    (bounds (stack 328) (heap 0) (steps 3414089))
+    (bounds (stack 392) (heap 0) (steps 3598860))
 
-    (let ctor (== (node-kind s (parent s decl)) Tok.GhostEnum))
+    (let first (payload-start s decl))
+    (let record (== (node-kind s decl) Tok.Struct))
     (let (mut group) (type u32 decl))
-    (when (not ctor) (set! group (inputs s decl)))
+    (when (and (== first 0) (not record)) (set! group (inputs s decl)))
     (when (== group 0) (return GhostError.Unbound))
     (let (mut a) (type u32 args))
     (let (mut p) (type u32 (+ group 1)))
+    (when (!= first 0) (set! p first))
+    (when record (set! p (+ group 2)))
     (let stop (after s group))
+    (for header 0 4
+      (invariant (<= header 4))
+      (when (and record (< p stop) (!= (at s.info p role) Role.Member))
+        (set! p (after s p))))
+
     (for j 0 128
       (invariant (<= j 128))
       (when (or (>= a end) (>= p stop))
@@ -1139,13 +1409,18 @@
 
   (fn apply-sort ((s (ref Env)) (i u32) (d u32) (strict bool)) u32
     (uses (write s))
-    (bounds (stack 432) (heap 0) (steps 3420851))
+    (bounds (stack 496) (heap 0) (steps 3606437))
 
     (let target (node-kind s d))
     (let owner (parent s d))
-    (let ctor (== (node-kind s owner) Tok.GhostEnum))
+    (let ctor (!= (payload-start s d) 0))
     (when
-      (not (or ctor (== target Tok.SpecFn) (== target Tok.Contract) (== target Tok.Fn)))
+      (not
+        (or ctor
+          (== target Tok.Struct)
+          (== target Tok.SpecFn)
+          (== target Tok.Contract)
+          (== target Tok.Fn)))
       (return 0))
     (let sig (signature-of s d))
     (when (== sig 0) (return 0))
@@ -1158,9 +1433,142 @@
     (when ctor (return (sort-of s owner)))
     (return (sort-of s sig)))
 
+  (fn projection ((s (ref Env)) (i u32)) u32
+    (uses (write s))
+    (bounds (stack 384) (heap 0) (steps 216530))
+
+    (let a (+ i 1))
+    (let (mut f) (type u32 (after s a)))
+    (let (mut t) (type u32 (sort-of s a)))
+    (when (sequence-sort s t)
+      (when (or (>= f (after s i)) (not (number-sort (sort-of s f)))) (return 0))
+      (set! t (element s t))
+      (set! f (after s f)))
+    (when
+      (or (>= f (after s i)) (!= (node-kind s f) Tok.Name) (!= (after s f) (after s i)))
+      (return 0))
+    (let d (member-id s t (at s.tree f start) (at s.tree f size)))
+    (when (== d 0)
+      (when
+        (and
+          (== (at s.info i role) Role.Formula)
+          (== (node-kind s (underlying s t)) Tok.Struct))
+        (let _ (reject s GhostError.Unbound f)))
+      (return 0))
+    (let ty (sort-of s d))
+    (set! (at s.info i binding) d)
+    (set! (at s.info f binding) d)
+    (set! (at s.info f sort) ty)
+    (return ty))
+
+  (fn tagged-op ((s (ref Env)) (i u32)) u32
+    (uses (write s))
+    (bounds (stack 336) (heap 0) (steps 28532))
+
+    (let a (+ i 1))
+    (let end (after s i))
+    (when (>= a end) (return 0))
+    (let owner (underlying s (sort-of s a)))
+    (when (== (variant-start s owner) 0) (return 0))
+    (let b (after s a))
+    (when (word s i "depth")
+      (when (!= b end) (return 0))
+      (set! (at s.info i binding) owner)
+      (return GhostSort.Int))
+    (when (or (>= b end) (!= (node-kind s b) Tok.Name)) (return 0))
+    (let tag (variant-at s owner b))
+    (when (== tag 0) (return 0))
+    (set! (at s.info i binding) tag)
+    (set! (at s.info b binding) tag)
+    (set! (at s.info b sort) (+ GhostSort.Node owner))
+    (let idx (+ b 1))
+    (when (word s i "is")
+      (when (== idx end) (return GhostSort.Bool))
+      (return 0))
+    (let (mut slot) (type u32 0))
+    (when (< idx end)
+      (when (or (!= (node-kind s idx) Tok.Integer) (!= (+ idx 1) end)) (return 0))
+      (set! slot (small-natural s idx)))
+    (let (mut field-id) (type u32 (payload-start s tag)))
+    (for j 0 128
+      (invariant (<= j 128))
+      (when (>= field-id (after s tag)) (return 0))
+      (when (== slot j)
+        (when (and (== idx end) (!= (after s field-id) (after s tag))) (return 0))
+        (return (sort-of s field-id)))
+      (set! field-id (after s field-id)))
+
+    (return 0))
+
+  (fn variant-at ((s (ref Env)) (owner u32) (name u32)) u32
+    (uses (read s))
+    (bounds (stack 168) (heap 0) (steps 6594))
+
+    (let d (global s name))
+    (when (and (!= d 0) (== (parent s d) owner) (!= (payload-start s d) 0)) (return d))
+    (return (find-tag s owner (at s.info name symbol))))
+
+  (fn pattern ((s (ref Env)) (i u32)) bool
+    (uses (write s))
+    (bounds (stack 352) (heap 0) (steps 1080033))
+
+    (let arm (parent s i))
+    (let scrutinee (+ (parent s arm) 1))
+    (let owner (underlying s (sort-of s scrutinee)))
+    (let tag (variant-at s owner i))
+    (when (== tag 0) (return false))
+    (set! (at s.info i binding) tag)
+    (set! (at s.info i sort) (+ GhostSort.Node owner))
+    (let (mut t) (type u32 (payload-start s tag)))
+    (let end (after s i))
+    (for j 0 16
+      (invariant (<= j 16))
+      (let name (+ i 1 (u32 j)))
+      (when (or (>= name end) (>= t (after s tag)))
+        (return (and (== name end) (== t (after s tag)))))
+      (when (!= (node-kind s name) Tok.Name) (return false))
+      (let ty (sort-of s t))
+      (when (and (not (word s name "_")) (not (bind-local s name ty))) (return false))
+      (set! t (after s t)))
+
+    (return false))
+
+  (fn match-sort ((s (ref Env)) (i u32)) u32
+    (uses (read s))
+    (bounds (stack 352) (heap 0) (steps 1496798))
+
+    (let owner (underlying s (sort-of s (+ i 1))))
+    (let (mut tag) (type u32 (variant-start s owner)))
+    (when (== tag 0) (return 0))
+    (let end (after s i))
+    (let first (after s (+ i 1)))
+    (let (mut arm) (type u32 first))
+    (let (mut ty) (type u32 0))
+    (for j 0 64
+      (invariant (<= j 64))
+      (when (or (>= arm end) (>= tag (after s owner)))
+        (when (and (== arm end) (== tag (after s owner))) (return ty))
+        (return 0))
+      (let (mut check) (type u32 first))
+      (let (mut found) (type bool false))
+      (for k 0 64
+        (invariant (<= k 64))
+        (when (< check end)
+          (when (== (resolved s (+ check 1)) tag) (set! found true))
+          (set! check (after s check))))
+
+      (when (not found) (return 0))
+      (let t (sort-of s arm))
+      (when (or (== t 0) (and (!= ty 0) (not (compatible s ty t)))) (return 0))
+      (when (or (== ty 0) (== ty GhostSort.Literal)) (set! ty t))
+      (set! arm (after s arm))
+      (set! tag (after s tag)))
+
+    (return 0))
+
   (fn infer ((s (ref Env)) (i u32) (strict bool)) u32
     (uses (write s))
-    (bounds (stack 584) (heap 0) (steps 12208184))
+    (bounds (stack 680) (heap 0) (steps 16848187))
 
     (let k (node-kind s i))
     (let a (+ i 1))
@@ -1169,8 +1577,17 @@
     (when (== k Tok.Integer) (return GhostSort.Literal))
     (when (== k Tok.Bytes) (return GhostSort.Bytes))
     (when (== k Tok.Name) (return (value-name s i)))
+    (when (== k Tok.Match) (return (match-sort s i)))
+    (when (== k Tok.Case) (return (sort-of s (after s a))))
     (when (or (<= k Tok.And) (== k Tok.Not) (== k Tok.Or) (== k Tok.Bor) (== k Tok.If))
       (return (operation s i k)))
+    (when (== k Tok.At)
+      (let b (after s a))
+      (when
+        (or
+          (== (node-kind s (underlying s (sort-of s a))) Tok.Struct)
+          (and (< b end) (< (after s b) end)))
+        (return (projection s i))))
     (when (or (== k Tok.Len) (== k Tok.At)) (return (collection s i k)))
     (when (== k Tok.Old)
       (when (and (< a end) (== (after s a) end) (post-state s i))
@@ -1179,7 +1596,7 @@
     (when (== k Tok.Type)
       (let init (after s a))
       (let (mut ty) (type u32 (sort-of s a)))
-      (when (not strict) (set! ty (primitive s a)))
+      (when (and (not strict) (== init end)) (return ty))
       (when (and (< init end) (== (after s init) end) (accepts s ty init)) (return ty))
       (return 0))
     (when (or (== k Tok.Body) (quantifier k))
@@ -1189,14 +1606,22 @@
         (when (>= expr end) (return 0))
         (when (== (after s expr) end)
           (let t (sort-of s expr))
+          (when (and strict (== k Tok.Body))
+            (let width (literal-width s expr))
+            (set! (at s.info i work) width))
           (when (and (quantifier k) (!= t GhostSort.Bool)) (return 0))
           (return t))
         (set! expr (after s expr)))
 
       (return 0))
     (when (== k Tok.Head)
-      (let d (global s i))
+      (let (mut d) (type u32 (global s i)))
+      (when (== (node-kind s d) Tok.Type)
+        (let ty (sort-of s d))
+        (when (== (shape s ty) Tok.Struct) (set! d (- ty GhostSort.Node))))
       (when (!= d 0) (return (apply-sort s i d strict)))
+      (when (or (word s i "is") (word s i "payload") (word s i "depth"))
+        (return (tagged-op s i)))
       (when
         (and strict
           (== (node-kind s s.root) Tok.Contract)
@@ -1210,7 +1635,13 @@
       (when (or (word s i "implies") (word s i "select")) (return (operation s i k)))
       (let ty (primitive s i))
       (when (number-sort ty)
-        (when (and (< a end) (== (after s a) end) (number-sort (sort-of s a)))
+        (when
+          (and
+            (< a end)
+            (== (after s a) end)
+            (or
+              (number-sort (sort-of s a))
+              (and (machine-int ty) (== (sort-of s a) GhostSort.Bool))))
           (return ty))
         (return 0))
       (return (collection s i k)))
@@ -1218,10 +1649,13 @@
 
   (fn collection-name ((s (ref Env)) (i u32)) bool
     (uses (read s))
-    (bounds (stack 112) (heap 0) (steps 6414))
+    (bounds (stack 112) (heap 0) (steps 8163))
 
     (return
       (or
+        (word s i "is")
+        (word s i "payload")
+        (word s i "depth")
         (word s i "concat")
         (word s i "take")
         (word s i "drop")
@@ -1236,7 +1670,7 @@
 
   (fn tactic-call ((s (ref Env)) (i u32) (k u32)) bool
     (uses (write s))
-    (bounds (stack 480) (heap 0) (steps 3418465))
+    (bounds (stack 544) (heap 0) (steps 3607313))
 
     (let name (+ i 1))
     (when (>= name (after s i)) (return (reject s GhostError.Proof i)))
@@ -1254,7 +1688,15 @@
           (return (reject s GhostError.Opaque name)))
         (when (== k Tok.Reveal) (return true)))
       (body
-        (when (!= target Tok.GhostFn) (return (reject s GhostError.Proof name)))
+        (when (!= target Tok.GhostFn)
+          (when
+            (or
+              (!= target Tok.Contract)
+              (== (resolved s d) 0)
+              (== d s.signature)
+              (== d (resolved s s.root))
+              (== (child-kind s d Tok.Ensures) 0))
+            (return (reject s GhostError.Proof name))))
         (when (== k Tok.Rw)
           (let ensures-id (child-kind s d Tok.Ensures))
           (let first (+ ensures-id 1))
@@ -1292,7 +1734,7 @@
 
   (fn proof-step ((s (ref Env)) (i u32) (k u32)) bool
     (uses (write s))
-    (bounds (stack 536) (heap 0) (steps 5888977))
+    (bounds (stack 600) (heap 0) (steps 6077825))
 
     (when (or (== k Tok.Then) (== k Tok.Else)) (return true))
     (when (or (== k Tok.Cases) (== k Tok.Show) (== k Tok.Assert))
@@ -1306,7 +1748,7 @@
 
   (fn local-declaration ((s (ref Env)) (i u32) (strict bool)) bool
     (uses (write s))
-    (bounds (stack 312) (heap 0) (steps 66943))
+    (bounds (stack 312) (heap 0) (steps 66937))
 
     (let (mut name) (type u32 (+ i 1)))
     (when (>= name (after s i)) (return (reject s GhostError.Tree i)))
@@ -1337,12 +1779,58 @@
 
     false)
 
+  (fn selector ((s (ref Env)) (i u32) (p u32)) bool
+    (uses (read s))
+    (bounds (stack 288) (heap 0) (steps 4910))
+
+    (let a (+ p 1))
+    (let b (after s a))
+    (let k (node-kind s p))
+    (when
+      (and
+        (== i b)
+        (== k Tok.Head)
+        (or (word s p "is") (word s p "payload"))
+        (== (global s p) 0))
+      (return true))
+    (when (or (!= k Tok.At) (!= (after s i) (after s p))) (return false))
+    (let t (sort-of s a))
+    (return
+      (or
+        (and (== i b) (== (node-kind s (underlying s t)) Tok.Struct))
+        (and (== i (after s b)) (sequence-sort s t)))))
+
+  (fn known-mismatch ((s (ref Env)) (i u32) (k u32)) bool
+    (uses (read s))
+    (bounds (stack 288) (heap 0) (steps 36501))
+
+    (when (== k Tok.Old) (return (not (post-state s i))))
+    (let a (+ i 1))
+    (when (>= a (after s i)) (return false))
+    (when
+      (and
+        (== k Tok.Head)
+        (== (global s i) 0)
+        (< (after s a) (after s i))
+        (or (word s i "is") (word s i "payload")))
+      (return (!= (variant-start s (underlying s (sort-of s a))) 0)))
+    (when (and (!= k Tok.Eq) (!= k Tok.Ne)) (return false))
+    (let b (after s a))
+    (when (>= b (after s i)) (return false))
+    (let x (sort-of s a))
+    (let y (sort-of s b))
+    (return
+      (or
+        (and (== x GhostSort.Bool) (number-sort y))
+        (and (== y GhostSort.Bool) (number-sort x)))))
+
   (fn expression ((s (ref Env)) (i u32) (k u32) (strict bool)) bool
     (uses (write s))
-    (bounds (stack 736) (heap 0) (steps 12401480))
+    (bounds (stack 856) (heap 0) (steps 17667974))
 
     (let p (parent s i))
     (let pk (node-kind s p))
+    (when (and (== k Tok.Name) (selector s i p)) (return true))
     (when (and (not strict) (== k Tok.Name) (== i (+ p 1)))
       (when (or (== pk Tok.Let) (== pk Tok.Mut)) (return true))
       (when (== pk Tok.For) (return (bind-local s i GhostSort.U64))))
@@ -1360,8 +1848,19 @@
           (== k Tok.Return)))
       (return (reject s GhostError.Effect i)))
     (let ty (infer s i strict))
+    (when (and strict (or (== k Tok.Match) (== k Tok.If)))
+      (let width (choice-width s i))
+      (set! (at s.info i work) width)
+      (when (not (literal-fits s i ty)) (return (reject s GhostError.Type i))))
     (set! (at s.info i sort) ty)
     (when (not strict)
+      (when
+        (and
+          (== ty 0)
+          (== (at s.info i role) Role.Formula)
+          (== (node-kind s s.root) Tok.Contract)
+          (known-mismatch s i k))
+        (return (reject s GhostError.Type i)))
       (when (and (== k Tok.Exists) (== (node-kind s (+ i 1)) Tok.Group))
         (let predicate (after s (+ i 1)))
         (let body-sort (sort-of s predicate))
@@ -1406,22 +1905,27 @@
 
   (fn finish-node ((s (ref Env)) (i u32)) bool
     (uses (write s))
-    (bounds (stack 816) (heap 0) (steps 30758165))
+    (bounds (stack 952) (heap 0) (steps 24892150))
 
     (let role (at s.info i role))
     (let k (node-kind s i))
+    (when (and (== role Role.Pattern) (== (node-kind s (parent s i)) Tok.Case))
+      (let ok (pattern s i))
+      (when (and (not ok) s.strict (== (at s.info (parent s i) role) Role.Formula))
+        (return (reject s GhostError.Type i)))
+      (return true))
     (when (== role Role.Formal)
       (let ty (sort-of s i))
       (return (bind-local s i ty)))
     (when (== role Role.Proof) (return (proof-step s i k)))
-    (let strict s.strict)
-    (when (== role Role.Formula) (return (expression s i k strict)))
-    (when (== role Role.Runtime) (return (expression s i k false)))
+    (when (or (== role Role.Runtime) (== role Role.Formula))
+      (let strict (and s.strict (== role Role.Formula)))
+      (return (expression s i k strict)))
     (return true))
 
   (fn check-terms ((s (ref Env))) bool
     (uses (write s))
-    (bounds (stack 928) (heap 0) (steps 64797053812786))
+    (bounds (stack 1064) (heap 0) (steps 52496579952690))
 
     (let n (len s.tree))
     (let steps (u64 (* n 2)))
@@ -1514,7 +2018,7 @@
 
   (fn runtime-policy ((s (ref Env)) (i u32) (k u32)) u32
     (uses (read s))
-    (bounds (stack 144) (heap 0) (steps 16581))
+    (bounds (stack 144) (heap 0) (steps 16592))
 
     (when
       (or
@@ -1544,7 +2048,7 @@
 
   (fn publish-step ((s (ref Env))) bool
     (uses (write s))
-    (bounds (stack 152) (heap 0) (steps 254803749))
+    (bounds (stack 152) (heap 0) (steps 266338074))
 
     (let n (len s.tree))
     (assert (<= n 1048576))
@@ -1579,7 +2083,7 @@
 
   (fn scan-policies ((s (ref Env))) bool
     (uses (write s))
-    (bounds (stack 360) (heap 0) (steps 42384452723))
+    (bounds (stack 360) (heap 0) (steps 43883914973))
 
     (let n (len s.tree))
     (assert (<= n 1048576))
@@ -1636,7 +2140,7 @@
 
   (fn settle ((s (ref Env))) bool
     (uses (write s))
-    (bounds (stack 160) (heap 0) (steps 371195574))
+    (bounds (stack 160) (heap 0) (steps 382729899))
 
     (let n (len s.tree))
     (assert (<= n 1048576))
@@ -1666,7 +2170,7 @@
 
   (fn abstract-application ((s (ref Env)) (i u32) (sig u32)) bool
     (uses (read s))
-    (bounds (stack 176) (heap 0) (steps 16734))
+    (bounds (stack 184) (heap 0) (steps 91614))
 
     (when (or (== sig 0) (== (child-kind s sig Tok.Ensures) 0)) (return false))
     (let end (after s i))
@@ -1676,14 +2180,14 @@
       (when (>= j end) (return false))
       (let ty (sort-of s j))
       (let k (shape s ty))
-      (when (== k Tok.Ref) (return true))
+      (when (and (== k Tok.Ref) (word s (- ty GhostSort.Node) "ref")) (return true))
       (set! j (after s j)))
 
     false)
 
   (fn policies ((s (ref Env))) bool
     (uses (write s))
-    (bounds (stack 512) (heap 0) (steps 102196221898))
+    (bounds (stack 536) (heap 0) (steps 183974586148))
 
     (when (not (scan-policies s)) (return false))
     (let (mut progress) (type bool true))
@@ -1698,8 +2202,23 @@
       (let i (u32 index))
       (when (== (parent s i) 0) (set! s.root i))
       (when
+        (and
+          (== (at s.info i role) Role.Pattern)
+          (== (node-kind s (parent s (parent s i))) Tok.Case))
+        (set! (at s.info i binding) i))
+      (when
         (and (== (parent s i) 0) (== (node-kind s i) Tok.Fn) (== (at s.info i work) 0))
         (set! (at s.info i visibility) Visibility.Transparent))
+      (when
+        (and
+          (== (at s.info i role) Role.Proof)
+          (or (== (node-kind s i) Tok.By) (== (node-kind s i) Tok.Rw)))
+        (let target (resolved s i))
+        (when (== (node-kind s target) Tok.Contract)
+          (let callable (function-id s target))
+          (when
+            (or (== callable 0) (!= (& (at s.info callable work) (| Impure Pending)) 0))
+            (return (reject s GhostError.Effect i)))))
       (when (and (== (at s.info i role) Role.Proof) (== (node-kind s i) Tok.Unfold))
         (let target (resolved s i))
         (when (!= (node-kind s target) Tok.SpecFn)
@@ -1928,19 +2447,44 @@
     (when (> value 65535) (return 65536))
     (return value))
 
+  (fn depth-call ((s (ref Env)) (i u32)) bool
+    (uses (read s))
+    (bounds (stack 112) (heap 0) (steps 734))
+
+    (return
+      (and
+        (== (node-kind s i) Tok.Head)
+        (== (global s i) 0)
+        (word s i "depth")
+        (!= (variant-start s (resolved s i)) 0))))
+
+  (fn names-formal ((s (ref Env)) (i u32) (binder u32)) bool
+    (uses (read s))
+    (bounds (stack 56) (heap 0) (steps 59))
+
+    (return
+      (and
+        (== (node-kind s i) Tok.Name)
+        (!= binder 0)
+        (== (resolved s i) binder)
+        (== (at s.info i symbol) (at s.info binder symbol)))))
+
   (fn measure ((s (ref Env)) (d u32)) u32
     (uses (read s))
-    (bounds (stack 160) (heap 0) (steps 4256))
+    (bounds (stack 176) (heap 0) (steps 5055))
 
     (let clause-id (child-kind s d Tok.Decreases))
     (when (== clause-id 0) (return 0))
     (let rank (+ clause-id 1))
     (when (!= (sort-of s rank) GhostSort.Int) (return 0))
     (let (mut parameter-id) (type u32 rank))
-    (when (== (node-kind s rank) Tok.Len) (set! parameter-id (+ rank 1)))
+    (when (or (== (node-kind s rank) Tok.Len) (depth-call s rank))
+      (set! parameter-id (+ rank 1)))
     (when (!= (node-kind s parameter-id) Tok.Name) (return 0))
     (let bound (resolved s parameter-id))
-    (when (or (== bound 0) (!= (parent s bound) (inputs s d))) (return 0))
+    (when
+      (or (not (names-formal s parameter-id bound)) (!= (parent s bound) (inputs s d)))
+      (return 0))
     (return rank))
 
   (fn measures ((s (ref Env)) (term u32) (rank u32)) bool
@@ -2004,9 +2548,9 @@
 
   (fn entry-nonnegative ((s (ref Env)) (d u32) (rank u32)) bool
     (uses (read s))
-    (bounds (stack 280) (heap 0) (steps 133087))
+    (bounds (stack 280) (heap 0) (steps 133825))
 
-    (when (== (node-kind s rank) Tok.Len) (return true))
+    (when (or (== (node-kind s rank) Tok.Len) (depth-call s rank)) (return true))
     (let req (child-kind s d Tok.Requires))
     (when (== req 0) (return false))
     (let (mut p) (type u32 (+ req 1)))
@@ -2046,13 +2590,14 @@
 
   (fn actual-rank ((s (ref Env)) (i u32) (callee u32) (rank u32)) u32
     (uses (read s))
-    (bounds (stack 144) (heap 0) (steps 11210))
+    (bounds (stack 192) (heap 0) (steps 11948))
 
     (let (mut formal) (type u32 (+ (inputs s callee) 1)))
     (let (mut arg) (type u32 (+ i 1)))
     (when (!= (node-kind s i) Tok.Head) (set! arg (+ arg 1)))
     (let (mut name) (type u32 rank))
-    (when (== (node-kind s rank) Tok.Len) (set! name (+ name 1)))
+    (when (or (== (node-kind s rank) Tok.Len) (depth-call s rank))
+      (set! name (+ name 1)))
     (let wanted (resolved s name))
     (for j 0 128
       (invariant (<= j 128))
@@ -2063,9 +2608,75 @@
 
     (return 0))
 
+  (fn other-tag ((s (ref Env)) (a u32) (b u32)) bool
+    (uses (read s))
+    (bounds (stack 112) (heap 0) (steps 212))
+
+    (let d (parent s a))
+    (when (or (== d 0) (!= d (parent s b))) (return false))
+    (let first (variant-start s d))
+    (let second (after s first))
+    (return
+      (and
+        (< second (after s d))
+        (== (after s second) (after s d))
+        (or (and (== a first) (== b second)) (and (== b first) (== a second))))))
+
+  (fn subterm ((s (ref Env)) (i u32) (rank u32) (arg u32)) bool
+    (uses (read s))
+    (bounds (stack 256) (heap 0) (steps 282915))
+
+    (let param (resolved s (+ rank 1)))
+    (let d (resolved s arg))
+    (when (== d 0) (return false))
+    (when (names-formal s arg d)
+      (let pattern-id (parent s d))
+      (let arm (parent s pattern-id))
+      (let split (parent s arm))
+      (return
+        (and
+          (== (at s.info d role) Role.Pattern)
+          (== (node-kind s arm) Tok.Case)
+          (== (node-kind s split) Tok.Match)
+          (names-formal s (+ split 1) param)
+          (> i d)
+          (< i (after s arm)))))
+    (when
+      (or
+        (!= (node-kind s arg) Tok.Head)
+        (!= (global s arg) 0)
+        (not (word s arg "payload"))
+        (not (names-formal s (+ arg 1) param)))
+      (return false))
+    (let (mut child) (type u32 i))
+    (for level 0 256
+      (invariant (<= level 256))
+      (let p (parent s child))
+      (let k (node-kind s p))
+      (when (or (== p 0) (clause k)) (return false))
+      (when (or (== k Tok.Cases) (== k Tok.If))
+        (let cond-id (+ p 1))
+        (let first (after s cond-id))
+        (when
+          (and
+            (>= child first)
+            (== (node-kind s cond-id) Tok.Head)
+            (== (global s cond-id) 0)
+            (word s cond-id "is")
+            (names-formal s (+ cond-id 1) param))
+          (let tag (resolved s cond-id))
+          (when
+            (or
+              (and (== child first) (== tag d))
+              (and (!= child first) (other-tag s d tag)))
+            (return true))))
+      (set! child p))
+
+    (return false))
+
   (fn smaller ((s (ref Env)) (i u32) (d u32)) bool
     (uses (read s))
-    (bounds (stack 400) (heap 0) (steps 564656))
+    (bounds (stack 400) (heap 0) (steps 851439))
 
     (let before (measure s s.root))
     (let next (measure s d))
@@ -2073,6 +2684,12 @@
       (return false))
     (let actual (actual-rank s i d next))
     (when (== actual 0) (return false))
+    (when (depth-call s before)
+      (return
+        (and
+          (depth-call s next)
+          (== (resolved s before) (resolved s next))
+          (subterm s i before actual))))
     (let term (+ actual 1))
     (if (== (node-kind s before) Tok.Len)
       (body
@@ -2096,7 +2713,7 @@
 
   (fn termination ((s (ref Env)) (g (ref Graph))) bool
     (uses (write s) (read g))
-    (bounds (stack 536) (heap 0) (steps 736432048295))
+    (bounds (stack 536) (heap 0) (steps 1038757192295))
 
     (let n (len s.tree))
     (assert (<= n 1048576))
@@ -2124,7 +2741,7 @@
   (fn ghost-check ((src (slice u8)) (nodes (slice Node)) (facts (mut-slice GhostFact)))
     GhostDiagnostic
     (uses (read src nodes) (write facts))
-    (bounds (stack 9552) (heap 0) (steps 114747503703840))
+    (bounds (stack 9872) (heap 0) (steps 103152433509124))
     (spec
       (requires (disjoint src nodes facts))
       (ensures
@@ -2138,10 +2755,55 @@
             (<= (len nodes) (len facts))
             (forall i 1 (len nodes) (< (at facts i parent) i))))))
 
+    (let (mut empty) (type (array u32 1)))
+    (return (ghost-linked src nodes facts (window empty 0 0))))
+
+  (fn ghost-linked
+    ((src (slice u8))
+      (nodes (slice Node))
+      (facts (mut-slice GhostFact))
+      (symbols (slice u32))) GhostDiagnostic
+    (uses (read src nodes symbols) (write facts))
+    (bounds (stack 9784) (heap 0) (steps 103152433509109))
+    (spec
+      (requires (disjoint src nodes facts symbols) (checked-symbols nodes symbols))
+      (ensures (unchanged symbols)))
+
     (let (mut s) (type Env (open-env src nodes facts)))
     (when (not (prepare (ref s))) (return s.error))
+    (when (!= (len symbols) 0)
+      (set! s.linked true)
+      (let n (len nodes))
+      (when (or (< (len symbols) n) (> n 1048576))
+        (return (GhostDiagnostic GhostError.Tree 0)))
+      (assert (<= n 1048576))
+      (for i 1 n
+        (invariant (<= i n))
+        (when (!= (at facts i symbol) 0)
+          (let value (at symbols i))
+          (let sym (& value 0x7fffffff))
+          (when (or (== sym 0) (>= sym n))
+            (return (GhostDiagnostic GhostError.Tree (u32 i))))
+          (let base (at facts i binding))
+          (if (== value sym)
+            (body
+              (when (!= base i) (set! (at facts i binding) 0))
+              (set! (at facts i symbol) sym))
+            (body
+              (when
+                (or
+                  (== base 0)
+                  (== base i)
+                  (!= (at nodes i kind) Tok.Name)
+                  (!= (at nodes base size) (at nodes sym size))
+                  (not
+                    (spelling (ref s) sym (at nodes base start) (at nodes base size))))
+                (return (GhostDiagnostic GhostError.Tree (u32 i))))
+              (set! (at facts i binding) sym)
+              (set! (at facts i symbol) (u32 i))))
+          (set! (at facts i work) 0))))
     (when (not (declarations (ref s))) (return s.error))
-    (aliases (ref s))
+    (when (not s.linked) (aliases (ref s)))
     (when (not (roles (ref s))) (return s.error))
     (when (not (types (ref s))) (return s.error))
     (when (not (check-terms (ref s))) (return s.error))
