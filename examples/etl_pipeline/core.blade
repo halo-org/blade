@@ -1,0 +1,100 @@
+(module Etl
+  (pure)
+  (export etl-add etl-report etl-encode)
+  (import IntMap Metrics FastSort TopK RecordStore FmtBuf)
+
+  (fn etl-add
+    ((totals (ref IntMap))
+      (latencies (ref Histogram))
+      (key u64)
+      (value u64)
+      (delay u64)) bool
+    (uses (write totals latencies))
+    (bounds (stack 256) (heap 0) (steps 104858378))
+    (spec
+      (ensures
+        (implies result (> key 0))
+        (implies result (> value 0))
+        (implies result (<= delay 62))
+        (implies result (<= value 1000000000))))
+
+    (when (or (<= key 0) (<= value 0) (== delay 0) (> delay 62) (> value 1000000000))
+      (return false))
+    (when (> (imap-get totals key 0) (- 0x7fffffffffffffff value)) (return false))
+    (when (== (imap-add-checked totals key value) NoEntry) (return false))
+    (let _ (hist-record latencies delay))
+    (return true))
+
+  (fn etl-report
+    ((totals (ref IntMap))
+      (latencies (ref Histogram))
+      (printer (ref Formatter))
+      (capacity u64)) u64
+    (uses (read totals latencies) (write printer))
+    (bounds (stack 408) (heap 0) (steps 1200000079320))
+    (spec
+      (ensures (<= result capacity)))
+
+    (let (mut top) (type (array TopEntry 3)))
+    (assert (== (topk-init top) 3))
+    (let n (imap-len totals))
+    (when (> n 8) (return 0))
+    (for i 0 8
+      (invariant (<= i 8))
+      (when (< i n)
+        (let _
+          (topk-offer top (imap-entry-key totals i) (i64 (imap-entry-val totals i))))))
+
+    (let _ (fb-str printer "rows="))
+    (let _ (fb-u64 printer (hist-count latencies)))
+    (let _ (fb-str printer " p95_ms="))
+    (let _ (fb-u64 printer (hist-percentile latencies 95)))
+    (let _ (fb-str printer " top="))
+    (for i 0 3
+      (invariant (<= i 3))
+      (let item (topk-get top i))
+      (when item.present
+        (when (!= i 0)
+          (let _ (fb-byte printer 44)))
+        (let _ (fb-u64 printer item.key))
+        (let _ (fb-byte printer 58))
+        (let _ (fb-i64 printer item.score))))
+
+    (let _ (fb-byte printer 10))
+    (let used (fb-len printer))
+    (when (or (not (fb-ok printer)) (> used capacity)) (return 0))
+    (return used))
+
+  (fn etl-encode ((totals (ref IntMap)) (target (mut-ref Store)) (out (mut-slice u8)))
+    u64
+    (uses (read totals) (write target out))
+    (bounds (stack 464) (heap 0) (steps 3335548408))
+    (spec
+      (ensures (<= result (len out))))
+
+    (let n (imap-len totals))
+    (when (> n 8) (return 0))
+    (let (mut keys) (type (array u64 8)))
+    (for i 0 8
+      (invariant (<= i 8))
+      (when (< i n) (set! (at keys i) (imap-entry-key totals i))))
+
+    (assert (sort-u64 (window keys 0 n)))
+    (when (or (!= (store-len target) 0) (< (store-capacity target) n)) (return 0))
+    (when (not (store-begin target)) (return 0))
+    (for i 0 8
+      (invariant (<= i 8))
+      (when (< i n)
+        (let key (at keys i))
+        (let value (imap-get totals key 0))
+        (when (== (store-create target key 0 (i64 value) "") 0)
+          (assert (store-rollback target))
+          (return 0))))
+
+    (let size (store-encode target out))
+    (when (or (== size 0) (> size (len out)))
+      (assert (store-rollback target))
+      (return 0))
+    (assert (store-commit target))
+    (assert (<= size (len out)))
+    (return size)))
