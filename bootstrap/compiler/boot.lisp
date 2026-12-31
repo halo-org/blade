@@ -373,21 +373,25 @@
 ; A final conditional can supply a value instead of two statement blocks.
 ; Reuse the boot emitter's existing branch and explicit return lowering.
 (define tail-arm (lambda (value)
-  (if (= (head value) 'body) value
+  (if (= (head value) 'body)
+    (begin (if (pair? (cdr value)) (lower-tail (cdr value) #t) nil) value)
     (pair 'body (if (= (head value) 'if) (tail-if value) (pair 'return value))))))
 (define tail-if (lambda (x)
   (cons 'if (cons (second x) (pair (tail-arm (third x)) (tail-arm (fourth x)))))))
-(define lower-tail (lambda (xs)
-  (if (pair? (cdr xs)) (lower-tail (cdr xs))
+(define lower-tail (lambda (xs nested)
+  (if (pair? (cdr xs)) (lower-tail (cdr xs) nested)
     (let ((x (car xs)))
-      (if (= (head x) 'return) (set! x (second x)) nil)
-      (if (= (head x) 'if) (set-car! xs (tail-if x)) nil)))))
+      (if (= (head x) 'return) (begin (set! x (second x)) (set! nested #f)) nil)
+      (if (= (head x) 'if) (set-car! xs (tail-if x))
+        (if (if nested (not (assq (head x) '((let) (set!) (when) (for) (while) (match)
+                                            (cond) (by) (assert)))) #f)
+          (set-car! xs (pair 'return x)) nil))))))
 (define pair-body (lambda (d sig)
   (let ((args (typed-binders (third d) (cdr (car sig)))) (body (rest3 d))
         (uses (assq 'uses sig)) (external (assq 'extern sig)))
     (if (null? body) (error "missing implementation") nil)
     (check-binders (third d) nil)
-    (lower-tail body)
+    (if (= (second (second sig)) 'unit) nil (lower-tail body #f))
     (if uses (capabilities (cdr uses)) nil)
     (if external
       (begin
@@ -439,16 +443,28 @@
   (if (null? xs) nil
     (cons (pair (car (car xs)) (specialize-type (second (car xs)) args))
       (specialize-params (cdr xs) args)))))
+; Type arguments belong to the instance site, even if the surrounding
+; signature belongs to an imported base. Defer resolving these names
+; until all modules have been registered. Do not substitute operations
+; or the template's recursive name into a signature.
+(define type-arguments (lambda (formals actuals site)
+  (if (if (pair? formals) (symbol? (car formals)) #f)
+    (bind (car formals) (if site (cons '$actual (cons site (car actuals))) (car actuals))
+      (type-arguments (cdr formals) (cdr actuals) site)) nil)))
 (define instantiate (lambda (d slots)
   (let ((slot (assq (third d) slots)))
     (if (if slot (if (fourth slot) (= (car (fourth slot)) 'template) #f) #f) nil
       (fail "generic declarations require Direct" (second d)))
-    (let ((args (template-args (cdr (car (signature-of slot))) (rest3 d)
-                  (bind (third d) (second d) nil))))
-      (let ((sig (rest2 (fourth slot))))
-        (set-car! d 'fn)
-        (set-cdr! (cdr d) (cons (specialize-params (car sig) args)
-          (cons (specialize-type (second sig) args) (specialize-body (rest2 sig) args)))))))))
+    (let ((base (base-contract slot nil)) (sig (rest2 (fourth slot))))
+      (let ((formals (cdr (third (third base)))) (owner (second base)) (site (second slot)))
+        (if (= owner site) (set! site #f)
+          (set! signature-owners (bind d owner signature-owners)))
+        (let ((args (template-args formals (rest3 d) (bind (third d) (second d) nil))))
+          (let ((types (type-arguments formals (rest3 d) site)))
+            (set-car! d 'fn)
+            (set-cdr! (cdr d) (cons (specialize-params (car sig) types)
+              (cons (specialize-type (second sig) types)
+                (specialize-body (rest2 sig) args)))))))))))
 (define lower-contracts (lambda (scope)
   (each prepare-slot (cdr scope))
   (each (lambda (d) (if (= (car d) 'instance) (instantiate d (cdr scope)) nil))
@@ -584,7 +600,8 @@
   (if (= t 'u64) t
     (if (pair? t)
       (if (assq (car t) '((struct) (enum))) t
-        (cons (car t) (cons (canonical (car (cdr t))) (cdr (cdr t)))))
+        (if (= (car t) '$actual) (in-module (second t) (lambda () (canonical (rest2 t))))
+          (cons (car t) (cons (canonical (car (cdr t))) (cdr (cdr t))))))
       (if (= t 'bytes) '(slice u8)
         (if (assq t widths) t (named-type t (find-name t (symbol-slot t)))))))))
 (define member-type (lambda (t ft)

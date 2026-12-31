@@ -115,6 +115,8 @@ def test_contracts():
         # Neither declaration order nor ghost forms change the runtime image.
         assert run(LEGACY) == run(CANONICAL)
         run(RECORDS)
+        run(RECORDS.replace('(if (== a 1) b 0)',
+                            '(if (== a 1) (body (let copy b) copy) (body 0))'))
         run(ADAPTER)
         run(INTERFACES, INSTANCES)
         run(INSTANCES, INTERFACES)
@@ -128,6 +130,22 @@ def test_contracts():
                  (fn castByte (x) x)
                  (contract main (params) (returns u64) (uses))
                  (fn main () (if (== (castByte 298) 42) 42 0)))""")
+
+        # Here Word is narrow in the inherited signature but wide as T.
+        # The two calls separately observe each type's arithmetic width.
+        run("""(module Provider (export Word (contract Cast)) (import)
+                 (type Word u8)
+                 (contract Cast (generic T) (params (x Word) (y T)) (returns Word) (uses)))""",
+            """(module Client (export main) (import Provider)
+                 (type Word u64)
+                 (contract narrow Cast)
+                 (fn narrow (x y) (+ x 1))
+                 (instance narrow64 narrow u64)
+                 (contract wide Cast)
+                 (fn wide (x y) (if (== (+ y 1) 256) 42 0))
+                 (instance wide64 wide Word)
+                 (contract main (params) (returns u64) (uses))
+                 (fn main () (if (== (narrow64 255 0) 0) (wide64 0 255) 0)))""")
 
         reject('missing function binder', CANONICAL.replace('(fn plus (x)', '(fn plus ()'))
         reject('binder differs', CANONICAL.replace('(fn plus (x)', '(fn plus (y)'))
