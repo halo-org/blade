@@ -1,29 +1,23 @@
 /* From this directory, with the bootstrapped compiler on PATH:
- * blade build --emit=obj --nonfunc words.blade -o words.o
+ * blade build --emit=obj --emit-header=words.h --nonfunc words.blade -o words.o
  * readelf -a words.o
  * gcc -O2 -Wl,-z,text -fPIE -pie host.c words.o -o pie && ./pie
  * gcc -O2 -Wl,-z,text -fno-pie -no-pie host.c words.o -o plain && ./plain
  */
 #include <assert.h>
-#include <stdint.h>
+#include "words.h"
 #include <string.h>
 
-struct stats {
+struct Stats {
     uint64_t sum;
     uint64_t count;
 };
-
-extern uint64_t weighted(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-extern uint64_t checksum(const uint8_t *, uint64_t);
-extern uint64_t upper(const uint8_t *, uint64_t, uint8_t *, uint64_t);
-extern uint64_t initials(uint64_t);
-extern uint64_t record(struct stats *, const uint8_t *, uint64_t);
 
 int main(void) {
     const uint8_t input[] = { 'a', 0, 'Z', 0xff, 'm' };
     const uint8_t expected[] = { 'A', 0, 'Z', 0xff, 'M', 42 };
     uint8_t output[] = { 0, 0, 0, 0, 0, 42 };
-    struct stats result = { 0, 0 };
+    struct Stats result = { 0, 0 };
     uint8_t full[65];
     memset(full, 0xff, sizeof full);
 
