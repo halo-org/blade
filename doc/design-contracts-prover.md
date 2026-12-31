@@ -68,7 +68,8 @@ type        ::= name | "(ref" name ")" | "(mut-ref" name ")"
 ghost       ::= "(ghost-enum" name ghostcase+ ")"
               | "(spec-fn" name formals? inputs returns requires? decreases? expr ")"
               | "(ghost-fn" name formals? inputs requires? ensures decreases? tactic+ ")"
-              | "(proof" name tactic+ ")"
+              | "(proof" name namedproof ")"
+namedproof  ::= decreases tactic* | tactic+
 ghostcase   ::= label type* ")"
 quantifier  ::= "(forall" quantified ")" | "(exists" quantified ")"
 quantified  ::= "(" member+ ")" expr | name expr expr expr?
@@ -119,7 +120,8 @@ Lower legacy signatures with their original defaults. Do not infer new
 permissions in old code. Migrate typed parameters, generic needs, attributes
 and clauses into contracts. Give a destructured parameter a fresh name and
 use field projections in clauses. Move the pattern to the body header. Move
-proof steps to a named proof. Expand previously implicit export access modes
+the runtime recursion measure and proof steps to a named proof. A proof
+with only a `decreases` clause is valid. Expand implicit export access modes
 and write `(uses)` for an empty row. Rewrite operation declarations but keep
 handler methods typed. Migrate the compiler, library, examples, fixtures,
 formatting and diagnostics together. Train 3 drops the classification pass
@@ -154,16 +156,16 @@ productions, excluding unused internal tokens:
 
 | Profile | Expanded rules | Terminals | Unique predictions |
 | --- | ---: | ---: | ---: |
-| Full | 113 | 117 | 1851 |
-| Core | 113 | 116 | 1847 |
-| Full migration | 115 | 118 | 2087 |
-| Core migration | 115 | 117 | 2083 |
+| Full | 114 | 117 | 1860 |
+| Core | 114 | 116 | 1856 |
+| Full migration | 116 | 118 | 2096 |
+| Core migration | 116 | 117 | 2092 |
 
 Regenerate the head lookup, token labels, prediction tables and diagnostic
 sets together. Update the reference token list to admit `(params`. Keep
 existing token ordinals stable where they identify normalized nodes. Check
 the 8-bit continuation limit in [Parse](../compiler/syntax/parse.blade).
-The overlay needs 162 states, or 173 during migration, including state zero.
+The overlay needs 163 states, or 174 during migration, including state zero.
 
 ## Name resolution and contracts
 
@@ -286,9 +288,11 @@ promise, even on private functions. Never silently widen a written field.
 
 ### Access and effects
 
-A `slice` or `ref` denotes a shared loan. A `mut-slice` or `mut-ref` denotes
-an exclusive loan. Do not infer mutability from the body. Convert older
-writable references to `mut-ref` at migration, including their call sites.
+A `slice` is shared. A `mut-slice` or `mut-ref` is exclusive. A `ref` is
+shared unless its parameter has an explicit write permission. Preserve
+`(x (ref T))` with `(uses (write x))` and the corresponding call sites
+during migration. Do not infer write permission from the body or change
+these parameters to `mut-ref`.
 Keep by-value aggregate reads distinct from permission to mutate storage
 reachable through an aggregate. Check loan aliases and lifetime separately
 from the effect row.
@@ -299,7 +303,8 @@ from the effect row.
    passed by value need no access. Project a field, index, window, alias or
    destructured binder back to all possible parameter roots. Join reads and
    writes there. Local storage that cannot escape has no outward access.
-   Reject a write through a shared loan, even if an annotation says write.
+   Reject writes through shared loans. In particular, a write annotation
+   cannot make a `slice` mutable.
 2. Add the capabilities required by primitive operations. Add each called
    row, mapping formal accesses to actual roots. Remove an effect only where
    a complete handler covers it. Include the handler's own outward row.
@@ -596,7 +601,8 @@ charges the shared fuel or a bounded solver-local sub-budget.
 
 In `euf.blade` call `euf-init(nodes,edges,diseqs,levels)`, then `euf-intern`
 in term order. Check the returned ID before narrowing to `u32`. Keep an ID
-map if the local pool omits terms. Seal with `euf-start`. Use `euf-push`
+map if the local pool omits terms. Seal once with `euf-start`. It returns
+false if already sealed. Read `euf-status` for the result. Use `euf-push`
 and `euf-pop` for levels and `euf-assume(g,a,b,negative,clauseIndex)` for
 trail facts. `euf-equal` is a query, not evidence. `euf-explain` and
 `euf-explain-conflict` write local records
@@ -626,10 +632,15 @@ round limit and a step cap. Read `seq-view` for the resulting terms,
 children, proofs, literals and status. Rebase the clause offsets in the
 writer. Sequence rules need no refs or data.
 
-Run sequence matching in increasing trigger ID then rule ID, with at most
-two rounds. A round visits only terms present at its start. Deduplicate
-instances and charge the instantiation limit before appending terms. All
-modules take finite budgets. Charge before each decision, propagation,
+First create `Diff` witnesses for input sequence equalities. Run one or
+two rounds. Each round first processes structural facts, views and
+concatenations, then reads of updates. Each stage visits new triggers in
+increasing ID order up to the term count at the start of that stage.
+This lets a projected read trigger an update in the same round without
+feeding new reads back into their own stage. Deduplicate instances and
+charge the instantiation limit before appending terms.
+
+All modules take finite budgets. Charge before each decision, propagation,
 learned clause, theory operation, instantiation or expansion. No budget
 wrap, implicit retry or unlimited sentinel. A depleted counter, full arena,
 unavailable explanation or arithmetic overflow ends that attempt without
@@ -1029,11 +1040,12 @@ through an older reference spelling:
   (return unit))
 ```
 
-After, callers supply an exclusive loan. The postcondition still preserves
-term and vote. Writing the role does not imply preservation of either.
+After migration the reference type and write permission stay the same.
+The postcondition still preserves term and vote. Writing the role does
+not imply preservation of either.
 
 ```blade
-(contract raft-restart (params (r (mut-ref Replica))) (returns unit)
+(contract raft-restart (params (r (ref Replica))) (returns unit)
   (uses (write r))
   (bounds (stack 32) (steps 54))
   (ensures (== r.role Follower) (== r.term (old r.term)) (== r.vote (old r.vote))))
