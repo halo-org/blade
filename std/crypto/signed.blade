@@ -1,0 +1,125 @@
+(module Signed
+  (pure)
+  (export sign-hmac-hex verify-hmac-hex within-replay-window sign-timestamped
+    verify-timestamped)
+  (import Ct Hmac Encoding)
+
+  (fn sign-hmac-hex ((key (slice u8)) (message (slice u8)) (out (mut-slice u8))) bool
+    (ct)
+    (uses (read key message) (write out))
+    (bounds (stack 1152) (heap 0) (steps 44000000))
+    (spec
+      (ensures
+        (implies result (== (len out) 64))
+        (implies result (<= (len message) 65536))
+        (implies result (<= (len key) 65536))))
+
+    (when (!= (len out) 64) (return false))
+    (when (> (len key) 65536) (return false))
+    (when (> (len message) 65536) (return false))
+    (let (mut digest) (type (array u8 32)))
+    (hmac-sha256 key message digest)
+    (return (hex-encode digest out)))
+
+  (fn verify-hmac-hex ((key (slice u8)) (message (slice u8)) (tag (slice u8))) bool
+    (ct)
+    (uses (read key message tag))
+    (bounds (stack 1320) (heap 0) (steps 46000000))
+    (spec
+      (ensures
+        (implies result (== (len tag) 64))
+        (implies result (<= (len message) 65536))
+        (implies result (<= (len key) 65536))))
+
+    (when (!= (len tag) 64) (return false))
+    (when (> (len key) 65536) (return false))
+    (when (> (len message) 65536) (return false))
+    (let (mut expected) (type (array u8 64)))
+    (let valid (sign-hmac-hex key message expected))
+    (return (== (& (u64 valid) (ct_eq_bytes expected tag)) 1)))
+
+  (fn within-replay-window ((now u64) (stamp u64) (skew u64)) bool
+    (bounds (stack 64) (heap 0) (steps 48))
+    (spec
+      (ensures
+        (== result
+          (or
+            (and (>= now stamp) (<= (- now stamp) skew))
+            (and (< now stamp) (<= (- stamp now) skew))))))
+
+    (return
+      (or
+        (and (>= now stamp) (<= (- now stamp) skew))
+        (and (< now stamp) (<= (- stamp now) skew)))))
+
+  (fn stamp-frame ((stamp u64) (payload (slice u8)) (frame (array u8 65536))) u64
+    (uses (read payload) (write frame))
+    (bounds (stack 128) (heap 0) (steps 860000))
+    (spec
+      (ensures (<= result 65535)))
+
+    (let (mut n) (type u64 stamp))
+    (let (mut start) (type u64 19))
+    (for i 0 20
+      (when (or (== i 0) (!= n 0))
+        (set! start (- 19 i))
+        (set! (at frame start) (+ 48 (% n 10)))
+        (set! n (/ n 10))))
+
+    (let width (- 20 start))
+    (for i 0 20
+      (when (< i width) (set! (at frame i) (at frame (+ start i)))))
+
+    (set! (at frame width) 46)
+    (let offset (+ width 1))
+    (let size (len payload))
+    (when (> size (- 65536 offset)) (return 0))
+    (assert (<= size 65534))
+    (for i 0 size
+      (set! (at frame (+ offset i)) (at payload i)))
+
+    (let last (+ width size))
+    (assert (<= last 65535))
+    (return (u16 last)))
+
+  (fn sign-timestamped
+    ((key (slice u8)) (stamp u64) (payload (slice u8)) (out (mut-slice u8))) bool
+    (uses (read key payload) (write out))
+    (bounds (stack 67200) (heap 0) (steps 46000000))
+    (spec
+      (ensures
+        (implies result (== (len out) 64))
+        (implies result (<= (len payload) 65534))
+        (implies result (<= (len key) 65536))))
+
+    (when (!= (len out) 64) (return false))
+    (when (> (len key) 65536) (return false))
+    (when (> (len payload) 65534) (return false))
+    (let (mut frame) (type (array u8 65536)))
+    (let last (stamp-frame stamp payload frame))
+    (when (== last 0) (return false))
+    (return (sign-hmac-hex key (window frame 0 (+ last 1)) out)))
+
+  (fn verify-timestamped
+    ((key (slice u8))
+      (stamp u64)
+      (payload (slice u8))
+      (tag (slice u8))
+      (now u64)
+      (skew u64)) bool
+    (uses (read key payload tag))
+    (bounds (stack 67200) (heap 0) (steps 48000000))
+    (spec
+      (ensures
+        (implies result (== (len tag) 64))
+        (implies result (<= (len payload) 65534))
+        (implies result (<= (len key) 65536))))
+
+    (when (!= (len tag) 64) (return false))
+    (when (> (len key) 65536) (return false))
+    (when (> (len payload) 65534) (return false))
+    (when (not (within-replay-window now stamp skew)) (return false))
+    (let (mut frame) (type (array u8 65536)))
+    (let last (stamp-frame stamp payload frame))
+    (when (== last 0) (return false))
+    (return (verify-hmac-hex key (window frame 0 (+ last 1)) tag))))
