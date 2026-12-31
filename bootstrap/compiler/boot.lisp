@@ -218,7 +218,8 @@
 (define index-exports (lambda (xs name)
   (if (pair? xs)
     (begin
-      (index-export (car xs) name (assq (car xs) (vector-ref exported (symbol-slot (car xs)))))
+      (if (pair? (car xs)) nil
+        (index-export (car xs) name (assq (car xs) (vector-ref exported (symbol-slot (car xs))))))
       (index-exports (cdr xs) name)) nil)))
 ; Erase only the optional, empty marker in the module header. Boot does
 ; not establish purity. The native compiler checks the resolved closure.
@@ -243,6 +244,237 @@
         (if (= k 'uses)
           (begin (capabilities (cdr (car xs))) (implementation (cdr xs) #f))
           (if (= k 'meta) (error "unexpected meta") xs)))))))
+; Contract slots are (name module declaration implementation . used).
+; Keep this namespace separate from callable exports. Collect local slots
+; before pairing any function, then resolve bases after reading all files.
+(define contract-scopes nil)
+(define public-contracts nil)
+(define use-contract (lambda (slot)
+  (set-cdr! (rest3 slot) #t) slot))
+(define contract-export (lambda (m slots key)
+  (if (if (= (car key) 'contract) (= (count key) 2) #f) nil
+    (fail "expected contract export" key))
+  (let ((name (second key)))
+    (let ((slot (assq name slots)) (qualified (qualify (second m) name)))
+      (if (not slot) (fail "unknown contract export" name) nil)
+      (if (assq qualified public-contracts) (fail "duplicate contract export" name) nil)
+      (set! public-contracts (bind qualified (use-contract slot) public-contracts))))))
+(define contract-import (lambda (name imports)
+  (if (null? imports) (fail "unknown base contract" name)
+    (let ((found (assq (qualify (car imports) name) public-contracts)))
+      (if found (cdr found) (contract-import name (cdr imports)))))))
+(define contract-target (lambda (m name)
+  (let ((local (assq name (lookup m contract-scopes))) (imports (cdr (fourth m))))
+    (use-contract (if local local
+      (let ((found (assq name public-contracts)))
+        (if (if found (member (second (second (cdr found))) imports) #f)
+          (cdr found) (contract-import name imports))))))))
+(define signature-owners nil)
+(define base-contract (lambda (slot path)
+  (if (member slot path) (fail "cyclic contract refinement" (car slot)) nil)
+  (let ((d (third slot)))
+    (if (symbol? (third d))
+      (base-contract (contract-target (second slot) (third d)) (cons slot path)) slot))))
+(define signature-of (lambda (slot) (rest2 (third (base-contract slot nil)))))
+(define signature-body (lambda (sig)
+  (if (= (head (car sig)) 'generic) (cdr sig) sig)))
+(define signature-options (lambda (xs allowed)
+  (if (pair? xs)
+    (let ((k (head (car xs))))
+      (if (not (assq k allowed)) (fail "invalid contract clause" k) nil)
+      (if (assq k (cdr xs)) (fail "duplicate contract clause" k) nil)
+      (if (assq k '((extern) (ct) (stack-fuel) (intrinsic)))
+        (let ((n (count (car xs))))
+          (if (if (= k 'ct) (= n 1) (if (= k 'extern) (if (= n 3) #t (= n 2)) (= n 2)))
+            nil (fail "invalid attribute arity" k))) nil)
+      (if (assq k '((requires) (ensures))) (set-cdr! (car xs) nil) nil)
+      (signature-options (cdr xs) allowed)) nil)))
+(define check-signature (lambda (sig native)
+  (if (= (head (car sig)) 'params) nil (error "expected contract params"))
+  (if (if (= (head (second sig)) 'returns) (= (count (second sig)) 2) #f) nil
+    (error "expected contract returns"))
+  (let ((names nil))
+    (each (lambda (p)
+      (if (if (symbol? (car p)) (= (count p) 2) #f) nil (fail "bad contract parameter" p))
+      (if (if (= (car p) 'result) #t (member (car p) names))
+        (fail "bad contract parameter name" (car p)) nil)
+      (set! names (cons (car p) names))) (cdr (car sig))))
+  (signature-options (rest2 sig)
+    (if native '((ct) (extern) (uses) (bounds) (stack-fuel) (intrinsic) (requires) (ensures))
+      '((ct) (uses) (bounds) (requires) (ensures))))))
+(define declared-effects #f)
+(define prepare-effect (lambda (d)
+  ; Declarations alone have no code. Invoking or handling an operation
+  ; still requires the native compiler, just as an open effect row does.
+  (set! declared-effects #t)
+  (each (lambda (op)
+    (if (= (car op) 'contract) (check-signature (rest2 op) #f)
+      (if (= (car op) 'op) nil (fail "invalid operation" op)))) (rest2 d))
+  (set-cdr! (cdr d) nil)))
+(define collect-contracts (lambda (m ds)
+  (let ((slots nil))
+    (each (lambda (d)
+      (if (= (car d) 'contract)
+        (begin
+          (if (assq (second d) slots) (fail "duplicate contract" (second d)) nil)
+          (if (symbol? (third d)) (signature-options (rest3 d) '((ct) (bounds) (ensures)))
+            (check-signature (signature-body (rest2 d)) #t))
+          (set! slots (cons (cons (second d) (cons m (cons d (cons #f #f)))) slots))) nil)) ds)
+    (set! contract-scopes (bind m slots contract-scopes))
+    (each (lambda (key) (if (pair? key) (contract-export m slots key) nil)) (exports m))
+    (each (lambda (d)
+      (if (= (car d) 'fn)
+        (let ((slot (assq (second d) slots)))
+          (if slot
+            (begin
+              (if (fourth slot) (fail "duplicate function" (second d)) nil)
+              (set-car! (rest3 (use-contract slot)) d))
+            (prepare-decls d nil)))
+        (if (= (car d) 'instance) nil (prepare-other d (car d))))) ds))))
+(define type-count (lambda (xs)
+  (if (if (pair? xs) (symbol? (car xs)) #f) (+ 1 (type-count (cdr xs))) 0)))
+(define check-need (lambda (m need)
+  (if (if (= (head need) 'needs) (= (count need) 3) #f) nil (fail "invalid need" need))
+  (let ((target (third need)))
+    (if (= (car target) 'contract) (check-signature (cdr target) #f)
+      (let ((sig (signature-of (contract-target m (car target)))))
+        (if (= (count (cdr target))
+              (if (= (head (car sig)) 'generic) (type-count (cdr (car sig))) 0)) nil
+          (fail "contract type arity" target)))))))
+; Rebuild every parameter pair: signature-size later overwrites the type
+; and tail with a canonical type and frame displacement. Two refinements
+; must never share those cells, even when they have identical signatures.
+(define binder-key (lambda (x)
+  (if (if (pair? x) (= (car x) 'mut) #f)
+    (if (= (count x) 2) (second x) (fail "invalid mutable binder" x)) x)))
+(define typed-binders (lambda (xs ps)
+  (if (null? ps) (if (null? xs) nil (error "too many function binders"))
+    (begin
+      (if (null? xs) (error "missing function binder") nil)
+      (let ((name (binder-key (car xs))) (p (car ps)))
+        (if (if (pair? name) #t (if (= name '_) #t (= name (car p)))) nil
+          (fail "binder differs from contract" name))
+        (cons (pair name (second p)) (typed-binders (cdr xs) (cdr ps))))))))
+(define same-names (lambda (a b)
+  (if (null? a) (null? b)
+    (if (null? b) #f (if (= (car a) (car b)) (same-names (cdr a) (cdr b)) #f)))))
+(define check-binders (lambda (xs seen)
+  (if (pair? xs)
+    (let ((key (binder-key (car xs))))
+      (if (pair? key)
+        (begin
+          (if (null? (cdr key)) (error "expected record pattern") nil)
+          (set! seen (check-binders key seen)))
+        (if (= key '_) nil
+          (begin
+            (if (member key seen) (fail "duplicate function binder" key) nil)
+            (set! seen (cons key seen)))))
+      (check-binders (cdr xs) seen)) seen)))
+; A final conditional can supply a value instead of two statement blocks.
+; Reuse the boot emitter's existing branch and explicit return lowering.
+(define tail-arm (lambda (value)
+  (if (= (head value) 'body)
+    (begin (if (pair? (cdr value)) (lower-tail (cdr value) #t) nil) value)
+    (pair 'body (if (= (head value) 'if) (tail-if value) (pair 'return value))))))
+(define tail-if (lambda (x)
+  (cons 'if (cons (second x) (pair (tail-arm (third x)) (tail-arm (fourth x)))))))
+(define lower-tail (lambda (xs nested)
+  (if (pair? (cdr xs)) (lower-tail (cdr xs) nested)
+    (let ((x (car xs)))
+      (if (= (head x) 'return) (begin (set! x (second x)) (set! nested #f)) nil)
+      (if (= (head x) 'if) (set-car! xs (tail-if x))
+        (if (if nested (not (assq (head x) '((let) (set!) (when) (for) (while) (match)
+                                            (cond) (by) (assert)))) #f)
+          (set-car! xs (pair 'return x)) nil))))))
+(define pair-body (lambda (d sig)
+  (let ((args (typed-binders (third d) (cdr (car sig)))) (body (rest3 d))
+        (uses (assq 'uses sig)) (external (assq 'extern sig)))
+    (if (null? body) (error "missing implementation") nil)
+    (check-binders (third d) nil)
+    (if (= (second (second sig)) 'unit) nil (lower-tail body #f))
+    (if uses (capabilities (cdr uses)) nil)
+    (if external
+      (begin
+        (if (if (null? (cdr body)) (if (pair? (car body)) (same-names external (car body)) #f) #f)
+          nil (fail "extern body differs from contract" (second d)))
+        ; Boot writes a closed ELF, not a relocatable object. Reserve the
+        ; adapter name so a call cannot fall through to a different import.
+        (set-car! d 'extern-adapter))
+      (if (= (head (car body)) 'extern) (error "missing extern clause") nil))
+    (set-cdr! (cdr d) (cons args (cons (second (second sig)) body))))))
+(define prepare-slot (lambda (slot)
+  (let ((base (base-contract slot nil)) (d (fourth slot)))
+    (let ((sig (rest2 (third base))) (owner (second base)))
+      (if d (pair-body d (signature-body sig)) nil)
+      (if (= (head (car sig)) 'generic)
+        (begin
+          (each (lambda (arg) (if (pair? arg) (check-need owner arg) nil)) (cdr (car sig)))
+          (if d (set-car! d 'template) nil))
+        ; A local type must not shadow a type from the defining contract.
+        (if (if d (not (= owner (second slot))) #f)
+          (set! signature-owners (bind d owner signature-owners)) nil))))))
+; A canonical template emits no code of its own. Local instances replace
+; type and operation formals in a fresh copy, including recursive calls.
+(define template-args (lambda (formals actuals env)
+  (if (null? formals) (if (null? actuals) env (error "extra instance argument"))
+    (begin
+      (if (null? actuals) (error "missing instance argument") nil)
+      (let ((f (car formals)))
+        (template-args (cdr formals) (cdr actuals)
+          (bind (if (pair? f) (second f) f) (car actuals) env)))))))
+(define specialize-name (lambda (x args)
+  (let ((p (assq x args))) (if p (cdr p) x))))
+(define specialize-type (lambda (t args)
+  (if (pair? t) (cons (car t) (cons (specialize-type (second t) args) (rest2 t)))
+    (specialize-name t args))))
+; Substitute call heads and type positions, never ordinary value names,
+; field selectors or binding patterns that happen to have the same spelling.
+(define specialize-body (lambda (xs args)
+  (if (null? xs) nil
+    (let ((x (car xs)))
+      (if (pair? x)
+        (let ((k (car x)) (tail (cdr x)))
+          (if (assq k '((type) (cast) (view-as) (sizeof) (buffer) (slice) (mut-slice)))
+            (set! tail (cons (specialize-type (car tail) args) (specialize-body (cdr tail) args)))
+            (set! tail (specialize-body tail args)))
+          (set! x (cons (specialize-name k args) tail))) nil)
+      (cons x (specialize-body (cdr xs) args))))))
+(define specialize-params (lambda (xs args)
+  (if (null? xs) nil
+    (cons (pair (car (car xs)) (specialize-type (second (car xs)) args))
+      (specialize-params (cdr xs) args)))))
+; Type arguments belong to the instance site, even if the surrounding
+; signature belongs to an imported base. Defer resolving these names
+; until all modules have been registered. Do not substitute operations
+; or the template's recursive name into a signature.
+(define type-arguments (lambda (formals actuals site)
+  (if (if (pair? formals) (symbol? (car formals)) #f)
+    (bind (car formals) (if site (cons '$actual (cons site (car actuals))) (car actuals))
+      (type-arguments (cdr formals) (cdr actuals) site)) nil)))
+(define instantiate (lambda (d slots)
+  (let ((slot (assq (third d) slots)))
+    (if (if slot (if (fourth slot) (= (car (fourth slot)) 'template) #f) #f) nil
+      (fail "generic declarations require Direct" (second d)))
+    (let ((base (base-contract slot nil)) (sig (rest2 (fourth slot))))
+      (let ((formals (cdr (third (third base)))) (owner (second base)) (site (second slot)))
+        (if (= owner site) (set! site #f)
+          (set! signature-owners (bind d owner signature-owners)))
+        (let ((args (template-args formals (rest3 d) (bind (third d) (second d) nil))))
+          (let ((types (type-arguments formals (rest3 d) site)))
+            (set-car! d 'fn)
+            (set-cdr! (cdr d) (cons (specialize-params (car sig) types)
+              (cons (specialize-type (second sig) types)
+                (specialize-body (rest2 sig) args)))))))))))
+(define lower-contracts (lambda (scope)
+  (each prepare-slot (cdr scope))
+  (each (lambda (d) (if (= (car d) 'instance) (instantiate d (cdr scope)) nil))
+    (rest2 (rest2 (car scope))))))
+(define finish-contracts (lambda (scope)
+  (each (lambda (slot)
+    (if (if (fourth slot) #f (member (car slot) (exports (car scope))))
+      (fail "contract has no callable export" (car slot)) nil)
+    (if (cdr (rest3 slot)) nil (fail "unused contract" (car slot)))
+    (set-cdr! (third slot) nil)) (cdr scope))))
 ; Discard ghost clauses as each module arrives. This keeps them out of
 ; the live set if the reader collects before processing a later file.
 (define prepare-decls (lambda (d xs)
@@ -259,7 +491,8 @@
   (if (if (= k 'struct) (= (head (third d)) 'open-record) #f)
     (set-cdr! (cdr d) (cdr (rest2 d))) nil)
   (if (= k 'meta) (error "unexpected meta") nil)
-  (if (= k 'effect) (no-effects d) nil)
+  (if (= k 'effect) (prepare-effect d) nil)
+  (if (assq k '((ghost-enum) (spec-fn) (ghost-fn) (proof))) (set-cdr! d nil) nil)
   (if (= k 'pure) (error "misplaced (pure)") nil)
   (if (if (assq k '((struct) (enum))) (= (head (third d)) 'generic) (= k 'instance))
     (fail "generic declarations require Direct" (second d)) nil)))
@@ -270,8 +503,11 @@
   (if (= (head (third m)) 'export) nil (error "expected export"))
   (if (= (head (fourth m)) 'import) nil (error "expected import"))
   (if (= (car m) 'module) nil (error "expected module"))
-  (set! m (rest2 (rest2 m)))
-  (if (pair? m) (prepare-decls (car m) (cdr m)) nil)))
+  (let ((ds (rest2 (rest2 m))))
+    (if (assq 'contract ds) (collect-contracts m ds)
+      (begin
+        (each (lambda (key) (if (pair? key) (contract-export m nil key) nil)) (exports m))
+        (if (pair? ds) (prepare-decls (car ds) (cdr ds)) nil))))))
 ; Use the same private bucket for the duplicate check and insertion.
 ; Then reuse slot for the export entry. Publish a name only if both
 ; the spelling and the declaring module match the reserved binding.
@@ -291,7 +527,7 @@
 (define register-items (lambda (m xs)
   (if (pair? xs)
     (begin
-      (if (assq (car (car xs)) '((fn) (const) (struct) (enum) (type)))
+      (if (assq (car (car xs)) '((fn) (const) (struct) (enum) (type) (extern-adapter)))
         (register-item m (car xs) (car (cdr (car xs))) (cons m (car xs))
           (% (symbol-slot (car (cdr (car xs)))) private-slots) #f) nil)
       (register-items m (cdr xs))) nil)))
@@ -364,7 +600,8 @@
   (if (= t 'u64) t
     (if (pair? t)
       (if (assq (car t) '((struct) (enum))) t
-        (cons (car t) (cons (canonical (car (cdr t))) (cdr (cdr t)))))
+        (if (= (car t) '$actual) (in-module (second t) (lambda () (canonical (rest2 t))))
+          (cons (car t) (cons (canonical (car (cdr t))) (cdr (cdr t))))))
       (if (= t 'bytes) '(slice u8)
         (if (assq t widths) t (named-type t (find-name t (symbol-slot t)))))))))
 (define member-type (lambda (t ft)
@@ -1360,6 +1597,9 @@
   (if (pair? xs)
     (begin
       (set! active (car (car xs)))
+      (if (pair? signature-owners)
+        (let ((owner (assq (cdr (car xs)) signature-owners)))
+          (if owner (set! active (cdr owner)) nil)) nil)
       (set-car! (cdr (car xs)) (signature-size (cdr (cdr (cdr (car xs))))))
       (signatures (cdr xs))) nil)))
 (define signature-size (lambda (sig)
@@ -1445,7 +1685,8 @@
   (if item
     (if (= (car (cdr item)) 'struct) (construct (cdr item) (cdr x))
       (if (= (car (cdr item)) 'enum) (tag-value (cons 'tag (cons (cdr item) x)))
-        (fail "expected function" (third item))))
+        (if (= (car (cdr item)) 'extern-adapter) (fail "extern calls require Direct" (third item))
+          (fail "expected function" (third item)))))
     (begin (set! item (constructor (car x) unions #f)) (make-variant (car item) (cdr item) (cdr x))))))
 (define restore-constant (lambda (m bindings t) (set! active m) (set! env bindings) t))
 (define constant (lambda (item)
@@ -1884,14 +2125,37 @@
   ; Only the signature is needed for later calls. Drop the lowered body
   ; so a collection does not copy it along with the remaining syntax.
   (set-cdr! result nil)))
+; Destructuring consumes one ABI slot per input, not one per leaf. Delay
+; projections until layouts and parameter offsets have been resolved.
+(define patterns nil)
+(define bind-pattern (lambda (keys t off)
+  (let ((record (effective t)))
+    (if (= (head record) 'struct) nil (error "expected record parameter"))
+    (let ((fs (fields record)))
+      (each (lambda (key)
+        (if (null? fs) (error "too many pattern fields") nil)
+        (set! key (binder-key key))
+        (if (= key '_) nil
+          (begin
+            (slot #t t off)
+            (let ((ty (field-slot #t (cdr (car fs)))))
+              (if (pair? key)
+                (begin
+                  (bind-value '$pattern ty)
+                  (bind-pattern key ty (rest2 (car env))))
+                (bind-value key ty)))))
+        (set! fs (cdr fs))) keys)
+      (if (pair? fs) (error "missing pattern field") nil)))))
 ; Check names in binding order, just before lowering the body.
 (define check-params (lambda (xs)
   (if (null? xs) nil
     (begin
       (if (null? (cdr xs)) nil (check-params (cdr xs)))
-      (set! xs (car (car xs)))
-      (if (= xs (vector-ref simple-names (symbol-slot xs))) nil
-        (check-name xs (symbol->bytes xs)))))))
+      (if (pair? (car (car xs))) (set! patterns (cons (car xs) patterns))
+        (begin
+          (set! xs (car (car xs)))
+          (if (= xs (vector-ref simple-names (symbol-slot xs))) nil
+            (check-name xs (symbol->bytes xs)))))))))
 (define prologue "\x55\x48\x89\xe5\x48\x81\xec\x00\x00\x00\x00")
 ; Startup requires a main function, so this list is nonempty. Carry the
 ; current declaration alongside the list of items, as in prepare-decls.
@@ -1908,10 +2172,15 @@
       (if (= result-type 'unit) 'unit (if (= result-type 'bool) 'false #f))))
   ; push rbp, mov rbp,rsp, sub rsp,imm32. Patch the final four bytes.
   (set! pc (bytes-copy! (if (> pc code-limit) (grow (length prologue)) image) pc prologue))
-  (emit-body (cdr d) (- pc 4))
+  (let ((size (- pc 4)))
+    (if (pair? patterns)
+      (begin
+        (each (lambda (p) (bind-pattern (car p) (second p) (rest2 p))) patterns)
+        (set! patterns nil)) nil)
+    (emit-body (cdr d) size))
   (if (pair? (cdr xs)) (emit-functions (cdr xs) (cdr (car (cdr xs)))) nil)))
 (define startup (lambda ()
-  (if (not entry) (error "missing main") nil)
+  (if (not entry) (if declared-effects (no-effects #f) (error "missing main")) nil)
   (header) (le 0xe78949 3) ; preserve initial Linux rsp in r15
   (let ((arity (count (third (cdr entry)))))
     (if (> arity 2) (error "main arity") nil)
@@ -1942,6 +2211,9 @@
       (set-car! xs (read-s1 (read-file (car xs))))
       (each prepare-module (car xs))) nil)))
 (read-modules files)
+(each lower-contracts contract-scopes)
+(each finish-contracts contract-scopes)
+(set! contract-scopes nil) (set! public-contracts nil)
 (each (lambda (ms) (each register-module ms)) files)
 (set! files nil)
 (define finish-type (lambda (t)
@@ -1952,6 +2224,7 @@
 (set! image (make-bytes (+ limit 8)))
 (startup)
 (signatures functions)
+(set! signature-owners nil)
 (emit-functions functions (cdr (car functions)))
 ; Patch two sites per step of the final walk. Each site still uses
 ; its own end PC, including an unpaired last site.
