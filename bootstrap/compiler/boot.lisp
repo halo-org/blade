@@ -1754,7 +1754,7 @@
     (if (if (number? nr) (if (< nr 0) #f (<= nr 0xffffffff)) #f)
       (syscall (car x) args (count args) nr (second p))
       (fail "expected literal syscall number" (car x)))))))
-  '((syscall2 2) (syscall3 3) (syscall4 4) (syscall5 5)))
+  '((syscall1 1) (syscall2 2) (syscall3 3) (syscall4 4) (syscall5 5) (syscall6 6)))
 (install '(argv) (lambda (x)
   (expr (second x))
   (le 0x073b49 3) (guard 0x83) ; argc at [r15]
