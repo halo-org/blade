@@ -1,0 +1,238 @@
+(module ParallelProveTest
+  (export main)
+  (import ProofKernel ParallelProve)
+
+  (struct Fixture
+    (terms (array u32 24))
+    (children (array u32 4))
+    (assumptions (array u32 2))
+    (literals (array u32 1))
+    (digest (array u32 8))
+    (pool (mut-slice u32))
+    (jobs (array ProofJob 64))
+    (stacks (mut-slice ProofStack))
+    (scratch (array u64 96))
+    (out (array ProofResult 64)))
+
+  (fn fixture ((f (ref Fixture))) unit
+    (uses (write f))
+    (bounds (stack 616) (heap 0) (steps 186407))
+
+    (for i 0 2
+      (let v (* 6 i))
+      (set! (at f.terms v) ProofKind.Var)
+      (set! (at f.terms (+ v 1)) 2)
+      (set! (at f.terms (+ v 2)) (u32 i))
+      (let e (+ 12 v))
+      (set! (at f.terms e) ProofKind.App)
+      (set! (at f.terms (+ e 1)) 1)
+      (set! (at f.terms (+ e 2)) ProofOp.Eq)
+      (set! (at f.terms (+ e 3)) (u32 (* 2 i)))
+      (set! (at f.terms (+ e 4)) 2))
+
+    (set! (at f.children 1) 1)
+    (set! (at f.children 2) 1)
+    (set! (at f.assumptions 1) 1)
+    (set! (at f.literals 0) 4)
+    (set! (at f.pool 0) 0x32435042)
+    (set! (at f.pool 1) 2)
+    (set! (at f.pool 2) 4)
+    (set! (at f.pool 3) 4)
+    (set! (at f.pool 4) 1000)
+    (set! (at f.pool 5) 1000)
+    (set! (at f.pool 6) 1000)
+    (set! (at f.pool 7) 6)
+    (for i 0 8
+      (set! (at f.digest i) (u32 (+ 101 i)))
+      (set! (at f.pool (+ 8 i)) (at f.digest i)))
+
+    (for i 0 24
+      (set! (at f.pool (+ 16 i)) (at f.terms i)))
+
+    (for i 0 4
+      (set! (at f.pool (+ 40 i)) (at f.children i)))
+
+    (for i 0 1000
+      (let pos (+ 44 (* 6 i)))
+      (set! (at f.pool (+ pos 1)) (u32 i))
+      (set! (at f.pool (+ pos 2)) 1)
+      (set! (at f.pool (+ pos 3)) (u32 i))
+      (if (== i 0)
+        (body
+          (set! (at f.pool pos) CertRule.Assume)
+          (set! (at f.pool (+ pos 5)) 1))
+        (body
+          (set! (at f.pool pos) CertRule.Sym)
+          (set! (at f.pool (+ pos 4)) 1)
+          (set! (at f.pool (+ 7044 i)) (u32 (- i 1)))))
+      (set! (at f.pool (+ 6044 i)) (u32 (+ 4 (* 2 (& i 1))))))
+
+    (for i 0 8044
+      (set! (at f.pool (+ 8044 i)) (at f.pool i)))
+
+    (let vc
+      (ProofContext f.terms f.children f.assumptions f.literals
+        (window f.terms 0 0) 6 f.digest))
+    (for i 0 64
+      (set! (at f.jobs i) (ProofJob vc (* 8044 (& i 1)) 8044 1000))))
+
+  (fn expected ((out (slice ProofResult)) (mixed bool)) bool
+    (uses (read out))
+    (bounds (stack 80) (heap 0) (steps 3912))
+
+    (for i 0 64
+      (let r (at out i))
+      (when
+        (or
+          (!= r.cert-offset (* 8044 (& i 1)))
+          (!= r.cert-len 8044)
+          (!= r.fuel-used 1000))
+        (return false))
+      (if (and mixed (== (& i 1) 1))
+        (body
+          (when
+            (or
+              (!= r.status ProofStatus.Rejected)
+              (!= r.error-code ProofError.BadProof))
+            (return false)))
+        (body
+          (when (or (!= r.status ProofStatus.Proved) (!= r.error-code ProofError.None))
+            (return false)))))
+
+    (return true))
+
+  (fn compare ((f (ref Fixture)) (mixed bool)) bool
+    (uses linux (write f))
+    (bounds (stack 9056) (heap 0) (steps 2220995269107772399))
+
+    (let (mut baseline) (type (array ProofResult 64)))
+    (let one (parallel-prove f.jobs f.pool 1 f.stacks f.scratch 12 baseline))
+    (when
+      (or
+        (!= one.ranges 1)
+        (!= one.spawned 0)
+        (!= one.processed 64)
+        (not (expected baseline mixed)))
+      (return false))
+    (for k 1 4
+      (let count (<< 1 k))
+      (for j 0 64
+        (set! (at f.out j status) 0))
+
+      (let many (parallel-prove f.jobs f.pool count f.stacks f.scratch 12 f.out))
+      (when
+        (or (!= many.ranges count) (!= many.spawned (- count 1)) (!= many.processed 64))
+        (return false))
+      (for i 0 256
+        (when (!= (at (view-as u64 baseline) i) (at (view-as u64 f.out) i))
+          (return false))))
+
+    (for j 0 7
+      (for i 0 2048
+        (when (!= (at (at f.stacks j pages) i) 0) (return false))))
+
+    (return true))
+
+  (fn edges ((f (ref Fixture))) bool
+    (uses linux (write f))
+    (bounds (stack 7656) (heap 0) (steps 6107736990045618103))
+
+    (for n 0 3
+      (let tiny
+        (parallel-prove (window f.jobs 0 n) f.pool 8 f.stacks f.scratch 12 f.out))
+      (when (or (!= tiny.ranges 1) (!= tiny.spawned 0) (!= tiny.processed n))
+        (return false)))
+
+    (let fallback
+      (parallel-prove f.jobs f.pool 8 (window f.stacks 0 0) f.scratch 12 f.out))
+    (when
+      (or
+        (!= fallback.spawned 0)
+        (!= fallback.processed 64)
+        (not (expected f.out true)))
+      (return false))
+    (let partial
+      (parallel-prove f.jobs f.pool 99 (window f.stacks 0 2) f.scratch 12 f.out))
+    (when (or (!= partial.ranges 8) (!= partial.spawned 2) (not (expected f.out true)))
+      (return false))
+    (let few (parallel-prove f.jobs f.pool 8 f.stacks (window f.scratch 0 36) 12 f.out))
+    (when (or (!= few.ranges 3) (!= few.spawned 2) (not (expected f.out true)))
+      (return false))
+    (let short
+      (parallel-prove f.jobs f.pool 0 f.stacks f.scratch 12 (window f.out 0 63)))
+    (when (or (!= short.processed 0) (!= short.spawned 0)) (return false))
+    (let aliased
+      (parallel-prove
+        (window f.jobs 0 7) f.pool 4 f.stacks f.scratch 12
+        (view-as ProofResult f.scratch)))
+    (when (or (!= aliased.processed 0) (!= aliased.spawned 0)) (return false))
+    (let trusted
+      (parallel-prove f.jobs f.pool 8 f.stacks (view-as u64 f.terms) 12 f.out))
+    (when (or (!= trusted.processed 0) (!= trusted.spawned 0)) (return false))
+    (let no-space (parallel-prove f.jobs f.pool 0 f.stacks f.scratch 0 f.out))
+    (when (or (!= no-space.processed 64) (!= no-space.spawned 0)) (return false))
+    (for i 0 64
+      (when
+        (or
+          (!= (at f.out i status) ProofStatus.Inconclusive)
+          (!= (at f.out i error-code) ProofError.NoScratch))
+        (return false)))
+
+    (set! (at f.jobs 0 cert-offset) 0xffffffffffffffff)
+    (set! (at f.jobs 1 cert-len) 0xffffffffffffffff)
+    (set! (at f.jobs 2 cert-len) 15)
+    (set! (at f.jobs 3 fuel) 999)
+    (let bad (parallel-prove (window f.jobs 0 7) f.pool 4 f.stacks f.scratch 12 f.out))
+    (when (or (!= bad.processed 7) (!= bad.spawned 3)) (return false))
+    (when
+      (or
+        (!= (at f.out 0 error-code) ProofError.BadSpan)
+        (!= (at f.out 1 error-code) ProofError.BadSpan)
+        (!= (at f.out 2 error-code) ProofError.BadHeader)
+        (!= (at f.out 3 error-code) ProofError.NoFuel)
+        (!= (at f.out 3 status) ProofStatus.Inconclusive)
+        (!= (at f.out 4 status) ProofStatus.Proved)
+        (!= (at f.out 5 status) ProofStatus.Rejected)
+        (!= (at f.out 6 status) ProofStatus.Proved))
+      (return false))
+    (return true))
+
+  (fn exercise () bool
+    (uses linux)
+    (bounds (stack 199536) (heap 0) (steps 14991718066476365993))
+
+    (let (mut fixture-data) (type Fixture))
+    (let f (ref fixture-data))
+    (let (mut pool) (type (array u32 16088)))
+    (let (mut stacks) (type (array ProofStack 7)))
+    (set! f.pool pool)
+    (set! f.stacks stacks)
+    (fixture f)
+    (when (> (argc) 1)
+      (let arg (argv 1))
+      (when (!= (len arg) 1) (return false))
+      (let workers (- (u64 (at arg 0)) 48))
+      (when (or (< workers 1) (> workers 8)) (return false))
+      (for i 0 8
+        (let batch (parallel-prove f.jobs f.pool workers f.stacks f.scratch 12 f.out))
+        (when
+          (or
+            (!= batch.processed 64)
+            (!= batch.spawned (- workers 1))
+            (not (expected f.out false)))
+          (return false)))
+
+      (return true))
+    (when (not (compare f false)) (return false))
+    (set! (at f.pool 16087) 999)
+    (when (not (compare f true)) (return false))
+    (return (edges f)))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 199552) (heap 0) (steps 14991718066476366002))
+    (spec
+      (ensures (<= result 1)))
+
+    (when (not (exercise)) (return 1))
+    (return 0)))
