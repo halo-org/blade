@@ -52,6 +52,8 @@
     (bounds (stack 64) (heap 0) (steps 17))
     (spec
       (ensures
+        (== result (Channel buf 0 0 false))
+        (== result.head 0)
         (== result.closed false)
         (== (chan-len result) 0)
         (== (chan-capacity result) (len buf))))
@@ -162,6 +164,7 @@
     (bounds (stack 64) (heap 0) (steps 12))
     (spec
       (ensures
+        (== result.retry 0)
         (== result.phase BreakerPhase.Closed)
         (== result.failures 0)
         (== result.threshold (old threshold))
@@ -308,13 +311,6 @@
     (completed u64)
     (cancelled u64))
 
-  (fn enqueue ((q (mut-ref TimerQueue)) (at-time u64) (id u64)) unit
-    (uses (write q))
-    (bounds (stack 232) (heap 0) (steps 929))
-
-    (assert (!= (schedule q at-time id) 0))
-    (return unit))
-
   (fn start-tasks
     ((clock (ref VirtualClock))
       (q (mut-ref TimerQueue))
@@ -322,18 +318,20 @@
       (goal Goal)
       (delay u64)) unit
     (uses (read clock) (write q slots))
-    (bounds (stack 344) (heap 0) (steps 31900))
+    (bounds (stack 344) (heap 0) (steps 19412))
 
     (let count (len slots))
     (assert (<= count 32))
     (let start (clock-now clock))
     (let later (clock-after clock delay))
-    (when (== goal Goal.Deadline) (enqueue q later count))
-    (for i 0 count
+    (when (== goal Goal.Deadline) (assert (!= (schedule q later count) 0)))
+    (let rest (select (== goal Goal.Hedge) later start))
+    (let pending (TaskSlot false TaskState.Pending 0 0))
+    (for i 0 32
       (invariant (<= i count) (<= i 32))
-      (set! (at slots i) (TaskSlot false TaskState.Pending 0 0))
-      (let deferred (and (== goal Goal.Hedge) (!= i 0)))
-      (enqueue q (select deferred later start) i))
+      (when (== i count) (return unit))
+      (set! (at slots i) pending)
+      (assert (!= (schedule q (select (== i 0) start rest) i) 0)))
 
     (return unit))
 
@@ -363,20 +361,28 @@
     (assert (== slot.state TaskState.Stopped))
     (return unit))
 
-  (fn drain ((slots (mut-slice TaskSlot)) (now u64)) u64
-    (uses TaskDriver)
-    (bounds (stack 8704) (heap 0) (steps 134259239))
+  (fn cancel-pending ((slots (mut-slice TaskSlot))) unit
+    (uses (write slots))
+    (bounds (stack 32) (heap 0) (steps 1200))
 
-    (let count (len slots))
-    (assert (<= count 32))
-    (for i 0 count
-      (invariant (<= i count) (<= i 32))
+    (for i 0 32
+      (invariant (<= i (len slots)) (<= i 32))
+      (when (== i (len slots)) (return unit))
       (when (== (at slots i state) TaskState.Pending)
         (set! (at slots i cancelled) true)))
 
+    (return unit))
+
+  (fn drain ((slots (mut-slice TaskSlot)) (now u64)) u64
+    (uses TaskDriver)
+    (bounds (stack 8704) (heap 0) (steps 134258555))
+
+    (let count (len slots))
+    (assert (<= count 32))
     (let (mut stopped) (type u64 0))
-    (for i 0 count
+    (for i 0 32
       (invariant (<= i count) (<= i 32))
+      (when (== i count) (return stopped))
       (let slot (mut-ref (at slots i)))
       (when slot.cancelled
         (stop-task slot i now)
@@ -396,7 +402,7 @@
 
   (fn run-tasks ((s (mut-ref DetScope)) (slots (mut-slice TaskSlot))) ScopeResult
     (uses TaskDriver (write s slots))
-    (bounds (stack 11264) (heap 0) (steps 138593522))
+    (bounds (stack 11264) (heap 0) (steps 137538602))
 
     (let goal s.goal)
     (let delay s.delay)
@@ -425,7 +431,7 @@
           (when (>= slot.polls 64)
             (return (ScopeResult ScopeStatus.Exhausted id completed 0)))
           (let at-time (clock-after (ref s.clock) event.value))
-          (enqueue (mut-ref queue) at-time id))
+          (assert (!= (schedule (mut-ref queue) at-time id) 0)))
         (body
           (set! completed (+ completed 1))
           (let ok (== event.state TaskState.Succeeded))
@@ -443,7 +449,7 @@
 
   (fn scope-run ((s (mut-ref DetScope)) (slots (mut-slice TaskSlot))) ScopeResult
     (uses TaskDriver (write s slots))
-    (bounds (stack 11520) (heap 0) (steps 272852811))
+    (bounds (stack 11520) (heap 0) (steps 271798410))
     (spec
       (ensures
         (<= result.completed (len slots))
@@ -452,6 +458,7 @@
 
     (let (mut outcome) (type ScopeResult (run-tasks s slots)))
     (let now (scope-now s))
+    (cancel-pending slots)
     (set! outcome.cancelled (drain slots now))
     (assert (== (+ outcome.completed outcome.cancelled) (len slots)))
     (assert (<= outcome.completed (len slots)))
@@ -472,7 +479,7 @@
     ((s (mut-ref DetScope)) (slots (mut-slice TaskSlot)) (jobs (slice TaskDelay)))
     ScopeResult
     (uses (write s slots) (read jobs))
-    (bounds (stack 12544) (heap 0) (steps 272853399))
+    (bounds (stack 12544) (heap 0) (steps 271798998))
     (spec
       (ensures
         (<= result.completed (len slots))
