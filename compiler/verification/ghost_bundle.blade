@@ -1,0 +1,721 @@
+(module GhostBundle
+  (pure)
+  (export ghost-bundle)
+  (import Lex Parse GhostCheck)
+
+  (const Absent u32 0xffffffff)
+
+  (const Forbidden u32 0xfffffffe)
+
+  (const Public u32 1)
+
+  (const ContractOnly u32 2)
+
+  (const Callable u32 4)
+
+  (const Bound u32 8)
+
+  (const Operation u32 16)
+
+  (const LocalPrefix u32 0x80000000)
+
+  (const FieldRef u32 0xfffffffd)
+
+  (struct Bundle
+    (src (slice u8))
+    (tree (mut-slice Node))
+    (info (mut-slice GhostFact))
+    (symbols (mut-slice u32))
+    (table (mut-slice u32))
+    (roots (array u32 128))
+    (visible (array u64 256))
+    (count u32)
+    (error GhostDiagnostic))
+
+  (fn reject ((b (ref Bundle)) (code GhostError) (i u32)) bool
+    (uses (write b))
+    (bounds (stack 40) (heap 0) (steps 8))
+
+    (set! b.error (GhostDiagnostic code i))
+    (return false))
+
+  (fn kind ((b (ref Bundle)) (i u32)) u32
+    (uses (read b))
+    (bounds (stack 24) (heap 0) (steps 15))
+
+    (when (>= i (len b.tree)) (return Absent))
+    (return (at b.tree i kind)))
+
+  (fn after ((b (ref Bundle)) (i u32)) u32
+    (uses (read b))
+    (bounds (stack 24) (heap 0) (steps 15))
+
+    (when (>= i (len b.tree)) (return Absent))
+    (return (at b.tree i end)))
+
+  (fn same ((b (ref Bundle)) (i u32) (start u32) (size u32)) bool
+    (uses (read b))
+    (bounds (stack 80) (heap 0) (steps 98342))
+
+    (when (!= (at b.tree i size) size) (return false))
+    (let off (at b.tree i start))
+    (let n (u64 size))
+    (assert (<= n 4096))
+    (for j 0 n
+      (invariant (<= j n))
+      (when (!= (at b.src (+ j start)) (at b.src (+ j off))) (return false)))
+
+    (return true))
+
+  (fn bucket ((b (ref Bundle)) (owner u32) (start u32) (size u32)) u32
+    (uses (read b))
+    (bounds (stack 192) (heap 0) (steps 12683435))
+
+    (let n (u64 size))
+    (when (> n 4096) (return Absent))
+    (let capacity (len b.table))
+    (let (mut h) (type u64 (% (u64 owner) capacity)))
+    (for j 0 n
+      (invariant (<= j n))
+      (set! h (% (+ (* h 257) (at b.src (+ j start))) capacity)))
+
+    (for step 0 128
+      (invariant (<= step 128))
+      (let id (at b.table h))
+      (when (or (== id 0) (and (== (at b.info id work) owner) (same b id start size)))
+        (return (u32 h)))
+      (set! h (% (+ h 1) capacity)))
+
+    (return Absent))
+
+  (fn intern ((b (ref Bundle)) (owner u32) (i u32)) bool
+    (uses (write b))
+    (bounds (stack 264) (heap 0) (steps 12683498))
+
+    (let h (bucket b owner (at b.tree i start) (at b.tree i size)))
+    (when (== h Absent) (return (reject b GhostError.Capacity i)))
+    (when (== (at b.table h) 0) (set! (at b.table h) i))
+    (let key (at b.table h))
+    (set! (at b.info i symbol) key)
+    (set! (at b.symbols i) key)
+    (return true))
+
+  (fn lookup ((b (ref Bundle)) (owner u32) (start u32) (size u32)) u32
+    (uses (read b))
+    (bounds (stack 248) (heap 0) (steps 12683454))
+
+    (let h (bucket b owner start size))
+    (when (== h Absent) (return Absent))
+    (return (at b.table h)))
+
+  (fn find-unit ((b (ref Bundle)) (start u32) (size u32)) u32
+    (uses (read b))
+    (bounds (stack 152) (heap 0) (steps 12590740))
+
+    (let count (u64 b.count))
+    (assert (<= count 128))
+    (for j 0 count
+      (invariant (<= j count))
+      (when (same b (+ (at b.roots j) 1) start size) (return (u32 j))))
+
+    (return Absent))
+
+  (fn exports-of ((b (ref Bundle)) (root u32)) u32
+    (uses (read b))
+    (bounds (stack 64) (heap 0) (steps 34))
+
+    (let i (+ root 2))
+    (when (== (kind b i) Tok.Pure) (return (+ i 1)))
+    (return i))
+
+  (fn declaration ((k u32)) bool
+    (bounds (stack 16) (heap 0) (steps 57))
+
+    (return
+      (or
+        (== k Tok.SpecFn)
+        (== k Tok.GhostFn)
+        (== k Tok.GhostEnum)
+        (== k Tok.Fn)
+        (== k Tok.Contract)
+        (== k Tok.Const)
+        (== k Tok.Struct)
+        (== k Tok.Enum)
+        (== k Tok.Type)
+        (== k Tok.Instance)
+        (== k Tok.Macro)
+        (== k Tok.Axiom)
+        (== k Tok.Op)
+        (== k Tok.Effect))))
+
+  (fn enclosing ((b (ref Bundle)) (candidate u32) (i u32)) u32
+    (uses (read b))
+    (bounds (stack 88) (heap 0) (steps 11280))
+
+    (let (mut p) (type u32 candidate))
+    (for depth 0 256
+      (invariant (<= depth 256))
+      (when (or (== p 0) (< i (after b p))) (return p))
+      (set! p (at b.info p parent)))
+
+    (return Absent))
+
+  (fn runtime-tag ((pk u32) (k u32)) bool
+    (bounds (stack 16) (heap 0) (steps 13))
+
+    (return (and (== pk Tok.Enum) (!= k Tok.Name) (!= k Tok.Generic))))
+
+  (fn collect ((b (ref Bundle))) bool
+    (uses (write b))
+    (bounds (stack 520) (heap 0) (steps 13311846383660))
+
+    (let n (len b.tree))
+    (assert (<= n 1048576))
+    (let (mut stop) (type u32 0))
+    (let (mut previous) (type u64 0))
+    (let (mut owner) (type u32 0))
+    (let (mut p) (type u32 0))
+    (for index 0 n
+      (invariant (<= index n))
+      (let i (u32 index))
+      (let node (at b.tree i))
+      (let end node.end)
+      (let k node.kind)
+      (let limit (+ (u64 node.start) node.size))
+      (when
+        (or
+          (<= end i)
+          (> end n)
+          (< node.start previous)
+          (> limit (len b.src))
+          (and (== node.size 0) (or (== k Tok.Name) (== k Tok.Head))))
+        (return (reject b GhostError.Tree i)))
+      (set! previous limit)
+      (when (== i stop)
+        (when (>= b.count 128) (return (reject b GhostError.Capacity i)))
+        (when (or (!= k Tok.Module) (< end (+ i 4)) (!= (kind b (+ i 1)) Tok.Name))
+          (return (reject b GhostError.Tree i)))
+        (set! owner b.count)
+        (set! (at b.roots owner) i)
+        (set! b.count (+ owner 1))
+        (set! stop end)
+        (set! p 0)
+        (set! (at b.tree i end) (+ i 1)))
+      (when (> end stop) (return (reject b GhostError.Tree i)))
+      (when (and (== k Tok.Module) (!= i (at b.roots owner)))
+        (return (reject b GhostError.Tree i)))
+      (set! p (enclosing b p i))
+      (when (== p Absent) (return (reject b GhostError.Capacity i)))
+      (when (and (!= p 0) (> end (after b p))) (return (reject b GhostError.Tree i)))
+      (set! (at b.info i) (GhostFact p 0 0 0 Visibility.Opaque 0 0 owner))
+      (set! (at b.symbols i) i)
+      (let pk (kind b p))
+      (when
+        (or
+          (== k Tok.Name)
+          (== k Tok.Head)
+          (== pk Tok.Inputs)
+          (== pk Tok.Params)
+          (== pk Tok.Group)
+          (== pk Tok.GhostEnum)
+          (== pk Tok.Enum)
+          (== pk Tok.Struct))
+        (when (and (not (runtime-tag pk k)) (not (intern b owner i))) (return false)))
+      (when (and (!= k Tok.Module) (> end (+ i 1))) (set! p i)))
+
+    (set! (at b.tree 0 end) (u32 n))
+    (return true))
+
+  (fn dot ((b (ref Bundle)) (start u32) (size u32)) u32
+    (uses (read b))
+    (bounds (stack 64) (heap 0) (steps 86036))
+
+    (let n (u64 size))
+    (assert (<= n 4096))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (== (at b.src (+ i start)) 46) (return (u32 i))))
+
+    (return size))
+
+  (fn simple-name ((b (ref Bundle)) (i u32)) bool
+    (uses (read b))
+    (bounds (stack 112) (heap 0) (steps 86059))
+
+    (let n (at b.tree i size))
+    (return (and (!= n 0) (== (dot b (at b.tree i start) n) n))))
+
+  (fn register ((b (ref Bundle)) (d u32) (name u32)) bool
+    (uses (write b))
+    (bounds (stack 192) (heap 0) (steps 86220))
+
+    (let key (at b.info name symbol))
+    (when (or (== key 0) (not (simple-name b name)))
+      (return (reject b GhostError.Tree name)))
+    (when (== (kind b d) Tok.Fn)
+      (set! (at b.info key slot) (| (at b.info key slot) Callable)))
+    (let prior (at b.info key binding))
+    (when (!= prior 0)
+      (let k (kind b prior))
+      (let t (kind b d))
+      (when (and (== k Tok.Contract) (== t Tok.Fn)) (return true))
+      (when (not (and (== k Tok.Fn) (== t Tok.Contract)))
+        (return (reject b GhostError.Duplicate name))))
+    (set! (at b.info key binding) d)
+    (return true))
+
+  (fn binder ((b (ref Bundle)) (p u32) (pk u32) (i u32)) bool
+    (uses (read b))
+    (bounds (stack 64) (heap 0) (steps 174))
+
+    (let g (at b.info p parent))
+    (when
+      (or
+        (and (== pk Tok.Generic) (== (kind b i) Tok.Name))
+        (and (== pk Tok.Fn) (== i (+ p 2)) (== (kind b i) Tok.Head))
+        (and (== (kind b g) Tok.Case) (== p (+ g 1)))
+        (and (== (kind b g) Tok.Fn) (== p (+ g 2)) (== pk Tok.Head)))
+      (return true))
+    (when (or (== pk Tok.Inputs) (== pk Tok.Params) (== pk Tok.Group)) (return true))
+    (return
+      (and
+        (== i (+ p 1))
+        (or
+          (== pk Tok.Let)
+          (== pk Tok.Mut)
+          (== pk Tok.Needs)
+          (== pk Tok.Var)
+          (== pk Tok.For)
+          (== pk Tok.Forall)
+          (== pk Tok.Exists)))))
+
+  (fn bindings ((b (ref Bundle))) bool
+    (uses (write b))
+    (bounds (stack 416) (heap 0) (steps 13661476827920))
+
+    (let n (len b.tree))
+    (assert (<= n 1048576))
+    (for index 1 n
+      (invariant (<= index n))
+      (let i (u32 index))
+      (let p (at b.info i parent))
+      (let k (kind b i))
+      (let pk (kind b p))
+      (when (and (== p 0) (declaration k))
+        (when (>= (+ i 1) (after b i)) (return (reject b GhostError.Tree i)))
+        (when (not (register b i (+ i 1))) (return false)))
+      (when (runtime-tag pk k)
+        (let owner (at b.info i work))
+        (when (not (intern b owner i)) (return false))
+        (when (not (simple-name b i)) (return (reject b GhostError.Tree i)))
+        (let key (at b.info i symbol))
+        (when (== (at b.info key role) p) (return (reject b GhostError.Duplicate i)))
+        (set! (at b.info key role) p)
+        (set! (at b.symbols i) i)
+        (if (== (at b.info key sort) 0)
+          (body
+            (set! (at b.info key sort) i))
+          (body
+            (set! (at b.info key sort) Absent))))
+      (when (and (> i (+ p 1)) (== pk Tok.GhostEnum))
+        (when (not (register b i i)) (return false)))
+      (when (and (binder b p pk i) (!= (at b.info i symbol) 0))
+        (when (not (simple-name b i)) (return (reject b GhostError.Tree i)))
+        (let key (at b.info i symbol))
+        (set! (at b.info key slot) (| (at b.info key slot) Bound))
+        (when (== pk Tok.Needs)
+          (set! (at b.info key slot) (| (at b.info key slot) Operation)))))
+
+    (return true))
+
+  (fn imported ((b (ref Bundle)) (owner u32) (provider u32)) bool
+    (uses (read b))
+    (bounds (stack 48) (heap 0) (steps 23))
+
+    (let row (+ (* owner 2) (>> provider 6)))
+    (return (!= 0 (& (at b.visible row) (<< (u64 1) (& provider 63))))))
+
+  (fn include ((b (ref Bundle)) (owner u32) (i u32)) bool
+    (uses (write b))
+    (bounds (stack 224) (heap 0) (steps 12590843))
+
+    (let id (find-unit b (at b.tree i start) (at b.tree i size)))
+    (when (== id Absent) (return (reject b GhostError.Unbound i)))
+    (when (or (== id owner) (imported b owner id))
+      (return (reject b GhostError.Duplicate i)))
+    (let row (+ (* owner 2) (>> id 6)))
+    (set! (at b.visible row) (| (at b.visible row) (<< (u64 1) (& id 63))))
+    (return true))
+
+  (fn publish ((b (ref Bundle)) (i u32) (mask u32)) bool
+    (uses (write b))
+    (bounds (stack 128) (heap 0) (steps 149))
+
+    (let key (at b.info i symbol))
+    (let d (at b.info key binding))
+    (when
+      (or
+        (== d 0)
+        (!= (at b.info d parent) 0)
+        (and (== mask ContractOnly) (!= (kind b d) Tok.Contract)))
+      (return (reject b GhostError.Unbound i)))
+    (let flags (at b.info key slot))
+    (when (and (== mask Public) (== (kind b d) Tok.Contract) (== 0 (& flags Callable)))
+      (return (reject b GhostError.Unbound i)))
+    (when (!= 0 (& flags mask)) (return (reject b GhostError.Duplicate i)))
+    (set! (at b.info key slot) (| flags mask))
+    (return true))
+
+  (fn headers ((b (ref Bundle))) bool
+    (uses (write b))
+    (bounds (stack 416) (heap 0) (steps 26495737135136))
+
+    (let n (len b.tree))
+    (assert (<= n 1048576))
+    (let (mut exports) (type u32 0))
+    (let (mut imports) (type u32 0))
+    (let (mut end) (type u32 0))
+    (for index 0 n
+      (invariant (<= index n))
+      (let i (u32 index))
+      (let owner (at b.info i work))
+      (let root (at b.roots owner))
+      (let k (kind b i))
+      (when (== i root)
+        (let name (+ root 1))
+        (when (or (!= (after b name) (+ name 1)) (not (simple-name b name)))
+          (return (reject b GhostError.Tree name)))
+        (when (!= owner (find-unit b (at b.tree name start) (at b.tree name size)))
+          (return (reject b GhostError.Duplicate name)))
+        (set! exports (exports-of b i))
+        (set! imports (after b exports))
+        (set! end (after b imports))
+        (when
+          (or
+            (!= (kind b exports) Tok.Export)
+            (!= (kind b imports) Tok.Import)
+            (> end n)
+            (!= (at b.info imports work) owner)
+            (!= (at b.info imports parent) 0)
+            (!= (at b.info exports parent) 0))
+          (return (reject b GhostError.Tree i))))
+      (when
+        (and
+          (>= i end)
+          (== (at b.info i parent) 0)
+          (or (== k Tok.Pure) (== k Tok.Export) (== k Tok.Import)))
+        (return (reject b GhostError.Tree i)))
+      (when (< i end)
+        (when (and (> i exports) (< i imports))
+          (if (== k Tok.Contract)
+            (body
+              (when (or (!= (at b.info i parent) exports) (!= (after b i) (+ i 2)))
+                (return (reject b GhostError.Tree i))))
+            (body
+              (when (or (!= k Tok.Name) (!= (after b i) (+ i 1)))
+                (return (reject b GhostError.Tree i)))
+              (let (mut mask) (type u32 Public))
+              (when (!= (at b.info i parent) exports) (set! mask ContractOnly))
+              (when (not (publish b i mask)) (return false)))))
+        (when (> i imports)
+          (when (or (!= k Tok.Name) (!= (after b i) (+ i 1)))
+            (return (reject b GhostError.Tree i)))
+          (when (not (include b owner i)) (return false)))))
+
+    (return true))
+
+  (fn exported-tags ((b (ref Bundle))) unit
+    (uses (write b))
+    (bounds (stack 136) (heap 0) (steps 145751970))
+
+    (let n (len b.tree))
+    (assert (<= n 1048576))
+    (for j 0 n
+      (invariant (<= j n))
+      (set! (at b.info j role) 0))
+
+    (for index 1 n
+      (invariant (<= index n))
+      (let i (u32 index))
+      (let p (at b.info i parent))
+      (when (runtime-tag (kind b p) (kind b i))
+        (let name (at b.info (+ p 1) symbol))
+        (when (!= (& (at b.info name slot) Public) 0)
+          (let key (at b.info i symbol))
+          (if (== (at b.info key role) 0)
+            (body
+              (set! (at b.info key role) i))
+            (body
+              (set! (at b.info key role) Absent))))))
+
+    (return unit))
+
+  (fn visible-key ((b (ref Bundle)) (owner u32) (provider u32) (key u32) (mask u32)) u32
+    (uses (read b))
+    (bounds (stack 80) (heap 0) (steps 121))
+
+    (when (or (== key 0) (== key Absent)) (return key))
+    (let d (at b.info key binding))
+    (when (and (== mask ContractOnly) (!= (kind b d) Tok.Contract)) (return 0))
+    (when (== owner provider)
+      (when (!= d 0) (return key))
+      (return (at b.info key sort)))
+    (when (!= d 0)
+      (let (mut source) (type u32 key))
+      (let p (at b.info d parent))
+      (when (!= p 0) (set! source (at b.info (+ p 1) symbol)))
+      (when (!= (& (at b.info source slot) mask) 0) (return key)))
+    (when (== mask ContractOnly) (return 0))
+    (return (at b.info key role)))
+
+  (fn plain ((b (ref Bundle)) (owner u32) (start u32) (size u32) (mask u32)) u32
+    (uses (read b))
+    (bounds (stack 376) (heap 0) (steps 1636194544))
+
+    (let key (lookup b owner start size))
+    (let local (visible-key b owner owner key mask))
+    (when (!= local 0) (return local))
+    (let count (u64 b.count))
+    (assert (<= count 128))
+    (let (mut found) (type u32 0))
+    (let (mut fallback) (type u32 0))
+    (for j 0 count
+      (invariant (<= j count))
+      (let provider (u32 j))
+      (when (!= owner provider)
+        (let candidate (lookup b provider start size))
+        (when (== candidate Absent) (return Absent))
+        (when
+          (or (!= (at b.info candidate binding) 0) (!= (at b.info candidate sort) 0))
+          (set! fallback Forbidden)
+          (when (imported b owner provider)
+            (let target (visible-key b owner provider candidate mask))
+            (when (!= target 0)
+              (when (!= found 0) (return Absent))
+              (set! found target))))))
+
+    (when (== found 0) (return fallback))
+    (return found))
+
+  (fn member ((b (ref Bundle)) (site u32) (key u32) (start u32) (size u32)) u32
+    (uses (read b))
+    (bounds (stack 344) (heap 0) (steps 13228316))
+
+    (when (or (== key 0) (== key Absent)) (return key))
+    (let d (at b.info key binding))
+    (let k (kind b d))
+    (when (not (or (== k Tok.Enum) (== k Tok.GhostEnum) (== k Tok.Effect))) (return 0))
+    (let tag (lookup b (at b.info key work) start size))
+    (when (or (== tag 0) (== tag Absent)) (return tag))
+    (let (mut i) (type u32 (+ d 2)))
+    (for j 0 4096
+      (invariant (<= j 4096))
+      (when (>= i (after b d)) (return 0))
+      (if (== k Tok.Effect)
+        (body
+          (when (and (< (+ i 1) (after b i)) (== (at b.info (+ i 1) symbol) tag))
+            (return (at b.info site symbol))))
+        (body
+          (when (and (== (at b.info i symbol) tag) (!= (kind b i) Tok.Name))
+            (return (at b.symbols i)))))
+      (set! i (after b i)))
+
+    (return Absent))
+
+  (fn qualified ((b (ref Bundle)) (owner u32) (i u32) (split u32) (mask u32)) u32
+    (uses (read b))
+    (bounds (stack 544) (heap 0) (steps 1700695860))
+
+    (let start (at b.tree i start))
+    (let offset (+ split 1))
+    (let tail (+ start offset))
+    (let size (- (at b.tree i size) offset))
+    (let local (lookup b owner start split))
+    (when (== local Absent) (return Absent))
+    (let provider (find-unit b start split))
+    (when (== (kind b i) Tok.Name)
+      (let prefix (window b.src start split))
+      (when
+        (or
+          (!= (& (at b.info local slot) Bound) 0)
+          (matches-word prefix "result")
+          (matches-word prefix "self"))
+        (when (!= provider Absent) (return Absent))
+        (return FieldRef)))
+    (when (== provider Absent)
+      (when (!= mask Public) (return 0))
+      (let prefix (plain b owner start split Public))
+      (when (== prefix Forbidden) (return 0))
+      (return (member b i prefix tail size)))
+    (when (and (!= owner provider) (not (imported b owner provider))) (return 0))
+    (let part (dot b tail size))
+    (let key (lookup b provider tail part))
+    (let target (visible-key b owner provider key mask))
+    (when (== part size) (return target))
+    (when (!= mask Public) (return 0))
+    (return (member b i target (+ tail part 1) (- size (+ part 1)))))
+
+  (fn type-name ((b (ref Bundle)) (p u32) (pk u32) (i u32)) bool
+    (uses (read b))
+    (bounds (stack 64) (heap 0) (steps 142))
+
+    (let g (kind b (at b.info p parent)))
+    (return
+      (or
+        (== pk Tok.Returns)
+        (== pk Tok.Slice)
+        (== pk Tok.MutSlice)
+        (== pk Tok.Array)
+        (and
+          (or (== pk Tok.Ref) (== pk Tok.MutRef))
+          (or
+            (== g Tok.Returns)
+            (== (kind b (at b.info (at b.info p parent) parent)) Tok.Inputs)))
+        (== pk Tok.Map)
+        (== pk Tok.Seq)
+        (and (== pk Tok.Type) (or (== g Tok.Module) (== i (+ p 1))))
+        (and (== pk Tok.Const) (== i (+ p 2)))
+        (== g Tok.Inputs)
+        (== g Tok.Params)
+        (== g Tok.Group)
+        (and (== g Tok.Struct) (!= pk Tok.Inv))
+        (== g Tok.GhostEnum)
+        (== g Tok.Enum))))
+
+  (fn reference ((b (ref Bundle)) (i u32) (p u32) (pk u32) (k u32)) bool
+    (uses (write b))
+    (bounds (stack 728) (heap 0) (steps 3349661029))
+
+    (let key (at b.info i symbol))
+    (let owner (at b.info i work))
+    (when
+      (or
+        (== pk Tok.GhostEnum)
+        (== pk Tok.Enum)
+        (== pk Tok.Struct)
+        (binder b p pk i)
+        (and
+          (== i (+ p 1))
+          (declaration pk)
+          (or (!= pk Tok.Type) (== (at b.info p parent) 0))))
+      (return true))
+    (when (and (== pk Tok.Proof) (== i (+ p 1)))
+      (when (!= (kind b (at b.info key binding)) Tok.Contract)
+        (return (reject b GhostError.Proof i)))
+      (return true))
+    (let (mut mask) (type u32 Public))
+    (when
+      (or
+        (and (== pk Tok.Contract) (== i (+ p 2)) (== k Tok.Name))
+        (and (== pk Tok.Needs) (== i (+ p 2))))
+      (set! mask ContractOnly))
+    (let required
+      (or
+        (== mask ContractOnly)
+        (and (== k Tok.Name) (type-name b p pk i))
+        (and
+          (== i (+ p 1))
+          (or (== pk Tok.By) (== pk Tok.Rw) (== pk Tok.Reveal) (== pk Tok.Unfold)))))
+    (let start (at b.tree i start))
+    (let size (at b.tree i size))
+    (let split (dot b start size))
+    (let (mut target) (type u32 0))
+    (if (== split size)
+      (body
+        (when (and (not required) (== k Tok.Name) (!= (& (at b.info key slot) Bound) 0))
+          (return true))
+        (set! target (plain b owner start size mask)))
+      (body
+        (set! target (qualified b owner i split mask))
+        (when (and (== target FieldRef) (not required))
+          (let prefix (lookup b owner start split))
+          (when
+            (and (!= prefix 0) (not (matches-word (window b.src start split) "result")))
+            (set! (at b.symbols i) (| LocalPrefix prefix)))
+          (return true))
+        (when (or (== target 0) (== target FieldRef))
+          (return (reject b GhostError.Unbound i)))))
+    (when (== target Forbidden)
+      (when (and (not required) (!= (& (at b.info key slot) Operation) 0))
+        (return true))
+      (when (and (not required) (== k Tok.Name) (== pk Tok.At) (> i (+ p 1)))
+        (return true))
+      (return (reject b GhostError.Unbound i)))
+    (when (== target Absent) (return (reject b GhostError.Duplicate i)))
+    (when
+      (and
+        (== mask ContractOnly)
+        (or (== target 0) (== (kind b (+ 2 (at b.info target binding))) Tok.Name)))
+      (return (reject b GhostError.Unbound i)))
+    (when (!= target 0) (set! (at b.symbols i) target))
+    (return true))
+
+  (fn resolve ((b (ref Bundle))) bool
+    (uses (write b))
+    (bounds (stack 848) (heap 0) (steps 3512374333014040))
+
+    (let n (len b.tree))
+    (assert (<= n 1048576))
+    (let (mut start) (type u32 0))
+    (for index 0 n
+      (invariant (<= index n))
+      (let i (u32 index))
+      (let k (kind b i))
+      (when (== k Tok.Module) (set! start (after b (after b (exports-of b i)))))
+      (when (and (>= i start) (or (== k Tok.Head) (== k Tok.Name)))
+        (let p (at b.info i parent))
+        (let pk (kind b p))
+        (when (not (reference b i p pk k)) (return false))))
+
+    (return true))
+
+  (fn ghost-bundle
+    ((src (slice u8))
+      (nodes (slice Node))
+      (facts (mut-slice GhostFact))
+      (scratch (mut-slice Node))
+      (workspace (mut-slice u32))) GhostDiagnostic
+    (uses (read src nodes) (write facts scratch workspace))
+    (bounds (stack 12608) (heap 0) (steps 3668995998836362))
+    (spec
+      (requires (disjoint src nodes facts scratch workspace))
+      (ensures
+        (unchanged src)
+        (unchanged nodes)
+        (implies
+          (== result.code GhostError.Ok)
+          (and
+            (== result.node 0)
+            (<= 4 (len nodes))
+            (<= (len nodes) (len facts))
+            (forall i 1 (len nodes) (< (at facts i parent) i))))))
+
+    (let n (len nodes))
+    (when
+      (or
+        (< n 4)
+        (> n 1048576)
+        (> (len src) 2097152)
+        (< (len facts) n)
+        (< (len scratch) n)
+        (< (len workspace) (* n 3)))
+      (return (GhostDiagnostic GhostError.Capacity 0)))
+    (assert (<= n 1048576))
+    (let (mut b) (type Bundle))
+    (set! b.src src)
+    (set! b.tree (window scratch 0 n))
+    (set! b.info (window facts 0 n))
+    (set! b.symbols (window workspace 0 n))
+    (set! b.table (window workspace n (* 2 n)))
+    (for i 0 n
+      (invariant (<= i n))
+      (set! (at b.tree i) (at nodes i))
+      (set! (at b.table i) 0)
+      (set! (at b.table (+ n i)) 0))
+
+    (when (not (collect (ref b))) (return b.error))
+    (when (not (bindings (ref b))) (return b.error))
+    (when (not (headers (ref b))) (return b.error))
+    (exported-tags (ref b))
+    (when (not (resolve (ref b))) (return b.error))
+    (return (ghost-linked src b.tree facts b.symbols))))

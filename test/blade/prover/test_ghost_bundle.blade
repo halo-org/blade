@@ -1,0 +1,415 @@
+(module GhostBundleTests
+  (export main)
+  (import Lex Parse GhostCheck GhostBundle)
+
+  (fn append
+    ((input (slice u8))
+      (source (mut-slice u8))
+      (nodes (mut-slice Node))
+      (start u64)
+      (base u64)) u64
+    (uses (read input) (write source nodes))
+    (bounds (stack 32768) (heap 0) (steps 800000000000000))
+
+    (let n (len input))
+    (when (== n 0) (return base))
+    (assert (<= n 4096))
+    (for i 0 n
+      (invariant (<= i n))
+      (set! (at source (+ start i)) (at input i)))
+
+    (let (mut tokens) (type (array Token 512)))
+    (let count (lex input tokens))
+    (assert (> count 0))
+    (let used
+      (u64 (parse (window tokens 0 count) (window nodes base (- (len nodes) base)))))
+    (assert (and (>= used 4) (<= used 512)))
+    (assert (<= used 512))
+    (for index 0 used
+      (invariant (<= index used))
+      (let node (ref (at nodes (+ base index))))
+      (set! node.start (+ node.start (u32 start)))
+      (set! node.end (+ node.end (u32 base))))
+
+    (return (+ base used)))
+
+  (fn inspect ((nodes (slice Node)) (facts (slice GhostFact))) u64
+    (uses (read nodes facts))
+    (bounds (stack 1024) (heap 0) (steps 500000))
+
+    (let n (len nodes))
+    (assert (<= n 512))
+    (let (mut linked) 0)
+    (let (mut root) 0)
+    (let (mut next) 0)
+    (for i 0 n
+      (invariant (<= i n))
+      (let k (at nodes i kind))
+      (when (== k Tok.Module) (set! root i))
+      (when (== next i)
+        (assert (== (at facts i parent) 0))
+        (if (== k Tok.Module)
+          (body
+            (set! next (+ i 1)))
+          (body
+            (set! next (at nodes i end)))))
+      (let key (at facts i symbol))
+      (let target (at facts key slot))
+      (assert (and (< key n) (< target n)))
+      (when (and (!= target 0) (or (< target root) (>= target (at nodes root end))))
+        (set! linked (+ linked 1))
+        (when (and (== k Tok.Head) (== (at nodes target kind) Tok.SpecFn))
+          (assert (== (at facts i binding) target))))
+      (when (or (== k Tok.Unfold) (== k Tok.Reveal) (== k Tok.By) (== k Tok.Rw))
+        (let name (at facts (+ i 1) symbol))
+        (assert (!= (at facts i binding) 0))
+        (assert (== (at facts i binding) (at facts name slot))))
+      (when (== k Tok.Fn) (assert (== (at facts i visibility) Visibility.Opaque))))
+
+    (assert (== next n))
+    (return linked))
+
+  (fn check
+    ((first (slice u8))
+      (second (slice u8))
+      (third (slice u8))
+      (expected GhostError)
+      (linked bool)) unit
+    (uses (read first second third))
+    (bounds (stack 131072) (heap 0) (steps 16000000000000000))
+
+    (let (mut src) (type (array u8 4096)))
+    (let (mut nodes) (type (array Node 512)))
+    (let (mut facts) (type (array GhostFact 512)))
+    (let (mut scratch) (type (array Node 512)))
+    (let (mut work) (type (array u32 1536)))
+    (let start (len first))
+    (let mid (+ start (len second)))
+    (let one (append first src nodes 0 0))
+    (let two (append second src nodes start one))
+    (let n (append third src nodes mid two))
+    (let program (window src 0 (+ mid (len third))))
+    (let tree (window nodes 0 n))
+    (let result-id
+      (ghost-bundle program tree
+        (window facts 0 n)
+        (window scratch 0 n)
+        (window work 0 (* 3 n))))
+    (assert (== result-id.code expected))
+    (assert (< result-id.node n))
+    (assert (== (at nodes 0 end) one))
+    (assert (== (at nodes one end) two))
+    (when (< two n) (assert (== (at nodes two end) n)))
+    (when (== expected GhostError.Ok)
+      (assert (== result-id.node 0))
+      (assert (== (!= (inspect tree facts) 0) linked))))
+
+  (fn checks () unit
+    (bounds (stack 140000) (heap 0) (steps 500000000000000000))
+
+    (let a
+      "(module A (pure) (export twice) (import) (spec-fn twice (params (x Int)) (returns Int) (+ x x)))")
+    (let b
+      "(module B (export) (import A) (ghost-fn good (params) (ensures (== (A.twice 0) 0)) (reveal A.twice) (unfold A.twice 0) (show (== (A.twice 0) 0))))")
+    (check a b "" GhostError.Ok true)
+    (check b a "" GhostError.Ok true)
+    (check a
+      "(module B (export) (import A) (spec-fn f (params) (returns Int) (twice 1)))" ""
+      GhostError.Ok true)
+    (check a
+      "(module B (export) (import A) (spec-fn f (params) (returns Int) (A.twice false)))"
+      "" GhostError.Type false)
+    (check a
+      "(module B (export) (import A) (spec-fn f (params) (returns Int) (A.twice)))" ""
+      GhostError.Arity false))
+
+  (fn visibility () unit
+    (bounds (stack 140000) (heap 0) (steps 500000000000000000))
+
+    (let a "(module A (export f) (import) (spec-fn f (params) (returns Int) 1))")
+    (let c "(module C (export f) (import) (spec-fn f (params) (returns bool) true))")
+    (let hidden "(module A (export) (import) (spec-fn f (params) (returns Int) 1))")
+    (let b "(module B (export) (import A) (spec-fn g (params) (returns Int) (A.f)))")
+    (check a "(module B (export) (import A) (spec-fn f (params) (returns Int) (A.f)))"
+      "" GhostError.Ok true)
+    (check a c
+      "(module B (export) (import A C) (spec-fn g (params) (returns Int) (if (C.f) (A.f) 0)))"
+      GhostError.Ok true)
+    (check a c "(module B (export) (import A C) (spec-fn g (params) (returns Int) (f)))"
+      GhostError.Duplicate false)
+    (check a c
+      "(module B (export) (import A C) (spec-fn f (params) (returns Int) 2) (spec-fn g (params) (returns Int) (f)))"
+      GhostError.Ok false)
+    (check a c b GhostError.Ok true)
+    (check c b "" GhostError.Unbound false)
+    (check hidden b "" GhostError.Unbound false)
+    (check hidden
+      "(module B (export) (import A) (spec-fn g (params) (returns Int) (f)))" ""
+      GhostError.Unbound false)
+    (check hidden
+      "(module B (export) (import A) (ghost-fn g (params) (ensures true) (reveal A.f)))"
+      "" GhostError.Unbound false)
+    (check a "(module B (export) (import) (spec-fn g (params) (returns Int) (A.f)))" ""
+      GhostError.Unbound false)
+    (check a "(module B (export) (import A) (spec-fn g (params) (returns Int) (C.f)))"
+      "" GhostError.Unbound false)
+    (check a "(module X (export) (import A) (const filler u64 0))"
+      "(module B (export) (import X) (spec-fn g (params) (returns Int) (A.f)))"
+      GhostError.Unbound false)
+    (check a a "" GhostError.Duplicate false)
+    (check a "(module B (export) (import A A) (const filler u64 0))" ""
+      GhostError.Duplicate false)
+    (check a "(module B (export) (import B) (const filler u64 0))" ""
+      GhostError.Duplicate false)
+    (check a "(module B (export f) (import A) (const filler u64 0))" ""
+      GhostError.Unbound false)
+    (check a "(module B (export h h) (import A) (spec-fn h (params) (returns Int) 1))"
+      "" GhostError.Duplicate false))
+
+  (fn contracts () unit
+    (bounds (stack 140000) (heap 0) (steps 500000000000000000))
+
+    (let a
+      "(module A (export id) (import) (contract id (params (x u64)) (returns u64) (uses)) (fn id (x) x))")
+    (let impure
+      "(module A (export id) (import) (contract id (params (x u64)) (returns u64) (uses linux)) (fn id (x) x))")
+    (let c
+      "(module C (export) (import A) (spec-fn via (params (x u64)) (returns u64) (A.id x)))")
+    (let base
+      "(module A (export (contract Base)) (import) (contract Base (params (x u64)) (returns u64) (uses)))")
+    (let contract-id
+      "(module A (export (contract id)) (import) (contract id (params (x u64)) (returns u64) (uses)) (fn id (x) x))")
+    (check a c "" GhostError.Ok true)
+    (check impure c "" GhostError.Effect false)
+    (check contract-id c "" GhostError.Unbound false)
+    (check a
+      "(module B (export) (import A) (ghost-fn try (params) (ensures true) (reveal A.id)))"
+      "" GhostError.Opaque false)
+    (check a
+      "(module B (export) (import A) (ghost-fn try (params) (ensures true) (unfold A.id 0)))"
+      "" GhostError.Opaque false)
+    (check a
+      "(module B (export) (import A) (ghost-fn try (params) (ensures true) (unfold id 0)))"
+      "" GhostError.Opaque false)
+    (check a "(module B (export) (import A) (proof A.id (show true)))" ""
+      GhostError.Proof false)
+    (check base "(module B (export f) (import A) (contract f A.Base) (fn f (x) x))" ""
+      GhostError.Ok true)
+    (check "(module B (export f) (import A) (contract f Base) (fn f (x) x))" base ""
+      GhostError.Ok true)
+    (check a "(module B (export f) (import A) (contract f A.id) (fn f (x) x))" ""
+      GhostError.Unbound false)
+    (check contract-id "(module B (export f) (import A) (contract f A.id) (fn f (x) x))"
+      "" GhostError.Ok true))
+
+  (fn lemmas () unit
+    (bounds (stack 140000) (heap 0) (steps 500000000000000000))
+
+    (let a
+      "(module A (export lemma) (import) (ghost-fn lemma (params (x Int)) (ensures (== x x)) (show (== x x))))")
+    (let tree "(module T (export Tree) (import) (ghost-enum Tree (Leaf Int)))")
+    (check a
+      "(module B (export) (import A) (ghost-fn apply (params) (ensures true) (by A.lemma 0) (rw A.lemma 1)))"
+      "" GhostError.Ok true)
+    (check a
+      "(module B (export) (import A) (ghost-fn apply (params) (ensures true) (by A.lemma)))"
+      "" GhostError.Arity false)
+    (check a
+      "(module B (export) (import A) (ghost-fn apply (params) (ensures true) (rw A.lemma false)))"
+      "" GhostError.Type false)
+    (check a
+      "(module B (export) (import A) (contract f (params) (returns u64)) (fn f () (A.lemma 0)))"
+      "" GhostError.Escape false)
+    (check tree
+      "(module B (export) (import T) (spec-fn f (params) (returns T.Tree) (T.Tree.Leaf 0)))"
+      "" GhostError.Ok true)
+    (check tree
+      "(module B (export) (import T) (spec-fn f (params) (returns Tree) (Tree.Leaf 0)))"
+      "" GhostError.Ok true)
+    (check tree
+      "(module B (export) (import T) (spec-fn f (params) (returns Tree) (T.Leaf false)))"
+      "" GhostError.Type false)
+    (check tree
+      "(module B (export) (import T) (contract f (params) (returns u64)) (fn f () (let x (T.Tree.Leaf 1)) 0))"
+      "" GhostError.Escape false)
+    (check tree
+      "(module B (export) (import T) (contract f (params) (returns u64)) (fn f () (let x (type T.Tree)) 0))"
+      "" GhostError.Escape false))
+
+  (fn variants () unit
+    (bounds (stack 140000) (heap 0) (steps 500000000000000000))
+
+    (let a "(module A (export V) (import) (enum V u8 (Empty 0) (Some 1 u64)))")
+    (let extra
+      "(module A (export V) (import) (enum V u8 (Empty 0) (Some 1 u64)) (spec-fn Some (params (x Int)) (returns Int) x))")
+    (let one
+      "(module A (export V) (import) (enum V u8 (Empty 0) (Some 1 u64)) (enum Private u8 (Empty 0) (Some 1 bool)))")
+    (let both
+      "(module A (export V Other) (import) (enum V u8 (Empty 0) (Some 1 u64)) (enum Other u8 (Empty 0) (Some 1 bool)))")
+    (let ctor
+      "(module B (export) (import A) (spec-fn wrap (params (x u64)) (returns A.V) (A.V.Some x)))")
+    (let short
+      "(module B (export) (import A) (spec-fn wrap (params (x u64)) (returns V) (Some x)))")
+    (let cases-id
+      "(module B (export) (import A) (spec-fn unbox (params (v A.V)) (returns u64) (match v (case A.V.Empty 0) (case (A.V.Some x) x))))")
+    (check a ctor "" GhostError.Ok true)
+    (check ctor extra "" GhostError.Ok true)
+    (check extra short "" GhostError.Ok true)
+    (check one short "" GhostError.Ok true)
+    (check both short "" GhostError.Duplicate false)
+    (check cases-id both "" GhostError.Ok true)
+    (check a
+      "(module B (export) (import A) (spec-fn p (params (v V)) (returns bool) (is v V.Some)))"
+      "" GhostError.Ok true)
+    (check a
+      "(module B (export) (import A) (spec-fn p (params (v V)) (returns u64) (payload v Some 0)))"
+      "" GhostError.Ok true)
+    (check a
+      "(module B (export) (import A) (spec-fn f (params) (returns A.V) (A.V.Some false)))"
+      "" GhostError.Type false)
+    (check one
+      "(module B (export) (import A) (spec-fn bad (params) (returns V) (A.Private.Some true)))"
+      "" GhostError.Unbound false)
+    (check a
+      "(module B (export) (import A) (spec-fn bad (params) (returns V) (A.V.Unknown 3)))"
+      "" GhostError.Unbound false)
+    (check a
+      "(module B (export) (import) (spec-fn bad (params) (returns A.V) A.V.Empty))" ""
+      GhostError.Unbound false)
+    (check a "(module B (export) (import) (enum Dup u8 (Same 0) (Same 1)))" ""
+      GhostError.Duplicate false))
+
+  (fn records () unit
+    (bounds (stack 140000) (heap 0) (steps 250000000000000000))
+
+    (let a
+      "(module A (export R) (import) (struct R (open-record) (x u64)) (spec-fn f (params (r R)) (returns u64) r.x))")
+    (let b
+      "(module B (export) (import A) (spec-fn g (params (x u64)) (returns u64) (body (let r (A.R x)) r.x)))")
+    (check a b "" GhostError.Ok true)
+    (check b a "" GhostError.Ok true)
+    (check a
+      "(module B (export) (import A) (spec-fn g (params (r A.R)) (returns u64) (at r x)))"
+      "" GhostError.Ok true)
+    (check a
+      "(module B (export) (import A) (spec-fn g (params (r R)) (returns bool) r.x))" ""
+      GhostError.Type false)
+    (check a
+      "(module B (export) (import A) (spec-fn g (params (r R)) (returns u64) r.y))" ""
+      GhostError.Unbound false)
+    (check a
+      "(module B (export) (import A) (spec-fn g (params (A R)) (returns u64) A.x))" ""
+      GhostError.Duplicate false)
+    (check a
+      "(module B (export f) (import A) (contract f (params (r (ref A.R))) (returns u64) (uses (read r)) (ensures (== result (old r.x)))) (fn f (r) r.x))"
+      "" GhostError.Ok true))
+
+  (fn signatures () unit
+    (bounds (stack 140000) (heap 0) (steps 250000000000000000))
+
+    (let a
+      "(module A (export (contract id) id) (import) (contract id (params (x u64)) (returns u64) (uses) (ensures (== result x))) (fn id (x) x))")
+    (let f
+      "(module B (export f) (import A) (contract f A.id (ensures (== result x))) (fn f (x) x))")
+    (let law
+      "(module B (export) (import A) (ghost-fn lemma (params (x u64)) (ensures (== (A.id x) x)) (by A.id x)))")
+    (check a f "" GhostError.Ok true)
+    (check a law "" GhostError.Ok true)
+    (check a
+      "(module B (export) (import A) (ghost-fn lemma (params) (ensures true) (by A.id false)))"
+      "" GhostError.Type false)
+    (check a
+      "(module B (export) (import A) (ghost-fn lemma (params) (ensures true) (unfold A.id 0)))"
+      "" GhostError.Opaque false)
+    (check
+      "(module A (export id) (import) (contract id (params (x u64)) (returns u64) (uses)))"
+      f "" GhostError.Unbound false)
+    (check
+      "(module A (export (contract id)) (import) (spec-fn id (params (x Int)) (returns Int) x))"
+      f "" GhostError.Unbound false)
+    (check "(module A (export (contract id)) (import) (contract id id))" f ""
+      GhostError.Unbound false)
+    (check
+      "(module A (export (contract Base)) (import) (contract Base (generic U) (params (x U)) (returns bool)))"
+      "(module B (export f) (import A) (contract f (generic T (needs cmp (A.Base T))) (params (x T)) (returns bool)) (fn f (x) (cmp x)))"
+      "" GhostError.Ok true))
+
+  (fn limits () unit
+    (bounds (stack 65536) (heap 0) (steps 200000000000000000))
+
+    (let a "(module A (export) (import) (const x u64 0))")
+    (let b "(module B (export) (import A) (const x u64 1))")
+    (let (mut src) (type (array u8 128)))
+    (let (mut nodes) (type (array Node 64)))
+    (let (mut facts) (type (array GhostFact 64)))
+    (let (mut scratch) (type (array Node 64)))
+    (let (mut work) (type (array u32 192)))
+    (let m (append a src nodes 0 0))
+    (let n (append b src nodes (len a) m))
+    (let tree (window nodes 0 n))
+    (let workspace (ghost-bundle src tree facts scratch (window work 0 (- (* 3 n) 1))))
+    (assert (== workspace.code GhostError.Capacity))
+    (let short-tree (ghost-bundle src tree facts (window scratch 0 (- n 1)) work))
+    (assert (== short-tree.code GhostError.Capacity))
+    (let short-info (ghost-bundle src tree (window facts 0 (- n 1)) scratch work))
+    (assert (== short-info.code GhostError.Capacity))
+    (let success (ghost-bundle src tree facts scratch work))
+    (assert (== success.code GhostError.Ok))
+    (set! (at nodes 0 end) (u32 n))
+    (let nested (ghost-bundle src tree facts scratch work))
+    (assert (== nested.code GhostError.Tree))
+    (set! (at nodes 0 end) (u32 m))
+    (set! (at nodes (- m 1) end) (u32 (+ m 1)))
+    (let escaped (ghost-bundle src tree facts scratch work))
+    (assert (== escaped.code GhostError.Tree))
+    (set! (at nodes (- m 1) end) (u32 m))
+    (set! (at nodes (+ m 1) start) 0)
+    (let unrebased (ghost-bundle src tree facts scratch work))
+    (assert (== unrebased.code GhostError.Tree))
+    (set! (at nodes (+ m 1) start) 128)
+    (let bad-span (ghost-bundle src tree facts scratch work))
+    (assert (== bad-span.code GhostError.Tree)))
+
+  (fn upper-lane () unit
+    (bounds (stack 262144) (heap 0) (steps 250000000000000000))
+
+    (let (mut src) (type (array u8 16384)))
+    (let (mut nodes) (type (array Node 2048)))
+    (let (mut facts) (type (array GhostFact 2048)))
+    (let (mut scratch) (type (array Node 2048)))
+    (let (mut work) (type (array u32 6144)))
+    (let first
+      "(module Test (export) (import M127) (spec-fn caller (params) (returns Int) (M127.id 0)))")
+    (let last
+      "(module M127 (export id) (import) (spec-fn id (params (x Int)) (returns Int) x))")
+    (let filler "(module M000 (export) (import) (const hidden u64 1))")
+    (let (mut n) (append first src nodes 0 0))
+    (let (mut size) (len first))
+    (for i 1 127
+      (invariant (<= i 127))
+      (set! n (append filler src nodes size n))
+      (set! (at src (+ size 9)) (u8 (+ 48 (/ i 100))))
+      (set! (at src (+ size 10)) (u8 (+ 48 (% (/ i 10) 10))))
+      (set! (at src (+ size 11)) (u8 (+ 48 (% i 10))))
+      (set! size (+ size (len filler))))
+
+    (set! n (append last src nodes size n))
+    (let full (ghost-bundle src (window nodes 0 n) facts scratch work))
+    (assert (== full.code GhostError.Ok))
+    (set! n (append filler src nodes (+ size (len last)) n))
+    (let too-many (ghost-bundle src (window nodes 0 n) facts scratch work))
+    (assert (== too-many.code GhostError.Capacity)))
+
+  (fn main () u64
+    (bounds (stack 270000) (heap 0) (steps 4000000000000000000))
+
+    (limits)
+    (records)
+    (variants)
+    (signatures)
+    (upper-lane)
+    (checks)
+    (visibility)
+    (contracts)
+    (lemmas)
+    (return 0)))
