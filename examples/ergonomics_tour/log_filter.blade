@@ -1,0 +1,110 @@
+(module ErgonomicsFilter
+  (pure)
+  (export main)
+  (import)
+
+  (struct Summary
+    (lines u64)
+    (rejected u64)
+    (errors u64)
+    (milliseconds u64))
+
+  (enum Sample u8
+    (None 0)
+    (Some 1 u64))
+
+  (fn header ((row (slice u8))) bool
+    (uses (read row))
+    (spec
+      (ensures (implies result (== (len row) 4)) (unchanged row)))
+
+    (when (!= (len row) 4) (return false))
+    (let level (at row 0))
+    (and (or (== level 'I') (== level 'E')) (== (at row 1) ':')))
+
+  (fn digit ((c u8)) Sample
+    (when (or (< c '0') (> c '9')) (return (None)))
+    (Some (u64 (- c '0'))))
+
+  (fn error-time ((s (mut-ref Summary)) (row (slice u8))) Sample
+    (uses (write s) (read row))
+
+    (defer
+      (set! s.lines (+ s.lines 1)))
+    (when (not (header row)) (return (None)))
+    (let level (at row 0))
+    (let a (at row 2))
+    (let b (at row 3))
+    (let tens (try (digit a)))
+    (let ones (try (digit b)))
+    (when (== level 'I') (return (Some 0)))
+    (set! s.errors (+ s.errors 1))
+    (Some (+ (* 10 tens) ones)))
+
+  (fn add-row ((s (mut-ref Summary)) (row (slice u8))) unit
+    (uses (write s) (read row))
+
+    (let sample (error-time s row))
+    (let ms (or-else sample (body
+          (set! s.rejected (+ s.rejected 1))
+          0)))
+    (set! s.milliseconds (+ s.milliseconds ms)))
+
+  (fn scan ((s (mut-ref Summary)) (batch (slice u8))) bool
+    (uses (write s) (read batch))
+    (spec
+      (ensures
+        (implies result (<= (len (old batch)) 256))
+        (implies (not result) (unchanged s))))
+
+    (let n (len batch))
+    (when (> n 256) (return false))
+    (mut start (type u64 0))
+    (for i 0 n
+      (invariant (<= start i) (<= i n))
+      (when (== (at batch i) '\n')
+        (add-row s (window batch start (- i start)))
+        (set! start (+ i 1))))
+
+    (when (< start n) (add-row s (window batch start (- n start))))
+    true)
+
+  (fn main () u64
+    (bounds (stack 512) (heap 0) (steps 65536))
+    (spec
+      (ensures (== result 0)))
+
+    (mut s (type Summary))
+    (assert (scan (mut-ref s) "I:99\nE:12\nE:03\n"))
+    (assert (and (== s.lines 3) (== s.errors 2) (== s.milliseconds 15)))
+    0)
+
+  (test "count every row including malformed and filtered rows"
+    (mut s (type Summary))
+    (assert (scan (mut-ref s) "E:X1\nI:7?\nW:03\nI:04\nE:05"))
+    (assert (and (== s.lines 5) (== s.rejected 3)))
+    (assert (and (== s.errors 1) (== s.milliseconds 5))))
+
+  (test "a trailing newline does not add a phantom row"
+    (mut s (type Summary))
+    (assert (scan (mut-ref s) ""))
+    (assert (scan (mut-ref s) "\nE:00\n"))
+    (assert (and (== s.lines 2) (== s.rejected 1) (== s.errors 1))))
+
+  (test "accumulate a full batch without dropping the last row"
+    (mut s (type Summary))
+    (mut batch (type (array u8 256)))
+    (for i 0 256
+      (set! (at batch i) '\n'))
+
+    (assert (scan (mut-ref s) "E:07"))
+    (assert (scan (mut-ref s) batch))
+    (assert
+      (and (== s.lines 257) (== s.rejected 256) (== s.errors 1) (== s.milliseconds 7))))
+
+  (test "an oversized batch leaves the summary intact"
+    (mut s (type Summary (Summary 3 0 1 12)))
+    (mut bytes (type (array u8 257)))
+    (assert (not (scan (mut-ref s) bytes)))
+    (assert
+      (and (== s.lines 3) (== s.rejected 0) (== s.errors 1) (== s.milliseconds 12)))))
