@@ -2366,6 +2366,60 @@
 
     (return bits))
 
+  (fn syscall-axiom ((c (ref Driver)) (ax u64)) bool
+    (uses (read c))
+    (bounds (stack 1256) (steps 35184372088832))
+
+    (let (mut nr) false)
+    (let (mut args) false)
+    (let (mut field) (second-index ax))
+    (let end (u64 (next c ax)))
+    (assert (<= end 1048576))
+    (for i field end
+      (when (at-node i field)
+        (let name (word c field))
+        (let first (next-index field))
+        (let stop (u64 (next c field)))
+        (when (equal name "nr")
+          (when
+            (or nr
+              (!= stop (second-index field))
+              (not (kind-is c first Tok.Integer))
+              (> (number c first) 0xffffffff))
+            (return false))
+          (set! nr true))
+        (when (equal name "args")
+          (when (or args (> (- stop first) 6)) (return false))
+          (for j 0 6
+            (invariant (<= j 6))
+            (let arg (+ first j))
+            (when (and (< arg stop) (not (in-pair (kind c arg) Tok.Name Tok.Integer)))
+              (return false)))
+
+          (set! args true))
+        (set! field stop)))
+
+    (return (and nr args)))
+
+  (fn syscall-group ((c (ref Driver)) (g (ref UseGraph)) (d u64) (head u64)) unit
+    (uses linux (read c) (write g))
+    (bounds (stack 1304) (steps 281474976710656))
+
+    (let key (next-index head))
+    (when (or (!= (next c head) (second-index head)) (not (kind-is c key Tok.Name)))
+      (fx-error c head d "syscall requires one local axiom name"))
+    (let ax (trust-label c key))
+    (when
+      (or
+        (zero-word ax)
+        (!= (owner c ax) (owner c key))
+        (not (same c key (next-index ax)))
+        (not (syscall-axiom c ax)))
+      (fx-error c key d "syscall requires a local axiom with nr and args"))
+    (when (== (at g.nodes ax caller) d)
+      (fx-error c head ax "duplicate syscall capability in uses"))
+    (set! (at g.nodes ax caller) d))
+
   (fn written-uses ((c (ref Driver)) (g (ref UseGraph)) (d u64) (strict bool)) u64
     (uses linux (read c) (write g))
     (bounds (stack 1504) (steps 1125899906842624))
@@ -2383,6 +2437,8 @@
         (cond
           (on (kind-is c i Tok.Name)
             (body
+              (when (and strict (nonzero-word (fx-previous c (next-index row) i 0)))
+                (fx-error c i row "duplicate capability in uses"))
               (when (equal name "linux") (set! add LinuxBit))
               (when (not (fx-reserved name)) (set! add (use-bit c g (fx-effect c i))))))
           (on (equal name "trust")
@@ -2391,9 +2447,11 @@
           (on (nonzero-word (row-access c i))
             (body
               (when strict (access-group c g d i (row-access c i)))))
+          (on (equal name "syscall")
+            (body
+              (when strict (syscall-group c g d i))))
           (body
-            (when (and strict (not (equal name "syscall")))
-              (fx-error c i d "unknown capability in uses"))))
+            (when strict (fx-error c i d "unknown capability in uses"))))
         (when (and strict (nonzero-word (& bits add)))
           (fx-error c i row "duplicate capability in uses"))
         (set! bits (| bits add))
