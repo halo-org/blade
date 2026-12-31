@@ -1,0 +1,255 @@
+(module StrMap
+  (pure)
+  (export StrMap StrEntry StrLookup str-map-init str-map-get str-map-put str-map-add
+    str-map-count str-map-used str-map-entry-key str-map-entry-val)
+  (import)
+
+  (const KeyLimit u64 65536)
+
+  (struct StrEntry (open-record) (layout 32 8)
+    (hash u64 0)
+    (value i64 8)
+    (bucket u32 16)
+    (offset u32 20)
+    (size u32 24)
+    (position u32 28))
+
+  (struct StrLookup (open-record)
+    (found bool)
+    (value i64)
+    (offset u64)
+    (size u64))
+
+  (type StrMap StrMapState)
+
+  (struct StrMapState
+    (inv
+      (<= self.count (len self.entries))
+      (<= (len self.entries) 65536)
+      (<= self.used (len self.keys))
+      (<= (len self.keys) 1048576))
+    (entries (mut-slice StrEntry))
+    (keys (mut-slice u8))
+    (count u64)
+    (used u64))
+
+  (fn str-map-init ((entries (mut-slice StrEntry)) (keys (mut-slice u8))) StrMap
+    (uses (write entries keys))
+    (bounds (stack 72) (steps 17))
+    (spec
+      (ensures
+        (== result.count 0)
+        (== result.used 0)
+        (== result (StrMap entries keys 0 0))))
+
+    (assert (<= (len entries) 65536))
+    (assert (<= (len keys) 1048576))
+    (return (StrMapState entries keys 0 0)))
+
+  (fn str-map-count ((m (ref StrMap))) u64
+    (uses (read m))
+    (bounds (stack 16) (steps 3))
+    (spec
+      (ensures (== result m.count) (== result (old m.count)) (unchanged m)))
+
+    (return m.count))
+
+  (fn str-map-used ((m (ref StrMap))) u64
+    (uses (read m))
+    (bounds (stack 16) (steps 3))
+    (spec
+      (ensures (== result m.used) (== result (old m.used)) (unchanged m)))
+
+    (return m.used))
+
+  (fn str-map-entry-key ((m (ref StrMap)) (index u64)) (slice u8)
+    (uses (read m))
+    (bounds (stack 80) (steps 24))
+    (spec
+      (ensures (unchanged m)))
+
+    (when (>= index m.count) (return (window m.keys 0 0)))
+    (return (window m.keys (at m.entries index offset) (at m.entries index size))))
+
+  (fn str-map-entry-val ((m (ref StrMap)) (index u64)) i64
+    (uses (read m))
+    (bounds (stack 24) (steps 14))
+    (spec
+      (ensures (unchanged m)))
+
+    (when (>= index m.count) (return 0))
+    (return (at m.entries index value)))
+
+  (fn hash-step ((h u64) (b u8)) u64
+    (bounds (stack 24) (steps 8))
+    (spec
+      (ensures (== result (u64 (* (^ h b) 0x100000001b3)))))
+
+    (return (u64 (* (^ h b) 0x100000001b3))))
+
+  (fn fnv1a ((key (slice u8))) u64
+    (uses (read key))
+    (bounds (stack 88) (steps 1835036))
+
+    (let n (len key))
+    (assert (<= n 65536))
+    (let (mut h) (type u64 0xcbf29ce484222325))
+    (for i 0 n
+      (invariant (<= i n) (<= i (len key)))
+      (set! h (hash-step h (at key i))))
+
+    (return h))
+
+  (fn same-key ((m (ref StrMap)) (index u64) (key (slice u8))) bool
+    (uses (read m key))
+    (bounds (stack 64) (steps 1703979))
+    (spec
+      (ensures (unchanged m) (unchanged key)))
+
+    (let n (len key))
+    (when (!= n (at m.entries index size)) (return false))
+    (let offset (u64 (at m.entries index offset)))
+    (assert (<= n 65536))
+    (for i 0 n
+      (invariant (<= i n) (<= i (len key)))
+      (when (!= (at m.keys (+ offset i)) (at key i)) (return false)))
+
+    (return true))
+
+  (fn slot-at ((m (ref StrMap)) (i u64)) u64
+    (uses (read m))
+    (bounds (stack 48) (steps 43))
+    (spec
+      (ensures (unchanged m)))
+
+    (when (>= i (len m.entries)) (return 0))
+    (let slot (u64 (at m.entries i bucket)))
+    (when (or (== slot 0) (> slot m.count)) (return 0))
+    (when (!= i (at m.entries (- slot 1) position)) (return 0))
+    (return slot))
+
+  (fn probe ((m (ref StrMap)) (key (slice u8)) (hash u64)) u64
+    (uses (read m key))
+    (bounds (stack 168) (steps 111678521376))
+
+    (let capacity (len m.entries))
+    (when (== capacity 0) (return 0))
+    (assert (<= capacity 65536))
+    (let start (% hash capacity))
+    (for k 0 capacity
+      (invariant (<= k capacity))
+      (let pos (+ start k))
+      (let i (select (< pos capacity) pos (- pos capacity)))
+      (let slot (slot-at m i))
+      (when (== slot 0) (return i))
+      (let index (- slot 1))
+      (when (and (== (at m.entries index hash) hash) (same-key m index key))
+        (return i)))
+
+    (return capacity))
+
+  (fn lookup ((m (ref StrMap)) (key (slice u8))) StrLookup
+    (uses (read m key))
+    (bounds (stack 360) (steps 111680356526))
+
+    (when (> (len key) KeyLimit) (return (StrLookup false 0 0 0)))
+    (let i (probe m key (fnv1a key)))
+    (when (== i (len m.entries)) (return (StrLookup false 0 0 0)))
+    (let slot (slot-at m i))
+    (when (== slot 0) (return (StrLookup false 0 0 0)))
+    (let index (- slot 1))
+    (return
+      (StrLookup true
+        (at m.entries index value)
+        (at m.entries index offset)
+        (at m.entries index size))))
+
+  (fn str-map-get ((m (ref StrMap)) (key (slice u8))) StrLookup
+    (uses (read m key))
+    (bounds (stack 432) (steps 111680356539))
+    (spec
+      (ensures (<= result.size (len key))))
+
+    (let found (lookup m key))
+    (assert (<= found.size (len key)))
+    (return found))
+
+  (fn publish ((m (mut-ref StrMap)) (end u64)) unit
+    (uses (write m))
+    (bounds (stack 24) (steps 19))
+
+    (assert (<= end (len m.keys)))
+    (set! m.used end)
+    (assert (< m.count (len m.entries)))
+    (set! m.count (+ m.count 1)))
+
+  (fn commit
+    ((m (mut-ref StrMap))
+      (key (slice u8))
+      (hash u64)
+      (i u64)
+      (slot u64)
+      (value i64)
+      (add bool)) bool
+    (uses (write m) (read key))
+    (bounds (stack 120) (steps 1376432))
+    (spec
+      (ensures (implies (not result) (unchanged m))))
+
+    (when (== i (len m.entries)) (return false))
+    (let n (len key))
+    (when (== slot 0)
+      (when (or (>= m.count (len m.entries)) (> n (- (len m.keys) m.used)))
+        (return false)))
+    (when (!= slot 0)
+      (let index (- slot 1))
+      (let previous (at m.entries index value))
+      (let sum (+ previous value))
+      (when (and add (< (& (^ previous sum) (^ value sum)) 0)) (return false))
+      (set! (at m.entries index value) (select add sum value))
+      (return true))
+    (let index m.count)
+    (let start m.used)
+    (assert (<= n 65536))
+    (for j 0 n
+      (invariant (<= j n) (<= j (len key)))
+      (set! (at m.keys (+ start j)) (at key j)))
+
+    (set! (at m.entries index hash) hash)
+    (set! (at m.entries index value) value)
+    (set! (at m.entries index offset) start)
+    (set! (at m.entries index size) n)
+    (set! (at m.entries index position) i)
+    (set! (at m.entries i bucket) (+ index 1))
+    (publish m (+ start n))
+    (return true))
+
+  (fn str-map-put ((m (mut-ref StrMap)) (key (slice u8)) (value i64)) bool
+    (uses (write m) (read key))
+    (bounds (stack 232) (steps 111681732920))
+    (spec
+      (requires (disjoint m key))
+      (ensures
+        (implies result (<= (len key) KeyLimit))
+        (implies result (<= (len (old key)) KeyLimit))))
+
+    (when (> (len key) KeyLimit) (return false))
+    (let hash (fnv1a key))
+    (let i (probe m key hash))
+    (let slot (slot-at m i))
+    (return (commit m key hash i slot value false)))
+
+  (fn str-map-add ((m (mut-ref StrMap)) (key (slice u8)) (delta i64)) bool
+    (uses (write m) (read key))
+    (bounds (stack 232) (steps 111681732920))
+    (spec
+      (requires (disjoint m key))
+      (ensures
+        (implies result (<= (len key) KeyLimit))
+        (implies result (<= (len (old key)) KeyLimit))))
+
+    (when (> (len key) KeyLimit) (return false))
+    (let hash (fnv1a key))
+    (let i (probe m key hash))
+    (let slot (slot-at m i))
+    (return (commit m key hash i slot delta true))))
