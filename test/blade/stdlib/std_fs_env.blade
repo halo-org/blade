@@ -1,0 +1,198 @@
+(module FileWorkflow
+  (pure)
+  (export main)
+  (import Fs Env)
+
+  (fn save () bool
+    (uses FileSystem Environment)
+
+    (let (mut bytes) (type (array u8 16)))
+    (assert (== (Environment.env-count) 2))
+    (let size (u64 (Environment.env-get "DATA" bytes)))
+    (when (> size (len bytes)) (return false))
+    (let (mut name) (type (array u8 8)))
+    (let n (u64 (Environment.env-get "TARGET" name)))
+    (when (> n (len name)) (return false))
+    (let path (window name 0 n))
+    (let value (window bytes 0 size))
+    (assert (fs-write-all path "before"))
+    (assert (not (fs-write-atomic "" value)))
+    (assert (not (fs-write-atomic name value)))
+    (when (not (fs-write-atomic path value)) (return false))
+    (assert (== (FileSystem.fs-stat-size path) size))
+    (assert (== (fs-read-all path (window bytes 0 1)) FsError))
+    (assert (== (fs-read-all path bytes) size))
+    (for i 0 7
+      (assert (== (at bytes i) (at "example" i))))
+
+    (let (mut large) (type (array u8 4096)))
+    (assert (not (fs-write-atomic path large)))
+    (assert (< (FileSystem.fs-stat-size "name.tmp") 0))
+    (assert (== (fs-read-all path bytes) size))
+    (for i 0 7
+      (assert (== (at bytes i) (at "example" i))))
+
+    (assert (fs-write-all path ""))
+    (assert (== (fs-read-all path (window bytes 0 0)) 0))
+    (assert (FileSystem.fs-remove path))
+    (return (== (fs-read-all path bytes) FsError)))
+
+  (fn workflow () unit
+    (let (mut fs) (type MemFs (mem-fs-init)))
+    (let (mut env) (type MemEnv (mem-env-init)))
+    (assert (mem-env-set (ref env) "DATA" "example"))
+    (assert (mem-env-set (ref env) "TARGET" "name"))
+    (let ok
+      (handle (save)
+        (with Environment (state env)
+          (op env-get ((key (slice u8)) (dst (mut-slice u8))) i64
+            (return (i64 (mem-env-get env key dst))))
+          (op env-count () u64
+            (return (mem-env-count env))))
+        (with FileSystem (state fs)
+          (op fs-open ((path (slice u8)) (mode u8)) i64
+            (return (i64 (mem-fs-open fs path mode))))
+          (op fs-read ((fd u64) (dst (mut-slice u8))) i64
+            (return (i64 (mem-fs-read fs fd dst))))
+          (op fs-write ((fd u64) (src (slice u8))) i64
+            (return (i64 (mem-fs-write fs fd src))))
+          (op fs-close ((fd u64)) bool
+            (return (mem-fs-close fs fd)))
+          (op fs-stat-size ((path (slice u8))) i64
+            (return (i64 (mem-fs-stat-size fs path))))
+          (op fs-rename ((src (slice u8)) (dst (slice u8))) bool
+            (return (mem-fs-rename fs src dst)))
+          (op fs-remove ((path (slice u8))) bool
+            (return (mem-fs-remove fs path))))))
+    (assert ok)
+    (assert (== (mem-fs-stat-size (ref fs) "name") FsError))
+    (return unit))
+
+  (enum Fault u8
+    (None 0)
+    (Open 1)
+    (Zero 2)
+    (Oversize 3)
+    (Write 4)
+    (Close 5)
+    (Rename 6))
+
+  (struct Script
+    (fault Fault)
+    (written u64)
+    (closed u64)
+    (renamed u64)
+    (removed u64))
+
+  (fn transaction ((fault Fault)) unit
+    (let (mut s) (type Script (Script fault 0 0 0 0)))
+    (let ok
+      (handle (fs-write-atomic "out" "abc")
+        (with FileSystem (state s)
+          (op fs-open ((path (slice u8)) (mode u8)) i64
+            (assert (== mode FsMode.CreateNew))
+            (assert (== (len path) 7))
+            (when (== s.fault Fault.Open) (return (i64 FsError)))
+            (return 8))
+          (op fs-read ((fd u64) (dst (mut-slice u8))) i64
+            (assert false)
+            (return 0))
+          (op fs-write ((fd u64) (src (slice u8))) i64
+            (assert (== fd 8))
+            (assert (== (at src 0) (+ 97 s.written)))
+            (assert (== (len src) (- 3 s.written)))
+            (when (== s.written 1)
+              (when (== s.fault Fault.Zero) (return 0))
+              (when (== s.fault Fault.Oversize) (return 3))
+              (when (== s.fault Fault.Write) (return (i64 FsError))))
+            (set! s.written (+ s.written 1))
+            (return 1))
+          (op fs-close ((fd u64)) bool
+            (assert (== fd 8))
+            (set! s.closed (+ s.closed 1))
+            (return (!= s.fault Fault.Close)))
+          (op fs-stat-size ((path (slice u8))) i64
+            (assert false)
+            (return 0))
+          (op fs-rename ((src (slice u8)) (dst (slice u8))) bool
+            (assert (== s.closed 1))
+            (assert (== s.written 3))
+            (assert (== (len src) 7))
+            (assert (== (len dst) 3))
+            (set! s.renamed (+ s.renamed 1))
+            (return (!= s.fault Fault.Rename)))
+          (op fs-remove ((path (slice u8))) bool
+            (assert (== s.closed 1))
+            (assert (== (len path) 7))
+            (set! s.removed (+ s.removed 1))
+            (return true)))))
+    (assert (== ok (== fault Fault.None)))
+    (assert (== s.closed (u64 (!= fault Fault.Open))))
+    (assert (== s.renamed (u64 (or ok (== fault Fault.Rename)))))
+    (assert (== s.removed (u64 (and (not ok) (!= fault Fault.Open)))))
+    (return unit))
+
+  (struct Reader
+    (fault Fault)
+    (offset u64)
+    (closed u64))
+
+  (fn short-reads ((fault Fault)) unit
+    (let (mut s) (type Reader (Reader fault 0 0)))
+    (let (mut buf) (type (array u8 3)))
+    (let n
+      (handle (fs-read-all "file" buf)
+        (with FileSystem (state s)
+          (op fs-open ((path (slice u8)) (mode u8)) i64
+            (assert (== mode FsMode.Read))
+            (return 7))
+          (op fs-read ((fd u64) (dst (mut-slice u8))) i64
+            (assert (== fd 7))
+            (when (== s.offset 3)
+              (assert (== (len dst) 1))
+              (return 0))
+            (assert (== (len dst) (- 3 s.offset)))
+            (when (== s.fault Fault.Oversize) (return 4))
+            (set! (at dst 0) (+ 65 s.offset))
+            (set! s.offset (+ s.offset 1))
+            (return 1))
+          (op fs-write ((fd u64) (src (slice u8))) i64
+            (assert false)
+            (return 0))
+          (op fs-close ((fd u64)) bool
+            (assert (== fd 7))
+            (set! s.closed (+ s.closed 1))
+            (return (!= s.fault Fault.Close)))
+          (op fs-stat-size ((path (slice u8))) i64
+            (assert false)
+            (return 0))
+          (op fs-rename ((src (slice u8)) (dst (slice u8))) bool
+            (assert false)
+            (return false))
+          (op fs-remove ((path (slice u8))) bool
+            (assert false)
+            (return false)))))
+    (assert (== s.closed 1))
+    (assert (== n (select (== fault Fault.None) (u64 3) FsError)))
+    (when (== fault Fault.None)
+      (for i 0 3
+        (assert (== (at buf i) (at "ABC" i)))))
+    (return unit))
+
+  (fn main () u64
+    (bounds (stack 145520) (heap 0) (steps 218417716801))
+    (spec
+      (ensures (== result 0)))
+
+    (workflow)
+    (short-reads Fault.None)
+    (short-reads Fault.Oversize)
+    (short-reads Fault.Close)
+    (transaction Fault.None)
+    (transaction Fault.Open)
+    (transaction Fault.Zero)
+    (transaction Fault.Oversize)
+    (transaction Fault.Write)
+    (transaction Fault.Close)
+    (transaction Fault.Rename)
+    (return 0)))

@@ -1,0 +1,503 @@
+(module Fs
+  (export FileSystem FsMode FsError fs-read-all fs-write-all fs-write-atomic MemFs
+    mem-fs-init mem-fs-open mem-fs-read mem-fs-write mem-fs-close mem-fs-stat-size
+    mem-fs-rename mem-fs-remove mem-fs-cursor mem-fs-copy fs-copy)
+  (import)
+
+  (effect FileSystem
+    (op fs-open ((path (slice u8)) (mode u8)) i64
+      (uses (read path)))
+    (op fs-read ((fd u64) (dst (mut-slice u8))) i64
+      (uses (write dst)))
+    (op fs-write ((fd u64) (src (slice u8))) i64
+      (uses (read src)))
+    (op fs-close ((fd u64)) bool)
+    (op fs-stat-size ((path (slice u8))) i64
+      (uses (read path)))
+    (op fs-rename ((src (slice u8)) (dst (slice u8))) bool
+      (uses (read src dst)))
+    (op fs-remove ((path (slice u8))) bool
+      (uses (read path))))
+
+  (enum FsMode u8
+    (Read 0)
+    (WriteTruncate 1)
+    (Append 2)
+    (CreateNew 3))
+
+  (const FsError u64 0xffffffffffffffff)
+
+  (fn valid-name ((path (slice u8))) bool
+    (uses (read path))
+    (bounds (stack 40) (heap 0) (steps 90124))
+    (spec
+      (ensures
+        (unchanged path)
+        (implies result (and (!= (len path) 0) (<= (len path) 4095)))))
+
+    (let n (len path))
+    (when (> n 4095) (return false))
+    (when (== n 0) (return false))
+    (for i 0 n
+      (invariant (<= i n) (<= i (len path)))
+      (when (== (at path i) 0) (return false)))
+
+    (return true))
+
+  (fn find-free ((mask u64)) u64
+    (bounds (stack 32) (heap 0) (steps 264))
+    (spec
+      (ensures (<= result 16)))
+
+    (for i 0 16
+      (when (== (& mask (<< 1 i)) 0) (return i)))
+
+    (return 16))
+
+  (fn transfer ((src (slice u8)) (dst (mut-slice u8))) u64
+    (uses (read src) (write dst))
+    (bounds (stack 32) (heap 0) (steps 188446))
+    (spec
+      (ensures (<= result 4096) (<= result (len src)) (<= result (len dst))))
+
+    (for i 0 4096
+      (invariant (<= i 4096) (<= i (len src)) (<= i (len dst)))
+      (when (or (== i (len src)) (== i (len dst)))
+        (assert (<= i (len src)))
+        (assert (<= i (len dst)))
+        (return i))
+      (set! (at dst i) (at src i)))
+
+    (assert (<= 4096 (len src)))
+    (assert (<= 4096 (len dst)))
+    (return 4096))
+
+  (const FileBytes u64 3072)
+
+  (struct Inode
+    (size u64)
+    (refs u64))
+
+  (struct Descriptor
+    (file u64)
+    (mode u8)
+    (position u64))
+
+  (struct MemFs
+    (linked u64)
+    (opened u64)
+    (nodes (array Inode 16))
+    (handles (array Descriptor 16))
+    (widths (array u64 16))
+    (paths (array u8 4096))
+    (data (array u8 49152)))
+
+  (fn mem-fs-init () MemFs
+    (bounds (stack 54056) (heap 0) (steps 6))
+    (spec
+      (ensures (== result.linked 0) (== result.opened 0)))
+
+    (let (mut m) (type MemFs))
+    (return m))
+
+  (fn same-name ((path (slice u8)) (name (slice u8))) bool
+    (uses (read path name))
+    (bounds (stack 48) (heap 0) (steps 6179))
+    (spec
+      (ensures
+        (unchanged path)
+        (unchanged name)
+        (implies result (and (== (len path) (len name)) (<= (len path) 256)))))
+
+    (let n (len path))
+    (when (> n 256) (return false))
+    (when (!= n (len name)) (return false))
+    (for i 0 n
+      (invariant (<= i n) (<= i (len name)))
+      (when (!= (at path i) (at name i)) (return false)))
+
+    (return true))
+
+  (fn lookup ((m (ref MemFs)) (path (slice u8))) u64
+    (uses (read m path))
+    (bounds (stack 104) (heap 0) (steps 99304))
+    (spec
+      (ensures (<= result 16)))
+
+    (for i 0 16
+      (when
+        (and
+          (!= (& m.linked (<< 1 i)) 0)
+          (same-name path (window m.paths (* i 256) (at m.widths i))))
+        (return i)))
+
+    (return 16))
+
+  (fn free-node ((m (ref MemFs))) u64
+    (uses (read m))
+    (bounds (stack 40) (heap 0) (steps 392))
+    (spec
+      (ensures (unchanged m) (<= result 16)))
+
+    (for i 0 16
+      (when (and (== (& m.linked (<< 1 i)) 0) (== (at m.nodes i refs) 0)) (return i)))
+
+    (return 16))
+
+  (fn link ((m (ref MemFs)) (file u64) (path (slice u8))) unit
+    (uses (write m) (read path))
+    (bounds (stack 88) (heap 0) (steps 188476))
+
+    (let n (len path))
+    (assert (<= n 256))
+    (let _ (transfer path (window m.paths (* file 256) n)))
+    (set! (at m.widths file) n)
+    (set! m.linked (| m.linked (<< 1 file))))
+
+  (fn set-size ((node (ref Inode)) (size u64)) unit
+    (uses (write node))
+    (bounds (stack 24) (heap 0) (steps 6))
+    (spec
+      (ensures (== node.size (old size)) (== node.refs (old node.refs))))
+
+    (set! node.size size)
+    (return unit))
+
+  (fn advance ((h (ref Descriptor)) (n u64)) unit
+    (uses (write h))
+    (bounds (stack 24) (heap 0) (steps 8))
+    (spec
+      (ensures (== h.position (+ (old h.position) n)) (== h.file (old h.file))))
+
+    (set! h.position (+ h.position n))
+    (return unit))
+
+  (fn install ((m (ref MemFs)) (path (slice u8)) (mode u8) (file u64) (fd u64)) bool
+    (uses (write m) (read path))
+    (bounds (stack 168) (heap 0) (steps 188599))
+    (spec
+      (ensures
+        (implies (not result) (unchanged m))
+        (implies result
+          (and
+            (<= mode 3)
+            (< file 16)
+            (< fd 16)
+            (!= (len path) 0)
+            (<= (len path) 256)))))
+
+    (when (or (> mode 3) (>= file 16) (>= fd 16) (== (len path) 0) (> (len path) 256))
+      (return false))
+    (let exists (!= (& m.linked (<< 1 file)) 0))
+    (when
+      (or
+        (and exists (== mode FsMode.CreateNew))
+        (and (not exists) (== mode FsMode.Read)))
+      (return false))
+    (when (not exists) (link m file path))
+    (when (or (not exists) (== mode FsMode.WriteTruncate))
+      (set-size (ref (at m.nodes file)) 0))
+    (set! (at m.nodes file refs) (+ (at m.nodes file refs) 1))
+    (let position (select (== mode FsMode.Append) (at m.nodes file size) (u64 0)))
+    (set! (at m.handles fd) (Descriptor file mode position))
+    (set! m.opened (| m.opened (<< 1 fd)))
+    (return true))
+
+  (fn mem-fs-open ((m (ref MemFs)) (path (slice u8)) (mode u8)) u64
+    (uses (write m) (read path))
+    (bounds (stack 248) (heap 0) (steps 378741))
+    (spec
+      (ensures
+        (implies
+          (!= result FsError)
+          (and (<= (old mode) 3) (!= (len (old path)) 0) (<= (len (old path)) 256)))))
+
+    (when (or (> mode 3) (== (len path) 0) (> (len path) 256)) (return FsError))
+    (when (not (valid-name path)) (return FsError))
+    (let fd (find-free m.opened))
+    (let slot (lookup m path))
+    (let file (if (== slot 16) (free-node m) slot))
+    (when (not (install m path mode file fd)) (return FsError))
+    (return fd))
+
+  (fn mem-fs-close ((m (ref MemFs)) (fd u64)) bool
+    (uses (write m))
+    (bounds (stack 56) (heap 0) (steps 49))
+    (spec
+      (ensures (implies result (< fd 16)) (implies (not result) (unchanged m))))
+
+    (when (>= fd 16) (return false))
+    (let bit (<< 1 fd))
+    (when (== (& m.opened bit) 0) (return false))
+    (let file (at m.handles fd file))
+    (set! (at m.nodes file refs) (- (at m.nodes file refs) 1))
+    (set! m.opened (^ m.opened bit))
+    (return true))
+
+  (fn mem-fs-cursor ((m (ref MemFs)) (fd u64)) u64
+    (uses (read m))
+    (bounds (stack 32) (heap 0) (steps 25))
+    (spec
+      (ensures
+        (unchanged m)
+        (implies (!= result FsError) (< fd 16))
+        (== result
+          (select
+            (>= fd 16) FsError
+            (select
+              (== (& m.opened (<< 1 fd)) 0) FsError
+              (at m.handles fd position))))))
+
+    (when (>= fd 16) (return FsError))
+    (when (== (& m.opened (<< 1 fd)) 0) (return FsError))
+    (return (at m.handles fd position)))
+
+  (fn mem-fs-read ((m (ref MemFs)) (fd u64) (dst (mut-slice u8))) u64
+    (uses (write m dst))
+    (bounds (stack 120) (heap 0) (steps 188557))
+    (spec
+      (ensures (implies (!= result FsError) (< (old fd) 16))))
+
+    (when (>= fd 16) (return FsError))
+    (let position (mem-fs-cursor m fd))
+    (when (== position FsError) (return FsError))
+    (let file (at m.handles fd file))
+    (when (!= (at m.handles fd mode) FsMode.Read) (return FsError))
+    (let size (at m.nodes file size))
+    (when (>= position size) (return 0))
+    (let start (+ (* file FileBytes) position))
+    (let n (transfer (window m.data start (- size position)) dst))
+    (advance (ref (at m.handles fd)) n)
+    (return n))
+
+  (fn mem-fs-write ((m (ref MemFs)) (fd u64) (src (slice u8))) u64
+    (uses (write m) (read src))
+    (bounds (stack 160) (heap 0) (steps 240857))
+    (spec
+      (ensures (implies (!= result FsError) (< (old fd) 16))))
+
+    (when (>= fd 16) (return FsError))
+    (let position (mem-fs-cursor m fd))
+    (when (== position FsError) (return FsError))
+    (let file (at m.handles fd file))
+    (when (== (at m.handles fd mode) FsMode.Read) (return FsError))
+    (when (== (len src) 0) (return 0))
+    (let size (at m.nodes file size))
+    (let pos (select (== (at m.handles fd mode) FsMode.Append) size position))
+    (when (>= pos FileBytes) (return FsError))
+    (let base (* file FileBytes))
+    (when (> pos size)
+      (let gap (u64 (- pos size)))
+      (assert (<= gap 3072))
+      (for i 0 gap
+        (invariant (<= i gap))
+        (set! (at m.data (+ base size i)) 0)))
+    (let n (transfer src (window m.data (+ base pos) (- FileBytes pos))))
+    (set! (at m.handles fd position) pos)
+    (advance (ref (at m.handles fd)) n)
+    (let end (at m.handles fd position))
+    (when (> end size) (set-size (ref (at m.nodes file)) end))
+    (return n))
+
+  (fn size-at ((m (ref MemFs)) (file u64)) u64
+    (uses (read m))
+    (bounds (stack 32) (heap 0) (steps 14))
+    (spec
+      (ensures
+        (unchanged m)
+        (== result (select (>= file 16) FsError (at m.nodes file size)))))
+
+    (when (>= file 16) (return FsError))
+    (return (at m.nodes file size)))
+
+  (fn mem-fs-stat-size ((m (ref MemFs)) (path (slice u8))) u64
+    (uses (read m path))
+    (bounds (stack 144) (heap 0) (steps 99338))
+    (spec
+      (ensures
+        (implies (!= result FsError) (and (!= (len path) 0) (<= (len path) 256)))))
+
+    (when (or (== (len path) 0) (> (len path) 256)) (return FsError))
+    (return (size-at m (lookup m path))))
+
+  (fn mem-fs-remove ((m (ref MemFs)) (path (slice u8))) bool
+    (uses (write m) (read path))
+    (bounds (stack 144) (heap 0) (steps 99339))
+    (spec
+      (ensures (implies result (and (!= (len path) 0) (<= (len path) 256)))))
+
+    (when (or (== (len path) 0) (> (len path) 256)) (return false))
+    (let file (lookup m path))
+    (when (== file 16) (return false))
+    (set! m.linked (^ m.linked (<< 1 file)))
+    (return true))
+
+  (fn mem-fs-rename ((m (ref MemFs)) (src (slice u8)) (dst (slice u8))) bool
+    (uses (write m) (read src dst))
+    (bounds (stack 152) (heap 0) (steps 477282))
+    (spec
+      (ensures
+        (implies result
+          (and
+            (!= (len src) 0)
+            (<= (len src) 256)
+            (!= (len dst) 0)
+            (<= (len dst) 256)))))
+
+    (when (or (== (len src) 0) (> (len src) 256) (== (len dst) 0) (> (len dst) 256))
+      (return false))
+    (when (not (valid-name dst)) (return false))
+    (let file (lookup m src))
+    (when (== file 16) (return false))
+    (let target (lookup m dst))
+    (when (== file target) (return true))
+    (when (!= target 16) (set! m.linked (^ m.linked (<< 1 target))))
+    (link m file dst)
+    (return true))
+
+  (fn read-to-end ((fd u64) (dst (mut-slice u8))) u64
+    (uses FileSystem (write dst))
+
+    (let (mut offset) (type u64 0))
+    (for attempt 0 65537
+      (when (== offset (len dst))
+        (let (mut extra) (type (array u8 1)))
+        (when (!= (FileSystem.fs-read fd extra) 0) (return FsError))
+        (return offset))
+      (let remaining (- (len dst) offset))
+      (let n (u64 (FileSystem.fs-read fd (window dst offset remaining))))
+      (when (> n remaining) (return FsError))
+      (when (== n 0) (return offset))
+      (set! offset (+ offset n)))
+
+    (return FsError))
+
+  (fn fs-read-all ((path (slice u8)) (dst (mut-slice u8))) u64
+    (uses FileSystem (read path) (write dst))
+    (spec
+      (ensures
+        (implies
+          (!= result FsError)
+          (and
+            (!= (len (old path)) 0)
+            (<= (len (old path)) 4095)
+            (<= (len (old dst)) 65536)))))
+
+    (when (or (== (len path) 0) (> (len path) 4095) (> (len dst) 65536))
+      (return FsError))
+    (when (not (valid-name path)) (return FsError))
+    (let fd (FileSystem.fs-open path FsMode.Read))
+    (when (< fd 0) (return FsError))
+    (let n (read-to-end (u64 fd) dst))
+    (when (not (FileSystem.fs-close (u64 fd))) (return FsError))
+    (return n))
+
+  (fn write-to-end ((fd u64) (src (slice u8))) bool
+    (uses FileSystem (read src))
+    (spec
+      (ensures (implies result (<= (len (old src)) 65536))))
+
+    (when (> (len src) 65536) (return false))
+    (let (mut offset) (type u64 0))
+    (for attempt 0 65536
+      (when (== offset (len src)) (return true))
+      (let remaining (- (len src) offset))
+      (let n (u64 (FileSystem.fs-write fd (window src offset remaining))))
+      (when (or (== n 0) (> n remaining)) (return false))
+      (set! offset (+ offset n)))
+
+    (return (== offset (len src))))
+
+  (fn fs-write-all ((path (slice u8)) (src (slice u8))) bool
+    (uses FileSystem (read path src))
+    (spec
+      (ensures
+        (implies result
+          (and
+            (!= (len (old path)) 0)
+            (<= (len (old path)) 4095)
+            (<= (len (old src)) 65536)))))
+
+    (when (or (== (len path) 0) (> (len path) 4095) (> (len src) 65536)) (return false))
+    (when (not (valid-name path)) (return false))
+    (let fd (FileSystem.fs-open path FsMode.WriteTruncate))
+    (when (< fd 0) (return false))
+    (let ok (write-to-end (u64 fd) src))
+    (return (and (FileSystem.fs-close (u64 fd)) ok)))
+
+  (fn fs-write-atomic ((path (slice u8)) (src (slice u8))) bool
+    (uses FileSystem (read path src))
+    (spec
+      (ensures
+        (implies result
+          (and
+            (!= (len (old path)) 0)
+            (<= (len (old path)) 4091)
+            (<= (len (old src)) 65536)))))
+
+    (let n (len path))
+    (when (or (== n 0) (> n 4091) (> (len src) 65536)) (return false))
+    (when (not (valid-name path)) (return false))
+    (let (mut name) (type (array u8 4095)))
+    (let _ (transfer path name))
+    (let _ (transfer ".tmp" (window name n 4)))
+    (let temp (window name 0 (+ n 4)))
+    (let fd (FileSystem.fs-open temp FsMode.CreateNew))
+    (when (< fd 0) (return false))
+    (let ok (write-to-end (u64 fd) src))
+    (when (and (FileSystem.fs-close (u64 fd)) ok (FileSystem.fs-rename temp path))
+      (return true))
+    (let _ (FileSystem.fs-remove temp))
+    (return false))
+
+  (fn fs-copy ((src (slice u8)) (dst (slice u8)) (buf (mut-slice u8)) (atomic bool))
+    bool
+    (uses FileSystem (read src dst) (write buf))
+    (spec
+      (ensures
+        (implies result
+          (and
+            (!= (len (old src)) 0)
+            (!= (len (old dst)) 0)
+            (<= (len (old buf)) 65536)))))
+
+    (when (or (== (len src) 0) (== (len dst) 0) (> (len buf) 65536)) (return false))
+    (let n (fs-read-all src buf))
+    (when (> n (len buf)) (return false))
+    (let bytes (window buf 0 n))
+    (when atomic (return (fs-write-atomic dst bytes)))
+    (return (fs-write-all dst bytes)))
+
+  (fn mem-fs-copy
+    ((m (ref MemFs))
+      (src (slice u8))
+      (dst (slice u8))
+      (buf (mut-slice u8))
+      (atomic bool)) bool
+    (uses (write m buf) (read src dst))
+    (spec
+      (ensures
+        (implies result
+          (and
+            (!= (len (old src)) 0)
+            (!= (len (old dst)) 0)
+            (<= (len (old buf)) 65536)))))
+
+    (when (or (== (len src) 0) (== (len dst) 0) (> (len buf) 65536)) (return false))
+    (return
+      (handle (fs-copy src dst buf atomic)
+        (with FileSystem (state m)
+          (op fs-open ((path (slice u8)) (mode u8)) i64
+            (return (i64 (mem-fs-open m path mode))))
+          (op fs-read ((fd u64) (dst (mut-slice u8))) i64
+            (return (i64 (mem-fs-read m fd dst))))
+          (op fs-write ((fd u64) (src (slice u8))) i64
+            (return (i64 (mem-fs-write m fd src))))
+          (op fs-close ((fd u64)) bool
+            (return (mem-fs-close m fd)))
+          (op fs-stat-size ((path (slice u8))) i64
+            (return (i64 (mem-fs-stat-size m path))))
+          (op fs-rename ((src (slice u8)) (dst (slice u8))) bool
+            (return (mem-fs-rename m src dst)))
+          (op fs-remove ((path (slice u8))) bool
+            (return (mem-fs-remove m path))))))))
