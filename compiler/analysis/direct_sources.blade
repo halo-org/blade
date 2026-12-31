@@ -104,7 +104,13 @@
     (imported u32)
     (member u32)
     (shadow u32)
-    (visible u32))
+    (visible u32)
+    (type-param u32)
+    (lookup u32)
+    (wanted u32)
+    (cap-site u32)
+    (access u32)
+    (loan u32))
 
   (struct Lowering (open-record)
     (source (slice u8))
@@ -189,7 +195,7 @@
 
   (fn index-names ((s (ref Lowering))) unit
     (uses (write s))
-    (bounds (stack 312) (steps 34359738368))
+    (bounds (stack 336) (steps 34359738368))
 
     (let (mut empty) (type Entry))
     (let capacity (len s.entries))
@@ -491,13 +497,225 @@
 
     0)
 
-  (fn catalog-target ((s (ref Lowering)) (key u64) (qualifier u64) (site u64)) u64
+  (fn scalar-type-name ((s (ref Lowering)) (i u64)) bool
+    (uses (read s))
+    (bounds (stack 160) (steps 8192))
+
+    (or
+      (spelled s i "u8")
+      (spelled s i "u16")
+      (spelled s i "u32")
+      (spelled s i "u64")
+      (spelled s i "i8")
+      (spelled s i "i16")
+      (spelled s i "i32")
+      (spelled s i "i64")
+      (spelled s i "f32")
+      (spelled s i "bool")
+      (spelled s i "unit")
+      (spelled s i "never")
+      (spelled s i "linux")))
+
+  (fn type-declaration ((k u64)) bool
+    (bounds (stack 16) (steps 32))
+    (spec
+      (ensures
+        (== result
+          (or (== k Tok.Struct) (== k Tok.Enum) (== k Tok.Type) (== k Tok.Instance)))))
+
+    (or (== k Tok.Struct) (== k Tok.Enum) (== k Tok.Type) (== k Tok.Instance)))
+
+  (fn signature-mode ((s (ref Lowering)) (d u64) (ty u64)) u32
     (uses (write s))
-    (bounds (stack 152) (steps 1073741824))
+    (bounds (stack 248) (steps 32768))
+
+    (let k (source-kind s ty))
+    (let name (+ ty (u64 (!= k Tok.Name))))
+    (when (!= (source-kind s name) Tok.Name)
+      (reject s name d "nested loan and container types are not runtime types")
+      (return 0))
+    (let row (ref (at s.entries (symbol s name))))
+    (let scalar (scalar-type-name s name))
+    (let variable (== row.type-param d))
+    (when (not (or scalar variable))
+      (if (== row.other 0)
+        (body
+          (when (and (!= row.lookup 0) (!= row.wanted Tok.Type))
+            (reject s name row.lookup "capability name is not a type"))
+          (set! row.lookup name)
+          (set! row.wanted Tok.Type))
+        (body
+          (when (not (type-declaration (source-kind s row.other)))
+            (reject s name row.other "not a type declaration")))))
+    (when (== k Tok.Name)
+      (when scalar (return 0))
+      (when (or variable (== row.other 0)) (return 4))
+      (when (== (source-kind s row.other) Tok.Enum) (return 4))
+      (return 1))
+    (when (== k Tok.Ref)
+      (when (spelled s ty "mut-ref") (return 2))
+      (return 3))
+    (when (== k Tok.MutSlice) (return 2))
+    (when (== k Tok.Slice) (return 1))
+    (when (or (== k Tok.Array) (== k Tok.Vec))
+      (let size (quantity s name))
+      (when
+        (or
+          (== size 0)
+          (> size 65536)
+          (and (== k Tok.Vec) (or (!= size 8) (not (spelled s name "f32")))))
+        (reject s ty d "invalid contract array or vector type"))
+      (return 1))
+    (reject s ty d "expected a runtime type in a reusable contract")
+    0)
+
+  (fn signature-access
+    ((s (ref Lowering)) (modes u64) (inputs u64) (i u64) (write bool)) bool
+    (uses (write s))
+    (bounds (stack 104) (steps 2048))
+
+    (let row (ref (at s.entries (symbol s i))))
+    (let p row.parameter)
+    (when (or (<= p inputs) (>= p (stop s inputs)))
+      (reject s i inputs "unknown parameter in contract uses")
+      (return false))
+    (when (>= row.access modes)
+      (reject s i row.access "duplicate parameter in contract uses")
+      (return false))
+    (set! row.access i)
+    (let mode row.loan)
+    (when
+      (or
+        (== mode 0)
+        (and write (not (or (== mode 2) (== mode 3))))
+        (and (not write) (== mode 2)))
+      (reject s i p "access in contract uses contradicts the loan mode"))
+    (!= mode 4))
+
+  (fn signature-label ((s (ref Lowering)) (modes u64) (i u64) (group u64)) unit
+    (uses (write s))
+    (bounds (stack 176) (steps 8192))
+
+    (let row (ref (at s.entries (symbol s i))))
+    (when (>= row.cap-site modes)
+      (return (reject s i row.cap-site "duplicate capability in contract uses")))
+    (set! row.cap-site i)
+    (let (mut wanted) (type u32 Tok.Effect))
+    (if (== group 0)
+      (body
+        (when
+          (or
+            (spelled s i "linux")
+            (spelled s i "stdin")
+            (spelled s i "stdout")
+            (spelled s i "argv"))
+          (return unit)))
+      (body
+        (set! wanted Tok.Axiom)))
+    (when (!= row.other 0)
+      (when (!= (source-kind s row.other) wanted)
+        (reject s i row.other "invalid capability in contract uses"))
+      (return unit))
+    (when (or (== group 4) (and (== group 3) (== row.dot 0)))
+      (return (reject s i modes "unknown axiom in contract uses")))
+    (when (and (!= row.lookup 0) (!= row.wanted wanted))
+      (return (reject s i row.lookup "ambiguous capability in contract uses")))
+    (set! row.lookup i)
+    (set! row.wanted wanted))
+
+  (fn check-signatures ((s (ref Lowering)) (first u64)) unit
+    (uses (write s))
+    (bounds (stack 432) (steps 137438953472))
+
+    (let count (u64 (stop s 0)))
+    (assert (<= count 1048576))
+    (let (mut top) first)
+    (let (mut d) (type u64))
+    (let (mut inputs) (type u64))
+    (let (mut result-type) (type u64))
+    (let (mut modes) (type u64))
+    (let (mut limit) (type u64))
+    (let (mut formal) (type u64))
+    (let (mut param) (type u64))
+    (let (mut group) (type u64))
+    (let (mut permission) (type u64))
+    (let (mut required) (type u64))
+    (for i first count
+      (invariant (>= i first))
+      (let k (source-kind s i))
+      (when (== i top)
+        (set! d 0)
+        (set! top (stop s i))
+        (when (and (== k Tok.Contract) (== (at s.entries (symbol s (+ i 1)) code) 0))
+          (set! d i)
+          (set! inputs (clause s i Tok.Inputs))
+          (set! result-type 0)
+          (when (!= inputs 0) (set! result-type (stop s inputs)))
+          (set! modes (clause s i Tok.Uses))
+          (set! limit 0)
+          (when (!= modes 0) (set! limit (stop s modes)))
+          (set! formal (+ i 3))
+          (set! param (+ inputs 1))
+          (set! group (+ modes 1))
+          (set! permission 0)
+          (set! required 0)))
+      (when (!= d 0)
+        (when (and (== i formal) (< i inputs) (== k Tok.Name))
+          (let row (ref (at s.entries (symbol s i))))
+          (when (or (== row.type-param d) (!= row.dot 0) (scalar-type-name s i))
+            (return (reject s i d "invalid reusable contract type parameter")))
+          (set! row.type-param d)
+          (set! formal (+ i 1)))
+        (when (and (== i param) (< i result-type))
+          (let mode (signature-mode s d (+ i 1)))
+          (let row (ref (at s.entries (symbol s i))))
+          (set! row.parameter i)
+          (set! row.loan mode)
+          (when (and (> mode 0) (< mode 4)) (set! required (+ required 1)))
+          (set! param (stop s i)))
+        (when (== i result-type)
+          (let _ (signature-mode s d (+ i 1))))
+        (when (and (> i modes) (< i limit))
+          (if (== i group)
+            (body
+              (set! group (stop s i))
+              (set! permission 0)
+              (if (== k Tok.Head)
+                (body
+                  (when (spelled s i "read") (set! permission 1))
+                  (when (spelled s i "write") (set! permission 2))
+                  (when (spelled s i "trust") (set! permission 3))
+                  (when (spelled s i "syscall") (set! permission 4))
+                  (when
+                    (or (== permission 0) (and (== permission 4) (!= group (+ i 2))))
+                    (return
+                      (reject s i modes "invalid capability group in contract uses"))))
+                (body
+                  (signature-label s modes i 0))))
+            (body
+              (if (>= permission 3)
+                (body
+                  (signature-label s modes i permission))
+                (body
+                  (when (signature-access s modes inputs i (== permission 2))
+                    (set! required (- required 1))))))))
+        (when (and (== (+ i 1) limit) (!= required 0))
+          (return (reject s modes inputs "missing parameter access in contract uses")))
+        (when (or (== k Tok.Stack) (== k Tok.Heap) (== k Tok.Steps))
+          (let _ (quantity s i)))
+        (when (failed s) (return unit))))
+
+    unit)
+
+  (fn catalog-target
+    ((s (ref Lowering)) (key u64) (qualifier u64) (site u64) (wanted u32)) u64
+    (uses (write s))
+    (bounds (stack 160) (steps 1073741824))
 
     (let count (len s.tree))
     (assert (<= count 1048576))
     (let (mut i) (stop s 0))
+    (let contract (== wanted Tok.Contract))
     (let (mut selected) false)
     (let (mut exports-end) (type u64 0))
     (let (mut found) (type u64 0))
@@ -511,50 +729,71 @@
             (body
               (let exports (+ i 2 (u64 (== (source-kind s (+ i 2)) Tok.Pure))))
               (set! exports-end (stop s exports))
-              (set! selected false)
+              (set! selected (and (== wanted Tok.Axiom) (!= qualifier 0)))
               (set! i (+ exports 1)))
             (body
               (set! i (stop s i)))))
         (body
-          (when (and (== k Tok.Contract) (== (symbol s (+ i 1)) key))
-            (if (< i exports-end)
-              (body
-                (set! selected true))
-              (body
-                (when selected
-                  (when (!= found 0)
-                    (reject s site found "ambiguous imported contract")
-                    (return 0))
-                  (set! found i)))))
+          (if (< i exports-end)
+            (body
+              (when
+                (or
+                  (and (not contract) (== k Tok.Name) (== (symbol s i) key))
+                  (and contract (== k Tok.Contract) (== (symbol s (+ i 1)) key)))
+                (set! selected true)))
+            (body
+              (when
+                (and selected
+                  (or (and (== wanted Tok.Type) (type-declaration k)) (== k wanted))
+                  (== (symbol s (+ i 1)) key))
+                (when (!= found 0)
+                  (reject s site found "ambiguous imported signature name")
+                  (return 0))
+                (set! found i))))
           (set! i (stop s i)))))
 
     0)
 
   (fn resolve-imports ((s (ref Lowering))) unit
     (uses (write s))
-    (bounds (stack 280) (steps 144115188075855))
+    (bounds (stack 320) (steps 144115188075855))
 
     (let n (len s.entries))
     (assert (<= n 65536))
     (for id 1 n
       (invariant (>= id 1) (<= id n))
       (let row (ref (at s.entries id)))
+      (let (mut site) row.referenced)
+      (let (mut wanted) (type u32 Tok.Contract))
+      (when (!= row.lookup 0)
+        (set! wanted row.wanted)
+        (set! site row.lookup))
       (let (mut key) id)
       (when (!= row.dot 0)
         (let node (at s.tree row.node))
         (set! row.root (spelling-key s node.start (- row.dot 1)))
-        (when (or (!= row.referenced 0) (== row.root (symbol s 1)))
+        (when (or (!= site 0) (== row.root (symbol s 1)))
           (set! key (spelling-key s (+ node.start row.dot) (- node.size row.dot)))
           (when (== row.root 0) (set! key 0))
           (when (== row.root (symbol s 1)) (set! row.member key))))
-      (when (and (!= row.referenced 0) (== row.definition 0))
-        (let d (catalog-target s key row.root row.referenced))
+      (when (and (!= row.lookup 0) (or (!= row.referenced 0) (!= row.definition 0)))
+        (return
+          (reject s site row.referenced "contract name is not a type or capability")))
+      (when (and (!= row.lookup 0) (== row.root (symbol s 1)))
+        (let k (source-kind s (at s.entries key other)))
+        (when (not (or (== k wanted) (and (== wanted Tok.Type) (type-declaration k))))
+          (return (reject s site 0 "unknown qualified contract type or capability")))
+        (set! site 0))
+      (when (and (!= site 0) (== row.definition 0))
+        (let d (catalog-target s key row.root site wanted))
         (when (failed s) (return unit))
         (when (== d 0)
           (let issue s.error)
           (set! issue.needs-catalog true)
+          (when (!= wanted Tok.Contract)
+            (return (reject s site 0 "unknown reusable contract type or capability")))
           (return (reject s row.referenced 0 "unknown reusable contract")))
-        (when (== (source-kind s (+ d 2)) Tok.Name)
+        (when (and (== wanted Tok.Contract) (== (source-kind s (+ d 2)) Tok.Name))
           (return
             (reject s row.referenced d
               "contract refinement must name a direct signature")))
@@ -642,7 +881,7 @@
 
   (fn validate-slot ((s (ref Lowering)) (id u64)) unit
     (uses (write s))
-    (bounds (stack 392) (steps 131072))
+    (bounds (stack 416) (steps 131072))
 
     (let row (at s.entries id))
     (let d (u64 row.definition))
@@ -676,7 +915,7 @@
 
   (fn validate-slots ((s (ref Lowering))) unit
     (uses (write s))
-    (bounds (stack 448) (steps 17179869184))
+    (bounds (stack 472) (steps 17179869184))
 
     (let n (len s.entries))
     (assert (<= n 65536))
@@ -1084,7 +1323,7 @@
 
   (fn emit-function ((s (ref Lowering)) (f u64)) unit
     (uses (write s))
-    (bounds (stack 592) (steps 14000000000))
+    (bounds (stack 616) (steps 14000000000))
 
     (let row (at s.entries (symbol s (+ f 1))))
     (let d (u64 row.definition))
@@ -1130,7 +1369,7 @@
 
   (fn emit-module ((s (ref Lowering)) (exports u64) (first u64)) unit
     (uses (write s))
-    (bounds (stack 696) (steps 140737488355328))
+    (bounds (stack 720) (steps 140737488355328))
 
     (copy-range s 0 exports)
     (when (failed s) (return unit))
@@ -1186,7 +1425,7 @@
       (workspace (mut-slice u8))
       (error (ref ContractError))) u64
     (uses (read source tree) (write out workspace error))
-    (bounds (stack 1048) (steps 286000000000000))
+    (bounds (stack 1072) (steps 286000000000000))
     (spec
       (requires (preorder-tree tree (len tree)) (disjoint tree out workspace))
       (ensures
@@ -1202,7 +1441,7 @@
     (let (mut capacity) (+ 8 (* count 2)))
     (when (> capacity 65536) (set! capacity 65536))
     (let keys (* count 4))
-    (let bytes (* capacity 72))
+    (let bytes (* capacity 96))
     (when
       (or
         (< count 4)
@@ -1226,6 +1465,8 @@
     (collect s first)
     (when (failed s) (return 0))
     (references s first)
+    (when (failed s) (return 0))
+    (check-signatures s first)
     (when (failed s) (return 0))
     (resolve-imports s)
     (when (failed s) (return 0))
@@ -1280,7 +1521,7 @@
       (files (slice SourceFile))
       (base u64)) u64
     (uses linux (read path source files) (write tree scratch memory))
-    (bounds (stack 1256) (steps 287000000000000))
+    (bounds (stack 1280) (steps 287000000000000))
 
     (let input (window tree 0 count))
     (let (mut problem) (type ContractError))
@@ -1334,7 +1575,7 @@
       (when (== k Tok.Export) (set! header true))
       (when header
         (when (== k Tok.Close) (return false))
-        (when (== k Tok.Contract) (return true))))
+        (when (or (== k Tok.Contract) (== k Tok.Name)) (return true))))
 
     false)
 
@@ -1459,7 +1700,7 @@
       (validate bool)
       (table (ref Predictor))) u64
     (uses linux (read path source table) (write c tree tokens))
-    (bounds (stack 1464) (steps 1450000000000000))
+    (bounds (stack 1488) (steps 1450000000000000))
 
     (when (not c.syntax-only) (inline-tests c path tree source))
     (when
