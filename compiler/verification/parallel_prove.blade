@@ -1,0 +1,320 @@
+(module ParallelProve
+  (export ProofJob ProofStatus ProofError ProofResult ProofStack ProofBatch
+    parallel-prove)
+  (import ProofKernel)
+
+  (axiom spawn-worker
+    (target linux x86_64 little 64)
+    (nr 56)
+    (args flags sp parent-tid clear-tid tls)
+    (pre
+      (== flags 0x250f00)
+      (page-aligned sp)
+      (exclusive-stack sp 8192)
+      (== clear-tid sp)
+      (== (word32 clear-tid) 1))
+    (post
+      (or
+        (negative-errno rax)
+        (and
+          (parent-tid-and-child-zero-on-new-stack sp)
+          (child-exit-releases-writes-clears-and-wakes clear-tid)))))
+
+  (axiom wait-worker
+    (nr 202)
+    (args address op expected timeout secondary extra)
+    (pre (aligned-word32 address) (== op 0) (== expected 1) (== timeout 0))
+    (post (or (negative-errno rax) (awoken address))))
+
+  (axiom leave-worker
+    (nr 60)
+    (args status)
+    (terminates-current-thread status)
+    (noreturn))
+
+  (struct ProofJob (open-record)
+    (context ProofContext)
+    (cert-offset u64)
+    (cert-len u64)
+    (fuel u64))
+
+  (enum ProofStatus u32
+    (Proved 1)
+    (Rejected 2)
+    (Inconclusive 3))
+
+  (enum ProofError u32
+    (None 0)
+    (BadSpan 1)
+    (BadHeader 2)
+    (BadProof 3)
+    (NoFuel 4)
+    (NoScratch 5))
+
+  (struct ProofResult (open-record)
+    (status u32)
+    (error-code u32)
+    (cert-offset u64)
+    (cert-len u64)
+    (fuel-used u64))
+
+  (struct ProofStack (open-record)
+    (pages (array u64 2048)))
+
+  (struct ProofBatch (open-record)
+    (ranges u64)
+    (spawned u64)
+    (processed u64))
+
+  (struct Work (layout 72 8)
+    (active u32 0)
+    (jobs (slice ProofJob) 8)
+    (pool (slice u32) 24)
+    (out (mut-slice ProofResult) 40)
+    (scratch (mut-slice u64) 56))
+
+  (struct Header (layout 16 8)
+    (work (mut-slice Work) 0))
+
+  (struct Bytes (layout 16 8)
+    (data (slice u8) 0))
+
+  (fn address ((data (slice u8))) u64
+    (uses (read data))
+    (bounds (stack 64) (heap 0) (steps 19))
+
+    (let (mut box) (type (array Bytes 1)))
+    (set! (at box 0 data) data)
+    (return (at (view-as u64 box) 0)))
+
+  (fn overlaps ((a (slice u8)) (b (slice u8))) bool
+    (uses (read a b))
+    (bounds (stack 104) (heap 0) (steps 79))
+
+    (when (or (== (len a) 0) (== (len b) 0)) (return false))
+    (let left (address a))
+    (let right (address b))
+    (when (<= left right) (return (< (- right left) (len a))))
+    (return (< (- left right) (len b))))
+
+  (fn writable-alias
+    ((src (slice u8)) (stacks (slice u8)) (scratch (slice u8)) (out (slice u8))) bool
+    (uses (read src stacks scratch out))
+    (bounds (stack 136) (heap 0) (steps 250))
+
+    (return (or (overlaps src stacks) (overlaps src scratch) (overlaps src out))))
+
+  (fn isolated
+    ((jobs (slice ProofJob))
+      (pool (slice u8))
+      (stacks (slice u8))
+      (scratch (slice u8))
+      (out (slice u8))) bool
+    (uses (read jobs pool stacks scratch out))
+    (bounds (stack 328) (heap 0) (steps 6423317))
+
+    (let n (len jobs))
+    (when (> n 4096) (return false))
+    (when
+      (or
+        (overlaps stacks scratch)
+        (overlaps stacks out)
+        (overlaps scratch out)
+        (writable-alias (view-as u8 jobs) stacks scratch out)
+        (writable-alias pool stacks scratch out))
+      (return false))
+    (for i 0 n
+      (invariant (<= i n))
+      (let vc (ref (at jobs i context)))
+      (when
+        (or
+          (writable-alias (view-as u8 vc.terms) stacks scratch out)
+          (writable-alias (view-as u8 vc.children) stacks scratch out)
+          (writable-alias (view-as u8 vc.assumptions) stacks scratch out)
+          (writable-alias (view-as u8 vc.literals) stacks scratch out)
+          (writable-alias (view-as u8 vc.definitions) stacks scratch out)
+          (writable-alias (view-as u8 vc.digest) stacks scratch out))
+        (return false)))
+
+    (return true))
+
+  (fn header ((storage (mut-slice u64))) (mut-slice Work)
+    (uses (write storage))
+    (bounds (stack 168) (heap 0) (steps 56))
+
+    (let bytes (view-as u8 storage))
+    (let base (address bytes))
+    (let top (& (+ base 16312) 0xfffffffffffff000))
+    (let pos (- top base))
+    (assert (>= pos 8192))
+    (assert (<= pos 16312))
+    (return (view-as Work (window bytes pos 72))))
+
+  (fn child-header () Header
+    (bounds (stack 160) (heap 0) (steps 55))
+
+    (let (mut anchor) (type (array u8 8)))
+    (let here (address anchor))
+    (let sp (& (+ here 4095) 0xfffffffffffff000))
+    (let (mut pair) (type (array u64 2)))
+    (set! (at pair 0) sp)
+    (set! (at pair 1) 1)
+    (return (at (view-as Header pair) 0)))
+
+  (fn replay ((job (ref ProofJob)) (pool (slice u32)) (scratch (mut-slice u64)))
+    ProofResult
+    (uses (read job pool) (write scratch))
+    (bounds (stack 5808) (heap 0) (steps 7974046663253))
+
+    (let offset job.cert-offset)
+    (let size job.cert-len)
+    (when (or (> offset (len pool)) (> size (- (len pool) offset)))
+      (return (ProofResult ProofStatus.Rejected ProofError.BadSpan offset size 0)))
+    (let words (window pool offset size))
+    (when
+      (or
+        (< size 16)
+        (!= (at words 0) 0x32435042)
+        (!= (at words 1) 2)
+        (> (at words 2) 65536)
+        (== (at words 4) 0)
+        (> (at words 4) 65536))
+      (return (ProofResult ProofStatus.Rejected ProofError.BadHeader offset size 0)))
+    (let steps (u64 (at words 4)))
+    (when (> steps job.fuel)
+      (return (ProofResult ProofStatus.Inconclusive ProofError.NoFuel offset size 0)))
+    (when (< (len scratch) (* 3 (u64 (at words 2))))
+      (return
+        (ProofResult ProofStatus.Inconclusive ProofError.NoScratch offset size 0)))
+    (when (not (check-proof (ref job.context) words scratch))
+      (return (ProofResult ProofStatus.Rejected ProofError.BadProof offset size steps)))
+    (return (ProofResult ProofStatus.Proved ProofError.None offset size steps)))
+
+  (fn run-range
+    ((jobs (slice ProofJob))
+      (pool (slice u32))
+      (out (mut-slice ProofResult))
+      (scratch (mut-slice u64))) unit
+    (uses (read jobs pool) (write out scratch))
+    (bounds (stack 5920) (heap 0) (steps 32661695132762130))
+
+    (let n (len jobs))
+    (assert (<= n 4096))
+    (for i 0 n
+      (invariant (<= i n))
+      (set! (at out i) (replay (ref (at jobs i)) pool scratch))))
+
+  (fn dispatch ((id u64)) bool
+    (uses linux (syscall leave-worker))
+    (bounds (stack 6008) (heap 0) (steps 32661695132762222))
+
+    (when (!= id 0) (return (< id 0x80000000)))
+    (let (mut slot) (type Header (child-header)))
+    (let work (ref (at slot.work 0)))
+    (run-range work.jobs work.pool work.out work.scratch)
+    (let _ (syscall1 60 0))
+    (let _ (exit-group 255))
+    (return false))
+
+  (fn launch ((sp u64)) bool
+    (uses linux (syscall spawn-worker))
+    (bounds (stack 6032) (heap 0) (steps 32661695132762238))
+
+    (assert (== (& sp 4095) 0))
+    (return (dispatch (syscall5 56 0x250f00 sp 0 sp 0))))
+
+  (fn join ((slot (mut-slice Work))) unit
+    (uses linux (syscall wait-worker) (write slot))
+    (bounds (stack 96) (heap 0) (steps 1900563))
+
+    (for retry 0 65536
+      (when (== (at slot 0 active) 0) (return unit))
+      (let _ (syscall6 202 (ptr (view-as u8 slot)) 0 1 0 0 0)))
+
+    (when (!= (at slot 0 active) 0)
+      (let _ (exit-group 255))))
+
+  (fn clear-stack ((storage (mut-slice u64))) unit
+    (uses (write storage))
+    (bounds (stack 40) (heap 0) (steps 26634))
+
+    (for i 0 2048
+      (invariant (<= i 2048))
+      (set! (at storage i) 0)))
+
+  (fn parallel-prove
+    ((jobs (slice ProofJob))
+      (pool (slice u32))
+      (workers u64)
+      (stacks (mut-slice ProofStack))
+      (scratch (mut-slice u64))
+      (stride u64)
+      (out (mut-slice ProofResult))) ProofBatch
+    (uses linux (read jobs pool) (write stacks scratch out))
+    (bounds (stack 6600) (heap 0) (steps 555248817276873129))
+    (spec
+      (ensures
+        (<= result.ranges 8)
+        (implies
+          (== result.ranges 0)
+          (and (== result.processed 0) (== result.spawned 0)))
+        (implies
+          (> result.ranges 0)
+          (and
+            (<= (len jobs) 4096)
+            (== result.processed (len jobs))
+            (< result.spawned result.ranges)))
+        (implies (or (<= workers 1) (<= (len jobs) 2)) (== result.spawned 0))))
+
+    (let n (len jobs))
+    (when
+      (or
+        (< (len out) n)
+        (not
+          (isolated jobs
+            (view-as u8 pool)
+            (view-as u8 stacks)
+            (view-as u8 scratch)
+            (view-as u8 out))))
+      (return (ProofBatch 0 0 0)))
+    (let (mut count) (type u64 workers))
+    (when (> count 8) (set! count 8))
+    (when (> count n) (set! count n))
+    (when (or (<= n 2) (== stride 0)) (set! count 1))
+    (when (and (> stride 0) (> count (/ (len scratch) stride)))
+      (set! count (/ (len scratch) stride)))
+    (when (== count 0) (set! count 1))
+    (let (mut width) (type u64 stride))
+    (when (> width (len scratch)) (set! width (len scratch)))
+    (when (== count 1)
+      (run-range jobs pool (window out 0 n) (window scratch 0 width))
+      (return (ProofBatch 1 0 n)))
+    (let (mut launched) (type u64 0))
+    (let (mut spawned) (type u64 0))
+    (let (mut first) (type u64 0))
+    (for i 0 8
+      (invariant (<= i 8) (<= first n))
+      (when (< i count)
+        (let size (+ (/ n count) (u64 (< i (% n count)))))
+        (let inputs (window jobs first size))
+        (let results (window out first size))
+        (let arena (window scratch (* i width) width))
+        (let (mut active) false)
+        (when (and (< (+ i 1) count) (< i (len stacks)))
+          (let slot (header (at stacks i pages)))
+          (set! (at slot 0) (Work 1 inputs pool results arena))
+          (set! active (launch (address (view-as u8 slot)))))
+        (if active
+          (body
+            (set! launched (| launched (<< 1 i)))
+            (set! spawned (+ spawned 1)))
+          (body
+            (run-range inputs pool results arena)))
+        (set! first (+ first size))))
+
+    (for i 0 7
+      (when (!= (& launched (<< 1 i)) 0) (join (header (at stacks i pages))))
+      (when (and (< (+ i 1) count) (< i (len stacks)))
+        (clear-stack (at stacks i pages))))
+
+    (return (ProofBatch count spawned first))))
