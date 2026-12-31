@@ -4,7 +4,8 @@
     derive-compare-bytes derive-equal-data derive-show derive-json derive-csv
     derive-writer derive-header derive-output derive-value derive-byte derive-copy
     derive-number derive-string derive-quoted derive-csv-cell derive-signature
-    derive-items)
+    derive-items derive-json-decode derive-unquote derive-decode-string derive-unicode
+    derive-decoder derive-object derive-next derive-read derive-integer)
   (import)
 
   (macro derive-signature (Result Claim Space Steps Body (rest access))
@@ -259,4 +260,173 @@
       (when (== ch 34) (derive-byte 34 dst cursor))
       (derive-byte ch dst cursor))
 
-    (when quote (derive-byte 34 dst cursor))))
+    (when quote (derive-byte 34 dst cursor)))
+
+  (macro derive-json-decode (T)
+    (derive-unquote (concat "json-text-" T))
+    (derive-decoder (concat "json-decode-" T) T (concat "json-text-" T)))
+
+  (macro derive-unquote (Name)
+    (fn Name ((raw (slice u8)) (dst (mut-slice u8)))
+      (derive-signature u64
+        (<= result (len raw)) 1024 536870912
+        (derive-decode-string raw dst)
+        (read raw)
+        (write dst))))
+
+  (macro derive-decode-string (token buf)
+    (let size (len token))
+    (when (or (< size 2) (> size 65536)) (return 0))
+    (let n (u64 (- size 2)))
+    (let text (window token 1 n))
+    (mut cursor (type u64 0))
+    (mut skip (type u64 0))
+    (assert (<= n 65534))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (>= i skip)
+        (let ch (at text i))
+        (if (!= ch '\\')
+          (body
+            (derive-byte ch buf cursor))
+          (body
+            (set! skip (+ i 2))
+            (when (> skip n) (return 0))
+            (let esc (at text (+ i 1)))
+            (if (== esc 'u')
+              (body
+                (derive-unicode text n skip buf cursor))
+              (body
+                (let byte
+                  (cond
+                    (on (== esc 'b') 8)
+                    (on (== esc 'f') 12)
+                    (on (== esc 'n') '\n')
+                    (on (== esc 'r') '\r')
+                    (on (== esc 't') '\t')
+                    (u64 esc)))
+                (derive-byte byte buf cursor)))))))
+
+    (let result-size (+ cursor 1))
+    (assert (<= result-size (len token)))
+    result-size)
+
+  (macro derive-unicode (text n skip buf cursor)
+    (when (> (+ skip 4) n) (return 0))
+    (let hi (parse-u64-hex (window text skip 4)))
+    (when (not hi.ok) (return 0))
+    (set! skip (+ skip 4))
+    (mut code (type u64 hi.value))
+    (when (and (>= code 0xd800) (<= code 0xdfff))
+      (when (or (> code 0xdbff) (> (+ skip 6) n)) (return 0))
+      (let lo (parse-u64-hex (window text (+ skip 2) 4)))
+      (when (or (not lo.ok) (< lo.value 0xdc00) (> lo.value 0xdfff)) (return 0))
+      (set! code (+ 0x10000 (<< (- code 0xd800) 10) (- lo.value 0xdc00)))
+      (set! skip (+ skip 6)))
+    (if (< code 128)
+      (body
+        (derive-byte code buf cursor))
+      (body
+        (cond
+          (on (>= code 65536)
+            (body
+              (derive-byte (| 240 (>> code 18)) buf cursor)
+              (derive-byte (| 128 (& 63 (>> code 12))) buf cursor)
+              (derive-byte (| 128 (& 63 (>> code 6))) buf cursor)))
+          (on (>= code 2048)
+            (body
+              (derive-byte (| 224 (>> code 12)) buf cursor)
+              (derive-byte (| 128 (& 63 (>> code 6))) buf cursor)))
+          (body
+            (derive-byte (| 192 (>> code 6)) buf cursor)))
+        (derive-byte (| 128 (& 63 code)) buf cursor))))
+
+  (macro derive-decoder (Name T Unquote)
+    (fn Name ((src (slice u8)) (out (ref T)) (pool (mut-slice u8)))
+      (derive-signature u64
+        (<= result (len src)) 16384 1099511627776
+        (derive-object T Unquote src out pool)
+        (read src)
+        (write out pool))))
+
+  (macro derive-object (T Unquote data dst buf)
+    (when (< (len data) 2) (return 0))
+    (mut r (type JsonReader (json-reader)))
+    (mut e (type JsonEvent))
+    (mut row (type T))
+    (mut name (type (array u8 4096)))
+    (mut seen (type u64 0))
+    (mut used (type u64 0))
+    (when (!= (json-next (ref r) data true (ref e)) JsonKind.Object) (return 0))
+    (for f 0 (field-count T)
+      (invariant (<= f (field-count T)))
+      (let start e.end)
+      (when (!= (derive-next r data start e) JsonKind.Key) (return 0))
+      (let length (Unquote (window data e.begin (- e.end e.begin)) name))
+      (when (== length 0) (return 0))
+      (let pos e.end)
+      (when (>= (derive-next r data pos e) JsonKind.Done) (return 0))
+      (let kind e.kind)
+      (when (or (< kind JsonKind.String) (> kind JsonKind.False)) (return 0))
+      (let token (window data e.begin (- e.end e.begin)))
+      (mut found (type bool false))
+      (mut bit (type u64 1))
+      (for-fields T
+        (key ty)
+        (body
+          (let label (stringify key))
+          (let width (len label))
+          (when (> width 4096) (return 0))
+          (mut same (type bool (== length (+ width 1))))
+          (when same
+            (for i 0 width
+              (invariant (<= i width))
+              (when (!= (at label i) (at name i)) (set! same false))))
+          (when same
+            (when (or (== bit 0) (!= (& seen bit) 0)) (return 0))
+            (set! seen (| seen bit))
+            (set! found true)
+            (derive-read ty slice kind token row.key Unquote buf used))
+          (set! bit (<< bit 1))))
+      (when (not found) (return 0)))
+
+    (let last e.end)
+    (when (!= (derive-next r data last e) JsonKind.EndObject) (return 0))
+    (let end e.end)
+    (when (!= (derive-next r data end e) JsonKind.Done) (return 0))
+    (for-fields T (key ty) (body
+        (set! dst.key row.key)))
+    (let consumed (len data))
+    (assert (<= consumed (len data)))
+    consumed)
+
+  (macro derive-next (reader data pos event)
+    (json-next (ref reader) (window data pos (- (len data) pos)) true (ref event)))
+
+  (macro derive-read (ty Slice kind token field Unquote buf used)
+    (when true
+      (when-type ty u64
+        (derive-integer kind token field parse-u64-dec 18446744073709551615))
+      (when-type ty u32 (derive-integer kind token field parse-u64-dec 4294967295))
+      (when-type ty u16 (derive-integer kind token field parse-u64-dec 65535))
+      (when-type ty u8 (derive-integer kind token field parse-u64-dec 255))
+      (when-type ty i64
+        (derive-integer kind token field parse-i64-dec 9223372036854775807))
+      (when-type ty bool
+        (body
+          (when (and (!= kind JsonKind.True) (!= kind JsonKind.False)) (return 0))
+          (set! field (== kind JsonKind.True))))
+      (when-type ty
+        (Slice u8)
+        (body
+          (when (!= kind JsonKind.String) (return 0))
+          (let size (Unquote token (window buf used (- (len buf) used))))
+          (when (== size 0) (return 0))
+          (set! field (window buf used (- size 1)))
+          (set! used (+ used (- size 1)))))))
+
+  (macro derive-integer (kind token field parser limit)
+    (when (!= kind JsonKind.Number) (return 0))
+    (let integer (parser token))
+    (when (or (not integer.ok) (> integer.value limit)) (return 0))
+    (set! field integer.value)))
