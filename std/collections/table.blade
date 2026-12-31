@@ -1,0 +1,425 @@
+(module Table
+  (pure)
+  (export TableStore TableRow PatchState FieldPatch patch-apply table-init
+    table-capacity table-len table-get table-claim table-put table-delete table-range
+    table-begin table-commit table-rollback table-encoded-size table-encode
+    table-decode)
+  (import BTrees Checksum)
+
+  (const Capacity u64 128)
+
+  (const ImageWords u64 256)
+
+  (const Magic u64 0x4254424c)
+
+  (const Version u64 1)
+
+  (enum PatchState u8
+    (Unset 0)
+    (Clear 1)
+    (Set 2))
+
+  (struct FieldPatch (open-record)
+    (state PatchState)
+    (value u64))
+
+  (fn patch-apply ((current (mut-ref FieldPatch)) (patch (ref FieldPatch))) bool
+    (bounds (stack 24) (heap 0) (steps 22))
+    (spec
+      (ensures (implies (not result) (unchanged current))))
+
+    (when (== patch.state PatchState.Unset) (return false))
+    (set! current.state patch.state)
+    (set! current.value (select (== patch.state PatchState.Clear) (u64 0) patch.value))
+    (return true))
+
+  (struct TableRow (open-record)
+    (found bool)
+    (key u64)
+    (value u64))
+
+  (type TableStore TableState)
+
+  (struct TableState
+    (rows (mut-slice u64))
+    (base u64)
+    (size u64)
+    (saved-base u64)
+    (saved-size u64))
+
+  (fn table-init ((index (ref BTree)) (arena (mut-slice u64))) TableStore
+    (uses (read index arena))
+    (bounds (stack 88) (heap 0) (steps 21))
+    (spec
+      (requires (== (len arena) 512))
+      (ensures
+        (== (table-len result) 0)
+        (== result.size 0)
+        (== result.base 0)
+        (== result.saved-base 0)
+        (== result.saved-size 0)))
+
+    (assert (== (btree-len index) 0))
+    (assert (== (len arena) 512))
+    (return (TableState arena 0 0 0 0)))
+
+  (fn table-capacity () u64
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (== result 128)))
+
+    (return Capacity))
+
+  (fn table-len ((t (ref TableStore))) u64
+    (uses (read t))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (unchanged t) (== result (old t.size)) (== result t.size)))
+
+    (return t.size))
+
+  (fn table-get ((t (ref TableStore)) (index (ref BTree)) (key u64)) TableRow
+    (uses (read t index))
+    (bounds (stack 376) (heap 0) (steps 505))
+    (spec
+      (ensures (unchanged t) (unchanged index)))
+
+    (let row (btree-get index key))
+    (when (not row.found) (return (TableRow false 0 0)))
+    (assert (< row.value t.size))
+    (let pos (+ t.base (* 2 row.value)))
+    (assert (== (at t.rows pos) key))
+    (return (TableRow true key (at t.rows (+ pos 1)))))
+
+  (fn can-claim ((found u64) (slot u64)) bool
+    (bounds (stack 16) (heap 0) (steps 14))
+    (spec
+      (ensures (== result (and (== found 0) (< slot 128)))))
+
+    (when (or (!= found 0) (>= slot 128)) (return false))
+    (return true))
+
+  (fn next-size ((count u64)) u64
+    (bounds (stack 16) (heap 0) (steps 12))
+    (spec
+      (ensures (<= result 128)))
+
+    (return (if (< count 128) (+ count 1) 0)))
+
+  (fn append-row
+    ((t (mut-ref TableStore)) (index (mut-ref BTree)) (key u64) (value u64)) unit
+    (uses (write t index))
+    (bounds (stack 416) (heap 0) (steps 1995))
+
+    (let next (next-size t.size))
+    (assert (!= next 0))
+    (assert (btree-insert index key t.size))
+    (let pos (+ t.base (* 2 t.size)))
+    (set! (at t.rows pos) key)
+    (set! (at t.rows (+ pos 1)) value)
+    (set! t.size next)
+    (return unit))
+
+  (fn table-claim
+    ((t (mut-ref TableStore)) (index (mut-ref BTree)) (key u64) (value u64)) bool
+    (bounds (stack 488) (heap 0) (steps 2496))
+    (spec
+      (ensures
+        (implies (not result) (unchanged t))
+        (implies (not result) (unchanged index))))
+
+    (let row (btree-get index key))
+    (when (not (can-claim (u64 row.found) t.size)) (return false))
+    (append-row t index key value)
+    (return true))
+
+  (fn table-put ((t (mut-ref TableStore)) (index (mut-ref BTree)) (key u64) (value u64))
+    bool
+    (bounds (stack 496) (heap 0) (steps 2510))
+    (spec
+      (ensures
+        (implies (not result) (unchanged t))
+        (implies (not result) (unchanged index))))
+
+    (let row (btree-get index key))
+    (when (and (not row.found) (== t.size Capacity)) (return false))
+    (if row.found
+      (body
+        (assert (< row.value t.size))
+        (let pos (+ t.base (* 2 row.value)))
+        (assert (== (at t.rows pos) key))
+        (set! (at t.rows (+ pos 1)) value))
+      (body
+        (append-row t index key value)))
+    (return true))
+
+  (fn table-delete ((t (mut-ref TableStore)) (index (mut-ref BTree)) (key u64)) bool
+    (bounds (stack 456) (heap 0) (steps 6472))
+    (spec
+      (ensures
+        (implies (not result) (unchanged t))
+        (implies (not result) (unchanged index))))
+
+    (let row (btree-get index key))
+    (when (not row.found) (return false))
+    (assert (< row.value t.size))
+    (let pos (+ t.base (* 2 row.value)))
+    (assert (== (at t.rows pos) key))
+    (assert (btree-remove index key))
+    (let last (- t.size 1))
+    (when (!= row.value last)
+      (let tail (+ t.base (* 2 last)))
+      (let moved (at t.rows tail))
+      (assert (btree-insert index moved row.value))
+      (set! (at t.rows pos) moved)
+      (set! (at t.rows (+ pos 1)) (at t.rows (+ tail 1))))
+    (set! t.size last)
+    (return true))
+
+  (fn table-range
+    ((t (ref TableStore))
+      (index (ref BTree))
+      (lo u64)
+      (hi u64)
+      (keys (mut-slice u64))
+      (values (mut-slice u64))) u64
+    (bounds (stack 352) (heap 0) (steps 18296))
+    (spec
+      (requires (disjoint t keys values) (disjoint index keys values))
+      (ensures (<= result (len keys)) (<= result (len values))))
+
+    (let n (u64 (btree-range index lo hi keys values)))
+    (assert (<= n 128))
+    (for i 0 n
+      (invariant (<= i n))
+      (let slot (at values i))
+      (assert (< slot t.size))
+      (let pos (+ t.base (* 2 slot)))
+      (assert (== (at t.rows pos) (at keys i)))
+      (set! (at values i) (at t.rows (+ pos 1))))
+
+    (assert (<= n (len keys)))
+    (assert (<= n (len values)))
+    (return n))
+
+  (fn table-begin ((t (mut-ref TableStore))) bool
+    (bounds (stack 72) (heap 0) (steps 4904))
+    (spec
+      (ensures (implies (not result) (unchanged t))))
+
+    (when (!= t.base t.saved-base) (return false))
+    (let words (u64 (* 2 t.size)))
+    (assert (<= words 256))
+    (let next (- ImageWords t.base))
+    (for i 0 words
+      (invariant (<= i words))
+      (set! (at t.rows (+ next i)) (at t.rows (+ t.base i))))
+
+    (set! t.saved-size t.size)
+    (set! t.base next)
+    (return true))
+
+  (fn table-commit ((t (mut-ref TableStore))) bool
+    (bounds (stack 24) (heap 0) (steps 13))
+    (spec
+      (ensures
+        (implies (not result) (unchanged t))
+        (unchanged t.base)
+        (unchanged t.size)))
+
+    (when (== t.base t.saved-base) (return false))
+    (set! t.saved-base t.base)
+    (return true))
+
+  (fn clear-index ((t (ref TableStore)) (index (mut-ref BTree))) unit
+    (uses (read t) (write index))
+    (bounds (stack 408) (heap 0) (steps 512148))
+
+    (let count (u64 t.size))
+    (assert (<= count 128))
+    (for i 0 count
+      (invariant (<= i count))
+      (assert (btree-remove index (at t.rows (+ t.base (* i 2))))))
+
+    (return unit))
+
+  (fn restore-rows ((t (mut-ref TableStore)) (base u64) (size u64)) unit
+    (uses (write t))
+    (bounds (stack 24) (heap 0) (steps 9))
+    (spec
+      (ensures
+        (== t.base (old base))
+        (== t.size (old size))
+        (unchanged t.saved-base)
+        (unchanged t.saved-size)))
+
+    (set! t.base base)
+    (set! t.size size)
+    (return unit))
+
+  (fn table-rollback ((t (mut-ref TableStore)) (index (mut-ref BTree))) bool
+    (bounds (stack 472) (heap 0) (steps 763972))
+    (spec
+      (ensures
+        (implies (not result) (unchanged t))
+        (implies (not result) (unchanged index))))
+
+    (when (== t.base t.saved-base) (return false))
+    (clear-index t index)
+    (let n (u64 t.saved-size))
+    (assert (<= n 128))
+    (let base t.saved-base)
+    (for i 0 n
+      (invariant (<= i n))
+      (assert (btree-insert index (at t.rows (+ base (* 2 i))) i)))
+
+    (restore-rows t base n)
+    (return true))
+
+  (fn write-u32 ((out (mut-slice u8)) (offset u64) (word u32)) unit
+    (uses (write out))
+    (bounds (stack 32) (heap 0) (steps 35))
+
+    (set! (at out offset) (u8 (>> word 24)))
+    (set! (at out (+ offset 1)) (u8 (>> word 16)))
+    (set! (at out (+ offset 2)) (u8 (>> word 8)))
+    (set! (at out (+ offset 3)) (u8 word))
+    (return unit))
+
+  (fn write-u64 ((out (mut-slice u8)) (offset u64) (word u64)) unit
+    (uses (write out))
+    (bounds (stack 72) (heap 0) (steps 89))
+
+    (write-u32 out offset (u32 (>> word 32)))
+    (write-u32 out (+ offset 4) (u32 word))
+    (return unit))
+
+  (fn read-u32 ((wire (slice u8)) (offset u64)) u32
+    (uses (read wire))
+    (bounds (stack 32) (heap 0) (steps 5))
+
+    (return (be32 wire offset)))
+
+  (fn read-u64 ((wire (slice u8)) (offset u64)) u64
+    (uses (read wire))
+    (bounds (stack 40) (heap 0) (steps 14))
+
+    (return (| (<< (u64 (be32 wire offset)) 32) (be32 wire (+ offset 4)))))
+
+  (fn table-encoded-size ((count u64)) u64
+    (bounds (stack 24) (heap 0) (steps 14))
+    (spec
+      (ensures (<= result 2064)))
+
+    (return (if (<= count 128) (+ 16 (* 16 count)) 0)))
+
+  (fn table-encode ((t (ref TableStore)) (index (ref BTree)) (out (mut-slice u8))) u64
+    (bounds (stack 2568) (heap 0) (steps 86973133285))
+    (spec
+      (requires (disjoint t out) (disjoint index out))
+      (ensures
+        (<= result 2064)
+        (implies (!= result 0) (>= (len out) 16))
+        (<= result (len out))))
+
+    (when (< (len out) 16) (return 0))
+    (let n (u64 t.size))
+    (assert (<= n 128))
+    (let size (table-encoded-size n))
+    (when (< (len out) size) (return 0))
+    (let (mut keys) (type (array u64 128)))
+    (let (mut values) (type (array u64 128)))
+    (assert (== (table-range t index 0 0xffffffffffffffff keys values) n))
+    (write-u32 out 0 (u32 Magic))
+    (write-u32 out 4 (u32 Version))
+    (write-u32 out 8 (u32 n))
+    (for i 0 n
+      (invariant (<= i n))
+      (let offset (+ 12 (* 16 i)))
+      (write-u64 out offset (at keys i))
+      (write-u64 out (+ offset 8) (at values i)))
+
+    (let end (- size 4))
+    (let crc (crc32 (window out 0 end)))
+    (write-u32 out end crc)
+    (assert (<= size (len out)))
+    (return size))
+
+  (fn ordered ((wire (slice u8)) (count u64)) bool
+    (uses (read wire))
+    (bounds (stack 112) (heap 0) (steps 5912))
+
+    (let (mut previous) (type u64 0))
+    (let n (u64 count))
+    (assert (<= n 128))
+    (for i 0 n
+      (invariant (<= i n))
+      (let key (read-u64 wire (+ 12 (* 16 i))))
+      (when (and (!= i 0) (<= key previous)) (return false))
+      (set! previous key))
+
+    (return true))
+
+  (fn install-snapshot
+    ((t (mut-ref TableStore))
+      (index (mut-ref BTree))
+      (wire (slice u8))
+      (count u64)
+      (magic u32)
+      (version u32)
+      (checksum u32)
+      (expected u32)
+      (sorted u64)) bool
+    (uses (write t index) (read wire))
+    (bounds (stack 512) (heap 0) (steps 775494))
+    (spec
+      (ensures
+        (implies (not result) (unchanged t))
+        (implies (not result) (unchanged index))
+        (== result
+          (and
+            (== magic Magic)
+            (== version Version)
+            (<= count 128)
+            (== checksum expected)
+            (!= sorted 0)))))
+
+    (when
+      (or
+        (!= magic Magic)
+        (!= version Version)
+        (> count 128)
+        (!= checksum expected)
+        (== sorted 0))
+      (return false))
+    (clear-index t index)
+    (set! t.size 0)
+    (let n (u64 count))
+    (assert (<= n 128))
+    (for i 0 n
+      (invariant (<= i n))
+      (let offset (+ 12 (* i 16)))
+      (let key (read-u64 wire offset))
+      (let v (read-u64 wire (+ offset 8)))
+      (append-row t index key v))
+
+    (return true))
+
+  (fn table-decode ((t (mut-ref TableStore)) (index (mut-ref BTree)) (wire (slice u8)))
+    bool
+    (bounds (stack 672) (heap 0) (steps 86973869369))
+    (spec
+      (requires (disjoint t index wire))
+      (ensures (implies result (and (>= (len wire) 16) (<= (len wire) 2064)))))
+
+    (when (or (< (len wire) 16) (> (len wire) 2064)) (return false))
+    (let n (u64 (read-u32 wire 8)))
+    (when (!= (len wire) (table-encoded-size n)) (return false))
+    (let end (- (len wire) 4))
+    (let claimed (read-u32 wire end))
+    (let actual (crc32 (window wire 0 end)))
+    (let magic (read-u32 wire 0))
+    (let version (read-u32 wire 4))
+    (let sorted (ordered wire n))
+    (return
+      (install-snapshot t index wire n magic version actual claimed (u64 sorted)))))
