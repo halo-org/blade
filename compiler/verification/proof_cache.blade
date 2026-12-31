@@ -1,0 +1,509 @@
+(module ProofCache
+  (export ProofDependency ProofInputs context-digest policy-digest contract-digest
+    implementation-digest open-digest fact-digest dependency-digest function-proof-key
+    proof-file-name encode-entry replay-entry encode-table replay-table)
+  (import Cache ProofKernel)
+
+  (struct ProofDependency (open-record)
+    (identity (slice u8))
+    (kind (slice u8))
+    (digest (slice u8)))
+
+  (struct ProofInputs (open-record)
+    (ordinal u32)
+    (policy (slice u8))
+    (contract-hash (slice u8))
+    (body-tree (slice u8))
+    (proof-tree (slice u8))
+    (dependencies (slice ProofDependency))
+    (context (slice u8)))
+
+  (struct Writer
+    (bytes (mut-slice u8))
+    (used u64)
+    (ok bool))
+
+  (fn append-bytes ((b (ref Writer)) (src (slice u8))) unit
+    (uses (write b) (read src))
+    (bounds (stack 56) (heap 0) (steps 285212721))
+
+    (let n (len src))
+    (when
+      (or
+        (not b.ok)
+        (> n 16777216)
+        (> (+ b.used n) (len b.bytes))
+        (> (+ b.used n) 16777216))
+      (set! b.ok false)
+      (return unit))
+    (assert (<= n 16777216))
+    (for i 0 n
+      (invariant (<= i n))
+      (set! (at b.bytes (+ b.used i)) (at src i)))
+
+    (set! b.used (+ b.used n)))
+
+  (fn word ((b (ref Writer)) (value u64)) unit
+    (uses (write b))
+    (bounds (stack 48) (heap 0) (steps 121))
+
+    (when
+      (or
+        (not b.ok)
+        (> value 0xffffffff)
+        (> (+ b.used 4) (len b.bytes))
+        (> (+ b.used 4) 16777216))
+      (set! b.ok false)
+      (return unit))
+    (for i 0 4
+      (invariant (<= i 4))
+      (set! (at b.bytes (+ b.used i)) (u8 (>> value (* i 8)))))
+
+    (set! b.used (+ b.used 4)))
+
+  (fn append-field ((b (ref Writer)) (src (slice u8))) unit
+    (uses (write b) (read src))
+    (bounds (stack 88) (heap 0) (steps 285212852))
+
+    (word b (len src))
+    (append-bytes b src))
+
+  (fn vector ((b (ref Writer)) (xs (slice u32))) unit
+    (uses (write b) (read xs))
+    (bounds (stack 104) (heap 0) (steps 285212865))
+
+    (when (> (len xs) 4194304)
+      (set! b.ok false)
+      (return unit))
+    (word b (len xs))
+    (append-bytes b (view-as u8 xs)))
+
+  (fn finish ((b (ref Writer)) (out (mut-slice u8))) bool
+    (uses (read b) (write out))
+    (bounds (stack 1240) (heap 0) (steps 3477892507))
+
+    (when (or (not b.ok) (!= (len out) 32)) (return false))
+    (sha256 (window b.bytes 0 b.used) out)
+    (return true))
+
+  (fn context-digest ((vc (ref ProofContext)) (buf (mut-slice u8)) (out (mut-slice u8)))
+    bool
+    (uses (read vc) (write buf out))
+    (bounds (stack 1336) (heap 0) (steps 5189169721))
+    (spec
+      (ensures (implies result (and (>= (len buf) 42) (== (len out) 32)))))
+
+    (let (mut b) (Writer buf 0 true))
+    (append-bytes (ref b) "BladeProofContext2")
+    (word (ref b) vc.goal)
+    (vector (ref b) vc.terms)
+    (vector (ref b) vc.children)
+    (vector (ref b) vc.assumptions)
+    (vector (ref b) vc.literals)
+    (vector (ref b) vc.definitions)
+    (return (finish (ref b) out)))
+
+  (fn policy-digest
+    ((target (slice u8))
+      (profile (slice u8))
+      (mode (slice u8))
+      (options-list (slice u8))
+      (buf (mut-slice u8))
+      (out (mut-slice u8))) bool
+    (uses (read target profile mode options-list) (write buf out))
+    (bounds (stack 1336) (heap 0) (steps 4903956930))
+    (spec
+      (ensures (implies result (and (>= (len buf) 31) (== (len out) 32)))))
+
+    (let (mut b) (Writer buf 0 true))
+    (append-field (ref b) "policy2")
+    (word (ref b) 4)
+    (append-field (ref b) target)
+    (append-field (ref b) profile)
+    (append-field (ref b) mode)
+    (append-field (ref b) options-list)
+    (return (finish (ref b) out)))
+
+  (fn contract-digest
+    ((identity (slice u8))
+      (tree (slice u8))
+      (types-list (slice u8))
+      (buf (mut-slice u8))
+      (out (mut-slice u8))) bool
+    (uses (read identity tree types-list) (write buf out))
+    (bounds (stack 1336) (heap 0) (steps 4618744073))
+    (spec
+      (ensures (implies result (and (>= (len buf) 29) (== (len out) 32)))))
+
+    (let (mut b) (Writer buf 0 true))
+    (append-field (ref b) "contract2")
+    (word (ref b) 3)
+    (append-field (ref b) identity)
+    (append-field (ref b) tree)
+    (append-field (ref b) types-list)
+    (return (finish (ref b) out)))
+
+  (fn pair-digest
+    ((label (slice u8))
+      (left (slice u8))
+      (right (slice u8))
+      (buf (mut-slice u8))
+      (out (mut-slice u8))) bool
+    (uses (read label left right) (write buf out))
+    (bounds (stack 1336) (heap 0) (steps 4333531216))
+
+    (let (mut b) (Writer buf 0 true))
+    (append-field (ref b) label)
+    (word (ref b) 2)
+    (append-field (ref b) left)
+    (append-field (ref b) right)
+    (return (finish (ref b) out)))
+
+  (fn implementation-digest
+    ((body-tree (slice u8))
+      (proof-tree (slice u8))
+      (buf (mut-slice u8))
+      (out (mut-slice u8))) bool
+    (uses (read body-tree proof-tree) (write buf out))
+    (bounds (stack 1392) (heap 0) (steps 4333531224))
+    (spec
+      (ensures (implies result (and (>= (len buf) 21) (== (len out) 32)))))
+
+    (return (pair-digest "body2" body-tree proof-tree buf out)))
+
+  (fn open-digest
+    ((api (slice u8))
+      (implementation (slice u8))
+      (buf (mut-slice u8))
+      (out (mut-slice u8))) bool
+    (uses (read api implementation) (write buf out))
+    (bounds (stack 1392) (heap 0) (steps 4333531237))
+    (spec
+      (ensures
+        (implies result
+          (and (== (len api) 32) (== (len implementation) 32) (== (len out) 32)))))
+
+    (when (or (!= (len api) 32) (!= (len implementation) 32)) (return false))
+    (return (pair-digest "open2" api implementation buf out)))
+
+  (fn fact-digest
+    ((identity (slice u8))
+      (statement (slice u8))
+      (buf (mut-slice u8))
+      (out (mut-slice u8))) bool
+    (uses (read identity statement) (write buf out))
+    (bounds (stack 1392) (heap 0) (steps 4333531224))
+    (spec
+      (ensures (implies result (and (>= (len buf) 21) (== (len out) 32)))))
+
+    (return (pair-digest "fact2" identity statement buf out)))
+
+  (fn earlier ((a (slice u8)) (b (slice u8))) bool
+    (uses (read a b))
+    (bounds (stack 48) (heap 0) (steps 570425370))
+
+    (let n (len a))
+    (when (> n 16777216) (return false))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (>= i (len b)) (return false))
+      (when (!= (at a i) (at b i)) (return (< (at a i) (at b i)))))
+
+    (return (< n (len b))))
+
+  (fn dependency-digest
+    ((records (slice ProofDependency)) (buf (mut-slice u8)) (out (mut-slice u8))) bool
+    (uses (read records) (write buf out))
+    (bounds (stack 1552) (heap 0) (steps 106656514535566))
+    (spec
+      (ensures (implies result (and (<= (len records) 65536) (== (len out) 32)))))
+
+    (let n (len records))
+    (when (> n 65536) (return false))
+    (let (mut b) (Writer buf 0 true))
+    (append-field (ref b) "deps2")
+    (word (ref b) 1)
+    (let length-pos b.used)
+    (word (ref b) 0)
+    (let payload b.used)
+    (word (ref b) n)
+    (let (mut prev) (type u64 0))
+    (let (mut size) (type u64 0))
+    (for i 0 n
+      (invariant (<= i n))
+      (let d (at records i))
+      (when
+        (or
+          (> (len d.identity) 16777216)
+          (!= (len d.digest) 32)
+          (not
+            (or
+              (same-bytes d.kind "contract")
+              (same-bytes d.kind "body")
+              (same-bytes d.kind "lemma")
+              (same-bytes d.kind "axiom"))))
+        (return false))
+      (word (ref b) (+ 48 (len d.identity) (len d.kind)))
+      (let start b.used)
+      (word (ref b) 3)
+      (append-field (ref b) d.identity)
+      (append-field (ref b) d.kind)
+      (let width (- b.used start))
+      (append-field (ref b) d.digest)
+      (when (not b.ok) (return false))
+      (when
+        (and (> i 0) (not (earlier (window buf prev size) (window buf start width))))
+        (return false))
+      (set! prev start)
+      (set! size width))
+
+    (when (not b.ok) (return false))
+    (let (mut prefix) (Writer buf length-pos true))
+    (word (ref prefix) (- b.used payload))
+    (when (not prefix.ok) (return false))
+    (return (finish (ref b) out)))
+
+  (fn function-proof-key
+    ((q (ref ProofInputs))
+      (buf (mut-slice u8))
+      (key (mut-slice u8))
+      (out (mut-slice u8))) bool
+    (uses (read q) (write buf key out))
+    (bounds (stack 1784) (heap 0) (steps 106666037236100))
+    (spec
+      (ensures
+        (implies result
+          (and (== (len key) 176) (== (len out) 32) (== (len q.contract-hash) 32)))))
+
+    (when
+      (or
+        (!= (len key) 176)
+        (!= (len out) 32)
+        (!= (len q.policy) 32)
+        (!= (len q.contract-hash) 32)
+        (!= (len q.context) 32))
+      (return false))
+    (let (mut impl) (type (array u8 32)))
+    (let (mut deps) (type (array u8 32)))
+    (when (not (implementation-digest q.body-tree q.proof-tree buf impl))
+      (return false))
+    (when (not (dependency-digest q.dependencies buf deps)) (return false))
+    (let (mut b) (Writer key 0 true))
+    (append-bytes (ref b) "BCK2")
+    (word (ref b) 2)
+    (word (ref b) 1)
+    (word (ref b) q.ordinal)
+    (append-bytes (ref b) q.policy)
+    (append-bytes (ref b) q.contract-hash)
+    (append-bytes (ref b) impl)
+    (append-bytes (ref b) deps)
+    (append-bytes (ref b) q.context)
+    (return (finish (ref b) out)))
+
+  (fn proof-file-name ((digest (slice u8)) (out (mut-slice u8))) bool
+    (uses (read digest) (write out))
+    (bounds (stack 192) (heap 0) (steps 285213912))
+    (spec
+      (ensures (implies result (and (== (len digest) 32) (== (len out) 69)))))
+
+    (when (or (!= (len digest) 32) (!= (len out) 69)) (return false))
+    (let digits "0123456789abcdef")
+    (for i 0 32
+      (invariant (<= i 32))
+      (let c (at digest i))
+      (set! (at out (* 2 i)) (at digits (>> c 4)))
+      (set! (at out (+ (* 2 i) 1)) (at digits (& c 15))))
+
+    (let (mut b) (Writer out 64 true))
+    (append-bytes (ref b) ".bpc2")
+    (return b.ok))
+
+  (fn read-word ((src (slice u8)) (pos u64)) u64
+    (uses (read src))
+    (bounds (stack 72) (heap 0) (steps 11))
+
+    (return (u64 (at (view-as u32 (window src pos 4)) 0))))
+
+  (fn seal ((b (ref Writer))) u64
+    (uses (write b))
+    (bounds (stack 1304) (heap 0) (steps 3477893069))
+
+    (when (or (not b.ok) (> (+ b.used 32) (len b.bytes))) (return 0))
+    (let (mut digest) (type (array u8 32)))
+    (sha256 (window b.bytes 0 b.used) digest)
+    (for i 0 32
+      (invariant (<= i 32))
+      (set! (at b.bytes (+ b.used i)) (at digest i)))
+
+    (return (+ b.used 32)))
+
+  (fn intact ((src (slice u8))) bool
+    (uses (read src))
+    (bounds (stack 1328) (heap 0) (steps 3528224414))
+
+    (when (or (< (len src) 32) (> (len src) 16777248)) (return false))
+    (let end (- (len src) 32))
+    (let (mut digest) (type (array u8 32)))
+    (sha256 (window src 0 end) digest)
+    (return (same-bytes digest (window src end 32))))
+
+  (fn current-key ((key (slice u8)) (vc (ref ProofContext))) bool
+    (uses (read key vc))
+    (bounds (stack 200) (heap 0) (steps 100663839))
+
+    (return
+      (and
+        (== (len key) 176)
+        (== (len vc.digest) 8)
+        (same-bytes (window key 0 4) "BCK2")
+        (== (read-word key 4) 2)
+        (== (read-word key 8) 1)
+        (same-bytes (window key 144 32) (view-as u8 vc.digest)))))
+
+  (fn encode-entry
+    ((key (slice u8))
+      (vc (ref ProofContext))
+      (words (slice u32))
+      (scratch (mut-slice u64))
+      (out (mut-slice u8))) u64
+    (uses (read key vc words) (write scratch out))
+    (bounds (stack 5640) (heap 0) (steps 7978195645656))
+    (spec
+      (ensures
+        (<= result (len out))
+        (implies (!= result 0) (== result (+ 212 (* 4 (len words)))))))
+
+    (when
+      (or
+        (not (current-key key vc))
+        (> (len words) 4194259)
+        (> (+ 212 (* (len words) 4)) (len out)))
+      (return 0))
+    (when (not (check-proof vc words scratch)) (return 0))
+    (let (mut b) (Writer out 0 true))
+    (append-bytes (ref b) key)
+    (append-field (ref b) (view-as u8 words))
+    (return (seal (ref b))))
+
+  (fn replay-entry
+    ((key (slice u8))
+      (vc (ref ProofContext))
+      (src (slice u8))
+      (scratch (mut-slice u64))) bool
+    (uses (read key vc src) (write scratch))
+    (bounds (stack 5616) (heap 0) (steps 7977725883330))
+    (spec
+      (ensures
+        (implies result
+          (and (== (len key) 176) (>= (len src) 276) (== (len vc.digest) 8)))))
+
+    (when
+      (or
+        (< (len src) 276)
+        (not (current-key key vc))
+        (not (same-bytes key (window src 0 176))))
+      (return false))
+    (let size (read-word src 176))
+    (when (or (!= (+ size 212) (len src)) (!= (% size 4) 0) (not (intact src)))
+      (return false))
+    (return (check-proof vc (view-as u32 (window src 180 size)) scratch)))
+
+  (fn cert-frame ((xs (slice u32))) bool
+    (uses (read xs))
+    (bounds (stack 72) (heap 0) (steps 82))
+
+    (when (< (len xs) 16) (return false))
+    (let nt (u64 (at xs 2)))
+    (let nc (u64 (at xs 3)))
+    (let ns (u64 (at xs 4)))
+    (return
+      (and
+        (== (at xs 0) 0x32435042)
+        (== (at xs 1) 2)
+        (<= nt 65536)
+        (<= nc (* 8 nt))
+        (> ns 0)
+        (<= ns 65536)
+        (== (len xs) (+ 16 (* nt 6) nc (* ns 6) (u64 (at xs 5)) (u64 (at xs 6)))))))
+
+  (fn encode-table
+    ((keys (slice u8)) (ends (slice u32)) (proofs (slice u32)) (out (mut-slice u8))) u64
+    (uses (read keys ends proofs) (write out))
+    (bounds (stack 1520) (heap 0) (steps 56079164731787))
+    (spec
+      (ensures
+        (<= result (len out))
+        (implies
+          (!= result 0)
+          (== result (+ 44 (* 36 (len ends)) (* 4 (len proofs)))))))
+
+    (let n (len ends))
+    (when (> n 65536) (return 0))
+    (when (or (!= (len keys) (* n 32)) (> (len proofs) 4194304)) (return 0))
+    (let size (+ 12 (* n 36) (* 4 (len proofs))))
+    (when (or (> size 16777216) (> (+ size 32) (len out))) (return 0))
+    (let (mut b) (Writer out 0 true))
+    (append-bytes (ref b) "BPT2")
+    (word (ref b) 2)
+    (word (ref b) n)
+    (let (mut start) (type u64 0))
+    (for i 0 n
+      (invariant (<= i n))
+      (let key (window keys (* i 32) 32))
+      (when (and (> i 0) (not (earlier (window keys (- (* i 32) 32) 32) key)))
+        (return 0))
+      (let end (u64 (at ends i)))
+      (when (or (<= end start) (> end (len proofs))) (return 0))
+      (when (not (cert-frame (window proofs start (- end start)))) (return 0))
+      (append-bytes (ref b) key)
+      (word (ref b) end)
+      (set! start end))
+
+    (when (!= start (len proofs)) (return 0))
+    (append-bytes (ref b) (view-as u8 proofs))
+    (return (seal (ref b))))
+
+  (fn replay-table
+    ((key (slice u8))
+      (vc (ref ProofContext))
+      (src (slice u8))
+      (scratch (mut-slice u64))) bool
+    (uses (read key vc src) (write scratch))
+    (bounds (stack 5776) (heap 0) (steps 48659584676336))
+    (spec
+      (ensures
+        (implies result
+          (and (== (len key) 32) (>= (len src) 144) (== (len vc.digest) 8)))))
+
+    (when
+      (or
+        (!= (len key) 32)
+        (< (len src) 44)
+        (!= (% (len src) 4) 0)
+        (not (same-bytes (window src 0 4) "BPT2"))
+        (!= (read-word src 4) 2))
+      (return false))
+    (let n (u64 (read-word src 8)))
+    (when (> n 65536) (return false))
+    (let base (+ 12 (* n 36)))
+    (when (or (> (+ base 32) (len src)) (not (intact src))) (return false))
+    (let proofs (view-as u32 (window src base (- (- (len src) 32) base))))
+    (let (mut start) (type u64 0))
+    (let (mut hit) (type u64 0))
+    (let (mut size) (type u64 0))
+    (for i 0 n
+      (invariant (<= i n))
+      (let pos (+ 12 (* i 36)))
+      (let candidate (window src pos 32))
+      (when (and (> i 0) (not (earlier (window src (- pos 36) 32) candidate)))
+        (return false))
+      (let end (read-word src (+ pos 32)))
+      (when (or (<= end start) (> end (len proofs))) (return false))
+      (when (not (cert-frame (window proofs start (- end start)))) (return false))
+      (when (same-bytes candidate key)
+        (set! hit start)
+        (set! size (- end start)))
+      (set! start end))
+
+    (when (or (!= start (len proofs)) (== size 0)) (return false))
+    (return (check-proof vc (window proofs hit size) scratch))))
