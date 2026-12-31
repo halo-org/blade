@@ -83,7 +83,7 @@
       (count u64)
       (scratch (mut-slice u32))) u64
     (uses linux (read path src) (write nodes scratch))
-    (bounds (stack 2208) (steps 193357142524779))
+    (bounds (stack 2200) (steps 193357142524779))
     (spec
       (ensures (<= result count)))
 
@@ -106,6 +106,7 @@
     (Drop 16))
 
   (enum Destination u32
+    (Compact 0x10000000)
     (Statement 0x20000000)
     (Tail 0x40000000))
 
@@ -245,6 +246,21 @@
     (Drop 3)
     (Fold 4))
 
+  (fn mark-body ((nodes (mut-slice Node)) (i u64)) unit
+    (uses (write nodes))
+    (bounds (stack 136) (steps 5767273))
+
+    (let kind (at nodes i kind))
+    (let last (last-child nodes i))
+    (when (or (== last (at nodes i end)) (!= (at nodes last kind) Tok.Body))
+      (return unit))
+    (when (or (== kind Tok.Op) (== kind Tok.Fn))
+      (set! (at nodes last flat) Destination.Tail)
+      (return unit))
+    (set! (at nodes last flat) Destination.Statement)
+    (when (and (== kind Tok.When) (!= (& (at nodes 0 flat) Destination.Compact) 0))
+      (set! (at nodes last flat) Destination.Compact)))
+
   (fn plan-tree
     ((path (slice u8))
       (src (slice u8))
@@ -271,7 +287,6 @@
           (== tag Tok.When)
           (== tag Tok.For)
           (== tag Tok.Escape)
-          (== tag Tok.Body)
           (== tag Tok.Struct)
           (control (u32 tag)))
         (set! (at visit tag) Visit.Plan))
@@ -380,6 +395,14 @@
             (set! node.kind Tok.Put)
             (set! wrapper child))))
       (when (== i next) (set! next node.end))
+      (when
+        (or
+          (== kind Tok.Body)
+          (and (== kind Tok.Call) (== node.flat Destination.Statement)))
+        (when (== node.flat Destination.Compact)
+          (set! node.flat Destination.Statement)
+          (set! wrapper i))
+        (plan-body nodes plans i))
       (if (or (== i wrapper) (== role Visit.Drop))
         (body
           (when (== kind Tok.Steps) (set! (at nodes child flat) StepsLiteral))
@@ -401,21 +424,20 @@
               (let group (+ child (u64 (== (at nodes child kind) Tok.Name))))
               (when (== (at nodes group kind) Tok.Head)
                 (set! (at plans group) Gap.Inferred)))
+            (when (== kind Tok.For) (set! binder child))
             (when
               (or
                 (== kind Tok.Op)
+                (== kind Tok.While)
+                (== kind Tok.When)
+                (== kind Tok.For)
                 (and
                   (== kind Tok.Fn)
                   (== (at nodes child kind) Tok.Name)
                   (or
                     (== (at nodes second-slot kind) Tok.Params)
                     (== (at nodes second-slot kind) Tok.Generic))))
-              (let last (last-child nodes i))
-              (when (and (!= last node.end) (== (at nodes last kind) Tok.Body))
-                (set! (at nodes last flat) Destination.Tail)))
-            (when (== kind Tok.For) (set! binder child))
-            (when (or (== kind Tok.While) (== kind Tok.When) (== kind Tok.For))
-              (set! (at nodes (last-child nodes i) flat) Destination.Statement))
+              (mark-body nodes i))
             (when
               (and
                 (== kind Tok.Escape)
@@ -424,11 +446,6 @@
               (diag-span path src node.start node.size "expected exactly one value")
               (return false))
             (when (and (== kind Tok.Call) (not (valid-call node.flat))) (return false))
-            (when
-              (or
-                (== kind Tok.Body)
-                (and (== kind Tok.Call) (== node.flat Destination.Statement)))
-              (plan-body nodes plans i))
             (when (and (control kind) (not (plan-control nodes plans i)))
               (diag-header 3 "invalid match payload binder")
               (diag-span path src node.start node.size
@@ -454,6 +471,7 @@
           (when (< target i) (set! (at nodes target) (at nodes i)))
           (set! total (+ total 1)))))
 
+    (set! (at nodes 0 flat) (& (at nodes 0 flat) 0xefffffff))
     (set! total (+ total (at plans count)))
     (set! (at offsets count) total)
     (return true))
@@ -626,7 +644,7 @@
       (count u64)
       (scratch (mut-slice u32))) bool
     (uses linux (read path src) (write nodes scratch))
-    (bounds (stack 2152) (steps 193357067001337))
+    (bounds (stack 2144) (steps 193357067001337))
 
     (assert (<= count 262144))
     (let gaps (+ count 1))
@@ -921,7 +939,11 @@
     (let top (at x.open depth))
     (let n (ref (at x.out top)))
     (let (mut action) (u32 0))
-    (if (and (== n.kind Tok.Body) (!= s.active 0) (== (at src s.active size) top))
+    (if
+      (and
+        (or (== n.kind Tok.Body) (== n.kind Tok.When))
+        (!= s.active 0)
+        (== (at src s.active size) top))
       (body
         (when s.leaves
           (set! s.active (at src s.active start))
@@ -974,7 +996,9 @@
     (let (mut owner) (type u64))
     (when (!= x.depth 0) (set! owner (at x.open (- x.depth 1))))
     (when (and (== k Tok.Call) (== n.flat Destination.Statement))
-      (when (!= (at x.out owner kind) Tok.Body) (set! x.error true))
+      (when
+        (and (!= (at x.out owner kind) Tok.Body) (!= (at x.out owner kind) Tok.When))
+        (set! x.error true))
       (set! n.start s.active)
       (set! n.size owner)
       (set! s.active i)
@@ -987,7 +1011,7 @@
           (and
             (== (at src s.active size) owner)
             (== n.end parent.end)
-            (!= parent.flat Destination.Statement)
+            (and (!= parent.kind Tok.When) (!= parent.flat Destination.Statement))
             (!= parent.flat Destination.Tail)
             (or (== k Tok.If) (not (is-statement k)))))
         (let (mut action) (u32 Tok.Name))
