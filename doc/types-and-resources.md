@@ -5,10 +5,11 @@ may use it. Use a [contract](contracts.md) to state what a function may
 read, change or consume and how much work it may do.
 
 Save each example in a separate file. Follow the [quick start](../README.md#quick-start)
-to put `blade` on your path. Pass each file to `blade check`, `blade prove`
-and `blade test --nonfunc`. The last command verifies a native image and
-runs its inline tests. A successful proof of `main` does not establish that
-a test passes.
+to put `blade` on your path. Pass the examples with inline tests to
+`blade check`, `blade prove` and `blade test --nonfunc`. The last command
+verifies a native image and runs its tests. A successful proof of `main`
+does not establish that a test passes. The host example uses the separate
+commands shown with it.
 
 ## Keep a frame within its capacity
 
@@ -214,6 +215,87 @@ Both result words inherit the secrecy of the inputs.
 | `(adc a b c)` | `CarryResult.val` is the low word of the sum. `carry` is one on overflow. |
 | `(sbb a b c)` | `CarryResult.val` is the low word of `a - b - c`. `carry` is one on borrow. |
 
+## Budget a runtime-sized workspace
+
+A fixed array is useful for a known maximum. For a size supplied at
+startup, use **two-phase allocation** (Hard Mode). The host reserves
+space and handles failure. The pure kernel receives typed slices, not
+permission to map more memory.
+
+Suppose the host needs `n` words of eight bytes each. Save this module
+as `words.blade`. It starts with an empty workspace and checks the
+mapping status before using it. The host declares `linux` and trusts
+`Workspaces.mmap`. Use `--std` to make the module available.
+
+```blade
+(module Words
+  (export main)
+  (import Workspaces)
+
+  (contract reserve (params (w (mut-ref Workspace)) (n u64)) (returns WorkspaceStatus)
+    (uses linux (trust Workspaces.mmap) (write w))
+    (bounds (heap 4096) (steps 64)))
+
+  (fn reserve (w n)
+    (when (> n 512) (return WorkspaceStatus.Invalid))
+    (when (== n 0) (return WorkspaceStatus.Invalid))
+    (workspace-map 0 w (* n 8)))
+
+  (contract main (params) (returns u64)
+    (uses linux (trust Workspaces.mmap))
+    (bounds (heap 4096) (steps 128)))
+
+  (fn main ()
+    (let (mut w) (workspace-empty))
+    (let status (reserve (mut-ref w) 512))
+    (when (!= status WorkspaceStatus.Ok) (return 1))
+    (if (== (workspace-size (ref w)) 4096) 0 2)))
+```
+
+```sh
+blade check --std words.blade
+blade cost --std words.blade
+blade build --nonfunc --std words.blade -o build/words
+blade verify build/words
+build/words
+```
+
+Why does `Words.reserve` cost only 4096 heap bytes when `workspace-map`
+declares 1 GiB? The first guard limits `n` to 512. Multiplication by the
+literal stride 8 cannot wrap, so the request fits in 4096 bytes. Change
+`(heap 4096)` to `(heap 4095)` in `reserve` to see E052. Checking the
+product alone cannot tell you whether the multiplication wrapped.
+
+Blade can reduce the charge at a call like this when the helper's only
+allocation is one guarded `mmap` of a parameter. A literal or proved
+argument ceiling can lower the charge. An unknown or larger ceiling
+does not reduce the charge. Multiple allocations, repeated mappings
+and recursive helpers do not qualify for this reduction. Heap counts
+requests, so two 4096-byte calls cost 8192 bytes.
+
+Use [Workspaces](../std/system/workspace.blade) to plan multiple regions.
+`layout-reserve` checks rounding, alignment, byte counts and remaining
+capacity. Check for `WorkspaceStatus.Ok` before using a span or mapping.
+Keep `mmap` and `view-as` in the host. A successful layout is not a proof
+that two loans are disjoint. See
+[passing windows](contracts.md#pass-disjoint-windows-to-a-pure-function).
+
+In a kernel, [Scratch](../std/core/scratch.blade) borrows a mutable byte
+slice. Save a mark, then call `scratch-try-reserve`. On failure neither the
+cursor nor the output span changes. Write with `scratch-put` and borrow
+the used prefix with `scratch-bytes`. End those loans before rewinding.
+A rewind changes the cursor, not the bytes. Discard spans in the released
+suffix. The [memory contracts](design-hardmode-memory.md) give the setup
+and reuse sequence.
+
+Run the workspace tests and check the pure cursor separately:
+
+```sh
+blade test --nonfunc --std test/blade/stdlib/std_workspace.blade
+blade prove std/core/scratch.blade
+blade test --nonfunc --std test/blade/stdlib/std_scratch.blade
+```
+
 ## Bound a scan by the input length
 
 Save this module as `scan.blade`. Run `blade cost scan.blade` and compare
@@ -235,6 +317,15 @@ Save this module as `scan.blade`. Run `blade cost scan.blade` and compare
 
     sum)
 
+  (struct Batch
+    (entries (slice u8)))
+
+  (contract total-batch (params (m (ref Batch))) (returns u64)
+    (uses (read m))
+    (bounds (steps (+ 72 (* 16 (len m.entries))))))
+
+  (fn total-batch (m) (total m.entries))
+
   (contract main (params) (returns u64) (uses) (ensures (== result 0)))
 
   (fn main () 0)
@@ -249,6 +340,21 @@ length of two bytes, the callee costs at most 96 steps. Charge this in
 addition to the caller's own work. It is not an instruction count. The
 test checks one sum. Neither the budget nor the postcondition of `main`
 proves the sum correct for all inputs.
+
+Now inspect `Scan.total-batch`. Its bound names `(len m.entries)`, the
+length of the slice **at function entry**. Calling `total` with `m.entries`
+substitutes this length for `(len xs)`. The charge is 68 plus 16 steps per
+element, including the call. Change 16 to 15 in `total-batch` alone and
+`blade cost scan.blade` rejects it with E053, even though the loop in
+`total` currently costs less than its published bound.
+
+Use a direct slice or mutable slice field of a struct parameter, including
+one passed by `ref` or `mut-ref`. If a helper names `(len m.entries)` and
+you pass your parameter `table`, budget for `(len table.entries)`. Writing
+elements does not change this length. Replacing the slice or passing the
+record to a function that might replace it can prevent Blade from using
+the entry length. For a locally constructed record, consider passing the
+slice itself to the scan.
 
 - Without `bounds`, an export derives stack and steps and promises zero
   heap bytes. A private body without a budget can also infer heap use.
@@ -271,3 +377,36 @@ Use `blade audit --status --nonfunc` on the complete program to inspect
 budgets alongside proved and unproved clauses. [Checking proofs](proofs.md)
 explains why a resource check, a proof and native verification answer
 different questions.
+
+Input length can exceed 65,536 even though one fixed array cannot.
+For example, a host can pass a longer slice to `Seq.count-if` or
+`Bytes.find-slice`. The search budget includes a product of haystack and
+needle lengths. The padding helpers in `FmtBuf` also account for the
+requested width. A symbolic budget does not remove limits required by the
+algorithm. `Bytes.copy-within` takes a snapshot of at most 4096 bytes.
+`Seq.sort-by` still requires at most 65,536 elements because it uses a
+16-slot stack of pending ranges.
+
+## Distinguish stack space from copies
+
+`blade cost` reports the peak along a call chain. A small caller can have
+a high peak because it calls a function with a large local frame. Look for
+`advisory` on the function responsible:
+
+- `large-frame` means the local frame is at least 4096 bytes. Read
+  `frame-bytes` for its size. The separate `frame` number is an identifier.
+- `large-copy` marks a by-value aggregate copy of at least 1024 bytes.
+  `bytes` is the largest single copy width, not a total over a loop. `at`
+  gives the byte offset in the source file.
+
+An advisory does not reject a program. If a function returns a large
+record, consider initializing it in caller-provided storage instead.
+Run the following command for the [batch replay](../examples/etl_pipeline/replay.blade).
+Compare `Fs.mem-fs-init`, which returns a 53,904-byte record by value,
+with `Fs.mem-fs-init-in`, which resets an existing file system without
+that copy. The storage must still live somewhere. Inspect `ReplayEtl.main`
+for the cost along the whole call chain.
+
+```sh
+blade cost --std examples/etl_pipeline/core.blade examples/etl_pipeline/ingest.blade examples/etl_pipeline/replay.blade
+```

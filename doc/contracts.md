@@ -117,6 +117,78 @@ guard, end the earlier borrow or pass longer-lived storage from the caller.
 See the [disjointness cases](../test/blade/prover/test_dynamic_disjoint.blade)
 and [slice lifetime cases](../test/blade/compiler/test_loan_migrate.blade).
 
+### Pass disjoint windows to a pure function
+
+A writable output and a read-only input can share one allocation without
+sharing any elements. Save this example as `halves.blade`. The first
+window ends just before index 2. The second begins at index 2.
+
+```blade
+(module Halves
+  (pure)
+  (export main)
+  (import)
+
+  (contract copy (params (input (slice u8)) (out (mut-slice u8))) (returns bool)
+    (uses (read input) (write out))
+    (bounds (heap 0) (steps (+ 64 (* 24 (len input)))))
+    (ensures (implies result (<= (len input) (len out)))))
+
+  (fn copy (input out)
+    (let n (len input))
+    (when (> n (len out)) (return false))
+    (for i 0 n
+      (invariant (<= i n) (<= n (len out)) (== n (len input)))
+      (set! (at out i) (at input i)))
+
+    true)
+
+  (contract main (params) (returns u64) (uses))
+
+  (fn main ()
+    (let (mut data) (type (array u8 4)))
+    (set! (at data 0) 65)
+    (set! (at data 1) 66)
+    (when (not (copy (window data 0 2) (window data 2 2))) (return 1))
+    (if (and (== (at data 2) 65) (== (at data 3) 66)) 0 2))
+
+  (test "copy first half"
+    (assert (== (main) 0))))
+```
+
+Run `blade test --prove --nonfunc halves.blade`. The postcondition says a
+successful copy had room for the input. The test checks the two output
+bytes for one input. Change the second window to `(window data 1 2)`.
+Both windows still fit in the array, but now they overlap. Expect E024.
+
+For a runtime split, use one immutable `mid` for the end of the first
+range and the start of the second. An unknown ordering is not a proof.
+Do not also pass the whole parent alongside a writable window.
+
+### Grow a collection between batches
+
+The maps and byte ring use **unmanaged** storage. The caller owns the
+backing slices. Supply disjoint replacement slices and keep them alive
+while the collection uses them. Each operation checks the capacity and
+shape before writing. If the shape is invalid or the live data does not
+fit, the operation returns `false` without changing the collection or the
+destination buffers.
+
+| Operation | Replacement storage |
+| --- | --- |
+| `imap-rehash-into` | Equal nonzero lengths for entries and slots, a power of two up to 1,048,576. |
+| `str-map-rehash-into` | Up to 65,536 entries and 1,048,576 key bytes. |
+| `ring-grow-into` | From 1 to 65,535 bytes, enough for all unread bytes. |
+
+On success the collection uses the new storage. Maps preserve live
+bindings. The ring copies unread bytes in order, starting at index zero
+even when the old contents wrapped. The replacement can be smaller than
+the old capacity if the live data fits. None of these operations maps or
+frees memory. All three have `(heap 0)` budgets. Their step bounds use the
+lengths of the replacement slices. See the
+[call forms](design-hardmode-memory.md#reuse-storage) and the
+[growth tests](../test/blade/stdlib/std_collections_grow.blade).
+
 ## Share an interface
 
 Save the following as `dispatch.blade`. The module publishes interfaces

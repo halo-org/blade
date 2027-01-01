@@ -200,6 +200,21 @@ per element and derives the stack limit. See [types and resource
 bounds](doc/types-and-resources.md) for a complete scan and examples of
 checked construction and ownership.
 
+### Use two-phase allocation
+
+If the size depends on input, the host can choose a capacity, check the
+layout and map the storage once with
+[Workspaces](std/system/workspace.blade). Pass disjoint slices of that
+storage to a `(pure)` module. Its functions can use a
+[Scratch](std/core/scratch.blade) cursor for temporary space without
+requesting another byte from the operating system.
+
+To grow a table between batches, supply the replacement buffers yourself.
+The collection checks capacity before writing to the new storage. See
+[the workspace example](examples/hardmode_workspace) for this approach
+to keeping the kernel at `(heap 0)`. Use `blade cost` to check for large
+stack frames and copies too.
+
 ### Choose and unpack values
 
 `if` selects one of two values. `cond` tries conditions in order and falls
