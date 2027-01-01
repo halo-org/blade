@@ -1,0 +1,136 @@
+(module Vault
+  (export main)
+  (import)
+
+  (const KeyLen u64 32)
+
+  (const NonceLen u64 12)
+
+  (struct SecretKey
+    (sealed linear secret)
+    (bytes (array u8 KeyLen)))
+
+  (struct Nonce
+    (sealed linear)
+    (bytes (array u8 NonceLen)))
+
+  (effect Policy
+    (contract permit (params (denied bool)) (returns unit) (uses)))
+
+  (contract ready (params (k (ref SecretKey))) (returns u64) (uses (read k)))
+
+  (fn ready (k)
+    (let (mut bits) (type (secret u64) 0))
+    (for i 0 KeyLen
+      (set! bits (| bits (u64 (at k.bytes i)))))
+
+    (declassify (u64 (!= bits 0))))
+
+  (contract wipe-key (params (k (mut-ref SecretKey))) (returns unit) (uses (write k)))
+
+  (fn wipe-key (k) (zeroize (window k.bytes 0 KeyLen)))
+
+  (contract nonce-present (params (id (slice u8))) (returns u64)
+    (uses (read id))
+    (bounds (steps (+ 16 (* 14 (len id))))))
+
+  (fn nonce-present (id)
+    (let (mut code) (type u64 0))
+    (for i 0 (len id)
+      (set! code (| code (u64 (at id i)))))
+
+    (u64 (!= code 0)))
+
+  (contract use-once (params (k (ref SecretKey)) (n Nonce)) (returns u64)
+    (uses (read k n)))
+
+  (fn use-once (k n)
+    (let (Nonce bytes) n)
+    (let present (nonce-present (window bytes 0 NonceLen)))
+    (let accepted (ready k))
+    (* accepted present))
+
+  (contract request (params (refuse bool) (wipes (mut-slice u64)) (seed (secret u8)))
+    (returns u64)
+    (uses Policy (write wipes)))
+
+  (fn request (refuse wipes seed)
+    (let (mut key) (type SecretKey))
+    (for i 0 KeyLen
+      (set! (at key.bytes i) seed))
+
+    (defer
+      (wipe-key (mut-ref key))
+      (let still-set (ready (ref key)))
+      (let (SecretKey _) key)
+      (set! (at wipes 0) (+ (at wipes 0) (- 1 still-set))))
+    (let _ (Policy.permit refuse))
+    (let (mut nonce) (type Nonce))
+    (set! (at nonce.bytes 0) 7)
+    (use-once (ref key) nonce))
+
+  (contract run (params (refuse bool) (wipes (mut-slice u64)) (seed (secret u8)))
+    (returns u64)
+    (uses (write wipes)))
+
+  (fn run (refuse wipes seed)
+    (handle (request refuse wipes seed)
+      (with Policy
+        (op permit ((denied bool)) unit
+          (when denied (escape 0))
+          unit))))
+
+  (contract allow-request (params (wipes (mut-slice u64)) (seed (secret u8)))
+    (returns u64)
+    (uses (write wipes)))
+
+  (fn allow-request (wipes seed) (run false wipes seed))
+
+  (contract deny-request (params (wipes (mut-slice u64)) (seed (secret u8)))
+    (returns u64)
+    (uses (write wipes)))
+
+  (fn deny-request (wipes seed) (run true wipes seed))
+
+  (contract passed (params (ok u64) (err u64) (wipes u64)) (returns bool)
+    (uses)
+    (ensures (== result (and (== ok 1) (== err 0) (== wipes 2)))))
+
+  (fn passed (ok err wipes) (and (== ok 1) (== err 0) (== wipes 2)))
+
+  (contract exercise (params) (returns bool) (uses))
+
+  (fn exercise ()
+    (let (mut wipes) (type (array u64 1)))
+    (let ok (allow-request wipes 1))
+    (let err (deny-request wipes 1))
+    (passed ok err (at wipes 0)))
+
+  (contract main (params) (returns u64)
+    (uses)
+    (bounds (stack 512) (heap 0) (steps 8192))
+    (ensures (<= result 1)))
+
+  (fn main () (let ok (exercise)) (when ok (return 0)) 1)
+
+  (test "an accepted request consumes its nonce and scrubs its key"
+    (let (mut wipes) (type (array u64 1)))
+    (let ok (allow-request wipes 42))
+    (assert (== ok 1))
+    (assert (== (at wipes 0) 1)))
+
+  (test "denial escapes before use and still scrubs its key"
+    (let (mut wipes) (type (array u64 1)))
+    (let err (deny-request wipes 99))
+    (assert (== err 0))
+    (assert (== (at wipes 0) 1)))
+
+  (test "a blank sample key is not ready"
+    (let (mut wipes) (type (array u64 1)))
+    (let ok (allow-request wipes 0))
+    (assert (== ok 0))
+    (assert (== (at wipes 0) 1)))
+
+  (test "a blank nonce is not ready"
+    (let (mut nonce) (type (array u8 NonceLen)))
+    (assert (== (nonce-present nonce) 0))))
