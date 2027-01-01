@@ -1,6 +1,6 @@
 (module DirectResources
   (export check-limits check-types publish-limits late-limits step-summaries StepSummary
-    StepTerm StepPoly infer-ct)
+    StepTerm StepPoly infer-ct factor-position factor-member)
   (import DirectComptime DirectContext DirectGenerics DirectProof DirectProofPost Check
     Diag Kernel Lex Parse Solver Vcgen)
 
@@ -532,12 +532,153 @@
         (return (constant-size n))))
     (return (invalid-size c d id)))
 
-  (contract size-parameter (params (c (ref Driver)) (d u64) (id u64) (length bool))
+  (const FieldLength u32 0x80000000)
+
+  (contract factor-position (params (variable u32)) (returns u64)
+    (uses)
+    (bounds (stack 24) (steps 32))
+    (ensures
+      (implies (>= variable FieldLength) (== result (& (>> variable 20) 2047)))
+      (implies
+        (and (> variable 0) (< variable FieldLength))
+        (== result (>> (- variable 1) 1)))))
+
+  (fn factor-position (variable)
+    (when (>= variable FieldLength) (return (& (>> variable 20) 2047)))
+    (return (>> (- variable 1) 1)))
+
+  (contract parameter-record (params (c (ref Driver)) (parameter u64)) (returns u64)
+    (uses linux (read c))
+    (bounds (stack 960) (steps 274877906944)))
+
+  (fn parameter-record (c parameter)
+    (let (mut t) (next-index parameter))
+    (when (kind-is c t Tok.Ref) (set! t (next-index t)))
+    (when (not (kind-is c t Tok.Name)) (return 0))
+    (let (mut record) (find-decl c t))
+    (when (kind-is c record Tok.Type) (set! record (at c.symbol record)))
+    (when (not (kind-is c record Tok.Struct)) (return 0))
+    record)
+
+  (contract factor-member (params (c (ref Driver)) (parameter u64) (variable u32))
+    (returns u64)
+    (uses linux (read c))
+    (bounds (stack 1032) (steps 549755813888))
+    (ensures (implies (< variable FieldLength) (== result 0))))
+
+  (fn factor-member (c parameter variable)
+    (when (< variable FieldLength) (return 0))
+    (let record (parameter-record c parameter))
+    (when (== record 0) (return 0))
+    (let (mut member) (members c record))
+    (let ordinal (u64 (& variable 0xfffff)))
+    (assert (<= ordinal 1048575))
+    (for i 0 ordinal
+      (when (>= member (next c record)) (return 0))
+      (set! member (next c member)))
+
+    (when (>= member (next c record)) (return 0))
+    member)
+
+  (contract names-field (params (c (ref Driver)) (root u64) (member u64) (id u64))
+    (returns bool)
+    (uses (read c))
+    (bounds (stack 232) (steps 134217728)))
+
+  (fn names-field (c root member id)
+    (let path (word c id))
+    (let prefix (word c root))
+    (when (not (prefixed path prefix)) (return false))
+    (let start (+ (len prefix) 1))
+    (return (equal (window path start (- (len path) start)) (word c member))))
+
+  (contract stable-field
+    (params (c (ref Driver)) (d u64) (root u64) (member u64) (site u64)) (returns bool)
+    (uses (read c))
+    (bounds (stack 360) (steps 281474976710656)))
+
+  (fn stable-field (c d root member site)
+    (let start (last-child c d))
+    (when (< site start) (return true))
+    (let stop (u64 (next c d)))
+    (let t (next-index root))
+    (let shared (and (kind-is c t Tok.Ref) (not (exclusive-ref c t))))
+    (let (mut until) site)
+    (let (mut repeated) false)
+    (assert (<= stop 1048576))
+    (for i start stop
+      (let k (kind c i))
+      (when (and (< i site) (< site (next c i)))
+        (when (in-pair k Tok.For Tok.While) (set! repeated true))
+        (when (or repeated (in-pair k Tok.Head Tok.Call))
+          (set! until (larger until (next c i)))))
+      (let name (next-index i))
+      (when
+        (and
+          (in-triple k Tok.Let Tok.Var Tok.For)
+          (or (same c name root) (names-field c root member name)))
+        (return false))
+      (when (< i until)
+        (when
+          (and (not shared) (== k Tok.Name) (same c i root) (or repeated (!= i site)))
+          (return false))
+        (when
+          (and
+            (in-pair k Tok.Set Tok.Ref)
+            (kind-is c name Tok.Name)
+            (names-field c root member name))
+          (return false))))
+
+    true)
+
+  (contract field-factor
+    (params
+      (c (ref Driver))
+      (d u64)
+      (id u64)
+      (parameter u64)
+      (position u64)
+      (source u32)) (returns StepTerm)
+    (uses linux (read c))
+    (bounds (stack 1200) (steps 562949953421312)))
+
+  (fn field-factor (c d id parameter position source)
+    (when (>= position 2048) (return (invalid-size c d id)))
+    (let record (parameter-record c parameter))
+    (when (== record 0) (return (invalid-size c d id)))
+    (when (== source 0)
+      (when (not (field-path (word c id))) (return (invalid-size c d id)))
+      (let authority (record-authority c record))
+      (when (and (!= authority 0) (!= authority (owner c d)))
+        (return (invalid-size c d id))))
+    (let (mut member) (members c record))
+    (let stop (u64 (next c record)))
+    (let (mut ordinal) (type u32 0))
+    (assert (<= stop 1048576))
+    (for i member stop
+      (when (== i member)
+        (when
+          (or
+            (and (== source 0) (names-field c parameter member id))
+            (and (!= source 0) (== ordinal (& source 0xfffff))))
+          (when (not (in-pair (kind c (next-index member)) Tok.Slice Tok.MutSlice))
+            (return (invalid-size c d id)))
+          (when (not (stable-field c d parameter member id))
+            (return (invalid-size c d id)))
+          (let variable (| FieldLength (<< (u32 position) 20) ordinal))
+          (return (StepTerm 1 variable 0)))
+        (set! ordinal (+ ordinal 1))
+        (set! member (next c member))))
+
+    (return (invalid-size c d id)))
+
+  (contract size-parameter
+    (params (c (ref Driver)) (d u64) (id u64) (length bool) (source u32))
     (returns StepTerm)
     (uses linux (read c))
-    (bounds (stack 1408) (steps 8796093022208)))
+    (bounds (stack 1472) (steps 600000000000000)))
 
-  (fn size-parameter (c d id length)
+  (fn size-parameter (c d id length source)
     (let (mut cursor) (third-index d))
     (let (mut index) (type u32 1))
     (let stop (u64 (after-second c d)))
@@ -546,6 +687,8 @@
       (when (== cursor scan)
         (let t (next-index cursor))
         (when (same c cursor id)
+          (when (!= source 0)
+            (return (field-factor c d id cursor (factor-position index) source)))
           (if length
             (body
               (when (in-pair (kind c t) Tok.Slice Tok.MutSlice)
@@ -559,10 +702,27 @@
                   (>= (primitive-scalar c t ValueType.U64) ValueType.U8))
                 (return (StepTerm 1 index 0)))))
           (return (invalid-size c d id)))
+        (when (and length (== source 0) (prefixed (word c id) (word c cursor)))
+          (return (field-factor c d id cursor (factor-position index) 0)))
         (set! index (+ index 2))
         (set! cursor (next c cursor))))
 
     (return (fixed-size c d id length)))
+
+  (contract field-path (params (path (slice u8))) (returns bool)
+    (uses (read path))
+    (bounds (stack 48) (steps 67108864)))
+
+  (fn field-path (path)
+    (let n (u64 (len path)))
+    (let (mut found) false)
+    (assert (<= n 2097152))
+    (for i 0 n
+      (when (== (at path i) 46)
+        (when found (return false))
+        (set! found true)))
+
+    found)
 
   (contract size-binding (params (c (ref Driver)) (d u64) (key u64) (length bool))
     (returns u64)
@@ -588,6 +748,12 @@
             (< i key)
             (or
               (== k Tok.Let)
+              (and
+                (not length)
+                (== k Tok.For)
+                (< (last-child c i) key)
+                (< key (next c i))
+                (kind-is c (next c (second-index i)) Tok.Integer))
               (and length (== k Tok.Var) (kind-is c (second-index i) Tok.Array))))
           "size may be mutable, aliased or shadowed")
         (set! binding i)))
@@ -597,7 +763,7 @@
   (contract observed-size (params (c (ref Driver)) (d u64) (id u64) (length bool))
     (returns StepTerm)
     (uses linux (read c))
-    (bounds (stack 1736) (steps 35184372088832)))
+    (bounds (stack 1928) (steps 660000000000000)))
 
   (fn observed-size (c d id length)
     (let start id)
@@ -636,31 +802,47 @@
           (== (find-decl c id) 0))
         (set! id (next-index id)))
       (when (kind-is c id Tok.Name)
+        (when (and length (field-path (word c id)))
+          (return (size-parameter c d id true 0)))
         (let binding (size-binding c d id length))
         (when (== binding 0) (return (fixed-size c d id length)))
         (when (kind-is c binding Tok.Var)
           (let count (last-child c (second-index binding)))
           (return (constant-size (number c count))))
-        (when (not (kind-is c binding Tok.Let)) (return (size-parameter c d id length)))
-        (set! id (second-index binding))))
+        (when (kind-is c binding Tok.For)
+          (let stop (number c (next c (second-index binding))))
+          (when (== stop 0) (return (constant-size 0)))
+          (return (constant-size (- stop 1))))
+        (when (not (kind-is c binding Tok.Let))
+          (return (size-parameter c d id length 0)))
+        (let init (second-index binding))
+        (when
+          (and
+            (not length)
+            (kind-is c init Tok.Head)
+            (equal (word c init) "u64")
+            (== (find-decl c init) 0))
+          (let limit (guarded-limit c d id binding Limit.Steps))
+          (when (!= limit MaxCost) (return (constant-size limit))))
+        (set! id init)))
 
     (return (invalid-size c d start)))
 
   (contract declared-size (params (c (ref Driver)) (d u64) (id u64)) (returns StepTerm)
     (uses linux (read c))
-    (bounds (stack 1528) (steps 17592186044416)))
+    (bounds (stack 1600) (steps 703687441776640)))
 
   (fn declared-size (c d id)
     (when (kind-is c id Tok.Integer) (return (constant-size (number c id))))
-    (when (kind-is c id Tok.Len) (return (size-parameter c d (next-index id) true)))
-    (when (kind-is c id Tok.Name) (return (size-parameter c d id false)))
+    (when (kind-is c id Tok.Len) (return (size-parameter c d (next-index id) true 0)))
+    (when (kind-is c id Tok.Name) (return (size-parameter c d id false 0)))
     (return (invalid-size c d id)))
 
   (contract read-ceiling
     (params (c (mut-ref Driver)) (d u64) (root u64) (arg0 (mut-ref StepPoly)))
     (returns bool)
     (uses linux (write c arg0))
-    (bounds (stack 3184) (steps 18014398509481984)))
+    (bounds (stack 3256) (steps 18014398509481984)))
 
   (fn read-ceiling (c d root arg0)
     (let (mut parent) (type (array u32 256)))
@@ -1202,7 +1384,7 @@
   (contract upper-trips (params (c (ref Driver)) (acc (mut-ref Account)) (id u64))
     (returns u64)
     (uses linux (read c) (write acc))
-    (bounds (stack 1864) (steps 703687441776640)))
+    (bounds (stack 2056) (steps 703687441776640)))
 
   (fn upper-trips (c acc id)
     (let (mut symbolic) (kind-is c id Tok.Len))
@@ -1225,7 +1407,7 @@
   (contract descent-start (params (c (ref Driver)) (acc (mut-ref Account)) (key u64))
     (returns u64)
     (uses linux (read c) (write acc))
-    (bounds (stack 1864) (steps 70368744177664)))
+    (bounds (stack 2056) (steps 703687441776640)))
 
   (fn descent-start (c acc key)
     (let start (last-child c acc.fn-id))
@@ -1374,7 +1556,7 @@
     (params (c (mut-ref Driver)) (acc (mut-ref Account)) (id u64) (loop-body u64))
     (returns u64)
     (uses linux (write c acc))
-    (bounds (stack 2048) (steps 1125899906842624)))
+    (bounds (stack 2240) (steps 1125899906842624)))
 
   (fn iterations (c acc id loop-body)
     (let a (next-index id))
@@ -1654,11 +1836,11 @@
   (contract argument-size (params (c (ref Driver)) (d u64) (site u64) (variable u32))
     (returns StepTerm)
     (uses linux (read c))
-    (bounds (stack 1920) (steps 70368744177664)))
+    (bounds (stack 2144) (steps 703687441776640)))
 
   (fn argument-size (c d site variable)
     (when (== variable 0) (return (constant-size 1)))
-    (let position (>> (- variable 1) 1))
+    (let position (factor-position variable))
     (let (mut argument) (next-index site))
     (let end (next c site))
     (let count (u64 position))
@@ -1669,6 +1851,10 @@
       (set! argument (next c argument)))
 
     (when (>= argument end) (return (invalid-size c d site)))
+    (when (>= variable FieldLength)
+      (when (kind-is c argument Tok.Ref) (set! argument (next-index argument)))
+      (when (not (kind-is c argument Tok.Name)) (return (invalid-size c d argument)))
+      (return (size-parameter c d argument true variable)))
     (return (observed-size c d argument (== (& variable 1) 0))))
 
   (contract substitute-steps
@@ -1679,7 +1865,7 @@
       (target u64)
       (repeat u64)) (returns unit)
     (uses linux (read c) (write acc))
-    (bounds (stack 2128) (steps 1407374883553280)))
+    (bounds (stack 2352) (steps 1407374883553280)))
 
   (fn substitute-steps (c acc site target repeat)
     (let poly (ref (at (view-as StepPoly (window c.values (next-index target) 4)) 0)))
@@ -1704,7 +1890,7 @@
     (params (c (mut-ref Driver)) (acc (mut-ref Account)) (budget u64) (declared bool))
     (returns unit)
     (uses linux (write c acc))
-    (bounds (stack 3440) (steps 36028797018963968)))
+    (bounds (stack 3512) (steps 36028797018963968)))
 
   (fn finish-steps (c acc budget declared)
     (let d acc.fn-id)
@@ -1793,7 +1979,7 @@
     (params (c (ref Driver)) (acc (mut-ref Account)) (id u64) (repeat u64))
     (returns unit)
     (uses linux (read c) (write acc))
-    (bounds (stack 1832) (steps 140737488355328)))
+    (bounds (stack 2024) (steps 703687441776640)))
 
   (fn dynamic-wipe (c acc id repeat)
     (let length (observed-size c acc.fn-id (next-index id) true))
@@ -1806,7 +1992,7 @@
     (params (c (ref Driver)) (acc (mut-ref Account)) (id u64) (repeat u64))
     (returns unit)
     (uses linux (read c) (write acc))
-    (bounds (stack 1888) (steps 1500000000000000)))
+    (bounds (stack 2080) (steps 1500000000000000)))
 
   (fn charge-wipe (c acc id repeat)
     (when (>= (next-index id) (next c id)) (return unit))
@@ -1857,7 +2043,7 @@
     (params (c (mut-ref Driver)) (acc (mut-ref Account)) (id u64) (repeat u64))
     (returns unit)
     (uses linux (write c acc))
-    (bounds (stack 2320) (steps 2251799813685248)))
+    (bounds (stack 2544) (steps 2251799813685248)))
 
   (fn account-call (c acc id repeat)
     (when (kind-is c id Tok.Call) (charge-cost c acc 0 1 repeat))
@@ -2002,7 +2188,7 @@
       (repeat u64)
       (loop-body u64)) (returns u64)
     (uses linux (write c acc))
-    (bounds (stack 2120) (steps 4503599627370496)))
+    (bounds (stack 2312) (steps 4503599627370496)))
 
   (fn push-loop (c acc i repeat loop-body)
     (set! acc.trip 0)
@@ -2072,7 +2258,7 @@
 
   (contract account-fn (params (c (mut-ref Driver)) (d u64)) (returns bool)
     (uses linux (write c))
-    (bounds (stack 4240) (steps 72057594037927936)))
+    (bounds (stack 4312) (steps 72057594037927936)))
 
   (fn account-fn (c d)
     (let budget (slot c d Tok.Bounds))
@@ -2243,7 +2429,7 @@
 
   (contract check-limits (params (c (mut-ref Driver))) (returns unit)
     (uses linux (write c))
-    (bounds (stack 4344) (steps 288230376151711744))
+    (bounds (stack 4416) (steps 288230376151711744))
     (ensures
       (<= c.globals 4096)
       (forall d
