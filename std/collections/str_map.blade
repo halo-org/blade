@@ -1,7 +1,8 @@
 (module StrMap
   (pure)
   (export StrMap StrEntry StrLookup str-map-init str-map-get str-map-put str-map-add
-    str-map-count str-map-used str-map-entry-key str-map-entry-val str-map-entries)
+    str-map-count str-map-used str-map-entry-key str-map-entry-val str-map-entries
+    str-map-rehash-into)
   (import)
 
   (const KeyLimit u64 65536)
@@ -265,4 +266,92 @@
     (let hash (fnv1a key))
     (let i (probe m key hash))
     (let slot (slot-at m i))
-    (return (commit m key hash i slot delta true))))
+    (return (commit m key hash i slot delta true)))
+
+  (contract copy-keys (params (m (ref StrMap)) (keys (mut-slice u8))) (returns unit)
+    (uses (read m) (write keys))
+    (bounds (stack 40) (heap 0) (steps (+ 14 (* 24 (len keys))))))
+
+  (fn copy-keys (m keys)
+    (for i 0 (len keys)
+      (invariant (<= i (len keys)))
+      (when (== i m.used) (return unit))
+      (set! (at keys i) (at m.keys i)))
+
+    (return unit))
+
+  (contract vacant (params (m (ref StrMap)) (hash u64) (n u64)) (returns u64)
+    (uses (read m))
+    (bounds (stack 120) (heap 0) (steps (+ 17 (* 76 n)))))
+
+  (fn vacant (m hash n)
+    (let start (% hash n))
+    (for step 0 n
+      (invariant (<= step n))
+      (let pos (+ start step))
+      (let i (select (< pos n) pos (- pos n)))
+      (when (== (slot-at m i) 0) (return i)))
+
+    (return n))
+
+  (contract index-entries
+    (params (src (ref StrMap)) (entries (mut-slice StrEntry)) (keys (mut-slice u8)))
+    (returns unit)
+    (uses (read src) (write entries keys))
+    (bounds
+      (stack 248)
+      (heap 0)
+      (steps (+ 39 (* 117 (len entries)) (* 76 (len entries) (len entries))))))
+
+  (fn index-entries (src entries keys)
+    (let n (len entries))
+    (let (mut dst) (type StrMap (str-map-init entries keys)))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (== i src.count) (return unit))
+      (let hash (at src.entries i hash))
+      (let pos (vacant (ref dst) hash n))
+      (assert (< pos n))
+      (set! (at dst.entries i hash) hash)
+      (set! (at dst.entries i value) (at src.entries i value))
+      (set! (at dst.entries i offset) (at src.entries i offset))
+      (set! (at dst.entries i size) (at src.entries i size))
+      (set! (at dst.entries i position) pos)
+      (set! (at dst.entries pos bucket) (+ i 1))
+      (assert (< i (len dst.entries)))
+      (set! dst.count (+ i 1)))
+
+    (return unit))
+
+  (contract str-map-rehash-into
+    (params (m (mut-ref StrMap)) (entries (mut-slice StrEntry)) (keys (mut-slice u8)))
+    (returns bool)
+    (uses (write m entries keys))
+    (bounds
+      (stack 288)
+      (heap 0)
+      (steps
+        (+ 117
+          (* 117 (len entries))
+          (* 76 (len entries) (len entries))
+          (* 24 (len keys)))))
+    (requires (disjoint m entries keys))
+    (ensures
+      (implies (not result) (unchanged m))
+      (implies (not result) (unchanged entries))
+      (implies (not result) (unchanged keys))
+      (implies result (<= (len (old entries)) 65536))
+      (implies result (<= (len (old keys)) 1048576))))
+
+  (fn str-map-rehash-into (m entries keys)
+    (when (or (> (len entries) 65536) (> (len keys) 1048576)) (return false))
+    (when (or (< (len entries) m.count) (< (len keys) m.used)) (return false))
+    (copy-keys m keys)
+    (index-entries m entries keys)
+    (assert (<= m.count (len entries)))
+    (assert (<= (len entries) 65536))
+    (set! m.entries entries)
+    (assert (<= m.used (len keys)))
+    (assert (<= (len keys) 1048576))
+    (set! m.keys keys)
+    (return true)))
