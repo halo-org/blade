@@ -21,10 +21,12 @@
     (replays u64)
     (controls u64))
 
-  (fn prepare ((s (ref Launch)) (totals (ref Counts))) unit
-    (uses linux (write s totals))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract prepare (params (s (mut-ref Launch)) (totals (mut-ref Counts)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s totals))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn prepare (s totals)
     (fixtures s "test/runner/host.sources")
     (let entry (load linux-entry))
     (store s "@/impure"
@@ -36,7 +38,7 @@
         (Cursor (args files (sources "test/blade/stdlib" "std_host" ".blade")))))
     (while (> (len checked.data) 0)
       (decreases (len checked.data))
-      (canonical s (next-item (ref checked))))
+      (canonical s (next-item (mut-ref checked))))
 
     (let (mut users)
       (type Cursor
@@ -47,27 +49,35 @@
               (module-files "test/integration/cli")) portable))))
     (while (> (len users.data) 0)
       (decreases (len users.data))
-      (let file (next-item (ref users)))
+      (let file (next-item (mut-ref users)))
       (no-os file)
       (need (has (load file) "(uses Console") file)
       (set! totals.checks (+ totals.checks 1)))
 
     (return unit))
 
-  (fn compile
-    ((s (ref Launch)) (totals (ref Counts)) (cmd (slice u8)) (files (slice u8))) unit
-    (uses linux (write s totals) (read cmd files))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract compile
+    (params
+      (s (mut-ref Launch))
+      (totals (mut-ref Counts))
+      (cmd (slice u8))
+      (files (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s totals) (read cmd files))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn compile (s totals cmd files)
     (assemble s (args cmd files))
     (verify-both s "@/app" 0)
     (set! totals.checks (+ totals.checks 2))
     (return unit))
 
-  (fn providers ((s (ref Launch)) (totals (ref Counts)) (cmd (slice u8))) unit
-    (uses linux (write s totals) (read cmd))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract providers
+    (params (s (mut-ref Launch)) (totals (mut-ref Counts)) (cmd (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s totals) (read cmd))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn providers (s totals cmd)
     (let base (args cmd (args "examples/wc.blade" host)))
     (reject s (args base "test/blade/ct/ct_verify_entry.blade") 4 "unhandled effect")
     (reject s (args base "@/wrong") 4 "unknown operation")
@@ -76,7 +86,7 @@
     (execute s "@/app" 0)
     (set! totals.checks (+ totals.checks 1))
     (for i 0 2
-      (let kind (select (== i 0) "linux" "mem"))
+      (let kind (choose-text (== i 0) "linux" "mem"))
       (let files
         (formatted
           "std/system/host.blade std/system/host_data.blade std/system/host_$1.blade test/blade/stdlib/std_host.blade test/blade/stdlib/std_host_$1.blade"
@@ -86,7 +96,8 @@
         (body
           (let command "@/app test/blade/stdlib/std_host.blade ")
           (execute s command 0)
-          (require s (same s.errors (fetch s "@/log")) "host log")
+          (let matches (same s.errors (fetch s "@/log")))
+          (require s matches "host log")
           (closed-stderr s command))
         (body
           (execute s "@/app" 0))))
@@ -98,40 +109,61 @@
     (set! totals.replays (+ totals.replays 136))
     (return unit))
 
-  (fn check-peak
-    ((s (ref Launch))
+  (contract check-peak
+    (params
+      (s (mut-ref Launch))
       (file (slice u8))
       (fn-name (slice u8))
       (files (slice u8))
       (cost (slice u8))
-      (checked bool)) unit
-    (uses linux (write s) (read file fn-name files cost))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+      (checked bool)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read file fn-name files cost))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn check-peak (s file fn-name files cost checked)
     (let src (source file))
-    (let id (function-id src fn-name))
+    (let id (function-id (ref src) fn-name))
     (let inputs (changed files file "@/short.blade"))
+    (when
+      (and
+        (same file "test/integration/portable/utf8.blade")
+        (same fn-name "valid")
+        (same cost "steps"))
+      (execute s (args "build/blade_rel cost" files) 0)
+      (require s
+        (has s.output "(steps (bound 3735578) (charged 2981914) (inferred 2981914)")
+        "portable validator native charge")
+      (save
+        (path s "@/short.blade")
+        (edit-source (ref src) fn-name "(steps 3735578)" "(steps 2981913)"))
+      (let cc
+        (choose-text checked "build/blade_rel build --nonfunc"
+          "build/blade1 --internal-dev --nonfunc"))
+      (reject s (args cc inputs) 53 "steps budget: valid")
+      (return (require s (exact-line s.errors "steps budget: valid") fn-name)))
     (when (or (not checked) (same cost "steps"))
-      (return (price s src id inputs cost checked)))
+      (return (price s (ref src) id inputs cost checked)))
     (execute s (args "build/blade_rel cost" files) 0)
     (let command (args "build/blade_rel build --nonfunc" inputs))
-    (lower s src id "stack")
-    (compact-cut s (snapshot s.output) src id command)
+    (lower s (ref src) id "stack")
+    (compact-cut s (snapshot s.output) (ref src) id command)
     (return (reject s command 8 "declared stack bound exceeded")))
 
-  (fn limits
-    ((s (ref Launch))
+  (contract limits
+    (params
+      (s (mut-ref Launch))
       (name (slice u8))
       (app (slice u8))
       (files (slice u8))
-      (checked bool)) u64
-    (uses linux (write s) (read name app files))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+      (checked bool)) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read name app files))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn limits (s name app files checked)
     (let (mut count) (type u64 0))
     (let wc (same name "wc"))
     (when (or wc (same name "adler32"))
-      (let cost (select wc "steps" "stack"))
+      (let cost (choose-text wc "steps" "stack"))
       (check-peak s linux-entry "main" (args app (args host linux-entry)) cost checked)
       (check-peak s mem-entry "replay" files cost checked)
       (when (not wc) (return 2))
@@ -141,50 +173,53 @@
       (check-peak s stream "print-count" files "stack" checked)
       (set! count 2))
     (let (mut parts) (type Cursor (Cursor app)))
-    (let file (select (same name "utf8") portable (next-item (ref parts))))
+    (let file (choose-text (same name "utf8") portable (next-item (mut-ref parts))))
     (let src (source file))
     (let short (changed files file "@/short.blade"))
     (let (mut i) (type u64 1))
     (while (< i (len src.nodes))
       (decreases (- (len src.nodes) i))
       (when (== (at src.nodes i kind) Tok.Fn)
-        (price s src i short "steps" checked)
-        (check-peak s file (spelling src (+ i 1)) files "stack" checked)
+        (price s (ref src) i short "steps" checked)
+        (check-peak s file (spelling (ref src) (+ i 1)) files "stack" checked)
         (set! count (+ count 2)))
       (set! i (at src.nodes i end)))
 
     (need (> count 0) file)
     (return count))
 
-  (fn exercise
-    ((s (ref Launch))
-      (totals (ref Counts))
+  (contract exercise
+    (params
+      (s (mut-ref Launch))
+      (totals (mut-ref Counts))
       (command (slice u8))
       (checked bool)
-      (apps (slice u8))) unit
-    (uses linux (write s totals) (read command apps))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+      (apps (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s totals) (read command apps))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn exercise (s totals command checked apps)
     (let template (load "test/runner/host_replay.fixture"))
     (let (mut rows) (type Cursor (Cursor apps)))
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
-      (let (mut row) (type Cursor (Cursor (next-case (ref rows)))))
-      (let name (next-item (ref row)))
+      (let (mut row) (type Cursor (Cursor (next-case (mut-ref rows)))))
+      (let name (next-item (mut-ref row)))
       (let file
-        (select
+        (choose-text
           (same name "fizzbuzz") "test/runner/host_fizzbuzz.fixture"
           (join "@/" name)))
       (let calls (fetch s file))
       (store s "@/trial" (join template calls))
       (let files (args row.data replay))
       (execute s
-        (args (select checked "build/blade_rel audit" "build/blade1 audit") files) 0)
+        (args (choose-text checked "build/blade_rel audit" "build/blade1 audit") files)
+        0)
       (let (mut audit) (type Cursor (Cursor s.output)))
       (let (mut found) (type bool false))
       (while (> (len audit.data) 0)
         (decreases (len audit.data))
-        (let line (split (ref audit) 10))
+        (let line (split (mut-ref audit) 10))
         (when (== (find line "pure Replay ") 0)
           (let list (join line " "))
           (require s (has list " App.app ") line)
@@ -195,7 +230,8 @@
       (set! totals.checks (+ totals.checks 1))
       (compile s totals command files)
       (when checked
-        (require s (same (window (fetch s "@/app") 166 3) (hex-bytes "57c355")) name)
+        (let matches (same (window (fetch s "@/app") 166 3) (hex-bytes "57c355")))
+        (require s matches name)
         (build-image s (args "build/blade_rel --internal-release" files) "@/raw")
         (same-file s "@/app" "@/raw")
         (set! totals.checks (+ totals.checks 2)))
@@ -205,40 +241,44 @@
 
     (return unit))
 
-  (fn prefixes ((s (ref Launch)) (totals (ref Counts)) (cmd (slice u8))) unit
-    (uses linux (write s totals) (read cmd))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract prefixes
+    (params (s (mut-ref Launch)) (totals (mut-ref Counts)) (cmd (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s totals) (read cmd))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn prefixes (s totals cmd)
     (let template (load "test/runner/host_replay.fixture"))
     (let inputs (args "examples/wc.blade" replay))
     (let trial
       "(trial \"abc defgh123456789 x\\n\" (window \"1 3 21\\n\" 0 $1) $2 $3 $4 $5 $6)")
     (let before totals.replays)
     (for chunk 0 18
-      (let (mut source) (type (slice u8) template))
+      (let (mut source) (Cursor template))
       (let (mut masks) (Cursor "0 0 0 1 2 3 4"))
       (for i 0 7
         (let cap (select (< i 3) (+ i 5) (u64 8)))
-        (let faults (decimal (next-item (ref masks))))
+        (let faults (decimal (next-item (mut-ref masks))))
         (let read-ok (and (> chunk 0) (== (& faults 1) 0)))
         (let write-ok (and read-ok (== (& faults 2) 0)))
         (let limit (select (< chunk cap) chunk cap))
         (let size (select write-ok (select (< limit 7) limit (u64 7)) (u64 0)))
         (let code (u64 (!= size 7)))
-        (let expected (join (digits-of size) (join "|" (select read-ok "21" "0"))))
+        (let expected (join (digits-of size) (join "|" (choose-text read-ok "21" "0"))))
         (let io (join (digits-of chunk) (join "|" (digits-of faults))))
         (let result (join (digits-of cap) (join "|" (digits-of code))))
         (let params (join expected (join "|" (join io (join "|" result)))))
-        (set! source (args source (formatted trial params))))
+        (let next-source (args source.data (formatted trial params)))
+        (set-text (mut-ref source) next-source))
 
-      (let complete (args source "(return 0)))"))
+      (let complete (args source.data "(return 0)))"))
       (store s "@/trial" complete)
       (compile s totals cmd inputs)
       (execute s "@/app" 0)
       (set! totals.replays (+ totals.replays 7))
       (let wrong
-        (changed complete "chunk faults)))"
-          (select (== chunk 1) "8 faults)))" "1 faults)))")))
+        (changed complete "(set! m.chunk chunk)"
+          (choose-text (== chunk 1) "(set! m.chunk 8)" "(set! m.chunk 1)")))
       (store s "@/trial" wrong)
       (compile s totals cmd inputs)
       (execute s "@/app" 255)
@@ -246,10 +286,13 @@
 
     (need (== (- totals.replays before) 126) "WC prefix matrix"))
 
-  (fn hex-prefixes ((s (ref Launch)) (totals (ref Counts)) (cmd (slice u8))) unit
-    (uses linux (write s totals) (read cmd))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract hex-prefixes
+    (params (s (mut-ref Launch)) (totals (mut-ref Counts)) (cmd (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s totals) (read cmd))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn hex-prefixes (s totals cmd)
     (let template (load "test/runner/host_replay.fixture"))
     (let inputs (args "test/integration/cli/hexdump.blade" (args stream replay)))
     (let trial
@@ -257,13 +300,14 @@
     (let before totals.replays)
     (for chunk 1 17
       (for group 0 2
-        (let (mut source) (type (slice u8) template))
+        (let (mut source) (Cursor template))
         (let (mut caps)
-          (Cursor (select (== group 0) "45 46 47 48 49 50 51" "1 2 3 0 52 52 52")))
-        (let (mut masks) (Cursor (select (== group 0) "0 0 0 0 0 0 0" "0 0 0 0 1 2 4")))
+          (Cursor (choose-text (== group 0) "45 46 47 48 49 50 51" "1 2 3 0 52 52 52")))
+        (let (mut masks)
+          (Cursor (choose-text (== group 0) "0 0 0 0 0 0 0" "0 0 0 0 1 2 4")))
         (for i 0 7
-          (let cap (decimal (next-item (ref caps))))
-          (let faults (decimal (next-item (ref masks))))
+          (let cap (decimal (next-item (mut-ref caps))))
+          (let faults (decimal (next-item (mut-ref masks))))
           (let writable (select (== (& faults 3) 0) cap (u64 0)))
           (let size (select (< writable 51) writable (u64 51)))
           (let first-short (+ 1 (/ (+ size 1) 3)))
@@ -273,12 +317,12 @@
           (let expected (join (digits-of size) (join "|" (digits-of read))))
           (let io (join (digits-of chunk) (join "|" (digits-of faults))))
           (let result (join (digits-of cap) (join "|" (digits-of (u64 (!= size 51))))))
-          (set! source
-            (args source
-              (formatted trial
-                (join expected (join "|" (join io (join "|" result))))))))
+          (let next-source
+            (args source.data
+              (formatted trial (join expected (join "|" (join io (join "|" result)))))))
+          (set-text (mut-ref source) next-source))
 
-        (let complete (args source "(return 0)))"))
+        (let complete (args source.data "(return 0)))"))
         (store s "@/trial" complete)
         (compile s totals cmd inputs)
         (execute s "@/app" 0)
@@ -291,25 +335,29 @@
 
     (need (== (- totals.replays before) 224) "hex output prefix coverage"))
 
-  (fn numbered-input ((cap u64) (chunk u64) (faults u64)) u64
+  (contract numbered-input (params (cap u64) (chunk u64) (faults u64)) (returns u64)
     (uses linux)
-    (bounds (stack 8192) (steps 1152921504606846976))
+    (bounds (stack 8192) (steps 1152921504606846976)))
 
+  (fn numbered-input (cap chunk faults)
     (when (!= (& faults 1) 0) (return 0))
     (let limit (select (== (& faults 2) 0) cap (u64 0)))
     (let width (select (< chunk 16) chunk (u64 16)))
     (let (mut ends) (Cursor "3 4 5 8 11 12 15 16 19 22 23 26 27 30 31 34 35 36 40"))
     (for i 0 19
-      (when (> (decimal (next-item (ref ends))) limit)
+      (when (> (decimal (next-item (mut-ref ends))) limit)
         (let block (* width (+ 1 (/ i width))))
         (return (select (< block 19) block (u64 19)))))
 
     (return 19))
 
-  (fn numbered-lines ((s (ref Launch)) (totals (ref Counts)) (cmd (slice u8))) unit
-    (uses linux (write s totals) (read cmd))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract numbered-lines
+    (params (s (mut-ref Launch)) (totals (mut-ref Counts)) (cmd (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s totals) (read cmd))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn numbered-lines (s totals cmd)
     (let inputs
       (args "test/integration/cli/nl.blade std/encoding/io.blade" (args stream replay)))
     (let wanted
@@ -325,36 +373,37 @@
       (let (mut rows)
         (Cursor "0 1 2 3 4 5 8|34 35 36 37 38 39 40|19 22 23 26 41 41 41"))
       (for group 0 3
-        (let (mut caps) (Cursor (split (ref rows) 124)))
-        (let (mut masks) (Cursor (select (== group 2) "0 0 0 0 1 2 4" "0 0 0 0 0 0 0")))
-        (let (mut src) (type (slice u8) template))
+        (let (mut caps) (Cursor (split (mut-ref rows) 124)))
+        (let (mut masks)
+          (Cursor (choose-text (== group 2) "0 0 0 0 1 2 4" "0 0 0 0 0 0 0")))
+        (let (mut src) (Cursor template))
         (for i 0 7
-          (let cap (decimal (next-item (ref caps))))
-          (let faults (decimal (next-item (ref masks))))
+          (let cap (decimal (next-item (mut-ref caps))))
+          (let faults (decimal (next-item (mut-ref masks))))
           (let width (select (< cap 40) cap (u64 40)))
           (let size (select (== (& faults 3) 0) width (u64 0)))
           (let read (numbered-input cap chunk faults))
           (let expected (join (digits-of size) (join "|" (digits-of read))))
           (let io (join (digits-of chunk) (join "|" (digits-of faults))))
           (let result (join (digits-of cap) (join "|" (digits-of (u64 (!= size 40))))))
-          (set! src
-            (args src
-              (formatted trial
-                (join expected (join "|" (join io (join "|" result))))))))
+          (let next-src
+            (args src.data
+              (formatted trial (join expected (join "|" (join io (join "|" result)))))))
+          (set-text (mut-ref src) next-src))
 
-        (let complete (args src "(return 0)))"))
+        (let complete (args src.data "(return 0)))"))
         (store s "@/trial" complete)
         (compile s totals cmd inputs)
         (execute s "@/app" 0)
         (set! totals.replays (+ totals.replays 7))
         (let wrong
-          (select
+          (choose-text
             (== group 0)
             (changed complete "(u8 9)" "(u8 32)")
-            (select
+            (choose-text
               (== group 1)
               (changed complete "10 z" "11 z")
-              (changed complete "chunk faults)))" "chunk 0)))"))))
+              (changed complete "(set! m.faults faults)" "(set! m.faults 0)"))))
         (store s "@/trial" wrong)
         (compile s totals cmd inputs)
         (execute s "@/app" 255)
@@ -368,15 +417,17 @@
     (slice u8)
     "test/integration/portable/utf8.blade test/integration/portable/host.blade")
 
-  (fn boundary ((pos u64)) bool
-    (bounds (stack 64) (steps 128))
+  (contract boundary (params (pos u64)) (returns bool) (bounds (stack 64) (steps 128)))
 
-    (return (!= (& 0xf19b (<< 1 (% pos 16))) 0)))
+  (fn boundary (pos) (return (!= (& 0xf19b (<< 1 (% pos 16))) 0)))
 
-  (fn fragmented ((s (ref Launch)) (totals (ref Counts)) (cmd (slice u8))) unit
-    (uses linux (write s totals) (read cmd))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract fragmented
+    (params (s (mut-ref Launch)) (totals (mut-ref Counts)) (cmd (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s totals) (read cmd))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn fragmented (s totals cmd)
     (let files (args utf-app replay))
     (let data
       "(let (mut input) (type (array u8 32))) (for i 0 32 (let word (select (< (% i 16) 8) (u64 0x43ac82e242a2c261) (u64 0x65007f44a9929ff0))) (let shift (* 8 (% i 8))) (when (< shift 64) (set! (at input i) (u8 (>> word shift)))))")
@@ -411,11 +462,16 @@
 
     (need (== (- totals.replays before) 126) "UTF-8 read boundaries"))
 
-  (fn linux-blocks
-    ((s (ref Launch)) (totals (ref Counts)) (cmd (slice u8)) (checked bool)) unit
-    (uses linux (write s totals) (read cmd))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract linux-blocks
+    (params
+      (s (mut-ref Launch))
+      (totals (mut-ref Counts))
+      (cmd (slice u8))
+      (checked bool)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s totals) (read cmd))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn linux-blocks (s totals cmd checked)
     (let files (args utf-app (args host linux-entry)))
     (compile s totals cmd files)
     (let padding (repeat-text "a" 32768))
@@ -439,31 +495,37 @@
 
     (let filter "test/integration/portable/utf8.blade")
     (for i 0 2
-      (let inputs (select (== i 0) files (args utf-app replay)))
+      (let inputs (choose-text (== i 0) files (args utf-app replay)))
       (check-peak s filter "valid" inputs "steps" checked)
       (check-peak s filter "run" inputs "steps" checked)
       (check-peak s
-        (select (== i 0) linux-entry mem-entry)
-        (select (== i 0) "main" "replay") inputs "stack" checked)
+        (choose-text (== i 0) linux-entry mem-entry)
+        (choose-text (== i 0) "main" "replay") inputs "stack" checked)
       (set! totals.controls (+ totals.controls 3)))
 
     (return unit))
 
-  (fn storage-control
-    ((s (ref Launch))
-      (totals (ref Counts))
+  (contract storage-control
+    (params
+      (s (mut-ref Launch))
+      (totals (mut-ref Counts))
       (name (slice u8))
       (scope (slice u8))
       (before (slice u8))
       (after (slice u8))
-      (clause (slice u8))) unit
-    (uses linux (write s totals) (read name scope before after clause))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+      (clause (slice u8))) (returns unit)
+    (uses
+      (trust Process.scoped-address) linux
+      (write s totals)
+      (read name scope before after clause))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn storage-control (s totals name scope before after clause)
     (let file (formatted "std/system/$1.blade" name))
     (let test (formatted "test/blade/stdlib/std_$1.blade" name))
     (let inputs (changed (lookup "test/runner/project.groups" test) file "@/bad.blade"))
-    (store s "@/bad.blade" (edit-source (source file) scope before after))
+    (let loaded1 (source file))
+    (store s "@/bad.blade" (edit-source (ref loaded1) scope before after))
     (if (== (find clause "(") 0)
       (body
         (execute s (args "build/blade_rel audit --status" inputs) 0)
@@ -474,14 +536,16 @@
     (set! totals.controls (+ totals.controls 1))
     (return unit))
 
-  (fn storage ((s (ref Launch)) (totals (ref Counts))) unit
-    (uses linux (write s totals))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract storage (params (s (mut-ref Launch)) (totals (mut-ref Counts)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s totals))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn storage (s totals)
     (let (mut cases) (Cursor "env fs fs_env linux_files"))
     (while (> (len cases.data) 0)
       (decreases (len cases.data))
-      (let name (next-item (ref cases)))
+      (let name (next-item (mut-ref cases)))
       (let test (formatted "test/blade/stdlib/std_$1.blade" name))
       (let inputs (lookup "test/runner/project.groups" test))
       (need (has inputs test) test)
@@ -492,7 +556,7 @@
           (has s.output " unproved_bounds=0\n")) test)
       (set! totals.checks (+ totals.checks 1))
       (for i 0 2
-        (let mode (select (== i 0) "dev" "build"))
+        (let mode (choose-text (== i 0) "dev" "build"))
         (compile s totals (args (compile-mode mode) "--nonfunc") inputs)
         (execute s "@/app" 0)
         (set! totals.replays (+ totals.replays 1))
@@ -501,10 +565,9 @@
           (set! totals.replays (+ totals.replays 1)))))
 
     (let frame "(implies (not result) (unchanged m))")
-    (storage-control s totals "fs" "install" "(> (len path) 256))\n      (return false)"
-      "(> (len path) 256)) (set! m.opened 0) (return false)" frame)
-    (storage-control s totals "fs" "mem-fs-close" "(when (>= fd 16) (return false))"
-      "(when (>= fd 16) (set! m.opened 0) (return false))" frame)
+    (storage-control s totals "fs" "install" "(return true)" "(return false)" frame)
+    (storage-control s totals "fs" "mem-fs-close" "(return true)" "(return false)"
+      frame)
     (storage-control s totals "fs" "mem-fs-cursor" "(return (at m.handles fd position))"
       "(return (at m.handles fd file))"
       "error[E006]: unproved exported 'ensures' clause")
@@ -520,34 +583,37 @@
       "Unproved VC: ensures mem-console-init: ==")
     (return unit))
 
-  (fn run-host ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract run-host (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn run-host (s)
     (let (mut totals) (type Counts))
-    (prepare s (ref totals))
+    (prepare s (mut-ref totals))
     (let portable-apps
       "adler32 test/integration/portable/adler32.blade $1\nutf8 test/integration/portable/utf8.blade $1\n")
     (let apps
       (join (load "test/runner/examples.cases") (formatted portable-apps portable)))
     (for i 0 2
       (let checked (== i 1))
-      (let command (args (compile-mode (select checked "build" "dev")) "--nonfunc"))
-      (providers s (ref totals) command)
-      (exercise s (ref totals) command checked apps)
-      (prefixes s (ref totals) command)
-      (hex-prefixes s (ref totals) command))
+      (let command
+        (args (compile-mode (choose-text checked "build" "dev")) "--nonfunc"))
+      (providers s (mut-ref totals) command)
+      (exercise s (mut-ref totals) command checked apps)
+      (prefixes s (mut-ref totals) command)
+      (hex-prefixes s (mut-ref totals) command))
 
     (need
       (and (>= totals.checks 489) (>= totals.replays 1044) (>= totals.controls 184))
       "host coverage")
     (for i 0 2
-      (let command (args (compile-mode (select (== i 0) "dev" "build")) "--nonfunc"))
-      (numbered-lines s (ref totals) command)
-      (fragmented s (ref totals) command)
-      (linux-blocks s (ref totals) command (== i 1)))
+      (let command
+        (args (compile-mode (choose-text (== i 0) "dev" "build")) "--nonfunc"))
+      (numbered-lines s (mut-ref totals) command)
+      (fragmented s (mut-ref totals) command)
+      (linux-blocks s (mut-ref totals) command (== i 1)))
 
-    (storage s (ref totals))
+    (storage s (mut-ref totals))
     (report-counts "host_checks" totals.checks false)
     (report-counts "host_replays" totals.replays false)
     (return (report-counts "host_controls" totals.controls true))))

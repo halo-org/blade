@@ -4,77 +4,87 @@
 
   (axiom symlink (nr 88) (args target name))
 
-  (fn image-pair ((session (ref Launch)) (status u64) (command (slice u8))) unit
-    (uses linux (write session) (read command))
-    (bounds (stack 65536) (heap 1048576) (steps 36028797018963968))
+  (contract image-pair
+    (params (session (mut-ref Launch)) (status u64) (command (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write session) (read command))
+    (bounds (stack 65536) (heap 1048576) (steps 36028797018963968)))
 
+  (fn image-pair (session status command)
     (let image (path session "@/out.elf"))
     (for tier 0 2
       (remove image)
-      (let compiler (select (== tier 0) dev release))
+      (let compiler (choose-text (== tier 0) dev release))
       (execute session (args compiler (args command "-o @/out.elf")) 0)
       (fresh session image)
       (execute session image status))
 
     (return unit))
 
-  (fn consume ((c (ref Cursor)) (text (slice u8))) unit
+  (contract consume (params (c (mut-ref Cursor)) (text (slice u8))) (returns unit)
     (uses linux (write c) (read text))
-    (bounds (stack 4096) (steps 1099511627776))
+    (bounds (stack 4096) (steps 1099511627776)))
 
+  (fn consume (c text)
     (let n (len text))
     (need (and (<= n (len c.data)) (same (window c.data 0 n) text)) text)
     (set! c.data (rest c.data n))
     (return unit))
 
-  (fn position ((c (ref Cursor)) (n u64)) unit
+  (contract position (params (c (mut-ref Cursor)) (n u64)) (returns unit)
     (uses linux (write c))
-    (bounds (stack 8192) (steps 4398046511104))
+    (bounds (stack 8192) (steps 4398046511104)))
 
+  (fn position (c n)
     (let (mut digits) (type (array u8 20)))
     (consume c " ")
-    (return (consume c (window digits 0 (u64-to-dec digits n)))))
+    (let width (u64-to-dec digits n))
+    (return (consume c (window digits 0 width))))
 
-  (fn quoted-bytes ((c (ref Cursor)) (start u64) (size u64)) unit
+  (contract quoted-bytes (params (c (mut-ref Cursor)) (start u64) (size u64))
+    (returns unit)
     (uses linux (write c))
-    (bounds (stack 8192) (steps 1125899906842624))
+    (bounds (stack 8192) (steps 1125899906842624)))
 
+  (fn quoted-bytes (c start size)
     (consume c "\"")
     (let hex "0123456789abcdef")
     (for i start (+ start size)
-      (let data c.data)
-      (need (> (len data) 0) "unfinished string")
+      (need (> (len c.data) 0) "unfinished string")
       (if (and (>= i 32) (< i 127) (!= i 34) (!= i 37) (!= i 92))
         (body
-          (need (== (at data 0) i) "printable byte escaped or changed")
-          (set! c.data (rest data 1)))
+          (need (== (at c.data 0) i) "printable byte escaped or changed")
+          (set! c.data (rest c.data 1)))
         (body
           (need
             (and
-              (>= (len data) 3)
-              (== (at data 0) 37)
-              (== (at data 1) (at hex (/ i 16)))
-              (== (at data 2) (at hex (% i 16)))) "expected lowercase %hh")
-          (set! c.data (rest data 3)))))
+              (>= (len c.data) 3)
+              (== (at c.data 0) 37)
+              (== (at c.data 1) (at hex (/ i 16)))
+              (== (at c.data 2) (at hex (% i 16)))) "expected lowercase %hh")
+          (set! c.data (rest c.data 3)))))
 
     (return (consume c "\"")))
 
-  (fn record-span ((c (ref Cursor)) (byte u64) (size u64) (start u64) (end u64)) unit
+  (contract record-span
+    (params (c (mut-ref Cursor)) (byte u64) (size u64) (start u64) (end u64))
+    (returns unit)
     (uses linux (write c))
-    (bounds (stack 16384) (steps 2251799813685248))
+    (bounds (stack 16384) (steps 2251799813685248)))
 
+  (fn record-span (c byte size start end)
     (consume c " (span ")
     (quoted-bytes c byte size)
     (position c start)
     (position c end)
     (return (consume c ")")))
 
-  (fn check-records ((data (slice u8))) unit
+  (contract check-records (params (data (slice u8))) (returns unit)
     (uses linux (read data))
-    (bounds (stack 32768) (steps 9223372036854775808))
+    (bounds (stack 32768) (steps 9223372036854775808)))
 
+  (fn check-records (data)
     (let (mut input) (Cursor data))
-    (let c (ref input))
+    (let c (mut-ref input))
     (for i 0 256
       (consume c "(diagnostic (code E")
       (let code (split c 41))
@@ -97,16 +107,17 @@
     (consume c "))\n")
     (return (need (== (len c.data) 0) "invalid calls emitted diagnostics")))
 
-  (fn record-pair ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 65536) (heap 8388608) (steps 18446744073709551615))
+  (contract record-pair (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 65536) (heap 8388608) (steps 18446744073709551615)))
 
+  (fn record-pair (s)
     (let sources
       "compiler/syntax/lex.blade compiler/syntax/parse.blade compiler/analysis/check.blade compiler/diagnostics/diag.blade test/blade/compiler/diagnostic_bytes.blade -o @/messages")
-    (let (mut first) (type (slice u8) ""))
+    (let (mut first) (Cursor ""))
     (for tier 0 2
       (let cc
-        (select
+        (choose-text
           (== tier 0) "build/blade1 --internal-dev"
           "build/blade_rel --internal-release"))
       (execute s (args cc sources) 0)
@@ -115,30 +126,32 @@
       (if (== tier 0)
         (body
           (check-records s.errors)
-          (set! first (join s.errors "")))
+          (set-text (mut-ref first) (join s.errors "")))
         (body
-          (require s (same first s.errors) "record tiers differ")))
+          (require s (same first.data s.errors) "record tiers differ")))
       (remove (path s "@/messages")))
 
     (return unit))
 
-  (fn reject-pair
-    ((s (ref Launch))
+  (contract reject-pair
+    (params
+      (s (mut-ref Launch))
       (command (slice u8))
       (input (slice u8))
       (status u64)
-      (label (slice u8))) unit
-    (uses linux (write s) (read command input label))
-    (bounds (stack 57344) (heap 1048576) (steps 288230376151711744))
+      (label (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read command input label))
+    (bounds (stack 57344) (heap 1048576) (steps 288230376151711744)))
 
+  (fn reject-pair (s command input status label)
     (need (!= status 0) label)
     (let image (path s "@/out.elf"))
     (let cert (path s "@/out.cert"))
     (remove image)
     (remove cert)
-    (let (mut first) (type (slice u8) ""))
+    (let (mut first) (Cursor ""))
     (for tier 0 2
-      (let cc (select (== tier 0) dev release))
+      (let cc (choose-text (== tier 0) dev release))
       (if (== (len input) 0)
         (body
           (execute s (args cc command) status))
@@ -149,16 +162,18 @@
       (no-output s cert)
       (if (== tier 0)
         (body
-          (set! first (join s.errors "")))
+          (set-text (mut-ref first) (join s.errors "")))
         (body
-          (require s (same first s.errors) label))))
+          (require s (same first.data s.errors) label))))
 
     (return unit))
 
-  (fn syntax-error ((s (ref Launch)) (text (slice u8)) (message (slice u8))) unit
-    (uses linux (write s) (read text message))
-    (bounds (stack 73728) (heap 8388608) (steps 576460752303423488))
+  (contract syntax-error
+    (params (s (mut-ref Launch)) (text (slice u8)) (message (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read text message))
+    (bounds (stack 73728) (heap 8388608) (steps 576460752303423488)))
 
+  (fn syntax-error (s text message)
     (save (path s "@/input") text)
     (reject-pair s "build @/input -o @/out.elf" "" 3 message)
     (require s
@@ -170,67 +185,74 @@
 
     (return unit))
 
-  (fn opener
-    ((s (ref Launch))
+  (contract opener
+    (params
+      (s (mut-ref Launch))
       (text (slice u8))
       (primary (slice u8))
       (secondary (slice u8))
       (marks (slice u8))
-      (eof bool)) unit
-    (uses linux (write s) (read text primary secondary marks))
-    (bounds (stack 98304) (heap 16777216) (steps 1152921504606846976))
+      (eof bool)) (returns unit)
+    (uses
+      (trust Process.scoped-address) linux
+      (write s)
+      (read text primary secondary marks))
+    (bounds (stack 98304) (heap 16777216) (steps 1152921504606846976)))
 
+  (fn opener (s text primary secondary marks eof)
     (let reason
-      (select eof "unexpected end of file" "syntax error: unexpected 'import'"))
+      (choose-text eof "unexpected end of file" "syntax error: unexpected 'import'"))
     (syntax-error s (join "(module D (export) (import)\n(fn f\n" text) reason)
-    (let label (select eof "unclosed form started here" "while parsing this form"))
+    (let label (choose-text eof "unclosed form started here" "while parsing this form"))
     (require s (exact-line s.errors (path s (join "  --> @/input:3:" primary))) text)
     (require s (exact-line s.errors (path s (join "  ::: @/input:3:" secondary))) text)
     (require s (exact-line s.errors (args (join "   |" marks) label)) text))
 
-  (fn binary-inputs ((s (ref Launch))) u64
-    (uses linux (write s))
-    (bounds (stack 81920) (heap 67108864) (steps 18446744073709551615))
+  (contract binary-inputs (params (s (mut-ref Launch))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 81920) (heap 67108864) (steps 18446744073709551615)))
 
+  (fn binary-inputs (s)
     (let (mut buf) (type (array u8 128)))
     (let (mut pairs) (u64 0))
     (for kind 0 2
       (let at-name (== kind 0))
       (let pos
         (append buf 0
-          (select at-name "(module Fi"
+          (choose-text at-name "(module Fi"
             "(module File (export) (import) (const X (slice u8) \"a")))
       (let end
         (append buf
           (+ pos 1)
-          (select at-name "le (export) (import) (type X u8))" "z\"))")))
+          (choose-text at-name "le (export) (import) (type X u8))" "z\"))")))
       (for byte 0 256
         (when (or (< byte 32) (>= byte 127))
           (set! (at buf pos) (u8 byte))
           (let space (or (== byte 9) (== byte 10) (== byte 13)))
           (let newline (or (== byte 10) (== byte 13)))
           (let message
-            (select
+            (choose-text
               (and at-name space) "syntax error: unexpected 'le'"
-              (select
+              (choose-text
                 (and (not at-name) newline) "raw newline inside string literal"
                 "unexpected non-ASCII or control byte")))
           (syntax-error s (window buf 0 end) message)
           (let location
-            (select
+            (choose-text
               (not at-name) "input:1:54"
-              (select
+              (choose-text
                 (== byte 10) "input:2:1"
-                (select space "input:1:12" "input:1:11"))))
+                (choose-text space "input:1:12" "input:1:11"))))
           (require s (has s.errors location) "wrong invalid byte column")
           (set! pairs (+ pairs 1)))))
 
     (return pairs))
 
-  (fn truncated ((s (ref Launch))) u64
-    (uses linux (write s))
-    (bounds (stack 81920) (heap 33554432) (steps 18446744073709551615))
+  (contract truncated (params (s (mut-ref Launch))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 81920) (heap 33554432) (steps 18446744073709551615)))
 
+  (fn truncated (s)
     (let complete "(module File (export) (import) (const X (slice u8) \"a\\\"b\"))")
     (save (path s "@/input") complete)
     (execute s (args dev "check @/input") 0)
@@ -241,7 +263,7 @@
     (let buf (mmap 16384))
     (let (mut pos)
       (append buf 0
-        "(module App (export main) (import) (fn main () u64 (bounds (stack 32) (steps 128)) (return "))
+        "(module App (export main) (import) (contract main (params) (returns u64) (uses) (bounds (stack 32) (steps 128))) (fn main () (return "))
     (for i 0 1024
       (set! pos (append buf pos "(+ 1 ")))
 
@@ -256,27 +278,31 @@
       "unterminated string literal")
     (return (+ (len complete) 3)))
 
-  (fn invalid-command ((s (ref Launch)) (input (slice u8))) unit
-    (uses linux (write s) (read input))
-    (bounds (stack 73728) (heap 8388608) (steps 576460752303423488))
+  (contract invalid-command (params (s (mut-ref Launch)) (input (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read input))
+    (bounds (stack 73728) (heap 8388608) (steps 576460752303423488)))
 
+  (fn invalid-command (s input)
     (reject-pair s "session @/app -o @/out.elf" input 1 "invalid session frame")
     (return
       (require s
         (has s.errors "expected (build) or (quit) followed by a newline")
         "session frame diagnostic")))
 
-  (fn transcripts ((s (ref Launch))) u64
-    (uses linux (write s))
-    (bounds (stack 81920) (heap 33554432) (steps 18446744073709551615))
+  (contract transcripts (params (s (mut-ref Launch))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 81920) (heap 33554432) (steps 18446744073709551615)))
 
+  (fn transcripts (s)
     (let line "(build)\n")
     (for n 1 (len line)
       (invalid-command s (window line 0 n)))
 
     (let (mut frame) (type (array u8 16)))
     (for n 0 (len line)
-      (let _ (append frame (append frame 0 line) line))
+      (let offset-before (append frame 0 line))
+      (let _ (append frame offset-before line))
       (set! (at frame n) 0)
       (invalid-command s frame)
       (set! (at frame n) 255)
@@ -289,17 +315,18 @@
     (invalid-command s "(check)\n(quit)\n")
     (return (+ (* 3 (len line)) 1)))
 
-  (fn unchanged-files ((dir (slice u8)) (empty bool)) unit
+  (contract unchanged-files (params (dir (slice u8)) (empty bool)) (returns unit)
     (uses linux (read dir))
-    (bounds (stack 16384) (heap 2097152) (steps 288230376151711744))
+    (bounds (stack 16384) (heap 2097152) (steps 288230376151711744)))
 
-    (let (mut data) (directory-data dir))
-    (while (> (len data) 0)
-      (decreases (len data))
-      (let width (+ (u64 (at data 16)) (<< (u64 (at data 17)) 8)))
-      (need (and (> width 19) (<= width (len data))) dir)
-      (let (mut file) (Cursor (window data 19 (- width 19))))
-      (let leaf (split (ref file) 0))
+  (fn unchanged-files (dir empty)
+    (let (mut data) (Cursor (directory-data dir)))
+    (while (> (len data.data) 0)
+      (decreases (len data.data))
+      (let width (+ (u64 (at data.data 16)) (<< (u64 (at data.data 17)) 8)))
+      (need (and (> width 19) (<= width (len data.data))) dir)
+      (let (mut file) (Cursor (window data.data 19 (- width 19))))
+      (let leaf (split (mut-ref file) 0))
       (need
         (or
           (same leaf ".")
@@ -311,7 +338,7 @@
               (same leaf "app")
               (same leaf "cycle")
               (same leaf "protected")))) leaf)
-      (set! data (rest data width)))
+      (skip-text (mut-ref data) width))
 
     (return unit))
 
@@ -325,10 +352,11 @@
 
   (const OwnerDirectory u64 448)
 
-  (fn protected-cache ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 81920) (heap 8388608) (steps 576460752303423488))
+  (contract protected-cache (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 81920) (heap 8388608) (steps 576460752303423488)))
 
+  (fn protected-cache (s)
     (let dir (path s "@/protected"))
     (directory dir)
     (permissions dir OwnerReadSearch)
@@ -347,11 +375,13 @@
     (permissions dir OwnerDirectory)
     (return (unchanged-files dir true)))
 
-  (fn diagnostic-pair ((session (ref Launch)) (c (ref Cursor)) (expected (slice u8)))
-    u64
-    (uses linux (write session c) (read expected))
-    (bounds (stack 65536) (heap 2097152) (steps 36028797018963968))
+  (contract diagnostic-pair
+    (params (session (mut-ref Launch)) (c (mut-ref Cursor)) (expected (slice u8)))
+    (returns u64)
+    (uses (trust Process.scoped-address) linux (write session c) (read expected))
+    (bounds (stack 65536) (heap 2097152) (steps 36028797018963968)))
 
+  (fn diagnostic-pair (session c expected)
     (let label (next-item c))
     (let status (decimal (next-item c)))
     (reject-pair session c.data "" status label)
@@ -359,43 +389,54 @@
     (let (mut terms) (type Cursor (Cursor expected)))
     (while (> (len terms.data) 0)
       (decreases (len terms.data))
-      (let fragment (path session (split (ref terms) 59)))
+      (let fragment (path session (split (mut-ref terms) 59)))
       (require session (has session.errors fragment) fragment)
       (set! checks (+ checks 1)))
 
     (require session (> checks 0) label)
     (return checks))
 
-  (fn call-chain ((session (ref Launch))) unit
+  (contract call-chain (params (session (ref Launch))) (returns unit)
     (uses linux (read session))
-    (bounds (stack 8192) (heap 262144) (steps 1099511627776))
+    (bounds (stack 8192) (heap 262144) (steps 1099511627776)))
 
-    (let buf (mmap 131072))
+  (fn call-chain (session)
+    (let buf (mmap 196608))
     (let (mut pos) (type u64 (append buf 0 "(module Chain (export main) (import)\n")))
     (let (mut digits) (type (array u8 20)))
     (for i 1 1025
-      (let name (select (== i 1) "main" "wrap"))
-      (set! pos (append buf pos "(fn "))
+      (let name (choose-text (== i 1) "main" "wrap"))
+      (set! pos (append buf pos "(contract "))
       (set! pos (append buf pos name))
       (when (!= i 1)
-        (set! pos (append buf pos (window digits 0 (u64-to-dec digits (- i 1))))))
+        (let previous (u64-to-dec digits (- i 1)))
+        (set! pos (append buf pos (window digits 0 previous))))
+      (set! pos (append buf pos " (params) (returns u64) (uses) (bounds "))
       (if (== i 1024)
         (body
-          (set! pos
-            (append buf pos " () u64 (bounds (stack 16) (steps 8)) (return 7)))\n")))
+          (set! pos (append buf pos "(stack 16) (steps 8))) (fn ")))
         (body
-          (set! pos
-            (append buf pos
-              " () u64 (bounds (stack 16376) (steps 65536)) (return (wrap"))
-          (set! pos (append buf pos (window digits 0 (u64-to-dec digits i))))
+          (set! pos (append buf pos "(stack 16376) (steps 65536))) (fn "))))
+      (set! pos (append buf pos name))
+      (when (!= i 1)
+        (let previous (u64-to-dec digits (- i 1)))
+        (set! pos (append buf pos (window digits 0 previous))))
+      (if (== i 1024)
+        (body
+          (set! pos (append buf pos " () (return 7)))\n")))
+        (body
+          (set! pos (append buf pos " () (return (wrap"))
+          (let width (u64-to-dec digits i))
+          (set! pos (append buf pos (window digits 0 width)))
           (set! pos (append buf pos ")))\n")))))
 
     (return (save (path session "@/chain.blade") (window buf 0 pos))))
 
-  (fn prepare ((session (ref Launch)) (op (slice u8))) unit
+  (contract prepare (params (session (ref Launch)) (op (slice u8))) (returns unit)
     (uses linux (syscall symlink) (read session op))
-    (bounds (stack 65536) (heap 4194304) (steps 36028797018963968))
+    (bounds (stack 65536) (heap 4194304) (steps 36028797018963968)))
 
+  (fn prepare (session op)
     (when (same op "broken-link")
       (let (mut target) (type (array u8 128)))
       (let (mut name) (type (array u8 4096)))
@@ -404,7 +445,7 @@
       (return (need (== (syscall2 88 (ptr target) (ptr name)) 0) op)))
     (when (same op "directory")
       (let (mut sub) (type Launch))
-      (return (start (ref sub) (path session "@/dir"))))
+      (return (start (mut-ref sub) (path session "@/dir"))))
     (when (same op "clipped-input")
       (let (mut buf) (type (array u8 125)))
       (set! (at buf 0) 9)
@@ -426,22 +467,25 @@
     (when (same op "call-chain") (return (call-chain session)))
     (return (need false op)))
 
-  (fn suggestion
-    ((s (ref Launch))
+  (contract suggestion
+    (params
+      (s (mut-ref Launch))
       (imports (slice u8))
       (name (slice u8))
       (target (slice u8))
-      (reverse bool)) u64
-    (uses linux (write s) (read imports name target))
-    (bounds (stack 81920) (heap 16777216) (steps 18446744073709551615))
+      (reverse bool)) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read imports name target))
+    (bounds (stack 81920) (heap 16777216) (steps 18446744073709551615)))
 
+  (fn suggestion (s imports name target reverse)
     (let line (join "    (return (" (join name " 41))))")))
     (let header
       (join "(module Checkout (export main) (import "
-        (join imports ")\n  (fn main () u64\n")))
-    (let extra (select reverse "    \n" ""))
+        (join imports
+          ")\n  (contract main (params) (returns u64) (uses)) (fn main ()\n")))
+    (let extra (choose-text reverse "    \n" ""))
     (save (path s "@/checkout") (join extra (join header (join line "\n"))))
-    (let row (select reverse "4" "3"))
+    (let row (choose-text reverse "4" "3"))
     (let location (path s (join "  --> @/checkout:" (join row ":14"))))
     (let excerpt (join " " (join row (join " | " line))))
     (let marks (window "^^^^^^^^^^^^^^^^" 0 (len name)))
@@ -449,13 +493,14 @@
     (let message (join "error[E012]: unresolved name '" (join name "'")))
     (let advice (join "  = help: did you mean '" (join target "'?")))
     (let files
-      (select reverse "@/checkout @/vault @/catalog" "@/catalog @/vault @/checkout"))
+      (choose-text reverse "@/checkout @/vault @/catalog"
+        "@/catalog @/vault @/checkout"))
     (let (mut commands)
       (Cursor
         "build|--internal-dev|--internal-release|cost|inspect --affected Catalog|inspect --why-slow Checkout.main|inspect --why-unproved Checkout.main|inspect --callers Checkout.main|inspect --describe Checkout.main|inspect --effects Checkout.main"))
     (for i 0 10
-      (let verb (split (ref commands) 124))
-      (let tail (select (< i 3) "-o @/out.elf" ""))
+      (let verb (split (mut-ref commands) 124))
+      (let tail (choose-text (< i 3) "-o @/out.elf" ""))
       (reject-pair s (args (args verb files) tail) "" 12 name)
       (require s (exact-line s.errors message) message)
       (require s (exact-line s.errors location) location)
@@ -470,26 +515,27 @@
     (need (== (len commands.data) 0) "suggestion command coverage")
     (return 10))
 
-  (fn suggestions ((s (ref Launch))) u64
-    (uses linux (write s))
-    (bounds (stack 98304) (heap 67108864) (steps 18446744073709551615))
+  (contract suggestions (params (s (mut-ref Launch))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 98304) (heap 67108864) (steps 18446744073709551615)))
 
+  (fn suggestions (s)
     (save (path s "@/catalog") (load "test/blade/cli/catalog.fixture"))
     (save (path s "@/vault") (load "test/blade/cli/vault.fixture"))
     (save
       (path s "@/checkout")
-      "(module Checkout (export main) (import Catalog Vault)\n  (fn main () u64 (return (balance-sheet (deposit (balance 41))))))\n")
+      "(module Checkout (export main) (import Catalog Vault) (contract main (params) (returns u64) (uses)) (fn main () (return (balance-sheet (deposit (balance 41))))))\n")
     (image-pair s 42 "build @/catalog @/vault @/checkout")
     (image-pair s 42 "build @/checkout @/vault @/catalog")
     (let (mut rows) (Cursor (load "test/blade/cli/suggestions.cases")))
     (let (mut pairs) (type u64 0))
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
-      (let imports (split (ref rows) 124))
-      (let name (split (ref rows) 32))
-      (let (mut advice) (Cursor (split (ref rows) 10)))
-      (let target (next-item (ref advice)))
-      (let other (select (== (len advice.data) 0) target advice.data))
+      (let imports (split (mut-ref rows) 124))
+      (let name (split (mut-ref rows) 32))
+      (let (mut advice) (Cursor (split (mut-ref rows) 10)))
+      (let target (next-item (mut-ref advice)))
+      (let other (choose-text (== (len advice.data) 0) target advice.data))
       (set! pairs
         (+ pairs
           (suggestion s imports name target false)
@@ -498,20 +544,22 @@
     (need (== pairs 2080) "cross-module spelling coverage")
     (return pairs))
 
-  (fn diagnostics ((session (ref Launch)) (data (slice u8))) unit
-    (uses linux (write session) (read data))
-    (bounds (stack 131072) (heap 536870912) (steps 18446744073709551615))
+  (contract diagnostics (params (session (mut-ref Launch)) (data (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write session) (read data))
+    (bounds (stack 131072) (heap 536870912) (steps 18446744073709551615)))
 
+  (fn diagnostics (session data)
     (let (mut checks) (type u64 0))
-    (let workspace session.directory)
+    (let workspace (join session.directory ""))
     (let (mut swept) (u64 0))
     (let (mut controls) (type u64 0))
     (let (mut records) (u64 0))
     (let (mut input) (type Cursor (Cursor data)))
     (while (> (len input.data) 0)
       (decreases (len input.data))
-      (let (mut row) (type Cursor (Cursor (split (ref input) 10))))
-      (let op (next-item (ref row)))
+      (let (mut row) (type Cursor (Cursor (split (mut-ref input) 10))))
+      (let op (next-item (mut-ref row)))
       (cond
         (on (or (same op "#") (== (len op) 0))
           (body))
@@ -532,19 +580,19 @@
             (save
               (join session.directory (join "/" row.data))
               (window input.data 0 (+ n 1)))
-            (set! input.data (rest input.data (+ n 5)))))
+            (skip-text (mut-ref input) (+ n 5))))
         (on (same op "literal")
           (body
-            (let file (next-item (ref row)))
+            (let file (next-item (mut-ref row)))
             (save (join session.directory (join "/" file)) row.data)))
         (on (same op "run")
           (body
-            (let status (decimal (next-item (ref row))))
+            (let status (decimal (next-item (mut-ref row))))
             (execute session row.data status)))
         (on (or (same op "identical") (same op "not-larger"))
           (body
-            (let first (path session (next-item (ref row))))
-            (let second (path session (next-item (ref row))))
+            (let first (path session (next-item (mut-ref row))))
+            (let second (path session (next-item (mut-ref row))))
             (fresh session first)
             (fresh session second)
             (let before (load first))
@@ -563,12 +611,13 @@
             (set! checks (+ checks 1))))
         (on (same op "positive")
           (body
-            (let status (decimal (next-item (ref row))))
+            (let status (decimal (next-item (mut-ref row))))
             (image-pair session status row.data)))
         (on (same op "case")
           (body
             (set! checks
-              (+ checks (diagnostic-pair session (ref row) (split (ref input) 10))))
+              (+ checks
+                (diagnostic-pair session (mut-ref row) (split (mut-ref input) 10))))
             (set! controls (+ controls 1))))
         (on (same op "record")
           (body
@@ -584,7 +633,7 @@
           (body
             (while (> (len row.data) 0)
               (decreases (len row.data))
-              (let term (split (ref row) 59))
+              (let term (split (mut-ref row) 59))
               (require session (not (has session.errors term)) term))))
         (on (same op "absent-prefix")
           (body
