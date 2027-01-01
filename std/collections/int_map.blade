@@ -2,7 +2,7 @@
   (pure)
   (export IntMap IntEntry NoEntry imap-empty imap-init imap-clear imap-len imap-capacity
     imap-get imap-contains imap-put imap-add-checked imap-delete imap-entry-key
-    imap-entry-val imap-slot)
+    imap-entry-val imap-slot imap-rehash-into)
   (import)
 
   (const NoEntry u64 1048576)
@@ -261,4 +261,73 @@
     (let i (u64 (probe m key)))
     (when (>= i NoEntry) (return NoEntry))
     (remove-entry m i)
-    (return (% i NoEntry))))
+    (return (% i NoEntry)))
+
+  (contract empty-slot (params (m (ref IntMap)) (key u64) (n u64)) (returns u64)
+    (uses (read m))
+    (bounds (stack 72) (heap 0) (steps (+ 24 (* 37 n)))))
+
+  (fn empty-slot (m key n)
+    (let mask (- n 1))
+    (let first (>> (* key Fibonacci) m.shift))
+    (for step 0 n
+      (invariant (<= step n))
+      (let slot (& (+ first step) mask))
+      (let i (u64 (at m.slots slot)))
+      (when (or (>= i m.size) (!= (at m.entries i slot) slot)) (return slot)))
+
+    (return n))
+
+  (contract migrate
+    (params (src (ref IntMap)) (entries (mut-slice IntEntry)) (slots (mut-slice u32)))
+    (returns u64)
+    (uses (read src) (write entries slots))
+    (bounds
+      (stack 232)
+      (heap 0)
+      (steps (+ 553 (* 79 (len entries)) (* 37 (len entries) (len entries))))))
+
+  (fn migrate (src entries slots)
+    (let n (len entries))
+    (let (mut dst) (type IntMap (imap-empty)))
+    (let initialized (imap-init (mut-ref dst) entries slots))
+    (assert initialized)
+    (for i 0 n
+      (invariant (<= i n))
+      (when (== i src.size) (return dst.shift))
+      (let key (at src.entries i key))
+      (let slot (empty-slot (ref dst) key n))
+      (assert (< slot n))
+      (set! (at dst.entries i) (IntEntry key (at src.entries i value) slot))
+      (set! (at dst.slots slot) (u32 i))
+      (set! dst.size (+ i 1)))
+
+    (return dst.shift))
+
+  (contract imap-rehash-into
+    (params (m (mut-ref IntMap)) (entries (mut-slice IntEntry)) (slots (mut-slice u32)))
+    (returns bool)
+    (uses (write m) (write entries slots))
+    (bounds
+      (stack 288)
+      (heap 0)
+      (steps (+ 609 (* 79 (len entries)) (* 37 (len entries) (len entries)))))
+    (requires (disjoint m entries slots))
+    (ensures
+      (implies (not result) (unchanged m))
+      (implies (not result) (unchanged entries))
+      (implies (not result) (unchanged slots))
+      (implies result (!= (len (old entries)) 0))
+      (implies result (<= (len (old entries)) 1048576))
+      (implies result (== (len (old entries)) (len (old slots))))))
+
+  (fn imap-rehash-into (m entries slots)
+    (let n (len entries))
+    (when (or (== n 0) (> n 1048576) (!= n (len slots))) (return false))
+    (when (< n m.size) (return false))
+    (when (!= (& n (- n 1)) 0) (return false))
+    (let shift (migrate m entries slots))
+    (set! m.shift shift)
+    (set! m.entries entries)
+    (set! m.slots slots)
+    (return true)))
