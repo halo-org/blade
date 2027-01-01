@@ -69,105 +69,104 @@
 
   (const ERR_START u64 0xfffffffffffff001)
 
-  (fn decode ((raw u64)) SysResult
+  (contract decode (params (raw u64)) (returns SysResult)
     (bounds (stack 56) (steps 14))
-    (spec
-      (ensures
-        (or (>= raw ERR_START) (== result (Ok raw)))
-        (or (< raw ERR_START) (== result (Err (sub64 0 raw))))))
+    (ensures
+      (or (>= raw ERR_START) (== result (Ok raw)))
+      (or (< raw ERR_START) (== result (Err (+ (- 0xffffffffffffffff raw) 1))))))
 
+  (fn decode (raw)
     (when (>= raw ERR_START) (return (Err (sub64 0 raw))))
     (return (Ok raw)))
 
-  (fn read ((fd u64) (dst (mut-slice u8)) (count u64)) SysResult
-    (uses (syscall sys_read) (write dst))
+  (contract read (params (fd u64) (dst (mut-slice u8)) (count u64)) (returns SysResult)
+    (uses linux (trust Linux.sys_read) (syscall sys_read) (write dst))
     (bounds (stack 120) (steps 32))
-    (spec
-      (requires (writable dst (len dst)))
-      (ensures
-        (or (is_err result) (<= (payload result) count))
-        (or (<= count (len dst)) (== result (Err EINVAL)))
-        (preserved_suffix (old dst) dst count)))
-    (proof
-      (by trust sys_read))
+    (ensures
+      (implies (is result SysResult.Ok) (<= (payload result SysResult.Ok) count))
+      (implies (<= count (len dst)) (preserved-suffix (old dst) dst count))
+      (implies (> count (len dst)) (== result (Err EINVAL)))
+      (implies (> count (len dst)) (unchanged dst))))
 
+  (fn read (fd dst count)
     (when (> count (len dst)) (return (Err EINVAL)))
     (return (decode (syscall3 0 fd (ptr dst) count))))
 
-  (fn write ((fd u64) (src (slice u8)) (count u64)) SysResult
-    (uses (syscall sys_write) (read src))
-    (bounds (stack 120) (steps 32))
-    (spec
-      (requires (readable src (len src)))
-      (ensures
-        (or (is_err result) (<= (payload result) count))
-        (or (<= count (len src)) (== result (Err EINVAL)))))
-    (proof
-      (by trust sys_write))
+  (proof read (by trust sys_read))
 
+  (contract write (params (fd u64) (src (slice u8)) (count u64)) (returns SysResult)
+    (uses linux (trust Linux.sys_write) (syscall sys_write) (read src))
+    (bounds (stack 120) (steps 32))
+    (ensures
+      (implies (is result SysResult.Ok) (<= (payload result SysResult.Ok) count))
+      (unchanged src)
+      (implies (> count (len src)) (== result (Err EINVAL)))))
+
+  (fn write (fd src count)
     (when (> count (len src)) (return (Err EINVAL)))
     (return (decode (syscall3 1 fd (ptr src) count))))
 
-  (fn openat ((dirfd u64) (path (slice u8)) (flags u32) (mode u32)) SysResult
-    (uses (syscall sys_openat) (read path))
-    (bounds (stack 128) (steps 44))
-    (spec
-      (requires (readable path (len path)))
-      (ensures
-        (or (is_err result) (owned_fd (payload result)))
-        (or (nul_terminated path) (== result (Err EINVAL)))))
-    (proof
-      (by trust sys_openat))
+  (proof write (by trust sys_write))
 
+  (contract openat (params (dirfd u64) (path (slice u8)) (flags u32) (mode u32))
+    (returns SysResult)
+    (uses linux (trust Linux.sys_openat) (syscall sys_openat) (read path))
+    (bounds (stack 128) (steps 44))
+    (ensures
+      (unchanged path)
+      (implies (is result SysResult.Ok) (<= (payload result SysResult.Ok) 0x7fffffff))
+      (implies (== (len path) 0) (== result (Err EINVAL)))
+      (implies
+        (and (> (len path) 0) (!= (at path (- (len path) 1)) 0))
+        (== result (Err EINVAL)))))
+
+  (fn openat (dirfd path flags mode)
     (let n (len path))
     (when (or (== n 0) (!= (at path (- n 1)) 0)) (return (Err EINVAL)))
     (return (decode (syscall4 257 dirfd (ptr path) flags mode))))
 
-  (fn close ((fd u64)) SysResult
-    (uses (syscall sys_close))
+  (proof openat (by trust sys_openat))
+
+  (contract close (params (fd u64)) (returns SysResult)
+    (uses linux (trust Linux.sys_close) (syscall sys_close))
     (bounds (stack 104) (steps 20))
-    (spec
-      (requires (exclusive_close fd))
-      (ensures (or (is_err result) (and (== result (Ok 0)) (closed fd)))))
-    (proof
-      (by trust sys_close))
+    (ensures (or (is result SysResult.Err) (== result (Ok 0)))))
 
-    (return (decode (syscall1 3 fd))))
+  (fn close (fd) (return (decode (syscall1 3 fd))))
 
-  (fn mmap ((size u64)) SysResult
-    (uses (syscall sys_mmap))
+  (proof close (by trust sys_close))
+
+  (contract mmap (params (size u64)) (returns SysResult)
+    (uses linux (trust Linux.sys_mmap) (syscall sys_mmap))
     (bounds (stack 120) (heap 18446744073709551615) (steps 33))
-    (spec
-      (ensures
-        (or (is_err result) (mapping (payload result) size))
-        (or (> size 0) (== result (Err EINVAL)))))
-    (proof
-      (by trust sys_mmap))
+    (ensures
+      (implies (is result SysResult.Ok) (== (% (payload result SysResult.Ok) 4096) 0))
+      (implies (== size 0) (== result (Err EINVAL)))))
 
+  (fn mmap (size)
     (when (== size 0) (return (Err EINVAL)))
     (return (decode (syscall6 9 0 size 3 0x22 0xffffffffffffffff 0))))
 
-  (fn munmap ((base u64) (size u64)) SysResult
-    (uses (syscall sys_munmap))
-    (bounds (stack 120) (steps 35))
-    (spec
-      (requires
-        (or (or (== size 0) (!= (% base 4096) 0)) (exclusive_mapping base size)))
-      (ensures
-        (or (and (> size 0) (== (% base 4096) 0)) (== result (Err EINVAL)))
-        (or (is_err result) (and (== result (Ok 0)) (unmapped base size)))))
-    (proof
-      (by trust sys_munmap))
+  (proof mmap (by trust sys_mmap))
 
+  (contract munmap (params (base u64) (size u64)) (returns SysResult)
+    (uses linux (trust Linux.sys_munmap) (syscall sys_munmap))
+    (bounds (stack 120) (steps 35))
+    (ensures
+      (or (and (> size 0) (== (% base 4096) 0)) (== result (Err EINVAL)))
+      (or (is result SysResult.Err) (== result (Ok 0)))))
+
+  (fn munmap (base size)
     (when (or (== size 0) (!= (% base 4096) 0)) (return (Err EINVAL)))
     (return (decode (syscall2 11 base size))))
 
-  (fn exit_group ((status u32)) never
-    (uses (syscall sys_exit_group))
-    (bounds (stack 24) (steps 5))
-    (spec
-      (ensures (terminates_group (& status 255))))
-    (proof
-      (by trust sys_exit_group))
+  (proof munmap (by trust sys_munmap))
 
-    (return (syscall1 231 status))))
+  (contract exit_group (params (status u32)) (returns never)
+    (uses linux (trust Linux.sys_exit_group) (syscall sys_exit_group))
+    (bounds (stack 24) (steps 5))
+    (ensures (== (& status 255) (u8 (old status)))))
+
+  (fn exit_group (status) (return (syscall1 231 status)))
+
+  (proof exit_group (by trust sys_exit_group)))

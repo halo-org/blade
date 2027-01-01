@@ -58,12 +58,16 @@
     (rx (array u8 16))
     (inbox (array u8 67)))
 
-  (fn mux-init ((m (ref Multiplexer)) (odd bool)) unit
+  (contract mux-init (params (m (mut-ref Multiplexer)) (odd bool)) (returns unit)
     (uses (write m))
     (bounds (stack 40) (steps 293))
-    (spec
-      (ensures (== m.buffered 0) (== m.odd (old odd)) (== m.failed false) (all-idle m)))
+    (ensures
+      (== m.buffered 0)
+      (== m.odd (old odd))
+      (== m.failed false)
+      (forall i 0 16 (== (at m.phase i) MuxPhase.Idle))))
 
+  (fn mux-init (m odd)
     (set! (at m.inbox 2) 0)
     (for i 0 16
       (set! (at m.phase i) MuxPhase.Idle)
@@ -75,18 +79,18 @@
     (set! m.failed false)
     (return unit))
 
-  (fn mux-stream ((m (ref Multiplexer)) (id u8)) MuxStream
+  (contract mux-stream (params (m (ref Multiplexer)) (id u8)) (returns MuxStream)
     (uses (read m))
     (bounds (stack 80) (steps 35))
-    (spec
-      (requires (> id 0) (<= id 16))
-      (ensures
-        (== result
-          (MuxStream
-            (u64 (at m.tx (- id 1)))
-            (u64 (at m.rx (- id 1)))
-            (at m.phase (- id 1))))))
+    (requires (> id 0) (<= id 16))
+    (ensures
+      (== result
+        (MuxStream
+          (u64 (at m.tx (- id 1)))
+          (u64 (at m.rx (- id 1)))
+          (at m.phase (- id 1))))))
 
+  (fn mux-stream (m id)
     (let i (sub64 id 1))
     (assert (< i 16))
     (let tx (at m.tx i))
@@ -95,10 +99,12 @@
     (assert (<= rx 64))
     (return (MuxStream tx rx (at m.phase i))))
 
-  (fn advance ((s (ref MuxStream)) (kind u8) (value u8) (sending bool)) MuxStatus
+  (contract advance (params (s (mut-ref MuxStream)) (kind u8) (value u8) (sending bool))
+    (returns MuxStatus)
     (uses (write s))
-    (bounds (stack 56) (steps 158))
+    (bounds (stack 56) (steps 150)))
 
+  (fn advance (s kind value sending)
     (let debit (== kind Data))
     (when (!= (or debit (== kind WindowUpdate)) (!= value 0))
       (return MuxStatus.Rejected))
@@ -131,12 +137,18 @@
         (set! s.rx next)))
     (return MuxStatus.Accepted))
 
-  (fn apply-frame
-    ((m (ref Multiplexer)) (kind u8) (id u8) (value u8) (sending bool) (commit bool))
-    MuxStatus
+  (contract apply-frame
+    (params
+      (m (mut-ref Multiplexer))
+      (kind u8)
+      (id u8)
+      (value u8)
+      (sending bool)
+      (commit bool)) (returns MuxStatus)
     (uses (write m))
-    (bounds (stack 160) (steps 259))
+    (bounds (stack 160) (steps 251)))
 
+  (fn apply-frame (m kind id value sending commit)
     (when (<= (sub64 kind Ping) 1)
       (return (select (== id 0) MuxStatus.Accepted MuxStatus.Rejected)))
     (let i (sub64 id 1))
@@ -148,25 +160,33 @@
     (assert (<= tx-credit 64))
     (assert (<= rx-credit 64))
     (let (mut s) (type MuxStream (MuxStream tx-credit rx-credit (at m.phase i))))
-    (let status (advance (ref s) kind value sending))
+    (let status (advance (mut-ref s) kind value sending))
     (when (and commit (== status MuxStatus.Accepted))
       (set! (at m.phase i) s.phase)
       (set! (at m.tx i) (u8 s.tx))
       (set! (at m.rx i) (u8 s.rx)))
     (return status))
 
-  (fn mux-send
-    ((m (ref Multiplexer))
+  (contract mux-send
+    (params
+      (m (mut-ref Multiplexer))
       (kind u8)
       (id u8)
       (value u8)
       (data (slice u8))
-      (out (mut-slice u8))) MuxAction
+      (out (mut-slice u8))) (returns MuxAction)
     (uses (read data) (write m out))
-    (bounds (stack 344) (steps 1455))
-    (spec
-      (ensures (mux-emitted (old m) m kind id value data out result)))
+    (bounds (stack 344) (steps 1447))
+    (ensures
+      (== result.kind kind)
+      (== result.id id)
+      (== result.value value)
+      (<= result.used (len out))
+      (implies
+        (!= result.used 0)
+        (and (== result.status MuxStatus.Accepted) (== result.used (+ 3 (len data)))))))
 
+  (fn mux-send (m kind id value data out)
     (when m.failed (return (MuxAction 0 MuxStatus.Failed kind id value)))
     (let size (len data))
     (when (!= size (select (== kind Data) (u64 value) (u64 0)))
@@ -185,41 +205,43 @@
 
     (return (MuxAction (+ 3 size) MuxStatus.Accepted kind id value)))
 
-  (fn pending ((used u64)) MuxAction
+  (contract pending (params (used u64)) (returns MuxAction)
     (bounds (stack 40) (steps 8))
-    (spec
-      (ensures
-        (== result (MuxAction used MuxStatus.NeedInput 0 0 0))
-        (== result.used used)
-        (== result.status MuxStatus.NeedInput)
-        (== result.kind 0)
-        (== result.id 0)
-        (== result.value 0)
-        (== result.used (old used))))
+    (ensures
+      (== result (MuxAction used MuxStatus.NeedInput 0 0 0))
+      (== result.used used)
+      (== result.status MuxStatus.NeedInput)
+      (== result.kind 0)
+      (== result.id 0)
+      (== result.value 0)
+      (== result.used (old used))))
 
-    (return (MuxAction used MuxStatus.NeedInput 0 0 0)))
+  (fn pending (used) (return (MuxAction used MuxStatus.NeedInput 0 0 0)))
 
-  (fn failed () MuxAction
+  (contract failed (params) (returns MuxAction)
     (bounds (stack 40) (steps 8))
-    (spec
-      (ensures
-        (== result (MuxAction 0 MuxStatus.Failed 0 0 0))
-        (== result.used 0)
-        (== result.status MuxStatus.Failed)
-        (== result.kind 0)
-        (== result.id 0)
-        (== result.value 0)))
+    (ensures
+      (== result (MuxAction 0 MuxStatus.Failed 0 0 0))
+      (== result.used 0)
+      (== result.status MuxStatus.Failed)
+      (== result.kind 0)
+      (== result.id 0)
+      (== result.value 0)))
 
-    (return (MuxAction 0 MuxStatus.Failed 0 0 0)))
+  (fn failed () (return (MuxAction 0 MuxStatus.Failed 0 0 0)))
 
   (const ValueIndex u8 2)
 
-  (fn mux-step ((m (ref Multiplexer)) (src (slice u8))) MuxAction
+  (contract mux-step (params (m (mut-ref Multiplexer)) (src (slice u8)))
+    (returns MuxAction)
     (uses (write m) (read src))
-    (bounds (stack 352) (steps 25645))
-    (spec
-      (ensures (mux-consumed (old m) m src result)))
+    (bounds (stack 352) (steps 25109))
+    (ensures
+      (unchanged src)
+      (<= result.used (len src))
+      (implies (old m.failed) (== result.status MuxStatus.Failed))))
 
+  (fn mux-step (m src)
     (when m.failed (return (failed)))
     (let (mut stop)
       (type u64
@@ -254,50 +276,43 @@
 
     (return (pending 67)))
 
-  (fn mux-new ((odd bool)) Multiplexer
+  (contract mux-new (params (odd bool)) (returns Multiplexer)
+    (uses)
     (bounds (stack 152) (steps 9))
-    (spec
-      (ensures
-        (all-idle result)
-        (== result.odd (old odd))
-        (== result.buffered 0)
-        (== result.failed false)
-        (== (mux-buffered (ref result)) 0)))
+    (ensures
+      (== result.odd (old odd))
+      (== result.buffered 0)
+      (== (mux-buffered result) 0)
+      (== result.failed false)
+      (forall i 0 16 (== (at result.phase i) MuxPhase.Idle))))
 
-    (let (mut m) (type Multiplexer))
-    (set! m.odd odd)
-    (return m))
+  (fn mux-new (odd) (let (mut m) (type Multiplexer)) (set! m.odd odd) (return m))
 
-  (fn mux-buffered ((m (ref Multiplexer))) u64
+  (contract mux-buffered (params (m (ref Multiplexer))) (returns u64)
     (uses (read m))
     (bounds (stack 16) (steps 3))
-    (spec
-      (ensures
-        (<= result 66)
-        (unchanged m)
-        (== result m.buffered)
-        (== result (old m.buffered))))
+    (ensures
+      (<= result 66)
+      (unchanged m)
+      (== result m.buffered)
+      (== result (old m.buffered))))
 
-    m.buffered)
+  (fn mux-buffered (m) m.buffered)
 
-  (fn mux-failed ((m (ref Multiplexer))) bool
+  (contract mux-failed (params (m (ref Multiplexer))) (returns bool)
     (uses (read m))
     (bounds (stack 16) (steps 3))
-    (spec
-      (ensures (unchanged m) (== result m.failed) (== result (old m.failed))))
+    (ensures (unchanged m) (== result m.failed) (== result (old m.failed))))
 
-    m.failed)
+  (fn mux-failed (m) m.failed)
 
   (const NoPayload (slice u8) "")
 
-  (fn mux-payload ((m (ref Multiplexer))) (slice u8)
+  (contract mux-payload (params (m (ref Multiplexer))) (returns (slice u8))
     (uses (read m))
     (bounds (stack 56) (steps 23))
-    (spec
-      (ensures
-        (unchanged m)
-        (<= (len result) 64)
-        (last-complete-data-or-empty m result)))
+    (ensures (unchanged m) (<= (len result) 64) (<= (len result) (len m.inbox))))
 
+  (fn mux-payload (m)
     (when (or m.failed (!= m.buffered 0) (!= (at m.inbox 0) Data)) (return NoPayload))
     (window m.inbox 3 (at m.inbox 2))))

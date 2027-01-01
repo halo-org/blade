@@ -2,7 +2,8 @@
   (pure)
   (export ConfigTable ConfigEntry ConfigKind ConfigStatus ConfigUsage config-init
     config-usage config-entry-slots config-pool-bytes config-find config-parse
-    config-write)
+    config-write config-entries config-pool config-section config-key config-text
+    config-kind config-bits)
   (import Io Utf8)
 
   (enum ConfigKind u8
@@ -20,9 +21,12 @@
     (TooLong 5))
 
   (struct ConfigEntry (open-record)
-    (section (slice u8))
-    (key (slice u8))
-    (text (slice u8))
+    (section (array u8 64))
+    (key (array u8 64))
+    (section-size u64)
+    (key-size u64)
+    (text-start u64)
+    (text-size u64)
     (bits u64)
     (kind ConfigKind))
 
@@ -43,55 +47,67 @@
     (entries u64)
     (text-bytes u64))
 
-  (fn config-entry-slots ((t (ref ConfigTable))) u64
+  (contract config-entry-slots (params (t (ref ConfigTable))) (returns u64)
     (uses (read t))
     (bounds (stack 16) (steps 4))
-    (spec
-      (ensures (unchanged t)))
+    (ensures (unchanged t)))
 
-    (return (len t.entries)))
+  (fn config-entry-slots (t) (return (len t.entries)))
 
-  (fn config-pool-bytes ((t (ref ConfigTable))) u64
+  (contract config-pool-bytes (params (t (ref ConfigTable))) (returns u64)
     (uses (read t))
     (bounds (stack 16) (steps 4))
-    (spec
-      (ensures (unchanged t)))
+    (ensures (unchanged t)))
 
-    (return (len t.pool)))
+  (fn config-pool-bytes (t) (return (len t.pool)))
 
-  (fn config-usage ((t (ref ConfigTable))) ConfigUsage
+  (contract config-usage (params (t (ref ConfigTable))) (returns ConfigUsage)
     (uses (read t))
     (bounds (stack 40) (steps 5))
-    (spec
-      (ensures
-        (== result (ConfigUsage t.count t.used))
-        (== result.entries t.count)
-        (== result.text-bytes t.used)))
+    (ensures
+      (== result (ConfigUsage t.count t.used))
+      (== result.entries t.count)
+      (== result.text-bytes t.used)))
 
-    (return (ConfigUsage t.count t.used)))
+  (fn config-usage (t) (return (ConfigUsage t.count t.used)))
 
-  (fn config-init ((entries (mut-slice ConfigEntry)) (pool (mut-slice u8))) ConfigTable
-    (uses (read entries pool))
+  (contract config-init (params (entries (mut-slice ConfigEntry)) (pool (mut-slice u8)))
+    (returns ConfigTable)
+    (uses (write entries pool))
     (bounds (stack 72) (steps 7))
-    (spec
-      (ensures
-        (== (config-entry-slots result) (len entries))
-        (== (config-pool-bytes result) (len pool))
-        (== result (ConfigTable entries pool 0 0))
-        (== result.count 0)
-        (== result.used 0)))
+    (ensures
+      (== (config-entry-slots result) (len entries))
+      (== (config-pool-bytes result) (len pool))
+      (== result (ConfigTable entries pool 0 0))
+      (== result.count 0)
+      (== result.used 0)))
 
-    (return (ConfigState entries pool 0 0)))
+  (fn config-init (entries pool) (return (ConfigState entries pool 0 0)))
 
-  (fn name-ok ((s (slice u8))) bool
+  (contract config-entries (params (t (mut-ref ConfigTable)))
+    (returns (mut-slice ConfigEntry))
+    (uses (write t))
+    (bounds (stack 24) (steps 3))
+    (ensures (unchanged t) (== (len result) (len (old t.entries)))))
+
+  (fn config-entries (t) (return t.entries))
+
+  (contract config-pool (params (t (mut-ref ConfigTable))) (returns (mut-slice u8))
+    (uses (write t))
+    (bounds (stack 24) (steps 3))
+    (ensures (unchanged t) (== (len result) (len (old t.pool)))))
+
+  (fn config-pool (t) (return t.pool))
+
+  (contract name-ok (params (s (slice u8))) (returns bool)
     (uses (read s))
     (bounds (stack 56) (steps 2785))
-    (spec
-      (ensures
-        (implies result (and (!= (len (old s)) 0) (<= (len (old s)) 64)))
-        (implies result (!= (len s) 0))
-        (implies result (<= (len s) 64))))
+    (ensures
+      (implies result (and (!= (len (old s)) 0) (<= (len (old s)) 64)))
+      (implies result (!= (len s) 0))
+      (implies result (<= (len s) 64))))
 
+  (fn name-ok (s)
     (let n (len s))
     (when (== n 0) (return false))
     (when (> n 64) (return false))
@@ -107,15 +123,15 @@
 
     (return true))
 
-  (fn same-name ((a (slice u8)) (b (slice u8))) bool
+  (contract same-name (params (a (slice u8)) (b (slice u8))) (returns bool)
     (uses (read a b))
     (bounds (stack 48) (steps 1766))
-    (spec
-      (ensures
-        (implies result (and (== (len (old a)) (len (old b))) (<= (len (old a)) 64)))
-        (implies result (== (len a) (len b)))
-        (implies result (<= (len a) 64))))
+    (ensures
+      (implies result (and (== (len (old a)) (len (old b))) (<= (len (old a)) 64)))
+      (implies result (== (len a) (len b)))
+      (implies result (<= (len a) 64))))
 
+  (fn same-name (a b)
     (let n (len a))
     (when (!= n (len b)) (return false))
     (when (> n 64) (return false))
@@ -125,17 +141,70 @@
 
     (return true))
 
-  (fn config-find ((t (ref ConfigTable)) (section (slice u8)) (key (slice u8))) u64
-    (uses (read t section key))
-    (bounds (stack 96) (steps 228172))
-    (spec
-      (ensures (== (u64 (u8 result)) result) (<= result 64)))
+  (contract config-section (params (t (ref ConfigTable)) (i u64)) (returns (slice u8))
+    (uses (read t))
+    (bounds (stack 64) (steps 31))
+    (ensures (unchanged t) (<= (len result) 64)))
 
+  (fn config-section (t i)
+    (when (>= i t.count) (return ""))
+    (let n (at t.entries i section-size))
+    (when (> n 64) (return ""))
+    (return (window (at t.entries i section) 0 n)))
+
+  (contract config-key (params (t (ref ConfigTable)) (i u64)) (returns (slice u8))
+    (uses (read t))
+    (bounds (stack 64) (steps 31))
+    (ensures (unchanged t) (<= (len result) 64)))
+
+  (fn config-key (t i)
+    (when (>= i t.count) (return ""))
+    (let n (at t.entries i key-size))
+    (when (> n 64) (return ""))
+    (return (window (at t.entries i key) 0 n)))
+
+  (contract config-text (params (t (ref ConfigTable)) (i u64)) (returns (slice u8))
+    (uses (read t))
+    (bounds (stack 72) (steps 46))
+    (ensures (unchanged t) (<= (len result) 4096)))
+
+  (fn config-text (t i)
+    (when (>= i t.count) (return ""))
+    (let start (at t.entries i text-start))
+    (let n (at t.entries i text-size))
+    (when (or (> n 4096) (> start (len t.pool)) (> n (- (len t.pool) start)))
+      (return ""))
+    (return (window t.pool start n)))
+
+  (contract config-kind (params (t (ref ConfigTable)) (i u64)) (returns ConfigKind)
+    (uses (read t))
+    (bounds (stack 24) (steps 14))
+    (ensures (unchanged t) (implies (< i t.count) (== result (at t.entries i kind)))))
+
+  (fn config-kind (t i)
+    (when (>= i t.count) (return ConfigKind.Unsigned))
+    (return (at t.entries i kind)))
+
+  (contract config-bits (params (t (ref ConfigTable)) (i u64)) (returns u64)
+    (uses (read t))
+    (bounds (stack 24) (steps 14))
+    (ensures (unchanged t) (implies (< i t.count) (== result (at t.entries i bits)))))
+
+  (fn config-bits (t i) (when (>= i t.count) (return 0)) (return (at t.entries i bits)))
+
+  (contract config-find
+    (params (t (ref ConfigTable)) (section (slice u8)) (key (slice u8))) (returns u64)
+    (uses (read t section key))
+    (bounds (stack 144) (steps 232396))
+    (ensures (== (u64 (u8 result)) result) (<= result 64)))
+
+  (fn config-find (t section key)
     (for i 0 64
       (invariant (<= i 64))
       (when (== i t.count) (return 64))
-      (let e (ref (at t.entries i)))
-      (when (and (same-name e.key key) (same-name e.section section)) (return i)))
+      (let k (config-key t i))
+      (let group (config-section t i))
+      (when (and (same-name k key) (same-name group section)) (return i)))
 
     (return 64))
 
@@ -143,10 +212,11 @@
     (start u64)
     (size u64))
 
-  (fn trim ((s (slice u8))) Span
+  (contract trim (params (s (slice u8))) (returns Span)
     (uses (read s))
-    (bounds (stack 104) (steps 221185))
+    (bounds (stack 104) (steps 221185)))
 
+  (fn trim (s)
     (let n (len s))
     (let (mut start) (type u64 0))
     (let (mut end) (type u64 0))
@@ -167,16 +237,16 @@
 
     (return (Span start (- end start))))
 
-  (fn unescape ((c u8)) u8
+  (contract unescape (params (c u8)) (returns u8)
     (bounds (stack 16) (steps 38))
-    (spec
-      (ensures
-        (== (!= result 0) (>= result 9))
-        (and (!= result 11) (!= result 12))
-        (== (> result 13) (>= result 34))
-        (== (> result 34) (== result 92))
-        (<= result 92)))
+    (ensures
+      (== (!= result 0) (>= result 9))
+      (and (!= result 11) (!= result 12))
+      (== (> result 13) (>= result 34))
+      (== (> result 34) (== result 92))
+      (<= result 92)))
 
+  (fn unescape (c)
     (when (== c 34) (return 34))
     (when (== c 92) (return 92))
     (when (== c 116) (return 9))
@@ -184,10 +254,12 @@
     (when (== c 114) (return 13))
     (return 0))
 
-  (fn quoted ((t (ref ConfigTable)) (raw (slice u8))) ConfigStatus
+  (contract quoted (params (t (mut-ref ConfigTable)) (raw (slice u8)))
+    (returns ConfigStatus)
     (uses (write t) (read raw))
-    (bounds (stack 80) (steps 552597))
+    (bounds (stack 80) (steps 552597)))
 
+  (fn quoted (t raw)
     (let last (- (len raw) 1))
     (when (or (== last 0) (!= (at raw last) 34)) (return ConfigStatus.Invalid))
     (let (mut pos) (type u64 t.used))
@@ -213,19 +285,19 @@
 
     (return ConfigStatus.Invalid))
 
-  (fn read-value ((t (ref ConfigTable)) (raw (slice u8)) (e (ref ConfigEntry)))
-    ConfigStatus
+  (contract read-value
+    (params (t (mut-ref ConfigTable)) (raw (slice u8)) (e (mut-ref ConfigEntry)))
+    (returns ConfigStatus)
     (uses (write t e) (read raw))
-    (bounds (stack 400) (steps 559721))
+    (bounds (stack 376) (steps 559710)))
 
+  (fn read-value (t raw e)
     (when (== (len raw) 0) (return ConfigStatus.Invalid))
     (let first (at raw 0))
     (when (== first 34)
-      (let start t.used)
       (let status (quoted t raw))
       (when (!= status ConfigStatus.Ok) (return status))
       (set! e.kind ConfigKind.String)
-      (set! e.text (window t.pool start (- t.used start)))
       (return ConfigStatus.Ok))
     (let truth (same-name raw "true"))
     (when (or truth (same-name raw "false"))
@@ -243,12 +315,12 @@
     (set! e.bits number.value)
     (return ConfigStatus.Ok))
 
-  (fn separator ((line (slice u8))) u64
+  (contract separator (params (line (slice u8))) (returns u64)
     (uses (read line))
     (bounds (stack 40) (steps 86042))
-    (spec
-      (ensures (<= result (len line)) (<= result 4096)))
+    (ensures (<= result (len line)) (<= result 4096)))
 
+  (fn separator (line)
     (let n (len line))
     (when (> n 4096) (return 0))
     (for i 0 n
@@ -257,11 +329,13 @@
 
     (return 0))
 
-  (fn assignment ((t (ref ConfigTable)) (section (slice u8)) (line (slice u8)))
-    ConfigStatus
+  (contract assignment
+    (params (t (mut-ref ConfigTable)) (section (slice u8)) (line (slice u8)))
+    (returns ConfigStatus)
     (uses (write t) (read section line))
-    (bounds (stack 616) (steps 1319201))
+    (bounds (stack 720) (steps 1325558)))
 
+  (fn assignment (t section line)
     (let (mut pos) (type u64 (separator line)))
     (let name (trim (window line 0 pos)))
     (let key (window line name.start name.size))
@@ -272,30 +346,41 @@
     (set! pos (+ pos 1))
     (let raw (trim (window line pos (- (len line) pos))))
     (let (mut e) (type ConfigEntry))
-    (set! e.section section)
-    (set! e.key key)
-    (let status (read-value t (window line (+ pos raw.start) raw.size) (ref e)))
+    (let start t.used)
+    (let status (read-value t (window line (+ pos raw.start) raw.size) (mut-ref e)))
     (when (!= status ConfigStatus.Ok) (return status))
+    (set! e.text-start start)
+    (set! e.text-size (- t.used start))
+    (set! e.section-size (len section))
+    (set! e.key-size (len key))
+    (assert (<= (len section) 64))
+    (assert (<= (len key) 64))
+    (for i 0 64
+      (invariant (<= i 64))
+      (when (< i (len section)) (set! (at e.section i) (at section i)))
+      (when (< i (len key)) (set! (at e.key i) (at key i))))
+
     (set! (at t.entries t.count) e)
     (assert (< t.count (len t.entries)))
     (assert (< t.count 64))
     (set! t.count (+ t.count 1))
     (return ConfigStatus.Ok))
 
-  (fn section-name ((start u64) (size u64)) Span
+  (contract section-name (params (start u64) (size u64)) (returns Span)
     (bounds (stack 40) (steps 5))
-    (spec
-      (ensures
-        (== result (Span start size))
-        (== result.start start)
-        (== result.size size)))
+    (ensures
+      (== result (Span start size))
+      (== result.start start)
+      (== result.size size)))
 
-    (return (Span start size)))
+  (fn section-name (start size) (return (Span start size)))
 
-  (fn lines ((t (ref ConfigTable)) (src (slice u8))) ConfigStatus
+  (contract lines (params (t (mut-ref ConfigTable)) (src (slice u8)))
+    (returns ConfigStatus)
     (uses (write t) (read src))
-    (bounds (stack 808) (steps 5417127180))
+    (bounds (stack 912) (steps 5431183987)))
 
+  (fn lines (t src)
     (let (mut section) (type Span))
     (let (mut start) (type u64 0))
     (let (mut end) (type u64 0))
@@ -351,10 +436,11 @@
 
     (return ConfigStatus.Invalid))
 
-  (fn valid-text ((s (slice u8))) bool
+  (contract valid-text (params (s (slice u8))) (returns bool)
     (uses (read s))
-    (bounds (stack 256) (steps 1191970))
+    (bounds (stack 256) (steps 1191970)))
 
+  (fn valid-text (s)
     (let n (len s))
     (assert (<= n 4096))
     (let (mut pos) (type u64 0))
@@ -371,12 +457,13 @@
     (assert (== pos n))
     (return true))
 
-  (fn config-parse ((t (ref ConfigTable)) (src (slice u8))) u64
+  (contract config-parse (params (t (mut-ref ConfigTable)) (src (slice u8)))
+    (returns u64)
     (uses (write t) (read src))
-    (bounds (stack 848) (steps 5418319213))
-    (spec
-      (ensures (<= result 5) (== (u64 (u8 result)) result)))
+    (bounds (stack 952) (steps 5432376020))
+    (ensures (<= result 5) (== (u64 (u8 result)) result)))
 
+  (fn config-parse (t src)
     (set! t.count 0)
     (set! t.used 0)
     (when (> (len src) 4096) (return 5))
@@ -394,18 +481,20 @@
     (data (mut-slice u8))
     (size u64))
 
-  (fn emit ((w (ref Sink)) (c u8)) unit
+  (contract emit (params (w (mut-ref Sink)) (c u8)) (returns unit)
     (uses (write w))
-    (bounds (stack 32) (steps 18))
+    (bounds (stack 32) (steps 18)))
 
+  (fn emit (w c)
     (when (< w.size (len w.data)) (set! (at w.data w.size) c))
     (set! w.size (+ w.size 1))
     (return unit))
 
-  (fn literal ((w (ref Sink)) (s (slice u8))) unit
+  (contract literal (params (w (mut-ref Sink)) (s (slice u8))) (returns unit)
     (uses (write w) (read s))
-    (bounds (stack 64) (steps 1122))
+    (bounds (stack 64) (steps 1122)))
 
+  (fn literal (w s)
     (let n (len s))
     (assert (<= n 64))
     (let start w.size)
@@ -416,18 +505,18 @@
         (set! (at w.data (+ start i)) (at s i))))
     (return unit))
 
-  (fn escape ((c u8)) u8
+  (contract escape (params (c u8)) (returns u8)
     (bounds (stack 16) (steps 38))
-    (spec
-      (ensures
-        (<= result 116)
-        (== (!= result 0) (>= result 32))
-        (and (!= result 32) (!= result 33))
-        (== (> result 34) (>= result 92))
-        (== (> result 92) (>= result 110))
-        (== (> result 110) (>= result 114))
-        (== (> result 114) (== result 116))))
+    (ensures
+      (<= result 116)
+      (== (!= result 0) (>= result 32))
+      (and (!= result 32) (!= result 33))
+      (== (> result 34) (>= result 92))
+      (== (> result 92) (>= result 110))
+      (== (> result 110) (>= result 114))
+      (== (> result 114) (== result 116))))
 
+  (fn escape (c)
     (when (== c 34) (return 34))
     (when (== c 92) (return 92))
     (when (== c 9) (return 116))
@@ -435,14 +524,14 @@
     (when (== c 13) (return 114))
     (return 0))
 
-  (fn write-text ((w (ref Sink)) (s (slice u8))) bool
+  (contract write-text (params (w (mut-ref Sink)) (s (slice u8))) (returns bool)
     (uses (write w) (read s))
-    (bounds (stack 104) (steps 511945))
-    (spec
-      (ensures
-        (implies result (<= (len s) 4095))
-        (implies result (<= (len (old s)) 4095))))
+    (bounds (stack 104) (steps 462805))
+    (ensures
+      (implies result (<= (len s) 4095))
+      (implies result (<= (len (old s)) 4095))))
 
+  (fn write-text (w s)
     (let n (len s))
     (when (> n 4095) (return false))
     (emit w 34)
@@ -460,11 +549,16 @@
     (emit w 34)
     (return true))
 
-  (fn write-value ((w (ref Sink)) (e (ref ConfigEntry))) bool
-    (uses (write w) (read e))
-    (bounds (stack 216) (steps 515064))
+  (contract write-value
+    (params (w (mut-ref Sink)) (e (ref ConfigEntry)) (pool (slice u8))) (returns bool)
+    (uses (write w) (read e pool))
+    (bounds (stack 232) (steps 465942)))
 
-    (when (== e.kind ConfigKind.String) (return (write-text w e.text)))
+  (fn write-value (w e pool)
+    (when (== e.kind ConfigKind.String)
+      (when (or (> e.text-start (len pool)) (> e.text-size (- (len pool) e.text-start)))
+        (return false))
+      (return (write-text w (window pool e.text-start e.text-size))))
     (when (== e.kind ConfigKind.Boolean)
       (when (> e.bits 1) (return false))
       (literal w (select (== e.bits 1) "true" "false"))
@@ -479,47 +573,49 @@
     (literal w (window buffer 0 n))
     (return true))
 
-  (fn render ((t (ref ConfigTable)) (w (ref Sink))) bool
+  (contract render (params (t (ref ConfigTable)) (w (mut-ref Sink))) (returns bool)
     (uses (read t) (write w))
-    (bounds (stack 280) (steps 48192652))
+    (bounds (stack 336) (steps 45322252)))
 
+  (fn render (t w)
     (for i 0 64
       (invariant (<= i 64))
       (when (== i t.count) (return true))
       (let e (ref (at t.entries i)))
-      (when (or (not (name-ok e.key)) (!= (config-find t e.section e.key) i))
-        (return false))
+      (when (or (> e.key-size 64) (> e.section-size 64)) (return false))
+      (let key (window e.key 0 e.key-size))
+      (let section (window e.section 0 e.section-size))
+      (when (or (not (name-ok key)) (!= (config-find t section key) i)) (return false))
       (when (!= i 0) (emit w 10))
-      (let previous (select (== i 0) "" (at t.entries (- i 1) section)))
-      (when (not (same-name previous e.section))
-        (when (not (name-ok e.section)) (return false))
+      (let previous (config-section t (sub64 i 1)))
+      (when (not (same-name previous section))
+        (when (not (name-ok section)) (return false))
         (emit w 91)
-        (literal w e.section)
+        (literal w section)
         (emit w 93)
         (emit w 10))
-      (literal w e.key)
+      (literal w key)
       (emit w 61)
-      (when (not (write-value w e)) (return false)))
+      (when (not (write-value w e t.pool)) (return false)))
 
     (return true))
 
-  (fn output-size ((n u64)) u64
+  (contract output-size (params (n u64)) (returns u64)
     (bounds (stack 16) (steps 10))
-    (spec
-      (ensures (<= result 4097)))
+    (ensures (<= result 4097)))
 
-    (when (<= n 4096) (return n))
-    (return 4097))
+  (fn output-size (n) (when (<= n 4096) (return n)) (return 4097))
 
-  (fn config-write ((t (ref ConfigTable)) (out (mut-slice u8))) u64
+  (contract config-write (params (t (ref ConfigTable)) (out (mut-slice u8)))
+    (returns u64)
     (uses (read t) (write out))
-    (bounds (stack 4480) (steps 49474803))
-    (spec
-      (ensures (<= result 4097)))
+    (bounds (stack 4536) (steps 46604403))
+    (ensures (<= result 4097)))
 
+  (fn config-write (t out)
     (let (mut scratch) (type (array u8 4096)))
     (let (mut w) (type Sink (Sink scratch 0)))
-    (when (not (render t (ref w))) (return 4097))
+    (when (not (render t (mut-ref w))) (return 4097))
     (let n (output-size w.size))
     (when (== n 4097) (return n))
     (when (not (valid-text (window scratch 0 n))) (return 4097))

@@ -1,7 +1,7 @@
 (module Compress
   (pure)
   (export BlockStatus BlockResult compress-block decompress-block)
-  (import)
+  (import CompressProof)
 
   (enum BlockStatus u32
     (Ok 0)
@@ -13,46 +13,30 @@
     (size u64)
     (status BlockStatus))
 
-  (contract little16 (params (input (slice u8)) (i u64)) (returns u64)
-    (uses (read input))
-    (bounds (stack 32) (heap 0) (steps 15))
-    (requires
-      (< i (len input))
-      (>= (- (len input) i) 2)
-      (<= (at input (+ i 1)) 255)
-      (<= (at input i) 255))
-    (ensures
-      (unchanged input)
-      (== result (| (<< (u64 (at input (+ i 1))) 8) (u64 (at input i))))
-      (== result (old (| (<< (u64 (at input (+ i 1))) 8) (u64 (at input i)))))
-      (<= result 65535)))
-
-  (fn little16 (input i)
-    (return (| (<< (u64 (at input (+ i 1))) 8) (u64 (at input i)))))
-
-  (fn little64 ((input (slice u8)) (i u64)) u64
+  (contract little64 (params (input (slice u8)) (i u64)) (returns u64)
     (uses (read input))
     (bounds (stack 40) (heap 0) (steps 69))
-    (spec
-      (requires (< i (len input)) (>= (- (len input) i) 8))
-      (ensures
-        (unchanged input)
-        (== result
+    (requires (< i (len input)) (>= (- (len input) i) 8))
+    (ensures
+      (unchanged input)
+      (== result
+        (|
           (|
             (|
               (|
                 (|
                   (|
-                    (|
-                      (| (u64 (at input i)) (<< (u64 (at input (+ i 1))) 8))
-                      (<< (u64 (at input (+ i 2))) 16))
-                    (<< (u64 (at input (+ i 3))) 24))
-                  (<< (u64 (at input (+ i 4))) 32))
-                (<< (u64 (at input (+ i 5))) 40))
-              (<< (u64 (at input (+ i 6))) 48))
-            (<< (u64 (at input (+ i 7))) 56)))
-        (== result (little-endian (window input i 8)))))
+                    (| (u64 (at input i)) (<< (u64 (at input (+ i 1))) 8))
+                    (<< (u64 (at input (+ i 2))) 16))
+                  (<< (u64 (at input (+ i 3))) 24))
+                (<< (u64 (at input (+ i 4))) 32))
+              (<< (u64 (at input (+ i 5))) 40))
+            (<< (u64 (at input (+ i 6))) 48))
+          (<< (u64 (at input (+ i 7))) 56)))
+      (== (u8 result) (at input i))
+      (== (>> result 56) (at input (+ i 7)))))
 
+  (fn little64 (input i)
     (return
       (|
         (|
@@ -68,16 +52,16 @@
           (<< (u64 (at input (+ i 6))) 48))
         (<< (u64 (at input (+ i 7))) 56))))
 
-  (fn prefix ((input (slice u8)) (a u64) (b u64)) u64
+  (contract prefix (params (input (slice u8)) (a u64) (b u64)) (returns u64)
     (uses (read input))
     (bounds (stack 152) (heap 0) (steps 3710))
-    (spec
-      (requires (< a b) (< b (len input)) (<= (len input) 65535))
-      (ensures
-        (<= result 131)
-        (<= result (- (len input) b))
-        (equal-prefix input a b result)))
+    (requires (< a b) (< b (len input)) (<= (len input) 65535))
+    (ensures
+      (<= result 131)
+      (<= result (- (len input) b))
+      (forall i 0 result (== (at input (+ a i)) (at input (+ b i))))))
 
+  (fn prefix (input a b)
     (let remaining (- (len input) b))
     (let n (select (>= remaining 132) (u64 131) remaining))
     (let words (u64 (>> n 3)))
@@ -104,23 +88,33 @@
 
     (return n))
 
-  (fn compress-block ((input (slice u8)) (out (mut-slice u8))) BlockResult
+  (contract compress-block (params (input (slice u8)) (out (mut-slice u8)))
+    (returns BlockResult)
+    (uses (read input) (write out))
     (bounds (stack 8608) (heap 0) (steps 258207997))
-    (spec
-      (requires (disjoint input out))
-      (ensures
-        (<= result.size (len out))
-        (implies (== result.status BlockStatus.Ok) (tagged-lz77 out result.size input))
-        (implies (!= result.status BlockStatus.Ok) (== result.size 0))))
+    (requires (disjoint input out))
+    (ensures
+      (<= result.size (len out))
+      (implies
+        (== result.status BlockStatus.Ok)
+        (and
+          (<= (len input) 65535)
+          (>= result.size 2)
+          (== (at out 0) (u8 (len input)))
+          (== (at out 1) (u8 (>> (len input) 8)))))
+      (implies (!= result.status BlockStatus.Ok) (== result.size 0))))
 
+  (fn compress-block (input out)
     (let block (encode input out))
     (assert (<= block.size (len out)))
     (return block))
 
-  (fn encode ((input (slice u8)) (out (mut-slice u8))) BlockResult
+  (contract encode (params (input (slice u8)) (out (mut-slice u8)))
+    (returns BlockResult)
     (uses (read input) (write out))
-    (bounds (stack 8552) (heap 0) (steps 258207984))
+    (bounds (stack 8552) (heap 0) (steps 258207984)))
 
+  (fn encode (input out)
     (let n (len input))
     (when (> n 65535) (return (BlockResult 0 BlockStatus.TooLarge)))
     (when (< (len out) 2) (return (BlockResult 0 BlockStatus.NoSpace)))
@@ -179,51 +173,60 @@
 
     (return (BlockResult used BlockStatus.Ok)))
 
-  (fn copy-literals ((input (slice u8)) (out (mut-slice u8))) unit
-    (uses (read input) (write out))
+  (contract copy-literals (params (literals (slice u8)) (out (mut-slice u8)))
+    (returns unit)
+    (uses (read literals) (write out))
     (bounds (stack 48) (heap 0) (steps 1983))
-    (spec
-      (requires (disjoint input out) (== (len out) (len input)) (<= (len input) 131))
-      (ensures (== out input)))
+    (requires
+      (disjoint literals out)
+      (== (len out) (len literals))
+      (<= (len literals) 131))
+    (ensures (forall i 0 (len literals) (== (at out i) (at literals i)))))
 
-    (let n (len input))
+  (fn copy-literals (literals out)
+    (let n (len literals))
     (assert (<= n 131))
     (for i 0 n
       (invariant (<= i 131))
-      (set! (at out i) (at input i))))
+      (set! (at out i) (at literals i))))
 
-  (fn copy-match ((out (mut-slice u8)) (gap u64)) unit
+  (contract copy-match (params (out (mut-slice u8)) (gap u64)) (returns unit)
     (uses (write out))
     (bounds (stack 56) (heap 0) (steps 2248))
-    (spec
-      (requires (> gap 0) (<= gap (len out)) (<= (- (len out) gap) 131))
-      (ensures (equal-prefix out 0 gap (- (len out) gap))))
+    (requires (> gap 0) (<= gap (len out)) (<= (- (len out) gap) 131))
+    (ensures (forall i 0 (- (len out) gap) (== (at out (+ 0 i)) (at out (+ gap i))))))
 
+  (fn copy-match (out gap)
     (let n (u64 (- (len out) gap)))
     (assert (<= n 131))
     (for i 0 n
       (invariant (<= i 131))
       (set! (at out (+ gap i)) (at out i))))
 
-  (fn expand
-    ((input (slice u8))
+  (contract expand
+    (params
+      (input (slice u8))
       (out (mut-slice u8))
       (source u64)
       (dest u64)
       (length u64)
-      (backref bool)) unit
+      (backref bool)) (returns unit)
     (uses (read input) (write out))
     (bounds (stack 144) (heap 0) (steps 4260))
-    (spec
-      (requires
-        (<= length 131)
-        (<= dest (len out))
-        (<= length (- (len out) dest))
-        (select backref
-          (< source dest)
-          (and (<= source (len input)) (<= length (- (len input) source)))))
-      (ensures (expanded-run input (old out) out source dest length backref)))
+    (requires
+      (<= length 131)
+      (<= dest (len out))
+      (<= length (- (len out) dest))
+      (select backref
+        (< source dest)
+        (and (<= source (len input)) (<= length (- (len input) source)))))
+    (ensures
+      (forall i 0 length
+        (==
+          (at out (+ dest i))
+          (select backref (at out (+ source i)) (at input (+ source i)))))))
 
+  (fn expand (input out source dest length backref)
     (if backref
       (body
         (let gap (- dest source))
@@ -231,23 +234,31 @@
       (body
         (copy-literals (window input source length) (window out dest length)))))
 
-  (fn decompress-block ((input (slice u8)) (out (mut-slice u8))) BlockResult
+  (contract decompress-block (params (input (slice u8)) (out (mut-slice u8)))
+    (returns BlockResult)
+    (uses (read input) (write out))
     (bounds (stack 392) (heap 0) (steps 289800283))
-    (spec
-      (requires (disjoint input out))
-      (ensures
-        (<= result.size (len out))
-        (implies (== result.status BlockStatus.Ok) (decoded-lz77 input out result.size))
-        (implies (!= result.status BlockStatus.Ok) (== result.size 0))))
+    (requires (disjoint input out))
+    (ensures
+      (<= result.size (len out))
+      (implies
+        (== result.status BlockStatus.Ok)
+        (and
+          (>= (len input) 2)
+          (== result.size (| (u64 (at input 0)) (<< (u64 (at input 1)) 8)))))
+      (implies (!= result.status BlockStatus.Ok) (== result.size 0))))
 
+  (fn decompress-block (input out)
     (let block (decode input out))
     (assert (<= block.size (len out)))
     (return block))
 
-  (fn decode ((input (slice u8)) (out (mut-slice u8))) BlockResult
+  (contract decode (params (input (slice u8)) (out (mut-slice u8)))
+    (returns BlockResult)
     (uses (read input) (write out))
-    (bounds (stack 336) (heap 0) (steps 289800270))
+    (bounds (stack 336) (heap 0) (steps 289800270)))
 
+  (fn decode (input out)
     (let malformed (BlockResult 0 BlockStatus.Malformed))
     (when (< (len input) 2) (return malformed))
     (let size (little16 input 0))

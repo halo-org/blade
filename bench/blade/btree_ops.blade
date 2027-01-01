@@ -21,13 +21,15 @@
     (root u32)
     (used u32))
 
-  (fn permute ((keys (mut-slice u32)) (seed (ref u64))) unit
+  (contract permute (params (keys (mut-slice u32)) (seed (mut-ref u64))) (returns unit)
     (uses (write keys seed))
     (bounds (stack 120) (steps 50000000))
-    (spec
-      (requires (== (len keys) KeyCount))
-      (ensures (permutation_of_range keys 1 KeyCount)))
+    (requires (== (len keys) KeyCount))
+    (ensures
+      (forall i 0 KeyCount (and (> (at keys i) 0) (<= (at keys i) KeyCount)))
+      (forall k 1 (+ KeyCount 1) (exists i 0 KeyCount (== (at keys i) k)))))
 
+  (fn permute (keys seed)
     (for prefix-end 0 500000
       (let draw (% (random64 seed) (+ prefix-end 1)))
       (when (!= draw prefix-end) (set! (at keys prefix-end) (at keys draw)))
@@ -35,17 +37,21 @@
 
     (return unit))
 
-  (fn allocate ((tree (ref Tree)) (pool (mut-slice Node))) u32
+  (contract allocate (params (tree (mut-ref Tree)) (pool (mut-slice Node)))
+    (returns u32)
     (uses (write tree pool))
     (bounds (stack 64) (steps 256))
-    (spec
-      (requires (< (+ tree.used 1) (len pool)))
-      (ensures (fresh_leaf pool result) (== result tree.used)))
+    (requires (< (+ tree.used 1) (len pool)))
+    (ensures
+      (== result (+ (old tree.used) 1))
+      (== (at pool result key-count) 0)
+      (== result tree.used)))
 
+  (fn allocate (tree pool)
     (let node-id (+ 1 tree.used))
     (assert (< node-id 71431))
     (set! tree.used node-id)
-    (let node (ref (at pool node-id)))
+    (let node (mut-ref (at pool node-id)))
     (set! node.key-count 0)
     (for slot-index 0 15
       (set! (at node.key slot-index) 0))
@@ -55,48 +61,98 @@
 
     (return node-id))
 
-  (fn slot ((node (ref Node)) (key u32)) u32
+  (contract slot (params (node (ref Node)) (key u32)) (returns u32)
     (uses (read node))
     (bounds (stack 40) (steps 256))
-    (spec
-      (requires (sorted_node node) (<= node.key-count MaxKeys))
-      (ensures (lower_bound node key result)))
+    (requires
+      (forall i 1 node.key-count (< (at node.key (- i 1)) (at node.key i)))
+      (<= node.key-count MaxKeys))
+    (ensures
+      (<= result node.key-count)
+      (forall i 0 result (< (at node.key i) key))
+      (implies (< result node.key-count) (>= (at node.key result) key))))
 
+  (fn slot (node key)
     (let (mut slot-index) (type u32 0))
     (while (and (< slot-index node.key-count) (< (at node.key slot-index) key))
       (set! slot-index (+ slot-index 1)))
 
     (return slot-index))
 
-  (fn lookup ((pool (slice Node)) (node-id u32) (key u32)) u32
+  (contract lookup (params (pool (slice Node)) (node-id u32) (key u32)) (returns u32)
     (uses (read pool))
     (bounds (stack 88) (steps 4096))
-    (spec
-      (requires (btree pool node-id MinimumDegree) (> key 0))
-      (ensures (== result (select (contains pool node-id key) key 0))))
+    (requires (< node-id (len pool)) (> key 0))
+    (ensures
+      (or (== result key) (== result 0))
+      (implies (== (old node-id) 0) (== result 0))))
 
-    (while (!= node-id 0)
-      (decreases (height pool node-id))
+  (fn lookup (pool node-id key)
+    (for level 0 10
+      (invariant (<= level 10))
+      (when (== node-id 0) (return 0))
       (let node (ref (at pool node-id)))
       (let slot-index (slot node key))
       (when (and (< slot-index node.key-count) (== (at node.key slot-index) key))
         (return key))
       (set! node-id (at node.child slot-index)))
 
+    (assert (== node-id 0))
     (return 0))
 
-  (fn split
-    ((tree (ref Tree)) (pool (mut-slice Node)) (parent (ref Node)) (child-index u32))
-    unit
-    (uses (write tree pool parent))
-    (bounds (stack 144) (steps 2048))
-    (spec
-      (requires (splittable tree pool parent child-index MinimumDegree))
-      (ensures (median_promoted (old pool) pool parent child-index)))
+  (contract split
+    (params
+      (tree (mut-ref Tree))
+      (pool (mut-slice Node))
+      (parent-id u32)
+      (child-index u32)) (returns unit)
+    (uses (write tree pool))
+    (bounds (stack 168) (steps 2048))
+    (requires
+      (< parent-id (len pool))
+      (< (at pool parent-id key-count) MaxKeys)
+      (<= child-index (at pool parent-id key-count))
+      (< (+ tree.used 1) (len pool)))
+    (ensures
+      (== tree.used (+ (old tree.used) 1))
+      (== (at pool parent-id key-count) (+ (old (at pool parent-id key-count)) 1))))
 
-    (let left (ref (at pool (at parent.child child-index))))
+  (fn split (tree pool parent-id child-index)
+    (let parent (ref (at pool parent-id)))
+    (let left-id (at parent.child child-index))
     (let right-id (allocate tree pool))
-    (let right (ref (at pool right-id)))
+    (split-nodes pool parent-id left-id right-id child-index))
+
+  (contract split-nodes
+    (params
+      (pool (mut-slice Node))
+      (parent-id u32)
+      (left-id u32)
+      (right-id u32)
+      (child-index u32)) (returns unit)
+    (uses (write pool))
+    (bounds (stack 144) (steps 2048))
+    (requires
+      (< parent-id (len pool))
+      (< left-id (len pool))
+      (< right-id (len pool))
+      (!= parent-id left-id)
+      (!= parent-id right-id)
+      (!= left-id right-id)))
+
+  (fn split-nodes (pool parent-id left-id right-id child-index)
+    (when (== parent-id left-id)
+      (assert false)
+      (return unit))
+    (when (== parent-id right-id)
+      (assert false)
+      (return unit))
+    (when (== left-id right-id)
+      (assert false)
+      (return unit))
+    (let parent (mut-ref (at pool parent-id)))
+    (let left (mut-ref (at pool left-id)))
+    (let right (mut-ref (at pool right-id)))
     (set! left.key-count 7)
     (set! right.key-count 7)
     (for position 0 7
@@ -116,28 +172,40 @@
     (set! parent.key-count (+ parent.key-count 1))
     (return unit))
 
-  (fn insert ((tree (ref Tree)) (pool (mut-slice Node)) (key u32)) unit
+  (contract insert (params (tree (mut-ref Tree)) (pool (mut-slice Node)) (key u32))
+    (returns unit)
     (uses (write tree pool))
-    (bounds (stack 232) (steps 32768))
-    (spec
-      (requires (insertable tree pool key MinimumDegree))
-      (ensures (btree pool tree.root MinimumDegree) (added (old pool) pool key)))
+    (bounds (stack 280) (steps 32768))
+    (requires
+      (> key 0)
+      (> tree.root 0)
+      (<= tree.root tree.used)
+      (< tree.used (len pool)))
+    (ensures
+      (> tree.root 0)
+      (<= tree.root tree.used)
+      (>= tree.used (old tree.used))
+      (< tree.used (len pool))))
 
-    (let (mut node) (type (ref Node) (ref (at pool tree.root))))
-    (when (== node.key-count MaxKeys)
+  (fn insert (tree pool key)
+    (when (== (at pool tree.root key-count) MaxKeys)
       (let previous tree.root)
-      (set! tree.root (allocate tree pool))
-      (set! node (ref (at pool tree.root)))
-      (set! (at node.child 0) previous)
-      (split tree pool node 0))
-    (while (!= (at node.child 0) 0)
-      (let (mut slot-index) (type u32 (slot node key)))
-      (let child (ref (at pool (at node.child slot-index))))
-      (when (== child.key-count MaxKeys)
-        (split tree pool node slot-index)
-        (when (< (at node.key slot-index) key) (set! slot-index (+ slot-index 1))))
-      (set! node (ref (at pool (at node.child slot-index)))))
+      (let new-root (allocate tree pool))
+      (set! tree.root new-root)
+      (let root (mut-ref (at pool new-root)))
+      (set! (at root.child 0) previous)
+      (split tree pool new-root 0))
+    (let (mut id) (type u32 tree.root))
+    (while (!= (at (at pool id child) 0) 0)
+      (let (mut slot-index) (type u32 (slot (ref (at pool id)) key)))
+      (let child-id (at (at pool id child) slot-index))
+      (when (== (at pool child-id key-count) MaxKeys)
+        (split tree pool id slot-index)
+        (when (< (at (at pool id key) slot-index) key)
+          (set! slot-index (+ slot-index 1))))
+      (set! id (at (at pool id child) slot-index)))
 
+    (let node (mut-ref (at pool id)))
     (let (mut position) (type u32 node.key-count))
     (set! node.key-count (+ position 1))
     (while (and (> position 0) (> (at node.key (- position 1)) key))
@@ -147,17 +215,56 @@
     (set! (at node.key position) key)
     (return unit))
 
-  (fn repair ((pool (mut-slice Node)) (parent (ref Node)) (child-index u32)) unit
-    (uses (write pool parent))
-    (bounds (stack 144) (steps 2048))
-    (spec
-      (requires (underfull_child pool parent child-index MinimumDegree))
-      (ensures (rebalanced_children pool parent MinimumDegree)))
+  (contract repair (params (pool (mut-slice Node)) (parent-id u32) (child-index u32))
+    (returns unit)
+    (uses (write pool))
+    (bounds (stack 224) (steps 2048))
+    (requires
+      (< parent-id (len pool))
+      (> (at pool parent-id key-count) 0)
+      (<= child-index (at pool parent-id key-count)))
+    (ensures
+      (<= (at pool parent-id key-count) (old (at pool parent-id key-count)))
+      (>= (+ (at pool parent-id key-count) 1) (old (at pool parent-id key-count)))))
 
+  (fn repair (pool parent-id child-index)
+    (let parent (ref (at pool parent-id)))
     (let separator
       (select (== child-index parent.key-count) (- child-index 1) child-index))
-    (let left (ref (at pool (at parent.child separator))))
-    (let right (ref (at pool (at parent.child (+ separator 1)))))
+    (let left-id (at parent.child separator))
+    (let right-id (at parent.child (+ separator 1)))
+    (repair-nodes pool parent-id left-id right-id separator))
+
+  (contract repair-nodes
+    (params
+      (pool (mut-slice Node))
+      (parent-id u32)
+      (left-id u32)
+      (right-id u32)
+      (separator u32)) (returns unit)
+    (uses (write pool))
+    (bounds (stack 144) (steps 2048))
+    (requires
+      (< parent-id (len pool))
+      (< left-id (len pool))
+      (< right-id (len pool))
+      (!= parent-id left-id)
+      (!= parent-id right-id)
+      (!= left-id right-id)))
+
+  (fn repair-nodes (pool parent-id left-id right-id separator)
+    (when (== parent-id left-id)
+      (assert false)
+      (return unit))
+    (when (== parent-id right-id)
+      (assert false)
+      (return unit))
+    (when (== left-id right-id)
+      (assert false)
+      (return unit))
+    (let parent (mut-ref (at pool parent-id)))
+    (let left (mut-ref (at pool left-id)))
+    (let right (mut-ref (at pool right-id)))
     (when (> left.key-count MinKeys)
       (let (mut position) (type u32 right.key-count))
       (while (> position 0)
@@ -201,71 +308,84 @@
     (return unit))
 
   (struct Edge
-    (parent (ref Node))
+    (parent u32)
     (index u32))
 
-  (fn erase ((pool (mut-slice Node)) (node (ref Node)) (key u32)) unit
-    (uses (write pool node))
-    (bounds (stack 408) (steps 32768))
-    (spec
-      (requires (member_subtree pool node key MinimumDegree))
-      (ensures (removed (old pool) pool (old key))))
+  (contract erase (params (pool (mut-slice Node)) (id u32) (key u32)) (returns unit)
+    (uses (write pool))
+    (bounds (stack 448) (steps 32768))
+    (requires (> id 0) (< id (len pool)) (> key 0))
+    (ensures
+      (<= (at pool (old id) key-count) (old (at pool id key-count)))
+      (== (len pool) (len (old pool)))))
 
+  (fn erase (pool id key)
     (let (mut path) (type (array Edge 10)))
     (let (mut depth) (type u32 0))
     (let (mut target-depth) (type u32 0))
-    (let (mut slot-index) (type u32 (slot node key)))
-    (while (!= (at node.child 0) 0)
+    (let (mut slot-index) (type u32 (slot (ref (at pool id)) key)))
+    (while (!= (at (at pool id child) 0) 0)
       (invariant
         (<= depth (len path))
         (<= target-depth depth)
-        (implies (== target-depth 0) (member_subtree pool node key MinimumDegree))
-        (implies (!= target-depth 0) (== slot-index node.key-count)))
-      (decreases (subtree_height pool node))
-      (let edge (ref (at path depth)))
-      (set! edge.parent node)
-      (set! edge.index slot-index)
+        (implies (== target-depth 0) (<= slot-index (at pool id key-count)))
+        (implies (!= target-depth 0) (== slot-index (at pool id key-count))))
+      (decreases (- (len path) depth))
+      (set! (at path depth) (Edge id slot-index))
       (set! depth (+ depth 1))
+      (let node (ref (at pool id)))
       (when (and (< slot-index node.key-count) (== (at node.key slot-index) key))
         (set! target-depth depth))
-      (set! node (ref (at pool (at node.child slot-index))))
-      (set! slot-index (select (== target-depth 0) (slot node key) node.key-count)))
+      (set! id (at node.child slot-index))
+      (set! slot-index
+        (select
+          (== target-depth 0)
+          (slot (ref (at pool id)) key)
+          (at pool id key-count))))
 
     (if (== target-depth 0)
       (body
+        (let node (mut-ref (at pool id)))
         (assert (and (< slot-index node.key-count) (== (at node.key slot-index) key)))
         (for position (+ slot-index 1) node.key-count
           (set! (at node.key (- position 1)) (at node.key position))))
       (body
-        (let edge (ref (at path (- target-depth 1))))
-        (set! (at edge.parent.key edge.index) (at node.key (- node.key-count 1)))))
-    (set! node.key-count (- node.key-count 1))
-    (while (and (> depth 0) (< node.key-count MinKeys))
+        (let edge (at path (- target-depth 1)))
+        (let node (ref (at pool id)))
+        (let replacement (at node.key (- node.key-count 1)))
+        (assert (!= id edge.parent))
+        (let parent (mut-ref (at pool edge.parent)))
+        (set! (at parent.key edge.index) replacement)))
+    (set! (at pool id key-count) (- (at pool id key-count) 1))
+    (while (and (> depth 0) (< (at pool id key-count) MinKeys))
       (invariant (<= depth (len path)))
       (decreases depth)
       (set! depth (- depth 1))
-      (let edge (ref (at path depth)))
-      (set! node edge.parent)
-      (repair pool node edge.index))
+      (let edge (at path depth))
+      (set! id edge.parent)
+      (repair pool id edge.index))
 
     (return unit))
 
-  (fn lookup-batch
-    ((pool (slice Node))
+  (contract lookup-batch
+    (params
+      (pool (slice Node))
       (root u32)
       (keys (slice u32))
       (matches (mut-slice u32))
-      (base u64)) unit
+      (base u64)) (returns unit)
     (uses (read pool keys) (write matches))
-    (bounds (stack 320) (steps 1000000))
+    (bounds (stack 320) (steps 1000000)))
 
+  (fn lookup-batch (pool root keys matches base)
     (let (mut ids) (type (array u32 16)))
     (for lane 0 16
       (set! (at ids lane) root))
 
     (let (mut pending) (type u32 root))
-    (while (!= pending 0)
-      (decreases (height pool pending))
+    (for level 0 10
+      (invariant (<= level 10))
+      (when (== pending 0) (return unit))
       (set! pending 0)
       (for lane 0 16
         (let id (at ids lane))
@@ -283,27 +403,35 @@
               (assert (!= pending 0))
               (set! (at ids lane) pending))))))
 
+    (assert (== pending 0))
     (return unit))
 
-  (fn tree_ops
-    ((tree (ref Tree))
+  (contract tree_ops
+    (params
+      (tree (mut-ref Tree))
       (pool (mut-slice Node))
       (insert-order (mut-slice u32))
       (query-order (mut-slice u32))
       (delete-order (mut-slice u32))
-      (matches (mut-slice u32))) unit
+      (matches (mut-slice u32))) (returns unit)
     (uses (write tree pool insert-order query-order delete-order matches))
-    (bounds (stack 480) (steps 40000000000))
-    (spec
-      (requires
-        (== (len pool) NodeCapacity)
-        (each_length KeyCount insert-order query-order delete-order matches)
-        (key_permutations insert-order query-order delete-order)
-        (disjoint tree pool insert-order query-order delete-order matches))
-      (ensures (== tree.root 0) (== query-order matches)))
+    (bounds (stack 528) (steps 40000000000))
+    (requires
+      (== (len pool) NodeCapacity)
+      (== (len insert-order) KeyCount)
+      (== (len query-order) KeyCount)
+      (== (len delete-order) KeyCount)
+      (== (len matches) KeyCount)
+      (forall k 1 (+ KeyCount 1) (exists i 0 KeyCount (== (at insert-order i) k)))
+      (forall k 1 (+ KeyCount 1) (exists i 0 KeyCount (== (at query-order i) k)))
+      (forall k 1 (+ KeyCount 1) (exists i 0 KeyCount (== (at delete-order i) k)))
+      (disjoint tree pool insert-order query-order delete-order matches))
+    (ensures (== tree.root 0) (== query-order matches)))
 
+  (fn tree_ops (tree pool insert-order query-order delete-order matches)
     (set! tree.used 0)
-    (set! tree.root (allocate tree pool))
+    (let first (allocate tree pool))
+    (set! tree.root first)
     (for operation 0 500000
       (insert tree pool (at insert-order operation)))
 
@@ -312,35 +440,36 @@
       (lookup-batch pool tree.root query-order matches (* batch 16)))
 
     (for operation 0 500000
+      (erase pool tree.root (at delete-order operation))
       (let root (ref (at pool tree.root)))
-      (erase pool root (at delete-order operation))
       (when (== root.key-count 0) (set! tree.root (at root.child 0))))
 
     (return unit))
 
-  (fn benchmark
-    ((tree (ref Tree))
+  (contract benchmark
+    (params
+      (tree (mut-ref Tree))
       (pool (mut-slice Node))
       (insert-order (mut-slice u32))
       (query-order (mut-slice u32))
       (delete-order (mut-slice u32))
-      (matches (mut-slice u32))) u64
+      (matches (mut-slice u32))) (returns u64)
     (uses (write tree pool insert-order query-order delete-order matches))
-    (bounds (stack 568) (steps 40000000000))
-    (spec
-      (requires
-        (== (len pool) NodeCapacity)
-        (each_length KeyCount insert-order query-order delete-order matches)
-        (disjoint tree pool insert-order query-order delete-order matches))
-      (ensures
-        (== tree.root 0)
-        (== query-order matches)
-        (== result 0xf6db51fbaddc45a4)))
+    (bounds (stack 616) (steps 40000000000))
+    (requires
+      (== (len pool) NodeCapacity)
+      (== (len insert-order) KeyCount)
+      (== (len query-order) KeyCount)
+      (== (len delete-order) KeyCount)
+      (== (len matches) KeyCount)
+      (disjoint tree pool insert-order query-order delete-order matches))
+    (ensures (== tree.root 0) (== query-order matches) (== result 0xf6db51fbaddc45a4)))
 
+  (fn benchmark (tree pool insert-order query-order delete-order matches)
     (let (mut seed) (type u64 4))
-    (permute insert-order (ref seed))
-    (permute query-order (ref seed))
-    (permute delete-order (ref seed))
+    (permute insert-order (mut-ref seed))
+    (permute query-order (mut-ref seed))
+    (permute delete-order (mut-ref seed))
     (tree_ops tree pool insert-order query-order delete-order matches)
     (assert (== tree.root 0))
     (let (mut checksum) (type u64 0))

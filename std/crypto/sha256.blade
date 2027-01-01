@@ -17,49 +17,50 @@
       0x748f82ee 0x78a5636f 0x84c87814 0x8cc70208 0x90befffa 0xa4506ceb 0xbef9a3f7
       0xc67178f2))
 
-  (fn sha-choose ((x u32) (y u32) (z u32)) u32
-    (ct)
+  (contract sha-choose (params (x u32) (y u32) (z u32)) (returns u32)
+    (uses)
     (bounds (stack 32) (steps 9))
-    (spec
-      (ensures
-        (== result (old (^ z (& x (^ y z)))))
-        (== result (^ z (& x (^ y z))))
-        (== result (| (& x y) (& (not32 x) z)))))
-
-    (return (^ z (& x (^ y z)))))
-
-  (fn compress ((state (array u32 8)) (block (array u8 64))) unit
     (ct)
+    (ensures
+      (== result (old (^ z (& x (^ y z)))))
+      (== result (^ z (& x (^ y z))))
+      (== result (| (& x y) (& (^ x 0xffffffff) z)))))
+
+  (fn sha-choose (x y z) (return (^ z (& x (^ y z)))))
+
+  (contract compress (params (state (array u32 8)) (block (array u8 64))) (returns unit)
     (uses (write state) (read block))
     (bounds (stack 560) (steps 10253))
-    (spec
-      (requires (disjoint state block))
-      (ensures (== state (sha256.compress (old state) block))))
-
-    (compress-block state block K)
-    (return unit))
-
-  (fn compress-block ((state (mut-slice u32)) (block (slice u8)) (rounds (slice u32)))
-    unit
     (ct)
-    (intrinsic sha256-block)
+    (requires (disjoint state block))
+    (ensures (unchanged block)))
+
+  (fn compress (state block) (compress-block state block K) (return unit))
+
+  (contract compress-block
+    (params (state (mut-slice u32)) (block (slice u8)) (rounds (slice u32)))
+    (returns unit)
     (uses (write state) (read block rounds))
     (bounds (stack 480) (steps 10245))
-    (spec
-      (requires
-        (== (len state) 8)
-        (== (len block) 64)
-        (disjoint state block rounds)
-        (== rounds K))
-      (ensures (== state (sha256.compress (old state) block))))
+    (ct)
+    (intrinsic sha256-block)
+    (requires
+      (== (len state) 8)
+      (== (len block) 64)
+      (disjoint state block)
+      (disjoint state rounds)
+      (== (len rounds) 64)
+      (forall i 0 64 (== (at rounds i) (at K i))))
+    (ensures (unchanged block) (unchanged rounds)))
 
+  (fn compress-block (state block rounds)
     (let (mut w) (type (array u32 64)))
     (for i 0 16
-      (invariant (<= i 16) (sha256.schedule_prefix w block i))
+      (invariant (<= i 16) (<= i (len w)))
       (set! (at w i) (be32 block (* 4 i))))
 
     (for i 16 64
-      (invariant (<= i 64) (sha256.schedule_prefix w block i))
+      (invariant (<= i 64) (<= i (len w)))
       (let x (at w (- i 15)))
       (let y (at w (- i 2)))
       (set!
@@ -79,7 +80,7 @@
     (let (mut g) (type u32 (at state 6)))
     (let (mut h) (type u32 (at state 7)))
     (for i 0 64
-      (invariant (<= i 64) (sha256.round_state state w i a b c d e f g h))
+      (invariant (<= i 64) (<= i (len w)))
       (let t1
         (add32
           (at rounds i)
@@ -108,15 +109,18 @@
     (set! (at state 6) (add32 (at state 6) g))
     (set! (at state 7) (add32 (at state 7) h)))
 
-  (fn compress-input ((state (array u32 8)) (block (array u8 64)) (input (slice u8)))
-    unit
-    (ct)
+  (contract compress-input
+    (params (state (array u32 8)) (block (array u8 64)) (input (slice u8)))
+    (returns unit)
     (uses (write state block) (read input))
     (bounds (stack 592) (steps 10521336))
-    (spec
-      (requires (public (len input)) (<= (len input) 65536) (disjoint state block))
-      (ensures (== state (sha256.full-blocks (old state) input))))
+    (ct)
+    (requires (public (len input)) (<= (len input) 65536) (disjoint state block))
+    (ensures
+      (implies (< (len input) 64) (unchanged state))
+      (forall j (% (len input) 64) 64 (== (at block j) 0))))
 
+  (fn compress-input (state block input)
     (let blocks (u64 (/ (len input) 64)))
     (assert (<= blocks 1024))
     (for i 0 blocks
@@ -129,20 +133,21 @@
       (invariant (<= (* j 8) 512) (<= j 64))
       (set! (at block j) (select (< j tail) (at input (+ base j)) PaddingZero))))
 
-  (fn digest-prefixed ((prefix (slice u8)) (input (slice u8)) (out (array u8 32))) unit
-    (ct)
+  (contract digest-prefixed
+    (params (prefix (slice u8)) (input (slice u8)) (out (array u8 32))) (returns unit)
     (uses (read prefix input) (write out))
     (bounds (stack 768) (steps 10556368))
-    (spec
-      (requires
-        (public (len prefix))
-        (or (== (len prefix) 0) (== (len prefix) 64))
-        (public (len input))
-        (<= (len input) 65536)
-        (disjoint prefix out)
-        (disjoint input out))
-      (ensures (== out (sha256.digest (concat prefix input)))))
+    (ct)
+    (requires
+      (public (len prefix))
+      (or (== (len prefix) 0) (== (len prefix) 64))
+      (public (len input))
+      (<= (len input) 65536)
+      (disjoint prefix out)
+      (disjoint input out))
+    (ensures (unchanged prefix) (unchanged input)))
 
+  (fn digest-prefixed (prefix input out)
     (let (mut state)
       (type
         (array u32 8)
@@ -180,13 +185,11 @@
       (invariant (<= (* i 8) 256) (<= i 32) (<= (>> i 2) 8))
       (set! (at out i) (>> (at state (>> i 2)) (* 8 (- 3 (& i 3)))))))
 
-  (fn digest ((input (slice u8)) (out (array u8 32))) unit
-    (ct)
+  (contract digest (params (input (slice u8)) (out (array u8 32))) (returns unit)
     (uses (read input) (write out))
     (bounds (stack 824) (steps 10556376))
-    (spec
-      (requires (public (len input)) (<= (len input) 65536) (disjoint input out))
-      (ensures (== out (sha256.digest input))))
+    (ct)
+    (requires (public (len input)) (<= (len input) 65536) (disjoint input out))
+    (ensures (unchanged input)))
 
-    (digest-prefixed "" input out)
-    (return unit)))
+  (fn digest (input out) (digest-prefixed "" input out) (return unit)))

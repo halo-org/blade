@@ -2,8 +2,32 @@
   (export main)
   (import Sha256 Sha512 Hmac Hkdf ChaCha20 AeadStream NetAddr Generators PropertyCli)
 
+  (enum Domain u8
+    (None 0)
+    (Sha256 1)
+    (Sha512 2)
+    (Hmac 3)
+    (Hkdf 4)
+    (Chacha20 5)
+    (Stream 6)
+    (Ip 7)
+    (Cidr 8))
+
+  (contract label (params (domain Domain)) (returns (slice u8)))
+
+  (fn label (domain)
+    (when (== domain Domain.Sha256) (return "sha256"))
+    (when (== domain Domain.Sha512) (return "sha512"))
+    (when (== domain Domain.Hmac) (return "hmac"))
+    (when (== domain Domain.Hkdf) (return "hkdf"))
+    (when (== domain Domain.Chacha20) (return "chacha20"))
+    (when (== domain Domain.Stream) (return "stream"))
+    (when (== domain Domain.Ip) (return "ip"))
+    (when (== domain Domain.Cidr) (return "cidr"))
+    "")
+
   (struct Result
-    (name (slice u8))
+    (domain Domain)
     (expected u64)
     (actual u64))
 
@@ -11,9 +35,11 @@
     (array u8 18)
     (items 0 1 15 16 17 31 32 33 55 56 63 64 65 111 112 127 128 129))
 
-  (fn equal ((label (slice u8)) (want (slice u8)) (got (slice u8))) Result
-    (uses (read label want got))
+  (contract equal (params (label Domain) (want (slice u8)) (got (slice u8)))
+    (returns Result)
+    (uses (read want got)))
 
+  (fn equal (label want got)
     (let n (len want))
     (when (!= n (len got)) (return (Result label n (len got))))
     (assert (<= n 516))
@@ -22,19 +48,20 @@
 
     (return (Result label n n)))
 
-  (fn hashes ((data (slice u8)) (parts (slice u64))) Result
-    (uses (read data parts))
+  (contract hashes (params (data (slice u8)) (parts (slice u64))) (returns Result)
+    (uses (read data parts)))
 
+  (fn hashes (data parts)
     (let n (len data))
     (let split (select (< n 64) (u64 0) (u64 64)))
     (let (mut expected) (type (array u8 32)))
     (let (mut actual) (type (array u8 32)))
     (digest data expected)
     (digest-prefixed (window data 0 split) (window data split (- n split)) actual)
-    (let sha (equal "sha256" expected actual))
+    (let sha (equal Domain.Sha256 expected actual))
     (when (!= sha.expected sha.actual) (return sha))
     (let (mut whole) (type (array u8 64)))
-    (when (not (sha512 data whole)) (return (Result "sha512" 1 0)))
+    (when (not (sha512 data whole)) (return (Result Domain.Sha512 1 0)))
     (let count (len parts))
     (assert (<= count 4))
     (let (mut cut) (type u64 0))
@@ -43,50 +70,56 @@
       (let (mut joined) (type (array u8 64)))
       (let prefix (window data 0 cut))
       (let suffix (window data cut (- n cut)))
-      (when (not (sha512-prefixed prefix suffix joined)) (return (Result "sha512" 1 0)))
-      (let check (equal "sha512" whole joined))
+      (when (not (sha512-prefixed prefix suffix joined))
+        (return (Result Domain.Sha512 1 0)))
+      (let check (equal Domain.Sha512 whole joined))
       (when (!= check.expected check.actual) (return check)))
 
     (return sha))
 
-  (fn authenticators ((key (slice u8)) (data (slice u8))) Result
-    (uses (read key data))
+  (contract authenticators (params (key (slice u8)) (data (slice u8))) (returns Result)
+    (uses (read key data)))
 
+  (fn authenticators (key data)
     (let (mut tag) (type (array u8 32)))
     (hmac-sha256 key data tag)
     (let full (hmac-verify key data tag))
-    (when (!= full 1) (return (Result "hmac" 1 full)))
+    (when (!= full 1) (return (Result Domain.Hmac 1 full)))
     (let short (hmac-verify-128 key data (window tag 0 16)))
-    (when (!= short 1) (return (Result "hmac" 1 short)))
+    (when (!= short 1) (return (Result Domain.Hmac 1 short)))
     (for i 0 32
       (let original (at tag i))
       (set! (at tag i) (^ original 1))
       (let accepted (hmac-verify key data tag))
-      (when (!= accepted 0) (return (Result "hmac" 0 accepted)))
+      (when (!= accepted 0) (return (Result Domain.Hmac 0 accepted)))
       (set! (at tag i) original))
 
     (let (mut prk) (type (array u8 32)))
-    (when (not (hkdf-extract key data prk)) (return (Result "hkdf" 1 0)))
-    (let extracted (equal "hkdf" tag prk))
+    (when (not (hkdf-extract key data prk)) (return (Result Domain.Hkdf 1 0)))
+    (let extracted (equal Domain.Hkdf tag prk))
     (when (!= extracted.expected extracted.actual) (return extracted))
     (let (mut combined) (type (array u8 65)))
     (let (mut derived) (type (array u8 65)))
-    (when (not (hkdf-sha256 key data "context" combined)) (return (Result "hkdf" 1 0)))
-    (when (not (hkdf-expand prk "context" derived)) (return (Result "hkdf" 1 0)))
-    (return (equal "hkdf" combined derived)))
+    (when (not (hkdf-sha256 key data "context" combined))
+      (return (Result Domain.Hkdf 1 0)))
+    (when (not (hkdf-expand prk "context" derived)) (return (Result Domain.Hkdf 1 0)))
+    (return (equal Domain.Hkdf combined derived)))
 
-  (fn crypt ((key (slice u8)) (data (slice u8)) (out (mut-slice u8))) bool
-    (ct)
+  (contract crypt (params (key (slice u8)) (data (slice u8)) (out (mut-slice u8)))
+    (returns bool)
     (uses (read key data) (write out))
+    (ct))
 
-    (return (chacha20-xor key 0 "nonce-000001" data out)))
+  (fn crypt (key data out) (return (chacha20-xor key 0 "nonce-000001" data out)))
 
-  (fn chunks ((key (slice u8)) (data (slice u8)) (parts (slice u64))) Result
-    (uses (read key data parts))
+  (contract chunks (params (key (slice u8)) (data (slice u8)) (parts (slice u64)))
+    (returns Result)
+    (uses (read key data parts)))
 
+  (fn chunks (key data parts)
     (let (mut cipher) (type (array u8 516)))
     (let wire (window cipher 0 (len data)))
-    (when (not (crypt key data wire)) (return (Result "chacha20" 1 0)))
+    (when (not (crypt key data wire)) (return (Result Domain.Chacha20 1 0)))
     (let (mut output) (type (array u8 516)))
     (let (mut pos) (type u64 0))
     (let count (len parts))
@@ -95,20 +128,22 @@
       (set! pos (+ pos (at parts i)))
       (let src (window wire 0 pos))
       (let dst (window output 0 pos))
-      (when (not (crypt key src dst)) (return (Result "chacha20" 1 0)))
-      (let got (equal "chacha20" (window data 0 pos) dst))
+      (when (not (crypt key src dst)) (return (Result Domain.Chacha20 1 0)))
+      (let got (equal Domain.Chacha20 (window data 0 pos) dst))
       (when (!= got.expected got.actual) (return got)))
 
-    (return (equal "chacha20" data (window output 0 pos))))
+    (return (equal Domain.Chacha20 data (window output 0 pos))))
 
-  (fn records ((key (slice u8)) (salt (slice u8)) (data (slice u8)) (parts (slice u64)))
-    Result
-    (uses (read key salt data parts))
+  (contract records
+    (params (key (slice u8)) (salt (slice u8)) (data (slice u8)) (parts (slice u64)))
+    (returns Result)
+    (uses (read key salt data parts)))
 
+  (fn records (key salt data parts)
     (let (mut tx) (type (array u8 45)))
     (let (mut rx) (type (array u8 45)))
-    (when (not (stream-init tx key salt true)) (return (Result "stream" 1 0)))
-    (when (not (stream-init rx key salt false)) (return (Result "stream" 1 0)))
+    (when (not (stream-init tx key salt true)) (return (Result Domain.Stream 1 0)))
+    (when (not (stream-init rx key salt false)) (return (Result Domain.Stream 1 0)))
     (let (mut recovered) (type (array u8 516)))
     (let (mut wire) (type (array u8 153)))
     (let (mut before) (type (array u8 45)))
@@ -120,19 +155,21 @@
       (let final (== (+ i 1) count))
       (let frame (window wire 0 (+ size 24)))
       (let input (window data pos size))
-      (when (not (stream-seal tx input final frame)) (return (Result "stream" 1 0)))
+      (when (not (stream-seal tx input final frame))
+        (return (Result Domain.Stream 1 0)))
       (let control (+ (* 2 i) (u64 final)))
-      (when (!= (at wire 0) size) (return (Result "stream" size (at wire 0))))
-      (when (!= (at wire 4) control) (return (Result "stream" control (at wire 4))))
+      (when (!= (at frame 0) size) (return (Result Domain.Stream size (at frame 0))))
+      (when (!= (at frame 4) control)
+        (return (Result Domain.Stream control (at frame 4))))
       (when final
         (for j 0 45
           (set! (at before j) (at rx j))))
       (let plain (window recovered pos size))
-      (when (not (stream-open rx frame plain)) (return (Result "stream" 1 0)))
+      (when (not (stream-open rx frame plain)) (return (Result Domain.Stream 1 0)))
       (set! pos (+ pos size)))
 
-    (when (not (stream-finish rx)) (return (Result "stream" 1 0)))
-    (when (not (stream-finish tx)) (return (Result "stream" 1 0)))
+    (when (not (stream-finish rx)) (return (Result Domain.Stream 1 0)))
+    (when (not (stream-finish tx)) (return (Result Domain.Stream 1 0)))
     (let size (at parts (- count 1)))
     (let n (u64 (+ 24 size)))
     (assert (<= n 153))
@@ -148,19 +185,22 @@
       (let saved (at wire j))
       (set! (at wire j) (^ saved 1))
       (let ok (stream-open reader (window wire 0 n) (window out 0 size)))
-      (when ok (return (Result "stream" 0 1)))
+      (when ok (return (Result Domain.Stream 0 1)))
       (for k 0 129
         (let expected (select (< k size) (u8 0) (u8 165)))
-        (when (!= expected (at out k)) (return (Result "stream" expected (at out k)))))
+        (when (!= expected (at out k))
+          (return (Result Domain.Stream expected (at out k)))))
 
       (for k 0 45
-        (when (!= (at reader k) 0) (return (Result "stream" 0 1))))
+        (when (!= (at reader k) 0) (return (Result Domain.Stream 0 1))))
 
       (set! (at wire j) saved))
 
-    (return (equal "stream" data (window recovered 0 pos))))
+    (return (equal Domain.Stream data (window recovered 0 pos))))
 
-  (fn ip ((family u64) (hi u64) (lo u64) (width u64)) Result
+  (contract ip (params (family u64) (hi u64) (lo u64) (width u64)) (returns Result))
+
+  (fn ip (family hi lo width)
     (let length (select (== family 4) (u64 32) (u64 128)))
     (let (mut address) (type Address))
     (set! address.family family)
@@ -170,15 +210,16 @@
     (let (mut out) (type (array u8 45)))
     (let size (format-ip (ref address) out))
     (let host (parse-ip (window out 0 size)))
-    (when (!= host.family family) (return (Result "ip" family host.family)))
-    (when (!= host.bits length) (return (Result "ip" length host.bits)))
-    (when (!= host.hi hi) (return (Result "ip" hi host.hi)))
-    (when (!= host.lo lo) (return (Result "ip" lo host.lo)))
+    (when (!= host.family family) (return (Result Domain.Ip family host.family)))
+    (when (!= host.bits length) (return (Result Domain.Ip length host.bits)))
+    (when (!= host.hi hi) (return (Result Domain.Ip hi host.hi)))
+    (when (!= host.lo lo) (return (Result Domain.Ip lo host.lo)))
     (set! address.bits width)
     (let n (format-cidr (ref address) out))
     (let network (parse-cidr (window out 0 n)))
-    (when (!= network.family family) (return (Result "cidr" family network.family)))
-    (when (!= network.bits width) (return (Result "cidr" width network.bits)))
+    (when (!= network.family family)
+      (return (Result Domain.Cidr family network.family)))
+    (when (!= network.bits width) (return (Result Domain.Cidr width network.bits)))
     (let clear (- length width))
     (let low (select (>= clear 64) (u64 0) (& lo (<< (u64 0xffffffffffffffff) clear))))
     (let high
@@ -188,32 +229,33 @@
           (== clear 128)
           (u64 0)
           (& hi (<< (u64 0xffffffffffffffff) (- clear 64))))))
-    (when (!= network.hi high) (return (Result "cidr" high network.hi)))
-    (when (!= network.lo low) (return (Result "cidr" low network.lo)))
-    (return (Result "cidr" 1 (u64 (cidr-contains (ref network) (ref host))))))
+    (when (!= network.hi high) (return (Result Domain.Cidr high network.hi)))
+    (when (!= network.lo low) (return (Result Domain.Cidr low network.lo)))
+    (return (Result Domain.Cidr 1 (u64 (cidr-contains (ref network) (ref host))))))
 
-  (fn compare ((seed u64) (parts (slice u64))) Result
-    (uses (read parts))
+  (contract compare (params (seed u64) (parts (slice u64))) (returns Result)
+    (uses (read parts)))
 
+  (fn compare (seed parts)
     (let count (len parts))
-    (when (== count 0) (return (Result "" 0 0)))
+    (when (== count 0) (return (Result Domain.None 0 0)))
     (let (mut g) (type Generator (Generator seed)))
     (let (mut key) (type (array u8 32)))
     (let (mut salt) (type (array u8 32)))
     (let (mut message) (type (array u8 516)))
-    (gen-bytes (ref g) key)
-    (gen-bytes (ref g) salt)
+    (gen-bytes (mut-ref g) key)
+    (gen-bytes (mut-ref g) salt)
     (let (mut size) (type u64 0))
     (assert (<= count 4))
     (for i 0 count
       (set! size (+ size (at parts i))))
 
     (let data (window message 0 size))
-    (gen-bytes (ref g) data)
-    (let v4 (ip 4 0 (gen-u64 (ref g) 0 0xffffffff) (% size 33)))
+    (gen-bytes (mut-ref g) data)
+    (let v4 (ip 4 0 (gen-u64 (mut-ref g) 0 0xffffffff) (% size 33)))
     (when (!= v4.expected v4.actual) (return v4))
-    (let hi (next-u64 (ref g)))
-    (let v6 (ip 6 hi (next-u64 (ref g)) (% size 129)))
+    (let hi (next-u64 (mut-ref g)))
+    (let v6 (ip 6 hi (next-u64 (mut-ref g)) (% size 129)))
     (when (!= v6.expected v6.actual) (return v6))
     (let sha (hashes data parts))
     (when (!= sha.expected sha.actual) (return sha))
@@ -223,9 +265,12 @@
     (when (!= xor.expected xor.actual) (return xor))
     (return (records key salt data parts)))
 
-  (fn without ((seed u64) (parts (slice u64)) (skip u64) (trial (mut-slice u64))) bool
-    (uses (read parts) (write trial))
+  (contract without
+    (params (seed u64) (parts (slice u64)) (skip u64) (trial (mut-slice u64)))
+    (returns bool)
+    (uses (read parts) (write trial)))
 
+  (fn without (seed parts skip trial)
     (let count (u64 (- (len parts) 1)))
     (assert (<= count 3))
     (for j 0 count
@@ -234,9 +279,10 @@
     (let test (compare seed (window trial 0 count)))
     (return (== test.expected test.actual)))
 
-  (fn shrink ((seed u64) (parts (array u64 4))) u64
-    (uses (write parts))
+  (contract shrink (params (seed u64) (parts (array u64 4))) (returns u64)
+    (uses (write parts)))
 
+  (fn shrink (seed parts)
     (let (mut trial) (type (array u64 4)))
     (for width 1 4
       (for mask 1 15
@@ -256,14 +302,16 @@
 
     (return 4))
 
-  (fn first-failure ((single bool) (seed u64) (parts (array u64 4))) u64
-    (uses (write parts))
+  (contract first-failure (params (single bool) (seed u64) (parts (array u64 4)))
+    (returns u64)
+    (uses (write parts)))
 
+  (fn first-failure (single seed parts)
     (for k 1 257
       (let value (select single seed k))
       (let (mut g) (type Generator (Generator value)))
       (for i 0 4
-        (set! (at parts i) (at Edges (gen-u64 (ref g) 0 17))))
+        (set! (at parts i) (at Edges (gen-u64 (mut-ref g) 0 17))))
 
       (let test (compare value parts))
       (when (!= test.expected test.actual) (return k))
@@ -271,9 +319,10 @@
 
     (return 0))
 
-  (fn report ((seed u64) (parts (array u64 4))) unit
-    (uses linux (write parts))
+  (contract report (params (seed u64) (parts (array u64 4))) (returns unit)
+    (uses linux (write parts)))
 
+  (fn report (seed parts)
     (let n (u64 (shrink seed parts)))
     (let trace (window parts 0 n))
     (let (mut trial) (type (array u64 4)))
@@ -282,7 +331,7 @@
       (assert (without seed trace i trial)))
 
     (let fail (compare seed trace))
-    (report-failure fail.name seed fail.expected fail.actual)
+    (report-failure (label fail.domain) seed fail.expected fail.actual)
     (report-text " initial=empty trace:")
     (for i 0 n
       (report-number " chunk " (at trace i)))
@@ -290,11 +339,9 @@
     (report-text "\n")
     (return unit))
 
-  (fn main () u64
-    (uses linux)
-    (spec
-      (ensures (<= result 2)))
+  (contract main (params) (returns u64) (uses linux) (ensures (<= result 2)))
 
+  (fn main ()
     (let args (replay-args))
     (when (not args.valid) (return 2))
     (let (mut parts) (type (array u64 4)))

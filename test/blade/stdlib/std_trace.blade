@@ -2,10 +2,27 @@
   (export main)
   (import Trace)
 
-  (fn positions ((payload (slice u8))) unit
-    (uses (read payload))
-    (bounds (stack 5264) (heap 0) (steps 389151872))
+  (contract decode (params (wire (slice u8)) (out (mut-ref TraceEvent))) (returns bool)
+    (uses (read wire) (write out)))
 
+  (fn decode (wire out) (trace-decode wire out))
+
+  (contract after-positions (params (r (ref TraceRing))) (returns unit) (uses (read r)))
+
+  (fn after-positions (r)
+    (let after-pop (trace-status r))
+    (assert (== after-pop.head 0))
+    (assert (== after-pop.used 0))
+    (assert (== after-pop.first 67))
+    (assert (== after-pop.next after-pop.first))
+    (assert (== (trace-digest r) 0xcbf29ce484222325))
+    (return unit))
+
+  (contract positions (params (payload (slice u8))) (returns unit)
+    (uses (read payload))
+    (bounds (stack 5264) (heap 0) (steps 389151872)))
+
+  (fn positions (payload)
     (let (mut data) (type (array u8 69)))
     (set! (at data 0) 0x92)
     (set! (at data 68) 0x57)
@@ -36,16 +53,18 @@
       (assert (== status-2.first turn))
       (assert (== status-2.next (+ turn 1)))
       (assert (== (trace-digest r) (trace-digest ref-ring)))
-      (assert (== (at flat (+ start 8)) turn))
-      (assert (== (at flat (+ start 16)) turn))
-      (assert (== (at flat (+ start 23)) 128))
-      (assert (== (at flat (+ start 24)) 0xef))
-      (assert (== (at flat (+ start 27)) 0xde))
-      (assert (== (at flat (+ start 28)) 0xfe))
-      (assert (== (at flat (+ start 29)) 0xff))
-      (assert (== (at flat (+ start 30)) (len payload)))
-      (assert (== (at flat (+ start 31)) 1))
-      (assert (trace-decode (window flat start width) (mut-ref event)))
+      (let encoded (trace-wire ref-ring))
+      (let circular (trace-wire r))
+      (assert (== (at encoded (+ start 8)) turn))
+      (assert (== (at encoded (+ start 16)) turn))
+      (assert (== (at encoded (+ start 23)) 128))
+      (assert (== (at encoded (+ start 24)) 0xef))
+      (assert (== (at encoded (+ start 27)) 0xde))
+      (assert (== (at encoded (+ start 28)) 0xfe))
+      (assert (== (at encoded (+ start 29)) 0xff))
+      (assert (== (at encoded (+ start 30)) (len payload)))
+      (assert (== (at encoded (+ start 31)) 1))
+      (assert (decode (window encoded start width) (mut-ref event)))
       (assert (== event.seq turn))
       (assert (== event.virtual-time t))
       (assert (== event.actor-id 0xdeadbeef))
@@ -53,10 +72,10 @@
       (assert (== event.size (len payload)))
       (for i 0 64
         (when (< i (len payload))
-          (assert (== (at flat (+ (+ start 32) i)) (at payload i)))
+          (assert (== (at encoded (+ (+ start 32) i)) (at payload i)))
           (assert (== (at event.payload i) (at payload i))))
         (when (< i width)
-          (assert (== (at flat (+ start i)) (at data (+ 1 (% (+ start i) 67)))))))
+          (assert (== (at encoded (+ start i)) (at circular (% (+ start i) 67))))))
 
       (assert (trace-pop ref-ring (mut-ref event)))
       (set! event.seq 0xffffffffffffffff)
@@ -73,51 +92,67 @@
           (body
             (assert (== (at event.payload i) 0))))))
 
-    (let after-pop (trace-status r))
-    (assert (== after-pop.head 0))
-    (assert (== after-pop.used 0))
-    (assert (== after-pop.first 67))
-    (assert (== after-pop.next after-pop.first))
-    (assert (== (trace-digest r) 0xcbf29ce484222325))
+    (after-positions r)
     (assert (== (at data 0) 0x92))
     (assert (== (at data 68) 0x57))
     (return unit))
 
-  (fn checksum ((data (mut-slice u8)) (sum u64)) unit
+  (contract checksum (params (data (mut-slice u8)) (sum u64)) (returns unit)
     (uses (write data))
-    (bounds (stack 40) (heap 0) (steps 112))
+    (bounds (stack 40) (heap 0) (steps 112)))
 
-    (for i 0 8
-      (set! (at data i) (>> sum (* 8 i))))
+  (fn checksum (data sum) (for i 0 8
+      (set! (at data i) (>> sum (* 8 i)))) (return unit))
 
-    (return unit))
+  (contract wire-byte (params (r (mut-ref TraceRing)) (i u64)) (returns u8)
+    (uses (write r)))
 
-  (fn corrupt ((payload (slice u8))) unit
+  (fn wire-byte (r i) (at (trace-wire r) i))
+
+  (contract set-byte (params (r (mut-ref TraceRing)) (i u64) (byte u8)) (returns unit)
+    (uses (write r)))
+
+  (fn set-byte (r i byte) (set! (at (trace-wire r) i) byte) (return unit))
+
+  (contract checksum-frame (params (r (mut-ref TraceRing)) (sum u64)) (returns unit)
+    (uses (write r)))
+
+  (fn checksum-frame (r sum) (checksum (window (trace-wire r) 0 64) sum))
+
+  (contract decode-frame-size
+    (params (r (mut-ref TraceRing)) (size u64) (out (mut-ref TraceEvent)))
+    (returns bool)
+    (uses (write r out)))
+
+  (fn decode-frame-size (r size out) (decode (window (trace-wire r) 0 size) out))
+
+  (contract corrupt (params (payload (slice u8))) (returns unit)
     (uses (read payload))
-    (bounds (stack 872) (heap 0) (steps 7863162))
+    (bounds (stack 872) (heap 0) (steps 7863162)))
 
+  (fn corrupt (payload)
     (let (mut data) (type (array u8 65)))
     (let (mut ring) (type TraceRing (trace-init data true)))
     (let r (mut-ref ring))
     (let (mut event) (type TraceEvent))
     (assert (trace-record r 0x2345 0x89abcdef 0xfedcba9876543210 payload))
     (assert (== (trace-digest r) 0xc581d2723525ff7a))
-    (assert (not (trace-decode data (mut-ref event))))
-    (let raw (window data 0 64))
-    (assert (trace-decode raw (mut-ref event)))
+    (assert (not (decode-frame-size r 65 (mut-ref event))))
+    (let raw (window (trace-wire r) 0 64))
+    (assert (decode raw (mut-ref event)))
     (assert (== event.virtual-time 0xfedcba9876543210))
     (assert (== event.kind 0x2345))
     (assert (== event.actor-id 0x89abcdef))
     (assert (== event.size 32))
     (for i 0 64
-      (assert (not (trace-decode (window raw 0 i) (mut-ref event)))))
+      (assert (not (decode (window raw 0 i) (mut-ref event)))))
 
     (set! event.seq 42)
     (for bit 0 512
       (let i (>> bit 3))
-      (let saved (at raw i))
-      (set! (at raw i) (^ saved (u8 (<< 1 (& bit 7)))))
-      (assert (not (trace-decode raw (mut-ref event))))
+      (let saved (wire-byte r i))
+      (set-byte r i (^ saved (u8 (<< 1 (& bit 7)))))
+      (assert (not (decode-frame-size r 64 (mut-ref event))))
       (assert (not (trace-pop r (mut-ref event))))
       (assert (== event.seq 42))
       (let rejected (trace-status r))
@@ -131,27 +166,27 @@
       (assert (== rejected.next 1))
       (assert (== (at event.payload 0) (at payload 0)))
       (assert (== (at event.payload 31) (at payload 31)))
-      (set! (at raw i) saved))
+      (set-byte r i saved))
 
-    (set! (at raw 31) 2)
-    (checksum raw 0x9c6c05749ddf87e3)
-    (assert (not (trace-decode raw (mut-ref event))))
-    (set! (at raw 31) 1)
-    (set! (at raw 30) 31)
-    (checksum raw 0xc5fb7072b0b4ffe1)
-    (assert (not (trace-decode raw (mut-ref event))))
-    (set! (at raw 30) 32)
-    (set! (at raw 8) 1)
-    (checksum raw 0x259407fddf5da33b)
-    (assert (trace-decode raw (mut-ref event)))
+    (set-byte r 31 2)
+    (checksum-frame r 0x9c6c05749ddf87e3)
+    (assert (not (decode-frame-size r 64 (mut-ref event))))
+    (set-byte r 31 1)
+    (set-byte r 30 31)
+    (checksum-frame r 0xc5fb7072b0b4ffe1)
+    (assert (not (decode-frame-size r 64 (mut-ref event))))
+    (set-byte r 30 32)
+    (set-byte r 8 1)
+    (checksum-frame r 0x259407fddf5da33b)
+    (assert (decode-frame-size r 64 (mut-ref event)))
     (assert (== event.seq 1))
     (assert (not (trace-pop r (mut-ref event))))
     (assert (== event.seq 1))
     (for i 8 16
-      (set! (at raw i) 255))
+      (set-byte r i 255))
 
-    (checksum raw 0xa07065193777920e)
-    (assert (not (trace-decode raw (mut-ref event))))
+    (checksum-frame r 0xa07065193777920e)
+    (assert (not (decode-frame-size r 64 (mut-ref event))))
     (assert (== event.seq 1))
     (assert (== event.virtual-time 0xfedcba9876543210))
     (assert (== event.actor-id 0x89abcdef))
@@ -159,10 +194,11 @@
     (assert (== event.size 32))
     (return unit))
 
-  (fn policies ((payload (slice u8))) unit
+  (contract policies (params (payload (slice u8))) (returns unit)
     (uses (read payload))
-    (bounds (stack 1104) (heap 0) (steps 14588315))
+    (bounds (stack 1104) (heap 0) (steps 14588315)))
 
+  (fn policies (payload)
     (let (mut data) (type (array u8 96)))
     (let (mut ring) (type TraceRing (trace-init data false)))
     (let r (mut-ref ring))
@@ -207,8 +243,8 @@
     (let filled (trace-status q))
     (assert (== filled.used 96))
     (assert (== filled.first 1))
-    (let byte (at storage 64))
-    (set! (at storage 64) (^ byte 1))
+    (let byte (wire-byte q 64))
+    (set-byte q 64 (^ byte 1))
     (let bad (trace-digest q))
     (assert (not (trace-record q 4 0 0 payload)))
     (assert (== bad (trace-digest q)))
@@ -218,7 +254,7 @@
     (assert (== (trace-count q) 2))
     (assert (== unchanged.head filled.head))
     (assert (== unchanged.used filled.used))
-    (set! (at storage 64) byte)
+    (set-byte q 64 byte)
     (assert (trace-record q 4 0 0 payload))
     (let overwritten (trace-status q))
     (assert (== overwritten.first 3))
@@ -246,9 +282,10 @@
     (assert (not (trace-pop q (mut-ref event))))
     (return unit))
 
-  (fn exhaustion () unit
-    (bounds (stack 776) (heap 0) (steps 46693))
+  (contract exhaustion (params) (returns unit)
+    (bounds (stack 776) (heap 0) (steps 46693)))
 
+  (fn exhaustion ()
     (let (mut data) (type (array u8 64)))
     (let (mut ring) (type TraceRing (trace-start data true 0xfffffffffffffffe)))
     (let initial (trace-status (ref ring)))
@@ -273,10 +310,11 @@
     (assert (not (trace-record r 1 1 1 "")))
     (return unit))
 
-  (fn replay ((payload (slice u8))) unit
+  (contract replay (params (payload (slice u8))) (returns unit)
     (uses (read payload))
-    (bounds (stack 66264) (heap 0) (steps 22634532))
+    (bounds (stack 66264) (heap 0) (steps 22634532)))
 
+  (fn replay (payload)
     (let (mut storage) (type (array u8 65535)))
     (let (mut ring) (type TraceRing (trace-init storage true)))
     (let r (mut-ref ring))
@@ -305,8 +343,8 @@
     (assert (== event.size 32))
     (assert (== event.virtual-time 13299))
     (assert (trace-record r 0 0 0 ""))
-    (assert (== (at storage 9) 0))
-    (assert (== (at storage 10) 4))
+    (assert (== (wire-byte r 9) 0))
+    (assert (== (wire-byte r 10) 4))
     (assert (trace-pop r (mut-ref event)))
     (assert (== event.seq 1024))
     (assert (== event.size 0))
@@ -319,11 +357,12 @@
     (assert (not (trace-pop r (mut-ref event))))
     (return unit))
 
-  (fn main () u64
+  (contract main (params) (returns u64)
+    (uses)
     (bounds (stack 66400) (heap 0) (steps 12887145222))
-    (spec
-      (ensures (== result 0)))
+    (ensures (== result 0)))
 
+  (fn main ()
     (let (mut payload) (type (array u8 32)))
     (for i 0 32
       (set! (at payload i) (* i 17)))
