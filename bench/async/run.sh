@@ -76,20 +76,24 @@ price_effects() (
     name=
     while IFS= read -r line; do
         case $line in
-            '  (fn '*) name=${line#'  (fn '}; name=${name%% *} ;;
+            '  (contract '*) name=${line#'  (contract '}; name=${name%% *} ;;
         esac
         case $name:$line in
             complete:*'(bounds '*)   set -- 128 0 196 ;;
-            batch:*'(bounds '*)      set -- 328 0 15655 ;;
-            run:*'(bounds '*)        set -- 2208 0 64180227 ;;
-            ring-model:*'(bounds '*) set -- 5600 0 64180267 ;;
-            ring-echo:*'(bounds '*)  set -- 2352 8192 64180590 ;;
-            main:*'(bounds '*)       set -- 2568 8192 1200000000000 ;;
-            resume-request:*'(uses '*) printf '%s\n' "$line"; set -- 72 0 146 ;;
-            resume-echo:*'(uses '*)    printf '%s\n' "$line"; set -- 72 0 142 ;;
+            batch:*'(bounds '*)      set -- 368 0 12993 ;;
+            run:*'(bounds '*)        set -- 2264 0 53285027 ;;
+            ring-model:*'(bounds '*) set -- 5616 0 53285065 ;;
+            ring-echo:*'(bounds '*)  set -- 2448 8192 53285378 ;;
+            main:*'(bounds '*)       set -- 2664 8192 1200000000000 ;;
+            resume-request:*'(uses '*) printf '%s\n' "${line%?}"; set -- 72 0 146 ;;
+            resume-echo:*'(uses '*)    printf '%s\n' "${line%?}"; set -- 72 0 142 ;;
             *) printf '%s\n' "$line"; continue ;;
         esac
-        printf '    (bounds (stack %s) (heap %s) (steps %s))\n' "$@"
+        case $line in
+            *')))') close=')' ;;
+            *) close= ;;
+        esac
+        printf '    (bounds (stack %s) (heap %s) (steps %s))%s\n' "$@" "$close"
     done
 )
 

@@ -10,6 +10,10 @@ Use the same machine and CPU affinity for both runs. Times are medians after
 one warmup. RSS is the largest child peak across measured trials. Cold proof
 runs have no cache, not a cold filesystem. Each incremental trial starts
 from a newly primed cache, then edits one body without changing its contract.
+
+Audit and run the full Compress, Sort and Consensus workloads. Time the prover
+on complete modules within its supported fragment, including the little16
+implementation that Compress imports from CompressProof.
 """
 
 import argparse
@@ -26,16 +30,15 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 GCC = ['gcc', '-std=c11', '-pedantic', '-Wall', '-Wextra', '-Werror', '-O3']
-MODULES = {
-    'Compress': ('std/crypto/compress.blade',
-                 '(return (| (<< (u64 (at input (+ i 1)))',
-                 '(return (| (<< (u64 (at input (+ 1 i)))'),
-    'Sort': ('std/collections/sort.blade',
-             '(< (at a left) (at a scan))', '(> (at a scan) (at a left))'),
-    'Consensus': ('std/system/consensus.blade', '(>= index r.used)', '(<= r.used index)'),
+AUDIT_MODULES = {
+    'Compress': ('std/crypto/compress.blade', 'std/crypto/compress_proof.blade'),
+    'Sort': ('std/collections/sort.blade',),
+    'Consensus': ('std/system/consensus.blade',),
 }
 PROOF_MODULES = {
-    **MODULES,
+    'CompressProof': ('std/crypto/compress_proof.blade',
+                      '(return (| (<< (u64 (at input (+ i 1)))',
+                      '(return (| (<< (u64 (at input (+ 1 i)))'),
     'Order': ('std/collections/order.blade',
               '(fn before-u64 (x y) (< x y))', '(fn before-u64 (x y) (> y x))'),
     'SortProof': ('std/collections/sort_proof.blade', '(>> (+ lo hi) 1)', '(>> (+ hi lo) 1)'),
@@ -125,8 +128,8 @@ def cli(blade, tmp, trials):
                                    *[f'examples/status_app/{f}.blade'
                                      for f in ('page', 'status', 'driver', 'replay')]],
     }
-    for name, (path, _, _) in MODULES.items():
-        commands[f'audit {name}'] = ['audit', '--status', path]
+    for name, paths in AUDIT_MODULES.items():
+        commands[f'audit {name}'] = ['audit', '--status', *paths]
     return {name: measure(wrapper, [blade, *cmd], trials) for name, cmd in commands.items()}
 
 
@@ -146,7 +149,8 @@ def prove(blade, tmp, trials):
                 shutil.rmtree(cache)
             cache.mkdir()
             copy.write_text(src)
-            run(command)
+            if not re.search(r'\(checked [1-9]\d*\)', run(command)):
+                raise ValueError(f'prove checked no goals for {name}')
             if not any(cache.iterdir()):
                 raise ValueError(f'prove did not populate {cache}')
             copy.write_text(src.replace(before, after))
