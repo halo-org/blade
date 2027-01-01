@@ -117,7 +117,7 @@ native-images: | $(BUILD)
 	    ../blade/codegen/compact_indices.blade >$(BUILD)/indices.blade
 	$(COMPILER)/blade_rel build --nonfunc $(BUILD)/indices.blade -o $(BUILD)/indices.elf
 	$(COMPILER)/blade_rel build --nonfunc ../blade/codegen/counted_loops.blade -o $(BUILD)/loops.elf
-	echo '(module Wide (export) (import) (contract unused (params) (returns u64) (stack-fuel 1) (bounds (stack 32) (steps 8))) (fn unused () (return 0)))' >$(BUILD)/wide.blade
+	echo '(module Wide (export) (import) (contract unused (params) (returns u64) (uses) (bounds (stack 32) (steps 8)) (stack-fuel 1)) (fn unused () (return 0)))' >$(BUILD)/wide.blade
 	$(COMPILER)/blade_rel build --nonfunc ../blade/codegen/counted_loops.blade $(BUILD)/wide.blade -o $(BUILD)/loops-wide.elf
 	$(COMPILER)/blade_rel build ../blade/codegen/register_homes.blade -o $(BUILD)/homes.elf
 	$(COMPILER)/blade_rel build ../blade/codegen/register_homes.blade $(BUILD)/wide.blade -o $(BUILD)/homes-wide.elf
