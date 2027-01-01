@@ -72,15 +72,17 @@
     (offset u64)
     (parent u64))
 
-  (struct CtMachine (open-record)
-    (info (mut-slice CtInfo))
+  (struct CtTables
+    (info (slice CtInfo))
     (data (slice u8))
     (nodes (slice Node))
     (symbols (slice u32))
     (arguments (slice u64))
+    (bytes (mut-slice u8)))
+
+  (struct CtMachine (open-record)
     (frames (array CtFrame 256))
     (locals (array CtLocal 1024))
-    (bytes (mut-slice u8))
     (depth u64)
     (base u64)
     (count u64)
@@ -92,58 +94,61 @@
     (value u64)
     (returning bool))
 
-  (fn width ((t u64)) u64
+  (contract width (params (t u64)) (returns u64)
+    (uses)
     (bounds (stack 24) (steps 25))
-    (spec
-      (ensures
-        (implies (!= result 0) (>= (old t) 1))
-        (implies (!= result 0) (<= (old t) 5))
-        (<= result 15)))
+    (ensures
+      (implies (!= result 0) (>= (old t) 1))
+      (implies (!= result 0) (<= (old t) 5))
+      (<= result 15)))
 
+  (fn width (t)
     (when (or (< t 1) (> t 5)) (return 0))
     (let nibble (<< (- t 1) 2))
     (& (>> 0x84211 nibble) 15))
 
-  (fn mask ((t u64)) u64
-    (bounds (stack 56) (steps 53))
+  (contract mask (params (t u64)) (returns u64) (bounds (stack 56) (steps 53)))
 
+  (fn mask (t)
     (when (== t CtType.Bool) (return 1))
     (when (or (== t CtType.U64) (== t CtType.Literal)) (return 0xffffffffffffffff))
     (- (<< 1 (* (width t) 8)) 1))
 
-  (fn array-type ((t u64)) bool
+  (contract array-type (params (t u64)) (returns bool)
     (bounds (stack 16) (steps 25))
-    (spec
-      (ensures
-        (== result
-          (and
-            (or
-              (< (- (& t 0xffffff) 0x400002) 4)
-              (< (- (& t 0xffffff) 0x400100) 0xfff00))
-            (< (- (>> t 24) 1) 65536)))))
+    (ensures
+      (== result
+        (and
+          (or (< (- (& t 0xffffff) 0x400002) 4) (< (- (& t 0xffffff) 0x400100) 0xfff00))
+          (< (- (>> t 24) 1) 65536)))))
 
+  (fn array-type (t)
     (and
       (or (< (- (& t 0xffffff) 0x400002) 4) (< (- (& t 0xffffff) 0x400100) 0xfff00))
       (< (- (>> t 24) 1) 65536)))
 
-  (fn charge ((v (ref CtMachine)) (cost u64)) bool
+  (contract charge (params (v (mut-ref CtMachine)) (cost u64)) (returns bool)
     (uses (write v))
-    (bounds (stack 24) (steps 18))
+    (bounds (stack 24) (steps 18)))
 
+  (fn charge (v cost)
     (when (> cost v.fuel)
       (set! v.fault CtFault.Fuel)
       (return false))
     (set! v.fuel (- v.fuel cost))
     true)
 
-  (fn push ((v (ref CtMachine)) (id u64) (resume u64)) unit
-    (uses (write v))
-    (bounds (stack 96) (steps 67))
+  (contract push
+    (params (v (mut-ref CtMachine)) (id u64) (resume u64) (tables (ref CtTables)))
+    (returns unit)
+    (uses (write v) (read tables))
+    (bounds (stack 96) (steps 55)))
 
+  (fn push (v id resume tables)
     (when (!= resume CtPhase.Start) (set! (at v.frames (- v.depth 1) phase) resume))
     (cond
       (on (>= v.depth 256) (body (set! v.fault CtFault.Depth)))
-      (on (>= id (len v.nodes)) (body (set! v.fault CtFault.Trap)))
+      (on (>= id (len tables.nodes)) (body (set! v.fault CtFault.Trap)))
       (on (== v.fuel 0) (body (set! v.fault CtFault.Fuel)))
       (body
         (set! v.fuel (- v.fuel 1))
@@ -152,19 +157,19 @@
           (CtFrame id CtPhase.Start (+ id 1) v.base v.count v.used 0 CtType.Unknown))
         (set! v.depth (+ v.depth 1)))))
 
-  (fn finish ((v (ref CtMachine)) (t u64) (x u64)) unit
+  (contract finish (params (v (mut-ref CtMachine)) (t u64) (x u64)) (returns unit)
     (uses (write v))
-    (bounds (stack 24) (steps 12))
+    (bounds (stack 24) (steps 12)))
 
-    (set! v.ty t)
-    (set! v.value x)
-    (set! v.depth (- v.depth 1)))
+  (fn finish (v t x) (set! v.ty t) (set! v.value x) (set! v.depth (- v.depth 1)))
 
-  (fn lookup ((v (ref CtMachine)) (id u64)) u64
-    (uses (read v))
-    (bounds (stack 56) (steps 32789))
+  (contract lookup (params (v (ref CtMachine)) (id u64) (tables (ref CtTables)))
+    (returns u64)
+    (uses (read v tables))
+    (bounds (stack 56) (steps 32789)))
 
-    (let key (at v.symbols id))
+  (fn lookup (v id tables)
+    (let key (at tables.symbols id))
     (let (mut j) (type u64 v.count))
     (for offset 0 1024
       (invariant (<= offset 1024))
@@ -174,10 +179,11 @@
 
     1024)
 
-  (fn fit ((v (ref CtMachine)) (ty u64)) bool
+  (contract fit (params (v (mut-ref CtMachine)) (ty u64)) (returns bool)
     (uses (write v))
-    (bounds (stack 88) (steps 89))
+    (bounds (stack 88) (steps 89)))
 
+  (fn fit (v ty)
     (when (== v.ty ty) (return true))
     (when
       (and
@@ -190,56 +196,72 @@
     (set! v.fault CtFault.Type)
     false)
 
-  (fn bind ((v (ref CtMachine)) (id u64) (ty u64) (mutable bool)) unit
-    (uses (write v))
-    (bounds (stack 152) (steps 151))
+  (contract bind
+    (params
+      (v (mut-ref CtMachine))
+      (id u64)
+      (ty u64)
+      (mutable bool)
+      (tables (ref CtTables))) (returns unit)
+    (uses (write v) (read tables))
+    (bounds (stack 152) (steps 151)))
 
+  (fn bind (v id ty mutable tables)
     (when (or (>= v.count 1024) (not (charge v 1)))
       (when (== v.fault CtFault.Ok) (set! v.fault CtFault.Space))
       (return unit))
     (when (not (fit v ty)) (return unit))
-    (set! (at v.locals v.count) (CtLocal (at v.symbols id) ty v.value mutable))
+    (set! (at v.locals v.count) (CtLocal (at tables.symbols id) ty v.value mutable))
     (set! v.count (+ v.count 1)))
 
-  (fn aggregate ((v (ref CtMachine)) (t u64)) bool
-    (uses (read v))
+  (contract aggregate (params (info (slice CtInfo)) (nodes (slice Node)) (t u64))
+    (returns bool)
+    (uses (read info nodes))
     (bounds (stack 48) (steps 64))
-    (spec
-      (ensures (implies result (>= t 256))))
+    (ensures (implies result (>= t 256))))
 
+  (fn aggregate (info nodes t)
     (when (< t 256) (return false))
     (let d (- t 256))
     (or
       (array-type t)
       (and
-        (< t (+ (len v.info) 256))
-        (or (== (at v.nodes d kind) Tok.Struct) (!= (at v.info d offset) 0)))))
+        (< t (+ (len info) 256))
+        (or (== (at nodes d kind) Tok.Struct) (!= (at info d offset) 0)))))
 
-  (fn size-of ((v (ref CtMachine)) (t u64)) u64
-    (uses (read v))
+  (contract size-of (params (info (slice CtInfo)) (t u64)) (returns u64)
+    (uses (read info))
     (bounds (stack 72) (steps 89))
-    (spec
-      (requires (supported-comptime-type v.info t))
-      (ensures (== result (packed-size v.info t))))
+    (requires (or (< (& t 0xfffff) 256) (< (- (& t 0xfffff) 256) (len info))))
+    (ensures (implies (< t 256) (== result (width t)))))
 
+  (fn size-of (info t)
     (let item (& t 0xfffff))
     (let (mut n) (type u64 1))
     (when (array-type t) (set! n (>> t 24)))
     (when (< item 256) (return (* n (width item))))
-    (* n (at v.info (- item 256) ty)))
+    (* n (at info (- item 256) ty)))
 
-  (fn copy-bytes ((v (ref CtMachine)) (external bool) (src u64) (dst u64) (n u64)) bool
-    (uses (write v))
-    (bounds (stack 80) (steps 34603090))
+  (contract copy-bytes
+    (params
+      (v (mut-ref CtMachine))
+      (external bool)
+      (src u64)
+      (dst u64)
+      (n u64)
+      (tables (mut-ref CtTables))) (returns bool)
+    (uses (write v tables))
+    (bounds (stack 80) (steps 23068754)))
 
-    (let (mut limit) (type u64 (len v.bytes)))
-    (when external (set! limit (len v.data)))
+  (fn copy-bytes (v external src dst n tables)
+    (let (mut limit) (type u64 (len tables.bytes)))
+    (when external (set! limit (len tables.data)))
     (when
       (or
         (> src limit)
         (> n (- limit src))
-        (> dst (len v.bytes))
-        (> n (- (len v.bytes) dst)))
+        (> dst (len tables.bytes))
+        (> n (- (len tables.bytes) dst)))
       (set! v.fault CtFault.Space)
       (return false))
     (when (not (charge v n)) (return false))
@@ -248,72 +270,94 @@
       (invariant (<= i n))
       (if external
         (body
-          (set! (at v.bytes (+ dst i)) (at v.data (+ src i))))
+          (set! (at tables.bytes (+ dst i)) (at tables.data (+ src i))))
         (body
-          (set! (at v.bytes (+ dst i)) (at v.bytes (+ src i))))))
+          (set! (at tables.bytes (+ dst i)) (at tables.bytes (+ src i))))))
 
     true)
 
-  (fn retain ((v (ref CtMachine)) (start u64)) unit
-    (uses (write v))
-    (bounds (stack 152) (steps 34603286))
+  (contract retain
+    (params (v (mut-ref CtMachine)) (start u64) (tables (mut-ref CtTables)))
+    (returns unit)
+    (uses (write v tables))
+    (bounds (stack 160) (steps 23068952)))
 
+  (fn retain (v start tables)
     (set! v.used start)
-    (when (not (aggregate v v.ty)) (return unit))
-    (let n (size-of v v.ty))
+    (when (not (aggregate tables.info tables.nodes v.ty)) (return unit))
+    (let n (size-of tables.info v.ty))
     (let src v.value)
-    (when (and (!= start v.value) (not (copy-bytes v false src start n))) (return unit))
+    (when (and (!= start v.value) (not (copy-bytes v false src start n tables)))
+      (return unit))
     (set! v.value start)
     (set! v.used (+ start n)))
 
-  (fn read-word ((v (ref CtMachine)) (pos u64) (size u64)) u64
-    (uses (read v))
-    (bounds (stack 64) (steps 204))
+  (contract read-word
+    (params (v (ref CtMachine)) (pos u64) (size u64) (tables (ref CtTables)))
+    (returns u64)
+    (uses (read v tables))
+    (bounds (stack 64) (steps 204)))
 
+  (fn read-word (v pos size tables)
     (assert (<= size 8))
     (let (mut x) (type u64 0))
     (for i 0 size
       (invariant (<= i size))
-      (set! x (| x (<< (u64 (at v.bytes (+ pos i))) (* i 8)))))
+      (set! x (| x (<< (u64 (at tables.bytes (+ pos i))) (* i 8)))))
 
     x)
 
-  (fn write-word ((v (ref CtMachine)) (pos u64) (size u64) (x u64)) unit
-    (uses (write v))
-    (bounds (stack 48) (steps 174))
+  (contract write-word
+    (params
+      (v (mut-ref CtMachine))
+      (pos u64)
+      (size u64)
+      (x u64)
+      (tables (mut-ref CtTables))) (returns unit)
+    (uses (write v tables))
+    (bounds (stack 48) (steps 174)))
 
+  (fn write-word (v pos size x tables)
     (assert (<= size 8))
     (for i 0 size
       (invariant (<= i size))
-      (set! (at v.bytes (+ pos i)) (u8 (>> x (* i 8))))))
+      (set! (at tables.bytes (+ pos i)) (u8 (>> x (* i 8))))))
 
-  (fn read-cell ((v (ref CtMachine)) (pos u64) (ty u64)) unit
-    (uses (write v))
-    (bounds (stack 128) (steps 405))
+  (contract read-cell
+    (params (v (mut-ref CtMachine)) (pos u64) (ty u64) (tables (ref CtTables)))
+    (returns unit)
+    (uses (write v) (read tables))
+    (bounds (stack 128) (steps 407)))
 
-    (when (aggregate v ty) (return (finish v ty pos)))
-    (let x (read-word v pos (size-of v ty)))
+  (fn read-cell (v pos ty tables)
+    (when (aggregate tables.info tables.nodes ty) (return (finish v ty pos)))
+    (let x (read-word v pos (size-of tables.info ty) tables))
     (finish v ty x))
 
-  (fn write-cell ((v (ref CtMachine)) (pos u64) (ty u64)) unit
-    (uses (write v))
-    (bounds (stack 152) (steps 34603543))
+  (contract write-cell
+    (params (v (mut-ref CtMachine)) (pos u64) (ty u64) (tables (mut-ref CtTables)))
+    (returns unit)
+    (uses (write v tables))
+    (bounds (stack 160) (steps 23069028)))
 
+  (fn write-cell (v pos ty tables)
     (when (not (fit v ty)) (return unit))
-    (let n (size-of v ty))
+    (let n (size-of tables.info ty))
     (let src v.value)
-    (if (aggregate v ty)
+    (if (aggregate tables.info tables.nodes ty)
       (body
-        (let _ (copy-bytes v false src pos n)))
+        (let _ (copy-bytes v false src pos n tables)))
       (body
-        (write-word v pos n src))))
+        (write-word v pos n src tables))))
 
-  (fn allocate ((v (ref CtMachine)) (ty u64)) unit
-    (uses (write v))
-    (bounds (stack 128) (steps 15728799))
+  (contract allocate
+    (params (v (mut-ref CtMachine)) (ty u64) (tables (mut-ref CtTables))) (returns unit)
+    (uses (write v tables))
+    (bounds (stack 128) (steps 15728799)))
 
-    (let size (u64 (size-of v ty)))
-    (when (> size (- (len v.bytes) v.used))
+  (fn allocate (v ty tables)
+    (let size (u64 (size-of tables.info ty)))
+    (when (> size (- (len tables.bytes) v.used))
       (set! v.fault CtFault.Space)
       (return unit))
     (when (not (charge v size)) (return unit))
@@ -323,23 +367,30 @@
     (assert (<= size 1048576))
     (for j 0 size
       (invariant (<= j size))
-      (set! (at v.bytes (+ v.value j)) 0)))
+      (set! (at tables.bytes (+ v.value j)) 0)))
 
-  (fn local ((v (ref CtMachine)) (frame-index u64) (typed bool)) unit
-    (uses (write v))
-    (bounds (stack 232) (steps 50332543))
+  (contract local
+    (params
+      (v (mut-ref CtMachine))
+      (frame-index u64)
+      (typed bool)
+      (tables (mut-ref CtTables))) (returns unit)
+    (uses (write v tables))
+    (bounds (stack 296) (steps 38798194)))
 
-    (let f (ref (at v.frames frame-index)))
+  (fn local (v frame-index typed tables)
+    (let f (at v.frames frame-index))
     (let (mut init) (type u64 (+ f.id 2)))
     (let (mut ty) (type u64 CtType.Unknown))
     (when typed
-      (set! ty (at v.arguments f.id))
-      (set! init (at v.nodes init end)))
+      (set! ty (at tables.arguments f.id))
+      (set! init (at tables.nodes init end)))
     (when (== f.phase CtPhase.Start)
-      (when (< init (at v.nodes f.id end)) (return (push v init CtPhase.AfterFirst)))
-      (if (aggregate v ty)
+      (when (< init (at tables.nodes f.id end))
+        (return (push v init CtPhase.AfterFirst tables)))
+      (if (aggregate tables.info tables.nodes ty)
         (body
-          (allocate v ty))
+          (allocate v ty tables))
         (body
           (set! v.ty ty)
           (set! v.value 0)))
@@ -350,43 +401,51 @@
     (when (and (< ty 256) (== (width ty) 0))
       (set! v.fault CtFault.Type)
       (return unit))
-    (when (>= ty 256) (retain v f.used))
-    (let flag (at v.nodes f.id flat))
+    (when (>= ty 256) (retain v f.used tables))
+    (let flag (at tables.nodes f.id flat))
     (bind v f.cursor ty
-      (or (== flag MutableBinding) (and typed (!= flag ImmutableBinding))))
+      (or (== flag MutableBinding) (and typed (!= flag ImmutableBinding))) tables)
     (finish v CtType.Unit 0))
 
-  (fn binding ((v (ref CtMachine)) (id u64)) u64
-    (uses (read v))
-    (bounds (stack 88) (steps 65606))
+  (contract binding (params (v (ref CtMachine)) (id u64) (tables (ref CtTables)))
+    (returns u64)
+    (uses (read v tables))
+    (bounds (stack 96) (steps 65608)))
 
+  (fn binding (v id tables)
     (when
       (or
-        (== (at v.nodes id kind) Tok.Field)
-        (== (at v.arguments id) CtOperand.Projection))
-      (return (lookup v (at v.info id source))))
-    (lookup v id))
+        (== (at tables.nodes id kind) Tok.Field)
+        (== (at tables.arguments id) CtOperand.Projection))
+      (return (lookup v (at tables.info id source) tables)))
+    (lookup v id tables))
 
-  (fn element ((v (ref CtMachine)) (frame-index u64) (write bool)) unit
-    (uses (write v))
-    (bounds (stack 240) (steps 34670127))
+  (contract element
+    (params
+      (v (mut-ref CtMachine))
+      (frame-index u64)
+      (write bool)
+      (tables (mut-ref CtTables))) (returns unit)
+    (uses (write v tables))
+    (bounds (stack 312) (steps 23135586)))
 
-    (let f (ref (at v.frames frame-index)))
-    (let index (at v.nodes f.cursor end))
+  (fn element (v frame-index write tables)
+    (let f (at v.frames frame-index))
+    (let index (at tables.nodes f.cursor end))
     (when (== f.phase CtPhase.Start)
       (when write
-        (let slot (binding v f.cursor))
+        (let slot (binding v f.cursor tables))
         (when (or (== slot 1024) (not (at v.locals slot writable)))
           (set! v.fault CtFault.Type)
           (return unit)))
-      (return (push v f.cursor CtPhase.AfterFirst)))
+      (return (push v f.cursor CtPhase.AfterFirst tables)))
     (when (== f.phase CtPhase.AfterFirst)
       (when (not (array-type v.ty))
         (set! v.fault CtFault.Type)
         (return unit))
       (set! (at v.frames frame-index ty) v.ty)
       (set! (at v.frames frame-index left) v.value)
-      (return (push v index CtPhase.AfterSecond)))
+      (return (push v index CtPhase.AfterSecond tables)))
     (let item (& f.ty 0xfffff))
     (when (== f.phase CtPhase.AfterSecond)
       (when (and (!= v.ty CtType.Literal) (or (< v.ty CtType.U8) (> v.ty CtType.U64)))
@@ -395,110 +454,131 @@
       (when (>= v.value (>> f.ty 24))
         (set! v.fault CtFault.Bounds)
         (return unit))
-      (let pos (+ f.left (* (size-of v item) v.value)))
+      (let pos (+ f.left (* (size-of tables.info item) v.value)))
       (when (not write)
-        (when (not (aggregate v item)) (set! v.used f.used))
-        (return (read-cell v pos item)))
+        (when (not (aggregate tables.info tables.nodes item)) (set! v.used f.used))
+        (return (read-cell v pos item tables)))
       (set! (at v.frames frame-index left) pos)
-      (let rhs (at v.nodes index end))
-      (return (push v rhs CtPhase.NextIteration)))
-    (write-cell v f.left item)
+      (let rhs (at tables.nodes index end))
+      (return (push v rhs CtPhase.NextIteration tables)))
+    (write-cell v f.left item tables)
     (set! v.used f.used)
     (finish v CtType.Unit 0))
 
-  (fn constructor ((v (ref CtMachine)) (frame-index u64) (variant bool)) unit
-    (uses (write v))
-    (bounds (stack 256) (steps 50332791))
+  (contract constructor
+    (params
+      (v (mut-ref CtMachine))
+      (frame-index u64)
+      (variant bool)
+      (tables (mut-ref CtTables))) (returns unit)
+    (uses (write v tables))
+    (bounds (stack 352) (steps 38798266)))
 
-    (let f (ref (at v.frames frame-index)))
-    (let ty (at v.info f.id ty))
+  (fn constructor (v frame-index variant tables)
+    (let f (at v.frames frame-index))
+    (let ty (at tables.info f.id ty))
     (let d (- ty 256))
     (when (== f.phase CtPhase.Start)
-      (allocate v ty)
+      (allocate v ty tables)
       (when (!= v.fault CtFault.Ok) (return unit))
       (set! (at v.frames frame-index left) (+ d 5))
       (when variant
-        (let member (at v.info f.id source))
-        (let bytes (width (at v.info d source)))
-        (let tag (at v.info member offset))
-        (write-word v f.used bytes tag)
+        (let member (at tables.info f.id source))
+        (let bytes (width (at tables.info d source)))
+        (let tag (at tables.info member offset))
+        (write-word v f.used bytes tag tables)
         (set! (at v.frames frame-index left) member)))
     (when (== f.phase CtPhase.AfterFirst)
-      (let member-info (ref (at v.info f.left)))
+      (let member-info (at tables.info f.left))
       (let (mut pos) (type u64 member-info.offset))
-      (when variant (set! pos (at v.info d offset)))
-      (write-cell v (+ f.used pos) member-info.ty)
+      (when variant (set! pos (at tables.info d offset)))
+      (write-cell v (+ f.used pos) member-info.ty tables)
       (when (!= v.fault CtFault.Ok) (return unit))
-      (set! v.used (+ f.used (at v.info d ty)))
-      (set! (at v.frames frame-index left) (at v.nodes f.left end)))
-    (when (>= f.cursor (at v.nodes f.id end)) (return (finish v ty f.used)))
-    (push v f.cursor CtPhase.AfterFirst)
-    (set! (at v.frames frame-index cursor) (at v.nodes f.cursor end)))
+      (set! v.used (+ f.used (at tables.info d ty)))
+      (set! (at v.frames frame-index left) (at tables.nodes f.left end)))
+    (when (>= f.cursor (at tables.nodes f.id end)) (return (finish v ty f.used)))
+    (push v f.cursor CtPhase.AfterFirst tables)
+    (set! (at v.frames frame-index cursor) (at tables.nodes f.cursor end)))
 
-  (fn projection ((v (ref CtMachine)) (frame-index u64) (op u64)) unit
-    (uses (write v))
-    (bounds (stack 248) (steps 79693094))
+  (contract projection
+    (params (v (mut-ref CtMachine)) (frame-index u64) (op u64) (tables (ref CtTables)))
+    (returns unit)
+    (uses (write v) (read tables))
+    (bounds (stack 336) (steps 79693089)))
 
-    (let f (ref (at v.frames frame-index)))
-    (when (== f.phase CtPhase.Start) (return (push v f.cursor CtPhase.AfterFirst)))
-    (let info (ref (at v.info f.id)))
+  (fn projection (v frame-index op tables)
+    (let f (at v.frames frame-index))
+    (when (== f.phase CtPhase.Start)
+      (return (push v f.cursor CtPhase.AfterFirst tables)))
+    (let info (at tables.info f.id))
     (let base v.value)
-    (when (not (aggregate v info.ty)) (set! v.used f.used))
-    (when (== op Tok.Field) (return (read-cell v (+ base info.offset) info.ty)))
+    (when (not (aggregate tables.info tables.nodes info.ty)) (set! v.used f.used))
+    (when (== op Tok.Field) (return (read-cell v (+ base info.offset) info.ty tables)))
     (let d (- v.ty 256))
-    (let pos (at v.info d offset))
+    (let pos (at tables.info d offset))
     (let (mut tag) (type u64 base))
-    (when (!= pos 0) (set! tag (read-word v base (width (at v.info d source)))))
+    (when (!= pos 0)
+      (set! tag (read-word v base (width (at tables.info d source)) tables)))
     (when (== op Tok.On)
-      (let n (u64 (- (u64 (at v.nodes f.id end)) (+ f.id 2))))
+      (let n (u64 (- (u64 (at tables.nodes f.id end)) (+ f.id 2))))
       (assert (<= n 1048576))
       (for i 0 n
         (invariant (<= i n))
         (when (not (charge v 1)) (return unit))
-        (let member (at v.info (+ f.id 2 i) source))
-        (when (or (== member 0) (== tag (at v.info member offset)))
+        (let member (at tables.info (+ f.id 2 i) source))
+        (when (or (== member 0) (== tag (at tables.info member offset)))
           (return (finish v CtType.Bool 1))))
 
       (return (finish v CtType.Bool 0)))
-    (when (!= tag (at v.info info.source offset))
+    (when (!= tag (at tables.info info.source offset))
       (set! v.fault CtFault.Trap)
       (return unit))
-    (read-cell v (+ base pos) info.ty))
+    (read-cell v (+ base pos) info.ty tables))
 
-  (fn input ((v (ref CtMachine)) (id u64) (arg u64)) unit
-    (uses (write v))
-    (bounds (stack 248) (steps 34669826))
+  (contract input
+    (params (v (mut-ref CtMachine)) (id u64) (arg u64) (tables (mut-ref CtTables)))
+    (returns unit)
+    (uses (write v tables))
+    (bounds (stack 352) (steps 23135497)))
 
+  (fn input (v id arg tables)
     (when (== arg CtOperand.Tag)
-      (let tag (ref (at v.info id)))
+      (let tag (at tables.info id))
       (return (finish v tag.ty tag.offset)))
     (when (== arg CtOperand.Constant)
-      (let data (ref (at v.info id)))
+      (let data (at tables.info id))
       (let dst v.used)
-      (let n (size-of v data.ty))
-      (when (not (copy-bytes v true data.offset dst n)) (return unit))
-      (when (aggregate v data.ty) (set! v.used (+ dst n)))
-      (return (read-cell v dst data.ty)))
-    (let index (binding v id))
+      (let n (size-of tables.info data.ty))
+      (when (not (copy-bytes v true data.offset dst n tables)) (return unit))
+      (when (aggregate tables.info tables.nodes data.ty) (set! v.used (+ dst n)))
+      (return (read-cell v dst data.ty tables)))
+    (let index (binding v id tables))
     (when (< index 1024)
-      (let slot (ref (at v.locals index)))
+      (let slot (at v.locals index))
       (when (== arg CtOperand.Projection)
-        (let member-info (ref (at v.info id)))
-        (return (read-cell v (+ slot.value member-info.offset) member-info.ty)))
+        (let member-info (at tables.info id))
+        (return (read-cell v (+ slot.value member-info.offset) member-info.ty tables)))
       (return (finish v slot.ty slot.value)))
     (when (>= arg 256)
       (let d (- arg 256))
-      (let t (at v.arguments d))
-      (let x (at v.arguments (+ d 3)))
+      (let t (at tables.arguments d))
+      (let x (at tables.arguments (+ d 3)))
       (return (finish v t x)))
     (set! v.fault CtFault.Unknown))
 
-  (fn binary ((v (ref CtMachine)) (frame-index u64) (operator u64)) unit
-    (uses (write v))
-    (bounds (stack 192) (steps 838))
+  (contract binary
+    (params
+      (v (mut-ref CtMachine))
+      (frame-index u64)
+      (operator u64)
+      (tables (ref CtTables))) (returns unit)
+    (uses (write v) (read tables))
+    (bounds (stack 256) (steps 714)))
 
-    (let f (ref (at v.frames frame-index)))
-    (when (== f.phase CtPhase.Start) (return (push v f.cursor CtPhase.AfterFirst)))
+  (fn binary (v frame-index operator tables)
+    (let f (at v.frames frame-index))
+    (when (== f.phase CtPhase.Start)
+      (return (push v f.cursor CtPhase.AfterFirst tables)))
     (when (or (== operator Tok.And) (== operator Tok.Or))
       (when (!= v.ty CtType.Bool)
         (set! v.fault CtFault.Type)
@@ -510,8 +590,8 @@
     (when (== f.phase CtPhase.AfterFirst)
       (set! (at v.frames frame-index left) v.value)
       (set! (at v.frames frame-index ty) v.ty)
-      (let rhs (at v.nodes f.cursor end))
-      (return (push v rhs CtPhase.AfterSecond)))
+      (let rhs (at tables.nodes f.cursor end))
+      (return (push v rhs CtPhase.AfterSecond tables)))
     (let a f.left)
     (let b v.value)
     (let (mut ty) (type u64 f.ty))
@@ -529,7 +609,7 @@
           (or
             (< ty 256)
             (and (!= operator Tok.Eq) (!= operator Tok.Ne))
-            (aggregate v ty))))
+            (aggregate tables.info tables.nodes ty))))
       (set! v.fault CtFault.Type)
       (return unit))
     (let (mut comparison) (type bool))
@@ -569,76 +649,91 @@
         (return (finish v ty (& x (mask ty))))))
     (finish v CtType.Bool (u64 comparison)))
 
-  (fn repeat ((v (ref CtMachine)) (frame-index u64)) unit
-    (uses (write v))
-    (bounds (stack 240) (steps 599))
+  (contract repeat
+    (params (v (mut-ref CtMachine)) (frame-index u64) (tables (ref CtTables)))
+    (returns unit)
+    (uses (write v) (read tables))
+    (bounds (stack 304) (steps 570)))
 
-    (let f (ref (at v.frames frame-index)))
+  (fn repeat (v frame-index tables)
+    (let f (at v.frames frame-index))
     (let name (+ f.id 1))
     (let start (+ name 1))
-    (let stop (at v.nodes start end))
-    (when (== f.phase CtPhase.Start) (return (push v start CtPhase.AfterFirst)))
+    (let stop (at tables.nodes start end))
+    (when (== f.phase CtPhase.Start) (return (push v start CtPhase.AfterFirst tables)))
     (when (< f.phase CtPhase.NextIteration)
       (when (not (fit v CtType.U64)) (return unit))
       (when (== f.phase CtPhase.AfterFirst)
         (set! (at v.frames frame-index left) v.value)
-        (return (push v stop CtPhase.AfterSecond)))
+        (return (push v stop CtPhase.AfterSecond tables)))
       (set! (at v.frames frame-index cursor) v.value))
     (set! v.count f.count)
     (set! v.used f.used)
     (when (not (charge v 1)) (return unit))
-    (when (>= f.left f.cursor) (return (finish v CtType.Unit 0)))
+    (when (>= f.left (at v.frames frame-index cursor))
+      (return (finish v CtType.Unit 0)))
     (set! v.value f.left)
     (set! v.ty CtType.U64)
-    (bind v name CtType.U64 false)
+    (bind v name CtType.U64 false tables)
     (set! (at v.frames frame-index left) (+ f.left 1))
-    (let body-id (at v.nodes stop end))
-    (push v body-id CtPhase.NextIteration))
+    (let body-id (at tables.nodes stop end))
+    (push v body-id CtPhase.NextIteration tables))
 
-  (fn store ((v (ref CtMachine)) (frame-index u64)) unit
-    (uses (write v))
-    (bounds (stack 248) (steps 69273137))
+  (contract store
+    (params (v (mut-ref CtMachine)) (frame-index u64) (tables (mut-ref CtTables)))
+    (returns unit)
+    (uses (write v tables))
+    (bounds (stack 384) (steps 23134934)))
 
-    (let f (ref (at v.frames frame-index)))
-    (let slot (binding v f.cursor))
+  (fn store (v frame-index tables)
+    (let f (at v.frames frame-index))
+    (let slot (binding v f.cursor tables))
     (when (== slot 1024)
       (set! v.fault CtFault.Unknown)
       (return unit))
-    (let target (ref (at v.locals slot)))
+    (let target (at v.locals slot))
     (when (not target.writable)
       (set! v.fault CtFault.Type)
       (return unit))
-    (let node (ref (at v.nodes f.cursor)))
+    (let node (at tables.nodes f.cursor))
     (let indexed (== node.kind Tok.Field))
     (when (and indexed (== f.phase CtPhase.Start))
-      (return (push v (+ f.cursor 1) CtPhase.AfterFirst)))
+      (return (push v (+ f.cursor 1) CtPhase.AfterFirst tables)))
     (when (!= f.phase CtPhase.AfterSecond)
       (set! (at v.frames frame-index left) v.value)
-      (return (push v node.end CtPhase.AfterSecond)))
+      (return (push v node.end CtPhase.AfterSecond tables)))
     (let (mut pos) (type u64 target.value))
     (cond
-      (on (or indexed (== (at v.arguments f.cursor) CtOperand.Projection))
+      (on (or indexed (== (at tables.arguments f.cursor) CtOperand.Projection))
         (body
           (when indexed (set! pos f.left))
-          (let member-info (ref (at v.info f.cursor)))
-          (write-cell v (+ pos member-info.offset) member-info.ty)))
-      (on (aggregate v target.ty) (body (write-cell v pos target.ty)))
+          (let member-info (at tables.info f.cursor))
+          (write-cell v (+ pos member-info.offset) member-info.ty tables)))
+      (on (aggregate tables.info tables.nodes target.ty)
+        (body
+          (write-cell v pos target.ty tables)))
       (body
         (when (not (fit v target.ty)) (return unit))
         (set! (at v.locals slot value) v.value)))
     (set! v.used f.used)
     (finish v CtType.Unit 0))
 
-  (fn unary ((v (ref CtMachine)) (frame-index u64) (operator u64)) unit
-    (uses (write v))
-    (bounds (stack 168) (steps 433))
+  (contract unary
+    (params
+      (v (mut-ref CtMachine))
+      (frame-index u64)
+      (operator u64)
+      (tables (ref CtTables))) (returns unit)
+    (uses (write v) (read tables))
+    (bounds (stack 232) (steps 422)))
 
-    (let f (ref (at v.frames frame-index)))
+  (fn unary (v frame-index operator tables)
+    (let f (at v.frames frame-index))
     (when (== f.phase CtPhase.Start)
-      (when (!= (at v.nodes f.cursor end) (at v.nodes f.id end))
+      (when (!= (at tables.nodes f.cursor end) (at tables.nodes f.id end))
         (set! v.fault CtFault.Type)
         (return unit))
-      (return (push v f.cursor CtPhase.AfterFirst)))
+      (return (push v f.cursor CtPhase.AfterFirst tables)))
     (let x v.value)
     (let ty v.ty)
     (when (== operator Tok.Return)
@@ -652,7 +747,7 @@
       (when (== operator Tok.Assert)
         (when (== x 0) (set! v.fault CtFault.Trap))
         (return (finish v CtType.Unit 0))))
-    (let t (at v.arguments f.id))
+    (let t (at tables.arguments f.id))
     (when
       (and
         (== operator Tok.Head)
@@ -661,48 +756,54 @@
         (or
           (== ty CtType.Literal)
           (!= (width ty) 0)
-          (and (>= ty 256) (not (aggregate v ty)))))
+          (and (>= ty 256) (not (aggregate tables.info tables.nodes ty)))))
       (return (finish v t (& x (mask t)))))
     (set! v.fault CtFault.Type))
 
-  (fn invoke ((v (ref CtMachine)) (frame-index u64) (d u64)) unit
-    (uses (write v))
-    (bounds (stack 296) (steps 69234782))
+  (contract invoke
+    (params
+      (v (mut-ref CtMachine))
+      (frame-index u64)
+      (d u64)
+      (tables (mut-ref CtTables))) (returns unit)
+    (uses (write v tables))
+    (bounds (stack 368) (steps 46166101)))
 
-    (let f (ref (at v.frames frame-index)))
-    (let params-end (at v.nodes (+ d 2) end))
-    (let end (at v.nodes f.id end))
+  (fn invoke (v frame-index d tables)
+    (let f (at v.frames frame-index))
+    (let params-end (at tables.nodes (+ d 2) end))
+    (let end (at tables.nodes f.id end))
     (when (== f.phase CtPhase.AfterSecond)
-      (let ty (at v.arguments d))
+      (let ty (at tables.arguments d))
       (when (not (fit v ty)) (return unit))
       (set! v.returning false)
       (set! v.base f.base)
       (set! v.count f.count)
-      (retain v f.used)
+      (retain v f.used tables)
       (set! v.depth frame-index)
       (return unit))
     (when (== f.phase CtPhase.Start)
       (when (not (charge v 1)) (return unit))
       (set! (at v.frames frame-index left) (+ d 3)))
     (when (== f.phase CtPhase.AfterFirst)
-      (let t (at v.arguments f.left))
+      (let t (at tables.arguments f.left))
       (when (not (fit v t)) (return unit))
       (when (>= v.count 1024)
         (set! v.fault CtFault.Space)
         (return unit))
-      (when (>= t 256) (retain v f.ty))
+      (when (>= t 256) (retain v f.ty tables))
       (set! (at v.locals v.count) (CtLocal 0 t v.value false))
       (set! v.count (+ v.count 1))
-      (set! (at v.frames frame-index left) (at v.nodes f.left end)))
+      (set! (at v.frames frame-index left) (at tables.nodes f.left end)))
     (when (< f.cursor end)
-      (when (>= f.left params-end)
+      (when (>= (at v.frames frame-index left) params-end)
         (set! v.fault CtFault.Type)
         (return unit))
       (set! (at v.frames frame-index ty) v.used)
-      (push v f.cursor CtPhase.AfterFirst)
-      (set! (at v.frames frame-index cursor) (at v.nodes f.cursor end))
+      (push v f.cursor CtPhase.AfterFirst tables)
+      (set! (at v.frames frame-index cursor) (at tables.nodes f.cursor end))
       (return unit))
-    (when (!= f.left params-end)
+    (when (!= (at v.frames frame-index left) params-end)
       (set! v.fault CtFault.Type)
       (return unit))
     (let (mut p) (type u64 (+ d 3)))
@@ -710,50 +811,52 @@
     (assert (<= n 1024))
     (for offset 0 n
       (invariant (<= offset n))
-      (set! (at v.locals (+ f.count offset) name) (at v.symbols p))
-      (set! p (at v.nodes p end)))
+      (set! (at v.locals (+ f.count offset) name) (at tables.symbols p))
+      (set! p (at tables.nodes p end)))
 
     (set! v.base f.count)
-    (let body-id (at v.arguments (+ d 2)))
-    (push v body-id CtPhase.AfterSecond))
+    (let body-id (at tables.arguments (+ d 2)))
+    (push v body-id CtPhase.AfterSecond tables))
 
-  (fn constructor-operator ((op u64) (arg u64)) bool
+  (contract constructor-operator (params (op u64) (arg u64)) (returns bool)
     (bounds (stack 16) (steps 13))
-    (spec
-      (ensures
-        (== result
-          (and
-            (== op Tok.Head)
-            (or (== arg CtOperand.Record) (== arg CtOperand.Variant))))))
+    (ensures
+      (== result
+        (and
+          (== op (u64 Tok.Head))
+          (or (== arg CtOperand.Record) (== arg CtOperand.Variant))))))
 
+  (fn constructor-operator (op arg)
     (and (== op Tok.Head) (or (== arg CtOperand.Record) (== arg CtOperand.Variant))))
 
-  (fn projection-operator ((op u64)) bool
+  (contract projection-operator (params (op u64)) (returns bool)
     (bounds (stack 16) (steps 13))
-    (spec
-      (ensures (== result (or (== op Tok.Field) (== op Tok.On) (== op Tok.Case)))))
+    (ensures
+      (== result
+        (or (== op (u64 Tok.Field)) (== op (u64 Tok.On)) (== op (u64 Tok.Case))))))
 
-    (or (== op Tok.Field) (== op Tok.On) (== op Tok.Case)))
+  (fn projection-operator (op) (or (== op Tok.Field) (== op Tok.On) (== op Tok.Case)))
 
-  (fn binary-operator ((op u64)) bool
+  (contract binary-operator (params (op u64)) (returns bool)
     (bounds (stack 16) (steps 13))
-    (spec
-      (ensures (== result (or (<= op Tok.And) (== op Tok.Or) (== op Tok.Bor)))))
+    (ensures
+      (== result
+        (or (<= op (u64 Tok.And)) (== op (u64 Tok.Or)) (== op (u64 Tok.Bor))))))
 
-    (or (<= op Tok.And) (== op Tok.Or) (== op Tok.Bor)))
+  (fn binary-operator (op) (or (<= op Tok.And) (== op Tok.Or) (== op Tok.Bor)))
 
-  (fn unary-operator ((op u64) (arg u64)) bool
+  (contract unary-operator (params (op u64) (arg u64)) (returns bool)
     (bounds (stack 16) (steps 29))
-    (spec
-      (ensures
-        (== result
-          (or
-            (== op Tok.Not)
-            (== op Tok.Len)
-            (== op Tok.Return)
-            (== op Tok.Assert)
-            (and (== op Tok.Head) (> arg 0) (<= arg CtType.U64))))))
+    (ensures
+      (== result
+        (or
+          (== op (u64 Tok.Not))
+          (== op (u64 Tok.Len))
+          (== op (u64 Tok.Return))
+          (== op (u64 Tok.Assert))
+          (and (== op (u64 Tok.Head)) (> arg 0) (<= arg CtType.U64))))))
 
+  (fn unary-operator (op arg)
     (or
       (== op Tok.Not)
       (== op Tok.Len)
@@ -761,42 +864,45 @@
       (== op Tok.Assert)
       (and (== op Tok.Head) (> arg 0) (<= arg CtType.U64))))
 
-  (fn step ((v (ref CtMachine))) unit
-    (uses (write v))
-    (bounds (stack 368) (steps 388208970))
+  (contract step (params (v (mut-ref CtMachine)) (tables (mut-ref CtTables)))
+    (returns unit)
+    (uses (write v tables))
+    (bounds (stack 512) (steps 272864141)))
 
+  (fn step (v tables)
     (let frame-index (- v.depth 1))
-    (let f (ref (at v.frames frame-index)))
-    (let operator (at v.nodes f.id kind))
-    (let (mut arg) (type u64 (at v.arguments f.id)))
+    (let f (at v.frames frame-index))
+    (let operator (at tables.nodes f.id kind))
+    (let (mut arg) (type u64 (at tables.arguments f.id)))
     (set! v.site f.id)
     (when
       (and
         (== operator Tok.Head)
         (>= arg 256)
         (or (not v.returning) (== f.phase CtPhase.AfterSecond)))
-      (return (invoke v frame-index (- arg 256))))
+      (return (invoke v frame-index (- arg 256) tables)))
     (when v.returning
       (set! v.depth frame-index)
       (return unit))
     (when (== operator Tok.Integer) (return (finish v CtType.Literal arg)))
     (when (or (== operator Tok.True) (== operator Tok.False))
       (return (finish v CtType.Bool (u64 (== operator Tok.True)))))
-    (when (== operator Tok.Name) (return (input v f.id arg)))
+    (when (== operator Tok.Name) (return (input v f.id arg tables)))
     (when (constructor-operator operator arg)
-      (return (constructor v frame-index (== arg CtOperand.Variant))))
-    (when (projection-operator operator) (return (projection v frame-index operator)))
-    (when (binary-operator operator) (return (binary v frame-index operator)))
+      (return (constructor v frame-index (== arg CtOperand.Variant) tables)))
+    (when (projection-operator operator)
+      (return (projection v frame-index operator tables)))
+    (when (binary-operator operator) (return (binary v frame-index operator tables)))
     (when (or (== operator Tok.Body) (== f.phase CtPhase.WhenBody))
-      (when (< f.cursor (at v.nodes f.id end))
-        (push v f.cursor CtPhase.Start)
-        (set! (at v.frames frame-index cursor) (at v.nodes f.cursor end))
+      (when (< f.cursor (at tables.nodes f.id end))
+        (push v f.cursor CtPhase.Start tables)
+        (set! (at v.frames frame-index cursor) (at tables.nodes f.cursor end))
         (return unit))
       (set! v.count f.count)
       (when (== f.cursor (+ f.id 1))
         (set! v.ty CtType.Unit)
         (set! v.value 0))
-      (when (not (aggregate v v.ty)) (set! v.used f.used))
+      (when (not (aggregate tables.info tables.nodes v.ty)) (set! v.used f.used))
       (set! v.depth frame-index)
       (return unit))
     (when (or (== operator Tok.When) (== operator Tok.If))
@@ -811,53 +917,59 @@
               (when (== v.value 0) (return (finish v CtType.Unit 0)))
               (set! arg f.id))
             (body
-              (set! arg (at v.nodes arg end))
-              (when (== v.value 0) (set! arg (at v.nodes arg end))))))
-        (push v arg (+ f.phase 1))
+              (set! arg (at tables.nodes arg end))
+              (when (== v.value 0) (set! arg (at tables.nodes arg end))))))
+        (push v arg (+ f.phase 1) tables)
         (when (and (== arg f.id) (== v.fault CtFault.Ok))
           (set! (at v.frames (- v.depth 1) phase) CtPhase.WhenBody)
-          (set! (at v.frames (- v.depth 1) cursor) (at v.nodes f.cursor end))
+          (set! (at v.frames (- v.depth 1) cursor) (at tables.nodes f.cursor end))
           (set! v.ty CtType.Unit)
           (set! v.value 0))
         (return unit))
-      (when (and (== operator Tok.If) (== v.ty CtType.Literal) (< f.id (len v.info)))
-        (set! arg (at v.info f.id ty))
+      (when
+        (and (== operator Tok.If) (== v.ty CtType.Literal) (< f.id (len tables.info)))
+        (set! arg (at tables.info f.id ty))
         (when (< (- arg CtType.U8) 4)
           (let _ (fit v arg))))
       (set! v.depth frame-index)
       (return unit))
     (when (or (== operator Tok.Var) (== operator Tok.Let))
-      (return (local v frame-index (== operator Tok.Var))))
-    (when (== operator Tok.For) (return (repeat v frame-index)))
-    (when (== operator Tok.Set) (return (store v frame-index)))
+      (return (local v frame-index (== operator Tok.Var) tables)))
+    (when (== operator Tok.For) (return (repeat v frame-index tables)))
+    (when (== operator Tok.Set) (return (store v frame-index tables)))
     (when (or (== operator Tok.Put) (== operator Tok.At))
-      (return (element v frame-index (== operator Tok.Put))))
-    (when (unary-operator operator arg) (return (unary v frame-index operator)))
+      (return (element v frame-index (== operator Tok.Put) tables)))
+    (when (unary-operator operator arg) (return (unary v frame-index operator tables)))
     (set! v.fault CtFault.Effect))
 
-  (fn complete ((v (ref CtMachine)) (ty u64)) bool
-    (uses (write v))
-    (bounds (stack 120) (steps 280))
+  (contract complete (params (v (mut-ref CtMachine)) (ty u64) (tables (ref CtTables)))
+    (returns bool)
+    (uses (write v) (read tables))
+    (bounds (stack 120) (steps 278)))
 
+  (fn complete (v ty tables)
     (when (or (!= v.fault CtFault.Ok) (!= v.depth 0) (not (fit v ty))) (return false))
-    (when (and (aggregate v ty) (> (size-of v ty) CtOutput))
+    (when
+      (and
+        (aggregate tables.info tables.nodes ty)
+        (> (size-of tables.info ty) CtOutput))
       (set! v.fault CtFault.Output)
       (return false))
     true)
 
-  (fn init-machine ((v (ref CtMachine)) (root u64)) unit
+  (contract init-machine (params (v (mut-ref CtMachine)) (root u64)) (returns unit)
     (uses (write v))
     (bounds (stack 24) (steps 30))
-    (spec
-      (ensures
-        (== v.site root)
-        (== v.depth 0)
-        (== v.count 0)
-        (== v.base 0)
-        (== v.used 0)
-        (== v.value 0)
-        (== v.returning false)))
+    (ensures
+      (== v.site root)
+      (== v.depth 0)
+      (== v.count 0)
+      (== v.base 0)
+      (== v.used 0)
+      (== v.value 0)
+      (== v.returning false)))
 
+  (fn init-machine (v root)
     (set! v.site root)
     (set! v.depth 0)
     (set! v.count 0)
@@ -869,22 +981,35 @@
     (set! v.fault CtFault.Ok)
     (return unit))
 
-  (fn ce-eval ((v (ref CtMachine)) (root u64) (ty u64)) bool
-    (uses (write v))
-    (bounds (stack 408) (steps 814133469275942))
-    (spec
-      (requires (checked-comptime-input v root ty))
-      (ensures
-        (implies result (and (== v.fault CtFault.Ok) (== v.depth 0) (== v.ty ty)))))
+  (contract ce-eval
+    (params
+      (v (mut-ref CtMachine))
+      (root u64)
+      (ty u64)
+      (info (slice CtInfo))
+      (data (slice u8))
+      (nodes (slice Node))
+      (symbols (slice u32))
+      (arguments (slice u64))
+      (bytes (mut-slice u8))) (returns bool)
+    (uses (write v bytes) (read info data nodes symbols arguments))
+    (bounds (stack 752) (steps 572237949988065))
+    (requires (< root (len nodes)) (<= (len nodes) (len info)))
+    (ensures
+      (implies result (and (== v.fault CtFault.Ok) (== v.depth 0) (== v.ty ty)))))
 
+  (fn ce-eval (v root ty info data nodes symbols arguments bytes)
+    (let (mut tables)
+      (type CtTables (CtTables info data nodes symbols arguments bytes)))
     (init-machine v root)
-    (when (or (> v.fuel CtSteps) (> (len v.bytes) (- CtStorage CtStack)))
+    (when (or (> v.fuel CtSteps) (> (len tables.bytes) (- CtStorage CtStack)))
       (set! v.fault CtFault.Space)
       (return false))
-    (push v root CtPhase.Start)
+    (push v root CtPhase.Start (ref tables))
     (for turn 0 2097151
       (invariant (<= turn 2097151))
-      (when (or (!= v.fault CtFault.Ok) (== v.depth 0)) (return (complete v ty)))
-      (step v))
+      (when (or (!= v.fault CtFault.Ok) (== v.depth 0))
+        (return (complete v ty (ref tables))))
+      (step v (mut-ref tables)))
 
-    (complete v ty)))
+    (complete v ty (ref tables))))

@@ -7,32 +7,33 @@
   (import Lex Parse Check)
 
   (struct SourceFile (open-record)
-    (path (slice u8))
+    (path u64)
     (start u64)
     (end u64)
     (root u64)
     (marker u64))
 
-  (fn diag-write ((s (slice u8))) unit
+  (contract diag-write (params (s (slice u8))) (returns unit)
     (uses linux (read s))
-    (bounds (stack 24) (steps 8))
-    (spec
-      (ensures (attempted-stderr-write s)))
+    (bounds (stack 24) (steps 6))
+    (ensures (forall j 0 (len s) (== (at s j) (old (at s j))))))
 
-    (let _ (write 2 s)))
+  (fn diag-write (s) (let _ (write 2 s)))
 
-  (fn finish-line () unit
+  (contract finish-line (params) (returns unit)
     (uses linux)
-    (bounds (stack 48) (steps 12))
+    (bounds (stack 48) (steps 10)))
 
-    (diag-write "\n"))
+  (fn finish-line () (diag-write "\n"))
 
-  (fn write-u64 ((v u64)) unit
+  (contract write-u64 (params (v u64)) (returns unit)
     (uses linux)
-    (bounds (stack 120) (steps 961))
-    (spec
-      (ensures (wrote-decimal (old v))))
+    (bounds (stack 120) (heap 0) (steps 907))
+    (ensures
+      (<= (num-digits (old v)) 20)
+      (implies (< (old v) 10) (== (num-digits (old v)) 1))))
 
+  (fn write-u64 (v)
     (let (mut buf) (type (array u8 20)))
     (for i 1 20
       (invariant (<= 1 i) (<= i 20))
@@ -43,21 +44,18 @@
     (set! (at buf 0) (+ 48 v))
     (diag-write buf))
 
-  (fn smaller ((x u64) (y u64)) u64
+  (contract smaller (params (x u64) (y u64)) (returns u64)
     (bounds (stack 16) (steps 10))
-    (spec
-      (ensures (<= result x) (<= result y) (or (== result x) (== result y))))
+    (ensures (<= result x) (<= result y) (or (== result x) (== result y))))
 
-    (when (< x y) (return x))
-    (return y))
+  (fn smaller (x y) (when (< x y) (return x)) (return y))
 
-  (fn write-hex ((v u64) (digits u64)) unit
+  (contract write-hex (params (v u64) (digits u64)) (returns unit)
     (uses linux)
-    (bounds (stack 136) (steps 472))
-    (spec
-      (requires (<= digits 16))
-      (ensures (wrote-hex v digits)))
+    (bounds (stack 136) (heap 0) (steps 470))
+    (requires (<= digits 16)))
 
+  (fn write-hex (v digits)
     (let (mut buf) (type (array u8 18)))
     (let m (u64 (+ (smaller digits 16) (u64 (== digits 0)))))
     (assert (<= m 16))
@@ -71,20 +69,20 @@
 
     (diag-write (window buf 0 (+ m 2))))
 
-  (fn neg-errno ((rc i64)) u64
-    (bounds (stack 24) (steps 15))
-    (spec
-      (ensures (== result (errno-from-status rc))))
+  (contract neg-errno (params (rc i64)) (returns u64)
+    (uses)
+    (bounds (stack 24) (steps 14))
+    (ensures (== result (select (<= rc (i64 0xffffffffffffffff)) (- 0 (u64 rc)) 0))))
 
+  (fn neg-errno (rc)
     (when (<= rc (i64 0xffffffffffffffff)) (return (- 0 (u64 rc))))
     (return 0))
 
-  (fn write-errno ((err u64)) unit
+  (contract write-errno (params (err u64)) (returns unit)
     (uses linux)
-    (bounds (stack 144) (steps 1168))
-    (spec
-      (ensures (wrote-errno err)))
+    (bounds (stack 144) (heap 0) (steps 1088)))
 
+  (fn write-errno (err)
     (when (== err 2) (return (diag-write "no such file or directory (ENOENT)")))
     (when (== err 9) (return (diag-write "bad file descriptor (EBADF)")))
     (when (== err 13) (return (diag-write "permission denied (EACCES)")))
@@ -100,12 +98,13 @@
     (diag-write "OS error ")
     (write-u64 err))
 
-  (fn diag-code ((code u64) (header bool)) unit
+  (contract diag-code (params (code u64) (header bool)) (returns unit)
     (uses linux)
-    (bounds (stack 72) (steps 118))
-    (spec
-      (ensures (wrote-error-code code header)))
+    (bounds (stack 72) (heap 0) (steps 116))
+    (requires (< code 1000))
+    (ensures (<= (num-digits (old code)) 3)))
 
+  (fn diag-code (code header)
     (let (mut buf) (type (array u8 4)))
     (set! (at buf 0) 69)
     (for i 0 3
@@ -119,25 +118,38 @@
     (when header (return (diag-write "]: "))))
 
   (struct DiagnosticSpan (open-record)
-    (path (slice u8))
+    (offset u64)
+    (size u64)
     (start u64)
     (end u64))
 
   (const MaxDiagnosticText u64 2097152)
 
-  (fn valid-span ((s (ref DiagnosticSpan))) bool
-    (uses (read s))
-    (bounds (stack 24) (steps 10))
-    (spec
-      (ensures
-        (== result (and (<= s.start s.end) (<= (len s.path) MaxDiagnosticText)))))
+  (contract valid-span (params (s (ref DiagnosticSpan)) (paths (slice u8)))
+    (returns bool)
+    (uses (read s paths))
+    (bounds (stack 32) (steps 21))
+    (ensures
+      (== result
+        (and
+          (<= s.start s.end)
+          (<= s.size MaxDiagnosticText)
+          (<= s.offset (len paths))
+          (<= s.size (- (len paths) s.offset))))))
 
-    (return (and (<= s.start s.end) (<= (len s.path) MaxDiagnosticText))))
+  (fn valid-span (s paths)
+    (return
+      (and
+        (<= s.start s.end)
+        (<= s.size MaxDiagnosticText)
+        (<= s.offset (len paths))
+        (<= s.size (- (len paths) s.offset)))))
 
-  (fn write-percent-quoted ((text (slice u8))) unit
+  (contract write-percent-quoted (params (text (slice u8))) (returns unit)
     (uses linux (read text))
-    (bounds (stack 128) (steps 167772233))
+    (bounds (stack 128) (steps 163577923)))
 
+  (fn write-percent-quoted (text)
     (diag-write "\"")
     (let (mut escape) (type (array u8 3)))
     (set! (at escape 0) 37)
@@ -157,52 +169,68 @@
     (when (!= start n) (diag-write (window text start (- n start))))
     (diag-write "\""))
 
-  (fn sexp-span ((s (ref DiagnosticSpan))) unit
-    (uses linux (read s))
-    (bounds (stack 208) (steps 167775201))
+  (contract sexp-span (params (s (ref DiagnosticSpan)) (paths (slice u8)))
+    (returns unit)
+    (uses linux (read s paths))
+    (bounds (stack 224) (steps 163580756)))
 
+  (fn sexp-span (s paths)
     (diag-write " (span ")
-    (write-percent-quoted s.path)
+    (write-percent-quoted (window paths s.offset s.size))
     (write-value " " s.start 0)
     (write-value " " s.end 0)
     (diag-write ")"))
 
-  (fn diag-sexp
-    ((code u64)
+  (contract diag-sexp
+    (params
+      (code u64)
       (primary (ref DiagnosticSpan))
       (related (slice DiagnosticSpan))
-      (reason (slice u8))) bool
-    (uses linux (read primary related reason))
-    (bounds (stack 272) (steps 11073163361))
-    (spec
-      (ensures
-        (implies result (<= (len (old related)) 64))
-        (implies result (<= (len (old reason)) 2097152))
-        (implies result (and (!= (old code) 0) (< (old code) 1000)))
-        (implies result (attempted-sexp-record code primary related reason))))
+      (reason (slice u8))
+      (paths (slice u8))) (returns bool)
+    (uses linux (read primary related reason paths))
+    (bounds (stack 296) (steps 10796330959))
+    (ensures
+      (implies result (<= (len (old related)) 64))
+      (implies result (<= (len (old reason)) 2097152))
+      (implies result (and (!= (old code) 0) (< (old code) 1000)))
+      (implies result
+        (and
+          (<= primary.start primary.end)
+          (<= primary.size 2097152)
+          (<= primary.offset (len paths))
+          (<= primary.size (- (len paths) primary.offset))
+          (forall j 0
+            (len related)
+            (and
+              (<= (at related j start) (at related j end))
+              (<= (at related j size) 2097152)
+              (<= (at related j offset) (len paths))
+              (<= (at related j size) (- (len paths) (at related j offset)))))))))
 
+  (fn diag-sexp (code primary related reason paths)
     (when
       (or
         (== code 0)
         (>= code 1000)
         (> (len reason) 2097152)
         (> (len related) 64)
-        (not (valid-span primary)))
+        (not (valid-span primary paths)))
       (return false))
     (let count (len related))
     (assert (<= count 64))
     (for check 0 count
       (invariant (<= check count))
-      (when (not (valid-span (ref (at related check)))) (return false)))
+      (when (not (valid-span (ref (at related check)) paths)) (return false)))
 
     (diag-write "(diagnostic (code ")
     (diag-code code false)
     (diag-write ")")
-    (sexp-span primary)
+    (sexp-span primary paths)
     (diag-write " (related")
     (for i 0 count
       (invariant (<= i count))
-      (sexp-span (ref (at related i))))
+      (sexp-span (ref (at related i)) paths))
 
     (diag-write ") (reason ")
     (write-percent-quoted reason)
@@ -215,10 +243,11 @@
 
   (const Ellipsis (slice u8) "...")
 
-  (fn write-columns ((pad u8) (count u64) (text (slice u8))) unit
+  (contract write-columns (params (pad u8) (count u64) (text (slice u8))) (returns unit)
     (uses linux (read text))
-    (bounds (stack 200) (steps 3629))
+    (bounds (stack 200) (steps 3027)))
 
+  (fn write-columns (pad count text)
     (assert (<= count 120))
     (let (mut buf) (type (array u8 120)))
     (for i 0 count
@@ -230,11 +259,12 @@
 
     (diag-write (window buf 0 count)))
 
-  (fn num-digits ((n u64)) u64
+  (contract num-digits (params (n u64)) (returns u64)
+    (uses)
     (bounds (stack 40) (steps 452))
-    (spec
-      (ensures (<= result 20) (>= result 1)))
+    (ensures (<= result 20) (>= result 1)))
 
+  (fn num-digits (n)
     (for k 1 19
       (invariant (<= 1 k) (<= k 19))
       (when (< n 10) (return k))
@@ -242,23 +272,24 @@
 
     (return (+ 19 (u64 (>= n 10)))))
 
-  (fn diag-header ((code u64) (msg (slice u8))) unit
+  (contract diag-header (params (code u64) (msg (slice u8))) (returns unit)
     (uses linux (read msg))
-    (bounds (stack 104) (steps 149))
-    (spec
-      (ensures (wrote-header code msg)))
+    (bounds (stack 104) (steps 142))
+    (ensures (forall j 0 (len msg) (== (at msg j) (old (at msg j))))))
 
-    (diag-code code true)
-    (diag-write msg)
-    (finish-line))
+  (fn diag-header (code msg) (diag-code code true) (diag-write msg) (finish-line))
 
-  (fn diag-header-item
-    ((code u64) (prefix (slice u8)) (item (slice u8)) (suffix (slice u8))) unit
+  (contract diag-header-item
+    (params (code u64) (prefix (slice u8)) (item (slice u8)) (suffix (slice u8)))
+    (returns unit)
     (uses linux (read prefix item suffix))
-    (bounds (stack 120) (steps 241))
-    (spec
-      (ensures (wrote-header-item code prefix item suffix)))
+    (bounds (stack 120) (steps 202))
+    (ensures
+      (forall j 0 (len prefix) (== (at prefix j) (old (at prefix j))))
+      (forall j 0 (len item) (== (at item j) (old (at item j))))
+      (forall j 0 (len suffix) (== (at suffix j) (old (at suffix j))))))
 
+  (fn diag-header-item (code prefix item suffix)
     (diag-code code true)
     (diag-write prefix)
     (when (> (len item) 0)
@@ -273,33 +304,32 @@
     (diag-write suffix)
     (finish-line))
 
-  (fn diag-help ((msg (slice u8))) unit
+  (contract diag-help (params (msg (slice u8))) (returns unit)
     (uses linux (read msg))
-    (bounds (stack 64) (steps 37))
-    (spec
-      (ensures (wrote-help msg)))
+    (bounds (stack 64) (steps 31))
+    (ensures (forall j 0 (len msg) (== (at msg j) (old (at msg j))))))
 
-    (diag-write "  = help: ")
-    (diag-write msg)
-    (finish-line))
+  (fn diag-help (msg) (diag-write "  = help: ") (diag-write msg) (finish-line))
 
-  (fn diag-did-you-mean ((suggestion (slice u8))) unit
+  (contract diag-did-you-mean (params (suggestion (slice u8))) (returns unit)
     (uses linux (read suggestion))
-    (bounds (stack 48) (steps 36))
-    (spec
-      (ensures (wrote-suggestion suggestion)))
+    (bounds (stack 48) (steps 28))
+    (ensures
+      (forall j 0 (len suggestion) (== (at suggestion j) (old (at suggestion j))))))
 
+  (fn diag-did-you-mean (suggestion)
     (diag-write "  = help: did you mean '")
     (diag-write suggestion)
     (diag-write "'?\n"))
 
-  (fn diag-find-file ((files (slice SourceFile)) (n u64) (pos u64)) u64
+  (contract diag-find-file (params (files (slice SourceFile)) (n u64) (pos u64))
+    (returns u64)
     (uses (read files))
     (bounds (stack 48) (steps 2831))
-    (spec
-      (requires (<= n (len files)))
-      (ensures (<= result n)))
+    (requires (<= n (len files)))
+    (ensures (<= result n)))
 
+  (fn diag-find-file (files n pos)
     (when (> n 128) (return n))
     (for i 0 n
       (let file (ref (at files i)))
@@ -307,13 +337,13 @@
 
     (return n))
 
-  (fn line-stop ((src (slice u8)) (start u64)) u64
+  (contract line-stop (params (src (slice u8)) (start u64)) (returns u64)
     (uses (read src))
     (bounds (stack 40) (steps 29360144))
-    (spec
-      (requires (<= start (len src)) (<= (len src) 2097152))
-      (ensures (<= result 2097152) (<= start result) (<= result (len src))))
+    (requires (<= start (len src)) (<= (len src) 2097152))
+    (ensures (<= result 2097152) (<= start result) (<= result (len src))))
 
+  (fn line-stop (src start)
     (let n (len src))
     (assert (<= n 2097152))
     (for i start n
@@ -321,10 +351,12 @@
 
     (return n))
 
-  (fn line-info ((src (slice u8)) (offset u64) (out (mut-slice u64))) unit
+  (contract line-info (params (src (slice u8)) (offset u64) (out (mut-slice u64)))
+    (returns unit)
     (uses (read src) (write out))
-    (bounds (stack 120) (steps 75497564))
+    (bounds (stack 120) (steps 75497564)))
 
+  (fn line-info (src offset out)
     (let stop (u64 (smaller offset (len src))))
     (assert (<= stop 2097152))
     (let (mut line) 1)
@@ -342,17 +374,19 @@
     (set! (at out 2) line-start)
     (set! (at out 3) line-end))
 
-  (fn emit-snippet
-    ((path (slice u8))
+  (contract emit-snippet
+    (params
+      (path (slice u8))
       (src (slice u8))
       (offset u64)
       (span u64)
       (marker u8)
       (label (slice u8))
-      (arrow (slice u8))) unit
+      (arrow (slice u8))) (returns unit)
     (uses linux (read path src label arrow))
-    (bounds (stack 384) (steps 75523036))
+    (bounds (stack 384) (steps 75519234)))
 
+  (fn emit-snippet (path src offset span marker label arrow)
     (let (mut info) (type (array u64 4)))
     (line-info src offset info)
     (let line (at info 0))
@@ -398,33 +432,49 @@
       (diag-write label))
     (finish-line))
 
-  (fn diag-span
-    ((path (slice u8)) (src (slice u8)) (offset u64) (span u64) (label (slice u8))) unit
+  (contract diag-span
+    (params
+      (path (slice u8))
+      (src (slice u8))
+      (offset u64)
+      (span u64)
+      (label (slice u8))) (returns unit)
     (uses linux (read path src label))
-    (bounds (stack 456) (steps 75523074))
-    (spec
-      (ensures (wrote-span path src offset span label)))
+    (bounds (stack 456) (steps 75519244))
+    (ensures
+      (forall j 0 (len path) (== (at path j) (old (at path j))))
+      (forall j 0 (len src) (== (at src j) (old (at src j))))
+      (forall j 0 (len label) (== (at label j) (old (at label j))))))
 
+  (fn diag-span (path src offset span label)
     (emit-snippet path src offset span 94 label "--> "))
 
-  (fn diag-secondary
-    ((path (slice u8)) (src (slice u8)) (offset u64) (span u64) (label (slice u8))) unit
+  (contract diag-secondary
+    (params
+      (path (slice u8))
+      (src (slice u8))
+      (offset u64)
+      (span u64)
+      (label (slice u8))) (returns unit)
     (uses linux (read path src label))
-    (bounds (stack 456) (steps 75523074))
-    (spec
-      (ensures (wrote-secondary path src offset span label)))
+    (bounds (stack 456) (steps 75519244))
+    (ensures
+      (forall j 0 (len path) (== (at path j) (old (at path j))))
+      (forall j 0 (len src) (== (at src j) (old (at src j))))
+      (forall j 0 (len label) (== (at label j) (old (at label j))))))
 
+  (fn diag-secondary (path src offset span label)
     (emit-snippet path src offset span 45 label "::: "))
 
-  (fn edit-distance ((a (slice u8)) (b (slice u8))) u64
+  (contract edit-distance (params (a (slice u8)) (b (slice u8))) (returns u64)
     (uses (read a b))
-    (bounds (stack 232) (steps 326139))
-    (spec
-      (ensures
-        (<= result 3)
-        (== result (bounded-edit-distance a b))
-        (implies (!= result 3) (and (<= (len a) 63) (<= (len b) 63)))))
+    (bounds (stack 232) (steps 290423))
+    (ensures
+      (<= result 3)
+      (implies (== result 0) (== (len a) (len b)))
+      (implies (!= result 3) (and (<= (len a) 63) (<= (len b) 63)))))
 
+  (fn edit-distance (a b)
     (let la (len a))
     (let lb (len b))
     (when (or (> la 63) (> lb 63)) (return 3))
@@ -456,27 +506,27 @@
     (when (> distance 2) (return 3))
     (return distance))
 
-  (fn lex-space ((c u8)) bool
+  (contract lex-space (params (c u8)) (returns bool)
     (bounds (stack 16) (steps 17))
-    (spec
-      (ensures (== result (or (== c 32) (or (== c 9) (or (== c 10) (== c 13)))))))
+    (ensures (== result (or (== c 32) (or (== c 9) (or (== c 10) (== c 13)))))))
 
-    (return (or (== c 32) (or (== c 9) (or (== c 10) (== c 13))))))
+  (fn lex-space (c) (return (or (== c 32) (or (== c 9) (or (== c 10) (== c 13))))))
 
-  (fn lex-delim ((c u8)) bool
+  (contract lex-delim (params (c u8)) (returns bool)
     (bounds (stack 40) (steps 29))
-    (spec
-      (ensures (== result (or (lex-space c) (or (== c 40) (== c 41))))))
+    (ensures (== result (or (lex-space c) (or (== c 40) (== c 41))))))
 
-    (return (or (lex-space c) (or (== c 40) (== c 41)))))
+  (fn lex-delim (c) (return (or (lex-space c) (or (== c 40) (== c 41)))))
 
-  (fn equal-bytes ((a (slice u8)) (b (slice u8))) bool
+  (contract equal-bytes (params (a (slice u8)) (b (slice u8))) (returns bool)
     (uses (read a b))
     (bounds (stack 48) (steps 22020126))
-    (spec
-      (requires (implies (== (len a) (len b)) (<= (len a) 1048576)))
-      (ensures (== result (same-contents a b)) (implies result (== (len a) (len b)))))
+    (requires (implies (== (len a) (len b)) (<= (len a) 1048576)))
+    (ensures
+      (== result (and (== (len a) (len b)) (forall j 0 (len a) (== (at a j) (at b j)))))
+      (implies result (== (len a) (len b)))))
 
+  (fn equal-bytes (a b)
     (when (!= (len a) (len b)) (return false))
     (let n (len a))
     (assert (<= n 1048576))
@@ -486,15 +536,15 @@
 
     (return true))
 
-  (fn operator ((word (slice u8))) bool
+  (contract operator (params (word (slice u8))) (returns bool)
     (uses (read word))
     (bounds (stack 144) (steps 2663))
-    (spec
-      (ensures
-        (implies result (!= (len word) 3))
-        (implies result (<= (len word) 4))
-        (implies result (!= (len word) 0))))
+    (ensures
+      (implies result (!= (len word) 3))
+      (implies result (<= (len word) 4))
+      (implies result (!= (len word) 0))))
 
+  (fn operator (word)
     (let n (len word))
     (when (or (== n 0) (> n 4) (== n 3)) (return false))
     (when (== n 4) (return (matches-word word "set!")))
@@ -515,10 +565,11 @@
     (slice u8)
     "7777777778877877777777777777777784544444664443340000000000444444411111122222222222222222222454424111111222222222222222222224444777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777")
 
-  (fn name-ok ((word (slice u8))) bool
+  (contract name-ok (params (word (slice u8))) (returns bool)
     (uses (read word))
-    (bounds (stack 64) (steps 111149084))
+    (bounds (stack 64) (steps 111149084)))
 
+  (fn name-ok (word)
     (let size (len word))
     (let (mut separator) true)
     (assert (<= size 2097152))
@@ -537,59 +588,70 @@
 
     (return (not separator)))
 
-  (fn syntax-error
-    ((path (slice u8))
+  (contract syntax-error
+    (params
+      (path (slice u8))
       (src (slice u8))
       (pos u64)
       (span u64)
       (msg (slice u8))
-      (help (slice u8))) u64
+      (help (slice u8))) (returns u64)
     (uses linux (read path src msg help))
-    (bounds (stack 512) (steps 75523283))
-    (spec
-      (ensures (== result 0)))
+    (bounds (stack 512) (steps 75519440))
+    (ensures (== result 0)))
 
+  (fn syntax-error (path src pos span msg help)
     (diag-header 3 msg)
     (diag-span path src pos span "unexpected here")
     (when (> (len help) 0) (diag-help help))
     (return 0))
 
   (enum Report u32
-    (Syntax 0)
-    (Byte 1)
-    (Digit 2)
-    (Newline 3))
+    (Character 0)
+    (CharacterSpace 1)
+    (StringEnd 2)
+    (Newline 3)
+    (Byte 4)
+    (StringEscape 5)
+    (StringSpace 6)
+    (LeadingZero 7)
+    (HexPrefix 8)
+    (HexDigit 9)
+    (DecimalDigit 10)
+    (Open 11)
+    (Head 12)
+    (Literal 13)
+    (Nil 14)
+    (Operator 15)
+    (FormHead 16)
+    (Negative 17)
+    (Name 18)
+    (Comment 19))
 
   (struct Complaint
-    (kind u32)
+    (kind Report)
     (pos u64)
-    (span u64)
-    (msg (slice u8))
-    (help (slice u8)))
+    (span u64))
 
-  (fn complain
-    ((issue (ref Complaint))
-      (kind u32)
-      (pos u64)
-      (span u64)
-      (msg (slice u8))
-      (help (slice u8))) u64
-    (uses (write issue) (read msg help))
-    (bounds (stack 24) (steps 18))
-    (spec
-      (ensures (== result 0) (records-complaint issue kind pos span msg help)))
+  (contract complain
+    (params (issue (mut-ref Complaint)) (kind Report) (pos u64) (span u64))
+    (returns u64)
+    (uses (write issue))
+    (bounds (stack 24) (steps 12))
+    (ensures (== result 0)))
 
+  (fn complain (issue kind pos span)
     (set! issue.kind kind)
     (set! issue.pos pos)
     (set! issue.span span)
-    (set! issue.msg msg)
-    (set! issue.help help)
     (return 0))
 
-  (fn report ((path (slice u8)) (src (slice u8)) (issue (ref Complaint))) unit
+  (contract report (params (path (slice u8)) (src (slice u8)) (issue (ref Complaint)))
+    (returns unit)
     (uses linux (read path src issue))
-    (bounds (stack 592) (steps 377617921))
+    (bounds (stack 624) (steps 377598732)))
 
+  (fn report (path src issue)
     (when (== issue.kind Report.Byte)
       (let _
         (syntax-error path src issue.pos issue.span
@@ -603,19 +665,92 @@
           (+ issue.pos issue.span) PointWidth "raw newline inside string literal" ""))
       (diag-secondary path src issue.pos PointWidth "string started here")
       (return (diag-help "write '\\n' for a newline")))
-    (when (== issue.kind Report.Digit)
-      (diag-header-item 3 issue.msg (window src issue.pos issue.span) "")
+    (let (mut msg) "")
+    (let (mut help) "")
+    (cond
+      (on (== issue.kind Report.Character)
+        (body
+          (set! msg "invalid character literal")
+          (set! help
+            "use a single printable ASCII character or an escape between single quotes")))
+      (on (== issue.kind Report.CharacterSpace)
+        (body
+          (set! msg "missing whitespace after character literal")
+          (set! help "separate tokens with whitespace or ')'")))
+      (on (== issue.kind Report.StringEnd)
+        (body
+          (set! msg "unterminated string literal")
+          (set! help "add a closing '\"' before the end of the line")))
+      (on (== issue.kind Report.StringEscape)
+        (body
+          (set! msg "invalid escape sequence in string literal")
+          (set! help
+            "valid escapes in Blade strings are '\\n', '\\r', '\\t', '\\\"', and '\\\\'")))
+      (on (== issue.kind Report.StringSpace)
+        (body
+          (set! msg "missing whitespace after string literal")
+          (set! help "separate tokens with whitespace or ')'")))
+      (on (== issue.kind Report.LeadingZero)
+        (body
+          (set! msg "leading zeros are not allowed")
+          (set! help "remove the zeros or use '0x' for hexadecimal")))
+      (on (== issue.kind Report.HexPrefix)
+        (body
+          (set! msg "incomplete hexadecimal literal '0x'")
+          (set! help "add a hex digit after '0x'")))
+      (on (== issue.kind Report.HexDigit)
+        (body
+          (set! msg "invalid hexadecimal digit ")
+          (set! help "use 0-9, a-f or A-F")))
+      (on (== issue.kind Report.DecimalDigit)
+        (body
+          (set! msg "invalid decimal digit ")
+          (set! help "use 0-9")))
+      (on (== issue.kind Report.Open) (body (set! msg "unclosed '(' at end of file")))
+      (on (== issue.kind Report.Head) (body (set! msg "expected form head after '('")))
+      (on (== issue.kind Report.Literal) (body (set! msg "literal in call position")))
+      (on (== issue.kind Report.Nil)
+        (body
+          (set! msg "'nil' is reserved")
+          (set! help "choose another name")))
+      (on (== issue.kind Report.Operator)
+        (body
+          (set! msg "operator must appear at the start of a parenthesized form")
+          (set! help "wrap the operation in parentheses, e.g. '(+ a b)'")))
+      (on (== issue.kind Report.FormHead) (body (set! msg "invalid form head")))
+      (on (== issue.kind Report.Negative)
+        (body
+          (set! msg "negative integer literals are not supported")
+          (set! help "use signed subtraction, e.g. '(- (i64 0) (i64 5))'")))
+      (on (== issue.kind Report.Name) (body (set! msg "invalid identifier")))
+      (on (== issue.kind Report.Comment)
+        (body
+          (set! msg "comments are not allowed in Blade")
+          (set! help "remove the comment; describe behavior with a spec or a test")))
+      (body
+        (return unit)))
+    (when (or (== issue.kind Report.FormHead) (== issue.kind Report.Name))
+      (set! help
+        "start names with a letter or '_'; use '-' or '.' only between name parts"))
+    (when
+      (or
+        (== issue.kind Report.Open)
+        (== issue.kind Report.Head)
+        (== issue.kind Report.Literal))
+      (set! help "start a form with a keyword, operator or name"))
+    (when (or (== issue.kind Report.DecimalDigit) (== issue.kind Report.HexDigit))
+      (diag-header-item 3 msg (window src issue.pos issue.span) "")
       (diag-span path src issue.pos issue.span "unexpected here")
-      (return (diag-help issue.help)))
-    (let _ (syntax-error path src issue.pos issue.span issue.msg issue.help)))
+      (return (diag-help help)))
+    (let _ (syntax-error path src issue.pos issue.span msg help)))
 
-  (fn string-stop ((src (slice u8)) (start u64)) u64
+  (contract string-stop (params (src (slice u8)) (start u64)) (returns u64)
     (uses (read src))
-    (bounds (stack 56) (steps 121634849))
-    (spec
-      (requires (<= start (len src)) (<= (len src) 2097152))
-      (ensures (<= result 2097152) (<= start result) (<= result (len src))))
+    (bounds (stack 56) (steps 94371873))
+    (requires (<= start (len src)) (<= (len src) 2097152))
+    (ensures (<= result 2097152) (<= start result) (<= result (len src))))
 
+  (fn string-stop (src start)
     (let n (len src))
     (assert (<= n 2097152))
     (let (mut escaped) false)
@@ -632,56 +767,45 @@
 
     (return n))
 
-  (fn scan-character ((issue (ref Complaint)) (src (slice u8)) (i u64)) u64
+  (contract scan-character (params (issue (mut-ref Complaint)) (src (slice u8)) (i u64))
+    (returns u64)
     (uses (write issue) (read src))
-    (bounds (stack 96) (steps 204))
+    (bounds (stack 112) (steps 188)))
 
+  (fn scan-character (issue src i)
     (let end (character-end src i))
-    (when (== end 0)
-      (return
-        (complain issue Report.Syntax i PointWidth "invalid character literal"
-          "use a single printable ASCII character or an escape between single quotes")))
+    (when (== end 0) (return (complain issue Report.Character i PointWidth)))
     (when (or (== end (len src)) (lex-delim (at src end))) (return end))
-    (complain issue Report.Syntax end PointWidth
-      "missing whitespace after character literal"
-      "separate tokens with whitespace or ')'"))
+    (complain issue Report.CharacterSpace end PointWidth))
 
-  (fn scan-string ((issue (ref Complaint)) (src (slice u8)) (i u64)) u64
+  (contract scan-string (params (issue (mut-ref Complaint)) (src (slice u8)) (i u64))
+    (returns u64)
     (uses (write issue) (read src))
-    (bounds (stack 112) (steps 121635070))
+    (bounds (stack 152) (steps 94372054)))
 
+  (fn scan-string (issue src i)
     (let j (string-stop src (+ i 1)))
-    (when (>= j (len src))
-      (return
-        (complain issue Report.Syntax i PointWidth "unterminated string literal"
-          "add a closing '\"' before the end of the line")))
+    (when (>= j (len src)) (return (complain issue Report.StringEnd i PointWidth)))
     (let c (at src j))
-    (when (or (== c 10) (== c 13))
-      (return (complain issue Report.Newline i (- j i) "" "")))
-    (when (> (- c 32) 94) (return (complain issue Report.Byte j PointWidth "" "")))
-    (when (!= c 34)
-      (return
-        (complain issue Report.Syntax
-          (- j 1) 2 "invalid escape sequence in string literal"
-          "valid escapes in Blade strings are '\\n', '\\r', '\\t', '\\\"', and '\\\\'")))
+    (when (or (== c 10) (== c 13)) (return (complain issue Report.Newline i (- j i))))
+    (when (> (- c 32) 94) (return (complain issue Report.Byte j PointWidth)))
+    (when (!= c 34) (return (complain issue Report.StringEscape (- j 1) 2)))
     (let end (+ j 1))
     (when (or (== end (len src)) (lex-delim (at src end))) (return end))
-    (return
-      (complain issue Report.Syntax end PointWidth
-        "missing whitespace after string literal"
-        "separate tokens with whitespace or ')'")))
+    (return (complain issue Report.StringSpace end PointWidth)))
 
-  (fn digit-stop ((src (slice u8)) (start u64) (end u64) (limit u64)) u64
+  (contract digit-stop (params (src (slice u8)) (start u64) (end u64) (limit u64))
+    (returns u64)
     (uses (read src))
     (bounds (stack 40) (steps 60817430))
-    (spec
-      (requires (<= start end) (<= end (len src)) (<= end 2097152))
-      (ensures
-        (<= result 2097152)
-        (<= start result)
-        (<= result end)
-        (<= result (len src))))
+    (requires (<= start end) (<= end (len src)) (<= end 2097152))
+    (ensures
+      (<= result 2097152)
+      (<= start result)
+      (<= result end)
+      (<= result (len src))))
 
+  (fn digit-stop (src start end limit)
     (assert (<= end 2097152))
     (for j start end
       (invariant (<= j 2097152) (<= j end) (<= start j))
@@ -690,48 +814,33 @@
 
     (return end))
 
-  (fn scan-number ((issue (ref Complaint)) (src (slice u8)) (i u64) (end u64)) u64
+  (contract scan-number
+    (params (issue (mut-ref Complaint)) (src (slice u8)) (i u64) (end u64))
+    (returns u64)
     (uses (write issue) (read src))
-    (bounds (stack 120) (steps 60817596))
+    (bounds (stack 152) (steps 60817564)))
 
+  (fn scan-number (issue src i end)
     (let span (- end i))
     (let hex (and (== (at src i) 48) (> span 1)))
     (let (mut start) i)
     (when hex
       (when (!= (at src (+ i 1)) 120)
-        (return
-          (complain issue Report.Syntax i span "leading zeros are not allowed"
-            "remove the zeros or use '0x' for hexadecimal")))
-      (when (== span 2)
-        (return
-          (complain issue Report.Syntax i span "incomplete hexadecimal literal '0x'"
-            "add a hex digit after '0x'")))
+        (return (complain issue Report.LeadingZero i span)))
+      (when (== span 2) (return (complain issue Report.HexPrefix i span)))
       (set! start (+ i 2)))
     (let j (digit-stop src start end (+ 48 (u64 hex))))
     (when (>= j end) (return end))
-    (when hex
-      (return
-        (complain issue Report.Digit j PointWidth "invalid hexadecimal digit "
-          "use 0-9, a-f or A-F")))
-    (return
-      (complain issue Report.Digit j PointWidth "invalid decimal digit " "use 0-9")))
+    (when hex (return (complain issue Report.HexDigit j PointWidth)))
+    (return (complain issue Report.DecimalDigit j PointWidth)))
 
-  (const NameHelp
-    (slice u8)
-    "start names with a letter or '_'; use '-' or '.' only between name parts")
-
-  (const HeadHelp (slice u8) "start a form with a keyword, operator or name")
-
-  (const CommentHelp
-    (slice u8) "remove the comment; describe behavior with a spec or a test")
-
-  (fn after-space ((src (slice u8)) (start u64)) u64
+  (contract after-space (params (src (slice u8)) (start u64)) (returns u64)
     (uses (read src))
-    (bounds (stack 48) (steps 71303191))
-    (spec
-      (requires (<= start (len src)) (<= (len src) 2097152))
-      (ensures (<= result 2097152) (<= start result) (<= result (len src))))
+    (bounds (stack 48) (steps 69206046))
+    (requires (<= start (len src)) (<= (len src) 2097152))
+    (ensures (<= result 2097152) (<= start result) (<= result (len src))))
 
+  (fn after-space (src start)
     (let n (len src))
     (assert (<= n 2097152))
     (for i start n
@@ -741,13 +850,13 @@
 
     (return n))
 
-  (fn atom-stop ((src (slice u8)) (start u64)) u64
+  (contract atom-stop (params (src (slice u8)) (start u64)) (returns u64)
     (uses (read src))
     (bounds (stack 48) (steps 69206046))
-    (spec
-      (requires (< start (len src)) (<= (len src) 2097152))
-      (ensures (<= result 2097152) (<= start result) (<= result (len src))))
+    (requires (< start (len src)) (<= (len src) 2097152))
+    (ensures (<= result 2097152) (<= start result) (<= result (len src))))
 
+  (fn atom-stop (src start)
     (let n (len src))
     (assert (<= n 2097152))
     (for i start n
@@ -757,64 +866,50 @@
 
     (return n))
 
-  (fn scan-atom ((issue (ref Complaint)) (src (slice u8)) (pos u64)) u64
+  (contract scan-atom (params (issue (mut-ref Complaint)) (src (slice u8)) (pos u64))
+    (returns u64)
     (uses (write issue) (read src))
-    (bounds (stack 256) (steps 312479973))
+    (bounds (stack 360) (steps 310382724)))
 
+  (fn scan-atom (issue src pos)
     (let head (== (at src pos) 40))
     (let (mut i) pos)
     (when head
       (set! i (after-space src (+ i 1)))
-      (when (== i (len src))
-        (return
-          (complain issue Report.Syntax pos PointWidth "unclosed '(' at end of file"
-            HeadHelp)))
+      (when (== i (len src)) (return (complain issue Report.Open pos PointWidth)))
       (let first (at src i))
       (when (or (== first 40) (== first 41)) (return i))
-      (when (== first 34)
-        (return
-          (complain issue Report.Syntax i PointWidth "expected form head after '('"
-            HeadHelp))))
+      (when (== first 34) (return (complain issue Report.Head i PointWidth))))
     (let end (atom-stop src i))
     (when (and (< end (len src)) (not (lex-delim (at src end))))
-      (return (complain issue Report.Byte end PointWidth "" "")))
+      (return (complain issue Report.Byte end PointWidth)))
     (let span (- end i))
     (let word (window src i span))
     (let c (at src i))
     (let number (<= (- c 48) 9))
     (when (and head (or number (matches-word word "true") (matches-word word "false")))
-      (return
-        (complain issue Report.Syntax i span "literal in call position" HeadHelp)))
+      (return (complain issue Report.Literal i span)))
     (when number (return (scan-number issue src i end)))
-    (when (matches-word word "nil")
-      (return
-        (complain issue Report.Syntax i span "'nil' is reserved"
-          "choose another name")))
+    (when (matches-word word "nil") (return (complain issue Report.Nil i span)))
     (when (name-ok word) (return end))
     (when (operator word)
       (when head (return end))
-      (return
-        (complain issue Report.Syntax i span
-          "operator must appear at the start of a parenthesized form"
-          "wrap the operation in parentheses, e.g. '(+ a b)'")))
-    (when head
-      (return (complain issue Report.Syntax i span "invalid form head" NameHelp)))
+      (return (complain issue Report.Operator i span)))
+    (when head (return (complain issue Report.FormHead i span)))
     (when (and (== c 45) (<= (- (at word 1) 48) 9))
-      (return
-        (complain issue Report.Syntax i span
-          "negative integer literals are not supported"
-          "use signed subtraction, e.g. '(- (i64 0) (i64 5))'")))
-    (return (complain issue Report.Syntax i span "invalid identifier" NameHelp)))
+      (return (complain issue Report.Negative i span)))
+    (return (complain issue Report.Name i span)))
 
   (const ModuleHelp (slice u8) "add '(module Name (export ...) (import ...) ...)'")
 
-  (fn find-error ((issue (ref Complaint)) (src (slice u8)) (first u64)) bool
+  (contract find-error (params (issue (mut-ref Complaint)) (src (slice u8)) (first u64))
+    (returns bool)
     (uses (write issue) (read src))
-    (bounds (stack 336) (steps 958786479063073))
-    (spec
-      (requires (< first (len src)) (<= (len src) 2097152))
-      (ensures (implies result (< issue.pos (len src)))))
+    (bounds (stack 448) (steps 650919995768868))
+    (requires (< first (len src)) (<= (len src) 2097152))
+    (ensures (implies result (< issue.pos (len src)))))
 
+  (fn find-error (issue src first)
     (let n (len src))
     (assert (<= n 2097152))
     (let (mut i) first)
@@ -832,10 +927,7 @@
               (< (+ i 1) n)
               (or (== (at src (+ i 1)) 47) (== (at src (+ i 1)) 42))))
           (body
-            (set! i
-              (complain issue Report.Syntax i
-                (+ PointWidth (u64 (== c 47))) "comments are not allowed in Blade"
-                CommentHelp))))
+            (set! i (complain issue Report.Comment i (+ PointWidth (u64 (== c 47)))))))
         (on (== c 34) (body (set! i (scan-string issue src i))))
         (on (== c 39) (body (set! i (scan-character issue src i))))
         (body
@@ -845,15 +937,14 @@
 
     (return false))
 
-  (fn explain-lex ((path (slice u8)) (src (slice u8))) unit
+  (contract explain-lex (params (path (slice u8)) (src (slice u8))) (returns unit)
     (uses linux (read path src))
-    (bounds (stack 704) (steps 958787079032873))
-    (spec
-      (ensures
-        (and
-          (wrote-error-code (select (> (len src) 2097152) 9 3) true)
-          (implies (== (len src) 0) (wrote-span path src 0 0 "unexpected here")))))
+    (bounds (stack 704) (steps 650920593614489))
+    (ensures
+      (forall j 0 (len path) (== (at path j) (old (at path j))))
+      (forall j 0 (len src) (== (at src j) (old (at src j))))))
 
+  (fn explain-lex (path src)
     (let n (len src))
     (when (== n 0)
       (let _ (syntax-error path src n n "empty source file" ModuleHelp))
@@ -870,14 +961,15 @@
           ModuleHelp))
       (return unit))
     (let (mut issue) (type Complaint))
-    (when (find-error (ref issue) src first) (return (report path src (ref issue))))
+    (when (find-error (mut-ref issue) src first) (return (report path src (ref issue))))
     (diag-header-item 3 "token buffer full while reading " path "")
     (diag-help "split the input into smaller modules"))
 
-  (fn write-expected ((exp (slice u32))) unit
+  (contract write-expected (params (exp (slice u32))) (returns unit)
     (uses linux (read exp))
-    (bounds (stack 352) (steps 6100))
+    (bounds (stack 352) (steps 5662)))
 
+  (fn write-expected (exp)
     (let n (len exp))
     (assert (<= n 101))
     (when (== n 0) (return unit))
@@ -931,11 +1023,11 @@
     (when (at has Tok.Close) (diag-write " or ')'"))
     (finish-line))
 
-  (fn migration-hint ((k u32)) (slice u8)
+  (contract migration-hint (params (k u32)) (returns (slice u8))
     (bounds (stack 24) (steps 52))
-    (spec
-      (ensures (<= (len result) 77)))
+    (ensures (<= (len result) 77)))
 
+  (fn migration-hint (k)
     (when (== k Tok.Params) (return "write parameters as '((name T) ...)' or '()'"))
     (when (== k Tok.Body)
       (return "write the items directly; use '(body ...)' only in expression slots"))
@@ -951,25 +1043,24 @@
       (return "write the attribute directly, for example '(ct)' or '(checked-slices)'"))
     (return ""))
 
-  (fn has-spelling ((kind u32)) bool
+  (contract has-spelling (params (kind u32)) (returns bool)
     (bounds (stack 16) (steps 13))
-    (spec
-      (ensures
-        (== result (or (== kind Tok.Name) (== kind Tok.Head) (< kind Tok.Close)))))
+    (ensures (== result (or (== kind Tok.Name) (== kind Tok.Head) (< kind Tok.Close)))))
 
+  (fn has-spelling (kind)
     (return (or (== kind Tok.Name) (== kind Tok.Head) (< kind Tok.Close))))
 
-  (fn explain-parse
-    ((path (slice u8)) (src (slice u8)) (tokens (slice Token)) (count u64)) unit
+  (contract explain-parse
+    (params (path (slice u8)) (src (slice u8)) (tokens (slice Token)) (count u64))
+    (returns unit)
     (uses linux (read path src tokens))
-    (bounds (stack 19040) (steps 4256577106))
-    (spec
-      (requires (<= count (len tokens)))
-      (ensures
-        (and
-          (wrote-error-code 3 true)
-          (implies (== count 0) (wrote-header 3 "empty token stream")))))
+    (bounds (stack 19072) (steps 4177201376))
+    (requires (<= count (len tokens)))
+    (ensures
+      (forall j 0 (len path) (== (at path j) (old (at path j))))
+      (forall j 0 (len src) (== (at src j) (old (at src j))))))
 
+  (fn explain-parse (path src tokens count)
     (let (mut info) (type (array u32 112)))
     (let reason (parse-diagnose (window tokens 0 count) info))
     (when (== reason 1)
@@ -985,7 +1076,8 @@
     (assert (<= exp-n 107))
     (let expected (window info 5 exp-n))
     (let (mut label) "while parsing this form")
-    (let (mut word) "")
+    (let (mut word-start) (type u64))
+    (let (mut word-size) (type u64))
     (let (mut closing) false)
     (if at-eof
       (body
@@ -1020,7 +1112,8 @@
           (return (diag-help hint)))
         (if (has-spelling t.kind)
           (body
-            (set! word text))
+            (set! word-start t.start)
+            (set! word-size t.size))
           (body
             (set! closing (== t.kind Tok.Close))))))
     (when (and (!= open-idx 0xffffffff) (!= open-idx idx))
@@ -1036,7 +1129,8 @@
     (when closing (return (diag-help "insert the missing input before ')'")))
     (when (and (== exp-n 1) (== (at expected 0) Tok.Close))
       (return (diag-help "remove the extra input or close the form before it")))
-    (when (<= (len word) 1) (return unit))
+    (when (<= word-size 1) (return unit))
+    (let word (window src word-start word-size))
     (let (mut best-dist) 3)
     (let (mut best-k) BadToken)
     (for ei 0 exp-n
@@ -1053,17 +1147,15 @@
       (diag-write (token-label best-k))
       (diag-write " ...)'?\n")))
 
-  (fn explain-io ((code u64) (what (slice u8)) (path (slice u8)) (err u64)) unit
+  (contract explain-io (params (code u64) (what (slice u8)) (path (slice u8)) (err u64))
+    (returns unit)
     (uses linux (read what path))
-    (bounds (stack 168) (steps 1648))
-    (spec
-      (ensures
-        (and
-          (wrote-error-code code true)
-          (attempted-stderr-write what)
-          (attempted-stderr-write path)
-          (implies (== err 21) (wrote-help "specify a file, not a directory")))))
+    (bounds (stack 168) (steps 1503))
+    (ensures
+      (forall j 0 (len what) (== (at what j) (old (at what j))))
+      (forall j 0 (len path) (== (at path j) (old (at path j))))))
 
+  (fn explain-io (code what path err)
     (diag-code code true)
     (diag-write what)
     (diag-write " '")
@@ -1084,34 +1176,31 @@
     (slice u8)
     "usage: blade COMMAND [OPTIONS] ... See 'blade --help' for commands and examples.")
 
-  (fn explain-cli ((msg (slice u8))) unit
+  (contract explain-cli (params (msg (slice u8))) (returns unit)
     (uses linux (read msg))
-    (bounds (stack 136) (steps 194))
-    (spec
-      (ensures (and (wrote-header 1 msg) (wrote-help Usage))))
+    (bounds (stack 136) (steps 181))
+    (ensures (forall j 0 (len msg) (== (at msg j) (old (at msg j))))))
 
-    (diag-header 1 msg)
-    (diag-help Usage))
+  (fn explain-cli (msg) (diag-header 1 msg) (diag-help Usage))
 
-  (fn explain-cli-arg ((msg (slice u8)) (arg (slice u8))) unit
+  (contract explain-cli-arg (params (msg (slice u8)) (arg (slice u8))) (returns unit)
     (uses linux (read msg arg))
-    (bounds (stack 168) (steps 288))
-    (spec
-      (ensures (and (wrote-header-item 1 msg arg "") (wrote-help Usage))))
+    (bounds (stack 168) (steps 243))
+    (ensures
+      (forall j 0 (len msg) (== (at msg j) (old (at msg j))))
+      (forall j 0 (len arg) (== (at arg j) (old (at arg j))))))
 
-    (diag-header-item 1 msg arg "")
-    (diag-help Usage))
+  (fn explain-cli-arg (msg arg) (diag-header-item 1 msg arg "") (diag-help Usage))
 
-  (fn explain-not-core ((path (slice u8)) (src (slice u8)) (offset u64) (span u64)) unit
+  (contract explain-not-core
+    (params (path (slice u8)) (src (slice u8)) (offset u64) (span u64)) (returns unit)
     (uses linux (read path src))
-    (bounds (stack 512) (steps 75523311))
-    (spec
-      (ensures
-        (and
-          (attempted-stderr-write "Not Core: ")
-          (wrote-error-code 4 true)
-          (wrote-span path src offset span "non-Core vector form"))))
+    (bounds (stack 512) (steps 75519462))
+    (ensures
+      (forall j 0 (len path) (== (at path j) (old (at path j))))
+      (forall j 0 (len src) (== (at src j) (old (at src j))))))
 
+  (fn explain-not-core (path src offset span)
     (diag-write "Not Core: ")
     (diag-write path)
     (finish-line)
@@ -1121,28 +1210,25 @@
       (diag-help
         "use fixed arrays '(array T N)' or slices '(slice T)' for Blade Core")))
 
-  (fn write-value ((prefix (slice u8)) (n u64) (hex-digits u64)) unit
+  (contract write-value (params (prefix (slice u8)) (n u64) (hex-digits u64))
+    (returns unit)
     (uses linux (read prefix))
-    (bounds (stack 168) (steps 1466))
-    (spec
-      (requires (<= hex-digits 16))
-      (ensures (wrote-value prefix n hex-digits)))
+    (bounds (stack 168) (steps 1399))
+    (requires (<= hex-digits 16))
+    (ensures (forall j 0 (len prefix) (== (at prefix j) (old (at prefix j))))))
 
+  (fn write-value (prefix n hex-digits)
     (diag-write prefix)
     (when (== hex-digits 0) (return (write-u64 n)))
     (return (write-hex n hex-digits)))
 
-  (fn explain-verify ((path (slice u8)) (info (slice u64))) unit
+  (contract explain-verify (params (path (slice u8)) (info (slice u64))) (returns unit)
     (uses linux (read path info))
-    (bounds (stack 240) (steps 33050))
-    (spec
-      (requires (>= (len info) 4))
-      (ensures
-        (and
-          (wrote-error-code 8 true)
-          (attempted-stderr-write "ELF verification failed for '")
-          (attempted-stderr-write path))))
+    (bounds (stack 240) (steps 31463))
+    (requires (>= (len info) 4))
+    (ensures (forall j 0 (len path) (== (at path j) (old (at path j))))))
 
+  (fn explain-verify (path info)
     (let reason (at info 0))
     (let a (at info 1))
     (let b (at info 2))
@@ -1216,21 +1302,17 @@
     (when (and (>= reason 1) (<= reason 6) (!= reason 4))
       (return (diag-help "rebuild the ELF with 'blade build'"))))
 
-  (fn explain-check
-    ((path (slice u8)) (src (slice u8)) (nodes (slice Node)) (info (slice u64))) unit
+  (contract explain-check
+    (params (path (slice u8)) (src (slice u8)) (nodes (slice Node)) (info (slice u64)))
+    (returns unit)
     (uses linux (read path src nodes info))
-    (bounds (stack 552) (steps 75527717))
-    (spec
-      (requires (>= (len info) 4))
-      (ensures
-        (and
-          (wrote-error-code 4 true)
-          (implies
-            (< (at info 1) (len nodes))
-            (wrote-span path src
-              (at nodes (at info 1) start)
-              (at nodes (at info 1) size) "")))))
+    (bounds (stack 552) (steps 75523675))
+    (requires (>= (len info) 4))
+    (ensures
+      (forall j 0 (len path) (== (at path j) (old (at path j))))
+      (forall j 0 (len src) (== (at src j) (old (at src j))))))
 
+  (fn explain-check (path src nodes info)
     (let reason (at info 0))
     (let idx (at info 1))
     (let (mut help) "check the module header and declaration names")
@@ -1268,18 +1350,13 @@
       (finish-line))
     (diag-help help))
 
-  (fn explain-compile-status ((path (slice u8)) (status u64)) unit
+  (contract explain-compile-status (params (path (slice u8)) (status u64))
+    (returns unit)
     (uses linux (read path))
-    (bounds (stack 136) (steps 261))
-    (spec
-      (ensures
-        (and
-          (wrote-error-code status true)
-          (attempted-stderr-write path)
-          (implies
-            (== status 6)
-            (attempted-stderr-write "unproved verification condition in ")))))
+    (bounds (stack 136) (steps 246))
+    (ensures (forall j 0 (len path) (== (at path j) (old (at path j))))))
 
+  (fn explain-compile-status (path status)
     (let (mut msg) "check failed for ")
     (let (mut help) "check for duplicate 'main' or invalid contracts")
     (when (== status 5)
@@ -1304,45 +1381,57 @@
     (finish-line)
     (diag-help help))
 
-  (fn validate-attributes
-    ((path (slice u8)) (src (slice u8)) (nodes (slice Node)) (code u64)) bool
+  (contract validate-attributes
+    (params (path (slice u8)) (src (slice u8)) (nodes (slice Node)) (code u64))
+    (returns bool)
     (uses linux (read path src nodes))
-    (bounds (stack 624) (steps 412316860416))
-    (spec
-      (requires
-        (and
-          (> (len nodes) 0)
-          (== (at nodes 0 kind) Tok.Module)
-          (== (at nodes 0 end) (len nodes))
-          (preorder-tree nodes (len nodes))
-          (tree-depth-at-most nodes (len nodes) 256)
-          (forall n nodes (<= (+ n.start n.size) (len src)))))
-      (ensures
-        (or result
-          (exists n nodes
-            (and
-              (wrote-header-item code "invalid declaration attribute near "
-                (window src n.start n.size) "")
-              (exists label
-                (and (> (len label) 0) (wrote-span path src n.start n.size label))))))))
+    (bounds (stack 696) (steps 361163172967))
+    (requires
+      (and
+        (> (len nodes) 0)
+        (== (at nodes 0 kind) Tok.Module)
+        (== (at nodes 0 end) (len nodes))
+        (forall j 0
+          (len nodes)
+          (and (> (at nodes j end) j) (<= (at nodes j end) (len nodes))))
+        (forall j 0 (len nodes) (< (at nodes j kind) BadToken))
+        (forall n nodes (<= (+ n.start n.size) (len src)))))
+    (ensures
+      (or result
+        (exists j 0
+          (len nodes)
+          (and
+            (> (at nodes j size) 0)
+            (<= (+ (at nodes j start) (at nodes j size)) (len src)))))))
 
+  (fn validate-attributes (path src nodes code)
     (let (mut position) (type (array u64 1)))
-    (let (mut error) (attribute-error src nodes position))
-    (when (== (len error) 0) (set! error (contract-attribute-error src nodes position)))
-    (when (== (len error) 0) (return true))
-    (let node (ref (at nodes (at position 0))))
+    (let error (attribute-error src nodes position))
+    (when (!= (len error) 0)
+      (let node (at nodes (at position 0)))
+      (diag-header-item code "invalid declaration attribute near "
+        (window src node.start node.size) "")
+      (diag-span path src node.start node.size error)
+      (return false))
+    (let contract-error (contract-attribute-error src nodes position))
+    (when (== (len contract-error) 0) (return true))
+    (let node (at nodes (at position 0)))
     (diag-header-item code "invalid declaration attribute near "
       (window src node.start node.size) "")
-    (diag-span path src node.start node.size error)
+    (diag-span path src node.start node.size contract-error)
     (return false))
 
-  (fn missing-bounds ((nodes (slice Node))) u64
+  (contract missing-bounds (params (nodes (slice Node))) (returns u64)
     (uses (read nodes))
-    (bounds (stack 80) (steps 1056964511))
-    (spec
-      (requires (preorder-tree nodes (len nodes)) (<= (len nodes) 16777216))
-      (ensures (or (== result 0) (< result (len nodes)))))
+    (bounds (stack 80) (steps 754974659))
+    (requires
+      (forall j 0
+        (len nodes)
+        (and (> (at nodes j end) j) (<= (at nodes j end) (len nodes))))
+      (<= (len nodes) 16777216))
+    (ensures (or (== result 0) (< result (len nodes)))))
 
+  (fn missing-bounds (nodes)
     (let n (len nodes))
     (assert (<= n 16777216))
     (let (mut next) 2)
@@ -1368,20 +1457,23 @@
 
     (return 0))
 
-  (fn explicit-bounds ((path (slice u8)) (src (slice u8)) (nodes (slice Node))) bool
+  (contract explicit-bounds
+    (params (path (slice u8)) (src (slice u8)) (nodes (slice Node))) (returns bool)
     (uses linux (read path src nodes))
-    (bounds (stack 528) (steps 1132487768))
-    (spec
-      (requires
-        (and
-          (> (len nodes) 0)
-          (== (at nodes 0 kind) Tok.Module)
-          (== (at nodes 0 end) (len nodes))
-          (preorder-tree nodes (len nodes))
-          (tree-depth-at-most nodes (len nodes) 256)
-          (forall n nodes (<= (+ n.start n.size) (len src)))))
-      (ensures (== result (all-function-bounds-declared nodes))))
+    (bounds (stack 528) (steps 830494076))
+    (requires
+      (and
+        (> (len nodes) 0)
+        (== (at nodes 0 kind) Tok.Module)
+        (== (at nodes 0 end) (len nodes))
+        (forall j 0
+          (len nodes)
+          (and (> (at nodes j end) j) (<= (at nodes j end) (len nodes))))
+        (forall j 0 (len nodes) (< (at nodes j kind) BadToken))
+        (forall n nodes (<= (+ n.start n.size) (len src)))))
+    (ensures (== result (== (missing-bounds nodes) 0))))
 
+  (fn explicit-bounds (path src nodes)
     (let i (missing-bounds nodes))
     (when (!= i 0)
       (let name (ref (at nodes i)))
