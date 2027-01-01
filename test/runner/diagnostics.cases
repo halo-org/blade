@@ -475,7 +475,7 @@ file mut_err.blade
   (fn main () (return (poke "a"))))
 END
 case mut-slice 24 build @/mut_err.blade -o @/out.elf
-error[E024]: invalid borrow;--> @/mut_err.blade:4:35;^ write requires a known exclusive loan;= help: pass '(mut-ref x)' from writable storage to a '(mut-ref T)' parameter;= note: Core check failed: s
+error[E024]: invalid borrow;--> @/mut_err.blade:4:35;^ write requires a known exclusive loan;= help: use '(let (mut x) ...)' for a local or a '(mut-ref T)' or '(mut-slice T)' parameter;= note: Core check failed: s
 
 file layout_err.blade
 (module L (export main) (import)
@@ -608,6 +608,20 @@ END
 case vc-div0 6 build @/vc_div.blade -o @/out.elf
 Unproved VC: arithmetic;possible division or remainder by zero;:3:;^
 
+file step.blade
+(module Work (export main) (import)
+  (contract scan (params (n u64)) (returns u64) (uses)
+    (bounds (stack 128) (steps (+ 50 (* 8 n)))))
+  (fn scan (n) (for i 0 n (assert true)) n)
+  (contract caller (params (n u64)) (returns u64)
+    (bounds (stack 256) (steps 777)))
+  (fn caller (n) (scan n))
+  (contract main (params) (returns u64) (uses))
+  (fn main () (caller 1)))
+END
+case nonfunc-symbolic 53 build --nonfunc @/step.blade -o @/out.elf
+error[E053]: cannot bound step cost of function 'caller';step.blade:6:32;^^^ a constant steps ceiling cannot cover symbolic work
+
 file nf_steps.blade
 (module S (export main) (import)
   (contract work (params) (returns u64) (bounds (stack 64) (steps 10)))
@@ -703,6 +717,17 @@ steps budget: main;header-call.blade:12:13;loop start must be an integer literal
 
 case nonfunc-overflow 53 build --nonfunc test/blade/nonfunc/overflow.blade -o @/out.elf
 steps budget: main;overflow.blade:7:43;required step product overflows u64;reduce the iteration count
+
+file rec.blade
+(module Rec (export main) (import)
+  (contract down (params (n u8)) (returns u64) (stack-fuel 3))
+  (fn down (n)
+    (when (== n 0) (return 0)) (return (down (- n 1))))
+  (contract main (params) (returns u64) (uses))
+  (fn main () (return (down 3))))
+END
+case nonfunc-missing-rank 54 build --nonfunc @/rec.blade -o @/out.elf
+error[E054]: unbounded recursive call cycle involving 'down';add '(proof NAME (decreases param))'
 
 file fuel.blade
 (module S (export main) (import)
@@ -858,7 +883,16 @@ case effects-wasm32 4 build --target=wasm32 @/state.blade -o @/out.elf
 error[E004]: unsupported target metadata;state.blade:2:4;linear-memory;^
 
 case wasm-u64 4 build --target=wasm32 test/blade/ct/ct_verify_entry.blade -o @/out.elf
-Unsupported or invalid wasm32 Core: u64;error[E004]:;ct_verify_entry.blade:5:36;^
+error[E004]: unsupported or invalid portable Core construct 'u64';ct_verify_entry.blade:5:36;^
+
+file arm.blade
+(module Probe (export run) (import)
+  (contract run (params (a u32) (b u32) (c u32)) (returns u32) (uses) (bounds (stack 128) (steps 1024)))
+  (fn run (a b c) (assert true) a))
+END
+case arm64-portable 4 build --target=arm64 @/arm.blade -o @/out.elf
+error[E004]: unsupported or invalid portable Core construct 'assert';arm.blade:3:20;rejected by portable backend
+absent wasm32
 
 file bad_arm64.blade
 (module BadA64 (export) (import)
@@ -1431,6 +1465,51 @@ file policy-secret
 END
 case closed-ct-branch 8 build --nonfunc @/policy-secret -o @/out.elf
 secret-dependent;native verification failed
+file params.blade
+(module App (export main) (import)
+  (contract main (params) (returns u64) (uses))
+  (fn main (params) 0))
+END
+case fn-parameters 3 build @/params.blade -o @/out.elf
+error[E003]: syntax error: unexpected 'params';write parameters as '(name ...)' or '()' on fn and put types in its contract
+
+file view.blade
+(module D (export main) (import)
+  (contract main (params) (returns u64) (uses))
+  (fn main () (let b (type (array u32 4))) (len (view-as f32 b))))
+END
+case invalid-view-as 24 build @/view.blade -o @/out.elf
+error[E024]: invalid borrow;invalid view-as element type;use packed integer storage, a read-only u32 view of f32, or a fresh mmap for f32
+absent distinct writable storage
+
+file be32.blade
+(module D (export main) (import)
+  (contract main (params) (returns u64) (uses))
+  (fn main () (let (mut b) (type (array u32 4))) (be32 b 0)))
+END
+case be32-element 44 build @/be32.blade -o @/out.elf
+error[E044]: invalid be32 element type: expected 'u8', found 'u32';be32.blade:3:56
+
+file clock.blade
+(module D (export main) (import)
+  (contract main (params) (returns u64) (uses linux))
+  (fn main () (let (mut ts) (type (array u32 2))) (let _ (clock_gettime 1 ts)) 0))
+END
+case clock-element 44 build @/clock.blade -o @/out.elf
+error[E044]: invalid clock_gettime element type: expected 'u64', found 'u32';clock.blade:3:75
+
+file builtins.blade
+(module Buffers (export main) (import)
+  (contract main (params) (returns u64) (uses linux))
+  (fn main ()
+    (let (mut ts) (type (array u64 2)))
+    (let _ (clock_gettime 1 ts))
+    (let a (type (array f32 1)))
+    (assert (== (len (view-as u32 a)) 1))
+    (& (be32 "abc*" 0) 255)))
+END
+positive 42 build @/builtins.blade
+
 file inferred-mut
 (module Mut (export main) (import)
   (contract main (params) (returns u64) (uses) (bounds (stack 256) (steps 256)))
@@ -1441,22 +1520,22 @@ positive 42 build --nonfunc @/inferred-mut
 run 0 build/blade_rel verify @/out.elf
 literal invalid (module U (export main) (import) (struct R (v u64)) (contract main (params) (returns u64) (uses) (bounds (stack 2048) (steps 8192))) (fn main () (let x 0) (set! x 1) x))
 case binding-immutable 24 build --nonfunc @/invalid -o @/out.elf
-error[E024]: invalid borrow;--> @/invalid:1:162;^ write requires a known exclusive loan;= help: pass '(mut-ref x)' from writable storage to a '(mut-ref T)' parameter;= note: Core check failed: x
+error[E024]: invalid borrow;--> @/invalid:1:162;^ write requires a known exclusive loan;= help: use '(let (mut x) ...)' for a local or a '(mut-ref T)' or '(mut-slice T)' parameter;= note: Core check failed: x
 literal invalid (module U (export main) (import) (struct R (v u64)) (contract main (params) (returns u64) (uses) (bounds (stack 2048) (steps 8192))) (fn main () (let x (type u64 0)) (set! x 1) x))
 case binding-typed 24 build --nonfunc @/invalid -o @/out.elf
-error[E024]: invalid borrow;--> @/invalid:1:173;^ write requires a known exclusive loan;= help: pass '(mut-ref x)' from writable storage to a '(mut-ref T)' parameter;= note: Core check failed: x
+error[E024]: invalid borrow;--> @/invalid:1:173;^ write requires a known exclusive loan;= help: use '(let (mut x) ...)' for a local or a '(mut-ref T)' or '(mut-slice T)' parameter;= note: Core check failed: x
 literal invalid (module U (export main) (import) (struct R (v u64)) (contract main (params) (returns u64) (uses) (bounds (stack 2048) (steps 8192))) (fn main () (let x (type R)) (set! x.v 3) x.v))
 case binding-field 24 build --nonfunc @/invalid -o @/out.elf
-error[E024]: invalid borrow;--> @/invalid:1:169;^^^ write requires a known exclusive loan;= help: pass '(mut-ref x)' from writable storage to a '(mut-ref T)' parameter;= note: Core check failed: x.v
+error[E024]: invalid borrow;--> @/invalid:1:169;^^^ write requires a known exclusive loan;= help: use '(let (mut x) ...)' for a local or a '(mut-ref T)' or '(mut-slice T)' parameter;= note: Core check failed: x.v
 literal invalid (module U (export main) (import) (struct R (v u64)) (contract main (params) (returns u64) (uses) (bounds (stack 2048) (steps 8192))) (fn main () (let x (type (array R 3))) (set! (at x 1 v) 4) (at x 1 v)))
 case binding-indexed 24 build --nonfunc @/invalid -o @/out.elf
-error[E024]: invalid borrow;--> @/invalid:1:180;^^ write requires a known exclusive loan;= help: pass '(mut-ref x)' from writable storage to a '(mut-ref T)' parameter;= note: Core check failed: at
+error[E024]: invalid borrow;--> @/invalid:1:180;^^ write requires a known exclusive loan;= help: use '(let (mut x) ...)' for a local or a '(mut-ref T)' or '(mut-slice T)' parameter;= note: Core check failed: at
 literal invalid (module U (export main) (import) (struct R (v u64)) (contract main (params) (returns u64) (uses) (bounds (stack 2048) (steps 8192))) (fn main () (let (mut x) (type (ref R))) x.v))
 case binding-reference 24 build --nonfunc @/invalid -o @/out.elf
 error[E024]: invalid borrow;--> @/invalid:1:166;^^^ a loan needs a backing place;= help: use distinct writable storage or end the conflicting loan before this access;= note: Core check failed: ref
 literal invalid (module U (export main) (import) (struct R (v u64)) (contract main (params) (returns u64) (uses) (bounds (stack 2048) (steps 8192))) (fn main () (type u64 8)))
-case binding-misplaced 9 build --nonfunc @/invalid -o @/out.elf
-misplaced type initializer
+case binding-misplaced 3 build --nonfunc @/invalid -o @/out.elf
+error[E003]: misplaced type initializer;use (type T value) as the initializer of a let binding
 literal invalid (module U (export main) (import) (struct R (v u64)) (contract main (params) (returns u64) (uses) (bounds (stack 2048) (steps 8192))) (fn main () (let (mut x) (type u8 1234)) (u64 x)))
 case binding-range 21 build --nonfunc @/invalid -o @/out.elf
 initializer literal out of range
@@ -1692,7 +1771,7 @@ case pattern-mut-discard 4 build --nonfunc @/invalid -o @/out.elf
 cannot mutate a discarded binding
 literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (contract main (params) (returns u64) (uses)) (fn main () (let (a b) (Pair 20 22)) (set! a b) a))
 case pattern-write 24 build --nonfunc @/invalid -o @/out.elf
-error[E024]: invalid borrow;--> @/invalid:1:190;^ write requires a known exclusive loan;= help: pass '(mut-ref x)' from writable storage to a '(mut-ref T)' parameter;= note: Core check failed: a
+error[E024]: invalid borrow;--> @/invalid:1:190;^ write requires a known exclusive loan;= help: use '(let (mut x) ...)' for a local or a '(mut-ref T)' or '(mut-slice T)' parameter;= note: Core check failed: a
 literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (contract main (params) (returns u64) (uses)) (fn main () (match (Some (Pair 20 22)) (case (Some _) 1) (case (Some p) 2) (case None 0))))
 case pattern-duplicate-tag 36 build --nonfunc @/invalid -o @/out.elf
 duplicate 'match' arm
@@ -1713,7 +1792,7 @@ case pattern-payload 4 build --nonfunc @/invalid -o @/out.elf
 duplicate binder in product pattern
 literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (contract main (params) (returns u64) (uses)) (fn main () (match (Some (Pair 20 22)) (case (Some p) (set! p.a 2) p.a) (case None 0))))
 case pattern-mut-payload 24 build --nonfunc @/invalid -o @/out.elf
-error[E024]: invalid borrow;--> @/invalid:1:207;^^^ write requires a known exclusive loan;= help: pass '(mut-ref x)' from writable storage to a '(mut-ref T)' parameter;= note: Core check failed: p.a
+error[E024]: invalid borrow;--> @/invalid:1:207;^^^ write requires a known exclusive loan;= help: use '(let (mut x) ...)' for a local or a '(mut-ref T)' or '(mut-slice T)' parameter;= note: Core check failed: p.a
 file invalid
 (module P (export main) (import)
   (struct Pair (x u64) (y u64))
@@ -1915,7 +1994,7 @@ file shared
     (bump (ref a) (ref a)) 0))
 END
 case feature-shared 24 build @/shared -o @/out.elf
-error[E024]: invalid borrow;--> @/shared:7:12;^^^ write requires a known exclusive loan;= help: pass '(mut-ref x)' from writable storage to a '(mut-ref T)' parameter
+error[E024]: invalid borrow;--> @/shared:7:12;^^^ write requires a known exclusive loan;= help: use '(let (mut x) ...)' for a local or a '(mut-ref T)' or '(mut-slice T)' parameter
 
 file live
 (module App (export main) (import)
@@ -2020,8 +2099,8 @@ file immutable
     (set! x 1) x))
 END
 case feature-immutable 24 build @/immutable -o @/out.elf
-error[E024]: invalid borrow;--> @/immutable:4:11;(set! x 1) x;^ write requires a known exclusive loan;= help: pass '(mut-ref x)' from writable storage to a '(mut-ref T)' parameter;= note: Core check failed: x
-record (diagnostic (code E024) (span "immutable" 128 129) (related) (reason "invalid borrow%0apass '(mut-ref x)' from writable storage to a '(mut-ref T)' parameter"))
+error[E024]: invalid borrow;--> @/immutable:4:11;(set! x 1) x;^ write requires a known exclusive loan;= help: use '(let (mut x) ...)' for a local or a '(mut-ref T)' or '(mut-slice T)' parameter;= note: Core check failed: x
+record (diagnostic (code E024) (span "immutable" 128 129) (related) (reason "invalid borrow%0ause '(let (mut x) ...)' for a local or a '(mut-ref T)' or '(mut-slice T)' parameter"))
 
 file capture
 (module App (export main) (import)
