@@ -1360,7 +1360,9 @@
         (set! pc (store-le! (if (> pc limit) (grow 3) image) pc
           (if (= op '<<) 0xe0d348 (if (signed t) 0xf8d348 0xe8d348)) 3)))))
   (if (= t 'u64) t (cast t))))
+; The seed can copy f32 storage but has only integer ALU instructions.
 (define untag (lambda (t)
+  (if (= t 'f32) (error "unsupported f32 arithmetic") nil)
   (if (if (pair? t) (= (car t) 'enum) #f) (load (car (cdr (cdr t)))) t)))
 ; Arithmetic, comparisons and casts consume the tag of an enum. Lower
 ; the operand and extract that tag together, keeping the left type.
@@ -1368,7 +1370,7 @@
   (set! x (if (pair? x) (dispatch x (assq (car x) (vector-ref ops (symbol-slot (car x)))))
     (if (symbol? x) (identifier x #f (assq x env))
       (if (number? x) (literal x) (string-value x)))))
-  (if (if (pair? x) (= (car x) 'enum) #f) (load (car (cdr (cdr x)))) x)))
+  (untag x)))
 (define word? (lambda (t)
   (if (= t 'u64) #t
     (if (pair? t) (assq (car t) references)
@@ -1414,7 +1416,7 @@
 (define emit-constant (lambda (d emit)
   (if (= (car d) 'const)
     (begin (set! d (cdr (cdr d)))
-      (if (small-int (car d) (car (cdr d))) (emit (car (cdr d)) (car d)) #f)) #f)))
+      (if (small-int (car d) (car (cdr d))) (emit (car (cdr d)) (untag (car d))) #f)) #f)))
 ; Emit is an optional immediate consumer. A failed probe returns #f;
 ; with no consumer, produce the expression value instead.
 (define resolve-projection (lambda (x t emit s item)
