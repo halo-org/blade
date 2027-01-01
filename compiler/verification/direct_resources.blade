@@ -7,6 +7,7 @@
   (const MaxCost u64 0xffffffffffffffff)
 
   (enum Limit u64
+    (Probe 0)
     (RecursiveType 50)
     (Rank 51)
     (Heap 52)
@@ -133,8 +134,8 @@
       "could not prove termination '(decreases ...)' measure at \ntermination measure unproved here"
       "supply a bounded unsigned '(decreases ...)' measure that strictly decreases on every step")
     (reason c id status Limit.Heap "heap budget: "
-      "function or allocation exceeds declared heap budget at \nexceeds '(heap ...)' budget or has dynamic allocation size"
-      "declare a sufficient constant '(heap BYTES)' bound in '(bounds ...)' and use static mmap sizes")
+      "function or allocation exceeds declared heap budget at \nexceeds '(heap ...)' budget or has no proved allocation ceiling"
+      "declare a sufficient constant '(heap BYTES)' bound and use a constant mmap length or a u64 guarded by a literal ceiling")
     (reason c id status Limit.Cycle "recursive call cycle: "
       "unbounded recursive call cycle involving \nrecursive call without valid termination proof"
       "add a '(proof (decreases param))' clause for single-branch unsigned recursion or remove the cycle")
@@ -1021,15 +1022,26 @@
 
     decl)
 
+  (contract missing-limit
+    (params (c (ref Driver)) (d u64) (key u64) (status u64) (problem (slice u8)))
+    (returns u64)
+    (uses linux (read c problem))
+    (bounds (stack 1072) (steps 8589934592)))
+
+  (fn missing-limit (c d key status problem)
+    (when (!= status Limit.Probe) (require-limit c d key status false problem))
+    MaxCost)
+
   (contract limit-decl (params (c (ref Driver)) (d u64) (key u64) (status u64))
     (returns u64)
     (uses linux (read c))
-    (bounds (stack 1152) (steps 281474976710656)))
+    (bounds (stack 1208) (steps 281474976710656)))
 
   (fn limit-decl (c d key status)
     (let (mut decl) (limit-parameter c d key))
-    (require-limit c d key status
-      (!= decl MaxCost) "loop bound must be a unique u64 parameter")
+    (when (== decl MaxCost)
+      (return
+        (missing-limit c d key status "loop bound must be a unique u64 parameter")))
     (let start (u64 (last-child c d)))
     (let stop (u64 (next c d)))
     (assert (<= stop 1048576))
@@ -1042,16 +1054,22 @@
             (in-triple k Tok.Ref Tok.Set Tok.For)
             (in-triple k Tok.Var Tok.Let Tok.MutRef))
           (same c (next-index i) key))
-        (require-limit c d key status
-          (== k Tok.Let) "loop bound is mutable, aliased or shadowed")
+        (when (!= k Tok.Let)
+          (return
+            (missing-limit c d key status
+              "loop bound is mutable, aliased or shadowed")))
         (let init (second-index i))
-        (require-limit c d key status
-          (and
-            (zero-word decl)
-            (or
-              (kind-is c init Tok.Len)
-              (and (kind-is c init Tok.Head) (equal (word c init) "u64"))))
-          "loop bound requires a unique let binding initialized with len or u64")
+        (when
+          (not
+            (and
+              (zero-word decl)
+              (or
+                (kind-is c init Tok.Len)
+                (and (!= status Limit.Steps) (kind-is c init Tok.Mul))
+                (and (kind-is c init Tok.Head) (equal (word c init) "u64")))))
+          (return
+            (missing-limit c d key status
+              "loop bound requires a unique let binding initialized with len or u64")))
         (set! decl i)))
 
     (when (and (== decl 0) (== status Limit.Steps))
@@ -1064,21 +1082,17 @@
           (>= (primitive-scalar c (second-index target) ValueType.U64) ValueType.U8)
           (kind-is c (third-index target) Tok.Integer))
         (return (third-index target))))
-    (require-limit c d key status
-      (nonzero-word decl) "loop bound has no eligible local binding")
+    (when (zero-word decl)
+      (return
+        (missing-limit c d key status "loop bound has no eligible local binding")))
     (return decl))
 
-  (contract ceiling (params (c (ref Driver)) (d u64) (key u64) (status u64))
-    (returns u64)
+  (contract guarded-limit
+    (params (c (ref Driver)) (d u64) (key u64) (decl u64) (status u64)) (returns u64)
     (uses linux (read c))
-    (bounds (stack 1312) (steps 562949953421312)))
+    (bounds (stack 1272) (steps 211106232532992)))
 
-  (fn ceiling (c d key status)
-    (when (kind-is c key Tok.Integer) (return (number c key)))
-    (require-limit c d key status
-      (kind-is c key Tok.Name) "loop upper bound must be an integer literal or a name")
-    (let decl (limit-decl c d key status))
-    (when (kind-is c decl Tok.Integer) (return (number c decl)))
+  (fn guarded-limit (c d key decl status)
     (let start (u64 (last-child c d)))
     (let (mut visible) (kind-is c decl Tok.Head))
     (let (mut limit) MaxCost)
@@ -1115,8 +1129,75 @@
                   (let n (number c (second-index test)))
                   (when (exceeds limit n) (set! limit n)))))))))
 
-    (require-limit c d key status visible "loop bound is not visible here")
+    (when (not visible)
+      (return (missing-limit c d key status "loop bound is not visible here")))
     (return limit))
+
+  (contract ceiling (params (c (ref Driver)) (d u64) (key u64) (status u64))
+    (returns u64)
+    (uses linux (read c))
+    (bounds (stack 1336) (steps 562949953421312)))
+
+  (fn ceiling (c d key status)
+    (when (kind-is c key Tok.Integer) (return (number c key)))
+    (when (not (kind-is c key Tok.Name))
+      (return
+        (missing-limit c d key status
+          "loop upper bound must be an integer literal or a name")))
+    (let decl (limit-decl c d key status))
+    (when (== decl MaxCost) (return MaxCost))
+    (when (kind-is c decl Tok.Integer) (return (number c decl)))
+    (return (guarded-limit c d key decl status)))
+
+  (contract byte-product
+    (params (c (ref Driver)) (d u64) (key u64) (guard u64) (status u64)) (returns u64)
+    (uses linux (read c))
+    (bounds (stack 1376) (steps 844424930131968)))
+
+  (fn byte-product (c d key guard status)
+    (let (mut count) (next-index key))
+    (let (mut stride) (second-index key))
+    (when (kind-is c count Tok.Integer)
+      (set! count stride)
+      (set! stride (next-index key)))
+    (when (or (!= (next c key) (third-index key)) (not (kind-is c stride Tok.Integer)))
+      (return (missing-limit c d key status "expected a literal stride")))
+    (let (mut n) (type u64 0))
+    (if (kind-is c count Tok.Integer)
+      (body
+        (set! n (number c count)))
+      (body
+        (when (not (kind-is c count Tok.Name))
+          (return (missing-limit c d key status "expected an unsigned count")))
+        (let decl (limit-decl c d count status))
+        (when
+          (or
+            (== decl MaxCost)
+            (and (kind-is c decl Tok.Let) (kind-is c (second-index decl) Tok.Mul)))
+          (return (missing-limit c d key status "expected an unsigned count")))
+        (set! n (guarded-limit c d count decl status))))
+    (let width (number c stride))
+    (when (not (fits-cost 0 n width MaxCost))
+      (when (< guard MaxCost) (return guard))
+      (return (missing-limit c d key status "byte-size product overflows u64")))
+    (let bytes (* n width))
+    (when (< guard bytes) (return guard))
+    bytes)
+
+  (contract byte-ceiling (params (c (ref Driver)) (d u64) (key u64) (status u64))
+    (returns u64)
+    (uses linux (read c))
+    (bounds (stack 1448) (steps 1688849860263936)))
+
+  (fn byte-ceiling (c d key status)
+    (when (kind-is c key Tok.Mul) (return (byte-product c d key MaxCost status)))
+    (when (not (kind-is c key Tok.Name)) (return (ceiling c d key status)))
+    (let decl (limit-decl c d key status))
+    (when (== decl MaxCost) (return MaxCost))
+    (let limit (guarded-limit c d key decl status))
+    (when (and (kind-is c decl Tok.Let) (kind-is c (second-index decl) Tok.Mul))
+      (return (byte-product c d (second-index decl) limit status)))
+    limit)
 
   (contract upper-trips (params (c (ref Driver)) (acc (mut-ref Account)) (id u64))
     (returns u64)
@@ -1502,7 +1583,7 @@
     (params (c (ref Driver)) (acc (mut-ref Account)) (id u64) (end u64) (repeat u64))
     (returns unit)
     (uses linux (read c) (write acc))
-    (bounds (stack 1416) (steps 1125899906842624)))
+    (bounds (stack 1552) (steps 1970324836974592)))
 
   (fn account-syscall (c acc id end repeat)
     (let code (next-index id))
@@ -1515,7 +1596,7 @@
       (reject c id Limit.Heap))
     (let size (next c (next-index code)))
     (when (>= size end) (reject c id Limit.Heap))
-    (let bytes (ceiling c acc.fn-id size Limit.Heap))
+    (let bytes (byte-ceiling c acc.fn-id size Limit.Heap))
     (charge-cost c acc bytes 0 repeat))
 
   (contract charge-tags
@@ -1644,7 +1725,7 @@
 
   (contract wipe-window (params (c (ref Driver)) (d u64) (arg u64)) (returns u64)
     (uses linux (read c))
-    (bounds (stack 1376) (steps 600000000000000)))
+    (bounds (stack 1400) (steps 600000000000000)))
 
   (fn wipe-window (c d arg)
     (when
@@ -1658,7 +1739,7 @@
 
   (contract wipe-extent (params (c (ref Driver)) (d u64) (arg u64)) (returns u64)
     (uses linux (read c))
-    (bounds (stack 1504) (steps 1200000000000000)))
+    (bounds (stack 1528) (steps 1200000000000000)))
 
   (fn wipe-extent (c d arg)
     (when (not (kind-is c arg Tok.Name)) (return (wipe-window c d arg)))
@@ -1733,11 +1814,50 @@
     (when (== extent MaxCost) (return (dynamic-wipe c acc id repeat)))
     (charge-cost c acc 0 extent repeat))
 
+  (contract mapping-parameter
+    (params (c (ref Driver)) (d u64) (site u64) (repeat u64) (prior u64)) (returns u64)
+    (uses linux (read c))
+    (bounds (stack 992) (steps 281474976710656)))
+
+  (fn mapping-parameter (c d site repeat prior)
+    (when (or (!= prior 0) (!= repeat 1) (!= (find-decl c site) 0)) (return MaxCost))
+    (let (mut size) (last-child c site))
+    (when (not (equal (word c site) "mmap"))
+      (when (not (equal (word c site) "syscall6")) (return MaxCost))
+      (set! size (next c (second-index site))))
+    (when (not (kind-is c size Tok.Name)) (return MaxCost))
+    (let param (limit-parameter c d size))
+    (when (== param 0) (return MaxCost))
+    param)
+
+  (contract call-heap
+    (params (c (ref Driver)) (d u64) (site u64) (target u64) (param u64) (budget u64))
+    (returns u64)
+    (uses linux (read c))
+    (bounds (stack 1544) (steps 1970324836974592)))
+
+  (fn call-heap (c d site target param budget)
+    (when (== param 0) (return budget))
+    (let (mut cursor) (third-index target))
+    (let (mut arg) (next-index site))
+    (let end (next c site))
+    (assert (<= param 1048576))
+    (for i cursor param
+      (when (== i cursor)
+        (when (>= arg end) (return budget))
+        (set! cursor (next c cursor))
+        (set! arg (next c arg))))
+
+    (when (or (!= cursor param) (>= arg end)) (return budget))
+    (let limit (byte-ceiling c d arg Limit.Probe))
+    (when (< limit budget) (return limit))
+    budget)
+
   (contract account-call
     (params (c (mut-ref Driver)) (acc (mut-ref Account)) (id u64) (repeat u64))
     (returns unit)
     (uses linux (write c acc))
-    (bounds (stack 2312) (steps 2251799813685248)))
+    (bounds (stack 2320) (steps 2251799813685248)))
 
   (fn account-call (c acc id repeat)
     (when (kind-is c id Tok.Call) (charge-cost c acc 0 1 repeat))
@@ -1748,7 +1868,7 @@
       (when (wipe-name s) (charge-wipe c acc id repeat))
       (when (equal s "mmap")
         (when (>= (next-index id) (next c id)) (reject c id Limit.Heap))
-        (let bytes (ceiling c acc.fn-id (last-child c id) Limit.Heap))
+        (let bytes (byte-ceiling c acc.fn-id (last-child c id) Limit.Heap))
         (charge-cost c acc bytes 0 repeat))
       (when (and (== (len s) 8) (equal (window s 0 7) "syscall"))
         (account-syscall c acc id (next c id) repeat))
@@ -1763,12 +1883,13 @@
       (set-dependency c (+ acc.fn-id acc.waiting) target)
       (return unit))
     (let charge (at c.values target))
+    (let space (call-heap c acc.fn-id id target charge.ty charge.lo))
     (when (!= charge.root 0)
-      (charge-cost c acc charge.lo 0 repeat)
+      (charge-cost c acc space 0 repeat)
       (return (substitute-steps c acc id target repeat)))
-    (charge-cost c acc charge.lo charge.hi repeat)
+    (charge-cost c acc space charge.hi repeat)
     (when (and (!= (len c.charges) 0) (== acc.factor 0) (== acc.forks 0))
-      (set! (at c.charges id) (call-charge target repeat charge.lo charge.hi))))
+      (set! (at c.charges id) (call-charge target repeat space charge.hi))))
 
   (contract initial-cost
     (params
@@ -1824,7 +1945,10 @@
       (invariant (>= i start))
       (let charge (at c.charges i))
       (when (and (nonzero-word charge.target) (nonzero-word charge.repeat))
-        (let callee-heap (at c.costs charge.target inferred-heap))
+        (let (mut callee-heap) (at c.costs charge.target inferred-heap))
+        (when
+          (and (!= (at c.values charge.target ty) 0) (> callee-heap charge.heap-charge))
+          (set! callee-heap charge.heap-charge))
         (let callee-steps (at c.costs charge.target inferred-steps))
         (let (mut heap) (* charge.heap-charge charge.repeat))
         (let steps (* charge.steps-charge charge.repeat))
@@ -1948,7 +2072,7 @@
 
   (contract account-fn (params (c (mut-ref Driver)) (d u64)) (returns bool)
     (uses linux (write c))
-    (bounds (stack 4224) (steps 72057594037927936)))
+    (bounds (stack 4240) (steps 72057594037927936)))
 
   (fn account-fn (c d)
     (let budget (slot c d Tok.Bounds))
@@ -1965,6 +2089,7 @@
       (when (not declared) (set! acc.work (number c (step-node c budget)))))
     (let alternatives (or declared (!= (& (at c.nodes d flat) ContractRole) 0)))
     (let (mut repeat) 1)
+    (let (mut mapped) (type u64 0))
     (let (mut i) (last-child c d))
     (let stop (u64 (next c d)))
     (assert (<= stop 1048576))
@@ -1984,7 +2109,11 @@
             (set! repeat (push-loop c (mut-ref acc) i repeat loop-body))
             (set! i loop-body))
           (body
-            (when (in-pair k Tok.Head Tok.Call) (account-call c (mut-ref acc) i repeat))
+            (when (in-pair k Tok.Head Tok.Call)
+              (let prior acc.allocated)
+              (account-call c (mut-ref acc) i repeat)
+              (when (> acc.allocated prior)
+                (set! mapped (mapping-parameter c d i repeat mapped))))
             (set! i (next-index i))))))
 
     (when (!= acc.forks 0) (join-choices c (mut-ref acc) stop))
@@ -2002,6 +2131,7 @@
         (let work acc.ticks)
         (use-limits (mut-ref acc) space work))
       (set! (at c.values d) (budget-span acc.space acc.work))
+      (when (and (== acc.depth 1) (!= mapped MaxCost)) (set! (at c.values d ty) mapped))
       (when
         (and
           (not inferred)
@@ -2113,7 +2243,7 @@
 
   (contract check-limits (params (c (mut-ref Driver))) (returns unit)
     (uses linux (write c))
-    (bounds (stack 4328) (steps 288230376151711744))
+    (bounds (stack 4344) (steps 288230376151711744))
     (ensures
       (<= c.globals 4096)
       (forall d
