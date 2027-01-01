@@ -1,0 +1,506 @@
+(module MapChecks
+  (pure)
+  (export main)
+  (import MapTheory)
+
+  (const IntMap u32 0x40010002)
+
+  (const Missing u32 0xffffffff)
+
+  (fn node
+    ((t (mut-slice u32))
+      (c (mut-slice u32))
+      (id u32)
+      (sort u32)
+      (sym u32)
+      (n u32)
+      (x u32)
+      (y u32)
+      (z u32)) unit
+    (uses (write t c))
+
+    (let p (* 6 id))
+    (mut start (type u32 0))
+    (when (> id 0) (set! start (+ (at t (- p 3)) (at t (- p 2)))))
+    (set! (at t p) 3)
+    (set! (at t (+ p 1)) sort)
+    (set! (at t (+ p 2)) sym)
+    (set! (at t (+ p 3)) start)
+    (set! (at t (+ p 4)) n)
+    (set! (at t (+ p 5)) 0)
+    (when (> n 0) (set! (at c start) x))
+    (when (> n 1) (set! (at c (+ start 1)) y))
+    (when (> n 2) (set! (at c (+ start 2)) z)))
+
+  (fn variable ((t (mut-slice u32)) (c (mut-slice u32)) (id u32) (sort u32)) unit
+    (uses (write t c))
+
+    (node t c id sort id 0 0 0 0)
+    (set! (at t (* 6 id)) 1))
+
+  (fn fixture ((t (mut-slice u32)) (c (mut-slice u32))) unit
+    (uses (write t c))
+
+    (variable t c 0 IntMap)
+    (variable t c 1 IntMap)
+    (for i 2 7
+      (invariant (<= i 7))
+      (variable t c (u32 i) 2))
+
+    (node t c 7 IntMap 64 0 0 0 0)
+    (node t c 8 IntMap 66 3 0 2 5)
+    (node t c 9 IntMap 66 3 8 3 6)
+    (node t c 10 2 65 2 9 4 0)
+    (node t c 11 1 67 2 9 4 0)
+    (node t c 12 1 67 2 7 4 0)
+    (node t c 13 2 65 2 7 4 0)
+    (node t c 14 2 65 2 8 2 0)
+    (node t c 15 1 67 2 8 2 0)
+    (node t c 16 1 1 2 0 1 0)
+    (node t c 17 IntMap 66 3 9 2 5)
+    (node t c 18 1 1 2 17 9 0)
+    (node t c 19 1 1 2 0 0 0)
+    (node t c 20 2 65 2 17 4 0)
+    (node t c 21 1 67 2 17 4 0))
+
+  (fn operation ((v (ref MapView)) (id u32)) u32
+    (uses (read v))
+
+    (let p (* (u64 id) 6))
+    (when (or (>= p (len v.terms)) (!= (at v.terms p) 3)) (return 0))
+    (at v.terms (+ p 2)))
+
+  (fn child ((v (ref MapView)) (id u32) (i u32)) u32
+    (uses (read v))
+
+    (let p (* (u64 id) 6))
+    (when (or (>= p (len v.terms)) (>= i (at v.terms (+ p 4)))) (return Missing))
+    (at v.children (+ (at v.terms (+ p 3)) i)))
+
+  (fn binary ((v (ref MapView)) (id u32) (op u32) (x u32) (y u32)) bool
+    (uses (read v))
+
+    (and (== (operation v id) op) (== (child v id 0) x) (== (child v id 1) y)))
+
+  (fn replay-diff ((v (ref MapView)) (lits (slice u32))) bool
+    (uses (read v lits))
+
+    (when (!= (len lits) 4) (return false))
+    (let maps (>> (at lits 0) 1))
+    (let values (>> (at lits 1) 1))
+    (let x (>> (at lits 2) 1))
+    (let y (>> (at lits 3) 1))
+    (when
+      (or
+        (!= (& (at lits 0) 1) 0)
+        (!= (& (at lits 1) 1) 1)
+        (!= (& (^ (at lits 2) (at lits 3)) 1) 0)
+        (!= (operation v maps) 1)
+        (!= (operation v values) 1))
+      (return false))
+    (let a (child v maps 0))
+    (let b (child v maps 1))
+    (let k (child v x 1))
+    (and
+      (binary v k MapOp.Diff a b)
+      (binary v x MapOp.Contains a k)
+      (binary v y MapOp.Contains b k)
+      (binary v (child v values 0) MapOp.Get a k)
+      (binary v (child v values 1) MapOp.Get b k)))
+
+  (fn replay ((v (ref MapView)) (rule u32) (lits (slice u32))) bool
+    (uses (read v lits))
+
+    (when (== rule MapRule.Extensionality) (return (replay-diff v lits)))
+    (when (== rule MapRule.ContainsEmpty)
+      (when (!= (len lits) 1) (return false))
+      (let id (>> (at lits 0) 1))
+      (return
+        (and
+          (== (& (at lits 0) 1) 1)
+          (== (operation v id) MapOp.Contains)
+          (== (operation v (child v id 0)) MapOp.Empty))))
+    (let read (or (== rule MapRule.ReadSame) (== rule MapRule.ReadDiff)))
+    (let same (or (== rule MapRule.ReadSame) (== rule MapRule.ContainsSame)))
+    (when
+      (or
+        (not (or read same (== rule MapRule.ContainsDiff)))
+        (!= (len lits) (+ 2 (u64 (== rule MapRule.ContainsDiff)))))
+      (return false))
+    (let guard (at lits 0))
+    (let result (at lits 1))
+    (when (!= (& guard 1) (u32 same)) (return false))
+    (let eq (>> result 1))
+    (let id (select read (child v eq 0) eq))
+    (let m (child v id 0))
+    (let j (child v id 1))
+    (when
+      (or
+        (!= (operation v m) MapOp.Put)
+        (not (binary v (>> guard 1) 1 (child v m 1) j)))
+      (return false))
+    (let prior (child v m 0))
+    (when read
+      (when
+        (or (!= (& result 1) 0) (!= (operation v eq) 1) (!= (operation v id) MapOp.Get))
+        (return false))
+      (let rhs (child v eq 1))
+      (when same (return (== rhs (child v m 2))))
+      (return (binary v rhs MapOp.Get prior j)))
+    (when (!= (operation v id) MapOp.Contains) (return false))
+    (when same (return (== (& result 1) 0)))
+    (and
+      (== (& (^ result (at lits 2)) 1) 1)
+      (binary v (>> (at lits 2) 1) MapOp.Contains prior j)))
+
+  (fn check-proof ((v (ref MapView))) unit
+    (uses (read v))
+
+    (let n (u64 (/ (len v.proofs) 6)))
+    (assert (<= n 256))
+    (assert (== (* n 6) (len v.proofs)))
+    (mut cursor (type u64 0))
+    (mut counts (type (array u32 6)))
+    (for i 0 n
+      (invariant (<= i n) (<= n 256))
+      (let p (* i 6))
+      (let rule (at v.proofs p))
+      (let start (at v.proofs (+ p 1)))
+      (let width (at v.proofs (+ p 2)))
+      (assert (and (>= rule 64) (<= rule 69)))
+      (set! (at counts (- rule 64)) (+ (at counts (- rule 64)) 1))
+      (assert (and (== start cursor) (>= width 1) (<= width 4)))
+      (assert (== (at v.proofs (+ p 3)) 0))
+      (assert (== (at v.proofs (+ p 4)) 0))
+      (assert (== (at v.proofs (+ p 5)) 0))
+      (let literals (window v.lits start width))
+      (assert (replay v rule literals))
+      (assert (not (replay v rule (window literals 0 (- width 1)))))
+      (assert (not (replay v (^ rule 1) literals)))
+      (mut altered (type (array u32 4)))
+      (for j 0 4
+        (invariant (<= j 4))
+        (when (< j width)
+          (let lit (at literals j))
+          (assert (== (at v.terms (+ (* 6 (>> lit 1)) 1)) 1))
+          (set! (at altered j) lit)))
+
+      (for j 0 4
+        (invariant (<= j 4))
+        (when (< j width)
+          (set! (at altered j) (^ (at literals j) 1))
+          (assert (not (replay v rule (window altered 0 width))))
+          (set! (at altered j) (at literals j))))
+
+      (set! cursor (+ cursor width)))
+
+    (assert (== cursor (len v.lits)))
+    (assert (== (at counts 0) 7))
+    (assert (== (at counts 1) 6))
+    (assert (== (at counts 2) 7))
+    (assert (== (at counts 3) 12))
+    (assert (== (at counts 4) 1))
+    (assert (== (at counts 5) 4)))
+
+  (fn cell ((m u32) (k u32)) u32
+    (& (>> m (* 2 k)) 3))
+
+  (fn apply ((op u32) (a u32) (b u32) (c u32) (empty u32)) u32
+    (when (== op 1) (return (u32 (== a b))))
+    (when (== op MapOp.Empty) (return empty))
+    (when (== op MapOp.Get) (return (& (cell a b) 1)))
+    (when (== op MapOp.Contains) (return (>> (cell a b) 1)))
+    (when (== op MapOp.Put)
+      (let delta (^ (cell a b) (| 2 c)))
+      (return (^ a (<< delta (* 2 b)))))
+    (assert (== op MapOp.Diff))
+    (u32 (== (cell a 0) (cell b 0))))
+
+  (fn evaluate ((v (ref MapView)) (values (mut-slice u32)) (empty u32)) unit
+    (uses (read v) (write values))
+
+    (let n (u64 (/ (len v.terms) 6)))
+    (assert (<= n 512))
+    (assert (== (* n 6) (len v.terms)))
+    (mut edge (type u64 0))
+    (for i 0 n
+      (invariant (<= i n) (<= n 512))
+      (let p (* i 6))
+      (let sym (at v.terms (+ p 2)))
+      (let arity (at v.terms (+ p 4)))
+      (assert (== edge (at v.terms (+ p 3))))
+      (assert (== (at v.terms (+ p 5)) 0))
+      (assert (<= arity 3))
+      (mut args (type (array u32 3)))
+      (for j 0 3
+        (invariant (<= j 3))
+        (when (< j arity)
+          (let id (at v.children edge))
+          (assert (< id i))
+          (set! (at args j) (at values id))
+          (set! edge (+ edge 1))))
+
+      (when (< i 7) (assert (and (== (at v.terms p) 1) (== sym i))))
+      (when (>= i 7)
+        (assert (== (at v.terms p) 3))
+        (set! (at values i) (apply sym (at args 0) (at args 1) (at args 2) empty))))
+
+    (assert (== edge (len v.children))))
+
+  (fn satisfied ((v (ref MapView)) (values (slice u32))) bool
+    (uses (read v values))
+
+    (let n (u64 (/ (len v.proofs) 6)))
+    (assert (<= n 256))
+    (for i 0 n
+      (invariant (<= i n) (<= n 256))
+      (let p (* i 6))
+      (let start (at v.proofs (+ p 1)))
+      (let width (at v.proofs (+ p 2)))
+      (mut ok (type bool false))
+      (for j 0 4
+        (invariant (<= j 4))
+        (when (< j width)
+          (let lit (at v.lits (+ j start)))
+          (when (!= (at values (>> lit 1)) (& lit 1)) (set! ok true))))
+
+      (when (not ok) (return false)))
+
+    true)
+
+  (fn model-check ((v (ref MapView))) unit
+    (uses (read v))
+
+    (mut values (type (array u32 512)))
+    (mut stale (type u64 0))
+    (mut absent (type u64 0))
+    (mut different (type u64 0))
+    (for trial 0 32768
+      (invariant (<= trial 32768))
+      (let a (u32 (& trial 15)))
+      (let b (u32 (& (>> trial 4) 15)))
+      (set! (at values 0) a)
+      (set! (at values 1) b)
+      (for j 0 5
+        (invariant (<= j 5))
+        (set! (at values (+ 2 j)) (u32 (& (>> trial (+ 8 j)) 1))))
+
+      (let i (at values 2))
+      (let j (at values 3))
+      (let k (at values 4))
+      (let first (at values 5))
+      (let last (at values 6))
+      (let empty (u32 (| (& (>> trial 13) 1) (& (>> trial 12) 4))))
+      (evaluate v values empty)
+      (assert (satisfied v values))
+      (let orig (cell a k))
+      (let hit (or (== i k) (== j k)))
+      (let actual (at values 10))
+      (assert (== actual (select (== j k) last (select (== i k) first (& orig 1)))))
+      (assert (== (at values 11) (u32 (or hit (>= orig 2)))))
+      (assert (== (at values 12) 0))
+      (assert (== (at values 13) (cell empty k)))
+      (assert (== (at values 14) first))
+      (assert (== (at values 15) 1))
+      (assert (== (at values 16) (u32 (== a b))))
+      (assert (== (at values 18) (u32 (or (!= i j) (== first last)))))
+      (assert (== (at values 19) 1))
+      (assert (== (at values 20) (select (== i k) first actual)))
+      (assert (== (at values 21) (at values 11)))
+      (when (and (== i k) (!= actual first)) (set! stale (+ stale 1)))
+      (when (and (not hit) (== (at values 11) 0) (== actual 1))
+        (set! absent (+ absent 1)))
+      (when (and (!= a b) (== (& a 5) (& b 5))) (set! different (+ different 1))))
+
+    (assert (> stale 0))
+    (assert (> absent 0))
+    (assert (> different 0)))
+
+  (fn instances () unit
+    (mut t (type (array u32 3072)))
+    (mut c (type (array u32 1536)))
+    (mut slots (type (array u32 1024)))
+    (mut steps (type (array u32 1536)))
+    (mut lits (type (array u32 1536)))
+    (for i 0 1024
+      (invariant (<= i 1024))
+      (set! (at t i) Missing)
+      (set! (at c i) Missing)
+      (set! (at slots i) Missing)
+      (set! (at steps i) Missing)
+      (set! (at lits i) Missing))
+
+    (fixture t c)
+    (mut s (type MapArena (map-open t c 22 slots steps lits)))
+    (assert (== (map-instantiate (mut-ref s) 37) MapStatus.Complete))
+    (let v (map-view (ref s)))
+    (check-proof (ref v))
+    (model-check (ref v)))
+
+  (fn rejected ((s (ref MapArena)) (status MapStatus)) unit
+    (uses (read s))
+
+    (let v (map-view s))
+    (assert (== v.status status))
+    (assert (== (len v.terms) 0))
+    (assert (== (len v.children) 0))
+    (assert (== (len v.proofs) 0))
+    (assert (== (len v.lits) 0)))
+
+  (fn invalid ((mode u64)) unit
+    (mut t (type (array u32 768)))
+    (mut c (type (array u32 384)))
+    (mut slots (type (array u32 256)))
+    (mut steps (type (array u32 384)))
+    (mut lits (type (array u32 192)))
+    (fixture t c)
+    (mut n (type u32 22))
+    (when (== mode 0) (set! (at c 0) 8))
+    (when (== mode 1) (set! (at c 1) Missing))
+    (when (== mode 2) (set! (at c 2) 1))
+    (when (== mode 3) (set! (at c 4) 7))
+    (when (== mode 4) (set! (at c 6) 3))
+    (when (== mode 5) (set! (at c 7) 8))
+    (when (== mode 6) (set! (at c 8) 4))
+    (when (== mode 7) (set! (at c 9) 0))
+    (when (== mode 8) (set! (at c 19) 5))
+    (when (== mode 9) (set! (at t 1) 0x40000002))
+    (when (== mode 10) (set! (at t 7) 0x40010003))
+    (when (== mode 11) (set! (at t 43) 2))
+    (when (== mode 12) (set! (at t 49) 0x40010001))
+    (when (== mode 13) (set! (at t 50) 69))
+    (when (== mode 14) (set! (at t 52) 2))
+    (when (== mode 15) (set! (at t 61) 1))
+    (when (== mode 16) (set! (at t 63) Missing))
+    (when (== mode 17) (set! (at t 64) 9))
+    (when (== mode 18) (set! (at t 65) 1))
+    (when (== mode 19) (set! (at t 67) 2))
+    (when (== mode 20) (set! (at t 0) 2))
+    (when (== mode 21) (node t c 21 1 68 2 0 1 0))
+    (when (== mode 22) (node t c 21 2 68 2 0 3 0))
+    (when (== mode 23) (node t c 21 1 67 2 9 4 0))
+    (when (== mode 24) (set! n Missing))
+    (mut s (type MapArena (map-open t c n slots steps lits)))
+    (assert (== (map-instantiate (mut-ref s) 64) MapStatus.Invalid))
+    (rejected (ref s) MapStatus.Invalid))
+
+  (fn bounded ((mode u64) (limit u32) (expected MapStatus)) unit
+    (mut t (type (array u32 768)))
+    (mut c (type (array u32 384)))
+    (mut slots (type (array u32 256)))
+    (mut steps (type (array u32 384)))
+    (mut lits (type (array u32 192)))
+    (fixture t c)
+    (mut words (type u64 114))
+    (mut edges (type u64 24))
+    (mut entries (type u64 256))
+    (mut records (type u64 24))
+    (mut size (type u64 8))
+    (when (== mode 1) (set! words 65))
+    (when (== mode 2) (set! edges 7))
+    (when (== mode 3) (set! entries 0))
+    (when (== mode 4) (set! words 113))
+    (when (== mode 5) (set! edges 23))
+    (when (== mode 6) (set! entries 1))
+    (when (== mode 7) (set! records 23))
+    (when (== mode 8) (set! size 7))
+    (mut s
+      (type MapArena
+        (map-open
+          (window t 0 words)
+          (window c 0 edges) 11
+          (window slots 0 entries)
+          (window steps 0 records)
+          (window lits 0 size))))
+    (rejected (ref s) MapStatus.New)
+    (assert (== (map-instantiate (mut-ref s) limit) expected))
+    (when (!= expected MapStatus.Complete)
+      (rejected (ref s) expected)
+      (return unit))
+    (let v (map-view (ref s)))
+    (assert (== (len v.terms) words))
+    (assert (== (len v.children) edges))
+    (assert (== (len v.proofs) records))
+    (assert (== (len v.lits) size))
+    (assert (== (map-instantiate (mut-ref s) limit) MapStatus.Invalid))
+    (rejected (ref s) MapStatus.Invalid))
+
+  (fn sorts () unit
+    (assert (== (map-sort 2 2) IntMap))
+    (assert (== (map-sort 2 1) 0x40010001))
+    (assert (== (map-sort 1 2) 0x40008002))
+    (assert (== (map-sort 32767 32767) 0x7fffffff))
+    (assert (== (map-sort 0 1) 0))
+    (assert (== (map-sort 1 255) 0))
+    (assert (== (map-sort 32768 256) 0))
+    (assert (== (map-sort 256 IntMap) 0))
+    (mut t (type (array u32 384)))
+    (mut c (type (array u32 192)))
+    (mut slots (type (array u32 128)))
+    (mut steps (type (array u32 192)))
+    (mut lits (type (array u32 96)))
+    (let m (map-sort 1 256))
+    (variable t c 0 m)
+    (variable t c 1 1)
+    (variable t c 2 256)
+    (node t c 3 m 66 3 0 1 2)
+    (node t c 4 1 1 2 0 3 0)
+    (node t c 5 1 68 2 0 3 0)
+    (node t c 6 256 65 2 0 5 0)
+    (mut s (type MapArena (map-open t c 7 slots steps lits)))
+    (assert (== (map-instantiate (mut-ref s) 7) MapStatus.Complete))
+    (let v (map-view (ref s)))
+    (assert (== (len v.proofs) 42))
+    (assert (== (at v.terms 43) 256))
+    (assert (binary (ref v) 7 MapOp.Get 3 5))
+    (assert (binary (ref v) 8 1 6 7))
+    (assert (replay (ref v) MapRule.Extensionality (window v.lits 0 4))))
+
+  (fn chain () unit
+    (mut t (type (array u32 1536)))
+    (mut c (type (array u32 512)))
+    (mut slots (type (array u32 512)))
+    (mut steps (type (array u32 384)))
+    (mut lits (type (array u32 128)))
+    (variable t c 0 2)
+    (variable t c 1 2)
+    (variable t c 2 IntMap)
+    (for i 3 35
+      (invariant (<= i 35))
+      (node t c (u32 i) IntMap 66 3 (u32 (- i 1)) 0 1))
+
+    (node t c 35 2 65 2 34 1 0)
+    (mut s (type MapArena (map-open t c 36 slots steps lits)))
+    (assert (== (map-instantiate (mut-ref s) 64) MapStatus.Complete))
+    (let v (map-view (ref s)))
+    (assert (== (len v.proofs) 384))
+    (for i 0 64
+      (invariant (<= i 64))
+      (let rule (at v.proofs (* 6 i)))
+      (assert (== rule (+ 64 (% i 2))))
+      (assert (replay (ref v) rule (window v.lits (* 2 i) 2)))))
+
+  (fn main () u64
+    (spec
+      (ensures (== result 0)))
+
+    (sorts)
+    (for i 0 25
+      (invariant (<= i 25))
+      (invalid i))
+
+    (for i 1 4
+      (invariant (<= i 4))
+      (bounded i 4 MapStatus.Invalid))
+
+    (for i 4 9
+      (invariant (<= i 9))
+      (bounded i 4 MapStatus.Capacity))
+
+    (bounded 0 0 MapStatus.FuelExceeded)
+    (bounded 0 3 MapStatus.FuelExceeded)
+    (bounded 0 4 MapStatus.Complete)
+    (bounded 0 16385 MapStatus.Invalid)
+    (chain)
+    (instances)
+    0))

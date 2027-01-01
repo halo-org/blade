@@ -1,0 +1,465 @@
+(module MapTheory
+  (pure)
+  (export MapArena MapView MapStatus MapOp MapRule map-sort map-open map-view
+    map-instantiate)
+  (import)
+
+  (enum MapStatus u32
+    (New 0)
+    (Ready 1)
+    (Complete 2)
+    (Invalid 3)
+    (Capacity 4)
+    (FuelExceeded 5))
+
+  (enum MapOp u32
+    (Empty 64)
+    (Get 65)
+    (Put 66)
+    (Contains 67)
+    (Diff 68))
+
+  (enum MapRule u32
+    (ReadSame 64)
+    (ReadDiff 65)
+    (ContainsSame 66)
+    (ContainsDiff 67)
+    (ContainsEmpty 68)
+    (Extensionality 69))
+
+  (const NoID u32 0xffffffff)
+
+  (const TermLimit u32 65536)
+
+  (const StepLimit u32 16384)
+
+  (const SeqBit u32 0x80000000)
+
+  (const MapBit u32 0x40000000)
+
+  (const PartMask u32 0x7fff)
+
+  (const BoolSort u32 1)
+
+  (const IntSort u32 2)
+
+  (const App u32 3)
+
+  (const Eq u32 1)
+
+  (struct MapArena
+    (terms (mut-slice u32))
+    (children (mut-slice u32))
+    (index (mut-slice u32))
+    (proofs (mut-slice u32))
+    (lits (mut-slice u32))
+    (count u32)
+    (edges u32)
+    (used u32)
+    (size u32)
+    (limit u32)
+    (status MapStatus))
+
+  (struct MapView (open-record)
+    (terms (slice u32))
+    (children (slice u32))
+    (proofs (slice u32))
+    (lits (slice u32))
+    (status MapStatus))
+
+  (fn map-open
+    ((terms (mut-slice u32))
+      (children (mut-slice u32))
+      (count u32)
+      (index (mut-slice u32))
+      (proofs (mut-slice u32))
+      (lits (mut-slice u32))) MapArena
+    (uses (write terms children index proofs lits))
+    (bounds (stack 144) (heap 0) (steps 14))
+    (spec
+      (ensures
+        (== result.count count)
+        (== result.used 0)
+        (== result.size 0)
+        (== result.status MapStatus.New)))
+
+    (MapArena terms children index proofs lits count 0 0 0 0 MapStatus.New))
+
+  (fn map-view ((s (ref MapArena))) MapView
+    (uses (read s))
+    (bounds (stack 328) (heap 0) (steps 48))
+    (spec
+      (ensures (unchanged s)))
+
+    (when (!= s.status MapStatus.Complete)
+      (return
+        (MapView
+          (window s.terms 0 0)
+          (window s.children 0 0)
+          (window s.proofs 0 0)
+          (window s.lits 0 0) s.status)))
+    (MapView
+      (window s.terms 0 (* 6 s.count))
+      (window s.children 0 s.edges)
+      (window s.proofs 0 (* 6 s.used))
+      (window s.lits 0 s.size) s.status))
+
+  (fn base-sort ((sort u32)) bool
+    (bounds (stack 16) (heap 0) (steps 13))
+
+    (or (== sort BoolSort) (== sort IntSort) (>= sort 256)))
+
+  (fn map-sort ((key u32) (value u32)) u32
+    (bounds (stack 40) (heap 0) (steps 54))
+    (spec
+      (ensures (or (== result 0) (== result (| MapBit (<< key 15) value)))))
+
+    (when
+      (or
+        (> key PartMask)
+        (> value PartMask)
+        (not (base-sort key))
+        (not (base-sort value)))
+      (return 0))
+    (| MapBit (<< key 15) value))
+
+  (fn key-sort ((sort u32)) u32
+    (bounds (stack 24) (heap 0) (steps 7))
+
+    (& (>> sort 15) PartMask))
+
+  (fn value-sort ((sort u32)) u32
+    (bounds (stack 24) (heap 0) (steps 5))
+
+    (& sort PartMask))
+
+  (fn is-map ((sort u32)) bool
+    (bounds (stack 24) (heap 0) (steps 9))
+
+    (and (>= sort MapBit) (< sort SeqBit)))
+
+  (fn valid-sort ((sort u32)) bool
+    (bounds (stack 80) (heap 0) (steps 109))
+
+    (let base (& sort 0x7fffffff))
+    (when (is-map base) (return (== (map-sort (key-sort base) (value-sort base)) base)))
+    (base-sort base))
+
+  (fn sort-of ((s (ref MapArena)) (id u32)) u32
+    (uses (read s))
+    (bounds (stack 32) (heap 0) (steps 9))
+
+    (at s.terms (+ (* id 6) 1)))
+
+  (fn arg ((s (ref MapArena)) (id u32) (i u32)) u32
+    (uses (read s))
+    (bounds (stack 48) (heap 0) (steps 13))
+
+    (at s.children (+ (at s.terms (+ (* id 6) 3)) i)))
+
+  (fn op ((s (ref MapArena)) (id u32)) u32
+    (uses (read s))
+    (bounds (stack 40) (heap 0) (steps 21))
+
+    (let p (* 6 id))
+    (when (!= (at s.terms p) App) (return 0))
+    (at s.terms (+ p 2)))
+
+  (fn typed-map ((s (ref MapArena)) (id u32) (sym u32) (n u32) (out u32)) bool
+    (uses (read s))
+    (bounds (stack 112) (heap 0) (steps 226))
+
+    (when (== sym MapOp.Empty) (return (and (== n 0) (is-map out))))
+    (when (< n 2) (return false))
+    (let m (sort-of s (arg s id 0)))
+    (let k (sort-of s (arg s id 1)))
+    (when (not (is-map m)) (return false))
+    (when (== sym MapOp.Diff) (return (and (== n 2) (== k m) (== out (key-sort m)))))
+    (when (!= k (key-sort m)) (return false))
+    (when (== sym MapOp.Get) (return (and (== n 2) (== out (value-sort m)))))
+    (when (== sym MapOp.Contains) (return (and (== n 2) (== out BoolSort))))
+    (and
+      (== sym MapOp.Put)
+      (== n 3)
+      (== out m)
+      (== (sort-of s (arg s id 2)) (value-sort m))))
+
+  (fn typed-app ((s (ref MapArena)) (id u32) (sym u32) (n u32) (out u32)) bool
+    (uses (read s))
+    (bounds (stack 192) (heap 0) (steps 621))
+
+    (when (>= sym 256) (return true))
+    (when (>= sym MapOp.Empty) (return (typed-map s id sym n out)))
+    (when (== sym 39) (return (and (== n 0) (>= out SeqBit))))
+    (when (== n 0) (return false))
+    (let a (sort-of s (arg s id 0)))
+    (when (== sym 7) (return (and (== n 1) (== a BoolSort) (== out BoolSort))))
+    (when (== sym 32) (return (and (== n 1) (>= a SeqBit) (== out IntSort))))
+    (when (< n 2) (return false))
+    (let b (sort-of s (arg s id 1)))
+    (when (or (== sym 34) (== sym 38))
+      (when (or (!= n 3) (< a SeqBit) (!= out a) (!= b IntSort)) (return false))
+      (let c (sort-of s (arg s id 2)))
+      (return
+        (or (and (== sym 34) (== c (^ a SeqBit))) (and (== sym 38) (== c IntSort)))))
+    (when (!= n 2) (return false))
+    (when (== sym Eq) (return (and (== a b) (== out BoolSort))))
+    (when (and (>= sym 2) (<= sym 6))
+      (return
+        (and
+          (== a IntSort)
+          (== b IntSort)
+          (or (and (<= sym 3) (== out BoolSort)) (and (> sym 3) (== out IntSort))))))
+    (when (and (>= sym 8) (<= sym 10))
+      (return (and (== a BoolSort) (== b BoolSort) (== out BoolSort))))
+    (when (or (== sym 11) (== sym 12))
+      (return
+        (and (== (at s.terms (* 6 (arg s id 0))) 1) (== b BoolSort) (== out BoolSort))))
+    (when (< a SeqBit) (return false))
+    (when (== sym 37) (return (and (== b a) (== out a))))
+    (when (== sym 40) (return (and (== b a) (== out IntSort))))
+    (when (!= b IntSort) (return false))
+    (when (== sym 33) (return (== out (^ a SeqBit))))
+    (and (or (== sym 35) (== sym 36)) (== out a)))
+
+  (fn valid-term ((s (ref MapArena)) (id u32)) bool
+    (uses (read s))
+    (bounds (stack 344) (heap 0) (steps 1207))
+
+    (let p (* 6 id))
+    (let kind (at s.terms p))
+    (let sort (at s.terms (+ p 1)))
+    (let sym (at s.terms (+ p 2)))
+    (let start (at s.terms (+ p 3)))
+    (let n (u64 (at s.terms (+ p 4))))
+    (let aux (at s.terms (+ p 5)))
+    (when
+      (or
+        (!= start s.edges)
+        (> n 8)
+        (> (+ (u64 start) n) (len s.children))
+        (not (valid-sort sort)))
+      (return false))
+    (assert (<= n 8))
+    (for i 0 n
+      (invariant (<= i n) (<= n 8))
+      (when (>= (at s.children (+ i start)) id) (return false)))
+
+    (when (== kind 1) (return (and (== n 0) (== aux 0) (== sym id))))
+    (when (== kind 2)
+      (return
+        (and
+          (== n 0)
+          (< sort MapBit)
+          (or (== sort IntSort) (and (== aux 0) (or (!= sort BoolSort) (<= sym 1)))))))
+    (when (== kind 5)
+      (when (or (< sym 256) (!= n 1) (>= aux 8)) (return false))
+      (let obj (arg s id 0))
+      (let q (* obj 6))
+      (let src (sort-of s obj))
+      (when (or (< src 256) (>= src MapBit)) (return false))
+      (when (and (== (at s.terms q) 4) (== (at s.terms (+ q 2)) sym))
+        (return
+          (and (< aux (at s.terms (+ q 4))) (== (sort-of s (arg s obj aux)) sort))))
+      (return true))
+    (when (!= aux 0) (return false))
+    (when (== kind 4) (return (and (>= sym 256) (>= sort 256) (< sort MapBit))))
+    (and (== kind App) (typed-app s id sym (u32 n) sort)))
+
+  (fn slot ((s (ref MapArena)) (sym u32) (a u32) (b u32)) u32
+    (uses (read s))
+    (bounds (stack 152) (heap 0) (steps 6765))
+
+    (let n (len s.index))
+    (let h (+ (* (u64 sym) 0x9e3779b1) (* (u64 a) 0x85ebca77) (* (u64 b) 0xc2b2ae3d)))
+    (let start (% (^ h (>> h 16) (>> h 32)) n))
+    (for i 0 64
+      (invariant (<= i 64))
+      (let pos (% (+ start i) n))
+      (let entry (at s.index pos))
+      (when (== entry 0) (return (u32 pos)))
+      (let id (- entry 1))
+      (when (and (== (op s id) sym) (== (arg s id 0) a) (== (arg s id 1) b))
+        (return (u32 pos))))
+
+    NoID)
+
+  (fn prepare ((s (mut-ref MapArena))) bool
+    (bounds (stack 472) (heap 0) (steps 534249538))
+
+    (let count (u64 s.count))
+    (let slots (len s.index))
+    (when
+      (or
+        (> count TermLimit)
+        (> (* 6 (u64 count)) (len s.terms))
+        (== slots 0)
+        (> slots 131072))
+      (return false))
+    (assert (<= slots 131072))
+    (for i 0 slots
+      (invariant (<= i slots) (<= slots 131072))
+      (set! (at s.index i) 0))
+
+    (assert (<= count 65536))
+    (for i 0 count
+      (invariant (<= i count) (<= count 65536))
+      (let id (u32 i))
+      (when (not (valid-term s id)) (return false))
+      (set! s.edges (+ s.edges (at s.terms (+ (* 6 i) 4))))
+      (let sym (op s id))
+      (when
+        (or (== sym Eq) (== sym MapOp.Get) (== sym MapOp.Contains) (== sym MapOp.Diff))
+        (let a (arg s id 0))
+        (let b (arg s id 1))
+        (let pos (slot s sym a b))
+        (when (== pos NoID)
+          (set! s.status MapStatus.Capacity)
+          (return false))
+        (when (!= (at s.index pos) 0) (return false))
+        (set! (at s.index pos) (+ id 1))))
+
+    true)
+
+  (fn intern ((s (mut-ref MapArena)) (sym u32) (a u32) (b u32)) u32
+    (bounds (stack 248) (heap 0) (steps 6954))
+
+    (when (!= s.status MapStatus.Ready) (return NoID))
+    (let pos (slot s sym a b))
+    (when (and (!= pos NoID) (!= (at s.index pos) 0)) (return (- (at s.index pos) 1)))
+    (let id s.count)
+    (let p (* 6 id))
+    (let start s.edges)
+    (when
+      (or
+        (== pos NoID)
+        (>= id TermLimit)
+        (> (+ p 6) (len s.terms))
+        (> (+ start 2) (len s.children)))
+      (set! s.status MapStatus.Capacity)
+      (return NoID))
+    (let (mut sort) (type u32 BoolSort))
+    (when (== sym MapOp.Get) (set! sort (value-sort (sort-of s a))))
+    (when (== sym MapOp.Diff) (set! sort (key-sort (sort-of s a))))
+    (set! (at s.terms p) App)
+    (set! (at s.terms (+ p 1)) sort)
+    (set! (at s.terms (+ p 2)) sym)
+    (set! (at s.terms (+ p 3)) start)
+    (set! (at s.terms (+ p 4)) 2)
+    (set! (at s.terms (+ p 5)) 0)
+    (set! (at s.children start) a)
+    (set! (at s.children (+ start 1)) b)
+    (set! s.edges (+ start 2))
+    (set! s.count (+ id 1))
+    (set! (at s.index pos) (+ id 1))
+    id)
+
+  (fn pos ((id u32)) u32
+    (bounds (stack 16) (heap 0) (steps 5))
+
+    (<< id 1))
+
+  (fn neg ((id u32)) u32
+    (bounds (stack 16) (heap 0) (steps 7))
+
+    (| (<< id 1) 1))
+
+  (fn clause ((rule MapRule) (a u32) (b u32) (c u32) (d u32) (s (mut-ref MapArena)))
+    unit
+    (bounds (stack 64) (heap 0) (steps 143))
+
+    (when (!= s.status MapStatus.Ready) (return unit))
+    (when (>= s.used s.limit)
+      (set! s.status MapStatus.FuelExceeded)
+      (return unit))
+    (let p (* 6 s.used))
+    (let n (+ (u32 1) (u32 (!= b NoID)) (u32 (!= c NoID)) (u32 (!= d NoID))))
+    (when (or (> (+ p 6) (len s.proofs)) (> (+ s.size n) (len s.lits)))
+      (set! s.status MapStatus.Capacity)
+      (return unit))
+    (set! (at s.proofs p) rule)
+    (set! (at s.proofs (+ p 1)) s.size)
+    (set! (at s.proofs (+ p 2)) n)
+    (set! (at s.proofs (+ p 3)) 0)
+    (set! (at s.proofs (+ p 4)) 0)
+    (set! (at s.proofs (+ p 5)) 0)
+    (set! (at s.lits s.size) a)
+    (when (> n 1) (set! (at s.lits (+ s.size 1)) b))
+    (when (> n 2) (set! (at s.lits (+ s.size 2)) c))
+    (when (> n 3) (set! (at s.lits (+ s.size 3)) d))
+    (set! s.size (+ s.size n))
+    (set! s.used (+ s.used 1)))
+
+  (fn project ((s (mut-ref MapArena)) (id u32) (sym u32)) unit
+    (bounds (stack 424) (heap 0) (steps 28998))
+
+    (let m (arg s id 0))
+    (let update (op s m))
+    (when (and (== update MapOp.Empty) (== sym MapOp.Contains))
+      (return (clause MapRule.ContainsEmpty (neg id) NoID NoID NoID s)))
+    (when (!= update MapOp.Put) (return unit))
+    (let i (arg s m 1))
+    (let j (arg s id 1))
+    (let same (intern s Eq i j))
+    (when (== sym MapOp.Get)
+      (let value (arg s m 2))
+      (let hit (intern s Eq id value))
+      (clause MapRule.ReadSame (neg same) (pos hit) NoID NoID s))
+    (when (== sym MapOp.Contains)
+      (clause MapRule.ContainsSame (neg same) (pos id) NoID NoID s))
+    (when (== i j) (return unit))
+    (let base (arg s m 0))
+    (let prior (intern s sym base j))
+    (when (== sym MapOp.Get)
+      (let miss (intern s Eq id prior))
+      (return (clause MapRule.ReadDiff (pos same) (pos miss) NoID NoID s)))
+    (clause MapRule.ContainsDiff (pos same) (neg id) (pos prior) NoID s)
+    (clause MapRule.ContainsDiff (pos same) (pos id) (neg prior) NoID s))
+
+  (fn extensionality ((s (mut-ref MapArena)) (id u32)) unit
+    (bounds (stack 376) (heap 0) (steps 42194))
+
+    (let a (arg s id 0))
+    (let b (arg s id 1))
+    (when (or (== a b) (not (is-map (sort-of s a)))) (return unit))
+    (let k (intern s MapOp.Diff a b))
+    (let left (intern s MapOp.Get a k))
+    (let right (intern s MapOp.Get b k))
+    (let same (intern s Eq left right))
+    (let x (intern s MapOp.Contains a k))
+    (let y (intern s MapOp.Contains b k))
+    (clause MapRule.Extensionality (pos id) (neg same) (pos x) (pos y) s)
+    (clause MapRule.Extensionality (pos id) (neg same) (neg x) (neg y) s))
+
+  (fn map-instantiate ((s (mut-ref MapArena)) (limit u32)) MapStatus
+    (bounds (stack 568) (heap 0) (steps 5205065837))
+    (spec
+      (ensures
+        (== result s.status)
+        (implies
+          (== result MapStatus.Complete)
+          (and
+            (<= s.used limit)
+            (<= s.used 16384)
+            (<= s.count 65536)
+            (<= s.edges (len s.children))
+            (<= s.size (len s.lits))))))
+
+    (let fresh (== s.status MapStatus.New))
+    (set! s.status MapStatus.Invalid)
+    (when (or (not fresh) (> limit StepLimit) (not (prepare s))) (return s.status))
+    (set! s.limit limit)
+    (set! s.status MapStatus.Ready)
+    (for cursor 0 65536
+      (invariant (<= cursor 65536))
+      (when (>= cursor s.count)
+        (set! s.status MapStatus.Complete)
+        (return s.status))
+      (let id (u32 cursor))
+      (let sym (op s id))
+      (when (== sym Eq) (extensionality s id))
+      (when (or (== sym MapOp.Get) (== sym MapOp.Contains)) (project s id sym))
+      (when (!= s.status MapStatus.Ready) (return s.status)))
+
+    (set! s.status MapStatus.Complete)
+    s.status))
