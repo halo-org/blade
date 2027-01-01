@@ -596,12 +596,15 @@
     (when (either t 6 7) (return (le24 o (select-word (== t 7) 0xbf0f48 0xbe0f48))))
     (return (le16 o (select-word (== t 8) 0x6348 0x8b48))))
 
-  (contract copy-object (params (c (mut-ref Driver)) (n u64) (private bool))
+  (contract copy-object (params (c (mut-ref Driver)) (n u64) (private bool) (site u64))
     (returns unit)
     (uses (write c))
     (bounds (stack 96) (steps 4096)))
 
-  (fn copy-object (c n private)
+  (fn copy-object (c n private site)
+    (when (and (nonzero-word (len c.costs)) (> n (at c.costs c.current copy-bytes)))
+      (set! (at c.costs c.current copy-bytes) (u32 n))
+      (set! (at c.costs c.current copy-site) (u32 site)))
     (when (and private c.inline-guards c.frame-ops)
       (when (== n 16) (return (le (mut-ref c.out) 0x07110f00100f 6)))
       (when (== n 32)
@@ -626,7 +629,7 @@
       (when (nonzero-word pos) (offset (mut-ref c.out) 0x3d8d48 pos))
       (let private
         (or (nonzero-word pos) (and (nonzero-word rhs) (== rhs (>> c.fresh 32)))))
-      (return (copy-object c n private)))
+      (return (copy-object c n private rhs)))
     (when (== n 1) (byte (mut-ref c.out) 0x88))
     (when (== n 2) (le16 (mut-ref c.out) 0x8966))
     (when (== n 4) (byte (mut-ref c.out) 0x89))
@@ -636,14 +639,14 @@
     (when (zero-word pos) (return (byte (mut-ref c.out) 7)))
     (offset (mut-ref c.out) 5 pos))
 
-  (contract stash (params (c (mut-ref Driver)) (t u64)) (returns u64)
+  (contract stash (params (c (mut-ref Driver)) (t u64) (site u64)) (returns u64)
     (uses linux (write c))
     (bounds (stack 1320) (steps 17592186044416)))
 
-  (fn stash (c t)
+  (fn stash (c t site)
     (let width (type-width c t))
     (let off (reserve c width))
-    (store c t off 0)
+    (store c t off site)
     (return off))
 
   (contract tagged-word (params (tag u64) (value u64)) (returns u64)
@@ -868,7 +871,7 @@
   (contract initialize (params (c (mut-ref Driver)) (id u64) (t u64) (init u64))
     (returns unit)
     (uses linux (write c))
-    (bounds (stack 1392) (steps 94251092191819)))
+    (bounds (stack 1400) (steps 94251092191819)))
 
   (fn initialize (c id t init)
     (let (mut r) (home c id))
@@ -903,7 +906,7 @@
             (body
               (set! pos (& c.fresh 0xffffffff)))
             (body
-              (set! pos (stash c t))
+              (set! pos (stash c t init))
               (when
                 (and c.frame-ops
                   (not c.trace)
@@ -1227,7 +1230,7 @@
 
   (contract loop-limit (params (c (mut-ref Driver)) (id u64)) (returns u64)
     (uses linux (write c))
-    (bounds (stack 1424) (steps 35184372088832)))
+    (bounds (stack 1432) (steps 35184372088832)))
 
   (fn loop-limit (c id)
     (let base c.loop-data)
@@ -1253,12 +1256,12 @@
       (let saved (at c.locals (previous-index (find-slot c stop)) pos))
       (when (> saved 0xffffffff) (return saved))
       (load-rax c stop)
-      (return (stash c 5)))
+      (return (stash c 5 stop)))
     (when (nonzero-word limit-reg)
       (mov (mut-ref c.out) limit-reg 2)
       (return (<< limit-reg 32)))
     (le24 (mut-ref c.out) 0xd08948)
-    (return (stash c 5)))
+    (return (stash c 5 stop)))
 
   (contract compare-limit (params (o (mut-ref Buffer)) (r u64) (limit u64))
     (returns unit)
@@ -3425,18 +3428,18 @@
       (result-slot c id destination))
     answer)
 
-  (contract write-answer (params (c (mut-ref Driver)) (tag u64) (answer u64))
+  (contract write-answer (params (c (mut-ref Driver)) (tag u64) (answer u64) (site u64))
     (returns unit)
     (uses linux (write c))
     (bounds (stack 1256) (steps 4398046511104)))
 
-  (fn write-answer (c tag answer)
+  (fn write-answer (c tag answer site)
     (let dest (answer-position c tag))
     (byte (mut-ref c.out) 0xff)
     (offset (mut-ref c.out) 0x35 dest)
     (byte (mut-ref c.out) 0x5f)
     (let width (type-width c answer))
-    (copy-object c width true)
+    (copy-object c width true site)
     (offset (mut-ref c.out) 0x058b48 dest))
 
   (contract invoke (params (c (mut-ref Driver)) (d u64) (id u64) (arg u64) (end u64))
@@ -4077,7 +4080,7 @@
       (let ty (+ 0x400004 (<< (- end a) 24)))
       (let table-kind (table-value c id ty))
       (let _ (unpack c id table-kind false))
-      (let position (stash c ty))
+      (let position (stash c ty id))
       (result-slot c id position)
       (return ty))
     (when (equal (word c id) "select")
@@ -5714,7 +5717,7 @@
       (let actual (expression c a))
       (let answer (merge-answer c (previous-index tag) a actual))
       (convert c answer actual a false)
-      (when (aggregate-value answer) (write-answer c tag answer))
+      (when (aggregate-value answer) (write-answer c tag answer id))
       (le (mut-ref c.out) (| 0xba (<< (u64 tag) 8)) 5)
       (when (nonzero-word c.prefix)
         (let stack-bytes (<< c.prefix 3))
@@ -5727,7 +5730,7 @@
       (when (aggregate-value t)
         (le32 (mut-ref c.out) 0x5f1075ff)
         (let width (type-width c t))
-        (copy-object c width true)
+        (copy-object c width true id)
         (le32 (mut-ref c.out) 0x10458b48))
       (when (and (nonzero-word c.tags) (nonzero-word (at c.flow c.current)))
         (le16 (mut-ref c.out) 0xd231))
@@ -5843,7 +5846,7 @@
             (let _ (expression c b)))
           (if (zero-word r)
             (body
-              (set! pos (stash c 5)))
+              (set! pos (stash c 5 b)))
             (body
               (mov (mut-ref c.out) r src)))))
       (activate c r)
@@ -5879,7 +5882,7 @@
               (set! limit (stable-counter-limit c id stop)))
             (when (zero-word limit)
               (let _ (expression c stop))
-              (set! limit (stash c 5))))))
+              (set! limit (stash c 5 stop))))))
       (local c a 5 pos)
       (set! (at c.locals (previous-index c.top) shared) 0)
       (let (mut edge) (type u64))
@@ -6317,6 +6320,10 @@
 
   (fn function (c d small)
     (set! c.current d)
+    (when (nonzero-word (len c.costs))
+      (set! (at c.costs d copy-bytes) 0)
+      (set! (at c.costs d copy-site) 0)
+      (set! (at c.costs d frame-bytes) 0))
     (when (nonzero-word (len c.profiles))
       (set! (at c.profiles d paths) 0)
       (set! (at c.profiles d spills) 0)
@@ -6426,6 +6433,7 @@
       (let saved c.saves)
       (finish-frame c saved))
     (patch (mut-ref c.out) hole c.frame (select-word small 1 4))
+    (when (nonzero-word (len c.costs)) (set! (at c.costs d frame-bytes) (u32 c.frame)))
     (when (nonzero-word (len c.profiles)) (set! (at c.profiles d frame) (u32 c.frame)))
     (when
       (and c.tuned
