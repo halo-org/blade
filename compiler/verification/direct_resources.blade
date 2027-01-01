@@ -1,7 +1,8 @@
 (module DirectResources
-  (export check-limits check-types)
+  (export check-limits check-types publish-limits late-limits step-summaries StepSummary
+    StepTerm StepPoly)
   (import DirectComptime DirectContext DirectGenerics DirectProof DirectProofPost Check
-    Diag Kernel Lex Solver Vcgen)
+    Diag Kernel Lex Parse Solver Vcgen)
 
   (const MaxCost u64 0xffffffffffffffff)
 
@@ -358,6 +359,307 @@
       (when (not (verify code goals (u32 i) c.cert n c.scratch))
         (reject c site Limit.Certificate))))
 
+  (struct StepTerm (open-record)
+    (coefficient u64)
+    (a u32)
+    (b u32))
+
+  (struct StepPoly (open-record)
+    (terms (array StepTerm 8)))
+
+  (fn term-key ((a u32) (b u32)) u64
+    (bounds (stack 24) (steps 32))
+
+    (when (== b 0) (return (u64 a)))
+    (return (| (<< (u64 a) 32) b)))
+
+  (fn factor-product ((left u64) (right u64)) u64
+    (bounds (stack 24) (steps 56))
+
+    (when (== left 0) (return right))
+    (when (== right 0) (return left))
+    (when (> (| left right) 0xffffffff) (return MaxCost))
+    (when (< left right) (return (| (<< left 32) right)))
+    (return (| (<< right 32) left)))
+
+  (fn add-term ((out (ref StepPoly)) (key u64) (coefficient u64)) bool
+    (uses (write out))
+    (bounds (stack 168) (steps 4096))
+
+    (when (== coefficient 0) (return true))
+    (when (== key MaxCost) (return false))
+    (let (mut a) (u32 key))
+    (let (mut b) (type u32 0))
+    (when (> key 0xffffffff)
+      (set! a (u32 (>> key 32)))
+      (set! b (u32 key)))
+    (for i 0 8
+      (let prior (at out.terms i))
+      (when (== prior.coefficient 0)
+        (set! (at out.terms i) (StepTerm coefficient a b))
+        (return true))
+      (let old-key (term-key prior.a prior.b))
+      (when (== key old-key)
+        (when (> coefficient (- MaxCost prior.coefficient)) (return false))
+        (set! (at out.terms i coefficient) (+ coefficient prior.coefficient))
+        (return true))
+      (when (< key old-key)
+        (when (!= (at out.terms 7 coefficient) 0) (return false))
+        (for j 0 7
+          (let pos (- 7 j))
+          (when (> pos i) (set! (at out.terms pos) (at out.terms (- pos 1)))))
+
+        (set! (at out.terms i) (StepTerm coefficient a b))
+        (return true)))
+
+    false)
+
+  (fn add-scaled ((out (ref StepPoly)) (source (ref StepPoly)) (scale u64) (key u64))
+    bool
+    (uses (write out) (read source))
+    (bounds (stack 248) (steps 65536))
+
+    (when (== scale 0) (return true))
+    (for i 0 8
+      (let term (at source.terms i))
+      (when (== term.coefficient 0) (return true))
+      (when (not (fits-cost 0 term.coefficient scale MaxCost)) (return false))
+      (let factors (factor-product key (term-key term.a term.b)))
+      (when (not (add-term out factors (* term.coefficient scale))) (return false)))
+
+    true)
+
+  (fn add-product ((out (ref StepPoly)) (left (ref StepPoly)) (right (ref StepPoly)))
+    bool
+    (uses (write out) (read left right))
+    (bounds (stack 328) (steps 1048576))
+
+    (for i 0 8
+      (let term (at left.terms i))
+      (when (== term.coefficient 0) (return true))
+      (when (not (add-scaled out right term.coefficient (term-key term.a term.b)))
+        (return false)))
+
+    true)
+
+  (fn covered ((actual (ref StepPoly)) (ceiling (ref StepPoly))) bool
+    (uses (read actual ceiling))
+    (bounds (stack 96) (steps 8192))
+
+    (for i 0 8
+      (let term (at actual.terms i))
+      (when (== term.coefficient 0) (return true))
+      (let (mut fits) false)
+      (for j 0 8
+        (let limit (at ceiling.terms j))
+        (when (and (== limit.a term.a) (== limit.b term.b))
+          (when (>= limit.coefficient term.coefficient) (set! fits true))))
+
+      (when (not fits) (return false)))
+
+    true)
+
+  (fn invalid-size ((c (ref Driver)) (d u64) (id u64)) StepTerm
+    (uses linux (read c))
+    (bounds (stack 792) (steps 2147483648))
+
+    (reject-steps c d id
+      "no loop bound below the u64 maximum was proved: expected a stable unsigned entry size"
+      "use a non-shadowed unsigned parameter, a slice length or a constant array length")
+    (return (StepTerm 0 0 0)))
+
+  (fn constant-size ((n u64)) StepTerm
+    (bounds (stack 40) (steps 12))
+
+    (return (StepTerm n 0 0)))
+
+  (fn fixed-size ((c (ref Driver)) (d u64) (id u64) (length bool)) StepTerm
+    (uses linux (read c))
+    (bounds (stack 1192) (steps 4398046511104))
+
+    (let target (find-decl c id))
+    (when
+      (and
+        (not length)
+        (!= target 0)
+        (kind-is c target Tok.Const)
+        (kind-is c (second-index target) Tok.Name)
+        (kind-is c (third-index target) Tok.Integer))
+      (let t (primitive-scalar c (second-index target) ValueType.U64))
+      (let n (number c (third-index target)))
+      (when (and (>= t ValueType.U8) (<= n (maximum (u32 t))))
+        (return (constant-size n))))
+    (return (invalid-size c d id)))
+
+  (fn size-parameter ((c (ref Driver)) (d u64) (id u64) (length bool)) StepTerm
+    (uses linux (read c))
+    (bounds (stack 1376) (steps 8796093022208))
+
+    (let (mut cursor) (third-index d))
+    (let (mut index) (type u32 1))
+    (let stop (u64 (after-second c d)))
+    (assert (<= stop 1048576))
+    (for scan cursor stop
+      (when (== cursor scan)
+        (let t (next-index cursor))
+        (when (same c cursor id)
+          (if length
+            (body
+              (when (in-pair (kind c t) Tok.Slice Tok.MutSlice)
+                (return (StepTerm 1 (+ index 1) 0)))
+              (when (kind-is c t Tok.Array)
+                (return (constant-size (number c (last-child c t))))))
+            (body
+              (when
+                (and
+                  (kind-is c t Tok.Name)
+                  (>= (primitive-scalar c t ValueType.U64) ValueType.U8))
+                (return (StepTerm 1 index 0)))))
+          (return (invalid-size c d id)))
+        (set! index (+ index 2))
+        (set! cursor (next c cursor))))
+
+    (return (fixed-size c d id length)))
+
+  (fn size-binding ((c (ref Driver)) (d u64) (key u64) (length bool)) u64
+    (uses linux (read c))
+    (bounds (stack 1088) (steps 137438953472))
+
+    (let (mut binding) (find-parameter c (second-index d) key))
+    (let start (last-child c d))
+    (let stop (u64 (next c d)))
+    (assert (<= stop 1048576))
+    (for i start stop
+      (let k (kind c i))
+      (when
+        (and
+          (or
+            (in-triple k Tok.Var Tok.Let Tok.For)
+            (in-triple k Tok.Set Tok.Ref Tok.MutRef))
+          (same c (next-index i) key))
+        (require-limit c d key Limit.Steps
+          (and
+            (== binding 0)
+            (< i key)
+            (or
+              (== k Tok.Let)
+              (and length (== k Tok.Var) (kind-is c (second-index i) Tok.Array))))
+          "size may be mutable, aliased or shadowed")
+        (set! binding i)))
+
+    binding)
+
+  (fn observed-size ((c (ref Driver)) (d u64) (id u64) (length bool)) StepTerm
+    (uses linux (read c))
+    (bounds (stack 1704) (steps 35184372088832))
+
+    (let start id)
+    (for depth 0 16
+      (let k (kind c id))
+      (when (and length (== k Tok.Bytes))
+        (let bytes (word c id))
+        (let (mut size) (type u64 0))
+        (let (mut escaped) false)
+        (let end (u64 (- (len bytes) 1)))
+        (assert (<= end 8388608))
+        (for i 1 end
+          (when (not escaped) (set! size (+ size 1)))
+          (set! escaped (and (not escaped) (== (at bytes i) 92))))
+
+        (return (constant-size size)))
+      (when (and (not length) (== k Tok.Integer))
+        (return (constant-size (number c id))))
+      (when (and (not length) (== k Tok.Len))
+        (set! length true)
+        (set! id (next-index id)))
+      (when
+        (and length
+          (kind-is c id Tok.Head)
+          (equal (word c id) "window")
+          (== (find-decl c id) 0))
+        (let count (count-list c (next-index id) (next c id)))
+        (when (not (in-pair count 1 3)) (return (invalid-size c d id)))
+        (set! length (== count 1))
+        (set! id (last-child c id)))
+      (when
+        (and
+          (not length)
+          (kind-is c id Tok.Head)
+          (equal (word c id) "u64")
+          (== (find-decl c id) 0))
+        (set! id (next-index id)))
+      (when (kind-is c id Tok.Name)
+        (let binding (size-binding c d id length))
+        (when (== binding 0) (return (fixed-size c d id length)))
+        (when (kind-is c binding Tok.Var)
+          (let count (last-child c (second-index binding)))
+          (return (constant-size (number c count))))
+        (when (not (kind-is c binding Tok.Let)) (return (size-parameter c d id length)))
+        (set! id (second-index binding))))
+
+    (return (invalid-size c d start)))
+
+  (fn declared-size ((c (ref Driver)) (d u64) (id u64)) StepTerm
+    (uses linux (read c))
+    (bounds (stack 1496) (steps 17592186044416))
+
+    (when (kind-is c id Tok.Integer) (return (constant-size (number c id))))
+    (when (kind-is c id Tok.Len) (return (size-parameter c d (next-index id) true)))
+    (when (kind-is c id Tok.Name) (return (size-parameter c d id false)))
+    (return (invalid-size c d id)))
+
+  (fn read-ceiling ((c (ref Driver)) (d u64) (root u64) (result (ref StepPoly))) bool
+    (uses linux (write c result))
+    (bounds (stack 3144) (steps 18014398509481984))
+
+    (let (mut parent) (type (array u32 256)))
+    (let (mut depth) (type u64 0))
+    (let (mut node) root)
+    (let (mut empty) (type StepPoly))
+    (for visit 0 2097152
+      (let (mut value) (type StepPoly))
+      (let (mut ready) false)
+      (when (and (!= depth 0) (== node (next c (at parent (- depth 1)))))
+        (set! depth (- depth 1))
+        (set! value (at (view-as StepPoly c.scratch) depth))
+        (set! ready true))
+      (when (not ready)
+        (let k (kind c node))
+        (if (in-pair k Tok.Add Tok.Mul)
+          (body
+            (when (== depth 256) (return false))
+            (set! (at parent depth) node)
+            (set! (at (view-as StepPoly c.scratch) depth) empty)
+            (when (== k Tok.Mul)
+              (when (not (add-term (ref (at (view-as StepPoly c.scratch) depth)) 0 1))
+                (return false)))
+            (set! depth (+ depth 1))
+            (set! node (next-index node)))
+          (body
+            (let term (declared-size c d node))
+            (when (not (add-term (ref value) (u64 term.a) term.coefficient))
+              (return false))
+            (set! node (next c node))
+            (set! ready true))))
+      (when ready
+        (when (== depth 0)
+          (for i 0 8
+            (set! (at result.terms i) (at value.terms i)))
+
+          (return (== node (next c root))))
+        (let top (- depth 1))
+        (let accumulated (ref (at (view-as StepPoly c.scratch) top)))
+        (if (kind-is c (at parent top) Tok.Add)
+          (body
+            (when (not (add-scaled accumulated (ref value) 1 0)) (return false)))
+          (body
+            (let (mut product) (type StepPoly))
+            (when (not (add-product (ref product) accumulated (ref value)))
+              (return false))
+            (set! (at (view-as StepPoly c.scratch) top) product)))))
+
+    false)
+
   (struct Account
     (fn-id u64)
     (allocated u64)
@@ -367,7 +669,11 @@
     (depth u64)
     (loop u64)
     (unguarded u64)
-    (waiting u64))
+    (waiting u64)
+    (factor u64)
+    (trip u64)
+    (forks u64)
+    (step-terms StepPoly))
 
   (fn commit-charge ((acc (ref Account)) (total u64) (work u64)) unit
     (uses (write acc))
@@ -379,11 +685,96 @@
     (set! acc.ticks work)
     (return unit))
 
+  (struct Alternative
+    (first u64)
+    (other u64)
+    (finish u64)
+    (allocated u64)
+    (ticks u64)
+    (terms StepPoly))
+
+  (fn max-steps ((out (ref StepPoly)) (left (ref StepPoly))) bool
+    (uses (write out) (read left))
+    (bounds (stack 280) (steps 131072))
+
+    (for i 0 8
+      (let term (at left.terms i))
+      (when (== term.coefficient 0) (return true))
+      (let (mut n) (type u64 0))
+      (for j 0 8
+        (let alt (at out.terms j))
+        (when (and (== alt.a term.a) (== alt.b term.b)) (set! n alt.coefficient)))
+
+      (when
+        (and
+          (> term.coefficient n)
+          (not (add-term out (term-key term.a term.b) (- term.coefficient n))))
+        (return false)))
+
+    true)
+
+  (fn begin-choice ((c (ref Driver)) (acc (ref Account)) (i u64)) unit
+    (uses linux (write c acc))
+    (bounds (stack 864) (steps 4398046511104))
+
+    (let first (next c (next-index i)))
+    (let other (next c first))
+    (let finish (next c i))
+    (when (or (>= acc.forks 256) (>= other finish) (!= (next c other) finish))
+      (capacity c acc.fn-id i))
+    (let level (ref (at (view-as Alternative c.calls) acc.forks)))
+    (set! level.first first)
+    (set! level.other other)
+    (set! level.finish finish)
+    (set! acc.forks (+ acc.forks 1)))
+
+  (fn join-choices ((c (ref Driver)) (acc (ref Account)) (i u64)) unit
+    (uses linux (write c acc))
+    (bounds (stack 1000) (steps 4398046511104))
+
+    (for k 0 256
+      (when (== acc.forks 0) (return unit))
+      (let level (ref (at (view-as Alternative c.calls) (- acc.forks 1))))
+      (when (== i level.first)
+        (set! level.terms acc.step-terms)
+        (set! level.allocated acc.allocated)
+        (set! level.ticks acc.ticks)
+        (return unit))
+      (when (== i level.other)
+        (let terms acc.step-terms)
+        (let allocated acc.allocated)
+        (let ticks acc.ticks)
+        (set! acc.step-terms level.terms)
+        (commit-charge acc level.allocated level.ticks)
+        (set! level.terms terms)
+        (set! level.allocated allocated)
+        (set! level.ticks ticks)
+        (return unit))
+      (when (< i level.finish) (return unit))
+      (when
+        (or
+          (!= i level.finish)
+          (not (max-steps (ref acc.step-terms) (ref level.terms))))
+        (capacity c acc.fn-id level.first))
+      (when (> level.ticks acc.ticks) (set! acc.ticks level.ticks))
+      (when (> level.allocated acc.allocated) (set! acc.allocated level.allocated))
+      (set! acc.forks (- acc.forks 1)))
+
+    (assert (== acc.forks 0)))
+
   (fn charge-cost
     ((c (ref Driver)) (acc (ref Account)) (bytes u64) (ticks u64) (repeat u64)) unit
     (uses linux (read c) (write acc))
-    (bounds (stack 904) (steps 4294967296))
+    (bounds (stack 976) (steps 4294967296))
 
+    (when (and (!= acc.factor 0) (!= repeat 0))
+      (when (!= bytes 0) (reject c acc.fn-id Limit.Heap))
+      (when
+        (or
+          (not (fits-cost 0 ticks repeat MaxCost))
+          (not (add-term (ref acc.step-terms) acc.factor (* ticks repeat))))
+        (capacity c acc.fn-id acc.loop))
+      (return unit))
     (when (not (fits-cost acc.allocated bytes repeat acc.space))
       (reject-budget c acc bytes repeat Limit.Heap))
     (when (not (fits-cost acc.ticks ticks repeat acc.work))
@@ -435,9 +826,11 @@
 
   (fn protect-rank ((c (ref Driver)) (scope u64) (key u64) (anchor u64)) u64
     (uses linux (read c))
-    (bounds (stack 1192) (steps 281474976710656))
+    (bounds (stack 1232) (steps 281474976710656))
 
     (require-rank c key (kind-is c key Tok.Name))
+    (let d scope)
+    (let (mut entry) (type u64 0))
     (let (mut bound) 0)
     (let (mut found) (kind-is c anchor Tok.Body))
     (if found
@@ -456,12 +849,24 @@
         (and
           (or
             (in-triple k Tok.Ref Tok.Let Tok.For)
-            (== k Tok.Var)
+            (in-pair k Tok.Var Tok.MutRef)
             (and (== k Tok.Set) (!= i anchor)))
           (same c key (next-index i)))
-        (require-rank c key (and (not found) (== k Tok.Var)))
+        (require-rank c key
+          (and
+            (not found)
+            (or
+              (== k Tok.Var)
+              (and
+                (== k Tok.Let)
+                (== (at c.nodes i flat) MutableBinding)
+                (in-pair (kind c (second-index i)) Tok.Name Tok.Head)))))
         (set! found true)
-        (set! bound (scalar-max c (second-index i)))
+        (if (and (== k Tok.Let) (kind-is c (second-index i) Tok.Name))
+          (body
+            (set! entry (second-index i)))
+          (body
+            (set! bound (scalar-max c (second-index i)))))
         (when
           (and (< (third-index i) (next c i)) (kind-is c (third-index i) Tok.Integer))
           (let init (number c (third-index i)))
@@ -469,6 +874,11 @@
           (when (not (kind-is c (previous-index key) Tok.Lt)) (set! bound init)))))
 
     (require-rank c key found)
+    (when (!= entry 0)
+      (let formal (find-parameter c (second-index d) entry))
+      (require-rank c key
+        (and (!= formal 0) (== (size-binding c d entry false) formal)))
+      (return (scalar-max c (next-index formal))))
     (return bound))
 
   (fn descent ((c (ref Driver)) (expr u64) (key u64) (op u64)) u64
@@ -483,9 +893,22 @@
 
   (fn rising ((c (ref Driver)) (rank u64) (key u64) (limit u64)) unit
     (uses linux (read c))
-    (bounds (stack 1152) (steps 4398046511104))
+    (bounds (stack 1160) (steps 4398046511104))
 
     (let upper (next-index rank))
+    (when (kind-is c limit Tok.Len)
+      (let lower (next c upper))
+      (require-rank c key
+        (and
+          (kind-is c rank Tok.Sub)
+          (kind-is c upper Tok.Len)
+          (kind-is c (next-index upper) Tok.Name)
+          (kind-is c (next-index limit) Tok.Name)
+          (same c (next-index upper) (next-index limit))
+          (== (next c lower) (next c rank))
+          (kind-is c lower Tok.Name)
+          (same c lower key)))
+      (return unit))
     (require-rank c key
       (and
         (kind-is c rank Tok.Sub)
@@ -523,7 +946,7 @@
 
   (fn limit-decl ((c (ref Driver)) (d u64) (key u64) (status u64)) u64
     (uses linux (read c))
-    (bounds (stack 1112) (steps 281474976710656))
+    (bounds (stack 1120) (steps 281474976710656))
 
     (let (mut decl) (limit-parameter c d key))
     (require-limit c d key status
@@ -536,7 +959,9 @@
       (let k (kind c i))
       (when
         (and
-          (or (in-triple k Tok.Ref Tok.Set Tok.For) (in-pair k Tok.Var Tok.Let))
+          (or
+            (in-triple k Tok.Ref Tok.Set Tok.For)
+            (in-triple k Tok.Var Tok.Let Tok.MutRef))
           (same c (next-index i) key))
         (require-limit c d key status
           (== k Tok.Let) "loop bound is mutable, aliased or shadowed")
@@ -550,18 +975,29 @@
           "loop bound requires a unique let binding initialized with len or u64")
         (set! decl i)))
 
+    (when (and (== decl 0) (== status Limit.Steps))
+      (let target (find-decl c key))
+      (when
+        (and
+          (!= target 0)
+          (kind-is c target Tok.Const)
+          (kind-is c (second-index target) Tok.Name)
+          (>= (primitive-scalar c (second-index target) ValueType.U64) ValueType.U8)
+          (kind-is c (third-index target) Tok.Integer))
+        (return (third-index target))))
     (require-limit c d key status
       (nonzero-word decl) "loop bound has no eligible local binding")
     (return decl))
 
   (fn ceiling ((c (ref Driver)) (d u64) (key u64) (status u64)) u64
     (uses linux (read c))
-    (bounds (stack 1272) (steps 562949953421312))
+    (bounds (stack 1280) (steps 562949953421312))
 
     (when (kind-is c key Tok.Integer) (return (number c key)))
     (require-limit c d key status
       (kind-is c key Tok.Name) "loop upper bound must be an integer literal or a name")
     (let decl (limit-decl c d key status))
+    (when (kind-is c decl Tok.Integer) (return (number c decl)))
     (let start (u64 (last-child c d)))
     (let (mut visible) (kind-is c decl Tok.Head))
     (let (mut limit) MaxCost)
@@ -601,9 +1037,169 @@
     (require-limit c d key status visible "loop bound is not visible here")
     (return limit))
 
+  (fn upper-trips ((c (ref Driver)) (acc (ref Account)) (id u64)) u64
+    (uses linux (read c) (write acc))
+    (bounds (stack 1832) (steps 703687441776640))
+
+    (let (mut symbolic) (kind-is c id Tok.Len))
+    (when (kind-is c id Tok.Name)
+      (let formal (find-parameter c (second-index acc.fn-id) id))
+      (when (!= formal 0)
+        (let shape (next-index formal))
+        (when (>= (primitive-scalar c shape ValueType.U32) ValueType.U8)
+          (set! symbolic true))))
+    (when (not symbolic)
+      (let bound (ceiling c acc.fn-id id Limit.Steps))
+      (when (or (!= bound MaxCost) (kind-is c id Tok.Integer)) (return bound))
+      (let budget (slot c acc.fn-id Tok.Bounds))
+      (when (and (!= budget 0) (kind-is c (step-node c budget) Tok.Integer))
+        (return bound)))
+    (let term (observed-size c acc.fn-id id false))
+    (set! acc.trip term.a)
+    (return term.coefficient))
+
+  (fn descent-start ((c (ref Driver)) (acc (ref Account)) (key u64)) u64
+    (uses linux (read c) (write acc))
+    (bounds (stack 1832) (steps 70368744177664))
+
+    (let start (last-child c acc.fn-id))
+    (let stop (u64 (next c acc.fn-id)))
+    (let (mut source) key)
+    (assert (<= stop 1048576))
+    (for i start stop
+      (when (and (in-pair (kind c i) Tok.Var Tok.Let) (same c key (next-index i)))
+        (set! source (third-index i))
+        (when (and (kind-is c i Tok.Let) (kind-is c (second-index i) Tok.Name))
+          (set! source (second-index i)))
+        (when (>= source (next c i)) (return 0))))
+
+    (let term (observed-size c acc.fn-id source false))
+    (set! acc.trip term.a)
+    (return term.coefficient))
+
+  (fn interval-step ((c (ref Driver)) (arm u64) (lo u64) (hi u64) (mid u64)) u64
+    (uses (read c))
+    (bounds (stack 1160) (steps 4398046511104))
+
+    (let update (next-index arm))
+    (when
+      (or
+        (not (kind-is c arm Tok.Body))
+        (>= update (next c arm))
+        (not (kind-is c update Tok.Set))
+        (!= (next c update) (next c arm)))
+      (return 0))
+    (let target (next-index update))
+    (let value (second-index update))
+    (when (not (kind-is c target Tok.Name)) (return 0))
+    (when (and (same c target hi) (kind-is c value Tok.Name) (same c value mid))
+      (return update))
+    (when
+      (and
+        (same c target lo)
+        (kind-is c value Tok.Add)
+        (== (next c value) (third-index value))
+        (kind-is c (next-index value) Tok.Name)
+        (same c (next-index value) mid)
+        (kind-is c (second-index value) Tok.Integer)
+        (== (number c (second-index value)) 1))
+      (return update))
+    0)
+
+  (fn bisects
+    ((c (ref Driver)) (acc (ref Account)) (lo u64) (hi u64) (rank u64) (body-id u64))
+    bool
+    (uses linux (read c acc))
+    (bounds (stack 1432) (steps 703687441776640))
+
+    (let binding (next-index body-id))
+    (when
+      (or
+        (not (kind-is c binding Tok.Let))
+        (not (kind-is c hi Tok.Name))
+        (same c lo hi)
+        (!= (next c binding) (+ binding 9)))
+      (return false))
+    (let mid (next-index binding))
+    (let sum (second-index binding))
+    (let half (+ binding 4))
+    (let gap (+ binding 5))
+    (let unit-step (+ binding 8))
+    (let branch (next c binding))
+    (when
+      (or
+        (>= branch (next c body-id))
+        (not (kind-is c branch Tok.If))
+        (!= (next c branch) (next c body-id))
+        (same c mid lo)
+        (same c mid hi))
+      (return false))
+    (when
+      (not
+        (and
+          (kind-is c sum Tok.Add)
+          (kind-is c (next-index sum) Tok.Name)
+          (same c lo (next-index sum))
+          (kind-is c gap Tok.Sub)
+          (kind-is c (next-index gap) Tok.Name)
+          (same c hi (next-index gap))
+          (kind-is c (second-index gap) Tok.Name)
+          (same c lo (second-index gap))
+          (== (next c gap) unit-step)
+          (kind-is c unit-step Tok.Integer)
+          (or
+            (and (kind-is c half Tok.Shr) (== (number c unit-step) 1))
+            (and (kind-is c half Tok.Div) (== (number c unit-step) 2)))))
+      (return false))
+    (let yes (next c (next-index branch)))
+    (let no (next c yes))
+    (when (or (>= no (next c branch)) (!= (next c no) (next c branch))) (return false))
+    (let left (interval-step c yes lo hi mid))
+    (let right (interval-step c no lo hi mid))
+    (when (or (== left 0) (== right 0) (same c (next-index left) (next-index right)))
+      (return false))
+    (rising c rank lo hi)
+    (let (mut low-update) left)
+    (let (mut high-update) right)
+    (when (same c (next-index left) hi)
+      (set! low-update right)
+      (set! high-update left))
+    (let _ (protect-rank c acc.fn-id lo low-update))
+    (let _ (protect-rank c acc.fn-id hi high-update))
+    (let start (last-child c acc.fn-id))
+    (let stop (u64 (next c acc.fn-id)))
+    (let (mut endpoints) (type u64 0))
+    (assert (<= stop 1048576))
+    (for i start stop
+      (let k (kind c i))
+      (when
+        (and
+          (== k Tok.Var)
+          (< i lo)
+          (or (same c lo (next-index i)) (same c hi (next-index i)))
+          (== (primitive-scalar c (second-index i) ValueType.U64) ValueType.U64))
+        (set! endpoints (+ endpoints 1)))
+      (when
+        (and
+          (> i binding)
+          (< i (next c body-id))
+          (or
+            (in-triple k Tok.Var Tok.Set Tok.Let)
+            (in-triple k Tok.Ref Tok.MutRef Tok.For))
+          (same c mid (next-index i)))
+        (return false)))
+
+    (== endpoints 2))
+
+  (fn rank-width ((variable u64) (value u64)) u64
+    (bounds (stack 16) (steps 32))
+
+    (when (!= variable 0) (return MaxCost))
+    value)
+
   (fn iterations ((c (ref Driver)) (acc (ref Account)) (id u64) (loop-body u64)) u64
     (uses linux (write c acc))
-    (bounds (stack 1568) (steps 1125899906842624))
+    (bounds (stack 2016) (steps 1125899906842624))
 
     (let a (next-index id))
     (let counted (kind-is c id Tok.For))
@@ -621,9 +1217,10 @@
             "bind the start expression before the loop and use its name in '(for i start ...)'"))
         (set! low (number c first)))
       (let stop (next c first))
-      (let high (ceiling c acc.fn-id stop Limit.Steps))
+      (let high (upper-trips c acc stop))
       (let _ (protect-rank c acc.fn-id a loop-body))
       (when (!= clause loop-body) (rising c rank a stop))
+      (when (!= acc.trip 0) (set! low 0))
       (when (> low high) (return 0))
       (let trips (- high low))
       (when
@@ -632,27 +1229,60 @@
           (kind-is c stop Tok.Name)
           (not (fits-cost 0 trips (- loop-body id) high)))
         (set! acc.unguarded stop))
-      (prove-rank c id trips 1)
+      (prove-rank c id (rank-width acc.trip trips) 1)
       (return trips))
-    (require-rank c id
-      (and (kind-is c clause Tok.Decreases) (== (next c a) (third-index a))))
     (let key (next-index a))
     (let rhs (second-index a))
+    (require-rank c id
+      (and
+        (kind-is c clause Tok.Decreases)
+        (kind-is c key Tok.Name)
+        (or
+          (== (next c a) (third-index a))
+          (and
+            (kind-is c rhs Tok.Len)
+            (== (next c rhs) (next c a))
+            (== (next c rhs) (second-index rhs))))))
     (require-rank c key (or (kind-is c rhs Tok.Integer) (kind-is c a Tok.Lt)))
     (require-rank c id (!= (next-index loop-body) (next c loop-body)))
     (let last (last-child c loop-body))
+    (when
+      (and
+        (kind-is c a Tok.Lt)
+        (kind-is c last Tok.If)
+        (bisects c acc key rhs rank loop-body))
+      (prove-rank c rank 64 1)
+      (return 64))
     (require-rank c id (and (kind-is c last Tok.Set) (same c key (next-index last))))
-    (let bound (protect-rank c acc.fn-id key last))
-    (let limit (ceiling c acc.fn-id rhs Limit.Steps))
+    (let (mut bound) (protect-rank c acc.fn-id key last))
+    (let limit (upper-trips c acc rhs))
     (when (kind-is c a Tok.Lt)
       (rising c rank key rhs)
       (when (and (== limit MaxCost) (kind-is c rhs Tok.Name)) (set! acc.unguarded rhs))
-      (require-rank c key (not (exceeds limit bound)))
-      (prove-rank c rank limit (descent c (second-index last) key Tok.Add))
+      (require-rank c key
+        (and (or (== acc.trip 0) (== bound MaxCost)) (not (exceeds limit bound))))
+      (let value (second-index last))
+      (when
+        (and
+          (kind-is c rhs Tok.Integer)
+          (kind-is c value Tok.Integer)
+          (== (number c value) limit))
+        (prove-rank c rank 1 1)
+        (return 1))
+      (prove-rank c rank (rank-width acc.trip limit) (descent c value key Tok.Add))
       (return limit))
     (require-rank c id (and (in-pair (kind c a) Tok.Gt Tok.Ne) (zero-word limit)))
     (require-rank c rank (and (kind-is c rank Tok.Name) (same c key rank)))
-    (prove-rank c rank bound (descent c (second-index last) key Tok.Sub))
+    (let update (second-index last))
+    (let op (kind c update))
+    (when (in-pair op Tok.Shr Tok.Div)
+      (let divisor (descent c update key op))
+      (require-rank c update
+        (or (and (== op Tok.Shr) (== divisor 1)) (and (== op Tok.Div) (== divisor 2))))
+      (prove-rank c rank 64 1)
+      (return 64))
+    (when (== bound MaxCost) (set! bound (descent-start c acc key)))
+    (prove-rank c rank (rank-width acc.trip bound) (descent c update key Tok.Sub))
     (return bound))
 
   (fn guarded ((c (ref Driver)) (fn-id u64) (site u64) (key u64)) bool
@@ -682,7 +1312,7 @@
     (bounds (stack 1480) (steps 1125899906842624))
 
     (let proof (slot c acc.fn-id Tok.Proof))
-    (when (or (zero-word proof) (!= repeat 1) (!= acc.depth 1))
+    (when (or (zero-word proof) (!= repeat 1) (!= acc.depth 1) (!= acc.factor 0))
       (reject c id Limit.Cycle))
     (let key (second-index proof))
     (require-rank c id
@@ -770,7 +1400,7 @@
   (fn account-syscall
     ((c (ref Driver)) (acc (ref Account)) (id u64) (end u64) (repeat u64)) unit
     (uses linux (read c) (write acc))
-    (bounds (stack 1384) (steps 1125899906842624))
+    (bounds (stack 1392) (steps 1125899906842624))
 
     (let code (next-index id))
     (when (or (>= code end) (not (kind-is c code Tok.Integer)))
@@ -786,7 +1416,7 @@
 
   (fn charge-tags ((c (ref Driver)) (acc (ref Account)) (target u64) (repeat u64)) unit
     (uses linux (write c acc))
-    (bounds (stack 984) (steps 1099511627776))
+    (bounds (stack 1056) (steps 1099511627776))
 
     (charge-cost c acc 0 3 repeat)
     (let tags (u64 c.tags))
@@ -823,9 +1453,79 @@
 
     (set! (at (view-as u32 c.relocs) index) (u32 value)))
 
+  (fn capacity ((c (ref Driver)) (d u64) (id u64)) unit
+    (uses linux (read c))
+    (bounds (stack 776) (steps 2147483648))
+
+    (return
+      (reject-steps c d id "step polynomial exceeds its checked representation"
+        "use at most eight nonzero terms of degree at most two with u64 coefficients")))
+
+  (fn argument-size ((c (ref Driver)) (d u64) (site u64) (variable u32)) StepTerm
+    (uses linux (read c))
+    (bounds (stack 1888) (steps 70368744177664))
+
+    (when (== variable 0) (return (constant-size 1)))
+    (let position (>> (- variable 1) 1))
+    (let (mut argument) (next-index site))
+    (let end (next c site))
+    (let count (u64 position))
+    (when (>= count 1048576) (return (invalid-size c d site)))
+    (assert (<= count 1048576))
+    (for i 0 count
+      (when (>= argument end) (return (invalid-size c d site)))
+      (set! argument (next c argument)))
+
+    (when (>= argument end) (return (invalid-size c d site)))
+    (return (observed-size c d argument (== (& variable 1) 0))))
+
+  (fn substitute-steps
+    ((c (ref Driver)) (acc (ref Account)) (site u64) (target u64) (repeat u64)) unit
+    (uses linux (read c) (write acc))
+    (bounds (stack 2096) (steps 1407374883553280))
+
+    (let poly (ref (at (view-as StepPoly (window c.values (next-index target) 4)) 0)))
+    (for i 0 8
+      (let term (at poly.terms i))
+      (when (== term.coefficient 0) (return unit))
+      (let left (argument-size c acc.fn-id site term.a))
+      (let right (argument-size c acc.fn-id site term.b))
+      (when (and (!= left.coefficient 0) (!= right.coefficient 0) (!= repeat 0))
+        (when (not (fits-cost 0 left.coefficient right.coefficient MaxCost))
+          (capacity c acc.fn-id site))
+        (let scale (* left.coefficient right.coefficient))
+        (when (not (fits-cost 0 scale term.coefficient MaxCost))
+          (capacity c acc.fn-id site))
+        (let prior acc.factor)
+        (set! acc.factor
+          (factor-product prior (factor-product (u64 left.a) (u64 right.a))))
+        (charge-cost c acc 0 (* scale term.coefficient) repeat)
+        (set! acc.factor prior))))
+
+  (fn finish-steps ((c (ref Driver)) (acc (ref Account)) (budget u64) (declared bool))
+    unit
+    (uses linux (write c acc))
+    (bounds (stack 3400) (steps 36028797018963968))
+
+    (let d acc.fn-id)
+    (when (and (not declared) (== (at acc.step-terms.terms 0 coefficient) 0))
+      (return unit))
+    (when (not (add-term (ref acc.step-terms) 0 acc.ticks)) (capacity c d d))
+    (let (mut effective) acc.step-terms)
+    (when declared
+      (let expr (step-node c budget))
+      (when (not (read-ceiling c d expr (ref effective))) (capacity c d expr))
+      (when (not (covered (ref acc.step-terms) (ref effective)))
+        (reject-steps c d expr "declared steps polynomial does not cover derived work"
+          "check every coefficient including the constant term and all loop costs")))
+    (set! (at (view-as StepPoly (window c.values (next-index d) 4)) 0) effective)
+    (when (!= (len c.charges) 0)
+      (set! (at (view-as StepPoly (window c.charges d 4)) 0) acc.step-terms))
+    (set! (at c.values d root) 1))
+
   (fn wipe-window ((c (ref Driver)) (d u64) (arg u64)) u64
     (uses linux (read c))
-    (bounds (stack 1352) (steps 600000000000000))
+    (bounds (stack 1360) (steps 600000000000000))
 
     (when
       (and
@@ -838,7 +1538,7 @@
 
   (fn wipe-extent ((c (ref Driver)) (d u64) (arg u64)) u64
     (uses linux (read c))
-    (bounds (stack 1480) (steps 1200000000000000))
+    (bounds (stack 1488) (steps 1200000000000000))
 
     (when (not (kind-is c arg Tok.Name)) (return (wipe-window c d arg)))
     (let param (find-parameter c (second-index d) arg))
@@ -888,15 +1588,18 @@
     bound)
 
   (fn dynamic-wipe ((c (ref Driver)) (acc (ref Account)) (id u64) (repeat u64)) unit
-    (uses linux (read c acc))
-    (bounds (stack 1040) (steps 140737488355328))
+    (uses linux (read c) (write acc))
+    (bounds (stack 1800) (steps 140737488355328))
 
-    (require-limit c acc.fn-id id Limit.Steps false
-      "byte wipe needs a bounded public length"))
+    (let length (observed-size c acc.fn-id (next-index id) true))
+    (let prior acc.factor)
+    (set! acc.factor (factor-product prior (u64 length.a)))
+    (charge-cost c acc 0 length.coefficient repeat)
+    (set! acc.factor prior))
 
   (fn charge-wipe ((c (ref Driver)) (acc (ref Account)) (id u64) (repeat u64)) unit
     (uses linux (read c) (write acc))
-    (bounds (stack 1528) (steps 1500000000000000))
+    (bounds (stack 1856) (steps 1500000000000000))
 
     (when (>= (next-index id) (next c id)) (return unit))
     (let extent (wipe-extent c acc.fn-id (next-index id)))
@@ -905,7 +1608,7 @@
 
   (fn account-call ((c (ref Driver)) (acc (ref Account)) (id u64) (repeat u64)) unit
     (uses linux (write c acc))
-    (bounds (stack 1672) (steps 2251799813685248))
+    (bounds (stack 2248) (steps 2251799813685248))
 
     (when (kind-is c id Tok.Call) (charge-cost c acc 0 1 repeat))
     (let s (word c id))
@@ -929,8 +1632,11 @@
       (set-dependency c (+ acc.fn-id acc.waiting) target)
       (return unit))
     (let charge (ref (at c.values target)))
+    (when (!= charge.root 0)
+      (charge-cost c acc charge.lo 0 repeat)
+      (return (substitute-steps c acc id target repeat)))
     (charge-cost c acc charge.lo charge.hi repeat)
-    (when (!= (len c.charges) 0)
+    (when (and (!= (len c.charges) 0) (== acc.factor 0) (== acc.forks 0))
       (set! (at c.charges id) (call-charge target repeat charge.lo charge.hi))))
 
   (fn initial-cost
@@ -1011,6 +1717,7 @@
     (for depth 0 256
       (invariant (<= depth 256))
       (when (or (zero-word acc.loop) (< i (next c acc.loop))) (return repeat))
+      (set! acc.factor (at c.values acc.loop root))
       (set! repeat (resource-state c (next-index acc.loop)))
       (set! acc.loop (resource-state c acc.loop)))
 
@@ -1027,9 +1734,11 @@
   (fn push-loop
     ((c (ref Driver)) (acc (ref Account)) (i u64) (repeat u64) (loop-body u64)) u64
     (uses linux (write c acc))
-    (bounds (stack 1640) (steps 4503599627370496))
+    (bounds (stack 2088) (steps 4503599627370496))
 
+    (set! acc.trip 0)
     (let n (iterations c acc i loop-body))
+    (set! (at c.values i root) acc.factor)
     (set! (at c.pc i) acc.loop)
     (set! (at c.pc (next-index i)) repeat)
     (set! acc.loop i)
@@ -1037,13 +1746,17 @@
     (when (not (fits-cost 0 repeat n MaxCost))
       (reject-budget c acc n repeat Limit.Steps))
     (set! repeat (* repeat n))
-    (when (!= (len c.loops) 0) (set! (at c.loops i) (loop-charge n repeat)))
+    (set! acc.factor (factor-product acc.factor acc.trip))
+    (when (!= (len c.loops) 0)
+      (set! (at c.loops i) (loop-charge n repeat))
+      (set! (at c.charges i heap-charge) acc.trip)
+      (set! (at c.charges i steps-charge) acc.factor))
     (charge-cost c acc 0 (- loop-body i) repeat)
     (set! acc.unguarded 0)
     repeat)
 
-  (fn fresh-account ((d u64) (limit u64)) Account
-    (bounds (stack 96) (steps 12))
+  (fn fresh-account ((d u64) (limit u64) (empty StepPoly)) Account
+    (bounds (stack 248) (steps 16))
     (spec
       (ensures
         (== result.fn-id d)
@@ -1056,7 +1769,7 @@
         (== result.unguarded 0)
         (== result.waiting 0)))
 
-    (return (Account d 0 0 limit limit 1 0 0 0)))
+    (return (Account d 0 0 limit limit 1 0 0 0 0 0 0 empty)))
 
   (fn budget-span ((space u64) (work u64)) ProofSpan
     (bounds (stack 56) (steps 7))
@@ -1088,14 +1801,21 @@
 
   (fn account-fn ((c (ref Driver)) (d u64)) bool
     (uses linux (write c))
-    (bounds (stack 1968) (steps 72057594037927936))
+    (bounds (stack 4144) (steps 72057594037927936))
 
     (let budget (slot c d Tok.Bounds))
-    (let (mut acc) (fresh-account d MaxCost))
+    (let (mut empty-terms) (type StepPoly))
+    (let (mut acc) (fresh-account d MaxCost empty-terms))
     (let inferred
       (or (zero-word budget) (nonzero-word (& (at c.nodes d flat) 0x40000000))))
+    (let declared
+      (and (not inferred) (not (kind-is c (step-node c budget) Tok.Integer))))
+    (when (and inferred (== (& (at c.nodes d flat) ContractRole) ExportContract))
+      (set! acc.space 0))
     (when (not inferred)
-      (use-limits (ref acc) (budget-heap c budget) (number c (- (next c budget) 1))))
+      (set! acc.space (budget-heap c budget))
+      (when (not declared) (set! acc.work (number c (step-node c budget)))))
+    (let alternatives (or declared (!= (& (at c.nodes d flat) ContractRole) 0)))
     (let (mut repeat) 1)
     (let (mut i) (last-child c d))
     (let stop (u64 (next c d)))
@@ -1105,7 +1825,9 @@
       (assert (<= visit i))
       (when (== visit i)
         (set! repeat (pop-loops c (ref acc) i repeat))
+        (when (!= acc.forks 0) (join-choices c (ref acc) i))
         (let k (kind c i))
+        (when (and alternatives (== k Tok.If)) (begin-choice c (ref acc) i))
         (charge-cost c (ref acc) 0 1 repeat)
         (when (extra-step c d k) (charge-cost c (ref acc) 0 1 repeat))
         (if (in-pair k Tok.While Tok.For)
@@ -1117,11 +1839,23 @@
             (when (in-pair k Tok.Head Tok.Call) (account-call c (ref acc) i repeat))
             (set! i (next-index i))))))
 
+    (when (!= acc.forks 0) (join-choices c (ref acc) stop))
     (set! acc.loop 0)
+    (set! acc.factor 0)
+    (when (and (> acc.depth 1) (!= (at acc.step-terms.terms 0 coefficient) 0))
+      (reject c d Limit.Cycle))
     (charge-cost c (ref acc) acc.allocated acc.ticks (- acc.depth 1))
     (when (zero-word acc.waiting)
       (when inferred (use-limits (ref acc) acc.allocated acc.ticks))
       (set! (at c.values d) (budget-span acc.space acc.work))
+      (when
+        (and
+          (not inferred)
+          (not declared)
+          (!= (at acc.step-terms.terms 0 coefficient) 0))
+        (reject-steps c d budget "a constant steps ceiling cannot cover symbolic work"
+          "add an entry size to the steps expression"))
+      (finish-steps c (ref acc) budget declared)
       (when (nonzero-word (len c.costs)) (record-cost c (ref acc) budget)))
     (set-dependency c d acc.waiting)
     (return (zero-word acc.waiting)))
@@ -1139,9 +1873,81 @@
 
     (return false))
 
+  (struct StepSummary (open-record)
+    (stack-size u64)
+    (heap-size u64)
+    (polynomial StepPoly)
+    (symbolic u64))
+
+  (fn step-summaries ((data (mut-slice u8))) (mut-slice StepSummary)
+    (uses (write data))
+    (bounds (stack 72) (steps 96))
+    (spec
+      (requires (>= (len data) 3768320))
+      (ensures
+        (== result (view-as StepSummary (window data 3145728 622592)))
+        (== (len result) 4096)))
+
+    (return (view-as StepSummary (window data 3145728 622592))))
+
+  (fn late-limits ((c (ref Driver))) bool
+    (uses (read c))
+    (bounds (stack 216) (steps 274877906944))
+    (spec
+      (ensures (implies result (and c.caching c.inferred))))
+
+    (when (not (and c.caching c.inferred)) (return false))
+    (let summaries (step-summaries c.relocs))
+    (let count (u64 c.globals))
+    (assert (<= count 4096))
+    (for j 0 count
+      (let d (at c.decl j))
+      (when (kind-is c d Tok.Fn)
+        (let budget (slot c d Tok.Bounds))
+        (when
+          (or
+            (!= (at summaries j symbolic) 0)
+            (and
+              (derived-budget c budget)
+              (or
+                (!= budget 0)
+                (== (& (at c.nodes d flat) ContractRole) ExportContract))))
+          (return true))))
+
+    false)
+
+  (fn publish-limits ((c (ref Driver)) (count u64)) unit
+    (uses (write c))
+    (bounds (stack 1416) (steps 18014398509481984))
+    (spec
+      (requires (<= count 4096) (<= count (len c.decl)) (>= (len c.relocs) 3768320))
+      (ensures (published-resource-limits c.relocs c.decl c.values count)))
+
+    (when (not (or c.caching (!= (len c.costs) 0) (!= (len c.evidence) 0)))
+      (return unit))
+    (let summaries (step-summaries c.relocs))
+    (assert (<= count 4096))
+    (for j 0 count
+      (let d (at c.decl j))
+      (when (kind-is c d Tok.Fn)
+        (let budget (slot c d Tok.Bounds))
+        (let (mut summary) (type StepSummary))
+        (when (and (!= budget 0) (!= (at c.nodes budget size) 0))
+          (set! summary.stack-size (number c budget)))
+        (let value (ref (at c.values d)))
+        (set! summary.heap-size value.lo)
+        (set! summary.symbolic value.root)
+        (if (== value.root 0)
+          (body
+            (set! (at summary.polynomial.terms 0) (StepTerm value.hi 0 0)))
+          (body
+            (set! summary.polynomial
+              (at (view-as StepPoly (window c.values (next-index d) 4)) 0))))
+        (set! (at summaries j) summary))))
+
   (fn check-limits ((c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 2072) (steps 288230376151711744))
+    (bounds (stack 4248) (steps 288230376151711744))
     (spec
       (ensures (accounted-functions c.decl c.globals c.pc c.values)))
 
@@ -1403,7 +2209,7 @@
 
   (fn check-types ((c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 51496) (steps 288230376151711744))
+    (bounds (stack 51504) (steps 288230376151711744))
     (spec
       (ensures (finite-positive-layouts c.nodes c.decl c.globals c.pc)))
 
@@ -1416,8 +2222,12 @@
       (let d (at c.decl j))
       (let k (kind c d))
       (when (== k Tok.Fn)
-        (when (and (not c.inferred) (zero-word (slot c d Tok.Bounds)))
-          (set! c.inferred true))
+        (let budget (slot c d Tok.Bounds))
+        (when (derived-budget c budget)
+          (set! c.inferred true)
+          (when
+            (or (!= budget 0) (== (& (at c.nodes d flat) ContractRole) ExportContract))
+            (set! c.strict true)))
         (contract-access c d))
       (when (== k Tok.Effect) (check-operations c d))
       (when (in-triple k Tok.Struct Tok.Enum Tok.Type) (positive c d)))

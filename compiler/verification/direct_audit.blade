@@ -243,7 +243,7 @@
     (uses (write c) (read peak))
     (bounds (stack 1152) (steps 1580000000000))
 
-    (let declared (!= bound 0))
+    (let declared (and (!= bound 0) (!= (at c.nodes bound size) 0)))
     (let (mut stack) (type u64))
     (when declared (set! stack (number c bound)))
     (text c.out " (stack")
@@ -263,9 +263,79 @@
 
     (return (and (!= bound 0) (== (& flat 0x40000000) 0))))
 
+  (fn show-factor ((c (ref Driver)) (d u64) (variable u32)) unit
+    (uses (write c))
+    (bounds (stack 168) (steps 1073741824))
+
+    (let position (u64 (>> (- variable 1) 1)))
+    (let (mut parameter) (third-index d))
+    (assert (<= position 1048576))
+    (for i 0 position
+      (set! parameter (next c parameter)))
+
+    (let size (== (& variable 1) 0))
+    (when size (text c.out "(len "))
+    (text c.out (word c parameter))
+    (when size (byte c.out Punctuation.Close)))
+
+  (fn show-term ((c (ref Driver)) (d u64) (n u64) (a u32) (b u32)) unit
+    (uses (write c))
+    (bounds (stack 216) (steps 4294967296))
+
+    (when (or (== n 0) (== a 0)) (return (show-count c.out "" n)))
+    (let product (or (!= b 0) (!= n 1)))
+    (when product (text c.out "(* "))
+    (when (!= n 1)
+      (show-count c.out "" n)
+      (byte c.out Punctuation.Space))
+    (show-factor c d a)
+    (when (!= b 0)
+      (byte c.out Punctuation.Space)
+      (show-factor c d b))
+    (when product (byte c.out Punctuation.Close)))
+
+  (fn show-steps ((c (ref Driver)) (d u64) (poly (ref StepPoly))) unit
+    (uses (write c) (read poly))
+    (bounds (stack 312) (steps 68719476736))
+
+    (let sum (!= (at poly.terms 1 coefficient) 0))
+    (when sum (text c.out "(+"))
+    (for i 0 8
+      (let term (at poly.terms i))
+      (when (or (== i 0) (!= term.coefficient 0))
+        (when sum (byte c.out Punctuation.Space))
+        (show-term c d term.coefficient term.a term.b)))
+
+    (when sum (byte c.out Punctuation.Close)))
+
+  (fn step-metric ((c (ref Driver)) (d u64) (j u64) (explicit bool)) unit
+    (uses (write c))
+    (bounds (stack 416) (steps 274877906944))
+
+    (let effective (ref (at (step-summaries c.relocs) j)))
+    (let charged (ref (at (view-as StepPoly (window c.charges d 4)) 0)))
+    (text c.out " (bound ")
+    (if explicit
+      (body
+        (show-steps c d (ref effective.polynomial)))
+      (body
+        (text c.out "inferred")))
+    (text c.out ") (charged ")
+    (show-steps c d charged)
+    (text c.out ") (inferred ")
+    (show-steps c d charged)
+    (text c.out "))"))
+
+  (fn show-loop-size ((c (ref Driver)) (d u64) (n u64) (key u64)) unit
+    (uses (write c))
+    (bounds (stack 272) (steps 8589934592))
+
+    (when (<= key 0xffffffff) (return (show-term c d n (u32 key) 0)))
+    (return (show-term c d n (u32 (>> key 32)) (u32 key))))
+
   (fn cost-report ((c (ref Driver)) (peaks (slice StackPeak))) u64
     (uses linux (read peaks) (write c))
-    (bounds (stack 1296) (steps 72057594037927936))
+    (bounds (stack 1320) (steps 72057594037927936))
     (spec
       (requires
         (forall d
@@ -298,11 +368,12 @@
       (when (kind-is c d Tok.Fn)
         (let cost (ref (at c.costs d)))
         (let explicit (explicit-budget cost.budget (at c.nodes d flat)))
+        (let symbolic (!= (at (step-summaries c.relocs) j symbolic) 0))
         (let (mut heap) (type u64))
         (let (mut steps) (type u64))
         (when explicit
           (set! heap (budget-heap c cost.budget))
-          (set! steps (number c (previous-index (next c cost.budget)))))
+          (when (not symbolic) (set! steps (number c (step-node c cost.budget)))))
         (text c.out "(cost ")
         (cost-name c d)
         (stack-metric c cost.budget (ref (at peaks (previous-index cost.frame))))
@@ -310,8 +381,12 @@
         (cost-metric c explicit heap cost.heap-charge cost.inferred-heap cost.heap-site
           false)
         (text c.out " (steps")
-        (cost-metric c explicit steps cost.steps-charge cost.inferred-steps
-          cost.steps-site false)
+        (if symbolic
+          (body
+            (step-metric c d j explicit))
+          (body
+            (cost-metric c explicit steps cost.steps-charge cost.inferred-steps
+              cost.steps-site false)))
         (when (> cost.depth 1)
           (show-count c.out " (depth " cost.depth)
           (byte c.out Punctuation.Close))
@@ -323,8 +398,10 @@
           (when (loop-token (kind c i))
             (let loop-cost (ref (at c.loops i)))
             (show-count c.out " (loop (at " (cost-offset c i))
-            (show-count c.out ") (trips " loop-cost.trips)
-            (show-count c.out ") (repeat " loop-cost.repeat)
+            (text c.out ") (trips ")
+            (show-loop-size c d loop-cost.trips (at c.charges i heap-charge))
+            (text c.out ") (repeat ")
+            (show-loop-size c d loop-cost.repeat (at c.charges i steps-charge))
             (text c.out "))")))
 
         (text c.out ")\n")))
@@ -984,6 +1061,11 @@
             (set! space true)
             (let indexed
               (and (== node.kind Tok.Field) (kind-is c (following i) Tok.At)))
+            (when (and (is-head node.kind) (== (& node.flat 0xff000000) StepsLiteral))
+              (text o "(steps ")
+              (set! (at closes depth) node.end)
+              (set! (at dots depth) 0)
+              (set! depth (following depth)))
             (when (printed-head (is-head node.kind) node.kind)
               (set! (at closes depth) node.end)
               (set! (at dots depth) 0)
@@ -1018,17 +1100,25 @@
                 (on (== node.kind Tok.False) (body (text o "false")))
                 (on (folded-table node.kind node.flat) (body (table-format c d i)))
                 (body
-                  (when (== (& node.flat 0xff000000) StepsLiteral) (text o "(steps "))
+                  (when
+                    (and
+                      (not (is-head node.kind))
+                      (== (& node.flat 0xff000000) StepsLiteral))
+                    (text o "(steps "))
                   (when (== node.kind Tok.Bounds)
-                    (when (!= i d) (text o "bounds ("))
-                    (text o "stack "))
+                    (when (!= i d) (text o "bounds"))
+                    (when (!= node.size 0)
+                      (when (!= i d) (text o " ("))
+                      (text o "stack ")))
                   (text o (word c i))
                   (when (and (== node.kind Tok.Bounds) (== i d))
                     (return (text o ")\n")))
                   (when
                     (or
-                      (== (& node.flat 0xff000000) StepsLiteral)
-                      (== node.kind Tok.Bounds))
+                      (and
+                        (not (is-head node.kind))
+                        (== (& node.flat 0xff000000) StepsLiteral))
+                      (and (== node.kind Tok.Bounds) (!= node.size 0)))
                     (byte o Punctuation.Close)))))
             (when (open-record-name record d i node.flat) (text o " (open-record)"))
             (if (atomic-form (is-head node.kind) (opaque-head node.kind))
@@ -1407,7 +1497,7 @@
 
     (let k (kind c list))
     (let private (and (== k Tok.Inv) (nonzero-word (record-authority c (- list 5)))))
-    (let (mut i) (+ list (u64 (!= k Tok.Bounds))))
+    (let (mut i) (+ list (u64 (or (!= k Tok.Bounds) (== (at c.nodes list size) 0)))))
     (let end (u64 (next c list)))
     (assert (<= end 1048576))
     (for cursor i end
@@ -1583,7 +1673,7 @@
 
   (fn emit-clauses ((c (ref Driver)) (verified bool)) unit
     (uses linux (write c))
-    (bounds (stack 6024) (steps 144115188075855872))
+    (bounds (stack 6056) (steps 144115188075855872))
     (spec
       (requires (implies verified (and c.strict (== (len c.evidence) c.count))))
       (ensures (or c.out.error (clause-totals-match c.out c.nodes c.evidence))))
@@ -1634,8 +1724,17 @@
           (when (visible-clause (kind c i) handler)
             (show-clauses c i exported (ref counts))))
 
-        (when (and (verified-function verified tag) (zero-word (slot c d Tok.Bounds)))
-          (text c.out "  bounds [inferred] (stack heap steps)\n"))))
+        (when (verified-function verified tag)
+          (let budget (slot c d Tok.Bounds))
+          (when (zero-word budget)
+            (text c.out "  bounds [inferred] (stack heap steps)\n"))
+          (let summary (ref (at (step-summaries c.relocs) j)))
+          (when (or (derived-budget c budget) (!= summary.symbolic 0))
+            (show-count c.out "  effective (bounds (stack " summary.stack-size)
+            (show-count c.out ") (heap " summary.heap-size)
+            (text c.out ") (steps ")
+            (show-steps c d (ref summary.polynomial))
+            (text c.out "))\n")))))
 
     (show-count c.out "proved_clauses=" counts.proved)
     (show-count c.out " unproved_clauses=" counts.unproved)
