@@ -221,6 +221,62 @@ for (const [before, after, status] of [
 }
 console.log(JSON.stringify({aggregate_rejections: rejections, aggregate_bounds_traps: 6}));
 
+// The checked targets carry bytes in word lanes. Compare the full result
+// so a lost wrap before a shift, comparison or widening stays observable.
+{
+    const widen = '(contract widen (params (v u8)) (returns u32) (uses) ' +
+        '(bounds (stack 128) (steps 128))) (fn widen (v) (u32 v))';
+    const narrow = '(contract narrow (params (v u32)) (returns u8) (uses) ' +
+        '(bounds (stack 128) (steps 128))) (fn narrow (v) v)';
+    const cases = [
+        ['add', '(u32 (+ (u8 x) (u8 y)))', 2],
+        ['subtract', '(u32 (- (u8 y) (u8 x)))', 4],
+        ['multiply', '(u32 (* (u8 x) (u8 x)))', 1],
+        ['left', '(u32 (<< (u8 x) 1))', 254],
+        ['right', '(u32 (>> (+ (u8 x) 1) 1))', 0],
+        ['divide', '(u32 (/ (+ (u8 x) (u8 y)) 2))', 1],
+        ['remainder', '(u32 (% (+ (u8 x) (u8 y)) 3))', 2],
+        ['compare', '(u32 (== (+ 1 (u8 x)) 0))', 1],
+        ['local', '(let a (+ (u8 x) 3)) (u32 a)', 2],
+        ['init', '(let a (type u8 (+ x y))) (u32 a)', 2],
+        ['update', '(mut a (u8 0)) (set! a (+ x y)) (u32 a)', 2],
+        ['typed', '(mut a (type u8 0)) (set! a (+ x y)) (u32 a)', 2],
+        ['argument', '(widen (+ x y))', 2, widen],
+        ['return', '(u32 (narrow (+ x y)))', 2, narrow],
+        ['branch', '(return (u32 (if (== z 1) (body (let a (type u8 (+ x y))) a) (u8 x))))', 2],
+        ['word', '(+ x y)', 258],
+        ['if', '(return (if (== z 0) (+ x y) (/ x z)))', 258],
+    ];
+    const source = (body, helper = '') => `(module FlatBytes
+  (pure)
+  (export run)
+  (import)
+  ${helper}
+  (contract run (params (x u32) (y u32) (z u32)) (returns u32) (uses)
+    (bounds (stack 1024) (steps 4096)))
+  (fn run (x y z) ${body}))`;
+    const file = join(dir, 'checked-byte.blade');
+    const driver = fixture('native/flat_bytes_main.blade');
+    for (const [tag, body, expected, helper] of cases) {
+        writeFileSync(file, source(body, helper));
+        const native = join(dir, 'checked-' + tag + '-x64');
+        emit(compiler, ['build', '--nonfunc', file, driver], native);
+        execFileSync(compiler, ['verify', native]);
+        const {host, run} = portable(file, 'checked-' + tag);
+        // With z = 0 the untaken arm would divide by zero.
+        for (const [z, answer] of tag === 'if' ? [[0, expected], [3, 85]] : [[1, expected]]) {
+            compare(native, wire(255, 3, z), wire(answer));
+            compare(host, wire(255, 3, z, 0, 0, 0), wire(answer));
+            assert.equal(run(255, 3, z) >>> 0, answer, tag);
+        }
+    }
+    rejectPortable(source('(return (if (== z 0) x))'), 3, 7);
+    // A strict contract must still reject unproved arithmetic.
+    rejectPortable(source('(u32 (+ (u8 x) (u8 y)))').replace(
+        '(steps 4096))', '(steps 4096)) (ensures (<= result 255))'), 6);
+    console.log(JSON.stringify({checked_byte_cases: cases.length - 1, checked_if_arms: 2}));
+}
+
 // Build Packet through its constructors in the native adapter; only integer
 // arrays support byte views. ARM and WebAssembly still receive the raw tag.
 const taggedFile = fixture('payloads.blade');
