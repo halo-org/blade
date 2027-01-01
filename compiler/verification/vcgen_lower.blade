@@ -594,13 +594,30 @@
 
     (return d))
 
-  (fn fields ((s (ref State)) (d u32)) u32
+  (fn member-start ((s (ref State)) (d u32)) u32
     (uses (read s))
-    (bounds (stack 64) (heap 0) (steps 80))
+    (bounds (stack 200) (heap 0) (steps 10556))
 
     (let (mut first) (type u32 (+ d 2)))
     (when (== (node-kind s first) Tok.OpenRecord) (set! first (+ first 1)))
-    (when (== (node-kind s first) Tok.Inv) (set! first (after s first)))
+    (for j 0 5
+      (when (!= (node-kind s first) Tok.Head) (return first))
+      (when (!= (after s first) (+ first 1))
+        (when (not (word s first "sealed")) (return first))
+        (let name (ref (at s.tree (+ first 1))))
+        (when (== (label-bit (window s.src name.start name.size)) 0) (return first)))
+      (set! first (after s first)))
+
+    first)
+
+  (fn fields ((s (ref State)) (d u32)) u32
+    (uses (read s))
+    (bounds (stack 240) (heap 0) (steps 10674))
+
+    (let (mut first) (type u32 (member-start s d)))
+    (when (or (== (node-kind s first) Tok.Inv) (== (node-kind s first) Tok.Invariant))
+      (set! first (after s first)))
+    (when (== (node-kind s first) Tok.Layout) (set! first (after s first)))
     (return first))
 
   (struct Member
@@ -610,7 +627,7 @@
 
   (fn member ((s (ref State)) (t u32) (i u32) (offset u32)) Member
     (uses (read s))
-    (bounds (stack 376) (heap 0) (steps 64170))
+    (bounds (stack 392) (heap 0) (steps 31326))
 
     (let d (declaration s t))
     (when (or (>= i (len s.tree)) (!= (node-kind s d) Tok.Struct))
@@ -618,14 +635,19 @@
     (let end (after s d))
     (let (mut p) (type u32 (fields s d)))
     (let size (- (at s.tree i size) offset))
+    (let (mut ordinal) (type u32 None))
     (for j 0 8
       (invariant (<= j 8))
       (when (>= p end) (return (Member 0 0 0)))
-      (when (and (== (node-kind s p) Tok.Head) (segment s i offset size p))
-        (return (Member d (u32 j) (type-at s (+ p 1)))))
-      (set! p (after s p)))
+      (when (== ordinal None)
+        (if (and (== (node-kind s p) Tok.Head) (segment s i offset size p))
+          (body
+            (set! ordinal (u32 j)))
+          (body
+            (set! p (after s p))))))
 
-    (return (Member 0 0 0)))
+    (when (== ordinal None) (return (Member 0 0 0)))
+    (return (Member d ordinal (type-at s (+ p 1)))))
 
   (fn project ((m Member) (value u32) (i u32) (s (mut-ref State))) u32
     (uses (read m) (write s))
@@ -662,6 +684,156 @@
           (set! p (after s p)))))
 
     (set! s.tags None))
+
+  (fn refined-type ((s (ref State)) (syntax u32)) u32
+    (uses (read s))
+    (bounds (stack 72) (heap 0) (steps 89))
+
+    (let d (global s syntax))
+    (when (and (== (node-kind s d) Tok.Type) (== (node-kind s (+ d 2)) Tok.Head))
+      (return d))
+    0)
+
+  (fn predicate-atom ((s (mut-ref State)) (d u32) (i u32) (x u32)) u32
+    (uses (write s))
+    (bounds (stack 568) (heap 0) (steps 51672))
+
+    (let k (node-kind s i))
+    (when (== k Tok.Integer) (return (literal i s)))
+    (when (== (node-kind s d) Tok.Type)
+      (when (and (== k Tok.Name) (word s i "it")) (return x))
+      (return (reject LowerError.Binding i s)))
+    (let atom (+ i (u32 (== k Tok.Len))))
+    (when
+      (or
+        (!= (node-kind s atom) Tok.Name)
+        (!= (dot s atom) 4)
+        (not (begins s atom "self")))
+      (return (reject LowerError.Binding i s)))
+    (let m (member s (+ d GhostSort.Node) atom 5))
+    (let field (project m x atom s))
+    (when (== k Tok.Len) (return (unary ProofOp.Len field s)))
+    field)
+
+  (fn type-predicate ((s (mut-ref State)) (syntax u32) (x u32)) u32
+    (uses (write s))
+    (bounds (stack 760) (heap 0) (steps 2041743))
+
+    (let (mut d) (type u32 (refined-type s syntax)))
+    (let (mut group) (type u32 (+ d 3)))
+    (when (== d 0)
+      (let t (type-at s syntax))
+      (set! d (declaration s t))
+      (when (!= (node-kind s d) Tok.Struct) (return TrueId))
+      (set! group (member-start s d))
+      (when (!= (node-kind s group) Tok.Invariant) (return TrueId)))
+    (let (mut i) (type u32 (+ group 1)))
+    (let end (after s group))
+    (let (mut predicate) (type u32 TrueId))
+    (for j 0 16
+      (when (>= i end) (return predicate))
+      (let k (node-kind s i))
+      (if (== k Tok.And)
+        (body
+          (set! i (+ i 1)))
+        (body
+          (let op (operation s i))
+          (when (or (< op ProofOp.Eq) (> op ProofOp.Lt))
+            (return (reject LowerError.Unsupported i s)))
+          (let a (+ i 1))
+          (let b (after s a))
+          (when (or (>= b (after s i)) (!= (after s b) (after s i)))
+            (return (reject LowerError.Value i s)))
+          (let left (predicate-atom s d a x))
+          (let right (predicate-atom s d b x))
+          (let (mut test) (type u32 0))
+          (cond
+            (on (or (== k Tok.Ge) (== k Tok.Gt))
+              (body
+                (set! test (binary op right left s))))
+            (on
+              (and
+                (== k Tok.Ne)
+                (== right Zero)
+                (or
+                  (== (node-kind s d) Tok.Struct)
+                  (< (primitive s (+ d 2)) GhostSort.I8)))
+              (body
+                (set! test (binary ProofOp.Lt Zero left s))))
+            (body
+              (set! test (binary op left right s))
+              (when (== k Tok.Ne) (set! test (unary ProofOp.Not test s)))))
+          (set! predicate (conjunction predicate test s))
+          (set! i (after s i)))))
+
+    (return (reject LowerError.Capacity group s)))
+
+  (fn member-site ((s (ref State)) (expr SsaExpr)) u32
+    (uses (read s))
+    (bounds (stack 312) (heap 0) (steps 11007))
+
+    (let d (- (& expr.op 0x0fffffff) GhostSort.Node))
+    (when (!= (node-kind s d) Tok.Struct) (return 0))
+    (let (mut position) (type u32 (fields s d)))
+    (for j 0 8
+      (when (== expr.c j) (return (+ position 1)))
+      (set! position (after s position)))
+
+    0)
+
+  (fn observed ((s (mut-ref State)) (i u32) (t Term)) Term
+    (uses (write s))
+    (bounds (stack 992) (heap 0) (steps 4147461))
+
+    (let k (node-kind s i))
+    (let target (global s i))
+    (let make
+      (and
+        (== k Tok.Head)
+        (or (!= (refined-type s i) 0) (== (node-kind s target) Tok.Struct))))
+    (let (mut syntax) (type u32 i))
+    (let (mut value) (type u32 t.expr))
+    (when (not make)
+      (when (and (!= k Tok.Name) (!= k Tok.At)) (return t))
+      (let expr (at s.exprs value))
+      (let projected (== (& expr.op 0xf0000000) SsaData.Project))
+      (if
+        (and
+          (== k Tok.At)
+          (or
+            (== expr.op ProofOp.At)
+            (and projected (== (at s.exprs expr.a op) ProofOp.At))))
+        (body
+          (let sort (sort-of s (+ i 1)))
+          (when (< sort GhostSort.Node) (return t))
+          (set! syntax (+ (- sort GhostSort.Node) 1))
+          (when projected (set! value expr.a)))
+        (body
+          (when (not projected) (return t))
+          (set! syntax (member-site s expr)))))
+    (let (mut premise) (type u32 (type-predicate s syntax value)))
+    (when (and (== k Tok.At) (!= value t.expr))
+      (let field-site (member-site s (at s.exprs t.expr)))
+      (let projected-premise (type-predicate s field-site t.expr))
+      (set! premise (conjunction premise projected-premise s)))
+    (when (and (> syntax 0) (== k Tok.At) (== (node-kind s (- syntax 1)) Tok.Array))
+      (let t (type-at s syntax))
+      (let range (fits t value true s))
+      (set! premise (conjunction premise range s)))
+    (when (and (not make) (== (& (at s.exprs t.expr op) 0xf0000000) SsaData.Project))
+      (let owner (- (& (at s.exprs t.expr op) 0x0fffffff) GhostSort.Node))
+      (let marker (member-start s owner))
+      (when
+        (and
+          (== (node-kind s owner) Tok.Struct)
+          (== (node-kind s marker) Tok.Invariant))
+        (let scalar-type (sort-of s i))
+        (let range (fits scalar-type t.expr true s))
+        (set! premise (conjunction premise range s))))
+    (when (== premise TrueId) (return t))
+    (when make (return (Term value (conjunction t.valid premise s))))
+    (emit SsaOp.Call t.valid premise 0 0 s)
+    t)
 
   (fn variant ((s (ref State)) (i u32) (split u32) (owner u32)) u32
     (uses (read s))
@@ -730,7 +902,7 @@
 
   (fn name-value ((i u32) (prior bool) (ctx (ref Context)) (s (mut-ref State))) u32
     (uses (read ctx) (write s))
-    (bounds (stack 648) (heap 0) (steps 688509))
+    (bounds (stack 648) (heap 0) (steps 655665))
 
     (let (mut d) (type u32 (resolved s i)))
     (let binder (case-binder s i))
@@ -1044,7 +1216,7 @@
       (ctx (ref Context))
       (s (mut-ref State))) Term
     (uses (read terms ctx) (write s))
-    (bounds (stack 920) (heap 0) (steps 709063))
+    (bounds (stack 920) (heap 0) (steps 676219))
 
     (let k (node-kind s i))
     (when (== k Tok.True) (return (Term TrueId TrueId)))
@@ -1129,7 +1301,7 @@
   (fn literal-data
     ((tag u32) (i u32) (base u32) (terms (slice Term)) (s (mut-ref State))) Term
     (uses (read terms) (write s))
-    (bounds (stack 792) (heap 0) (steps 282958))
+    (bounds (stack 792) (heap 0) (steps 293552))
 
     (let record (== (node-kind s tag) Tok.Struct))
     (let (mut d) (type u32 (parent s tag)))
@@ -1163,13 +1335,16 @@
 
   (fn infer ((s (ref State)) (i u32) (op u32)) u32
     (uses (read s))
-    (bounds (stack 472) (heap 0) (steps 41036))
+    (bounds (stack 480) (heap 0) (steps 47209))
 
     (let k (node-kind s i))
     (let first (+ i 1))
     (let a (sort-of s first))
     (when (or (== a 0) (>= first (after s i))) (return 0))
     (when (== k Tok.Old) (return a))
+    (when (== k Tok.Head)
+      (let refined (refined-type s i))
+      (when (!= refined 0) (return (primitive s (+ refined 2)))))
     (when (and (== k Tok.Head) (conversion s i) (!= (scalar a) 0))
       (return (primitive s i)))
     (when (and (== k Tok.Len) (>= (logical s a) Seq)) (return GhostSort.U64))
@@ -1197,7 +1372,7 @@
 
   (fn bitwise ((i u32) (a u32) (b u32) (valid u32) (s (mut-ref State))) Term
     (uses (write s))
-    (bounds (stack 1232) (heap 0) (steps 95138))
+    (bounds (stack 1312) (heap 0) (steps 109240))
 
     (let t (sort-of s i))
     (when (or (< t GhostSort.U8) (> t GhostSort.U64))
@@ -1271,6 +1446,15 @@
       (return (Term rest (conjunction ok pos s))))
     (let e (at s.exprs b))
     (when (!= e.op SsaLeaf.Number)
+      (when (== k Tok.Div)
+        (let symbol (+ (u32 0x6000000) (* (u32 256) t) k))
+        (let app (ssa-apply symbol 2 2 a b 0))
+        (let value (intern app s))
+        (let positive (binary ProofOp.Lt Zero b s))
+        (let defined (conjunction ok positive s))
+        (let range (fits t value true s))
+        (emit SsaOp.Call defined range 0 0 s)
+        (return (Term value defined)))
       (return (Term (reject LowerError.Unsupported i s) valid)))
     (let n (| (u64 e.a) (<< (u64 e.b) 32)))
     (when (or (== k Tok.Shl) (== k Tok.Shr))
@@ -1298,7 +1482,7 @@
 
   (fn equality ((a u32) (b u32) (s (mut-ref State))) u32
     (uses (write s))
-    (bounds (stack 744) (heap 0) (steps 186630))
+    (bounds (stack 744) (heap 0) (steps 197224))
 
     (let (mut eq) (type u32 (binary ProofOp.Eq a b s)))
     (let (mut data) (type SsaExpr (at s.exprs b)))
@@ -1440,7 +1624,7 @@
     ((i u32) (base u32) (terms (slice Term)) (ctx (ref Context)) (s (mut-ref State)))
     Term
     (uses (read terms ctx) (write s))
-    (bounds (stack 2368) (heap 0) (steps 4049418))
+    (bounds (stack 2464) (heap 0) (steps 4017847))
 
     (let k (node-kind s i))
     (let op (operation s i))
@@ -1577,6 +1761,9 @@
       (when (or (== op ProofOp.Len) (== op ProofOp.Not))
         (return (Term (unary op a s) valid)))
       (when (== k Tok.Head)
+        (when (!= (refined-type s i) 0)
+          (let cast (conversion-guard sort (+ i 1) a s))
+          (return (Term a (conjunction valid cast s))))
         (when (conversion s i)
           (when (== (sort-of s (+ i 1)) GhostSort.Bool)
             (return (Term (unary SsaMath.FromBool a s) valid)))
@@ -1727,7 +1914,7 @@
 
   (fn evaluate ((base u32) (ctx (ref Context)) (s (mut-ref State))) Term
     (uses (read ctx) (write s))
-    (bounds (stack 6760) (heap 0) (steps 5025558644))
+    (bounds (stack 6864) (heap 0) (steps 9206609012))
 
     (when (== base 0) (return (Term TrueId TrueId)))
     (let end (after s base))
@@ -1760,6 +1947,7 @@
             (on (or up (== k Tok.Head)) (body (set! t (combine id base terms ctx s))))
             (body
               (set! t (atom-value id (> prior 0) base terms ctx s))))
+          (when (== s.error LowerError.Ok) (set! t (observed s id t)))
           (when (== id base) (return t))
           (when (== k Tok.Old) (set! prior (- prior 1)))
           (set! (at terms (- id base)) t)
@@ -1775,7 +1963,7 @@
 
   (fn checked ((i u32) (ctx (ref Context)) (s (mut-ref State))) u32
     (uses (read ctx) (write s))
-    (bounds (stack 6824) (heap 0) (steps 5025558719))
+    (bounds (stack 6928) (heap 0) (steps 9206609087))
 
     (let term (evaluate i ctx s))
     (demand term.valid s)
@@ -1783,7 +1971,7 @@
 
   (fn guard-of ((i u32) (ctx (ref Context)) (s (mut-ref State))) u32
     (uses (read ctx) (write s))
-    (bounds (stack 6824) (heap 0) (steps 5025560427))
+    (bounds (stack 6928) (heap 0) (steps 9206610795))
 
     (let term (evaluate i ctx s))
     (return (conjunction term.valid term.expr s)))
@@ -1849,7 +2037,7 @@
 
   (fn embedded-views ((s (ref State)) (t u32)) u64
     (uses (read s))
-    (bounds (stack 432) (heap 0) (steps 439629))
+    (bounds (stack 432) (heap 0) (steps 450223))
 
     (let d (declaration s t))
     (let k (node-kind s d))
@@ -1891,7 +2079,7 @@
 
   (fn arguments ((id u32) (d u32) (ctx (mut-ref Context)) (s (mut-ref State))) u64
     (uses (write ctx s))
-    (bounds (stack 7888) (heap 0) (steps 321672238929))
+    (bounds (stack 7992) (heap 0) (steps 589260140497))
 
     (let inputs (+ d 2))
     (let modes (child s d Tok.Uses))
@@ -1965,7 +2153,7 @@
   (fn transparent ((fn-id u32) (sig u32) (ctx (mut-ref Context)) (s (mut-ref State)))
     u32
     (uses (write ctx s))
-    (bounds (stack 6992) (heap 0) (steps 160819407953))
+    (bounds (stack 7096) (heap 0) (steps 294613019729))
 
     (let block (after s (+ fn-id 2)))
     (let end (after s block))
@@ -2044,7 +2232,7 @@
 
   (fn invoke ((id u32) (d u32) (s (mut-ref State))) u32
     (uses (write s))
-    (bounds (stack 8872) (heap 0) (steps 497574315257))
+    (bounds (stack 9000) (heap 0) (steps 911501023257))
 
     (when (reaches-owner s d) (return (reject LowerError.Recursion id s)))
     (let sig (lower-signature s.tree s.facts d))
@@ -2080,12 +2268,15 @@
     (let post (evaluate ensures-id (ref ctx) s))
     (let refined (evaluate extra (ref ctx) s))
     (let assumption (conjunction post.expr refined.expr s))
-    (emit SsaOp.Call pre assumption 0 mask s)
+    (let result (after s (+ sig 2)))
+    (let predicate (type-predicate s (+ result 1) expr))
+    (let guarantee (conjunction assumption predicate s))
+    (emit SsaOp.Call pre guarantee 0 mask s)
     (return expr))
 
   (fn value ((id u32) (s (mut-ref State))) u32
     (uses (write s))
-    (bounds (stack 9696) (heap 0) (steps 502599874054))
+    (bounds (stack 9824) (heap 0) (steps 920707632422))
 
     (let d (resolved s id))
     (when (and (== (node-kind s id) Tok.Head) (== (node-kind s d) Tok.Contract))
@@ -2095,7 +2286,7 @@
 
   (fn record-value ((m Member) (obj u32) (new u32) (i u32) (s (mut-ref State))) u32
     (uses (read m) (write s))
-    (bounds (stack 600) (heap 0) (steps 164912))
+    (bounds (stack 936) (heap 0) (steps 2227909))
 
     (let d m.owner)
     (let end (after s d))
@@ -2122,15 +2313,51 @@
 
     (when (or (!= (node-kind s d) Tok.Struct) (!= p end))
       (return (reject LowerError.Unsupported i s)))
-    (return (construct d d head count s)))
+    (let value (construct d d head count s))
+    (let marker (member-start s d))
+    (when (== (node-kind s marker) Tok.Invariant)
+      (let predicate (type-predicate s (+ d 1) value))
+      (demand predicate s))
+    (return value))
 
   (fn local ((id u32) (s (mut-ref State))) unit
     (uses (write s))
-    (bounds (stack 9840) (heap 0) (steps 1005200418438))
+    (bounds (stack 10064) (heap 0) (steps 1841418036534))
 
     (let (mut binder) (type u32 (+ id 1)))
     (let arg (after s binder))
     (when (== (node-kind s binder) Tok.Mut) (set! binder (+ binder 1)))
+    (when
+      (and
+        (== (node-kind s arg) Tok.Type)
+        (== (node-kind s (+ arg 1)) Tok.Array)
+        (== (after s (+ arg 1)) (after s arg)))
+      (let site (+ arg 1))
+      (let extent (after s (+ site 1)))
+      (let native (+ GhostSort.Node site))
+      (let elem (type-at s (+ site 1)))
+      (when
+        (and
+          (== (scalar elem) 2)
+          (or
+            (== (node-kind s extent) Tok.Integer)
+            (!= (& (sort-of s extent) 0x80000000) 0))
+          (== (node-kind s binder) Tok.Name))
+        (remember binder native s)
+        (let seq-sort (logical s native))
+        (let slot (reserve binder seq-sort s))
+        (let xs (root slot s))
+        (let size (unary ProofOp.Len xs s))
+        (let (mut n) (type u32))
+        (let count (sort-of s extent))
+        (if (!= (& count 0x80000000) 0)
+          (body
+            (set! n (number (& count 0x7fffffff) s)))
+          (body
+            (set! n (literal extent s))))
+        (let bounded (binary ProofOp.Eq size n s))
+        (emit SsaOp.Call TrueId bounded 0 (bit slot) s)
+        (return unit)))
     (let (mut t) (type u32 (sort-of s binder)))
     (let (mut expr) (type u32 Zero))
     (if (== (node-kind s arg) Tok.Type)
@@ -2167,7 +2394,7 @@
 
   (fn assign ((id u32) (s (mut-ref State))) unit
     (uses (write s))
-    (bounds (stack 10856) (heap 0) (steps 1005200738707))
+    (bounds (stack 10984) (heap 0) (steps 1841418263346))
 
     (let dest (+ id 1))
     (let rhs (after s dest))
@@ -2281,7 +2508,7 @@
 
   (fn while-header ((id u32) (ctx (ref Context)) (s (mut-ref State))) Event
     (uses (read ctx) (write s))
-    (bounds (stack 6992) (heap 0) (steps 15076683237))
+    (bounds (stack 7096) (heap 0) (steps 27619834341))
 
     (let test (+ id 1))
     (let inv (after s test))
@@ -2300,7 +2527,7 @@
 
   (fn for-header ((id u32) (ctx (ref Context)) (s (mut-ref State))) Event
     (uses (read ctx) (write s))
-    (bounds (stack 7024) (heap 0) (steps 15076739747))
+    (bounds (stack 7128) (heap 0) (steps 27619890851))
 
     (let binder (+ id 1))
     (let start (after s binder))
@@ -2330,7 +2557,7 @@
 
   (fn open-loop ((id u32) (q (mut-ref Pending)) (s (mut-ref State))) unit
     (uses (write q s))
-    (bounds (stack 7944) (heap 0) (steps 30153427156))
+    (bounds (stack 8048) (heap 0) (steps 55239729364))
 
     (let (mut ctx) (type Context))
     (let (mut event) (type Event))
@@ -2369,7 +2596,7 @@
 
   (fn branch ((id u32) (tail bool) (q (mut-ref Pending)) (s (mut-ref State))) unit
     (uses (write q s))
-    (bounds (stack 9808) (heap 0) (steps 502599874377))
+    (bounds (stack 9936) (heap 0) (steps 920707632745))
 
     (let test (+ id 1))
     (let x (value test s))
@@ -2461,7 +2688,7 @@
 
   (fn arm ((e Event) (q (mut-ref Pending)) (s (mut-ref State))) unit
     (uses (read e) (write q s))
-    (bounds (stack 9840) (heap 0) (steps 502600538828))
+    (bounds (stack 9968) (heap 0) (steps 920708297196))
 
     (let k (node-kind s e.node))
     (let next (after s e.node))
@@ -2484,7 +2711,7 @@
 
   (fn statement ((id u32) (tail bool) (q (mut-ref Pending)) (s (mut-ref State))) unit
     (uses (write q s))
-    (bounds (stack 10992) (heap 0) (steps 3045767856623))
+    (bounds (stack 11120) (heap 0) (steps 5579504818302))
 
     (let k (node-kind s id))
     (cond
@@ -2514,7 +2741,7 @@
 
   (fn lower-body ((block u32) (s (mut-ref State))) bool
     (uses (write s))
-    (bounds (stack 13696) (heap 0) (steps 5450293898250342))
+    (bounds (stack 13824) (heap 0) (steps 9984327388242534))
 
     (let (mut q) (type Pending))
     (schedule s block true (mut-ref q))
@@ -2545,7 +2772,7 @@
 
   (fn parameters ((d u32) (s (mut-ref State))) unit
     (uses (write s))
-    (bounds (stack 608) (heap 0) (steps 35756456))
+    (bounds (stack 968) (heap 0) (steps 167566120))
 
     (let inputs (+ d 2))
     (when (!= (node-kind s inputs) Tok.Inputs)
@@ -2574,10 +2801,22 @@
       (if (>= sort Seq)
         (body
           (let n (unary ProofOp.Len arg s))
-          (set! valid (binary ProofOp.Le Zero n s)))
+          (set! valid (binary ProofOp.Le Zero n s))
+          (when (== (node-kind s (+ p 1)) Tok.Array)
+            (let extent (after s (+ p 2)))
+            (let count (sort-of s extent))
+            (let (mut length) (type u32))
+            (if (!= (& count 0x80000000) 0)
+              (body
+                (set! length (number (& count 0x7fffffff) s)))
+              (body
+                (set! length (literal extent s))))
+            (set! valid (binary ProofOp.Eq n length s))))
         (body
           (set! valid (fits t arg true s))))
       (when (!= valid TrueId) (emit SsaOp.Require valid 0 0 0 s))
+      (let predicate (type-predicate s (+ p 1) arg))
+      (when (!= predicate TrueId) (emit SsaOp.Require predicate 0 0 0 s))
       (set! p (after s p)))
 
     (when (!= p end)
@@ -2598,7 +2837,7 @@
   (fn build ((decl u32) (s (mut-ref State)) (v (mut-ref VcSet)) (final (mut-slice u32)))
     LowerInfo
     (uses (write s v final))
-    (bounds (stack 28072) (heap 0) (steps 5456587213119789))
+    (bounds (stack 28072) (heap 0) (steps 9990762990634157))
 
     (let d (resolved s decl))
     (let block (after s (+ decl 2)))
@@ -2681,7 +2920,7 @@
       (v (mut-ref VcSet))
       (map (mut-ref LowerMap))) LowerInfo
     (uses (read src nodes facts) (write v map))
-    (bounds (stack 119640) (heap 0) (steps 5456587213121744))
+    (bounds (stack 119640) (heap 0) (steps 9990762990636112))
     (spec
       (ensures
         (unchanged src)

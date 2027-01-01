@@ -1,0 +1,199 @@
+(module TypeInvariants
+  (export main)
+  (import NativeTest Process)
+
+  (const Prefix (slice u8) "(module App (export main) (import)")
+
+  (const Entry (slice u8) "(fn main () u64 (bounds (stack 4096) (steps 65536))")
+
+  (const Port (slice u8) "(type Port (u16 (where (and (>= it 1) (<= it 65535)))))")
+
+  (const Nonzero (slice u8) "(type NonZeroU64 (u64 (where (!= it 0))))")
+
+  (const Replica
+    (slice u8)
+    "(struct Replica (sealed) (invariant (<= self.commit self.term)) (commit u64) (term u64))")
+
+  (const Index (slice u8) "(type Index (u64 (where (< it 8))))")
+
+  (fn example ((s (ref Launch)) (decl (slice u8)) (body-src (slice u8))) unit
+    (uses linux (write s) (read decl body-src))
+    (bounds (stack 16384) (heap 65536) (steps 8796093022208))
+
+    (save
+      (path s "@/app.blade")
+      (args Prefix (args decl (args Entry (args body-src "))"))))))
+
+  (fn accepts ((s (ref Launch)) (cc (slice u8)) (expected u64)) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 65536) (heap 131072) (steps 361000000000000000))
+
+    (execute s (args cc "check @/app.blade") 0)
+    (execute s (args cc "prove @/app.blade") 0)
+    (execute s (args cc "build --nonfunc @/app.blade -o @/app") 0)
+    (execute s (args cc "verify @/app") 0)
+    (execute s "@/app" expected))
+
+  (fn rejects ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 65536) (heap 131072) (steps 217000000000000000))
+
+    (execute s (args cc "check @/app.blade") 6)
+    (execute s (args cc "prove @/app.blade") 6)
+    (execute s (args cc "build --nonfunc @/app.blade -o @/invalid") 6)
+    (no-output s (path s "@/invalid")))
+
+  (fn run ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 16777216) (steps 8900000000000000000))
+
+    (example s
+      (args Port
+        "(fn value ((x Port)) u16 (bounds (stack 256) (steps 1024)) x) (type NonZeroI16 (i16 (where (!= it 0)))) (contract valid (params (x NonZeroI16)) (returns bool) (bounds (stack 256) (steps 1024)) (ensures result)) (fn valid (x) (!= x 0))")
+      "(u64 (value (Port 37)))")
+    (accepts s cc 37)
+    (example s Port "(let (mut p) (Port 12)) (set! p 7) (u64 p)")
+    (accepts s cc 7)
+    (example s
+      (args Port
+        "(contract make (params (x u16)) (returns Port) (bounds (stack 256) (steps 1024)) (requires (> x 0)) (ensures (== result x))) (fn make (x) (Port x))")
+      "(u64 (make (u16 2)))")
+    (accepts s cc 2)
+    (example s
+      (args Nonzero
+        "(contract divide (params (x u64) (y NonZeroU64)) (returns u64) (bounds (stack 256) (steps 1024)) (ensures (== result (/ x y)))) (fn divide (x y) (/ x y))")
+      "(divide 12 (NonZeroU64 4))")
+    (accepts s cc 3)
+    (example s
+      (args Nonzero
+        "(contract divide (params (xs (slice NonZeroU64)) (i u64) (x u64)) (returns u64) (uses (read xs)) (bounds (stack 256) (steps 1024)) (requires (< i (len xs))) (ensures (== result (/ x (at xs i))))) (fn divide (xs i x) (/ x (at xs i)))")
+      "0")
+    (accepts s cc 0)
+    (example s
+      (args Replica
+        "(contract order (params (x Replica)) (returns bool) (bounds (stack 256) (steps 1024)) (ensures result)) (fn order (x) (<= x.commit x.term)) (contract pending (params (x Replica)) (returns u64) (bounds (stack 256) (steps 1024)) (ensures (== result (- x.term x.commit)))) (fn pending (x) (- x.term x.commit))")
+      "(u64 (order (Replica 1 3)))")
+    (accepts s cc 1)
+    (example s
+      (args Replica
+        "(contract order (params (xs (slice Replica)) (i u64)) (returns bool) (uses (read xs)) (bounds (stack 256) (steps 1024)) (requires (< i (len xs))) (ensures result)) (fn order (xs i) (<= (at xs i commit) (at xs i term)))")
+      "0")
+    (accepts s cc 0)
+    (example s
+      (args Replica
+        "(fn advance ((p (mut-ref Replica))) unit (uses (write p)) (bounds (stack 256) (steps 1024)) (set! p.commit p.term) unit)")
+      "(let (mut x) (Replica 0 4)) (advance (mut-ref x)) x.commit")
+    (accepts s cc 4)
+    (example s
+      (args Port
+        "(struct Cell (port Port)) (contract positive (params (x Cell)) (returns bool) (bounds (stack 256) (steps 1024)) (ensures result)) (fn positive (x) (> x.port 0)) (contract indexed (params (xs (slice Cell)) (i u64)) (returns bool) (uses (read xs)) (bounds (stack 256) (steps 1024)) (requires (< i (len xs))) (ensures result)) (fn indexed (xs i) (> (at xs i port) 0))")
+      "(u64 (positive (Cell (Port 4))))")
+    (accepts s cc 1)
+    (example s
+      (args Port
+        "(fn widen ((p (slice Port))) (slice u16) (uses (read p)) (bounds (stack 256) (steps 1024)) p)")
+      "0")
+    (accepts s cc 0)
+    (let lookup
+      "(contract lookup (params (i Index)) (returns u8) (bounds (stack 256) (steps 1024)) (ensures (>= result 0))) (fn lookup (i) (let (mut data) (type (array u8 8))) (at data i))")
+    (let bounded (args Index lookup))
+    (let use "(u64 (lookup (Index 2)))")
+    (example s bounded use)
+    (accepts s cc 0)
+    (let inspect-index (args cc "inspect --why-slow App.lookup @/app.blade"))
+    (execute s inspect-index 0)
+    (require s (has s.output "(bounds-checks 0)") "valid index retained a bounds check")
+    (example s (args "(checked-slices)" bounded) use)
+    (execute s inspect-index 0)
+    (require s (has s.output "(bounds-checks 1)") "checked-slices ignored")
+    (example s (args "(type Index (u64 (where (< it 9))))" lookup) "0")
+    (rejects s cc)
+    (example s Port "(u64 (Port 0))")
+    (rejects s cc)
+    (example s Port "(u64 (Port 65536))")
+    (rejects s cc)
+    (example s Port "(let (mut x) (type Port)) (u64 x)")
+    (rejects s cc)
+    (example s
+      (args Port "(struct Cell (port Port))") "(let (mut x) (type Cell)) (u64 x.port)")
+    (rejects s cc)
+    (example s Port "(let (mut x) (Port 4)) (set! x 0) (u64 x)")
+    (rejects s cc)
+    (example s
+      (args Port "(struct Cell (port Port))")
+      "(let (mut x) (Cell 2)) (set! x.port 0) (u64 x.port)")
+    (rejects s cc)
+    (example s (args Port "(const Bad Port 0)") "(u64 Bad)")
+    (rejects s cc)
+    (example s
+      (args Port "(enum Number u8 (Some 1 Port) (None 2))") "(let x (Some 0)) 0")
+    (rejects s cc)
+    (example s
+      (args Port "(fn take ((x Port)) u16 (bounds (stack 256) (steps 1024)) x)")
+      "(u64 (take 0))")
+    (rejects s cc)
+    (example s Replica "(let x (Replica 3 1)) x.commit")
+    (rejects s cc)
+    (example s
+      (args Replica
+        "(fn violate ((p (mut-ref Replica))) unit (uses (write p)) (bounds (stack 256) (steps 1024)) (set! p.commit 42) unit)")
+      "0")
+    (rejects s cc)
+    (example s
+      (args Port
+        "(fn consume ((x (mut-ref Port))) unit (uses (write x)) (bounds (stack 256) (steps 1024)) unit) (fn forward ((x (mut-ref Port))) unit (uses (write x)) (bounds (stack 512) (steps 4096)) (consume x) unit)")
+      "0")
+    (accepts s cc 0)
+    (example s
+      (args Port
+        "(fn consume ((x (mut-ref u16))) unit (uses (write x)) (bounds (stack 256) (steps 1024)) unit) (fn forward ((x (mut-ref Port))) unit (uses (write x)) (bounds (stack 512) (steps 4096)) (consume x) unit)")
+      "0")
+    (rejects s cc)
+    (example s
+      (args Port
+        "(fn widen ((p (mut-slice Port))) (mut-slice u16) (uses (write p)) (bounds (stack 256) (steps 1024)) p)")
+      "0")
+    (rejects s cc)
+    (example s
+      (args Port
+        "(fn consume ((p (mut-slice u16))) unit (uses (write p)) (bounds (stack 256) (steps 1024)) unit) (fn pass ((p (mut-slice Port))) unit (uses (write p)) (bounds (stack 512) (steps 4096)) (let alias p) (consume alias) unit)")
+      "0")
+    (rejects s cc)
+    (example s
+      (args Replica
+        "(fn violate ((p (mut-ref Replica))) unit (uses (write p)) (bounds (stack 256) (steps 1024)) (let part (mut-ref p.commit)) unit)")
+      "0")
+    (rejects s cc)
+    (example s Port
+      "(let (mut bytes) (type (array u8 8))) (let ports (view-as Port bytes)) 0")
+    (rejects s cc)
+    (example s
+      (args Port
+        "(fn violate ((xs (mut-slice Port))) unit (uses (write xs)) (bounds (stack 256) (steps 1024)) (when (> (len xs) 0) (set! (at xs 0) 0)) unit)")
+      "0")
+    (rejects s cc)
+    (example s
+      (args Nonzero
+        "(contract divide (params (xs (slice NonZeroU64)) (i u64) (x u64)) (returns u64) (uses (read xs)) (bounds (stack 256) (steps 1024)) (requires (<= i (len xs))) (ensures (== result (/ x (at xs i))))) (fn divide (xs i x) (/ x (at xs i)))")
+      "0")
+    (rejects s cc)
+    (example s
+      (args Replica
+        "(contract order (params (x Replica)) (returns bool) (bounds (stack 256) (steps 1024)) (ensures result)) (fn order (x) (< x.commit x.term))")
+      "0")
+    (rejects s cc)
+    unit)
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 262144) (heap 67108864) (steps 18000000000000000000))
+
+    (need (== (argc) 2) "pass a fresh workspace path")
+    (let (mut workspace) (type Launch))
+    (start (ref workspace) (argv 1))
+    (for i 0 2
+      (let (mut s) (type Launch))
+      (start (ref s) (path (ref workspace) (select (== i 0) "@/dev" "@/release")))
+      (run (ref s) (select (== i 0) dev release)))
+
+    0))
