@@ -1,7 +1,7 @@
 (module Main
   (export main compile backend)
   (import Normalize Arena Lex Parse Check Mir Vcgen Solver Kernel Opt X64 Elf64 TVal
-    Direct ARM64 Wasm32 Diag Inspect Fmt Mutate Session RunCmd)
+    Direct DirectSources ARM64 Wasm32 Diag Inspect Fmt Mutate Session RunCmd)
 
   (fn backend
     ((fs (mut-slice Proc))
@@ -60,7 +60,7 @@
   (fn compile ((source (slice u8)) (release bool) (o (ref Buffer)) (cert (ref Buffer)))
     u64
     (uses linux (trust Arena.mmap) (read source) (write o cert))
-    (bounds (stack 17248) (heap 10584064) (steps 7570997636497834390))
+    (bounds (stack 17272) (heap 18972672) (steps 7571414636498426518))
     (spec
       (requires
         (<= (len source) 1048576)
@@ -78,12 +78,13 @@
     (let tokens (view-as Token (mmap 786432)))
     (let raw (view-as Node (mmap 1310720)))
     (let count (lex source tokens))
-    (let parsed (parse (window tokens 0 count) raw))
-    (when (== parsed 0) (return 3))
-    (when (== (at raw 2 kind) Tok.Pure) (return 4))
-    (let facts (view-as Fact (mmap 6291456)))
+    (let size (parse (window tokens 0 count) raw))
+    (when (== size 0) (return 3))
     (let (mut path) "<input>")
     (when (> (argc) 3) (set! path (arg-text 3)))
+    (let parsed (portable-contracts path source raw size (mmap 8388608)))
+    (when (== (at raw 2 kind) Tok.Pure) (return 4))
+    (let facts (view-as Fact (mmap 6291456)))
     (when (!= (normalize path source raw parsed (view-as u32 tokens)) parsed)
       (return 9))
     (let n (expand-control raw (at raw 0 end) (view-as Node facts)))
@@ -460,7 +461,7 @@
 
   (fn main () u64
     (uses linux (trust Arena.mmap Session.linux-io))
-    (bounds (stack 2633688) (heap 241197056) (steps 17869222710353136271))
+    (bounds (stack 2633744) (heap 241197056) (steps 17869222710353149051))
     (spec
       (requires (linux-argv))
       (ensures
@@ -585,11 +586,14 @@
     (let (mut image) (type Buffer))
     (set! image.data (mmap 2097152))
     (when (< (len image.data) 2097152) (return 9))
-    (let header (view-as Token (window image.data 0 786432)))
-    (let tree (view-as Node (window image.data 786432 1310720)))
+    (let space (mmap 8388608))
+    (let tree (view-as Node (mmap 1310720)))
+    (when (or (< (len space) 8388608) (< (len tree) 65536)) (return 9))
+    (let header (view-as Token (window space 0 786432)))
     (let count (lex source-bytes header))
-    (let parsed (parse (window header 0 count) tree))
+    (let (mut parsed) (parse (window header 0 count) tree))
     (when (!= parsed 0)
+      (set! parsed (portable-contracts path source-bytes tree parsed space))
       (let nodes (window tree 0 parsed))
       (when (not (baseline-syntax source-bytes nodes))
         (diag-header 4 "this backend does not support checked language extensions")
@@ -648,6 +652,18 @@
         (let code (effect-image view.source view.nodes view.work wasm (ref image)))
         (when (!= code 0) (return code)))
       (body
+        (when (and (not certified) (!= parsed 0) (!= (& (at tree 0 flat) 0x04000000) 0))
+          (when (and (not wasm) (> count 32768))
+            (diag-header 7 "ARM64 input exceeds 32768 tokens")
+            (return 7))
+          (let status
+            (portable-parsed path source-bytes tree
+              (window space 0 792576) wasm
+              (ref image)))
+          (when (!= status 0) (return status))
+          (when wasm
+            (return (save output (ref image) 420 "could not write wasm output")))
+          (return (save output (ref image) 493 "could not write arm64 output")))
         (if wasm
           (body
             (let code (wasm-build source-bytes (ref image)))
