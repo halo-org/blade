@@ -1,6 +1,6 @@
 (module DirectEffects
   (export check-pure fx-error fx-reserved fx-row fx-spelling fx-entry link-space
-    prepare-modules fx-append fx-copy owned-answer)
+    prepare-modules fx-append fx-copy owned-answer literal-branch)
   (import DirectContext Diag Lex Parse X64)
 
   (contract at-node (params (cursor u64) (node u64)) (returns bool)
@@ -357,20 +357,65 @@
 
     false)
 
-  (contract fresh-record (params (c (ref Driver)) (root u64)) (returns u64)
+  (contract fresh-record (params (c (ref Driver)) (root u64) (whole bool)) (returns u64)
     (uses linux (read c))
     (bounds (stack 3448) (steps 598134325510144)))
 
-  (fn fresh-record (c root)
+  (fn fresh-record (c root whole)
     (let init (next-index root))
     (when (not (kind-is c init Tok.Head)) (return 0))
     (let (mut d) (find-decl c init))
     (when (kind-is c d Tok.Fn)
       (let t (after-second c d))
       (when (not (kind-is c t Tok.Name)) (return 0))
-      (set! d (find-decl c t)))
-    (when (not (and (kind-is c d Tok.Struct) (owned-answer c (+ 256 d)))) (return 0))
+      (set! d (find-decl c t))
+      (when (and whole (kind-is c d Tok.Type) (not (constrained c d)))
+        (set! d (at c.symbol d))))
+    (when (not (and (kind-is c d Tok.Struct) (or whole (owned-answer c (+ 256 d)))))
+      (return 0))
     (next-index d))
+
+  (contract literal-branch (params (c (ref Driver)) (id u64)) (returns bool)
+    (uses (read c))
+    (bounds (stack 120) (steps 1073741824))
+    (ensures
+      (implies result
+        (or
+          (== (at c.nodes id kind) (u32 Tok.Body))
+          (== (at c.nodes id kind) (u32 Tok.If))))))
+
+  (fn literal-branch (c id)
+    (when (not (in-pair (kind c id) Tok.If Tok.Body)) (return false))
+    (let end (u64 (next c id)))
+    (let (mut cursor) id)
+    (let (mut literal) false)
+    (assert (<= end 1048576))
+    (for i id end
+      (invariant (>= i id))
+      (when (== i cursor)
+        (let k (kind c i))
+        (let stop (next c i))
+        (set! cursor stop)
+        (cond
+          (on (== k Tok.Bytes) (body (set! literal true)))
+          (on (== k Tok.If) (body (set! cursor (then-block c i))))
+          (on (== k Tok.Body)
+            (body
+              (set! cursor (following i))
+              (when
+                (and
+                  (< cursor stop)
+                  (kind-is c cursor Tok.Let)
+                  (or
+                    (>= (at c.nodes (following cursor) flat) 0x80000000)
+                    (kind-is c (second-index cursor) Tok.Case)))
+                (set! cursor (next c cursor)))
+              (when (or (>= cursor stop) (!= (next c cursor) stop)) (return false))))
+          (body
+            (when (not (and (== k Tok.Assert) (== (at c.nodes i flat) 0xffffffff)))
+              (return false))))))
+
+    literal)
 
   (struct BorrowPlace
     (root u64)
@@ -387,6 +432,8 @@
     (let (mut base) id)
     (let (mut projected) false)
     (let external (zero-word (at c.values d lo)))
+    (let checked (nonzero-word (& (at c.nodes d flat) ContractRole.Mask)))
+    (let mapped (or external (and checked (== c.boundary 128))))
     (assert (<= id 1048576))
     (for hop 0 id
       (invariant (<= hop id))
@@ -397,20 +444,10 @@
         (when (== node x)
           (let k (kind c x))
           (when (!= k Tok.Name)
-            (when (and (not writing) (== k Tok.Bytes))
+            (when (and (not writing) (or (== k Tok.Bytes) (literal-branch c x)))
               (return (BorrowPlace x base false)))
             (let op (word c x))
             (let builtin (and (== k Tok.Head) (zero-word (find-decl c x))))
-            (when (and (not writing) (== k Tok.If))
-              (let yes (next c (next-index x)))
-              (let no (next c yes))
-              (when
-                (and
-                  (== no (second-index yes))
-                  (== (next c x) (second-index no))
-                  (kind-is c (next-index yes) Tok.Bytes)
-                  (kind-is c (next-index no) Tok.Bytes))
-                (return (BorrowPlace x base false))))
             (when
               (and builtin (not writing) (equal op "select") (< (next-index x) stop))
               (let arm (next c (next-index x)))
@@ -420,7 +457,7 @@
                   (kind-is c arm Tok.Bytes)
                   (kind-is c (next-index arm) Tok.Bytes))
                 (return (BorrowPlace x base false))))
-            (let view (and builtin external (equal op "view-as")))
+            (let view (and builtin mapped (equal op "view-as")))
             (when
               (not
                 (or
@@ -465,13 +502,13 @@
           (== (at c.nodes (previous-index root) flat) MutableBinding)
           (or
             (and (not projected) (== id x) (kind-is c (previous-index id) Tok.Set))
-            (nonzero-word (fresh-record c root))))
+            (nonzero-word
+              (fresh-record c root
+                (and checked (zero-word hop) (not projected) (kind-is c id Tok.Ref))))))
         (return (BorrowPlace root base projected)))
       (set! x (next-index root))
       (let builtin
-        (and
-          (!= c.boundary 128)
-          (nonzero-word (& (at c.nodes d flat) ContractRole.Mask))
+        (and checked
           (== (at c.nodes (previous-index root) flat) ImmutableBinding)
           (kind-is c x Tok.Head)
           (zero-word (find-decl c x))))
@@ -481,7 +518,11 @@
         (and writing
           (not external)
           (not (exclusive-ref c x))
-          (not (and builtin (equal (word c x) "window"))))
+          (not
+            (and builtin
+              (or
+                (equal (word c x) "window")
+                (and mapped (equal (word c x) "view-as"))))))
         (effect-error c d x "alias")))
 
     (effect-error c d id "alias")
@@ -503,7 +544,6 @@
 
   (fn loan-checks-pair (c d target param)
     (and
-      (!= c.boundary 128)
       (nonzero-word (& (at c.nodes d flat) ContractRole.Mask))
       (nonzero-word (& (at c.nodes target flat) ContractRole.Mask))
       (== (parameter-access c param) 2)))
@@ -754,7 +794,7 @@
   (contract check-pure (params (c (mut-ref Driver)) (checked (mut-slice u64)))
     (returns unit)
     (uses linux (write c checked))
-    (bounds (stack 4744) (steps 72057594037927936))
+    (bounds (stack 4752) (steps 72057594037927936))
     (ensures
       (== c.pure-roots (old c.pure-roots))
       (== c.pure-upper (old c.pure-upper))
@@ -811,6 +851,8 @@
               (== k Tok.Fn)
               (or (== (owner c d) m) (== (owner c (last-child c d)) m))
               (zero-word (mark-state c d)))
+            (when (and c.has-tests (== (at c.source (at c.nodes (+ d 1) start)) 34))
+              (set! (at c.nodes d flat) (| (at c.nodes d flat) ContractRole.Private)))
             (check-closure c d)))
 
         (let incoming (incoming-modules c false))
@@ -1303,7 +1345,7 @@
     (params (c (mut-ref Driver)) (plan (mut-ref Elaboration)) (link u64) (h u64))
     (returns unit)
     (uses linux (write c plan))
-    (bounds (stack 3616) (steps 1125899906842624)))
+    (bounds (stack 3624) (steps 1125899906842624)))
 
   (fn fx-state (c plan link h)
     (let name (third-index (at plan.links link clause)))
@@ -1319,7 +1361,7 @@
       (set! c.boundary 0)
       (set! ty (next-index ty)))
     (when (and (not parameter) (kind-is c (previous-index binding) Tok.Let))
-      (set! ty (fresh-record c binding)))
+      (set! ty (fresh-record c binding false)))
     (when
       (or
         (zero-word ty)
@@ -1869,7 +1911,7 @@
     (params (c (mut-ref Driver)) (plan (mut-ref Elaboration)) (h u64) (outer u64))
     (returns u64)
     (uses linux (write c plan))
-    (bounds (stack 3784) (steps 18014398509481984)))
+    (bounds (stack 3792) (steps 18014398509481984)))
 
   (fn fx-group (c plan h outer)
     (let (mut scope) outer)
@@ -2076,7 +2118,7 @@
   (contract fx-lower (params (c (mut-ref Driver)) (plan (mut-ref Elaboration)))
     (returns unit)
     (uses linux (write c plan))
-    (bounds (stack 4072) (steps 72057594037927936)))
+    (bounds (stack 4080) (steps 72057594037927936)))
 
   (fn fx-lower (c plan)
     (let job (at plan.jobs plan.current))

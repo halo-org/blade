@@ -64,6 +64,23 @@
       "(contract probe (params (s (mut-slice u8)) (i u64) (j u64) (n u64)) (returns unit) (uses (write s))")
     (let header (args (args parts copy) (args triple probe)))
     (let names "(s i j n)")
+    (let named (args (args parts "(const N u64 2)") probe))
+    (trial s named names "" "(parts (window s 0 N) (window s N N))" 0)
+    (trial s named names "" "(parts (window s 0 N) (window s 2 N))" 0)
+    (trial s named names "" "(parts (window s 0 N) (window s 1 N))" BorrowError)
+    (trial s named names "" "(let N 1) (parts (window s 0 2) (window s N N))"
+      BorrowError)
+    (trial s header names ""
+      "(let k n) (let a (window s 0 k)) (let b (window s k k)) (let c (window s (+ k k) k)) (three a b c)"
+      0)
+    (trial s header names ""
+      "(let k n) (let a (window s 0 k)) (let b (window s k k)) (let c (window s k k)) (three a b c)"
+      BorrowError)
+    (trial s header names ""
+      "(let low n) (let high low) (parts (window s 0 n) (window s high n))" 0)
+    (trial s header names ""
+      "(mut low n) (let high low) (set! low i) (parts (window s 0 low) (window s high n))"
+      BorrowError)
     (trial s header names "" "(parts (window s 0 16) (window s 16 8))" 0)
     (trial s header names "" "(parts (window s 0 i) (window s i (- (len s) i)))" 0)
     (trial s header names "" "(copy (window s i (- (len s) i)) (window s 0 i))" 0)
@@ -145,6 +162,80 @@
         "(contract probe (params (s (slice u8))) (returns u64) (uses (read s))") "(s)"
       ""
       (args "(mut a (Row 0 s))" handle) HandlerError))
+
+  (contract inline-trial
+    (params
+      (s (mut-ref Launch))
+      (header (slice u8))
+      (statement (slice u8))
+      (expected u64)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read header statement))
+    (bounds (stack 131072) (heap 1048576) (steps 576460752303423488)))
+
+  (fn inline-trial (s header statement expected)
+    (let program (args header (args "(test \"loans\"" (join statement "))"))))
+    (save (path s "@/inline.blade") program)
+    (for tier 0 3
+      (execute s (args (compiler-path tier) "test --nonfunc @/inline.blade") expected)
+      (when (== expected BorrowError) (require s (has s.errors "error[E024]") program))
+      (when (== expected PureError) (require s (has s.errors "error[E056]") program))
+      (when (== expected HandlerError)
+        (require s
+          (has s.errors "error[E004]: conflicting or unauthorized effect borrow")
+          program))))
+
+  (contract inline-loans (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615)))
+
+  (fn inline-loans (s)
+    (let pool
+      "(module Pool (pure) (export) (import) (struct Machine (buf (mut-slice u8))) (contract make (params (buf (mut-slice u8))) (returns Machine) (uses (write buf))) (fn make (buf) (Machine buf))")
+    (let factory
+      (args pool
+        "(contract work (params (m (mut-ref Machine))) (returns unit) (uses (write m))) (fn work (m) (set! (at m.buf 0) 7))"))
+    (let data "(mut a (type (array u8 8)))")
+    (inline-trial s factory
+      (args data "(mut m (make a)) (work (mut-ref m)) (assert (== (at a 0) 7))") 0)
+    (inline-trial s factory (args data "(mut m (Machine a)) (work (mut-ref m))") 0)
+    (inline-trial s factory (args data "(let m (make a)) (work (mut-ref m))") PureError)
+    (inline-trial s factory
+      (args data "(mut m (make a)) (set! (at a 0) 9) (work (mut-ref m))") BorrowError)
+    (let copy
+      "(module Copy (pure) (export) (import) (contract f (params (a (mut-slice u8)) (b (slice u8))) (returns unit) (uses (write a) (read b))) (fn f (a b) (set! (at a 0) (at b 0)))")
+    (inline-trial s copy (args data "(f (window a 1 3) (window a 4 4))") 0)
+    (inline-trial s copy (args data "(f (window a 1 3) (window a 2 5))") BorrowError)
+    (inline-trial s copy (args data "(f a (window a 4 4))") PureError)
+    (let kind (args copy "(enum Block u8 (Left 0) (Right 1))"))
+    (inline-trial s kind
+      (args data
+        "(let msg (match Block.Left (case Left \"abc\") (case Right \"xyz\"))) (f a msg) (assert (== (at a 0) 97))")
+      0)
+    (inline-trial s kind
+      (args data
+        "(let msg (match Block.Left (case Left \"abc\") (case Right (window a)))) (f a msg)")
+      PureError)
+    (let state
+      "(module Stamps (export) (import) (struct Counter (n u64)) (effect Clock (contract tick (params) (returns u64))) (contract mark (params (x (mut-slice u8)) (y (mut-slice u8))) (returns u64) (uses Clock (write x y))) (fn mark (x y) (set! (at x 0) 11) (set! (at y 0) 22) (Clock.tick))")
+    (let dispatch
+      (args state
+        "(contract run (params (x (mut-slice u8)) (y (mut-slice u8))) (returns u64) (uses (write x y))) (fn run (x y) (mut c (Counter 41)) (handle (mark x y) (with Clock (state c) (op tick () u64 (set! c.n (+ c.n 1)) c.n))))"))
+    (let split
+      (args dispatch
+        "(contract go (params (buf (mut-slice u8))) (returns u64) (uses (write buf))) (fn go (buf)"))
+    (let check
+      (args data
+        "(assert (== (go a) 42)) (assert (== (at a 0) 11)) (assert (== (at a 4) 22))"))
+    (inline-trial s (args split "(run (window buf 0 4) (window buf 4 4)))") check 0)
+    (inline-trial s
+      (args split "(run (window buf 0 4) (window buf 2 4)))") check BorrowError)
+    (inline-trial s
+      (args split "(let v (view-as u8 buf)) (run (window v 0 4) (window v 4 4)))") check
+      0)
+    (inline-trial s
+      (args split "(let v (view-as u8 buf)) (run (window v 0 4) (window buf 2 4)))")
+      check BorrowError)
+    (inline-trial s (args split "(run buf (window buf 4 4)))") check HandlerError))
 
   (contract host-windows (params (s (mut-ref Launch))) (returns unit)
     (uses (trust Process.scoped-address) linux (write s))
@@ -635,6 +726,7 @@
     (start (mut-ref session) (argv 1))
     (pure-windows (mut-ref session))
     (pure-locals (mut-ref session))
+    (inline-loans (mut-ref session))
     (host-windows (mut-ref session))
     (exercise (mut-ref session))
     (check-elements (mut-ref session))

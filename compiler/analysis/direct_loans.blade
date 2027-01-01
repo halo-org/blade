@@ -111,12 +111,6 @@
         (set! access-mode LoanMode.None))
       (set! row (next c row))))
 
-  (contract scalar-code (params (code u64)) (returns bool)
-    (bounds (stack 24) (steps 16))
-    (ensures (== result (== code (u8 code)))))
-
-  (fn scalar-code (code) (return (== code (u8 code))))
-
   (contract mode (params (c (ref Driver)) (d u64) (p u64)) (returns u64)
     (uses linux (read c))
     (bounds (stack 1272) (steps 562949953421312))
@@ -127,7 +121,7 @@
     (when
       (and
         (kind-is c (following p) Tok.Name)
-        (scalar-code (resolve-type c (following p))))
+        (primitive-element (resolve-type c (following p))))
       (return 0))
     (when
       (and
@@ -304,7 +298,7 @@
     (bounds (stack 144) (steps 536870912)))
 
   (fn erased-enum (c node ty)
-    (when (not (scalar-code (elem ty))) (return false))
+    (when (not (primitive-element (elem ty))) (return false))
     (when (not (kind-is c node Tok.Name)) (set! node (following node)))
     (zero-word (primitive (word c node))))
 
@@ -314,7 +308,7 @@
 
   (fn byte-element (c ty)
     (when (!= (& (type-qualities c ty) NotBytes) 0) (return false))
-    (when (scalar-code ty) (return (numeric (u32 ty))))
+    (when (primitive-element ty) (return (numeric (u32 ty))))
     (let (mut record) (- ty 256))
     (let (mut field) (after-second c record))
     (let (mut offset) (type u64))
@@ -343,7 +337,7 @@
           (let t (resolve-type c (following field)))
           (when (not (in-pair (shape t) LoanShape.Plain LoanShape.Array))
             (return false))
-          (if (not (scalar-code (elem t)))
+          (if (not (primitive-element (elem t)))
             (body
               (when (>= depth (len c.scratch)) (return false))
               (set! (at c.scratch depth) (| (<< record 32) field))
@@ -367,7 +361,10 @@
 
   (fn project (c x id key)
     (when
-      (or (scalar-code (elem x.ty)) (> (shape x.ty) LoanShape.Borrow) (zero-word key))
+      (or
+        (primitive-element (elem x.ty))
+        (> (shape x.ty) LoanShape.Borrow)
+        (zero-word key))
       (reject c id "unresolved borrowed field"))
     (when (not (kind-is c (- (elem x.ty) 256) Tok.Struct))
       (reject c id "not a record loan"))
@@ -599,7 +596,7 @@
     (let (mut ty) (type u64))
     (let (mut storage) Storage.Shared)
     (let tag (kind c base))
-    (when (== tag Tok.Bytes) (set! ty 0x200002))
+    (when (or (== tag Tok.Bytes) (literal-branch c base)) (set! ty 0x200002))
     (when (== tag Tok.Name)
       (let offset (u64 (at c.nodes base start)))
       (let width (u64 (at c.nodes base size)))
@@ -689,7 +686,7 @@
     (when (== x.bytes.root 0) (return x))
     (when (nonzero-word returned)
       (when (not (or (descriptor x.ty) (== (shape x.ty) LoanShape.Array)))
-        (when (or (scalar-code (elem x.ty)) (> (shape x.ty) LoanShape.Borrow))
+        (when (or (primitive-element (elem x.ty)) (> (shape x.ty) LoanShape.Borrow))
           (return (unknown)))
         (set! x.payload true))
       (set! x.erased (erased-enum c (after-second c callee) returned))
@@ -901,28 +898,35 @@
 
   (fn unstable-binder (k) (return (or (== k Tok.Set) (== k Tok.Ref) (== k Tok.For))))
 
-  (contract stable-index (params (c (ref Driver)) (d u64) (a u64) (b u64) (wide bool))
-    (returns bool)
-    (uses (read c))
-    (bounds (stack 224) (steps 8796093022208)))
+  (contract stable-index (params (c (ref Driver)) (d u64) (a u64) (b u64)) (returns u64)
+    (uses linux (read c))
+    (bounds (stack 1048) (steps 8796093022208)))
 
-  (fn stable-index (c d a b wide)
+  (fn stable-index (c d a b)
     (when (kind-is c a Tok.Integer)
-      (return
+      (when
         (and
           (kind-is c b Tok.Integer)
           (nonzero-word (at c.nodes a size))
-          (equal (word c a) (word c b)))))
+          (equal (word c a) (word c b)))
+        (return a))
+      (return 0))
     (when (or (not (value-name c a)) (not (value-name c b)) (not (same c a b)))
-      (return false))
+      (return 0))
     (let (mut binder) (find-parameter c (second-index d) a))
-    (let (mut induction) false)
     (let end (u64 (next c d)))
     (assert (<= end 1048576))
     (let first (u64 (last-child c d)))
+    (let (mut closed) (type u64))
     (for i first end
       (invariant (>= i first))
-      (when (and (kind-is c i Tok.Params) (contains c i a)) (return false))
+      (when
+        (and
+          (in-pair (kind c i) Tok.Body Tok.When)
+          (> (next c i) closed)
+          (or (>= a (next c i)) (>= b (next c i))))
+        (set! closed (next c i)))
+      (when (and (kind-is c i Tok.Params) (contains c i a)) (return 0))
       (when (and (< (following i) (next c i)) (same c (following i) a))
         (when (unstable-binder (kind c i))
           (when
@@ -931,36 +935,60 @@
               (not (kind-is c i Tok.For))
               (not (active-binding a (last-child c i) (next c i)))
               (not (active-binding b (last-child c i) (next c i))))
-            (return false))
-          (set! binder (following i))
-          (set! induction true))
+            (return 0))
+          (set! binder (following i)))
         (when (binding-form (kind c i))
           (when
             (or
               (nonzero-word binder)
+              (< i closed)
               (> (next c i) a)
               (> (next c i) b)
               (!= (at c.nodes i flat) ImmutableBinding))
-            (return false))
+            (return 0))
           (set! binder (following i)))))
 
-    (when induction (return true))
-    (when (zero-word binder) (return false))
-    (set! binder (following binder))
-    (return
-      (or
-        (not wide)
-        (in-pair (kind c binder) Tok.Integer Tok.Len)
-        (and
-          (or
-            (and (kind-is c binder Tok.Name) (not (kind-is c (- binder 2) Tok.Let)))
-            (kind-is c binder Tok.Head))
-          (equal (word c binder) "u64")))))
+    (when (nonzero-word binder) (return binder))
+    (let decl (find-decl c a))
+    (when
+      (and
+        (nonzero-word decl)
+        (kind-is c decl Tok.Const)
+        (kind-is c (second-index decl) Tok.Name)
+        (equal (word c (second-index decl)) "u64")
+        (kind-is c (third-index decl) Tok.Integer))
+      (return (following decl)))
+    (return 0))
+
+  (contract wide-index (params (c (ref Driver)) (d u64) (binder u64)) (returns u64)
+    (uses linux (read c))
+    (bounds (stack 1144) (steps 13194139533312)))
+
+  (fn wide-index (c d binder)
+    (for hop 0 128
+      (invariant (<= hop 128))
+      (when (zero-word binder) (return 0))
+      (when (kind-is c binder Tok.Integer) (return binder))
+      (let form (kind c (previous-index binder)))
+      (when (== form Tok.Const) (return (second-index binder)))
+      (when (== form Tok.For) (return binder))
+      (let init (following binder))
+      (when (in-pair (kind c init) Tok.Integer Tok.Len) (return binder))
+      (if (and (== form Tok.Let) (value-name c init))
+        (body
+          (set! binder (stable-index c d init init)))
+        (body
+          (when
+            (and (in-pair (kind c init) Tok.Head Tok.Name) (equal (word c init) "u64"))
+            (return binder))
+          (return 0))))
+
+    (return 0))
 
   (contract ends-at (params (c (ref Driver)) (d u64) (start u64) (cut u64))
     (returns bool)
-    (uses (read c))
-    (bounds (stack 304) (steps 35184372088832)))
+    (uses linux (read c))
+    (bounds (stack 1208) (steps 70368744177664)))
 
   (fn ends-at (c d start cut)
     (let count (next c start))
@@ -969,13 +997,13 @@
         (kind-is c start Tok.Integer)
         (equal (word c start) "0")
         (kind-is c count Tok.Name))
-      (return (stable-index c d count cut false)))
+      (return (nonzero-word (stable-index c d count cut))))
     (return
       (and
         (kind-is c count Tok.Sub)
         (== (next c count) (third-index count))
-        (stable-index c d (following count) cut true)
-        (stable-index c d start (second-index count) true))))
+        (nonzero-word (wide-index c d (stable-index c d (following count) cut)))
+        (nonzero-word (wide-index c d (stable-index c d start (second-index count)))))))
 
   (struct RangeOrder
     (terms (array Inst 31))
@@ -1063,18 +1091,18 @@
   (fn range-atom (c g i)
     (when (zero-word g.fuel) (return 0))
     (set! g.fuel (previous-index g.fuel))
-    (when (kind-is c i Tok.Integer)
-      (return (endpoint g EndpointKind.Literal (number c i) ValueType.U64)))
-    (when (not (value-name c i)) (return 0))
-    (let p (find-parameter c (second-index g.fn-id) i))
-    (when (nonzero-word p)
-      (let ty (primitive-scalar c (following p) ValueType.U64))
-      (when (and (>= ty ValueType.U8) (stable-index c g.fn-id i i false))
-        (return (endpoint g EndpointKind.Symbol (at c.symbol i) (u8 ty))))
-      (return 0))
-    (when (stable-index c g.fn-id i i true)
-      (return (endpoint g EndpointKind.Symbol (at c.symbol i) ValueType.U64)))
-    (return 0))
+    (when (not (kind-is c i Tok.Integer))
+      (let p (stable-index c g.fn-id i i))
+      (when (zero-word p) (return 0))
+      (when (kind-is c p Tok.Head)
+        (let ty (primitive-scalar c (following p) ValueType.U64))
+        (when (< ty ValueType.U8) (return 0))
+        (return (endpoint g EndpointKind.Symbol (at c.symbol p) (u8 ty))))
+      (set! i (wide-index c g.fn-id p))
+      (when (zero-word i) (return 0))
+      (when (not (kind-is c i Tok.Integer))
+        (return (endpoint g EndpointKind.Symbol (at c.symbol i) ValueType.U64))))
+    (return (endpoint g EndpointKind.Literal (number c i) ValueType.U64)))
 
   (contract range-term (params (c (ref Driver)) (g (mut-ref RangeOrder)) (i u64))
     (returns u64)
@@ -1363,7 +1391,7 @@
         (and
           (!= x.payload y.payload)
           (== x.bytes.root y.bytes.root)
-          (scalar-code (elem metadata))
+          (primitive-element (elem metadata))
           (<= (shape metadata) LoanShape.Borrow)
           (separate x.bytes y.bytes))))
     (return
@@ -1485,7 +1513,7 @@
           (and
             (nonzero-word d)
             (canonical c d)
-            (scalar-code (resolve-type c (after-second c d)))
+            (primitive-element (resolve-type c (after-second c d)))
             (not (conflicting-argument c d false))))))
 
     false)
@@ -1499,7 +1527,7 @@
   (fn access (c s id x writing)
     (let moving
       (and (nonzero-word x.via) (== (at s.items (previous-index x.via) moved) id)))
-    (when (and writing x.copied (or x.payload (not (scalar-code (elem x.ty)))))
+    (when (and writing x.copied (or x.payload (not (primitive-element (elem x.ty)))))
       (reject c id "a copied record cannot confer write access to borrowed storage"))
     (when (and writing (or (not x.writable) (== x.bytes.storage Storage.Unknown)))
       (die-msg c id BorrowError "invalid borrow" "write requires a known exclusive loan"
@@ -1526,7 +1554,7 @@
           (kind-is c (previous-index b.name) Tok.Set)
           (active-binding id b.start b.stop)
           (nonzero-word x.bytes.root)
-          (not (scalar-code (elem x.ty)))
+          (not (primitive-element (elem x.ty)))
           (prefixed (word c b.name) (word c x.bytes.root))
           (not
             (and
@@ -1575,7 +1603,7 @@
     (bounds (stack 1336) (steps 281474976710656)))
 
   (fn borrowed-fields (c ty shared)
-    (when (scalar-code (elem ty)) (return false))
+    (when (primitive-element (elem ty)) (return false))
     (let (mut record) (- (elem ty) 256))
     (let (mut cursor) (type u64))
     (let (mut depth) (type u64))
@@ -1604,7 +1632,7 @@
                 (in-pair (shape ty) LoanShape.MutSlice LoanShape.Borrow)
                 (and shared (descriptor ty)))
               (return true))
-            (when (and (value-aggregate ty) (not (scalar-code (elem ty))))
+            (when (and (value-aggregate ty) (not (primitive-element (elem ty))))
               (when (>= depth (len c.scratch)) (return true))
               (set! (at c.scratch depth) (| (<< record 32) cursor (<< (u64 shared) 31)))
               (set! depth (following depth))
@@ -1744,7 +1772,7 @@
           (set! until (next c j))))
       (when (mentioned c j name)
         (let x (path c s j))
-        (when (or x.payload (not (scalar-code x.ty))) (set! last until))))
+        (when (or x.payload (not (primitive-element x.ty))) (set! last until))))
 
     last)
 
@@ -1766,7 +1794,7 @@
         (zero-word x.via)
         (!= x.bytes.storage Storage.Local)
         (!= (shape x.ty) LoanShape.Plain)
-        (scalar-code x.ty) x.payload x.copied
+        (primitive-element x.ty) x.payload x.copied
         (not (same c site x.bytes.root)))
       (return false))
     (let index (previous-index x.via))
@@ -1889,7 +1917,8 @@
           (when (nonzero-word ty)
             (when (alias-type ty)
               (reject c j "unknown loan provenance across a value branch"))
-            (when (or (scalar-code ty) (owned-answer c ty)) (set! after (next c j)))))))
+            (when (or (primitive-element ty) (owned-answer c ty))
+              (set! after (next c j)))))))
     (when (not (and paired (kind-is c init Tok.If))) (return 0))
     (let yes (then-block c init))
     (let no (next c yes))
@@ -1961,7 +1990,7 @@
           (let item (resolve-type c payload))
           (when (and (value-aggregate item) (not (borrowed-fields c item true)))
             (set! x.ty item))))
-      (when (scalar-code x.ty)
+      (when (primitive-element x.ty)
         (when
           (and
             (== form MutableBinding)
@@ -2133,7 +2162,7 @@
       (when (kind-is c q Tok.Ref) (return false)))
 
     (let ty (resolve-type c result))
-    (or (scalar-code ty) (owned-answer c ty)))
+    (or (primitive-element ty) (owned-answer c ty)))
 
   (contract hold-input
     (params
@@ -2544,7 +2573,10 @@
 
     (when x.payload (return 0))
     (let tag (kind c root))
-    (when (and (== x.bytes.storage Storage.Shared) (in-pair tag Tok.Bytes Tok.Const))
+    (when
+      (and
+        (== x.bytes.storage Storage.Shared)
+        (or (in-pair tag Tok.Bytes Tok.Const) (literal-branch c root)))
       (return Independent))
     (when (call-form tag)
       (let callee (target c root))
