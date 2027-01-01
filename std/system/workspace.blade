@@ -1,0 +1,193 @@
+(module Workspaces
+  (export Workspace WorkspaceStatus Layout Span WorkspaceU32 WorkspaceU64 layout-init
+    layout-used layout-reserve workspace-empty workspace-size workspace-map
+    workspace-bytes workspace-u32 workspace-u64)
+  (import)
+
+  (axiom mmap (linux.anonymous-private-zeroed) (failure-empty-slice))
+
+  (const MaxBytes u64 0xffffffffffffffff)
+
+  (enum WorkspaceStatus u32
+    (Ok 0)
+    (Oom 1)
+    (Invalid 2)
+    (Overflow 3))
+
+  (struct Layout
+    (inv (<= self.used self.capacity))
+    (used u64)
+    (capacity u64))
+
+  (struct Span (open-record)
+    (offset u64)
+    (size u64))
+
+  (struct Workspace
+    (buf (mut-slice u8)))
+
+  (struct WorkspaceU32 (open-record)
+    (status WorkspaceStatus)
+    (items (mut-slice u32)))
+
+  (struct WorkspaceU64 (open-record)
+    (status WorkspaceStatus)
+    (items (mut-slice u64)))
+
+  (contract layout-init (params (capacity u64)) (returns Layout)
+    (uses)
+    (bounds (stack 40) (heap 0) (steps 5))
+    (ensures (== result.used 0) (== result.capacity capacity)))
+
+  (fn layout-init (capacity) (return (Layout 0 capacity)))
+
+  (contract layout-used (params (l (ref Layout))) (returns u64)
+    (uses (read l))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (ensures (unchanged l) (== result l.used)))
+
+  (fn layout-used (l) (return l.used))
+
+  (contract layout-reserve
+    (params
+      (l (mut-ref Layout))
+      (count u64)
+      (stride u64)
+      (align u64)
+      (out (mut-ref Span))) (returns WorkspaceStatus)
+    (uses (write l out))
+    (bounds (stack 56) (heap 0) (steps 107))
+    (requires (disjoint l out))
+    (ensures
+      (implies (!= result WorkspaceStatus.Ok) (unchanged l))
+      (implies (!= result WorkspaceStatus.Ok) (unchanged out))
+      (implies
+        (== result WorkspaceStatus.Ok)
+        (and
+          (> count 0)
+          (> stride 0)
+          (> align 0)
+          (<= align 4096)
+          (== (& align (- align 1)) 0)
+          (>= out.offset (old l.used))
+          (== (& out.offset (- align 1)) 0)
+          (== out.offset (& (+ (old l.used) (- align 1)) (^ MaxBytes (- align 1))))
+          (== out.size (* count stride))
+          (<= out.size (- l.capacity out.offset))
+          (== l.used (+ out.offset out.size))))))
+
+  (fn layout-reserve (l count stride align out)
+    (when (or (== count 0) (== stride 0) (== align 0) (> align 4096))
+      (return WorkspaceStatus.Invalid))
+    (let mask (- align 1))
+    (when (!= (& align mask) 0) (return WorkspaceStatus.Invalid))
+    (when (> l.used (- MaxBytes mask)) (return WorkspaceStatus.Overflow))
+    (let start (& (+ l.used mask) (^ MaxBytes mask)))
+    (when (> count (/ (- MaxBytes start) stride)) (return WorkspaceStatus.Overflow))
+    (when (> start l.capacity) (return WorkspaceStatus.Oom))
+    (when (> count (/ (- l.capacity start) stride)) (return WorkspaceStatus.Oom))
+    (let size (u64 (* count stride)))
+    (let end (+ start size))
+    (assert (<= end l.capacity))
+    (set! l.used end)
+    (set! out.offset start)
+    (set! out.size size)
+    (return WorkspaceStatus.Ok))
+
+  (contract workspace-size (params (w (ref Workspace))) (returns u64)
+    (uses (read w))
+    (bounds (stack 16) (heap 0) (steps 4))
+    (ensures (unchanged w) (== result (len w.buf))))
+
+  (fn workspace-size (w) (return (len w.buf)))
+
+  (contract workspace-empty (params) (returns Workspace)
+    (uses)
+    (bounds (stack 40) (heap 0) (steps 6))
+    (ensures (== (workspace-size result) 0)))
+
+  (fn workspace-empty () (let (mut w) (type Workspace)) (return w))
+
+  (contract workspace-map (params (os linux) (w (mut-ref Workspace)) (n u64))
+    (returns WorkspaceStatus)
+    (uses linux (trust mmap) (write w))
+    (bounds (stack 40) (heap 1073741824) (steps 35))
+    (ensures
+      (implies (!= result WorkspaceStatus.Ok) (unchanged w))
+      (implies
+        (== result WorkspaceStatus.Ok)
+        (and (> n 0) (<= n 1073741824) (== (len w.buf) n)))))
+
+  (fn workspace-map (os w n)
+    (when (> n 1073741824) (return WorkspaceStatus.Invalid))
+    (when (or (== n 0) (!= (len w.buf) 0)) (return WorkspaceStatus.Invalid))
+    (set! w.buf (mmap os n))
+    (when (!= (len w.buf) n) (return WorkspaceStatus.Oom))
+    (return WorkspaceStatus.Ok))
+
+  (contract workspace-bytes (params (w (mut-ref Workspace))) (returns (mut-slice u8))
+    (uses (write w))
+    (bounds (stack 24) (heap 0) (steps 3))
+    (ensures (unchanged w) (== (len result) (len (old w.buf)))))
+
+  (fn workspace-bytes (w) (return w.buf))
+
+  (contract view-status (params (capacity u64) (span Span) (width u64))
+    (returns WorkspaceStatus)
+    (uses (read span))
+    (bounds (stack 32) (heap 0) (steps 47))
+    (requires (> width 0))
+    (ensures
+      (unchanged span)
+      (implies
+        (== result WorkspaceStatus.Ok)
+        (and
+          (> span.size 0)
+          (<= span.offset capacity)
+          (<= span.size (- capacity span.offset))
+          (== (% span.size width) 0)
+          (== (% span.offset width) 0)))))
+
+  (fn view-status (capacity span width)
+    (when (or (== span.size 0) (!= (% span.offset width) 0) (!= (% span.size width) 0))
+      (return WorkspaceStatus.Invalid))
+    (when (> span.size (- MaxBytes span.offset)) (return WorkspaceStatus.Overflow))
+    (when (> span.offset capacity) (return WorkspaceStatus.Oom))
+    (when (> span.size (- capacity span.offset)) (return WorkspaceStatus.Oom))
+    (return WorkspaceStatus.Ok))
+
+  (contract workspace-u32 (params (w (mut-ref Workspace)) (span Span))
+    (returns WorkspaceU32)
+    (uses (write w) (read span))
+    (bounds (stack 192) (heap 0) (steps 78))
+    (ensures
+      (unchanged w)
+      (unchanged span)
+      (implies (!= result.status WorkspaceStatus.Ok) (== (len result.items) 0))
+      (implies
+        (== result.status WorkspaceStatus.Ok)
+        (== (len result.items) (/ span.size 4)))))
+
+  (fn workspace-u32 (w span)
+    (let status (view-status (len w.buf) span 4))
+    (when (!= status WorkspaceStatus.Ok)
+      (return (WorkspaceU32 status (view-as u32 (window w.buf 0 0)))))
+    (return (WorkspaceU32 status (view-as u32 (window w.buf span.offset span.size)))))
+
+  (contract workspace-u64 (params (w (mut-ref Workspace)) (span Span))
+    (returns WorkspaceU64)
+    (uses (write w) (read span))
+    (bounds (stack 192) (heap 0) (steps 78))
+    (ensures
+      (unchanged w)
+      (unchanged span)
+      (implies (!= result.status WorkspaceStatus.Ok) (== (len result.items) 0))
+      (implies
+        (== result.status WorkspaceStatus.Ok)
+        (== (len result.items) (/ span.size 8)))))
+
+  (fn workspace-u64 (w span)
+    (let status (view-status (len w.buf) span 8))
+    (when (!= status WorkspaceStatus.Ok)
+      (return (WorkspaceU64 status (view-as u64 (window w.buf 0 0)))))
+    (return (WorkspaceU64 status (view-as u64 (window w.buf span.offset span.size))))))

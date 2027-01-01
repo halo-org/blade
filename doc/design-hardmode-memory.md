@@ -42,14 +42,16 @@ Use `Workspaces` outside the pure module. All offsets and sizes are in bytes.
    `(workspace-map 0 (mut-ref w) n)` once for the required extent. This
    needs `linux` and `(trust Workspaces.mmap)`. The mapping must be empty
    and n must be in 1 through 1073741824. A successful mapping supplies n
-   zeroed bytes for the lifetime of the process.
+   zeroed bytes for the lifetime of the process. Read the mapped length
+   with `(workspace-size (ref w))`.
 3. Check `WorkspaceStatus` before using any result. `Ok` means success.
    `Invalid` denotes bad dimensions, alignment or mapping arguments,
    `Overflow` denotes unrepresentable arithmetic and `Oom` denotes too
    little capacity or a failed mapping.
 4. For a single typed loan, `(workspace-u32 (mut-ref w) span)` and
    `(workspace-u64 (mut-ref w) span)` check the range, alignment and whole
-   element count. Read `items` only when `status` is `WorkspaceStatus.Ok`.
+   element count. Check the status before accessing the items. Bind the
+   result to a mutable local to write through the typed view.
    For simultaneous loans, pass `(workspace-bytes (mut-ref w))` to a host
    function. Partition its slice parameter with `window` and use `view-as`
    only on suitably aligned windows of byte-safe layouts.
@@ -76,11 +78,14 @@ E053. See [resource bounds](types-and-resources.md#bound-a-scan-by-the-input-len
 ## Reuse storage
 
 In `Scratch`, `(scratch-init buf)` starts a sealed cursor over a caller's
-mutable byte slice. Save `(scratch-mark (ref s))` before temporary work.
+mutable byte slice. Its used length never exceeds
+`(scratch-capacity (ref s))`. Save `(scratch-mark (ref s))` before temporary work.
 `(scratch-try-reserve (mut-ref s) n (mut-ref out))` advances by n and
 writes the previous offset and size n to a `ScratchSpan`. If n exceeds
 remaining capacity it returns false without changing the cursor or span.
-Borrow a window of the used prefix from `(scratch-bytes (mut-ref s))`.
+Write a byte with `(scratch-put (mut-ref s) index byte)`. An index outside
+the used prefix returns false without a write. Read a window of the prefix
+from `(scratch-bytes (mut-ref s))`.
 End all such loans before `(scratch-rewind (mut-ref s) mark)`. Rewinding
 past the current end returns false without moving it. Rewind does not
 clear memory. Discard spans in the retired suffix before reusing it.
