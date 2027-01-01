@@ -2,15 +2,17 @@
   (export main)
   (import Mir Vcgen Solver Kernel Cache NativeTest)
 
-  (fn tag-sweep
-    ((code (slice Inst))
+  (contract tag-sweep
+    (params
+      (code (slice Inst))
       (goals (slice VC))
       (cert (mut-slice u64))
       (scratch (mut-slice u64))
-      (wide bool)) u64
+      (wide bool)) (returns u64)
     (uses (read code goals) (write cert scratch))
-    (bounds (stack 32768) (steps 18446744073709551615))
+    (bounds (stack 32768) (steps 18446744073709551615)))
 
+  (fn tag-sweep (code goals cert scratch wide)
     (let (mut rows) (type (array CacheEntry 16)))
     (let (mut data) (type (array u8 4096)))
     (let (mut reference) (type (array u64 4)))
@@ -32,15 +34,18 @@
             (set! (at bytes (+ body-start j)) (at reference j)))))
 
       (set! (at rows slot root) (+ 1 (* slot 2)))
-      (set! (at rows slot hit) true)
+      (set! (at rows slot hit) 1)
       (set! (at rows slot index) start)
-      (set! (at rows slot records) bytes))
+      (set! (at rows slot records) (* 256 slot))
+      (set! (at rows slot records-size) (len bytes)))
 
     (let (mut accepts) (type u64 0))
     (for tag 0 65536
       (let slot (% (+ tag (>> tag 8)) 16))
       (let pos (+ 72 (* 6 slot)))
-      (let bytes (at rows slot records))
+      (let base (at rows slot records))
+      (let room-size (at rows slot records-size))
+      (let bytes (window data base room-size))
       (set! (at bytes pos) tag)
       (set! (at bytes (+ pos 1)) (>> tag 8))
       (let words (& tag 0x7fff))
@@ -50,7 +55,7 @@
       (let sentinel 0xc0ffeebabe)
       (set! (at cert expected) sentinel)
       (let root (+ 1 (* slot 2)))
-      (let n (cache-search rows root code goals 1 cert scratch))
+      (let n (cache-search rows root code goals 1 cert scratch data))
       (assert (and (== n expected) (== (at cert expected) sentinel)))
       (assert (== (at rows 0 last-row) slot))
       (let advance (select (== n 0) (u64 0) (+ 2 (* words width))))
@@ -75,27 +80,30 @@
     (flips u64)
     (hits u64))
 
-  (fn replay-sweep
-    ((code (slice Inst))
+  (contract replay-sweep
+    (params
+      (code (slice Inst))
       (goals (slice VC))
       (cert (mut-slice u64))
       (scratch (mut-slice u64))
       (wide bool)
-      (stats (ref Probes))) unit
+      (stats (mut-ref Probes))) (returns unit)
     (uses (read code goals) (write cert scratch stats))
-    (bounds (stack 32768) (steps 18446744073709551615))
+    (bounds (stack 32768) (steps 18446744073709551615)))
 
+  (fn replay-sweep (code goals cert scratch wide stats)
     (let (mut table) (type (array CacheEntry 64)))
     (let (mut data) (type (array u8 12288)))
     (let frame (select wide (u64 34) (u64 6)))
     (assert (== (solve code goals 1 cert scratch) 4))
     (for i 0 64
-      (let row (ref (at table i)))
+      (let row (mut-ref (at table i)))
       (set! row.root (+ 1 (* i 2)))
-      (set! row.hit true)
+      (set! row.hit 1)
       (set! row.index (+ 72 (% i 8)))
-      (set! row.records (window data (* i 192) (+ row.index frame 32)))
-      (let bytes (window row.records row.index frame))
+      (set! row.records (* i 192))
+      (set! row.records-size (+ row.index frame 32))
+      (let bytes (window data (+ row.records row.index) frame))
       (set! (at bytes 0) 4)
       (set! (at bytes 1) (select wide 128 0))
       (for j 0 4
@@ -107,56 +115,59 @@
       (let rows (window table 0 width))
       (for slot 0 width
         (let root (at rows slot root))
-        (let original (at rows slot records))
+        (let original (at rows slot records-size))
+        (let base (at rows slot records))
         (let pos (at rows slot index))
         (set! (at rows 0 last-row) 255)
         (set! (at cert 0) sentinel)
-        (assert (== (cache-search rows (- root 1) code goals 1 cert scratch) 0))
-        (assert (== (cache-search rows root code goals 2 cert scratch) 0))
+        (assert (== (cache-search rows (- root 1) code goals 1 cert scratch data) 0))
+        (assert (== (cache-search rows root code goals 2 cert scratch data) 0))
         (assert (and (== (at cert 0) sentinel) (== (at rows slot index) pos)))
         (set! stats.rejects (+ stats.rejects 2))
         (for kept 0 frame
-          (set! (at rows slot records) (window original 0 (+ pos kept 32)))
-          (let n (cache-search rows root code goals 1 cert scratch))
+          (set! (at rows slot records-size) (+ pos kept 32))
+          (let n (cache-search rows root code goals 1 cert scratch data))
           (assert (and (== n 0) (not (verify code goals 1 cert n scratch))))
           (assert (== (at rows 0 last-row) slot))
           (assert (and (== (at cert 0) sentinel) (== (at rows slot index) pos)))
           (set! stats.rejects (+ stats.rejects 1)))
 
-        (set! (at rows slot records) original)
+        (set! (at rows slot records-size) original)
         (set! (at cert 4) sentinel)
         (when (== width 64)
           (for bit 0 (* 8 (- frame 2))
             (let offset (+ pos 2 (/ bit 8)))
-            (let saved (at original offset))
-            (set! (at original offset) (^ saved (u8 (<< 1 (% bit 8)))))
-            (let count (cache-search rows root code goals 1 cert scratch))
+            (let saved (at data (+ base offset)))
+            (set! (at data (+ base offset)) (^ saved (u8 (<< 1 (% bit 8)))))
+            (let count (cache-search rows root code goals 1 cert scratch data))
             (assert (and (== count 4) (not (verify code goals 1 cert count scratch))))
             (assert
               (and (== (at cert 4) sentinel) (== (at rows slot index) (+ pos frame))))
-            (set! (at original offset) saved)
+            (set! (at data (+ base offset)) saved)
             (set! (at rows slot index) pos)
             (set! stats.flips (+ stats.flips 1))))
-        (let n (cache-search rows root code goals 1 cert scratch))
+        (let n (cache-search rows root code goals 1 cert scratch data))
         (assert (and (== n 4) (verify code goals 1 cert n scratch)))
         (assert (== (at cert 4) sentinel))
         (set! stats.hits (+ stats.hits 1))
-        (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+        (assert (== (cache-search rows root code goals 1 cert scratch data) 0))
         (assert (== (at rows slot index) (+ pos frame)))
         (set! (at rows slot index) pos)
         (set! stats.rejects (+ stats.rejects 1))))
 
     unit)
 
-  (fn mixed-streams
-    ((code (slice Inst))
+  (contract mixed-streams
+    (params
+      (code (slice Inst))
       (goals (slice VC))
       (cert (mut-slice u64))
       (scratch (mut-slice u64))
-      (stats (ref Probes))) unit
+      (stats (mut-ref Probes))) (returns unit)
     (uses (read code goals) (write cert scratch stats))
-    (bounds (stack 32768) (steps 18446744073709551615))
+    (bounds (stack 32768) (steps 18446744073709551615)))
 
+  (fn mixed-streams (code goals cert scratch stats)
     (let (mut table) (type (array CacheEntry 64)))
     (let (mut data) (type (array u8 12288)))
     (let (mut proof) (type (array u64 4)))
@@ -167,9 +178,10 @@
 
     (for i 0 64
       (set! (at table i root) (+ 3 (* i 5)))
-      (set! (at table i hit) true)
+      (set! (at table i hit) 1)
       (set! (at table i index) 72)
-      (set! (at table i records) (window data (* 192 i) 192)))
+      (set! (at table i records) (* 192 i))
+      (set! (at table i records-size) 192))
 
     (let sentinel 0xbadc0ffee)
     (for width 1 65
@@ -177,34 +189,41 @@
       (for slot 0 width
         (let root (at rows slot root))
         (let start (+ 72 (% (+ width (* slot 3)) 8)))
-        (let bytes (window data (* slot 192) (+ start 40 32)))
-        (set! (at rows slot records) bytes)
+        (let base (* slot 192))
+        (let room-size (+ start 40 32))
+        (set! (at rows slot records-size) room-size)
         (let first-wide (== (% (+ width slot) 2) 0))
         (let boundary (+ start (select first-wide (u64 34) (u64 6))))
         (for index 0 2
           (let pos (select (== index 0) start boundary))
           (let wide (== first-wide (== index 0)))
-          (set! (at bytes pos) 4)
-          (set! (at bytes (+ pos 1)) (select wide 128 0))
+          (set! (at (window data base room-size) pos) 4)
+          (set! (at (window data base room-size) (+ pos 1)) (select wide 128 0))
           (for j 0 4
             (if wide
               (body
-                (set! (at (view-as u64 (window bytes (+ pos 2) 32)) j) (at proof j)))
+                (set!
+                  (at
+                    (view-as u64 (window (window data base room-size) (+ pos 2) 32)) j)
+                  (at proof j)))
               (body
-                (set! (at bytes (+ pos 2 j)) (at proof j))))))
+                (set! (at (window data base room-size) (+ pos 2 j)) (at proof j))))))
 
         (let first-bits (select first-wide (u64 256) (u64 32)))
         (for trial 0 289
           (let clean (== trial 288))
           (let first (< trial first-bits))
           (let offset (select clean start (+ start (select first 2 4) (/ trial 8))))
-          (let before (at bytes offset))
-          (when (not clean) (set! (at bytes offset) (^ before (u8 (<< 1 (% trial 8))))))
+          (let before (at (window data base room-size) offset))
+          (when (not clean)
+            (set!
+              (at (window data base room-size) offset)
+              (^ before (u8 (<< 1 (% trial 8))))))
           (set! (at rows slot index) start)
           (set! (at rows 0 last-row) (u8 (% (+ slot 1) width)))
           (set! (at cert 4) sentinel)
           (for index 0 2
-            (let n (cache-search rows root code goals 1 cert scratch))
+            (let n (cache-search rows root code goals 1 cert scratch data))
             (assert (and (== n 4) (== (at cert 4) sentinel)))
             (assert (== (at rows 0 last-row) slot))
             (assert
@@ -219,23 +238,25 @@
                 (for j 0 4
                   (assert (== (at cert j) (at proof j)))))))
 
-          (set! (at bytes offset) before))
+          (set! (at (window data base room-size) offset) before))
 
-        (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+        (assert (== (cache-search rows root code goals 1 cert scratch data) 0))
         (assert (== (at rows slot index) (+ start 40)))
         (set! stats.hits (+ stats.hits 2))
         (set! stats.rejects (+ stats.rejects 1))))
 
     unit)
 
-  (fn interleaved
-    ((code (slice Inst))
+  (contract interleaved
+    (params
+      (code (slice Inst))
       (goals (slice VC))
       (cert (mut-slice u64))
-      (scratch (mut-slice u64))) Probes
+      (scratch (mut-slice u64))) (returns Probes)
     (uses (read code goals) (write cert scratch))
-    (bounds (stack 32768) (steps 18446744073709551615))
+    (bounds (stack 32768) (steps 18446744073709551615)))
 
+  (fn interleaved (code goals cert scratch)
     (let (mut table) (type (array CacheEntry 64)))
     (let (mut data) (type (array u8 12288)))
     (let (mut proof) (type (array u64 4)))
@@ -251,16 +272,19 @@
       (set! (at bytes (+ start 6)) 4)
       (set! (at bytes (+ start 7)) 128)
       (set! (at bytes (+ start 40)) 4)
-      (let wide (view-as u64 (window bytes (+ start 8) 32)))
       (for j 0 4
         (set! (at bytes (+ start 2 j)) (at proof j))
-        (set! (at bytes (+ start 42 j)) (at proof j))
+        (set! (at bytes (+ start 42 j)) (at proof j)))
+
+      (let wide (view-as u64 (window bytes (+ start 8) 32)))
+      (for j 0 4
         (set! (at wide j) (at proof j)))
 
       (set! (at table i root) (+ 7 (* i 11)))
-      (set! (at table i hit) true)
+      (set! (at table i hit) 1)
       (set! (at table i index) start)
-      (set! (at table i records) bytes))
+      (set! (at table i records) (* 192 i))
+      (set! (at table i records-size) (len bytes)))
 
     (let (mut stats) (type Probes))
     (let sentinel 0x5aef0055)
@@ -271,12 +295,16 @@
         (assert (!= peer slot))
         (let start (+ 72 (% slot 8)))
         (let other (+ 72 (% peer 8)))
-        (let bytes (at rows slot records))
+        (let base (at rows slot records))
+        (let room-size (at rows slot records-size))
         (for trial 0 257
           (let clean (== trial 256))
           (let offset (+ start 8 (/ trial 8)))
-          (let saved (at bytes offset))
-          (when (not clean) (set! (at bytes offset) (^ saved (u8 (<< 1 (% trial 8))))))
+          (let saved (at (window data base room-size) offset))
+          (when (not clean)
+            (set!
+              (at (window data base room-size) offset)
+              (^ saved (u8 (<< 1 (% trial 8))))))
           (set! (at rows slot index) start)
           (set! (at rows peer index) (+ other 6))
           (set! (at rows 0 last-row) (u8 peer))
@@ -287,7 +315,7 @@
             (let before (at rows paused index))
             (let root (at rows current root))
             (set! (at cert 4) sentinel)
-            (let n (cache-search rows root code goals 1 cert scratch))
+            (let n (cache-search rows root code goals 1 cert scratch data))
             (assert (and (== n 4) (== (at cert 4) sentinel)))
             (assert (== (at rows 0 last-row) current))
             (assert (== (at rows paused index) before))
@@ -305,27 +333,29 @@
             (when corrupt (set! stats.flips (+ stats.flips 1)))
             (when clean (set! stats.hits (+ stats.hits 1))))
 
-          (set! (at bytes offset) saved))
+          (set! (at (window data base room-size) offset) saved))
 
         (for i 0 2
           (let current (select (== i 0) peer slot))
           (let root (at rows current root))
           (set! (at cert 0) sentinel)
-          (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+          (assert (== (cache-search rows root code goals 1 cert scratch data) 0))
           (assert (== (at cert 0) sentinel))
           (assert (== (at rows current index) (+ 118 (% current 8))))
           (set! stats.rejects (+ stats.rejects 1)))))
 
     (return stats))
 
-  (fn retry
-    ((code (slice Inst))
+  (contract retry
+    (params
+      (code (slice Inst))
       (goals (slice VC))
       (cert (mut-slice u64))
-      (scratch (mut-slice u64))) Probes
+      (scratch (mut-slice u64))) (returns Probes)
     (uses (read code goals) (write cert scratch))
-    (bounds (stack 32768) (steps 18446744073709551615))
+    (bounds (stack 32768) (steps 18446744073709551615)))
 
+  (fn retry (code goals cert scratch)
     (let (mut table) (type (array CacheEntry 64)))
     (let (mut data) (type (array u8 192)))
     (let (mut proof) (type (array u64 4)))
@@ -336,7 +366,7 @@
 
     (for i 0 64
       (set! (at table i root) (+ 5 (* i 7)))
-      (set! (at table i hit) true))
+      (set! (at table i hit) 1))
 
     (let (mut stats) (type Probes))
     (let sentinel 0xf0057eef)
@@ -344,40 +374,45 @@
       (let rows (window table 0 width))
       (for slot 0 width
         (let start (+ 72 (% (+ width (* 3 slot)) 8)))
-        (let bytes (window data 0 (+ start 80 32)))
+        (let room-size (+ start 80 32))
         (let root (at rows slot root))
-        (set! (at rows slot records) bytes)
+        (set! (at rows slot records-size) room-size)
         (for pair 0 2
           (let pos (+ start (* pair 40)))
-          (set! (at bytes pos) 4)
-          (set! (at bytes (+ pos 1)) 128)
-          (set! (at bytes (+ pos 34)) 4)
-          (set! (at bytes (+ pos 35)) 0)
-          (let wide (view-as u64 (window bytes (+ pos 2) 32)))
+          (set! (at (window data 0 room-size) pos) 4)
+          (set! (at (window data 0 room-size) (+ pos 1)) 128)
+          (set! (at (window data 0 room-size) (+ pos 34)) 4)
+          (set! (at (window data 0 room-size) (+ pos 35)) 0)
+          (let wide (view-as u64 (window (window data 0 room-size) (+ pos 2) 32)))
           (for j 0 4
-            (set! (at wide j) (at proof j))
-            (set! (at bytes (+ pos 36 j)) (at proof j))))
+            (set! (at wide j) (at proof j)))
+
+          (for j 0 4
+            (set! (at (window data 0 room-size) (+ pos 36 j)) (at proof j))))
 
         (for trial 0 289
           (let clean (== trial 288))
           (let narrow (< trial 32))
           (let offset (+ start (select narrow 36 38) (/ trial 8)))
-          (let saved (at bytes offset))
-          (when (not clean) (set! (at bytes offset) (^ saved (u8 (<< 1 (% trial 8))))))
+          (let saved (at (window data 0 room-size) offset))
+          (when (not clean)
+            (set!
+              (at (window data 0 room-size) offset)
+              (^ saved (u8 (<< 1 (% trial 8))))))
           (set! (at rows slot index) start)
           (set! (at rows 0 last-row) 255)
           (for frame 0 4
             (let bad (and (not clean) (== frame (select narrow 1 2))))
             (let before (at rows slot index))
             (when (and bad (== (% trial 8) 0))
-              (set! (at rows slot records) (window bytes 0 (+ offset 32)))
+              (set! (at rows slot records-size) (+ offset 32))
               (set! (at cert 0) sentinel)
-              (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+              (assert (== (cache-search rows root code goals 1 cert scratch data) 0))
               (assert (and (== (at cert 0) sentinel) (== (at rows slot index) before)))
-              (set! (at rows slot records) bytes)
+              (set! (at rows slot records-size) room-size)
               (set! stats.rejects (+ stats.rejects 1)))
             (set! (at cert 4) sentinel)
-            (let n (cache-search rows root code goals 1 cert scratch))
+            (let n (cache-search rows root code goals 1 cert scratch data))
             (assert (and (== n 4) (== (at cert 4) sentinel)))
             (assert (== (at rows 0 last-row) slot))
             (let size (select (== (% frame 2) 0) 34 6))
@@ -392,22 +427,24 @@
 
                 (when clean (set! stats.hits (+ stats.hits 1))))))
 
-          (set! (at bytes offset) saved))
+          (set! (at (window data 0 room-size) offset) saved))
 
-        (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+        (assert (== (cache-search rows root code goals 1 cert scratch data) 0))
         (assert (== (at rows slot index) (+ start 80)))
         (set! stats.rejects (+ stats.rejects 1))))
 
     (return stats))
 
-  (fn mirrored
-    ((code (slice Inst))
+  (contract mirrored
+    (params
+      (code (slice Inst))
       (goals (slice VC))
       (cert (mut-slice u64))
-      (scratch (mut-slice u64))) Probes
+      (scratch (mut-slice u64))) (returns Probes)
     (uses (read code goals) (write cert scratch))
-    (bounds (stack 32768) (steps 18446744073709551615))
+    (bounds (stack 32768) (steps 18446744073709551615)))
 
+  (fn mirrored (code goals cert scratch)
     (let (mut table) (type (array CacheEntry 64)))
     (let (mut data) (type (array u8 192)))
     (let (mut proof) (type (array u64 4)))
@@ -418,9 +455,10 @@
 
     (for i 0 64
       (set! (at table i root) (+ 11 (* i 13)))
-      (set! (at table i hit) true)
+      (set! (at table i hit) 1)
       (set! (at table i index) 72)
-      (set! (at table i records) data))
+      (set! (at table i records) 0)
+      (set! (at table i records-size) (len data)))
 
     (let (mut stats) (type Probes))
     (let sentinel 0x5afeabc0)
@@ -428,42 +466,45 @@
       (let rows (window table 0 width))
       (for slot 0 width
         (let start (+ 72 (% (+ slot (* 3 width)) 8)))
-        (let bytes (window data 0 (+ start 74 32)))
+        (let room-size (+ start 74 32))
         (let root (at rows slot root))
-        (set! (at rows slot records) bytes)
+        (set! (at rows slot records-size) room-size)
         (for frame 0 2
           (let pos (+ start (* frame 34)))
-          (set! (at bytes pos) 4)
-          (set! (at bytes (+ pos 1)) 128)
-          (let words (view-as u64 (window bytes (+ pos 2) 32)))
+          (set! (at (window data 0 room-size) pos) 4)
+          (set! (at (window data 0 room-size) (+ pos 1)) 128)
+          (let words (view-as u64 (window (window data 0 room-size) (+ pos 2) 32)))
           (for j 0 4
             (set! (at words j) (at proof j))))
 
-        (set! (at bytes (+ start 68)) 4)
-        (set! (at bytes (+ start 69)) 0)
+        (set! (at (window data 0 room-size) (+ start 68)) 4)
+        (set! (at (window data 0 room-size) (+ start 69)) 0)
         (for j 0 4
-          (set! (at bytes (+ start 70 j)) (at proof j)))
+          (set! (at (window data 0 room-size) (+ start 70 j)) (at proof j)))
 
         (for trial 0 257
           (let clean (== trial 256))
           (let left (+ start 2 (/ trial 8)))
           (let right (- (+ start 67) (/ trial 8)))
-          (let a (at bytes left))
-          (let b (at bytes right))
+          (let a (at (window data 0 room-size) left))
+          (let b (at (window data 0 room-size) right))
           (when (not clean)
-            (set! (at bytes left) (^ a (u8 (<< 1 (% trial 8)))))
-            (set! (at bytes right) (^ b (u8 (<< 1 (- 7 (% trial 8)))))))
+            (set! (at (window data 0 room-size) left) (^ a (u8 (<< 1 (% trial 8)))))
+            (set!
+              (at (window data 0 room-size) right)
+              (^ b (u8 (<< 1 (- 7 (% trial 8)))))))
           (set! (at rows slot index) start)
           (set! (at rows 0 last-row) (u8 (% (+ slot 1) width)))
           (for frame 0 3
             (let before (at rows slot index))
             (when (== frame 1)
               (set! (at cert 0) sentinel)
-              (assert (== (cache-search rows (- root 1) code goals 1 cert scratch) 0))
+              (assert
+                (== (cache-search rows (- root 1) code goals 1 cert scratch data) 0))
               (assert (and (== (at cert 0) sentinel) (== (at rows slot index) before)))
               (set! stats.rejects (+ stats.rejects 1)))
             (set! (at cert 4) sentinel)
-            (let n (cache-search rows root code goals 1 cert scratch))
+            (let n (cache-search rows root code goals 1 cert scratch data))
             (assert (and (== n 4) (== (at cert 4) sentinel)))
             (assert (== (at rows 0 last-row) slot))
             (assert (== (at rows slot index) (+ before (select (< frame 2) 34 6))))
@@ -478,23 +519,25 @@
             (when bad (set! stats.flips (+ stats.flips 1)))
             (when clean (set! stats.hits (+ stats.hits 1))))
 
-          (set! (at bytes left) a)
-          (set! (at bytes right) b))
+          (set! (at (window data 0 room-size) left) a)
+          (set! (at (window data 0 room-size) right) b))
 
-        (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+        (assert (== (cache-search rows root code goals 1 cert scratch data) 0))
         (assert (== (at rows slot index) (+ start 74)))
         (set! stats.rejects (+ stats.rejects 1))))
 
     (return stats))
 
-  (fn refill
-    ((code (slice Inst))
+  (contract refill
+    (params
+      (code (slice Inst))
       (goals (slice VC))
       (cert (mut-slice u64))
-      (scratch (mut-slice u64))) Probes
+      (scratch (mut-slice u64))) (returns Probes)
     (uses (read code goals) (write cert scratch))
-    (bounds (stack 32768) (steps 18446744073709551615))
+    (bounds (stack 32768) (steps 18446744073709551615)))
 
+  (fn refill (code goals cert scratch)
     (let (mut table) (type (array CacheEntry 64)))
     (let (mut data) (type (array u8 12288)))
     (let (mut proof) (type (array u64 4)))
@@ -508,7 +551,8 @@
       (let bytes (window data (* 192 i) (+ start 40 32)))
       (set! (at table i root) (+ 17 (* 19 i)))
       (set! (at table i index) start)
-      (set! (at table i records) bytes)
+      (set! (at table i records) (* 192 i))
+      (set! (at table i records-size) (len bytes))
       (set! (at bytes start) 4)
       (set! (at bytes (+ start 1)) 128))
 
@@ -525,13 +569,15 @@
               (let current (select (== side 0) slot peer))
               (let paused (select (== side 0) peer slot))
               (let before (at rows paused index))
-              (let bytes (at rows current records))
+              (let base (at rows current records))
+              (let room-size (at rows current records-size))
               (let start (+ 72 (% current 8)))
               (let refill-at (+ start 34))
               (let bit (% (+ trial (* 65 side)) 256))
               (let bad (and (== round 0) (not clean)))
               (let mask (select bad (<< (u64 1) (% bit 64)) (u64 0)))
-              (let wide (view-as u64 (window bytes (+ start 2) 32)))
+              (let wide
+                (view-as u64 (window (window data base room-size) (+ start 2) 32)))
               (when (== round 0)
                 (for j 0 4
                   (let flip (select (== j (/ bit 64)) mask (u64 0)))
@@ -541,24 +587,27 @@
               (when (== round 1)
                 (assert (== (at rows current index) refill-at))
                 (for j 0 6
-                  (set! (at bytes (+ refill-at j)) 255)))
+                  (set! (at (window data base room-size) (+ refill-at j)) 255)))
               (when (== round 2) (set! (at rows current index) refill-at))
-              (set! (at rows current hit) (!= round 1))
+              (set! (at rows current hit) (u8 (!= round 1)))
               (for j 0 5
                 (set! (at cert j) sentinel))
 
               (let root (at rows current root))
-              (let n (cache-search rows root code goals 1 cert scratch))
+              (let n (cache-search rows root code goals 1 cert scratch data))
               (assert (and (== n 4) (== (at cert 4) sentinel)))
               (assert (== (at rows 0 last-row) current))
               (assert (== (at rows paused index) before))
               (let end (+ refill-at (select (== round 0) 0 6)))
               (assert (== (at rows current index) end))
               (when (== round 1)
-                (assert (== (at bytes refill-at) 4))
-                (assert (== (at bytes (+ refill-at 1)) 0))
+                (assert (== (at (window data base room-size) refill-at) 4))
+                (assert (== (at (window data base room-size) (+ refill-at 1)) 0))
                 (for j 0 4
-                  (assert (== (at bytes (+ refill-at 2 j)) (at proof j)))))
+                  (assert
+                    (==
+                      (at (window data base room-size) (+ refill-at 2 j))
+                      (at proof j)))))
               (for j 0 4
                 (let flip (select (== j (/ bit 64)) mask (u64 0)))
                 (assert (== (at cert j) (^ (at proof j) flip))))
@@ -571,21 +620,23 @@
           (let current (select (== side 0) slot peer))
           (let root (at rows current root))
           (set! (at cert 0) sentinel)
-          (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+          (assert (== (cache-search rows root code goals 1 cert scratch data) 0))
           (assert (== (at cert 0) sentinel))
           (assert (== (at rows current index) (+ 112 (% current 8))))
           (set! stats.rejects (+ stats.rejects 1)))))
 
     (return stats))
 
-  (fn recover
-    ((code (slice Inst))
+  (contract recover
+    (params
+      (code (slice Inst))
       (goals (slice VC))
       (cert (mut-slice u64))
-      (scratch (mut-slice u64))) Probes
+      (scratch (mut-slice u64))) (returns Probes)
     (uses (read code goals) (write cert scratch))
-    (bounds (stack 32768) (steps 18446744073709551615))
+    (bounds (stack 32768) (steps 18446744073709551615)))
 
+  (fn recover (code goals cert scratch)
     (let (mut table) (type (array CacheEntry 64)))
     (let (mut data) (type (array u8 192)))
     (let (mut proof) (type (array u64 4)))
@@ -596,9 +647,10 @@
 
     (for i 0 64
       (set! (at table i root) (+ 31 (* 9 i)))
-      (set! (at table i hit) true)
+      (set! (at table i hit) 1)
       (set! (at table i index) 72)
-      (set! (at table i records) data))
+      (set! (at table i records) 0)
+      (set! (at table i records-size) (len data)))
 
     (let (mut stats) (type Probes))
     (let sentinel 0xdd11aa22)
@@ -607,27 +659,29 @@
       (for slot 0 width
         (let root (at rows slot root))
         (let start (+ 72 (% (+ width (* 5 slot)) 8)))
-        (let bytes (window data 0 (+ start 74 32)))
-        (set! (at rows slot records) bytes)
+        (let room-size (+ start 74 32))
+        (set! (at rows slot records-size) room-size)
         (let middle (+ start 34))
         (for j 0 4
-          (set! (at bytes (+ middle 2 j)) (u8 (at proof j))))
+          (set! (at (window data 0 room-size) (+ middle 2 j)) (u8 (at proof j))))
 
         (for trial 0 257
           (let clean (== trial 256))
           (let rotated (% (+ (* trial 73) slot 17) 256))
           (for side 0 2
             (let pos (+ start (* side 40)))
-            (set! (at bytes pos) 4)
-            (set! (at bytes (+ pos 1)) 128)
-            (let words (view-as u64 (window bytes (+ pos 2) 32)))
+            (set! (at (window data 0 room-size) pos) 4)
+            (set! (at (window data 0 room-size) (+ pos 1)) 128)
+            (let words (view-as u64 (window (window data 0 room-size) (+ pos 2) 32)))
             (for j 0 4
               (set! (at words j) (at proof j)))
 
             (when (not clean)
               (let bit (select (== side 0) trial rotated))
               (let index (+ pos 2 (/ bit 8)))
-              (set! (at bytes index) (^ (at bytes index) (u8 (<< 1 (% bit 8)))))))
+              (set!
+                (at (window data 0 room-size) index)
+                (^ (at (window data 0 room-size) index) (u8 (<< 1 (% bit 8)))))))
 
           (set! (at rows slot index) start)
           (set! (at rows 0 last-row) (u8 (- width (+ slot 1))))
@@ -638,16 +692,17 @@
 
             (when (== frame 1)
               (assert (== before middle))
-              (let tag (view-as u16 (window bytes middle 2)))
+              (let tag (view-as u16 (window (window data 0 room-size) middle 2)))
               (set! (at tag 0) (u16 (+ 4097 trial (<< (& trial 1) 15))))
-              (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+              (assert (== (cache-search rows root code goals 1 cert scratch data) 0))
               (assert (== (at rows slot index) middle))
               (for j 0 5
                 (assert (== (at cert j) sentinel)))
 
               (set! stats.rejects (+ stats.rejects 1))
-              (set! (at tag 0) 4))
-            (let n (cache-search rows root code goals 1 cert scratch))
+              (let restored (view-as u16 (window (window data 0 room-size) middle 2)))
+              (set! (at restored 0) 4))
+            (let n (cache-search rows root code goals 1 cert scratch data))
             (assert (and (== n 4) (== (at cert 4) sentinel)))
             (assert (== (at rows 0 last-row) slot))
             (assert (== (at rows slot index) (+ before (select (== frame 1) 6 34))))
@@ -662,16 +717,17 @@
             (when bad (set! stats.flips (+ stats.flips 1)))
             (when clean (set! stats.hits (+ stats.hits 1)))))
 
-        (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+        (assert (== (cache-search rows root code goals 1 cert scratch data) 0))
         (assert (== (at rows slot index) (+ start 74)))
         (set! stats.rejects (+ stats.rejects 1))))
 
     (return stats))
 
-  (fn reseal () u64
+  (contract reseal (params) (returns u64)
     (uses linux)
-    (bounds (stack 4096) (steps 8589934592))
+    (bounds (stack 4096) (steps 8589934592)))
 
+  (fn reseal ()
     (let (mut data) (type (array u8 1024)))
     (let read-size (read 0 data))
     (when (or (< read-size 104) (>= read-size 1024)) (return 1))
@@ -680,10 +736,11 @@
     (sha256 (window data 0 end) (window data end 32))
     (return (u64 (!= (write 1 (window data 0 n)) n))))
 
-  (fn main () u64
+  (contract main (params) (returns u64)
     (uses linux)
-    (bounds (stack 65536) (heap 81920) (steps 18446744073709551615))
+    (bounds (stack 65536) (heap 81920) (steps 18446744073709551615)))
 
+  (fn main ()
     (when (and (== (argc) 2) (same (argv 1) "seal")) (return (reseal)))
     (let code (view-as Inst (mmap 84)))
     (let goals (view-as VC (mmap 40)))
@@ -697,13 +754,22 @@
     (set! (at code 6) (Inst 34 5 15 2 4))
     (assert (== (vcgen code 7 goals) 2))
     (when (== (argc) 2)
-      (let stream
-        (cond
-          (on (same (argv 1) "recover") (recover code goals cert scratch))
-          (on (same (argv 1) "refill") (refill code goals cert scratch))
-          (on (same (argv 1) "mirror") (mirrored code goals cert scratch))
-          (on (same (argv 1) "retry") (retry code goals cert scratch))
-          (interleaved code goals cert scratch)))
+      (let (mut stream) (type Probes))
+      (cond
+        (on (same (argv 1) "recover")
+          (body
+            (set! stream (recover code goals cert scratch))))
+        (on (same (argv 1) "refill")
+          (body
+            (set! stream (refill code goals cert scratch))))
+        (on (same (argv 1) "mirror")
+          (body
+            (set! stream (mirrored code goals cert scratch))))
+        (on (same (argv 1) "retry")
+          (body
+            (set! stream (retry code goals cert scratch))))
+        (body
+          (set! stream (interleaved code goals cert scratch))))
       (report stream.rejects)
       (assert (== (write 1 " ") 1))
       (report stream.flips)
@@ -713,10 +779,10 @@
     (let small (tag-sweep code goals cert scratch false))
     (let wide (tag-sweep code goals cert scratch true))
     (let (mut stats) (type Probes))
-    (replay-sweep code goals cert scratch false (ref stats))
-    (replay-sweep code goals cert scratch true (ref stats))
+    (replay-sweep code goals cert scratch false (mut-ref stats))
+    (replay-sweep code goals cert scratch true (mut-ref stats))
     (assert (and (== stats.rejects 95680) (== stats.flips 18432) (== stats.hits 4160)))
-    (mixed-streams code goals cert scratch (ref stats))
+    (mixed-streams code goals cert scratch (mut-ref stats))
     (report (+ small wide stats.rejects))
     (assert (== (write 1 " ") 1))
     (report stats.flips)

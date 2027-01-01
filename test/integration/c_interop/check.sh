@@ -55,22 +55,24 @@ bad() {
     reject "$2" --emit=obj "$out/bad.blade"
 }
 
-echo '(module App (export main) (import) (fn main () u64 (bounds (stack 16) (steps 8)) 0))' >"$out/entry.blade"
+echo '(module App (export main) (import) (contract main (params) (returns u64) (uses) (bounds (stack 16) (steps 8))) (fn main () 0))' >"$out/entry.blade"
 reject 'unknown option' --emit-header="$out/bad.h" "$out/entry.blade"
 reject 'unknown option' --emit=obj --emit-header= "$src/stats.blade"
 reject 'header path must differ' --emit=obj --emit-header="$out/bad.o" "$src/stats.blade"
 reject 'requires --emit=obj' "$out/entry.blade" "$src/stats.blade"
 invalid='invalid System V external declaration'
-bad 's/(trust StatsApi.c_stats)//' "$invalid"
-bad 's/(trust StatsApi.visitor)//' "$invalid"
-bad 's/trust StatsApi.visitor/trust Other.visitor/' "$invalid"
+trust='extern adapter requires explicit trust in its local axiom'
+bad 's/(trust StatsApi.c_stats)//' "$trust"
+bad 's/(trust StatsApi.visitor)//' "$trust"
+bad 's/trust StatsApi.visitor/trust Other.visitor/' "$trust"
 bad 's/(extern noescape no-reentry)/(extern retaining no-reentry)/' "$invalid"
 bad 's/(callback noescape no-reentry)/(callback noescape recursive)/' "$invalid"
 bad 's/(c-steps 65536)/(c-steps 99999)/' "$invalid"
 bad 's/(c-stack 8192)/(c-stack 16384)/' 'object exceeds declared stack bound'
-bad 's/(trust StatsApi.c_transform) (read src)/(trust StatsApi.c_transform) (read src) (write dst)/' "$invalid"
+bad 's/(trust StatsApi.c_transform) (read src)/(trust StatsApi.c_transform) (read src) (write dst)/' 'duplicate parameter in uses'
+bad '/trust StatsApi.c_transform/s/ (write dst)//' 'missing parameter access in uses'
 bad 's/(hook u64)/(hook u32)/' "$invalid"
-bad 's/(e bool) (f u64))/(e bool) (f u64) (g u64))/' "$invalid"
+bad '/contract signed-byte/s/(e bool) (f u64))/(e bool) (f u64) (g u64))/; s/(fn signed-byte (a b c d e f)/(fn signed-byte (a b c d e f g)/; s/(signed-byte a b c d e f)/(signed-byte a b c d e f 0)/' "$invalid"
 bad 's/(c-steps 128)/(c-steps 0)/' "$invalid"
 bad 's/(extern c_stats mix)/(extern c_stats visit)/' 'invalid System V adapter or callback'
 bad 's/(extern c_stats mix)/(extern c_stats summarize)/' 'invalid System V adapter or callback'
@@ -83,8 +85,9 @@ cat >"$out/forged.blade" <<'BLADE'
 (module Forged
   (export forge)
   (import StatsApi)
-  (fn forge () u64
-    (bounds (stack 16384) (steps 8000))
+  (contract forge (params) (returns u64) (uses (trust StatsApi.visitor))
+    (bounds (stack 16384) (steps 8000)))
+  (fn forge ()
     (call_hook 0 "" 1)))
 BLADE
 reject 'C callback entry must be called only from C' --emit=obj "$src/stats.blade" "$out/forged.blade"
@@ -94,13 +97,15 @@ cat >"$out/escape.blade" <<'BLADE'
   (export length)
   (import)
   (axiom c_retain (extern noescape no-reentry) (c-stack 1024) (c-steps 500))
-  (fn escape ((src (slice u8))) (slice u8)
+  (contract escape (params (src (slice u8))) (returns (slice u8))
+    (extern c_retain)
     (uses (read src) (trust Escape.c_retain))
-    (bounds (stack 2048) (steps 1024))
-    (extern c_retain))
-  (fn length ((src (slice u8))) u64
-    (uses (read src)) (bounds (stack 64) (steps 64)) (len src)))
+    (bounds (stack 2048) (steps 1024)))
+  (fn escape (src) (extern c_retain))
+  (contract length (params (src (slice u8))) (returns u64)
+    (uses (read src)) (bounds (stack 64) (steps 64)))
+  (fn length (src) (len src)))
 BLADE
-reject "$invalid" --emit=obj "$out/escape.blade"
+reject "returned slice may outlive its backing storage" --emit=obj "$out/escape.blade"
 test ! -e "$out/bad.h"
 echo 'System V objects, callbacks, headers and negative controls passed'
