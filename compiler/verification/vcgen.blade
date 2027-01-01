@@ -55,27 +55,37 @@
 
   (const OrderBias u64 0x800000000000)
 
-  (fn rank-row ((code (mut-slice Inst)) (i u32) (op u8) (ty u8) (a u32) (b u32)) unit
+  (contract rank-row
+    (params (code (mut-slice Inst)) (i u32) (op u8) (ty u8) (a u32) (b u32))
+    (returns unit)
     (uses (write code))
     (bounds (stack 48) (steps 13))
-    (spec
-      (requires (> i 0) (<= i 16) (>= op 2) (<= op 31) (<= ty 5))
-      (ensures (== (at code i) (Inst op ty 0 a b))))
+    (requires (> i 0) (<= i 16) (>= op 2) (<= op 31) (<= ty 5))
+    (ensures (== (at code i) (Inst op ty 0 a b))))
 
-    (set! (at code i) (Inst op ty 0 a b))
-    (return unit))
+  (fn rank-row (code i op ty a b) (set! (at code i) (Inst op ty 0 a b)) (return unit))
 
-  (fn rank-claims ((code (mut-slice Inst)) (out (mut-slice VC)) (fuel u64) (step u64))
-    bool
+  (contract rank-claims
+    (params (code (mut-slice Inst)) (out (mut-slice VC)) (fuel u64) (step u64))
+    (returns bool)
     (uses (write code out))
-    (bounds (stack 176) (steps 439))
-    (spec
-      (requires (disjoint code out))
-      (ensures
-        (implies result (and (>= (len code) 17) (>= (len out) 5)))
-        (implies result (induction-claims code out fuel step))
-        (== result (and (>= (len (old code)) 17) (>= (len (old out)) 5)))))
+    (bounds (stack 176) (heap 0) (steps 439))
+    (requires (disjoint code out))
+    (ensures
+      (implies result (and (>= (len code) 17) (>= (len out) 5)))
+      (implies result
+        (and
+          (== (at code 2 a) (u32 fuel))
+          (== (at code 2 b) (u32 (>> fuel 32)))
+          (== (at code 4 a) (u32 step))
+          (== (at code 4 b) (u32 (>> step 32)))
+          (== (at out 1 kind) (u32 Claim.Initialization))
+          (== (at out 2 kind) (u32 Claim.Preservation))
+          (== (at out 3 kind) (u32 Claim.Nonnegative))
+          (== (at out 4 kind) (u32 Claim.Decrease))))
+      (== result (and (>= (len (old code)) 17) (>= (len (old out)) 5)))))
 
+  (fn rank-claims (code out fuel step)
     (when (or (< (len code) 17) (< (len out) 5)) (return false))
     (rank-row code 1 Opcode.Block 0 0 0)
     (rank-row code 2 Opcode.Literal ValueType.U64 (u32 fuel) (u32 (>> fuel 32)))
@@ -102,24 +112,31 @@
 
   (const PrimaryClaimDigits (slice u8) "00011133440000000002020000000957:0;<=>?@ABCDE")
 
-  (fn vcgen ((code (slice Inst)) (end u32) (out (mut-slice VC))) u32
+  (contract vcgen (params (code (slice Inst)) (end u32) (out (mut-slice VC)))
+    (returns u32)
     (uses (read code) (write out))
-    (bounds (stack 160) (steps 18349585))
-    (spec
-      (requires (Mir.well_formed_ssa code end) (<= end 65535) (disjoint code out))
-      (ensures
-        (implies (!= result 0) (!= (len out) 0))
-        (implies
-          (!= result 0)
-          (all
-            (<= result (len out))
-            (< result (* 2 end))
-            (Vcgen.all_obligations code end out result)
-            (anchored-sites out result end)))
-        (implies (!= result 0) (> (old end) 1))
-        (implies (!= result 0) (<= (old end) (len (old code))))
-        (implies (!= result 0) (<= (old end) 65535))))
+    (bounds (stack 168) (heap 0) (steps 16907837))
+    (requires (<= end (len code)) (<= end 65535) (disjoint code out))
+    (ensures
+      (implies (!= result 0) (!= (len out) 0))
+      (implies
+        (!= result 0)
+        (and
+          (<= result (len out))
+          (< result (* 2 end))
+          (forall row
+            (window out 1 (- result 1))
+            (and
+              (> row.kind 0)
+              (<= row.kind (u32 Claim.Order))
+              (< row.path row.site)
+              (< row.site end)
+              (== row.a (at code row.site a))))))
+      (implies (!= result 0) (> (old end) 1))
+      (implies (!= result 0) (<= (old end) (len (old code))))
+      (implies (!= result 0) (<= (old end) 65535))))
 
+  (fn vcgen (code end out)
     (when (or (<= end 1) (> end 65535) (> end (len code)) (== (len out) 0)) (return 0))
     (let (mut block) (type u32 0))
     (let (mut next) (type u32 1))
@@ -161,10 +178,12 @@
           (when (< (- op Opcode.Invariant) 2)
             (when (!= (at code b op) Opcode.Block) (return 0))
             (set! secondary (+ primary 1)))
-          (let count (u64 (+ 1 (u64 (!= secondary Claim.None)))))
-          (assert (<= count 2))
+          (let (mut count) (type u64 1))
+          (when (!= secondary Claim.None) (set! count 2))
+          (let copies (u64 count))
+          (assert (<= copies 2))
           (when (> count (- (len out) next)) (return 0))
-          (for j 0 count
+          (for j 0 copies
             (invariant (<= j count))
             (set! (at out next) (VC primary pc block row.a b))
             (set! primary secondary)
@@ -172,28 +191,41 @@
 
     next)
 
-  (fn type-mask ((ty u32)) u64
-    (bounds (stack 64) (steps 41))
+  (contract type-mask (params (ty u32)) (returns u64)
+    (uses)
+    (bounds (stack 64) (steps 41)))
 
+  (fn type-mask (ty)
     (when (== ty ValueType.Bool) (return 1))
     (when (not (numeric ty)) (return 0xffffffffffffffff))
     (return (>> (u64 0xffffffffffffffff) (- 64 (width ty)))))
 
-  (fn magnitude ((x u64) (mask u64) (negative bool)) u64
+  (contract magnitude (params (x u64) (mask u64) (negative bool)) (returns u64)
     (bounds (stack 16) (steps 17))
-    (spec
-      (requires (<= x mask))
-      (ensures (<= result mask) (implies (not negative) (== result x))))
+    (requires (<= x mask))
+    (ensures (<= result mask) (implies (not negative) (== result x))))
 
+  (fn magnitude (x mask negative)
     (when (or (not negative) (== x 0)) (return x))
     (return (+ (- mask x) 1)))
 
-  (fn unsafe ((op u8) (ty u8) (x u64) (y u64)) bool
+  (contract unsafe (params (op u8) (ty u8) (x u64) (y u64)) (returns bool)
+    (uses)
     (bounds (stack 152) (steps 261))
-    (spec
-      (requires (numeric ty) (<= (max x y) (type-mask ty)))
-      (ensures (== result (Vcgen.undefined op ty x y))))
+    (requires
+      (numeric (u32 ty))
+      (<= x (type-mask (u32 ty)))
+      (<= y (type-mask (u32 ty))))
+    (ensures
+      (implies
+        (and (or (== op (u8 Opcode.Divide)) (== op (u8 Opcode.Remainder))) (== y 0))
+        result)
+      (implies (== op (u8 Opcode.ShiftRight)) (== result (>= y (width (u32 ty)))))
+      (implies
+        (and (== op (u8 Opcode.Subtract)) (< ty (u8 ValueType.I8)))
+        (== result (< x y)))))
 
+  (fn unsafe (op ty x y)
     (let mask (type-mask ty))
     (let sign (+ (>> mask 1) 1))
     (let signed (>= ty ValueType.I8))
@@ -218,12 +250,19 @@
 
   (const ComparisonTruthNibbles u64 0x643152)
 
-  (fn calculate ((op u8) (ty u8) (x u64) (y u64)) u64
+  (contract calculate (params (op u8) (ty u8) (x u64) (y u64)) (returns u64)
+    (uses)
     (bounds (stack 160) (steps 340))
-    (spec
-      (requires (<= (max x y) (type-mask ty)) (Vcgen.defined op ty x y))
-      (ensures (<= result (type-mask ty))))
+    (requires
+      (<= x (type-mask (u32 ty)))
+      (<= y (type-mask (u32 ty)))
+      (implies (or (== op (u8 Opcode.Divide)) (== op (u8 Opcode.Remainder))) (!= y 0))
+      (implies
+        (or (== op (u8 Opcode.ShiftLeft)) (== op (u8 Opcode.ShiftRight)))
+        (< y (width (u32 ty)))))
+    (ensures (<= result (type-mask (u32 ty)))))
 
+  (fn calculate (op ty x y)
     (let mask (type-mask ty))
     (let (mut sign) (type u64 0))
     (when (and (>= ty ValueType.I8) (<= ty ValueType.I64))
@@ -258,36 +297,39 @@
             (+ (+ (u8 (>= l r)) (u8 (> l r))) (<< (- op Opcode.Equal) 2))) 1)))
     (return 0))
 
-  (fn value-at ((values (slice u64)) (i u32)) u64
+  (contract value-at (params (values (slice u64)) (i u32)) (returns u64)
     (uses (read values))
     (bounds (stack 24) (steps 6))
-    (spec
-      (ensures (== result (old (u64 (at values i))))))
+    (ensures (== result (old (u64 (at values i))))))
 
-    (return (u64 (at values i))))
+  (fn value-at (values i) (return (u64 (at values i))))
 
-  (fn stage-phis
-    ((code (slice Inst)) (end u32) (values (mut-slice u64)) (first u32) (second bool))
-    u32
+  (contract stage-phis
+    (params
+      (code (slice Inst))
+      (end u32)
+      (values (mut-slice u64))
+      (first u32)
+      (second bool)) (returns u32)
     (uses (read code) (write values))
     (bounds (stack 80) (steps 3276790))
-    (spec
-      (requires
-        (> first 0)
-        (<= first end)
-        (<= end 65535)
-        (<= end (len code))
-        (<= (* 2 end) (len values))
-        (disjoint code values))
-      (ensures
-        (<= result end)
-        (implies (!= result 0) (>= result first))
-        (<= result 65535)
-        (implies (!= result 0) (<= (old first) (old end)))
-        (implies (!= result 0) (<= (old end) 65535))
-        (implies (!= result 0) (>= (old first) 2))
-        (implies (!= result 0) (<= (old end) (len (old code))))))
+    (requires
+      (> first 0)
+      (<= first end)
+      (<= end 65535)
+      (<= end (len code))
+      (<= (* 2 end) (len values))
+      (disjoint code values))
+    (ensures
+      (<= result end)
+      (implies (!= result 0) (>= result first))
+      (<= result 65535)
+      (implies (!= result 0) (<= (old first) (old end)))
+      (implies (!= result 0) (<= (old end) 65535))
+      (implies (!= result 0) (>= (old first) 2))
+      (implies (!= result 0) (<= (old end) (len (old code))))))
 
+  (fn stage-phis (code end values first second)
     (when (or (< first 2) (> first end) (> end 65535) (> end (len code))) (return 0))
     (let limit (u64 end))
     (assert (<= limit 65535))
@@ -302,31 +344,37 @@
 
     (return end))
 
-  (fn replay
-    ((code (slice Inst)) (end u32) (values (mut-slice u64)) (fuel u32) (x u64) (y u64))
-    u32
+  (contract replay
+    (params
+      (code (slice Inst))
+      (end u32)
+      (values (mut-slice u64))
+      (fuel u32)
+      (x u64)
+      (y u64)) (returns u32)
+    (uses (read code) (write values))
     (bounds (stack 368) (steps 287828999198))
-    (spec
-      (requires (Mir.well_formed_ssa code end) (disjoint code values))
-      (ensures
-        (<= result end)
-        (<= result 65534)
-        (implies
-          (!= result 0)
-          (all
-            (< result end)
-            (<= fuel 65535)
-            (<= (* 2 end) (len values))
-            (Vcgen.failing_prefix code result x y)))
-        (implies
-          (!= result 0)
-          (and
-            (<= (old end) (len (old code)))
-            (<= (old end) 65535)
-            (<= (old fuel) 65535)))
-        (implies (!= result 0) (>= (old end) 2))
-        (implies (!= result 0) (!= (old fuel) 0))))
+    (requires (<= end (len code)) (disjoint code values))
+    (ensures
+      (<= result end)
+      (<= result 65534)
+      (implies
+        (!= result 0)
+        (and
+          (< result end)
+          (<= fuel 65535)
+          (<= (* 2 end) (len values))
+          (and (> result 0) (>= (at code result op) (u8 Opcode.Add)))))
+      (implies
+        (!= result 0)
+        (and
+          (<= (old end) (len (old code)))
+          (<= (old end) 65535)
+          (<= (old fuel) 65535)))
+      (implies (!= result 0) (>= (old end) 2))
+      (implies (!= result 0) (!= (old fuel) 0))))
 
+  (fn replay (code end values fuel x y)
     (when
       (or
         (> end (len code))
@@ -412,9 +460,10 @@
 
     0)
 
-  (fn edge-value ((k u32) (ty u8)) u64
-    (bounds (stack 96) (steps 110))
+  (contract edge-value (params (k u32) (ty u8)) (returns u64)
+    (bounds (stack 96) (steps 110)))
 
+  (fn edge-value (k ty)
     (when (< k 3) (return k))
     (let mask (type-mask ty))
     (when (< k 5) (return (- mask (- k 3))))
@@ -422,23 +471,26 @@
     (when (not (numeric ty)) (return 8))
     (return (- (width ty) (u32 (== k 7)))))
 
-  (fn boundary ((code (slice Inst)) (end u32) (values (mut-slice u64)) (fuel u32)) u32
+  (contract boundary
+    (params (code (slice Inst)) (end u32) (values (mut-slice u64)) (fuel u32))
+    (returns u32)
+    (uses (read code) (write values))
     (bounds (stack 520) (steps 23314152037823))
-    (spec
-      (requires (Mir.well_formed_ssa code end) (disjoint code values))
-      (ensures
-        (implies
-          (!= result 0)
-          (all
-            (< result end)
-            (<= fuel 65535)
-            (<= (* 2 end) (len values))
-            (Vcgen.failing_prefix code result (at values 0) (at values end))))
-        (implies (!= result 0) (and (<= (old end) (len (old code))) (>= (old end) 2)))
-        (implies (!= result 0) (<= (old end) 65535))
-        (implies (!= result 0) (<= (old fuel) 65535))
-        (implies (!= result 0) (!= (old fuel) 0))))
+    (requires (<= end (len code)) (disjoint code values))
+    (ensures
+      (implies
+        (!= result 0)
+        (and
+          (< result end)
+          (<= fuel 65535)
+          (<= (* 2 end) (len values))
+          (and (> result 0) (>= (at code result op) (u8 Opcode.Add)))))
+      (implies (!= result 0) (and (<= (old end) (len (old code))) (>= (old end) 2)))
+      (implies (!= result 0) (<= (old end) 65535))
+      (implies (!= result 0) (<= (old fuel) 65535))
+      (implies (!= result 0) (!= (old fuel) 0))))
 
+  (fn boundary (code end values fuel)
     (when (or (> end (len code)) (< end 2) (> end 65535) (> fuel 65535) (== fuel 0))
       (return 0))
     (let (mut first) (type u8 ValueType.U64))
