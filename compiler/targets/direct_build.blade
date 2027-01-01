@@ -256,7 +256,7 @@
 
   (fn select-profile ((c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 1368) (steps 18014398509481984))
+    (bounds (stack 1376) (steps 18014398509481984))
 
     (for j 0 c.globals
       (invariant (<= j c.globals))
@@ -266,7 +266,8 @@
           (set! c.extensions (needs-mask c))
           (set! c.release-gate "recursion")
           (return unit))
-        (when (zero-word (slot c declaration Tok.Bounds))
+        (let budget (slot c declaration Tok.Bounds))
+        (when (derived-budget c budget)
           (set! c.extensions (needs-mask c))
           (set! c.release-gate "inferred-bounds")
           (return unit))
@@ -346,6 +347,7 @@
         (outside (resolve-type c ret) 1 10)
         (not (kind-is c row Tok.Uses))
         (not (kind-is c budget Tok.Bounds))
+        (derived-budget c budget)
         (!= (next c budget) (last-child c d)))
       (return false))
     (let (mut auth) (next-index row))
@@ -460,9 +462,68 @@
 
     true)
 
+  (fn defer-cache ((c (ref Driver))) unit
+    (uses (write c))
+    (bounds (stack 272) (steps 549755813888))
+
+    (when (not (late-limits c)) (return unit))
+    (let n (len c.memo))
+    (assert (<= n 128))
+    (for i 0 n
+      (let row (ref (at c.memo i)))
+      (set! row.hit false)
+      (set! row.same-api false)
+      (set! row.extra 0)))
+
+  (fn seal-limits ((c (ref Driver))) unit
+    (uses (write c))
+    (bounds (stack 1744) (steps 18014398509481984))
+
+    (when (not (late-limits c)) (return unit))
+    (let rows c.memo)
+    (let total (len rows))
+    (let summaries (step-summaries c.relocs))
+    (let storage (view-as u8 c.values))
+    (let sources (window storage 0 (* total 32)))
+    (let digest (window storage 4096 32))
+    (let count (u64 c.globals))
+    (assert (<= count 4096))
+    (assert (<= total 128))
+    (for i 0 total
+      (sha256 (at rows i src) (window sources (* i 32) 32)))
+
+    (sha256 sources digest)
+    (let (mut cursor) (type u64 4128))
+    (for i 0 total
+      (let row (ref (at rows i)))
+      (let start cursor)
+      (copy-snapshot (window storage cursor 18) "BIF1/Core-Kernel-7" 18)
+      (copy-snapshot
+        (window storage (+ cursor 18) 32)
+        (window row.iface (- (len row.iface) 32) 32) 32)
+      (copy-snapshot (window storage (+ cursor 50) 32) digest 32)
+      (set! cursor (+ cursor 90))
+      (let (mut written) (type u64 0))
+      (for j 0 count
+        (let d (at c.decl j))
+        (when (and (kind-is c d Tok.Fn) (== (owner c d) row.root))
+          (sha256 (word c (next-index d)) (window storage cursor 32))
+          (copy-snapshot
+            (window storage (+ cursor 32) 144)
+            (view-as u8 (window summaries j 1)) 144)
+          (set! cursor (+ cursor 176))
+          (set! written (+ written 1))))
+
+      (set! (at (view-as u64 (window storage (+ start 82) 8)) 0) written)
+      (let trailer (window storage cursor 32))
+      (sha256 (window storage start (- cursor start)) trailer)
+      (copy-snapshot (window row.records 40 32) trailer 32)
+      (set! cursor (+ cursor 32))
+      (set! row.iface (window storage start (- cursor start)))))
+
   (fn assemble ((c (ref Driver)) (checked (mut-slice u64)) (pages (mut-slice u8))) bool
     (uses linux (write c checked pages))
-    (bounds (stack 260112) (steps 1224979098644774912))
+    (bounds (stack 260136) (steps 1224979098644774912))
 
     (when c.templates (validate-needed-rows c))
     (set! c.inline-guards (and (not c.tuned) c.release (not c.trace)))
@@ -510,7 +571,10 @@
 
       (set! c.tapes (window c.tapes 0 0)))
     (when (not (prepare-externs c true)) (return false))
-    (when c.strict (check-limits c))
+    (when c.strict
+      (check-limits c)
+      (publish-limits c c.globals)
+      (when (not checking) (defer-cache c)))
     (preflight c)
     (for j 0 c.globals
       (invariant (<= j c.globals))
@@ -528,14 +592,21 @@
       (set! root (fx-entry c root))
       (set! c.entry root))
     (when checking (set! root 0))
-    (set! c.relocs (window c.relocs 0 1048576))
-    (return (emit-core c root pages)))
+    (let relocs c.relocs)
+    (set! c.relocs (window relocs 0 1048576))
+    (let emitted (emit-core c root pages))
+    (when
+      (and
+        (not (object-build))
+        (or c.caching (!= (len c.costs) 0) (!= (len c.evidence) 0)))
+      (set! c.relocs relocs))
+    (return emitted))
 
   (fn emit-wide ((c (ref Driver))) bool
     (uses linux (write c))
-    (bounds (stack 174080) (steps 720575940379279360))
+    (bounds (stack 174112) (steps 720575940379279360))
     (spec
-      (requires c.tuned (== (len c.relocs) 1048576))
+      (requires c.tuned (>= (len c.relocs) 1048576))
       (ensures (not c.tuned)))
 
     (set! c.tuned false)
@@ -550,7 +621,10 @@
     (erase-bytes (window c.relocs 0 524288))
     (let memo c.memo)
     (set! c.memo (window memo 0 0))
+    (let relocs c.relocs)
+    (set! c.relocs (window relocs 0 1048576))
     (let emitted (emit-core c c.entry (window c.relocs 0 0)))
+    (set! c.relocs relocs)
     (set! c.memo memo)
     (return emitted))
 
@@ -567,7 +641,7 @@
 
   (fn finish-audit ((c (ref Driver)) (report bool) (manifest bool) (verified bool)) u64
     (uses linux (write c))
-    (bounds (stack 6096) (steps 720575942526771968))
+    (bounds (stack 6128) (steps 720575942526771968))
 
     (let o c.out)
     (when report (emit-clauses c verified))
@@ -594,7 +668,7 @@
       (report bool)
       (first u64)) u64
     (uses linux (read table) (write c tokens marks p))
-    (bounds (stack 260536) (steps 3614873806294216037))
+    (bounds (stack 260560) (steps 3614873806294216037))
 
     (let o c.out)
     (set! c.web (equal p.target "wasm32"))
@@ -787,7 +861,7 @@
       (table (ref Predictor))
       (view (ref Portable))) u64
     (uses linux (read table) (write c tokens view))
-    (bounds (stack 260504) (steps 2305843009213693952))
+    (bounds (stack 260528) (steps 2305843009213693952))
 
     (set! c.buffered true)
     (set! c.strict true)
@@ -851,8 +925,8 @@
         (set! (at out first flat) 0)
         (when c.effects (set! (at out first flat) (at c.flow declaration)))
         (let limits (slot c declaration Tok.Bounds))
-        (when (zero-word limits)
-          (fx-error c declaration 0 "checked targets require explicit bounds"))
+        (when (derived-budget c limits)
+          (fx-error c declaration 0 "checked targets require explicit constant bounds"))
         (let cap (number c limits))
         (set! (at out (next-index first) flat) (u32 cap))
         (when (> cap 4294967295) (set! (at out (next-index first) flat) 4294967295))))
@@ -1220,7 +1294,7 @@
       (count u64)
       (work (mut-slice u8))) u64
     (uses linux (read table) (write c revision tokens work))
-    (bounds (stack 260488) (steps 5044031582654955520))
+    (bounds (stack 260512) (steps 5044031582654955520))
 
     (set! c.out.used 0)
     (set! c.buffered true)
@@ -1303,7 +1377,7 @@
       (stop u64)
       (work (mut-slice u8))) u64
     (uses linux (trust Session.linux-io) (read table) (write c revision tokens work))
-    (bounds (stack 260632) (steps 5620400311383688025))
+    (bounds (stack 260656) (steps 5620400311383688025))
 
     (let o c.out)
     (when (not (refresh-inputs c revision first stop)) (return 3))
@@ -1338,7 +1412,7 @@
       (stop u64)
       (memory (mut-slice u8))) u64
     (uses linux (trust Session.linux-io) (read table) (write tokens memory seed))
-    (bounds (stack 261960) (heap 0) (steps 5620400311736029275))
+    (bounds (stack 261984) (heap 0) (steps 5620400311736029275))
 
     (let (mut revision) (type Revision))
     (set! revision.source (window memory 0 8388608))
@@ -1414,6 +1488,23 @@
     (plan-rows plan inputs.first inputs.stop inspect)
     (return 0))
 
+  (fn save-stacks ((c (ref Driver)) (data (mut-slice u8)) (peaks (slice StackPeak)))
+    unit
+    (uses (read c peaks) (write data))
+    (bounds (stack 184) (steps 274877906944))
+
+    (let summaries (step-summaries data))
+    (let (mut index) (type u64 0))
+    (let count (u64 c.globals))
+    (assert (<= count 4096))
+    (for j 0 count
+      (let d (at c.decl j))
+      (when (kind-is c d Tok.Fn)
+        (let budget (slot c d Tok.Bounds))
+        (when (or (== budget 0) (== (at c.nodes budget size) 0))
+          (set! (at summaries j stack-size) (at peaks index bytes)))
+        (set! index (+ index 1)))))
+
   (fn verify-output
     ((c (ref Driver))
       (n u64)
@@ -1422,7 +1513,7 @@
       (costing bool)
       (checked bool)) u64
     (uses linux (write c))
-    (bounds (stack 174536) (steps 5764607523034234880))
+    (bounds (stack 174568) (steps 5764607523034234880))
 
     (let o c.out)
     (let (mut space) (type Workspace (Workspace (view-as u8 c.values) 0)))
@@ -1473,6 +1564,9 @@
                   (diag-node-sec c limit "declared stack ceiling"))))
             (set! fi (+ fi 1)))))
       (return 8))
+    (when (and c.inferred (or c.caching (!= (len c.evidence) 0)))
+      (save-stacks c c.relocs peaks)
+      (seal-limits c))
     (when profiling
       (return (profile-report c (argv 3) peaks fallback (read-le o (- o.used 16) 8))))
     (when costing (return (cost-report c peaks)))
@@ -1719,7 +1813,7 @@
       (first u64)
       (report bool)) u64
     (uses linux (read table) (write c tokens))
-    (bounds (stack 261016) (steps 4611686018427387904))
+    (bounds (stack 261040) (steps 4611686018427387904))
 
     (let o c.out)
     (let mode (argv 1))
@@ -1894,7 +1988,7 @@
           (let budget (slot c target Tok.Bounds))
           (when
             (or
-              (zero-word budget)
+              (derived-budget c budget)
               (>
                 (number c (previous-index (next c budget)))
                 (at c.pc (second-index id))))
@@ -1961,7 +2055,7 @@
   (fn object-output
     ((c (ref Driver)) (work (mut-slice u8)) (peaks (mut-slice StackPeak))) u64
     (uses linux (write c work peaks))
-    (bounds (stack 2280) (steps 2305843009213693952))
+    (bounds (stack 2288) (steps 2305843009213693952))
 
     (when (>= c.out.used (len c.relocs))
       (diag-header 9 "object exceeds the native relocation map")
@@ -1997,7 +2091,8 @@
       (diag-header 8 "object machine verification failed")
       (return 8))
     (for i 0 frames
-      (when (zero-word (slot c (at c.scratch i) Tok.Bounds))
+      (let limit (slot c (at c.scratch i) Tok.Bounds))
+      (when (or (== limit 0) (== (at c.nodes limit size) 0))
         (patch (ref model) (+ table 8 (* i 16)) (at peaks i bytes) 8)))
 
     (for i 0 count

@@ -465,6 +465,9 @@
     (uses linux (write c))
     (bounds (stack 1808) (steps 1125899906842624))
 
+    (when (and c.strict-vc (== x.ty 12) (stateless-read c id))
+      (prove-loop c id false)
+      (return unit))
     (when (and c.strict-vc (index-assumed c x i))
       (index-witness c id (tagged c id Tok.Put) false)
       (return unit))
@@ -2197,6 +2200,78 @@
       (set! (at c.values early) (span-record 0 0 5 root))
       (set! (at c.evidence early) ExitBound)))
 
+  (fn stateless-count ((c (ref Driver)) (id u64) (nested u64)) bool
+    (uses (read c))
+    (bounds (stack 112) (steps 1073741824))
+
+    (when (or (not c.strict) (not (kind-is c id Tok.For))) (return false))
+    (let first (second-index id))
+    (let stop (next c first))
+    (when
+      (or
+        (!= (next c stop) nested)
+        (not (in-pair (kind c first) Tok.Integer Tok.Name))
+        (not (in-triple (kind c stop) Tok.Integer Tok.Name Tok.Len)))
+      (return false))
+    (let end (u64 (next c nested)))
+    (assert (<= end 1048576))
+    (for i nested end
+      (let k (kind c i))
+      (when
+        (not
+          (or
+            (in-triple k Tok.Body Tok.Let Tok.For)
+            (in-triple k Tok.Integer Tok.Name Tok.Len)
+            (in-triple k Tok.True Tok.False Tok.At)
+            (<= k Tok.And)
+            (== k Tok.Or)))
+        (return false)))
+
+    true)
+
+  (fn stateless-read ((c (ref Driver)) (id u64)) bool
+    (uses (read c))
+    (bounds (stack 1232) (steps 281474976710656))
+
+    (when (or (== c.subject 0) (wrong-tag c id Tok.At)) (return false))
+    (let base (next-index id))
+    (let index (second-index id))
+    (when
+      (or
+        (wrong-tag c base Tok.Name)
+        (wrong-tag c index Tok.Name)
+        (!= (next c id) (third-index id)))
+      (return false))
+    (let key (bound-local c index))
+    (when (or (== key 0) (>= key id) (not (same c key index))) (return false))
+    (let loop (previous-index key))
+    (when (or (wrong-tag c loop Tok.For) (>= id (next c loop))) (return false))
+    (let start (second-index loop))
+    (let stop (third-index loop))
+    (when
+      (or
+        (wrong-tag c start Tok.Integer)
+        (!= (number c start) 0)
+        (not (tag-pair c stop Tok.Len Tok.Name))
+        (not (same c base (next-index stop))))
+      (return false))
+    (let body-id (last-child c loop))
+    (when (or (<= id body-id) (not (stateless-count c loop body-id))) (return false))
+    (let binding (find-parameter c (second-index c.subject) base))
+    (when (or (== binding 0) (!= (bound-local c base) binding)) (return false))
+    (let dtype (next-index binding))
+    (when (not (in-pair (kind c dtype) Tok.Slice Tok.MutSlice)) (return false))
+    (let end (u64 (next c loop)))
+    (assert (<= end 1048576))
+    (for i body-id end
+      (when
+        (and
+          (in-pair (kind c i) Tok.For Tok.Let)
+          (or (same c base (next-index i)) (same c key (next-index i))))
+        (return false)))
+
+    true)
+
   (fn abstract-loop ((c (ref Driver)) (id u64) (clause u64) (nested u64) (block-id u64))
     unit
     (uses linux (write c))
@@ -2491,7 +2566,8 @@
                             (set! closed false))))))
                   (set! trips (next-index trips)))))
             (body
-              (when c.strict-vc (proof-error c id 42))
+              (when (and c.strict-vc (not (stateless-count c id nested)))
+                (proof-error c id 42))
               (abstract-loop c id inv nested block-id)
               (let _ (scan-block c nested false))
               (invalidate c nested)

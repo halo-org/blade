@@ -1,0 +1,256 @@
+(module TestSymbolicBounds
+  (export main)
+  (import Process)
+
+  (const Scalar
+    (slice u8)
+    "(module Meter (export charge main) (import) (contract charge (params (n u64)) (returns u64) (uses)")
+
+  (const ScalarEnd
+    (slice u8)
+    ") (contract main (params) (returns u64) (uses)) (fn main () (let _ (charge 4)) 0))")
+
+  (const Linear (slice u8) "(for i 0 n (let _ i)) n")
+
+  (const Quadratic (slice u8) "(for i 0 n (for j 0 n (let _ j))) n")
+
+  (const Down
+    (slice u8) "(let (mut k) (type u64 n)) (while (> k 0) (decreases k) (set! k")
+
+  (const Slice
+    (slice u8)
+    "(module Meter (export loop main) (import) (contract loop (params (xs (slice u8))) (returns u64) (uses (read xs))")
+
+  (const Read (slice u8) "(for i 0 (len xs) (let _ (at xs i)))")
+
+  (const Post (slice u8) "(ensures (== result (len xs)))")
+
+  (const SliceEnd
+    (slice u8)
+    "(len xs)) (contract main (params) (returns u64) (uses) (ensures (== result 0))) (fn main () (let (mut xs) (type (array u8 16))) (let _ (loop xs)) 0))")
+
+  (const Length
+    (slice u8)
+    "(module Client (export length main) (import) (contract length (params (xs (slice u8))) (returns u64) (uses (read xs)) (bounds (steps (+ 8 (* 4 (len xs)))))) (fn length (xs) (len xs))")
+
+  (const Array
+    (slice u8)
+    "(contract main (params) (returns u64) (uses)) (fn main () (let (mut xs) (type (array u8 32)))")
+
+  (const Prefix
+    (slice u8)
+    "(contract prefix (params (s (slice u8)) (n u64)) (returns u64) (uses (read s)) (bounds (steps (+ 16 (* 4 n))))) (fn prefix (s n) (length (window s 0 n)))")
+
+  (fn scalar ((expression (slice u8)) (loop (slice u8))) (slice u8)
+    (uses linux (read expression loop))
+    (bounds (stack 32768) (heap 262144) (steps 1099511627776))
+
+    (let bound (args "(bounds (steps" (args expression "))")))
+    (return (args (args Scalar bound) (args ") (fn charge (n)" (args loop ScalarEnd)))))
+
+  (fn scan ((limits (slice u8)) (post (slice u8)) (loop (slice u8))) (slice u8)
+    (uses linux (read limits post loop))
+    (bounds (stack 32768) (heap 262144) (steps 1099511627776))
+
+    (return
+      (args
+        (args Slice (args limits post))
+        (args ") (fn loop (xs)" (args loop SliceEnd)))))
+
+  (fn trial
+    ((s (ref Launch))
+      (cc (slice u8))
+      (label (slice u8))
+      (source (slice u8))
+      (status u64)
+      (answer u64)
+      (needle (slice u8))) unit
+    (uses linux (write s) (read cc label source needle))
+    (bounds (stack 98304) (heap 1048576) (steps 360287970189639680))
+
+    (let image (path s "@/probe"))
+    (save (path s "@/probe.blade") source)
+    (require s (== (invoke s (args cc "cost @/probe.blade") false) status) label)
+    (if (== status 0)
+      (body
+        (require s (has s.output needle) label))
+      (body
+        (require s (has s.errors needle) label)))
+    (for i 0 2
+      (let mode (select (== i 0) "--internal-dev" "build --nonfunc"))
+      (remove image)
+      (require s
+        (== (invoke s (args (args cc mode) "@/probe.blade -o @/probe") false) status)
+        label)
+      (if (== status 0)
+        (body
+          (require s (== (invoke s (args cc "verify @/probe") false) 0) label)
+          (require s (== (invoke s "@/probe" false) answer) label))
+        (body
+          (require s (has s.errors needle) label)
+          (no-output s image)))))
+
+  (fn loops ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 33554432) (steps 4503599627370496000))
+
+    (trial s cc "legacy unguarded scan"
+      "(module UnknownCost (export main) (import) (fn scan ((xs (slice u8))) u64 (let (mut n) (type u64 0)) (for i 0 (len xs) (set! n (+ n (at xs i)))) (return n)) (fn main () u64 (scan \"x\")))"
+      0 120 "(charged (+ 13 (* 13 (len xs))))")
+    (trial s cc "inferred length" (scan "" Post Read) 0 0 "(charged 198)")
+    (require s
+      (== (invoke s (args cc "audit --status --nonfunc @/probe.blade") false) 0)
+      "audit inferred")
+    (require s
+      (has s.output
+        "effective (bounds (stack 32) (heap 0) (steps (+ 10 (* 11 (len xs)))))")
+      "exact derived export")
+    (let ceiling "(bounds (steps (+ 64 (* 16 (len xs)))))")
+    (trial s cc "length ceiling" (scan ceiling Post Read) 0 0 "(charged 332)")
+    (trial s cc "same public ceiling, cheaper body"
+      (scan ceiling Post "(for i 0 (len xs) (let _ i))") 0 0 "(charged 332)")
+    (trial s cc "one short"
+      (scan "(bounds (steps (+ 10 (* 10 (len xs)))))" Post Read) 53 0 "error[E053]")
+    (trial s cc "false post"
+      (scan ceiling "(ensures (!= result (len xs)))" Read) 6 0 "Unproved VC")
+    (trial s cc "out of bounds"
+      (scan ceiling Post "(for i 0 (len xs) (let _ (at xs (len xs))))") 6 0
+      "Unproved VC")
+    (trial s cc "zero divisor"
+      (scan ceiling Post "(for i 0 (len xs) (let _ (/ i 0)))") 6 0 "Unproved VC")
+    (trial s cc "rising rank"
+      "(module Test (export loop main) (import) (contract loop (params (xs (slice u8))) (returns u64) (uses (read xs)) (bounds (stack 128) (steps (+ 64 (* 32 (len xs))))) (ensures (unchanged xs))) (fn loop (xs) (let (mut i) (type u64 0)) (while (< i (len xs)) (decreases (- (len xs) i)) (set! i (+ i 1))) (len xs)) (contract main (params) (returns u64) (uses) (ensures (== result 0))) (fn main () (let (mut xs) (type (array u8 16))) (let _ (loop xs)) 0))"
+      0 0 "(trips (len xs))")
+    (trial s cc "decreasing rank"
+      (scalar "(+ 64 (* 32 n))" (args Down "(- k 1))) n")) 0 0 "(trips n)")
+    (trial s cc "inferred decreasing rank"
+      (scalar "(+ 64 (* 32 n))"
+        "(let (mut k) n) (while (> k 0) (decreases k) (set! k (- k 1))) n") 0 0
+      "(trips n)")
+    (trial s cc "inferred halving"
+      (scalar "2048"
+        "(let (mut k) n) (while (> k 0) (decreases k) (set! k (>> k 1))) n") 0 0
+      "(trips 64)")
+    (trial s cc "halving" (scalar "2048" (args Down "(/ k 2))) n")) 0 0 "(trips 64)"))
+
+  (fn algebra ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 33554432) (steps 4503599627370496000))
+
+    (trial s cc "quadratic"
+      (scalar "(+ 64 (* 32 n) (* 16 n n))" Quadratic) 0 0
+      "(charged (+ 8 (* 10 n) (* 8 n n)))")
+    (trial s cc "quadratic vs linear"
+      (scalar "(+ 64 (* 16000 n))" Quadratic) 53 0 "error[E053]")
+    (trial s cc "combine"
+      (scalar "(+ (* 3 n) 8 (* n 5))" Linear) 0 0 "(bound (+ 8 (* 8 n)))")
+    (trial s cc "constant short" (scalar "(+ 7 (* 128 n))" Linear) 53 0 "error[E053]")
+    (trial s cc "degree three" (scalar "(+ 64 (* 32 n n n))" Linear) 53 0 "error[E053]")
+    (trial s cc "term limit"
+      "(module Symbolic (export charge main) (import) (contract charge (params (n u64) (a u64) (b u64) (p u64) (q u64) (z u64) (t u64) (v u64)) (returns u64) (uses) (bounds (steps (+ 64 (* 16 n) a b p q z t v)))) (fn charge (n a b p q z t v) (for i 0 n (let _ i)) n) (contract main (params) (returns u64) (uses)) (fn main () (let _ (charge 4 1 1 1 1 1 1 1)) 0))"
+      53 0 "error[E053]")
+    (trial s cc "coefficient overflow"
+      (scalar "(+ 64 (* 18446744073709551615 n) n)" Linear) 53 0 "error[E053]")
+    (trial s cc "call overflow"
+      (scalar "(+ 64 (* 18446744073709551615 n))" Linear) 53 0 "error[E053]")
+    (trial s cc "invalid length"
+      (scalar "(+ 64 (* 16 (len n)))" Linear) 53 0 "error[E053]")
+    (trial s cc "unknown variable" (scalar "(+ 64 (* 16 x))" Linear) 53 0 "error[E053]")
+    (trial s cc "nondecreasing"
+      (scalar "2048" (args Down "(/ k 1))) n")) 51 0 "error[E051]")
+    (trial s cc "underflow"
+      (scalar "(+ 64 (* 32 n))" (args Down "(- k 2))) n")) 55 0 "error[E055]"))
+
+  (fn calls ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 33554432) (steps 5404319552844595200))
+
+    (let client (args Length Array))
+    (trial s cc "fixed window"
+      (args client "(let _ (length (window xs 0 16))) 0))") 0 0 "(charged 87)")
+    (trial s cc "fixed array"
+      (args client "(let _ (length xs)) 0))") 0 0 "(charged 148)")
+    (trial s cc "window binding"
+      (args client "(let s (window xs 0 16)) (let _ (length s)) 0))") 0 0
+      "(charged 90)")
+    (trial s cc "symbolic window"
+      (args (args Length Prefix) (args Array "(let _ (prefix xs 16)) 0))")) 0 0
+      "(charged (+ 15 (* 4 n)))")
+    (trial s cc "cross term"
+      "(module Matrix (export cells main) (import) (contract cells (params (n u64) (m u64)) (returns u64) (uses) (bounds (steps (+ 8 (* 10 n) (* 8 m n))))) (fn cells (n m) (for i 0 n (for j 0 m (let _ j))) n) (contract main (params) (returns u64) (uses)) (fn main () (cells 4 5)))"
+      0 4 "(bound (+ 8 (* 10 n) (* 8 n m)))")
+    (trial s cc "nested choice"
+      (scalar "(+ 18 (* 8 n))"
+        "(if (== n 0) (body (for i 0 n (let _ i))) (body (if (== n 1) (body (for j 0 n (let _ j))) (body (for k 0 n (let _ k)))))) n")
+      0 0 "(charged (+ 18 (* 8 n)))")
+    (trial s cc "constant trips"
+      "(module Named (export count main) (import) (const Width u64 12) (contract count (params) (returns u64) (uses)) (fn count () (for i 0 Width (let _ i)) Width) (contract main (params) (returns u64) (uses)) (fn main () (count)))"
+      0 12 "(trips 12)")
+    (trial s cc "eight slots"
+      "(module Symbolic (export charge main) (import) (contract charge (params (n u64) (a u64) (b u64) (p u64) (q u64) (z u64) (t u64) (v u64)) (returns u64) (uses) (bounds (steps (+ 64 (* 16 n) a b p q z t)))) (fn charge (n a b p q z t v) (for i 0 n (let _ i)) n) (contract main (params) (returns u64) (uses)) (fn main () (let _ (charge 4 1 1 1 1 1 1 1)) 0))"
+      0 0 "(bound (+ 64 (* 16 n) a b p q z t))")
+    (trial s cc "named constants"
+      "(module Symbolic (export charge main) (import) (const Base u64 8) (contract charge (params (n u64)) (returns u64) (uses) (bounds (steps (+ Base (* Base n))))) (fn charge (n) (for i 0 n (let _ i)) n) (contract main (params) (returns u64) (uses)) (fn main () (let _ (charge 4)) 0))"
+      0 0 "(charged (+ 8 (* 8 n)))")
+    (trial s cc "narrow unsigned"
+      "(module Symbolic (export charge main) (import) (contract charge (params (n u32)) (returns u64) (uses) (bounds (steps (+ 64 (* 16 n))))) (fn charge (n) (for i 0 n (let _ i)) n) (contract main (params) (returns u64) (uses)) (fn main () (let _ (charge 4)) 0))"
+      0 0 "(trips n)")
+    (trial s cc "binary search"
+      "(module Search (export bisect main) (import) (contract bisect (params (n u64)) (returns u64) (uses) (bounds (steps 4096))) (fn bisect (n) (let (mut lo) (type u64 0)) (let (mut hi) (type u64 n)) (while (< lo hi) (decreases (- hi lo)) (let mid (+ lo (>> (- hi lo) 1))) (if (< mid 23) (body (set! lo (+ mid 1))) (body (set! hi mid)))) lo) (contract main (params) (returns u64) (uses)) (fn main () (bisect 18446744073709551615)))"
+      0 23 "(trips 64)")
+    (trial s cc "stuck interval"
+      "(module Search (export bisect main) (import) (contract bisect (params (n u64)) (returns u64) (uses) (bounds (steps 4096))) (fn bisect (n) (let (mut lo) (type u64 0)) (let (mut hi) (type u64 n)) (while (< lo hi) (decreases (- hi lo)) (let mid (+ lo (>> (- hi lo) 1))) (if (< mid 23) (body (set! lo mid)) (body (set! hi mid)))) lo) (contract main (params) (returns u64) (uses)) (fn main () (bisect 18446744073709551615)))"
+      51 0 "error[E051]")
+    (trial s cc "zero heap default"
+      "(module Heap (export main) (import) (contract main (params) (returns u64) (uses linux)) (fn main () (let _ (mmap 16)) 0))"
+      52 0 "error[E052]")
+    (trial s cc "explicit heap"
+      "(module Heap (export main) (import) (contract main (params) (returns u64) (uses linux) (bounds (heap 16) (steps 32))) (fn main () (let _ (mmap 16)) 0))"
+      0 0 "(heap (bound 16) (charged 16)"))
+
+  (fn publication ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 67108864) (steps 1801439850948198400))
+
+    (let source (scan "(bounds (steps (+ 64 (* 16 (len xs)))))" Post Read))
+    (save (path s "@/probe.blade") source)
+    (let command (args cc "build --nonfunc --cache=@ @/probe.blade -o @/probe"))
+    (for i 0 2
+      (require s (== (invoke s command false) 0) "cache compilation")
+      (require s (== (invoke s (args cc "verify @/probe") false) 0) "cache verify")
+      (require s (== (invoke s "@/probe" false) 0) "cache execute")
+      (let api (load (path s "@/Meter.biface")))
+      (require s
+        (and (== (len api) 474) (has api "BIF1/Core-Kernel-7")) "resource interface")
+      (let words (view-as u64 (window api 122 144)))
+      (require s
+        (and
+          (== (at words 0) 32)
+          (== (at words 1) 0)
+          (== (at words 2) 64)
+          (== (at words 3) 0)
+          (== (at words 4) 16)
+          (== (at words 5) 2)) "serialized limits")
+      (for k 6 18
+        (require s (== (at words k) 0) "zero unused slots")))
+
+    (save (path s "@/Meter.biface") "BIF1/Core-Kernel-7")
+    (remove (path s "@/probe"))
+    (require s (== (invoke s command false) 8) "truncated interface")
+    (no-output s (path s "@/probe")))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 524288) (heap 268435456) (steps 18446744073709551615))
+
+    (need (and (>= (argc) 2) (<= (argc) 3)) "pass a fresh workspace path [compiler]")
+    (let (mut session) (type Launch))
+    (let s (ref session))
+    (start s (argv 1))
+    (let (mut cc) (type (slice u8) release))
+    (when (== (argc) 3) (set! cc (argv 2)))
+    (loops s cc)
+    (algebra s cc)
+    (calls s cc)
+    (publication s cc)
+    (return 0)))
