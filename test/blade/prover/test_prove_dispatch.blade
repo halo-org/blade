@@ -1,0 +1,132 @@
+(module ProveDispatchTests
+  (export main)
+  (import NativeTest Process)
+
+  (const Source (slice u8) "@/dispatch.blade")
+
+  (fn run ((s (ref Launch)) (cc (slice u8)) (mode (slice u8)) (expected u64)) unit
+    (uses linux (write s) (read cc mode))
+    (bounds (stack 65536) (heap 32768) (steps 73000000000000000))
+
+    (execute s (args (args cc mode) Source) expected)
+    (if (== expected 0)
+      (body
+        (require s (has s.output "(proofs (checked ") "proof report missing"))
+      (body
+        (require s (has s.errors "error[E006]: unproved") "missing proof diagnostic"))))
+
+  (fn pair ((s (ref Launch)) (cc (slice u8)) (good (slice u8)) (commands bool)) unit
+    (uses linux (write s) (read cc good))
+    (bounds (stack 131072) (heap 8388608) (steps 450000000000000000))
+
+    (let i (find good "(== "))
+    (need (< i (len good)) "missing equality in positive control")
+    (let bad (join (join (window good 0 i) "(!= ") (rest good (+ i 4))))
+    (let file (path s Source))
+    (for j 0 2
+      (let status (select (== j 0) 0 6))
+      (save file (select (== j 0) good bad))
+      (run s cc "prove --cache=@" status)
+      (when commands
+        (run s cc "audit --prove" status)
+        (run s cc "test --prove" status))))
+
+  (fn sums ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 196608) (heap 67108864) (steps 2200000000000000000))
+
+    (pair s cc
+      "(module T (export f) (import) (contract f (params (x u64)) (returns u64) (uses) (requires (<= x 42)) (ensures (== result (+ x x)))) (fn f (x) (+ x x)) (test \"double\" (assert (== (f 3) 6))))"
+      true)
+    (pair s cc
+      "(module T (export f) (import) (contract f (params (x u64) (y u64)) (returns u64) (uses) (requires (<= x 42) (<= y 50)) (ensures (== result (+ x y)))) (fn f (x y) (+ x y)))"
+      false)
+    (pair s cc
+      "(module T (export f) (import) (contract f (params (x u64)) (returns u64) (uses) (requires (<= x 42)) (ensures (== result (* 2 x)))) (fn f (x) (+ x x)))"
+      false)
+    (pair s cc
+      "(module T (export f) (import) (contract f (params (x u64)) (returns u64) (uses) (requires (<= x 42)) (ensures (== result (+ x x)))) (fn f (x) (* x 2)))"
+      false)
+    (save
+      (path s Source)
+      "(module T (export f) (import) (contract f (params (x u64)) (returns u64) (uses) (requires (<= x 42)) (ensures (== result (* 3 x)))) (fn f (x) (+ x x)))")
+    (run s cc "prove" 6)
+    (save
+      (path s Source)
+      "(module T (export f) (import) (contract f (params (x u64)) (returns u64) (uses) (ensures (== result (+ x x)))) (fn f (x) (+ x x)))")
+    (execute s (args cc "prove @/dispatch.blade") 6)
+    (require s (has s.errors "arithmetic") "unbounded addition accepted"))
+
+  (fn contracts ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 196608) (heap 67108864) (steps 2200000000000000000))
+
+    (pair s cc
+      "(module T (export f) (import) (contract Base (params (x u64)) (returns u64) (uses) (ensures (== result x))) (contract f Base) (fn f (x) x) (proof f (show (== result x))))"
+      false)
+    (pair s cc
+      "(module T (export f) (import) (contract Base (params (x u64)) (returns u64) (uses) (ensures (>= result x))) (contract f Base (ensures (== result x))) (fn f (x) x))"
+      false)
+    (pair s cc
+      "(module T (export f) (import) (contract Base (params (x u64)) (returns u64) (uses) (requires (> x 0)) (ensures (>= result x))) (contract g Base (ensures (<= result x))) (fn g (x) x) (contract f (params (x u64)) (returns u64) (uses) (requires (> x 0)) (ensures (== result x))) (fn f (x) (g x)))"
+      false)
+    (let file (path s Source))
+    (save file
+      "(module T (export f) (import) (contract f (params) (returns u64) (uses linux)) (fn f () (+ (len (argv 1)) (argc))))")
+    (run s cc "prove" 0)
+    (require s (has s.output "(checked 0)") "empty contract acquired a proof goal")
+    (save file
+      "(module T (export f) (import) (contract f (params) (returns u64) (uses)) (fn f () (assert false) 0))")
+    (run s cc "prove" 6)
+    (save file
+      "(module T (export f) (import) (contract g (params (x u64)) (returns u64) (uses) (requires (> x 0))) (fn g (x) x) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) (g x)))")
+    (run s cc "prove" 6)
+    (save file
+      "(module T (export f) (import) (contract Base (params (x u64)) (returns u64) (uses) (requires (> x 0)) (ensures (== result x))) (contract g Base) (fn g (x) x) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) (g x)))")
+    (run s cc "prove" 6)
+    (save file
+      "(module T (export f) (import) (contract f (params) (returns u64) (uses)) (fn f () (mut i (u64 0)) (while (< i 1) (invariant (== i 1)) (decreases (- 1 i)) (set! i 1)) i))")
+    (run s cc "prove" 6)
+    (save file
+      "(module T (export f) (import) (contract f (params (x u64)) (returns u64) (uses) (requires (== (+ x 1) 4))) (fn f (x) x))")
+    (run s cc "prove" 6))
+
+  (fn tails ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 196608) (heap 134217728) (steps 3500000000000000000))
+
+    (pair s cc
+      "(module T (export f) (import) (contract f (params (a (mut-slice u8))) (returns unit) (uses (write a)) (requires (> (len a) 0)) (ensures (== (at a 0) 1))) (fn f (a) (set! (at a 0) 1)))"
+      false)
+    (pair s cc
+      "(module T (export f) (import) (contract f (params (x u64)) (returns unit) (uses) (ensures (== x (old x)))) (fn f (x) (mut y (u64 0)) (set! y x)))"
+      false)
+    (let cell
+      "(module T (export f) (import) (struct Pair (open-record) (v u64) (w u64)) (contract f (params (r (mut-ref Pair)) (x u64) (p bool)) (returns unit) (uses (write r)) ")
+    (let header (join cell "(ensures (implies p (== r.v x)))) (fn f (r x p) "))
+    (pair s cc
+      (join cell
+        "(ensures (== r.v x) (== r.w (old r.w)))) (fn f (r x p) (set! r.v x)))") false)
+    (pair s cc (join header "(if p (body (set! r.v x)) (body (set! r.v 0)))))") false)
+    (pair s cc (join header "(when p (set! r.v x))))") false)
+    (pair s cc
+      (join header "(cond (on p (body (set! r.v x))) (body (set! r.v 0)))))") false)
+    (pair s cc
+      "(module T (export f) (import) (enum Flag u8 (Y 0) (N 1)) (struct Cell (open-record) (v u64)) (contract f (params (a (mut-ref Cell)) (b Flag)) (returns unit) (uses (write a)) (ensures (== a.v 1))) (fn f (a b) (match b (case Y (set! a.v 1)) (case N (set! a.v 1)))))"
+      false))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 262144) (heap 1073741824) (steps 16000000000000000000))
+
+    (need (== (argc) 2) "pass a fresh workspace path")
+    (let (mut session) (type Launch))
+    (let s (ref session))
+    (start s (argv 1))
+    (for i 0 2
+      (let cc (select (== i 0) dev release))
+      (sums s cc)
+      (contracts s cc)
+      (tails s cc))
+
+    (return 0)))

@@ -52,6 +52,7 @@ def validate(tmp):
             assert invalid not in seen, bad
             seen.add(invalid)
         pairs[phase] = files
+    assert len(seen) >= 52, 'missing soundness control'
     print(f'Canonical LL(1): {len(seen)} negative programs, {len(seen)} controls, replay driver')
     return pairs
 
@@ -82,6 +83,8 @@ def native(blade, source, output, *dependencies):
 def exercise(blade, phase, bad, tmp):
     source = tmp / f'{bad.stem}.blade'
     good = bad.with_suffix('.ok')
+    source.write_bytes(good.read_bytes())
+    checked(blade, 'prove', source)
     if phase == 'bounds':
         # The argument length is the dynamic index. Even the negative image
         # must work for index zero. Only index one should take the trap.
@@ -92,7 +95,6 @@ def exercise(blade, phase, bad, tmp):
             checked(tmp / 'program', 'x', status=status)
         return
 
-    source.write_bytes(good.read_bytes())
     if phase == 'cache':
         directory = tmp / 'proofs'
         directory.mkdir()
@@ -108,7 +110,8 @@ def exercise(blade, phase, bad, tmp):
         return
 
     action = 'prove' if phase == 'prove' else 'check'
-    checked(blade, action, source)
+    if action != 'prove':
+        checked(blade, action, source)
     source.write_bytes(bad.read_bytes())
     reject(blade, action, source)
 

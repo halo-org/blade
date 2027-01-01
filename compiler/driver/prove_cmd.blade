@@ -139,15 +139,18 @@
   (fn fingerprint ((p (ref Program)) (own u32) (d u32) (s (ref Scan)) (o (ref Buffer)))
     bool
     (uses (read p) (write s o))
-    (bounds (stack 200) (heap 0) (steps 3436048023591))
+    (bounds (stack 208) (heap 0) (steps 3436048023591))
 
+    (when (== (at p.nodes d kind) Tok.Contract)
+      (let sig (lower-signature p.nodes p.facts d))
+      (when (and (!= sig d) (not (dependency p own sig s))) (return false)))
     (let end (u64 (at p.nodes d end)))
     (when (> (- end d) 32768) (return false))
     (let count (u64 (- end d)))
     (assert (<= count 32768))
     (for index 0 count
       (invariant (<= index count))
-      (let j (+ (u64 d) index))
+      (let j (+ index d))
       (let node (at p.nodes j))
       (le o node.kind 4)
       (le o (- (u64 node.end) j) 4)
@@ -441,7 +444,7 @@
 
   (fn collect-targets ((p (ref Program)) (b (mut-ref Batch))) bool
     (uses (read p) (write b))
-    (bounds (stack 136) (heap 0) (steps 7840000000))
+    (bounds (stack 144) (heap 0) (steps 7840000000))
 
     (let n (len p.nodes))
     (assert (<= n 524288))
@@ -465,13 +468,16 @@
       (invariant (<= j n))
       (let k (at p.nodes j kind))
       (when (or (== k Tok.Proof) (== k Tok.Ensures))
+        (let (mut owner) (type u32 (at p.facts j parent)))
+        (when (== k Tok.Proof) (set! owner (at p.facts j binding)))
         (for i 0 size
           (invariant (<= i size))
-          (let d (at b.targets i decl))
-          (when (and (== k Tok.Proof) (== (at p.facts j binding) d))
-            (set! (at b.targets i proof-id) (u32 j)))
-          (when (and (== k Tok.Ensures) (== (at p.facts j parent) d))
-            (set! (at b.targets i site) (u32 j))))))
+          (when (== owner (at b.targets i decl))
+            (if (== k Tok.Proof)
+              (body
+                (set! (at b.targets i proof-id) (u32 j)))
+              (body
+                (set! (at b.targets i site) (u32 j))))))))
 
     (return true))
 
@@ -481,31 +487,51 @@
 
     (return (!= (& (at proved (>> d 3)) (<< (u64 1) (* 8 (& d 7)))) 0)))
 
-  (fn ready ((p (ref Program)) (proved (slice u64)) (owner u32) (root u32)) bool
-    (uses (read p proved))
-    (bounds (stack 120) (heap 0) (steps 40894501))
+  (fn ready ((p (ref Program)) (proved (slice u64)) (row (ref Target))) bool
+    (uses (read p proved row))
+    (bounds (stack 200) (heap 0) (steps 90000000))
 
-    (when (== root 0) (return true))
-    (let end (u64 (at p.nodes root end)))
-    (assert (<= end 524288))
-    (let start (+ (u64 root) 1))
-    (for j start end
-      (invariant (<= j end))
-      (let (mut d) (type u32 (at p.facts j binding)))
-      (when (== (at p.nodes d kind) Tok.Fn) (set! d (at p.facts d binding)))
-      (let k (at p.nodes d kind))
-      (when
-        (and
-          (!= d owner)
-          (or (== k Tok.Contract) (== k Tok.GhostFn))
-          (not (complete proved d)))
-        (return false)))
+    (let owner row.decl)
+    (let sig (lower-signature p.nodes p.facts owner))
+    (let (mut roots) (type (array u32 4)))
+    (set! (at roots 0) owner)
+    (set! (at roots 1) row.proof-id)
+    (when (== (at p.nodes owner kind) Tok.Contract)
+      (set! (at roots 2) (at p.facts owner binding))
+      (when (!= sig owner) (set! (at roots 3) sig)))
+    (let (mut cursor) (type u32 0))
+    (let (mut end) (type u32 0))
+    (let (mut slot) (type u32 0))
+    (let n (u64 (+ (len p.nodes) 4)))
+    (assert (<= n 524292))
+    (for step 0 n
+      (invariant (<= step n))
+      (if (>= cursor end)
+        (body
+          (when (>= slot 4) (return true))
+          (let root (at roots slot))
+          (set! slot (+ slot 1))
+          (when (!= root 0)
+            (set! cursor (+ root 1))
+            (set! end (at p.nodes root end))))
+        (body
+          (let (mut d) (type u32 (at p.facts cursor binding)))
+          (when (== (at p.nodes d kind) Tok.Fn) (set! d (at p.facts d binding)))
+          (let k (at p.nodes d kind))
+          (when
+            (and
+              (!= d owner)
+              (not (and (== d sig) (== (at p.nodes cursor kind) Tok.Name)))
+              (or (== k Tok.Contract) (== k Tok.GhostFn))
+              (not (complete proved d)))
+            (return false))
+          (set! cursor (+ cursor 1)))))
 
-    (return true))
+    (return false))
 
   (fn target ((p (ref Program)) (proved (slice u64)) (b (mut-ref Batch))) u32
     (uses (read p proved) (write b))
-    (bounds (stack 224) (heap 0) (steps 31407000084))
+    (bounds (stack 288) (heap 0) (steps 31407000084))
 
     (let size (u64 b.total))
     (assert (<= size 256))
@@ -513,20 +539,59 @@
       (invariant (<= i size))
       (let row (at b.targets i))
       (let d row.decl)
-      (when (not (complete proved d))
-        (let (mut impl) (type u32 0))
-        (when (== (at p.nodes d kind) Tok.Contract) (set! impl (at p.facts d binding)))
-        (when
-          (and
-            (ready p proved d d)
-            (ready p proved d impl)
-            (ready p proved d row.proof-id))
-          (set! b.function d)
-          (set! b.proof-id row.proof-id)
-          (set! b.site row.site)
-          (return d))))
+      (when (and (not (complete proved d)) (ready p proved (ref row)))
+        (set! b.function d)
+        (set! b.proof-id row.proof-id)
+        (set! b.site row.site)
+        (return d)))
 
     (return 0))
+
+  (fn has-clause ((p (ref Program)) (d u32) (kind u32)) bool
+    (uses (read p))
+    (bounds (stack 64) (heap 0) (steps 2048))
+
+    (let end (at p.nodes d end))
+    (let (mut i) (type u32 (+ d 2)))
+    (for j 0 16
+      (invariant (<= j 16))
+      (when (>= i end) (return false))
+      (when (== (at p.nodes i kind) kind) (return true))
+      (set! i (at p.nodes i end)))
+
+    (return true))
+
+  (fn needs-lowering ((p (ref Program)) (b (ref Batch)) (impl u32)) bool
+    (uses (read p b))
+    (bounds (stack 240) (heap 0) (steps 1400000000))
+
+    (let d b.function)
+    (let sig (lower-signature p.nodes p.facts d))
+    (when
+      (or
+        (== sig 0)
+        (!= b.proof-id 0)
+        (!= b.site d)
+        (has-clause p sig Tok.Requires)
+        (and (!= sig d) (has-clause p sig Tok.Ensures)))
+      (return true))
+    (let end (u64 (at p.nodes impl end)))
+    (assert (<= end 524288))
+    (let start (u64 (at p.nodes (+ impl 2) end)))
+    (for j start end
+      (invariant (<= j end))
+      (let k (at p.nodes j kind))
+      (when (or (== k Tok.Assert) (== k Tok.Invariant) (== k Tok.Call)) (return true))
+      (when (== k Tok.Head)
+        (let (mut callee) (type u32 (at p.facts j binding)))
+        (when (== callee 0) (set! callee (at p.facts (at p.facts j symbol) slot)))
+        (when (== (at p.nodes callee kind) Tok.Fn)
+          (set! callee (at p.facts callee binding)))
+        (when (== (at p.nodes callee kind) Tok.Contract)
+          (let header (lower-signature p.nodes p.facts callee))
+          (when (or (== header 0) (has-clause p header Tok.Requires)) (return true)))))
+
+    (return false))
 
   (fn lower-failure ((p (ref Program)) (d u32) (lowered LowerInfo)) u64
     (uses linux (read p))
@@ -561,11 +626,14 @@
       (set! m.result 0xffffffff)
       (when (== (at p.nodes d kind) Tok.Contract)
         (let callable (at p.facts d binding))
-        (let lowered (lower-function src nodes facts callable (mut-ref v) (mut-ref m)))
-        (when (not lowered.ok) (return (lower-failure p d lowered)))
-        (set! goals lowered.count))
-      (when (or (== goals 0) (> goals 112))
-        (return (failure p d d "invalid obligation count")))
+        (set! goals 0)
+        (when (needs-lowering p (ref b) callable)
+          (let lowered
+            (lower-function src nodes facts callable (mut-ref v) (mut-ref m)))
+          (when (not lowered.ok) (return (lower-failure p d lowered)))
+          (set! goals lowered.count)
+          (when (or (== goals 0) (> goals 112))
+            (return (failure p d d "invalid obligation count")))))
       (for page 0 38
         (invariant (<= page 38))
         (let base (u32 (* page 3)))
