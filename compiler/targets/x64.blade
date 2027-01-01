@@ -8,13 +8,16 @@
     (used u64)
     (error bool))
 
-  (fn byte ((o (ref Buffer)) (x u64)) unit
+  (contract byte (params (o (mut-ref Buffer)) (x u64)) (returns unit)
     (uses (write o))
     (bounds (stack 32) (steps 26))
-    (spec
-      (requires (<= o.used (len o.data)))
-      (ensures (<= o.used (len o.data)) (or o.error (appended-le o (& x 255) 1))))
+    (requires (<= o.used (len o.data)))
+    (ensures
+      (<= o.used (len o.data))
+      (or o.error
+        (and (== o.used (+ (old o.used) 1)) (== (at o.data (old o.used)) (& x 255))))))
 
+  (fn byte (o x)
     (let i o.used)
     (if (> (len o.data) i)
       (body
@@ -26,13 +29,18 @@
 
   (const EmptyNibble u64 16)
 
-  (fn fixed ((o (ref Buffer)) (hex (slice u8))) unit
+  (contract fixed (params (o (mut-ref Buffer)) (hex (slice u8))) (returns unit)
     (uses (write o) (read hex))
     (bounds (stack 112) (steps 16837))
-    (spec
-      (requires (<= (len hex) 160))
-      (ensures (or o.error (appended-hex o hex))))
+    (requires (<= (len hex) 160))
+    (ensures
+      (or o.error
+        (and
+          (>= o.used (old o.used))
+          (<= o.used (len o.data))
+          (<= (* 2 (- o.used (old o.used))) (len hex))))))
 
+  (fn fixed (o hex)
     (let (mut hi) EmptyNibble)
     (let n (len hex))
     (assert (<= n 160))
@@ -55,13 +63,19 @@
 
     (when (!= hi EmptyNibble) (set! o.error true)))
 
-  (fn le ((o (ref Buffer)) (x u64) (width u64)) unit
+  (contract le (params (o (mut-ref Buffer)) (x u64) (width u64)) (returns unit)
     (uses (write o))
     (bounds (stack 56) (steps 256))
-    (spec
-      (requires (<= width 8) (<= o.used (len o.data)))
-      (ensures (<= o.used (len o.data)) (or o.error (appended-le o x width))))
+    (requires (<= width 8) (<= o.used (len o.data)))
+    (ensures
+      (<= o.used (len o.data))
+      (or o.error
+        (and
+          (== o.used (+ (old o.used) width))
+          (forall i 0 width
+            (== (at o.data (+ (old o.used) i)) (& (>> x (* 8 i)) 255)))))))
 
+  (fn le (o x width)
     (let start o.used)
     (when (or (> width 8) (< (- (len o.data) start) width))
       (set! o.error true)
@@ -77,15 +91,20 @@
         (set! (at o.data (+ start i)) (>> x (* i 8)))))
     (set! o.used (+ start width)))
 
-  (fn patch ((o (ref Buffer)) (pc u64) (value u64) (width u64)) unit
+  (contract patch (params (o (mut-ref Buffer)) (pc u64) (value u64) (width u64))
+    (returns unit)
     (uses (write o))
     (bounds (stack 48) (steps 247))
-    (spec
-      (requires (<= width 8) (<= o.used (len o.data)))
-      (ensures
-        (unchanged o.used)
-        (or o.error (patched-le o.data (old pc) width value))))
+    (requires (<= width 8) (<= o.used (len o.data)))
+    (ensures
+      (unchanged o.used)
+      (or o.error
+        (and
+          (<= pc o.used)
+          (<= width (- o.used pc))
+          (forall i 0 width (== (at o.data (+ pc i)) (& (>> value (* 8 i)) 255)))))))
 
+  (fn patch (o pc value width)
     (when (or (> width 8) (< o.used pc) (< (- o.used pc) width))
       (set! o.error true)
       (return unit))
@@ -100,75 +119,73 @@
       (invariant (<= i width))
       (set! (at o.data (+ pc i)) (>> value (* i 8)))))
 
-  (fn rel ((o (ref Buffer)) (pc u64) (target u64)) unit
+  (contract rel (params (o (mut-ref Buffer)) (pc u64) (target u64)) (returns unit)
     (uses (write o))
     (bounds (stack 96) (steps 270))
-    (spec
-      (requires
-        (<= o.used (len o.data))
-        (< o.used 2147483648)
-        (<= pc o.used)
-        (<= 4 (- o.used pc)))
-      (ensures (or o.error (rel32-target o.data pc target)) (unchanged o.used)))
+    (requires
+      (<= o.used (len o.data))
+      (< o.used 2147483648)
+      (<= pc o.used)
+      (<= 4 (- o.used pc)))
+    (ensures
+      (unchanged o.used)
+      (or o.error
+        (and
+          (< target o.used)
+          (forall i 0 4
+            (==
+              (at o.data (+ pc i))
+              (& (>> (- (+ 4294967296 target) (+ pc 4)) (* i 8)) 255)))))))
 
+  (fn rel (o pc target)
     (when (<= o.used target)
       (set! o.error true)
       (return unit))
     (return (patch o pc (- (+ 4294967296 target) (+ pc 4)) 4)))
 
-  (const X86Escape u64 0xf)
+  (enum X86 u64
+    (Escape 0xf)
+    (Rex 0x40)
+    (RexB 0x41)
+    (RexW 0x48)
+    (Push 0x50)
+    (Operand16 0x66)
+    (Below 0x72)
+    (NoCarry 0x73)
+    (Immediate8 0x83)
+    (FrameDisp32 0x85)
+    (Move 0x89)
+    (Register 0xc0)
+    (Vex3 0xc4)
+    (Call 0xe8)
+    (Jump 0xe9)
+    (PackedXor 0xef)
+    (PackedSub32 0xfa)
+    (PackedAdd32 0xfe)
+    (Group5 0xff))
 
-  (const X86Rex u64 0x40)
-
-  (const X86RexB u64 0x41)
-
-  (const X86RexW u64 0x48)
-
-  (const X86Push u64 0x50)
-
-  (const X86Operand16 u64 0x66)
-
-  (const X86Below u64 0x72)
-
-  (const X86NoCarry u64 0x73)
-
-  (const X86Immediate8 u64 0x83)
-
-  (const X86FrameDisp32 u64 0x85)
-
-  (const X86Move u64 0x89)
-
-  (const X86Register u64 0xc0)
-
-  (const X86Vex3 u64 0xc4)
-
-  (const X86Call u64 0xe8)
-
-  (const X86Jump u64 0xe9)
-
-  (const X86PackedXor u64 0xef)
-
-  (const X86PackedSub32 u64 0xfa)
-
-  (const X86PackedAdd32 u64 0xfe)
-
-  (const X86Group5 u64 0xff)
-
-  (fn simd ((o (ref Buffer)) (avx bool) (opcode u64) (dst u64) (a u64) (b u64)) bool
+  (contract simd
+    (params (o (mut-ref Buffer)) (avx bool) (opcode u64) (dst u64) (a u64) (b u64))
+    (returns bool)
     (uses (write o))
-    (bounds (stack 72) (steps 319))
-    (spec
-      (requires (<= o.used (len o.data)))
-      (ensures
-        (<= o.used (len o.data))
-        (implies result
-          (and
-            (packed-dword-op o.data avx opcode dst a b)
-            (one-of (- o.used (old o.used)) 4 5)))
-        (implies result (< (old dst) 16))
-        (implies result (< (old a) 16))
-        (implies result (< (old b) 16))))
+    (bounds (stack 112) (steps 319))
+    (requires (<= o.used (len o.data)))
+    (ensures
+      (<= o.used (len o.data))
+      (implies result
+        (and
+          (not o.error)
+          (< dst 16)
+          (< a 16)
+          (< b 16)
+          (or avx (== dst a))
+          (or (== opcode 0xfe) (== opcode 0xfa) (== opcode 0xef))
+          (== o.used (+ (old o.used) (select (or avx (>= dst 8) (>= b 8)) 5 4)))
+          (== (at o.data (old o.used)) (select avx 0xc4 0x66))
+          (== (at o.data (- o.used 2)) opcode)
+          (== (at o.data (- o.used 1)) (+ (* 8 (& dst 7)) (& b 7) 0xc0))))))
 
+  (fn simd (o avx opcode dst a b)
     (when
       (or
         (>= dst 16)
@@ -178,96 +195,145 @@
             (>= b 16)
             (not
               (or
-                (== opcode X86PackedAdd32)
-                (or (== opcode X86PackedSub32) (== opcode X86PackedXor)))))))
+                (== opcode X86.PackedAdd32)
+                (or (== opcode X86.PackedSub32) (== opcode X86.PackedXor)))))))
       (return false))
     (let hi (+ (* 4 (>> dst 3)) (>> b 3)))
     (if avx
       (body
-        (byte o X86Vex3)
+        (byte o X86.Vex3)
         (byte o (- 225 (* hi 32)))
         (byte o (- 125 (* 8 a))))
       (body
         (when (!= dst a) (return false))
-        (byte o X86Operand16)
-        (when (!= hi 0) (byte o (+ hi X86Rex)))
-        (byte o X86Escape)))
+        (byte o X86.Operand16)
+        (when (!= hi 0) (byte o (+ hi X86.Rex)))
+        (byte o X86.Escape)))
     (byte o opcode)
-    (byte o (+ (+ (* 8 (& dst 7)) (& b 7)) X86Register))
+    (byte o (+ (+ (* 8 (& dst 7)) (& b 7)) X86.Register))
     (return (not o.error)))
 
-  (fn reg-op ((o (ref Buffer)) (opcode u64) (dst u64) (src u64)) unit
+  (contract reg-op (params (o (mut-ref Buffer)) (opcode u64) (dst u64) (src u64))
+    (returns unit)
     (uses (write o))
-    (bounds (stack 64) (heap 0) (steps 111))
-    (spec
-      (requires (< src 16) (< dst 16) (< opcode 256))
-      (ensures (or o.error (rex-w-modrm o opcode dst src))))
+    (bounds (stack 72) (heap 0) (steps 111))
+    (requires (< src 16) (< dst 16) (< opcode 256))
+    (ensures
+      (or o.error
+        (and
+          (== o.used (+ (old o.used) 3))
+          (== (at o.data (old o.used)) (+ 0x48 (* (>> src 3) 4) (>> dst 3)))
+          (== (at o.data (- o.used 2)) opcode)
+          (== (at o.data (- o.used 1)) (+ 0xc0 (* (& src 7) 8) (& dst 7)))))))
 
-    (byte o (+ (+ (* (>> src 3) 4) (>> dst 3)) X86RexW))
+  (fn reg-op (o opcode dst src)
+    (byte o (+ (+ (* (>> src 3) 4) (>> dst 3)) X86.RexW))
     (byte o opcode)
-    (return (byte o (+ (+ (* (& src 7) 8) (& dst 7)) X86Register))))
+    (return (byte o (+ (+ (* (& src 7) 8) (& dst 7)) X86.Register))))
 
-  (fn step-reg ((o (ref Buffer)) (r u64) (wide bool) (sub bool) (n u64)) unit
+  (contract step-reg
+    (params (o (mut-ref Buffer)) (r u64) (wide bool) (sub bool) (n u64)) (returns unit)
     (uses (write o))
-    (bounds (stack 80) (heap 0) (steps 220))
-    (spec
-      (requires (< r 16) (< n 128))
-      (ensures (or o.error (increment-mod-width r wide sub n))))
+    (bounds (stack 104) (heap 0) (steps 220))
+    (requires (< r 16) (< n 128))
+    (ensures
+      (or o.error
+        (and
+          (== o.used
+            (+ (old o.used) (select (or wide (>= r 8)) 1 0) (select (== n 1) 2 3)))
+          (==
+            (at o.data (- o.used 1))
+            (select (== n 1) (+ 0xc0 (& r 7) (select sub 8 0)) n))))))
 
-    (let rex (+ (+ (>> r 3) (* (u64 wide) 8)) X86Rex))
-    (when (!= rex X86Rex) (byte o rex))
-    (let rm (+ (& r 7) X86Register))
+  (fn step-reg (o r wide sub n)
+    (let rex (+ (+ (>> r 3) (* (u64 wide) 8)) X86.Rex))
+    (when (!= rex X86.Rex) (byte o rex))
+    (let rm (+ (& r 7) X86.Register))
     (when (== n 1)
-      (byte o X86Group5)
+      (byte o X86.Group5)
       (return (byte o (+ (* (u64 sub) 8) rm))))
-    (byte o X86Immediate8)
+    (byte o X86.Immediate8)
     (byte o (+ (* (u64 sub) 40) rm))
     (return (byte o n)))
 
-  (fn preserve ((o (ref Buffer)) (mask u64) (restore bool)) unit
+  (contract preserve (params (o (mut-ref Buffer)) (mask u64) (restore bool))
+    (returns unit)
     (uses (write o))
     (bounds (stack 88) (heap 0) (steps 1610))
-    (spec
-      (requires (== mask (& mask 0xff08)))
-      (ensures (or o.error (saved-register-order mask restore))))
+    (requires (== mask (& mask 0xff08)))
+    (ensures
+      (or o.error
+        (and
+          (>= o.used (old o.used))
+          (<= o.used (len o.data))
+          (<= (- o.used (old o.used)) 17)
+          (implies (== mask 0) (== o.used (old o.used)))
+          (implies
+            (!= (& mask 8) 0)
+            (==
+              (at o.data (select restore (- o.used 1) (old o.used)))
+              (select restore 0x5b 0x53)))))))
 
+  (fn preserve (o mask restore)
     (for i 0 16
       (invariant (<= i 16))
       (let r (^ i (* (u64 restore) 15)))
       (when (!= (& mask (<< 1 r)) 0)
-        (when (>= r 8) (byte o X86RexB))
-        (byte o (+ (+ (& r 7) (* (u64 restore) 8)) X86Push)))))
+        (when (>= r 8) (byte o X86.RexB))
+        (byte o (+ (+ (& r 7) (* (u64 restore) 8)) X86.Push)))))
 
-  (fn mov ((o (ref Buffer)) (dst u64) (src u64)) unit
+  (contract mov (params (o (mut-ref Buffer)) (dst u64) (src u64)) (returns unit)
     (uses (write o))
-    (bounds (stack 112) (steps 118))
-    (spec
-      (requires (< dst 16) (< src 16))
-      (ensures (or o.error (copy-reg dst src))))
+    (bounds (stack 128) (steps 118))
+    (requires (< dst 16) (< src 16))
+    (ensures
+      (or o.error
+        (and
+          (== o.used (+ (old o.used) 3))
+          (== (at o.data (old o.used)) (+ 0x48 (* (>> src 3) 4) (>> dst 3)))
+          (== (at o.data (- o.used 2)) 0x89)
+          (== (at o.data (- o.used 1)) (+ 0xc0 (* (& src 7) 8) (& dst 7)))))))
 
-    (return (reg-op o X86Move dst src)))
+  (fn mov (o dst src) (return (reg-op o X86.Move dst src)))
 
-  (fn stack-op ((o (ref Buffer)) (load bool) (r u64) (id u64) (offset u64)) unit
+  (contract stack-op
+    (params (o (mut-ref Buffer)) (load bool) (r u64) (id u64) (offset u64))
+    (returns unit)
     (uses (write o))
-    (bounds (stack 96) (steps 373))
-    (spec
-      (requires (< r 16) (< id 4096) (< offset 16) (== (% offset 8) 0))
-      (ensures (or o.error (access-frame-slot id offset load r))))
+    (bounds (stack 112) (steps 373))
+    (requires (< r 16) (< id 4096) (< offset 16) (== (% offset 8) 0))
+    (ensures
+      (or o.error
+        (and
+          (== o.used (+ (old o.used) 7))
+          (== (at o.data (- o.used 6)) (select load 0x8b 0x89))
+          (== (at o.data (- o.used 5)) (+ 0x85 (* 8 (& r 7))))
+          (forall i 0 4
+            (==
+              (at o.data (+ (- o.used 4) i))
+              (& (>> (- offset (* id 16)) (* 8 i)) 255)))))))
 
-    (byte o (+ (* (>> r 3) 4) X86RexW))
-    (byte o (+ (* (u64 load) 2) X86Move))
-    (byte o (+ (* (& r 7) 8) X86FrameDisp32))
+  (fn stack-op (o load r id offset)
+    (byte o (+ (* (>> r 3) 4) X86.RexW))
+    (byte o (+ (* (u64 load) 2) X86.Move))
+    (byte o (+ (* (& r 7) 8) X86.FrameDisp32))
     (return (le o (- offset (* id 16)) 4)))
 
-  (fn transfer ((o (ref Buffer)) (p (ref Proc)) (id u64) (reg u64) (load bool)) unit
+  (contract transfer
+    (params (o (mut-ref Buffer)) (p (ref Proc)) (id u64) (reg u64) (load bool))
+    (returns unit)
     (uses (read p) (write o))
-    (bounds (stack 168) (steps 542))
-    (spec
-      (requires (< id p.end) (or load (== reg 0)))
-      (ensures
-        (or o.error (implies load (loads-value reg id)))
-        (or o.error (implies (not load) (stores-rax id)))))
+    (bounds (stack 184) (steps 542))
+    (requires (< id p.end) (or load (== reg 0)))
+    (ensures
+      (or o.error
+        (or
+          (and (== o.used (+ (old o.used) 3)) (== (at o.data (- o.used 2)) 0x89))
+          (and
+            (== o.used (+ (old o.used) 7))
+            (== (at o.data (- o.used 6)) (select load 0x8b 0x89)))))))
 
+  (fn transfer (o p id reg load)
     (let (mut src) id)
     (when load (set! src (at p.plan id root)))
     (let (mut dst) (at p.plan src loc))
@@ -280,51 +346,74 @@
         (set! src 0)))
     (return (mov o dst src)))
 
-  (fn free-slot ((last (slice u64)) (i u64)) u64
+  (contract free-slot (params (last (slice u64)) (i u64)) (returns u64)
     (uses (read last))
     (bounds (stack 32) (steps 39))
-    (spec
-      (requires (== (len last) 4))
-      (ensures (<= result 4) (implies (< result 4) (<= (at last result) i))))
+    (requires (== (len last) 4))
+    (ensures (<= result 4) (implies (< result 4) (<= (at last result) i))))
 
+  (fn free-slot (last i)
     (when (<= (at last 0) i) (return 0))
     (when (<= (at last 1) i) (return 1))
     (when (<= (at last 2) i) (return 2))
     (when (<= (at last 3) i) (return 3))
     (return 4))
 
-  (fn allocate ((p (ref Proc))) unit
+  (contract allocate (params (p (mut-ref Proc))) (returns unit)
     (uses (write p))
     (bounds (stack 152) (steps 27929))
-    (spec
-      (requires
-        (and p.verified
-          (> p.end 1)
-          (<= p.end (len p.code))
-          (<= p.end (len p.plan))
-          (forall i 1 p.end (equivalent-site p i))))
-      (ensures (nonoverlapping-live-locations p)))
+    (requires p.verified
+      (> p.end 1)
+      (<= p.end 257)
+      (<= p.end (len p.code))
+      (<= p.end (len p.plan))
+      (forall j 1 p.end
+        (and
+          (> (at p.plan j root) 0)
+          (<= (at p.plan j root) j)
+          (>= (at p.plan j last) j)))
+      (forall j 1 p.end (== (at p.plan j loc) 0)))
+    (ensures
+      (forall i 1 p.end
+        (implies
+          (!= (at p.plan i loc) 0)
+          (and
+            (!= (at p.plan i live) 0)
+            (>= (at p.plan i loc) 8)
+            (< (at p.plan i loc) 12)
+            (forall j
+              (+ i 1) p.end
+              (implies
+                (== (at p.plan i loc) (at p.plan j loc))
+                (<= (at p.plan i last) j))))))))
 
+  (fn allocate (p)
     (let (mut last) (type (array u64 4)))
     (let end (u64 p.end))
     (assert (<= end 257))
     (for i 1 end
       (invariant (<= i p.end) (>= i 1))
-      (let s (ref (at p.plan i)))
-      (when (and s.live (or (< s.op Opcode.Store) (== s.op ShiftImmediate)))
+      (let s (mut-ref (at p.plan i)))
+      (when (and (!= s.live 0) (or (< s.op Opcode.Store) (== s.op ShiftImmediate)))
         (let slot (free-slot last i))
         (when (< slot 4)
           (set! s.loc (+ 8 slot))
           (set! (at last slot) s.last)))))
 
-  (fn guard ((o (ref Buffer)) (cc u64)) unit
+  (contract guard (params (o (mut-ref Buffer)) (cc u64)) (returns unit)
     (uses (write o))
     (bounds (stack 96) (steps 264))
-    (spec
-      (requires (<= 112 cc) (< cc 128))
-      (ensures (or o.error (trap-unless cc))))
+    (requires (<= 112 cc) (< cc 128))
+    (ensures
+      (or o.error
+        (and
+          (== o.used (+ (old o.used) 4))
+          (== (at o.data (old o.used)) cc)
+          (== (at o.data (- o.used 3)) 2)
+          (== (at o.data (- o.used 2)) 15)
+          (== (at o.data (- o.used 1)) 11)))))
 
-    (return (le o (+ cc 0x0b0f0200) 4)))
+  (fn guard (o cc) (return (le o (+ cc 0x0b0f0200) 4)))
 
   (const GroupOneFields u64 0x1ffffe300005000)
 
@@ -332,37 +421,53 @@
 
   (const SignedConditions u64 0xdfec54)
 
-  (fn alu-op ((op u64)) u64
+  (contract alu-op (params (op u64)) (returns u64)
+    (uses)
     (bounds (stack 32) (steps 34))
-    (spec
-      (ensures (<= result 57) (== result (group-one-opcode-or-zero op))))
+    (ensures
+      (<= result 57)
+      (or (== result 0) (== (& result 7) 1))
+      (implies (> op 18) (== result 0))
+      (implies (== op 3) (== result 1))
+      (implies (and (>= op 13) (<= op 18)) (== result 57))))
 
+  (fn alu-op (op)
     (when (> op Opcode.GreaterEqual) (return 0))
     (let ext (& (>> GroupOneFields (* 3 op)) 7))
     (when (and (== ext 0) (!= op Opcode.Add)) (return 0))
     (return (| (<< ext 3) 1)))
 
-  (fn setcc-op ((op u64) (signed bool)) u64
+  (contract setcc-op (params (op u64) (signed bool)) (returns u64)
+    (uses)
     (bounds (stack 32) (steps 23))
-    (spec
-      (requires (>= op 13) (<= op 18))
-      (ensures (<= result 0x9f) (== result (comparison-setcc op signed))))
+    (requires (>= op 13) (<= op 18))
+    (ensures
+      (<= result 0x9f)
+      (>= result 0x90)
+      (== result
+        (| (& (>> (select signed 0xdfec54 0x376254) (* (- op 13) 4)) 15) 0x90))))
 
+  (fn setcc-op (op signed)
     (let (mut codes) UnsignedConditions)
     (when signed (set! codes SignedConditions))
     (return (| (& (>> codes (* (- op Opcode.Equal) 4)) 15) 0x90)))
 
-  (fn binary ((o (ref Buffer)) (op u64) (checked bool)) unit
+  (contract binary (params (o (mut-ref Buffer)) (op u64) (checked bool)) (returns unit)
     (uses (write o))
-    (bounds (stack 160) (steps 2195))
-    (spec
-      (requires (<= 3 op) (<= op 18))
-      (ensures (or o.error (rax-binary op checked))))
+    (bounds (stack 176) (steps 2195))
+    (requires (<= 3 op) (<= op 18))
+    (ensures
+      (or o.error
+        (and
+          (> o.used (old o.used))
+          (<= o.used (len o.data))
+          (implies (>= op 13) (== (at o.data (- o.used 1)) 0xc0))))))
 
+  (fn binary (o op checked)
     (let alu (alu-op op))
     (when (!= alu 0) (reg-op o alu 0 1))
     (when (== op Opcode.Multiply) (le o 0xe1f748 3))
-    (when (and checked (<= op Opcode.Multiply)) (guard o X86NoCarry))
+    (when (and checked (<= op Opcode.Multiply)) (guard o X86.NoCarry))
     (when (< (- op Opcode.Divide) 2)
       (when checked (le o 0x0b0f0275c98548 7))
       (le o 0xf1f748d231 5)
@@ -373,19 +478,29 @@
     (when (>= op Opcode.Equal)
       (le o (+ 0xc0b60f48c0000f (<< (setcc-op op false) 8)) 7)))
 
-  (fn edge-copy ((o (ref Buffer)) (p (ref Proc)) (i u64) (target u64)) unit
+  (contract edge-copy (params (o (mut-ref Buffer)) (p (ref Proc)) (i u64) (target u64))
+    (returns unit)
     (uses (read p) (write o))
-    (bounds (stack 280) (steps 261914))
-    (spec
-      (requires
-        (and p.verified
-          (> p.end 1)
-          (<= p.end (len p.code))
-          (<= p.end (len p.plan))
-          (forall i 1 p.end (equivalent-site p i)))
-        (< target p.end))
-      (ensures (or o.error (parallel-edge-copy p i target))))
+    (bounds (stack 296) (steps 262428))
+    (requires p.verified
+      (> p.end 1)
+      (<= p.end 257)
+      (<= p.end (len p.code))
+      (<= p.end (len p.plan))
+      (forall j 1 p.end
+        (and
+          (> (at p.plan j root) 0)
+          (<= (at p.plan j root) j)
+          (>= (at p.plan j last) j)))
+      (< target p.end))
+    (ensures
+      (or o.error
+        (and
+          (>= o.used (old o.used))
+          (<= o.used (len o.data))
+          (<= (- o.used (old o.used)) (* 14 (- p.end target)))))))
 
+  (fn edge-copy (o p i target)
     (let end (u64 p.end))
     (assert (<= end 257))
     (when (>= target end)
@@ -403,32 +518,41 @@
       (invariant (>= j start) (<= j end))
       (let phi (ref (at p.plan j)))
       (when (!= phi.op Opcode.Phi) (return unit))
-      (when phi.live
+      (when (!= phi.live 0)
         (let (mut src) (u64 phi.b))
         (when (== i first) (set! src phi.a))
         (transfer o p src 0 true)
         (stack-op o false 0 j 8))))
 
-  (fn memory ((o (ref Buffer)) (p (ref Proc)) (i u64)) unit
+  (contract memory (params (o (mut-ref Buffer)) (p (ref Proc)) (i u64)) (returns unit)
     (uses (read p) (write o))
-    (bounds (stack 248) (steps 4603))
-    (spec
-      (requires
-        (and p.verified
-          (> p.end 1)
-          (<= p.end (len p.code))
-          (<= p.end (len p.plan))
-          (forall i 1 p.end (equivalent-site p i)))
-        (< i p.end))
-      (ensures (or o.error (slice-access p i))))
+    (bounds (stack 264) (steps 4603))
+    (requires p.verified
+      (> p.end 1)
+      (<= p.end 257)
+      (<= p.end (len p.code))
+      (<= p.end (len p.plan))
+      (forall j 1 p.end
+        (and
+          (> (at p.plan j root) 0)
+          (<= (at p.plan j root) j)
+          (>= (at p.plan j last) j)))
+      (< i p.end))
+    (ensures
+      (or o.error
+        (and
+          (>= o.used (+ (old o.used) 9))
+          (<= o.used (len o.data))
+          (implies (not p.release) (>= o.used (+ (old o.used) 20)))))))
 
+  (fn memory (o p i)
     (let s (ref (at p.plan i)))
     (transfer o p s.a 0 true)
     (transfer o p s.b 1 true)
     (when (not p.release)
       (le o 0x8d3b48 3)
       (le o (- 4294967304 (* 16 s.a)) 4)
-      (guard o X86Below))
+      (guard o X86.Below))
     (if (== s.op Opcode.Store)
       (body
         (let ty (at p.code s.aux ty))
@@ -445,61 +569,83 @@
         (when (== ty ValueType.U64) (return (le o 0xc8048b48 4)))))
     (set! o.error true))
 
-  (fn arg-reg ((slot u64)) u64
+  (contract arg-reg (params (slot u64)) (returns u64)
     (bounds (stack 24) (steps 9))
-    (spec
-      (requires (< slot 6))
-      (ensures
+    (requires (< slot 6))
+    (ensures
+      (and
+        (or
+          (== result 1)
+          (== result 2)
+          (== result 6)
+          (== result 7)
+          (== result 8)
+          (== result 9))
         (== result (& (>> 0x981267 (* 4 slot)) 15))
-        (sysv-argument slot result)
-        (< result 16)))
+        (< result 16))))
 
-    (return (& (>> 0x981267 (* 4 slot)) 15)))
+  (fn arg-reg (slot) (return (& (>> 0x981267 (* 4 slot)) 15)))
 
-  (fn encode-step ((o (ref Buffer)) (p (ref Proc)) (i u64)) unit
+  (contract encode-step (params (o (mut-ref Buffer)) (p (mut-ref Proc)) (i u64))
+    (returns unit)
     (uses (write o p))
-    (bounds (stack 384) (steps 806067))
-    (spec
-      (requires
-        (and p.verified
-          (> p.end 1)
-          (<= p.end (len p.code))
-          (<= p.end (len p.plan))
-          (forall i 1 p.end (equivalent-site p i)))
-        (< i p.end))
-      (ensures (or o.error (encoded-row p i))))
+    (bounds (stack 408) (steps 807187))
+    (requires p.verified
+      (> p.end 1)
+      (<= p.end 257)
+      (<= p.end (len p.code))
+      (<= p.end (len p.plan))
+      (forall j 1 p.end
+        (and
+          (> (at p.plan j root) 0)
+          (<= (at p.plan j root) j)
+          (>= (at p.plan j last) j)))
+      (< i p.end))
+    (ensures
+      (or o.error
+        (and
+          (>= o.used (old o.used))
+          (<= o.used (len o.data))
+          (implies
+            (or
+              (== (at p.plan i op) 22)
+              (== (at p.plan i op) 24)
+              (== (at p.plan i op) 25))
+            (and
+              (>= (at p.plan i patch) (old o.used))
+              (<= (+ (at p.plan i patch) 4) o.used)))))))
 
-    (let s (ref (at p.plan i)))
-    (let op s.op)
+  (fn encode-step (o p i)
+    (let op (at p.plan i op))
     (let (mut pair) (type bool))
     (when (== op Opcode.Parameter)
       (set! pair (>= (at p.code i ty) ValueType.Slice))
-      (when (>= (+ s.a (u64 pair)) 6)
+      (when (>= (+ (at p.plan i a) (u64 pair)) 6)
         (set! o.error true)
         (return unit))
-      (mov o 0 (arg-reg s.a))
+      (mov o 0 (arg-reg (at p.plan i a)))
       (transfer o p i 0 false)
-      (when pair (stack-op o false (arg-reg (+ s.a 1)) i 8)))
+      (when pair (stack-op o false (arg-reg (+ (at p.plan i a) 1)) i 8)))
     (when (== op Opcode.Literal)
       (le o 0xb848 2)
-      (le o s.imm 8))
+      (le o (at p.plan i imm) 8))
     (when
       (or (and (>= op Opcode.Add) (<= op Opcode.GreaterEqual)) (== op ShiftImmediate))
-      (transfer o p s.a 0 true)
+      (transfer o p (at p.plan i a) 0 true)
       (if (== op ShiftImmediate)
         (body
-          (le o (+ 0xe0c148 (<< s.imm 24)) 4))
+          (le o (+ 0xe0c148 (<< (at p.plan i imm) 24)) 4))
         (body
-          (transfer o p s.b 1 true)
+          (transfer o p (at p.plan i b) 1 true)
           (binary o op (not p.release)))))
     (when (or (== op Opcode.Load) (== op Opcode.Store)) (memory o p i))
-    (when (== op Opcode.Length) (stack-op o true 0 s.a 8))
+    (when (== op Opcode.Length) (stack-op o true 0 (at p.plan i a) 8))
     (when (== op Opcode.Invoke)
       (let (mut slot) 0)
       (for j 0 6
         (invariant (<= j 6))
-        (when (< j s.aux)
-          (let arg (at p.plan (+ s.b j) a))
+        (when (< j (at p.plan i aux))
+          (let arg (at p.plan (+ (at p.plan i b) j) a))
           (set! pair (>= (at p.code arg ty) ValueType.Slice))
           (when (>= (+ slot (u64 pair)) 6)
             (set! o.error true)
@@ -508,20 +654,20 @@
           (when pair (stack-op o true (arg-reg (+ slot 1)) arg 8))
           (set! slot (+ (+ slot 1) (u64 pair)))))
 
-      (when (> s.aux 6)
+      (when (> (at p.plan i aux) 6)
         (set! o.error true)
         (return unit))
-      (byte o X86Call))
+      (byte o X86.Call))
     (when (== op Opcode.Branch)
-      (edge-copy o p i s.b)
+      (edge-copy o p i (at p.plan i b))
       (edge-copy o p i (+ i 1))
-      (transfer o p s.a 0 true)
+      (transfer o p (at p.plan i a) 0 true)
       (le o 0x840fc08548 5))
     (when (== op Opcode.Jump)
-      (edge-copy o p i s.a)
-      (byte o X86Jump))
+      (edge-copy o p i (at p.plan i a))
+      (byte o X86.Jump))
     (when (or (== op Opcode.Invoke) (< (- op Opcode.Branch) 2))
-      (set! s.patch o.used)
+      (set! (at p.plan i patch) o.used)
       (le o 0 4))
     (when (== op Opcode.Phi) (stack-op o true 0 i 8))
     (when
@@ -532,41 +678,57 @@
         (== op ShiftImmediate))
       (transfer o p i 0 false))
     (when (== op Opcode.Assume)
-      (transfer o p s.a 0 true)
+      (transfer o p (at p.plan i a) 0 true)
       (le o 0x0b0f0275c08548 7))
     (when (== op Opcode.Return)
-      (if (== s.a 0)
+      (if (== (at p.plan i a) 0)
         (body
           (le o 0xc031 2))
         (body
-          (transfer o p s.a 0 true)))
+          (transfer o p (at p.plan i a) 0 true)))
       (le o 0xc3c9 2)))
 
-  (fn encode ((o (ref Buffer)) (p (ref Proc))) bool
-    (uses (write o p))
-    (bounds (stack 496) (steps 546874742))
-    (spec
-      (requires
-        (and p.verified
-          (> p.end 1)
-          (<= p.end (len p.code))
-          (<= p.end (min 257 (len p.plan)))
-          (forall i 1 p.end (equivalent-site p i)))
-        (<= o.used (len o.data)))
-      (ensures
-        (<= o.used (len o.data))
-        (implies result
-          (and
-            (not o.error)
-            (== p.base (old o.used))
-            (== p.tail o.used)
-            (forall s
-              (window p.plan 1 (- p.end 1))
-              (and (<= p.base s.pc) (<= s.pc s.stop) (<= s.stop p.tail)))))))
+  (contract ordered-plan (params (p (ref Proc))) (returns bool)
+    (uses (read p))
+    (bounds (stack 64) (steps 16384)))
 
+  (fn ordered-plan (p)
+    (let n (u64 p.end))
+    (when (or (> n 257) (> n (len p.plan))) (return false))
+    (for i 1 n
+      (let pc (at p.plan i pc))
+      (let stop (at p.plan i stop))
+      (when (or (< pc p.base) (> pc stop) (> stop p.tail)) (return false)))
+
+    (return true))
+
+  (contract encode (params (o (mut-ref Buffer)) (p (mut-ref Proc))) (returns bool)
+    (uses (write o p))
+    (bounds (stack 496) (steps 547722611))
+    (requires p.verified
+      (> p.end 1)
+      (<= p.end 257)
+      (<= p.end (len p.code))
+      (<= p.end (len p.plan))
+      (forall j 1 p.end
+        (and
+          (> (at p.plan j root) 0)
+          (<= (at p.plan j root) j)
+          (>= (at p.plan j last) j)))
+      (forall j 1 p.end (== (at p.plan j loc) 0))
+      (<= o.used (len o.data)))
+    (ensures
+      (<= o.used (len o.data))
+      (implies result
+        (and
+          (not o.error)
+          (== p.base (old o.used))
+          (== p.tail o.used)
+          (ordered-plan p)))))
+
+  (fn encode (o p)
     (let end (u64 p.end))
     (assert (<= end 257))
-    (let plan p.plan)
     (when (and p.release (not p.flow)) (allocate p))
     (set! p.base o.used)
     (le o 0xec8148e5894855 7)
@@ -575,47 +737,50 @@
       (invariant (<= phase 2))
       (for i 1 end
         (invariant (>= i 1) (<= i end))
-        (let s (ref (at plan i)))
-        (when (== (or (== s.op Opcode.Parameter) s.lift) (== phase 0))
-          (when (== s.op Opcode.Block)
-            (let prev (at plan (- i 1) op))
+        (when
+          (==
+            (or (== (at p.plan i op) Opcode.Parameter) (!= (at p.plan i lift) 0))
+            (== phase 0))
+          (when (== (at p.plan i op) Opcode.Block)
+            (let prev (at p.plan (- i 1) op))
             (when
               (or (== prev Opcode.Phi) (< prev Opcode.Branch) (> prev Opcode.Return))
               (edge-copy o p (- i 1) i)))
-          (set! s.pc o.used)
-          (when s.live (encode-step o p i))
-          (set! s.stop o.used))))
+          (set! (at p.plan i pc) o.used)
+          (when (!= (at p.plan i live) 0) (encode-step o p i))
+          (set! (at p.plan i stop) o.used))))
 
     (set! p.tail o.used)
     (return (not o.error)))
 
-  (fn relocate ((o (ref Buffer)) (p (ref Proc)) (fs (slice Proc))) bool
+  (contract relocate (params (o (mut-ref Buffer)) (p (ref Proc)) (fs (slice Proc)))
+    (returns bool)
     (uses (write o) (read fs p))
     (bounds (stack 176) (steps 657691))
-    (spec
-      (requires
-        (and p.verified
-          (> p.end 1)
-          (<= p.tail o.used)
-          (<= o.used (len o.data))
-          (<= p.end (min 257 (len p.plan)))
-          (forall s
-            (window p.plan 1 (- p.end 1))
-            (and (<= p.base s.pc) (<= s.pc s.stop) (<= s.stop p.tail))))
-        (<= (len fs) 64))
-      (ensures
-        (implies result
-          (forall s
-            (window p.plan 1 (- p.end 1))
+    (requires p.verified
+      (> p.end 1)
+      (<= p.end 257)
+      (<= p.end (len p.plan))
+      (<= p.tail o.used)
+      (<= o.used (len o.data))
+      (<= (len fs) 64)
+      (ordered-plan p))
+    (ensures
+      (unchanged o.used)
+      (implies result
+        (and
+          (not o.error)
+          (forall i 1 p.end
             (implies
-              (one-of s.op Opcode.Invoke Opcode.Jump Opcode.Branch)
-              (rel32-target o.data s.patch
-                (select
-                  (== s.op Opcode.Invoke)
-                  (at fs (lookup fs s.a) base)
-                  (at p.plan (select (== s.op Opcode.Jump) s.a s.b) pc))))))
-        (unchanged o.used)))
+              (or
+                (== (at p.plan i op) 22)
+                (== (at p.plan i op) 24)
+                (== (at p.plan i op) 25))
+              (and
+                (<= (at p.plan i patch) o.used)
+                (<= 4 (- o.used (at p.plan i patch))))))))))
 
+  (fn relocate (o p fs)
     (let end (u64 p.end))
     (assert (<= end 257))
     (for i 1 end

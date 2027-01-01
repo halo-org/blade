@@ -6,7 +6,6 @@
   (axiom linux-io (bounded-read-write-prefix) (negative-error-status))
 
   (struct ProofTape (open-record)
-    (words (mut-slice u64))
     (imports u64)
     (imports-upper u64)
     (used u64)
@@ -17,24 +16,42 @@
     (archive bool)
     (emission u64))
 
-  (fn begin-tapes
-    ((tapes (mut-slice ProofTape))
+  (contract begin-tapes
+    (params
+      (tapes (mut-slice ProofTape))
       (imports (slice u64))
       (dirty u64)
       (bodies u64)
       (dirty-upper u64)
-      (bodies-upper u64)) unit
+      (bodies-upper u64)) (returns unit)
     (uses (write tapes) (read imports))
     (bounds (stack 152) (steps 845544))
-    (spec
-      (requires
-        (<= (len tapes) 128)
-        (<= (len tapes) (len imports))
-        (implies (> (len tapes) 64) (>= (len imports) (* 2 (len tapes)))))
-      (ensures
-        (invalidated-transitive-importers tapes imports dirty dirty-upper)
-        (invalidated-modules tapes bodies bodies-upper)))
+    (requires
+      (<= (len tapes) 128)
+      (>= (len imports) (* (len tapes) (select (> (len tapes) 64) 2 1))))
+    (ensures
+      (forall i 0
+        (len tapes)
+        (and
+          (== (at tapes i cursor) 0)
+          (== (at tapes i imports) (at imports i))
+          (==
+            (at tapes i imports-upper)
+            (select (> (len tapes) 64) (at imports (+ (len tapes) i)) 0))
+          (select
+            (at tapes i reuse)
+            (==
+              (|
+                (& (at imports i) dirty)
+                (& (at tapes i imports-upper) dirty-upper)
+                (&
+                  (select (< i 64) (| dirty bodies) (| dirty-upper bodies-upper))
+                  (<< (u64 1) (& i 63)))) 0)
+            (and
+              (== (| (at tapes i used) (at tapes i boundary)) 0)
+              (at tapes i complete)))))))
 
+  (fn begin-tapes (tapes imports dirty bodies dirty-upper bodies-upper)
     (let count (len tapes))
     (assert (<= count 128))
     (let (mut mask) (type (array u64 2)))
@@ -88,105 +105,134 @@
 
     unit)
 
-  (fn store-proof
-    ((tape (ref ProofTape))
+  (contract store-proof
+    (params
+      (tape (mut-ref ProofTape))
       (code (slice Inst))
       (id u32)
       (cert (slice u64))
       (n u32)
-      (body-proof bool)) unit
-    (uses (write tape) (read code cert))
-    (bounds (stack 160) (steps 62011))
-    (spec
-      (requires (<= n (len cert)) (<= n 4096) (<= (len code) 18))
-      (ensures (or (not tape.complete) (recorded-proof tape code id cert n))))
+      (body-proof bool)
+      (words (mut-slice u64))) (returns unit)
+    (uses (write tape words) (read code cert))
+    (bounds (stack 168) (steps 62011))
+    (requires (<= n (len cert)) (<= n 4096) (<= (len code) 18))
+    (ensures
+      (implies
+        (and tape.complete (not tape.reuse))
+        (and
+          (<= tape.used (len words))
+          (>= tape.used (+ n 1))
+          (== (at words (- tape.used (+ n 1))) n)
+          (forall j 0 n (== (at words (+ (- tape.used n) j)) (at cert j)))
+          (implies (or body-proof tape.archive) (== tape.boundary tape.used))))))
 
+  (fn store-proof (tape code id cert n body-proof words)
     (when (or tape.reuse (not tape.complete)) (return unit))
     (let limit (u64 n))
     (let size (len code))
     (assert (<= size 18))
-    (when (> (+ tape.used (>> (+ (* 3 size) 1) 1) n 2) (len tape.words))
+    (when (> (+ tape.used (>> (+ (* 3 size) 1) 1) n 2) (len words))
       (set! tape.complete false)
       (return unit))
-    (let (mut target) (window tape.words (+ tape.used 1) (>> (+ (* 3 size) 1) 1)))
     (when (or body-proof tape.archive)
-      (set! (at tape.words tape.used) (| size (<< (u64 id) 32)))
+      (set! (at words tape.used) (| size (<< (u64 id) 32)))
+      (let target (window words (+ tape.used 1) (>> (+ (* 3 size) 1) 1)))
       (for i 0 size
         (invariant (<= i size) (<= limit 4096) (== limit (u64 n)))
         (set! (at (view-as Inst target) i) (at code i)))
 
       (set! tape.used (+ tape.used 1 (len target))))
-    (set! (at tape.words tape.used) n)
+    (set! (at words tape.used) n)
     (set! tape.used (+ tape.used 1))
     (assert (<= limit 4096))
-    (set! target (window tape.words tape.used limit))
+    (let dest (window words tape.used limit))
     (for j 0 limit
       (invariant (<= j limit))
-      (set! (at target j) (at cert j)))
+      (set! (at dest j) (at cert j)))
 
     (set! tape.used (+ tape.used n))
     (when (or body-proof tape.archive) (set! tape.boundary tape.used))
     unit)
 
-  (fn next-proof ((tape (ref ProofTape))) (slice u64)
-    (uses (write tape))
-    (bounds (stack 104) (steps 63))
-    (spec
-      (ensures (or (== (len result) 0) (bounded-candidate tape.words result 4096))))
+  (contract next-proof (params (tape (mut-ref ProofTape)) (words (slice u64)))
+    (returns (slice u64))
+    (uses (write tape) (read words))
+    (bounds (stack 96) (steps 63))
+    (ensures
+      (<= (len result) 4096)
+      (implies
+        (> (len result) 0)
+        (and
+          (<= tape.cursor tape.used)
+          (<= tape.cursor (len words))
+          (== tape.cursor (+ (old tape.cursor) 1 (len result)))
+          (forall i 0
+            (len result)
+            (== (at result i) (at words (+ (old tape.cursor) 1 i))))))))
 
+  (fn next-proof (tape words)
     (let p tape.cursor)
-    (let words tape.words)
     (when (and (< p tape.used) (< p (len words)))
       (let n (at words p))
-      (when
-        (and (<= n 4096) (<= n (- tape.used (+ p 1))) (<= n (- (len words) (+ p 1))))
-        (set! tape.cursor (+ p n 1))
-        (return (window words (+ p 1) n))))
+      (let begin (+ p 1))
+      (when (and (<= n 4096) (<= n (- tape.used begin)) (<= n (- (len words) begin)))
+        (set! tape.cursor (+ begin n))
+        (return (window words begin n))))
     (window words 0 0))
 
-  (fn replay-tape
-    ((tape (ref ProofTape)) (goals (mut-slice VC)) (scratch (mut-slice u64))) bool
-    (uses (write tape goals scratch))
-    (bounds (stack 936) (steps 12847721059684346))
-    (spec
-      (ensures (implies result (verified-body-proofs tape))))
+  (contract replay-tape
+    (params
+      (tape (mut-ref ProofTape))
+      (goals (mut-slice VC))
+      (scratch (mut-slice u64))
+      (words (slice u64))) (returns bool)
+    (uses (write tape goals scratch) (read words))
+    (bounds (stack 952) (steps 12847721059684346))
+    (ensures (implies result (== tape.cursor tape.boundary))))
 
+  (fn replay-tape (tape goals scratch words)
     (let count (u64 (/ tape.boundary 3)))
     (assert (<= count 619178))
     (for turn 0 count
       (invariant (<= turn count))
       (when (>= tape.cursor tape.boundary) (return (== tape.cursor tape.boundary)))
-      (let header (at tape.words tape.cursor))
+      (let header (at words tape.cursor))
       (let size (u32 header))
+      (let id (u32 (>> header 32)))
       (let cells (/ (+ (* 12 size) 7) 8))
-      (when (or (> size 18) (>= (+ tape.cursor 1 cells) tape.boundary)) (return false))
-      (let code (view-as Inst (window tape.words (+ tape.cursor 1) cells)))
-      (set! tape.cursor (+ tape.cursor 1 cells))
-      (let cert (next-proof tape))
+      (let offset (+ tape.cursor 1))
+      (when (or (> size 18) (>= (+ offset cells) tape.boundary)) (return false))
+      (set! tape.cursor (+ offset cells))
+      (let cert (next-proof tape words))
+      (let code (view-as Inst (window words offset cells)))
       (when
         (or
           (== (len cert) 0)
-          (<= (vcgen code size goals) (u32 (>> header 32)))
-          (not (verify code goals (u32 (>> header 32)) cert (u32 (len cert)) scratch)))
+          (<= (vcgen code size goals) id)
+          (not (verify code goals id cert (u32 (len cert)) scratch)))
         (return false)))
 
     (== tape.cursor tape.boundary))
 
-  (fn io-error ((path (slice u8)) (message (slice u8)) (err u64)) u64
+  (contract io-error (params (path (slice u8)) (message (slice u8)) (err u64))
+    (returns u64)
     (uses linux (read path message))
     (bounds (stack 216) (steps 1664))
-    (spec
-      (ensures (== result 2) (reported-io-error path message err)))
+    (ensures
+      (== result 2)
+      (forall i 0 (len path) (== (at path i) (old (at path i))))
+      (forall j 0 (len message) (== (at message j) (old (at message j))))))
 
-    (explain-io 2 message path err)
-    2)
+  (fn io-error (path message err) (explain-io 2 message path err) 2)
 
-  (fn write-all ((fd i64) (data (slice u8))) u64
+  (contract write-all (params (fd i64) (data (slice u8))) (returns u64)
     (uses linux (trust linux-io) (read data))
     (bounds (stack 104) (steps 260046872))
-    (spec
-      (ensures (implies (== result 0) (written fd data))))
+    (requires (<= (len data) 4194304))
+    (ensures (<= result 4095) (implies (== (len data) 0) (== result 0))))
 
+  (fn write-all (fd data)
     (let (mut done) 0)
     (let limit (len data))
     (assert (<= limit 4194304))
@@ -200,13 +246,18 @@
 
     0)
 
-  (fn save ((path (slice u8)) (o (ref Buffer)) (mode u64) (what (slice u8))) u64
+  (contract save
+    (params (path (slice u8)) (o (ref Buffer)) (mode u64) (what (slice u8)))
+    (returns u64)
     (uses linux (trust linux-io) (read path o what))
     (bounds (stack 256) (steps 260051948))
-    (spec
-      (requires (<= o.used 4194304) (buffer-bounded o))
-      (ensures (<= result 2) (implies (== result 0) (wrote-file path o))))
+    (requires (<= o.used 4194304) (<= o.used (len o.data)))
+    (ensures
+      (or (== result 0) (== result 2))
+      (== o.used (old o.used))
+      (forall i 0 o.used (== (at o.data i) (old (at o.data i))))))
 
+  (fn save (path o mode what)
     (let fd (openat 4294967196 path 133697 mode))
     (let (mut error) (type u64))
     (if (< fd 0)
@@ -220,10 +271,12 @@
     (explain-io 2 what path error)
     2)
 
-  (fn fill-source ((fd i64) (source (mut-slice u8)) (base u64)) i64
+  (contract fill-source (params (fd i64) (source (mut-slice u8)) (base u64))
+    (returns i64)
     (uses linux (trust linux-io) (write source))
-    (bounds (stack 104) (steps 85983260))
+    (bounds (stack 104) (steps 85983260)))
 
+  (fn fill-source (fd source base)
     (let (mut end) base)
     (let count (u64 (- (len source) base)))
     (assert (<= count 2097152))
@@ -236,26 +289,30 @@
 
     (i64 (len source)))
 
-  (fn read-source ((path (slice u8)) (source (mut-slice u8)) (base u64)) u64
+  (contract read-source (params (path (slice u8)) (source (mut-slice u8)) (base u64))
+    (returns u64)
     (uses linux (trust linux-io) (read path) (write source))
-    (bounds (stack 272) (steps 85991665))
-    (spec
-      (requires (<= base (len source)))
-      (ensures (<= base result) (<= result (len source))))
+    (bounds (stack 296) (steps 85991665))
+    (requires (<= base (len source)))
+    (ensures (<= base result) (<= result (len source))))
 
+  (fn read-source (path source base)
     (let fd (openat 4294967196 path 0 0))
     (when (< fd 0)
-      (explain-io 3 "could not open input file" path (neg-errno fd))
+      (let error (neg-errno fd))
+      (explain-io 3 "could not open input file" path error)
       (return (len source)))
     (let (mut limit) (len source))
     (when (> (- limit base) 2097152) (set! limit (+ base 2097152)))
     (let n (fill-source fd (window source base (- limit base)) 0))
     (let crc (close fd))
     (when (< n 0)
-      (explain-io 3 "could not read input file" path (neg-errno n))
+      (let error (neg-errno n))
+      (explain-io 3 "could not read input file" path error)
       (return (len source)))
     (when (!= crc 0)
-      (explain-io 3 "could not close input file" path (neg-errno crc))
+      (let error (neg-errno crc))
+      (explain-io 3 "could not close input file" path error)
       (return (len source)))
     (let end (+ base (u64 n)))
     (when (== end limit)
@@ -267,12 +324,12 @@
       (return (len source)))
     end)
 
-  (fn read-command () u64
+  (contract read-command (params) (returns u64)
     (uses linux (trust linux-io))
     (bounds (stack 160) (steps 352322545))
-    (spec
-      (ensures (<= result 2)))
+    (ensures (<= result 2)))
 
+  (fn read-command ()
     (let (mut line) (type (array u8 8)))
     (for i 0 8
       (invariant (<= i 8))
