@@ -56,6 +56,19 @@ The benchmark prints the code size and the median and minimum elapsed
 times in milliseconds. For a program this small, much of the time goes
 into starting the process.
 
+## Contracts and proofs
+
+Put parameter types, permissions and conditions in a `contract` and the
+implementation in a separate `fn`. The [contract guide](doc/contracts.md)
+shows how to guarantee a function never grants more than eight slots,
+regardless of how many a caller requests.
+
+Use `blade prove` to check the guarantee. The [proof guide](doc/proofs.md)
+starts with a slice read and builds up to induction on a tree. It shows
+how to inspect assumptions with `blade audit --prove`, require proofs before
+tests with `blade test --prove` and reuse checked proofs with `--cache=DIR`.
+A typed `fn` with no separate contract contributes no goals to `prove`.
+
 ## Language tour
 
 ### Read a function
@@ -629,7 +642,8 @@ files and the output. Keep inputs and outputs separate.
 | --- | --- |
 | `blade fmt` | Print canonical source to standard output. Don't redirect over the input. |
 | `blade check` | Check syntax and purity without producing an executable. |
-| `blade audit` | List contracts, assumptions and, with `--status` or `--strict`, proof results. |
+| `blade prove` | Check obligations from separate contracts and ghost code. Exit 6 for an unproved goal. |
+| `blade audit` | List contracts and assumptions. Use `--status` or `--strict` for clause reports or `--prove` to require proofs. |
 | `blade build` | Write a checked native executable to the path following `-o`. |
 | `blade verify` | Repeat the machine-code checks on an existing native executable. |
 | `blade cost` | Check resource limits and report where each function spends its budget. |
@@ -852,6 +866,7 @@ programs with [C implementations](bench/ref_c/).
 | [bootstrap/](bootstrap/) | Machine-code seeds and the first compiler. |
 | [compiler/](compiler/) | The self-hosted compiler, command-line tools and verification code. |
 | [std/](std/) | Standard library modules for collections, I/O, encodings and tests. |
+| [doc/](doc/) | [Function contracts](doc/contracts.md), [proofs](doc/proofs.md) and the [C ABI](doc/c-abi.md). |
 | [examples/](examples/) | Meter, the status board, FizzBuzz and the unikernel. |
 | [bench/](bench/) | Performance workloads, size reports and measurement tools. |
 | [test/](test/) | Language tests, property tests, negative cases and the test runner. |
