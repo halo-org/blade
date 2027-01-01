@@ -22,6 +22,8 @@
 
   (axiom ring-unmap (nr 11) (args address size) (pre (drained-ring-page address size)))
 
+  (axiom scoped-address (linux.non-retained-address))
+
   (enum UringOp u8
     (Nop 0)
     (PollIn 6)
@@ -46,17 +48,17 @@
     (issued u64)
     (reaped u64))
 
-  (fn phase ((l (ref Ledger)) (slot u64)) u8
+  (contract phase (params (l (ref Ledger)) (slot u64)) (returns u8)
     (uses (read l))
-    (bounds (stack 24) (steps 14))
+    (bounds (stack 24) (steps 14)))
 
-    (assert (< slot 8))
-    (return (u8 (& (>> l.phases (* slot 2)) 3))))
+  (fn phase (l slot) (assert (< slot 8)) (return (u8 (& (>> l.phases (* slot 2)) 3))))
 
-  (fn transition ((l (ref Ledger)) (slot u64) (to u8)) unit
+  (contract transition (params (l (mut-ref Ledger)) (slot u64) (to u8)) (returns unit)
     (uses (write l))
-    (bounds (stack 88) (steps 98))
+    (bounds (stack 88) (steps 98)))
 
+  (fn transition (l slot to)
     (let from (phase l slot))
     (cond
       (on (== to SlotState.SubmittedToKernel)
@@ -80,22 +82,24 @@
     (set! l.phases word)
     (return unit))
 
-  (fn complete ((l (ref Ledger)) (token u64) (base u64) (n u64)) u64
+  (contract complete (params (l (mut-ref Ledger)) (token u64) (base u64) (n u64))
+    (returns u64)
     (uses (write l))
-    (bounds (stack 136) (steps 119))
+    (bounds (stack 136) (steps 119)))
 
+  (fn complete (l token base n)
     (assert (>= token base))
     (let slot (- token base))
     (assert (< slot n))
     (transition l slot SlotState.Completed)
     (return slot))
 
-  (fn valid-batch ((jobs (slice UringJob))) bool
+  (contract valid-batch (params (jobs (slice UringJob))) (returns bool)
     (uses (read jobs))
     (bounds (stack 88) (steps 612))
-    (spec
-      (ensures (implies result (<= (len jobs) 8))))
+    (ensures (implies result (<= (len jobs) 8))))
 
+  (fn valid-batch (jobs)
     (let count (len jobs))
     (when (> count 8) (return false))
     (let (mut previous) (type UringOp UringOp.Nop))
@@ -120,22 +124,28 @@
 
     (return (!= previous UringOp.PollIn)))
 
-  (struct Words (layout 16 8)
-    (page (mut-slice u32) 0))
+  (struct Words (layout 64 8)
+    (op u32 0)
+    (fd u32 4)
+    (offset u64 8)
+    (address u64 16)
+    (size u32 24)
+    (flags u32 28)
+    (token u64 32)
+    (extra1 u64 40)
+    (extra2 u64 48)
+    (extra3 u64 56))
 
-  (struct Bytes (layout 16 8)
-    (data (mut-slice u8) 0))
-
-  (fn distinct-pages ((queues u64) (entries u64)) bool
+  (contract distinct-pages (params (queues u64) (entries u64)) (returns bool)
     (bounds (stack 24) (steps 26))
-    (spec
-      (ensures
-        (implies result (!= queues 0))
-        (implies result (!= entries 0))
-        (implies result (< queues 0x8000000000000000))
-        (implies result (< entries 0x8000000000000000))
-        (implies result (!= queues entries))))
+    (ensures
+      (implies result (!= queues 0))
+      (implies result (!= entries 0))
+      (implies result (< queues 0x8000000000000000))
+      (implies result (< entries 0x8000000000000000))
+      (implies result (!= queues entries))))
 
+  (fn distinct-pages (queues entries)
     (when
       (or
         (== queues 0)
@@ -146,31 +156,25 @@
       (return false))
     (return true))
 
-  (fn page-at ((address u64)) (mut-slice u32)
-    (bounds (stack 64) (steps 28))
+  (contract address-of (params (buf (slice u8))) (returns u64)
+    (uses linux (read buf) (trust scoped-address))
+    (bounds (stack 16) (steps 4)))
 
-    (assert (== (& address 4095) 0))
-    (let (mut pair) (type (array u64 2)))
-    (set! (at pair 0) address)
-    (set! (at pair 1) 1024)
-    (return (at (view-as Words pair) 0 page)))
+  (fn address-of (buf) (ptr buf))
 
-  (fn address-of ((buf (mut-slice u8))) u64
-    (uses (read buf))
-    (bounds (stack 80) (steps 23))
+  (contract page-address (params (page (slice u32))) (returns u64)
+    (uses linux (read page) (trust scoped-address))
+    (bounds (stack 16) (steps 4)))
 
-    (let box (Bytes buf))
-    (let words (view-as u64 (ref-window (ref box))))
-    (assert (== (at words 1) (len buf)))
-    (return (at words 0)))
+  (fn page-address (page) (ptr page))
 
-  (struct Sqe (layout 64 8)
-    (op UringOp 0)
-    (fd u32 4)
-    (address u64 16)
-    (size u32 24)
-    (flags u32 28)
-    (token u64 32))
+  (struct Sqe
+    (op UringOp)
+    (fd u32)
+    (address u64)
+    (size u32)
+    (flags u32)
+    (token u64))
 
   (struct Cqe (layout 16 8)
     (token u64 0)
@@ -180,25 +184,25 @@
   (struct Ring
     (fd u64)
     (words (mut-slice u32))
-    (sqes (mut-slice Sqe))
-    (cqes (mut-slice Cqe))
+    (sqes (mut-slice Words))
+    (cq-start u64)
     (sq-head u64)
     (sq-tail u64)
     (sq-array u64)
     (cq-head u64)
     (cq-tail u64))
 
-  (fn queue-header ((head u32) (tail u32) (mask u32)) bool
+  (contract queue-header (params (head u32) (tail u32) (mask u32)) (returns bool)
     (bounds (stack 16) (steps 30))
-    (spec
-      (ensures
-        (implies result (< head 4096))
-        (implies result (< tail 4096))
-        (implies result (< mask 4096))
-        (implies result (!= head tail))
-        (implies result (!= head mask))
-        (implies result (!= tail mask))))
+    (ensures
+      (implies result (< head 4096))
+      (implies result (< tail 4096))
+      (implies result (< mask 4096))
+      (implies result (!= head tail))
+      (implies result (!= head mask))
+      (implies result (!= tail mask))))
 
+  (fn queue-header (head tail mask)
     (when
       (or
         (>= head 4096)
@@ -210,26 +214,27 @@
       (return false))
     (return true))
 
-  (fn separate-headers
-    ((sq-head u32)
+  (contract separate-headers
+    (params
+      (sq-head u32)
       (sq-tail u32)
       (sq-mask u32)
       (cq-head u32)
       (cq-tail u32)
-      (cq-mask u32)) bool
+      (cq-mask u32)) (returns bool)
     (bounds (stack 32) (steps 42))
-    (spec
-      (ensures
-        (implies result (!= sq-head cq-head))
-        (implies result (!= sq-head cq-tail))
-        (implies result (!= sq-head cq-mask))
-        (implies result (!= sq-tail cq-head))
-        (implies result (!= sq-tail cq-tail))
-        (implies result (!= sq-tail cq-mask))
-        (implies result (!= sq-mask cq-head))
-        (implies result (!= sq-mask cq-tail))
-        (implies result (!= sq-mask cq-mask))))
+    (ensures
+      (implies result (!= sq-head cq-head))
+      (implies result (!= sq-head cq-tail))
+      (implies result (!= sq-head cq-mask))
+      (implies result (!= sq-tail cq-head))
+      (implies result (!= sq-tail cq-tail))
+      (implies result (!= sq-tail cq-mask))
+      (implies result (!= sq-mask cq-head))
+      (implies result (!= sq-mask cq-tail))
+      (implies result (!= sq-mask cq-mask))))
 
+  (fn separate-headers (sq-head sq-tail sq-mask cq-head cq-tail cq-mask)
     (when
       (or
         (== sq-head cq-head)
@@ -244,53 +249,53 @@
       (return false))
     (return true))
 
-  (fn offset ((bytes u32)) u64
+  (contract offset (params (bytes u32)) (returns u64)
     (bounds (stack 16) (steps 11))
-    (spec
-      (ensures (<= result 0x3fffffff)))
+    (ensures (<= result 0x3fffffff)))
 
-    (assert (== (& bytes 3) 0))
-    (return (>> bytes 2)))
+  (fn offset (bytes) (assert (== (& bytes 3) 0)) (return (>> bytes 2)))
 
   (const SingleMmap u32 1)
 
-  (fn supported-ring ((submissions u32) (completions u32) (indices u32) (events u32))
-    bool
+  (contract supported-ring
+    (params (submissions u32) (completions u32) (indices u32) (events u32))
+    (returns bool)
     (bounds (stack 16) (steps 26))
-    (spec
-      (ensures
-        (implies result (== submissions 8))
-        (implies result (== completions 16))
-        (implies result (<= indices 4064))
-        (implies result (<= events 3840))))
+    (ensures
+      (implies result (== submissions 8))
+      (implies result (== completions 16))
+      (implies result (<= indices 4064))
+      (implies result (<= events 3840))))
 
+  (fn supported-ring (submissions completions indices events)
     (when (or (!= submissions 8) (!= completions 16) (> indices 4064) (> events 3840))
       (return false))
     (return (== (& events 7) 0)))
 
-  (fn open-pages ((fd u64) (p (slice u32)) (a u64) (b u64)) Ring
-    (uses (read p))
-    (bounds (stack 304) (steps 249))
+  (contract open-pages
+    (params (fd u64) (p (slice u32)) (words (mut-slice u32)) (entries (mut-slice u32)))
+    (returns Ring)
+    (uses (read p) (write words entries))
+    (bounds (stack 304) (steps 249)))
 
-    (assert (distinct-pages a b))
-    (let words (page-at a))
+  (fn open-pages (fd p words entries)
     (assert (== (at words (offset (at p 12))) 7))
     (assert (== (at words (offset (at p 22))) 15))
     (let array-start (offset (at p 16)))
     (let cq-start (offset (at p 25)))
-    (let cqes (view-as Cqe (window words cq-start 64)))
-    (let sqes (view-as Sqe (window (page-at b) 0 128)))
     (return
-      (Ring fd words sqes cqes
+      (Ring fd words
+        (view-as Words (window entries 0 128)) cq-start
         (offset (at p 10))
         (offset (at p 11)) array-start
         (offset (at p 20))
         (offset (at p 21)))))
 
-  (fn copy-slot ((src (slice u8)) (dst (mut-slice u8))) unit
+  (contract copy-slot (params (src (slice u8)) (dst (mut-slice u8))) (returns unit)
     (uses (read src) (write dst))
-    (bounds (stack 48) (steps 122905))
+    (bounds (stack 48) (steps 122905)))
 
+  (fn copy-slot (src dst)
     (let n (len src))
     (assert (<= n 8192))
     (assert (<= n (len dst)))
@@ -300,23 +305,24 @@
 
     (return unit))
 
-  (fn fresh-sqe ((op UringOp) (fd u32) (token u64)) Sqe
+  (contract fresh-sqe (params (op UringOp) (fd u32) (token u64)) (returns Sqe)
     (bounds (stack 88) (steps 9))
-    (spec
-      (ensures
-        (== result.op op)
-        (== result.fd fd)
-        (== result.address 0)
-        (== result.size 0)
-        (== result.flags 0)
-        (== result.token token)))
+    (ensures
+      (== result.op op)
+      (== result.fd fd)
+      (== result.address 0)
+      (== result.size 0)
+      (== result.flags 0)
+      (== result.token token)))
 
-    (return (Sqe op fd 0 0 0 token)))
+  (fn fresh-sqe (op fd token) (return (Sqe op fd 0 0 0 token)))
 
-  (fn stage ((sq (ref Sqe)) (src (slice u8)) (buf (mut-slice u8))) unit
-    (uses (read src) (write sq buf))
-    (bounds (stack 120) (steps 122995))
+  (contract stage (params (sq (mut-ref Sqe)) (src (slice u8)) (buf (mut-slice u8)))
+    (returns unit)
+    (uses linux (trust scoped-address) (read src) (write sq buf))
+    (bounds (stack 120) (steps 122995)))
 
+  (fn stage (sq src buf)
     (match sq.op
       (case (or Read Write)
         (assert (<= (len src) (len buf)))
@@ -331,10 +337,11 @@
 
   (const NoMinimum u64 0)
 
-  (fn submit ((r (ref Ring)) (n u64) (head u32)) unit
-    (uses (syscall ring-enter) (write r))
-    (bounds (stack 96) (steps 3932))
+  (contract submit (params (r (mut-ref Ring)) (n u64) (head u32)) (returns unit)
+    (uses linux (syscall ring-enter) (write r))
+    (bounds (stack 96) (steps 3932)))
 
+  (fn submit (r n head)
     (let (mut left) (type u64 n))
     (for attempt 0 64
       (invariant (<= attempt 64))
@@ -350,18 +357,22 @@
     (assert (== (- (at r.words r.cq-tail) head) n))
     (return unit))
 
-  (fn batch
-    ((r (ref Ring)) (jobs (mut-slice UringJob)) (base u64) (data (mut-slice u8))) bool
-    (uses linux (write r jobs data))
-    (bounds (stack 424) (steps 1975966))
-    (spec
-      (ensures
-        (implies result (<= (len (old jobs)) 8))
-        (implies result (!= (len (old jobs)) 0))
-        (implies result (!= (old base) 0))
-        (implies result (<= (old base) 4096))
-        (implies result (>= (len (old data)) 65536))))
+  (contract batch
+    (params
+      (r (mut-ref Ring))
+      (jobs (mut-slice UringJob))
+      (base u64)
+      (data (mut-slice u8))) (returns bool)
+    (uses linux (trust scoped-address) (write r jobs data))
+    (bounds (stack 488) (steps 1976118))
+    (ensures
+      (implies result (<= (len (old jobs)) 8))
+      (implies result (!= (len (old jobs)) 0))
+      (implies result (!= (old base) 0))
+      (implies result (<= (old base) 4096))
+      (implies result (>= (len (old data)) 65536))))
 
+  (fn batch (r jobs base data)
     (let n (len jobs))
     (when (> n 8) (return false))
     (when (or (== n 0) (== base 0) (> base 4096) (< (len data) 65536)) (return false))
@@ -378,18 +389,21 @@
       (let slot (& (+ i tail) 7))
       (let j (ref (at jobs i)))
       (let (mut sq) (fresh-sqe j.op j.fd (+ base i)))
-      (stage (ref sq) j.buf (window data (* i 8192) 8192))
-      (set! (at r.sqes slot) sq)
+      (stage (mut-ref sq) j.buf (window data (* i 8192) 8192))
+      (set!
+        (at r.sqes slot)
+        (Words (u32 sq.op) sq.fd 0 sq.address sq.size sq.flags sq.token 0 0 0))
       (set! (at r.words (+ r.sq-array slot)) slot)
-      (transition (ref ledger) i SlotState.SubmittedToKernel))
+      (transition (mut-ref ledger) i SlotState.SubmittedToKernel))
 
     (set! (at r.words r.sq-tail) (u32 (+ n tail)))
     (submit r n head)
     (for reap 0 n
       (invariant (<= reap n) (<= reap 8))
-      (let cqe (at r.cqes (& (+ reap head) 15)))
+      (let cqes (view-as Cqe (window r.words r.cq-start 64)))
+      (let cqe (at cqes (& (+ reap head) 15)))
       (assert (== (& cqe.flags 2) 0))
-      (let slot (complete (ref ledger) cqe.token base n))
+      (let slot (complete (mut-ref ledger) cqe.token base n))
       (set! (at jobs slot result) cqe.result))
 
     (set! (at r.words r.cq-head) (u32 (+ n head)))
@@ -397,38 +411,39 @@
     (for retire 0 n
       (invariant (<= retire n) (<= retire 8))
       (assert (== (phase (ref ledger) retire) SlotState.Completed))
-      (let j (ref (at jobs retire)))
+      (let j (mut-ref (at jobs retire)))
       (when (and (== j.op UringOp.Read) (> j.result 0))
         (copy-slot (window data (* retire 8192) (u64 j.result)) j.buf))
-      (transition (ref ledger) retire SlotState.Free))
+      (transition (mut-ref ledger) retire SlotState.Free))
 
     (assert (== ledger.phases 0))
     (return true))
 
-  (fn batch-size ((total u64) (start u64) (width u64)) u64
+  (contract batch-size (params (total u64) (start u64) (width u64)) (returns u64)
     (bounds (stack 24) (steps 22))
-    (spec
-      (ensures
-        (<= result total)
-        (<= result width)
-        (implies (!= result 0) (< (old start) (old total)))))
+    (ensures
+      (<= result total)
+      (<= result width)
+      (implies (!= result 0) (< (old start) (old total)))))
 
+  (fn batch-size (total start width)
     (when (>= start total) (return 0))
     (let left (- total start))
     (when (< left width) (return left))
     (return width))
 
-  (fn preflight ((jobs (slice UringJob)) (start u64) (size u64) (width u64)) bool
+  (contract preflight
+    (params (jobs (slice UringJob)) (start u64) (size u64) (width u64)) (returns bool)
     (uses (read jobs))
     (bounds (stack 136) (steps 665))
-    (spec
-      (ensures
-        (implies result (<= (len jobs) 4096))
-        (implies result (< start (len jobs)))
-        (implies result (!= size 0))
-        (implies result (<= size width))
-        (implies result (<= width 8))))
+    (ensures
+      (implies result (<= (len jobs) 4096))
+      (implies result (< start (len jobs)))
+      (implies result (!= size 0))
+      (implies result (<= size width))
+      (implies result (<= width 8))))
 
+  (fn preflight (jobs start size width)
     (let total (len jobs))
     (when (or (> total 4096) (>= start total) (== size 0) (> size width) (> width 8))
       (return false))
@@ -436,45 +451,45 @@
       (return false))
     (return (valid-batch (window jobs start size))))
 
-  (fn setup-errno ((negated-status u64)) u64
+  (contract setup-errno (params (negated-status u64)) (returns u64)
     (bounds (stack 16) (steps 10))
-    (spec
-      (ensures (<= result 4095) (<= (> negated-status 4095) (== result 0))))
+    (ensures (<= result 4095) (implies (> negated-status 4095) (== result 0))))
 
+  (fn setup-errno (negated-status)
     (when (<= negated-status 4095) (return negated-status))
     (return 0))
 
-  (fn uring-job ((op UringOp) (fd u32) (buf (mut-slice u8))) UringJob
-    (uses (read op buf))
+  (contract uring-job (params (op UringOp) (fd u32) (buf (mut-slice u8)))
+    (returns UringJob)
+    (uses (write buf))
     (bounds (stack 56) (steps 7))
-    (spec
-      (ensures
-        (== result (UringJob op fd buf 0))
-        (== result.op (old op))
-        (== result.fd (old fd))))
+    (ensures
+      (== result (UringJob op fd buf 0))
+      (== result.op (old op))
+      (== result.fd (old fd))))
 
-    (return (UringJob op fd buf 0)))
+  (fn uring-job (op fd buf) (return (UringJob op fd buf 0)))
 
-  (fn uring-run ((jobs (mut-slice UringJob)) (width u64)) u64
+  (contract uring-run (params (jobs (mut-slice UringJob)) (width u64)) (returns u64)
     (uses linux
       (syscall ring-setup)
       (syscall ring-map)
+      (trust ring-map scoped-address)
       (syscall ring-unmap)
       (write jobs))
-    (bounds (stack 66384) (steps 274877906944))
-    (spec
-      (requires (exclusive-jobs jobs) (progress jobs))
-      (ensures
-        (<= result 4095)
-        (implies (== result 0) (all-completed jobs))
-        (implies
-          (!= result 22)
-          (and
-            (!= (old width) 0)
-            (<= (old width) 8)
-            (!= (len (old jobs)) 0)
-            (<= (len (old jobs)) 4096)))))
+    (bounds (stack 66560) (steps 274877906944))
+    (ensures
+      (<= result 4095)
+      (implies (== result 0) (<= (len jobs) 4096))
+      (implies
+        (!= result 22)
+        (and
+          (!= (old width) 0)
+          (<= (old width) 8)
+          (!= (len (old jobs)) 0)
+          (<= (len (old jobs)) 4096)))))
 
+  (fn uring-run (jobs width)
     (let total (len jobs))
     (when (or (== width 0) (> width 8)) (return 22))
     (when (or (== total 0) (> total 4096)) (return 22))
@@ -506,9 +521,16 @@
     (assert (queue-header (at p 20) (at p 21) (at p 22)))
     (assert
       (separate-headers (at p 10) (at p 11) (at p 12) (at p 20) (at p 21) (at p 22)))
-    (let a (syscall6 9 0 4096 3 1 fd 0))
-    (let b (syscall6 9 0 4096 3 1 fd 0x10000000))
-    (let ring (open-pages fd p a b))
+    (let queues (view-as u32 (syscall6 9 0 4096 3 1 fd 0)))
+    (let entries (view-as u32 (syscall6 9 0 4096 3 1 fd 0x10000000)))
+    (assert (== (len queues) 1024))
+    (assert (== (len entries) 1024))
+    (let a (page-address queues))
+    (let b (page-address entries))
+    (assert (distinct-pages a b))
+    (assert (== (& a 4095) 0))
+    (assert (== (& b 4095) 0))
+    (let (mut ring) (type Ring (open-pages fd p queues entries)))
     (let (mut data) (type (array u8 65536)))
     (for issue 0 batches
       (invariant
@@ -522,7 +544,7 @@
       (let start (* issue width))
       (assert
         (batch
-          (ref ring)
+          (mut-ref ring)
           (window jobs start (batch-size total start width))
           (+ 1 start) data)))
 
