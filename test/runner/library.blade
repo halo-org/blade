@@ -432,8 +432,6 @@
       (when (same name "route") (return 40))
       (when (same name "collect") (return 88))
       (when (same name "main") (return 112)))
-    (when (and (same name "frame-step") (same (spelling src 1) "Frames")) (return 160))
-    (when (and (same name "failed") (same (spelling src 1) "Reactor")) (return 248))
     (return 0))
 
   (contract lower-stack
@@ -461,24 +459,42 @@
     (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976)))
 
   (fn compact-cut (session rows src id command)
+    (cut-at-charge session rows src id command false))
+
+  (contract cut-at-charge
+    (params
+      (session (mut-ref Launch))
+      (rows (slice u8))
+      (src (ref Source))
+      (id u64)
+      (command (slice u8))
+      (step-cut bool)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write session) (read rows src command))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976)))
+
+  (fn cut-at-charge (session rows src id command step-cut)
     (let name (join (spelling src 1) (join "." (spelling src (+ id 1)))))
     (let offset (find rows (args "(cost" (args name "(frame"))))
     (need (< offset (len rows)) name)
     (let (mut row) (type Cursor (Cursor (rest rows offset))))
     (let line (split (mut-ref row) 10))
-    (let start (find line "(stack (bound "))
+    (let field (choose-text step-cut "steps" "stack"))
+    (let header (choose-text step-cut "(steps (bound " "(stack (bound "))
+    (let next-field (choose-text step-cut " (charged " " (peak "))
+    (let start (find line header))
     (need (< start (len line)) name)
-    (let (mut stack) (type Cursor (Cursor (rest line (+ start 14)))))
-    (let declared (decimal (split (mut-ref stack) 41)))
-    (need (== (find stack.data " (peak ") 0) name)
-    (skip-text (mut-ref stack) 7)
-    (let peak (decimal (split (mut-ref stack) 41)))
-    (need (and (> peak 1) (<= peak declared)) name)
-    (when (< peak declared)
-      (edit-budget session src id "stack" peak)
+    (let (mut entry) (type Cursor (Cursor (rest line (+ start (len header))))))
+    (when (and step-cut (== (at entry.data 0) 40)) (return unit))
+    (let declared (decimal (split (mut-ref entry) 41)))
+    (need (== (find entry.data next-field) 0) name)
+    (skip-text (mut-ref entry) (len next-field))
+    (let charge (decimal (split (mut-ref entry) 41)))
+    (need (and (> charge 1) (<= charge declared)) name)
+    (when (< charge declared)
+      (edit-budget session src id field charge)
       (build-image session command "@/at-peak")
       (verify-both session "@/at-peak" 0)
-      (edit-budget session src id "stack" (- peak 1)))
+      (edit-budget session src id field (- charge 1)))
     (return unit))
 
   (contract compact-miss
@@ -549,11 +565,8 @@
       (decreases (len tiers.data))
       (let compiler (compile-mode (next-item (mut-ref tiers))))
       (let command (args (args compiler flags) files))
-      (when (and (same name "emit-text") (same plan.lib "std/encoding/json.blade"))
-        (edit-budget session src id "steps" 6291495)
-        (build-image session command "@/at-peak")
-        (verify-both session "@/at-peak" 0)
-        (edit-budget session src id "steps" 6291494))
+      (when (!= (len plan.peaks) 0)
+        (cut-at-charge session plan.peaks src id command true))
       (reject session command 53 (args "steps budget:" name))
       (set! plan.step-cuts (+ plan.step-cuts 1)))
 
@@ -595,8 +608,12 @@
         (body
           (build-image session command "@/short")
           (let compiler (choose-text (same tier "dev") dev release))
-          (let status (invoke session (args compiler "verify @/short") false))
+          (let (mut status) (invoke session (args compiler "verify @/short") false))
           (no-output session (path session "@/rejected"))
+          (when (and (not ct) (== status 0) (!= (len plan.peaks) 0))
+            (compact-cut session plan.peaks src id command)
+            (build-image session command "@/short")
+            (set! status (invoke session (args compiler "verify @/short") false)))
           (when (or (not ct) (!= status 0))
             (require session
               (and (== status 8) (has session.errors "CFG peak requires")) name)
@@ -1103,7 +1120,8 @@
       (args header
         "(contract main (params) (returns u64) (uses) (bounds (stack 32768) (steps 1000000000000000000))) (fn main () (return 0)))"))
     (let loaded1 (source file))
-    (return (exercise-boundary s "--std" (ref loaded1) test)))
+    (let inferred (or (has module " Bytes ") (has module " Bytes)")))
+    (return (exercise-client s "--std" (ref loaded1) test inferred)))
 
   (contract wire-case (params (name (slice u8))) (returns Boundary)
     (uses linux (read name))
@@ -2481,7 +2499,7 @@
       (args probe-25
         "(body (if literal (body (assert (and (== n 4) (== (at path 2) b) (== (at path 3) 47))))"))
     (let probe-27
-      (args probe-26 "(body (assert (and (== n 6) (equal-bytes path src)))))))"))
+      (args probe-26 "(body (assert (and (== n 6) (equal-bytes src path)))))))"))
     (let probe-28 (args probe-27 "(set! trials (+ trials 1))))"))
     (let probe
       (args probe-28 (join "(assert (== trials " (join (number DelimiterCuts) "))"))))
@@ -3429,9 +3447,8 @@
           (ceiling-plan plan file driver-file ct)
           (let files (args plan.deps (args file plan.driver)))
           (run-images session plan files)
-          (when (not ct)
-            (execute session (args "build/blade_rel cost" files) 0)
-            (set-peaks plan session.output))
+          (execute session (args "build/blade_rel cost" files) 0)
+          (set-peaks plan session.output)
           (budgets session plan (ref src) false)
           (when (> (len row.data) 0)
             (check-bound session file (ref src) (mut-ref row))
@@ -3582,12 +3599,15 @@
     (let (mut count) (type u64 0))
     (for i 0 (len src.nodes)
       (let node (at src.nodes i))
-      (when (== node.kind Tok.By)
+      (when
+        (and
+          (== node.kind Tok.By)
+          (< (+ i 1) node.end)
+          (same (spelling src (+ i 1)) "trust"))
         (when
           (or
             (not linux-module)
             (!= node.end (+ i 3))
-            (not (same (spelling src (+ i 1)) "trust"))
             (!= (at src.nodes (+ i 2) kind) Tok.Name))
           (return false))
         (set! count (+ count 1))))

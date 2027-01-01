@@ -53,11 +53,31 @@ context. This simple equality also follows without an explicit proof.
   `first-byte`.
 
 Try deleting `requires`. The source still passes `check`, but `prove` exits
-with status 6 at the unguarded read. A failed proof is not necessarily a
-counterexample. Check that the expression is defined, then check the
-assumptions on the failing path. If Blade cannot translate an operation
-or runs out of proof capacity, it cannot certify the function either.
-Restore the precondition before continuing.
+with status 6 at the unguarded read. Restore the precondition before
+continuing. A failed proof is not necessarily a counterexample.
+
+Two `E006` messages distinguish where `prove` stopped:
+
+- `proof lowering failed` means Blade could not translate the indicated
+  code into a proof goal. Check the operation and its types before adding
+  proof steps.
+- `unproved obligation` means Blade generated a goal but could not prove
+  it. Check the assumptions on that path, including bounds on arithmetic
+  and the preconditions of nested calls.
+
+## Prove a counted loop
+
+For `(for i lo hi ...)` the prover saves the upper limit on entry. The
+body runs while `i` is below that limit. The remaining distance from `i`
+to the limit gives a decreasing measure without an explicit `decreases`.
+You can omit `invariant` when the guard and index facts suffice, as in the
+[first line scanner](first-project.md#prove-the-scanner). The prover reads
+`'\n'` as 10, just as the program does. See [byte literals](ergonomics.md#bytes-and-mutable-locals).
+
+State an invariant for facts that must survive each iteration, such as
+how much of a destination slice has been filled. For `while`, supply both
+`(invariant ...)` and `(decreases ...)` for the functional proof. Proving
+termination does not by itself establish a step budget.
 
 ## Reuse proofs and check the native result
 

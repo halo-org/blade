@@ -396,13 +396,15 @@ For example, a host can pass a longer slice to `Seq.count-if`,
 of the haystack and needle lengths. The padding helpers in `FmtBuf` also
 account for the requested width.
 
-`Bytes.copy-within` moves bytes within one mutable slice. It copies from
-the end when the destination starts after the source, so overlapping
-ranges need no temporary buffer. If either range falls outside the slice,
-it returns zero without changing the data. For separate buffers,
-`Bytes.copy-bytes` takes a snapshot of at most 4096 bytes. A symbolic
-budget does not remove limits required by the algorithm. `Seq.sort-by`
-requires at most 65,536 elements because it uses a 16-slot stack of
+`Bytes.copy-within` moves bytes within one mutable slice. There is no
+fixed byte cap. The step budget depends on the slice length. When the
+destination starts after the source, Blade copies from the end so that
+overlapping ranges need no temporary buffer. If either range falls outside
+the slice, the function returns zero without changing the data.
+
+For separate buffers, `Bytes.copy-bytes` takes a snapshot of at most 4096
+bytes. A symbolic budget does not remove limits required by the algorithm.
+`Seq.sort-by` requires at most 65,536 elements because it uses a 16-slot stack of
 pending ranges.
 
 ## Distinguish stack space from copies
