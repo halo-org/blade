@@ -379,13 +379,19 @@ explains why a resource check, a proof and native verification answer
 different questions.
 
 Input length can exceed 65,536 even though one fixed array cannot.
-For example, a host can pass a longer slice to `Seq.count-if` or
-`Bytes.find-slice`. The search budget includes a product of haystack and
-needle lengths. The padding helpers in `FmtBuf` also account for the
-requested width. A symbolic budget does not remove limits required by the
-algorithm. `Bytes.copy-within` takes a snapshot of at most 4096 bytes.
-`Seq.sort-by` still requires at most 65,536 elements because it uses a
-16-slot stack of pending ranges.
+For example, a host can pass a longer slice to `Seq.count-if`,
+`Bytes.find-slice` or `Text.contains`. Both searches budget for the product
+of the haystack and needle lengths. The padding helpers in `FmtBuf` also
+account for the requested width.
+
+`Bytes.copy-within` moves bytes within one mutable slice. It copies from
+the end when the destination starts after the source, so overlapping
+ranges need no temporary buffer. If either range falls outside the slice,
+it returns zero without changing the data. For separate buffers,
+`Bytes.copy-bytes` takes a snapshot of at most 4096 bytes. A symbolic
+budget does not remove limits required by the algorithm. `Seq.sort-by`
+requires at most 65,536 elements because it uses a 16-slot stack of
+pending ranges.
 
 ## Distinguish stack space from copies
 

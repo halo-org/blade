@@ -171,6 +171,15 @@ count, rounded down. An invalid layout gives zero capacity.
 
 `store-create` returns an ID or zero. For unique keys use `store-claim-key`
 and distinguish `Claimed`, `ClaimDuplicate` and `ClaimFailed`.
+`store-find-by-key` returns an ID or zero. `store-index-of` looks up an ID
+and returns the row index, or the store length if the ID is absent.
+
+Use `store-get` to read a payload by ID. When iterating over `store-rows`,
+pass the row index to `store-payload-at` instead to avoid searching again.
+Both return an empty slice on a miss. A live payload can also be empty,
+so check the index against `store-len` to distinguish these cases.
+Deleting a record shifts later rows. Keep IDs, not indices, across deletions.
+
 `store-begin` rejects nesting. Use `store-undo-size` to check the undo
 buffer requirement of 40 bytes per slot plus the full pool size.
 Use `store-encoded-size` to size snapshots.
