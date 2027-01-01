@@ -135,11 +135,16 @@ def binding_cases(tmp, compiler, vm):
     for params, stmt in [('', '(let x.y 7)'), ('', '(let (mut x.y) (type u64))'),
                          ('', '(for i.x 0 1 (assert true))'), ('(x.y u64)', '')]:
         app.write_text(f"""(module Demo (export main) (import)
-          (fn f ({params}) u64 {BOUNDS} {stmt} (return 0))
+          (contract f (params {params}) (returns u64) {BOUNDS})
+          (fn f ({'x.y' if params else ''}) {stmt} (return 0))
           (contract main (params) (returns u64) (uses) {BOUNDS})
           (fn main () (return 0)))""")
+        # Dotted parameters are rejected during contract validation;
+        # the other binders are checked when lowering the function body.
+        native = ((4, b'error[E004]: contract input must be an undotted name')
+                  if params else (9, b'error[E003]: dotted local binding'))
         for command, status, message in [
-                ([compiler, 'build'], 9, b'error[E003]: dotted local binding'),
+                ([compiler, 'build'], *native),
                 ([vm, ROOT / 'bootstrap' / 'compiler' / 'boot.lisp'], 1, b'dotted local binding')]:
             error = checked(*command, app, '-o', out, status=status, error=None)
             assert message in error.stderr, error.stderr
@@ -159,18 +164,20 @@ def retired_forms(tmp, compiler, vm):
                 assert hint in error.stderr, error.stderr
             assert not out.exists() and not out.is_symlink()
 
-    for signature, reason, hint in [
-            ('(params) u64 0', b'write ((name T)', b'write parameters'),
-            ('() u64 (body 0)', b'retired form', b'write the items directly'),
-            ('() u64 (for i 0 1 (invariant true)) 0', b'missing statement', None),
-            ('() u64 (while false (decreases 0)) 0', b'missing statement', None),
-            ('() u64 (when false) 0', b'missing statement', None),
-            ('() u64 (uses)', b'missing implementation', None)]:
-        app.write_text(f'(module Demo (export main) (import) (fn main {signature}))')
+    for implementation, reason, hint in [
+            ('(params) 0', b'too many function binders', b'write parameters'),
+            ('() (body 0)', b'retired form', b'write the items directly'),
+            ('() (for i 0 1 (invariant true)) 0', b'missing statement', None),
+            ('() (while false (decreases 0)) 0', b'missing statement', None),
+            ('() (when false) 0', b'missing statement', None),
+            ('()', b'missing implementation', None)]:
+        app.write_text(f"""(module Demo (export main) (import)
+          (contract main (params) (returns u64) (uses))
+          (fn main {implementation}))""")
         reject(reason, hint)
     for decl, attr, statement, reason, hint in [
             ('(meta checked-slices true)', '', '', b'unexpected meta', b'write the attribute directly'),
-            ('', '(meta ct true)', '', b'unexpected meta', b'write the attribute directly'),
+            ('', '(meta ct true)', '', b'invalid contract clause', b'write the attribute directly'),
             ('', '', '(call sink)', b'retired form', b'(let _ (f args...))'),
             ('', '', '(var n u64 1)', b'retired form', b'(let (mut x)'),
             ('', '', '(put data 0 1)', b'retired form', b'(set! (at buffer'),
@@ -180,7 +187,8 @@ def retired_forms(tmp, compiler, vm):
           (struct R (value u64))
           (contract sink (params) (returns unit) {BOUNDS})
           (fn sink () unit)
-          (fn main () u64 {attr} {BOUNDS}
+          (contract main (params) (returns u64) {attr} {BOUNDS})
+          (fn main ()
             (let (mut data) (type (array u8 2)))
             (let (mut r) (type R)) {statement} (return 0)))""")
         reject(reason, hint)
@@ -361,7 +369,7 @@ def register_profiles(tmp, root, name, body):
     wide.write_text('''(module Wide (export) (import)
       (contract unused (params) (returns u64) (bounds (stack 32) (steps 8)) (stack-fuel 1))
       (fn unused () 0))''')
-    source.write_text(fixture[:fixture.index('(contract main ' if '(contract main ' in fixture else '(fn main ')] + body)
+    source.write_text(fixture[:fixture.index('(contract main ')] + body)
     dev, rel = root / 'blade1', root / 'blade_rel'
     for compiler, mode in ((dev, '--internal-dev'), (rel, 'build'), (rel, '--internal-release')):
         for extra in ([], [wide]):
@@ -780,7 +788,9 @@ def check_replay(tmp, compiler):
     # A compiler whose kernel always refuses must not publish the next stage.
     kernel = ROOT / 'compiler/verification/kernel.blade'
     text = kernel.read_text()
-    marker = text.index('\n\n', text.index('(fn verify'))
+    signature = '(fn verify (code vcs id cert count s)'
+    assert text.count(signature) == 1
+    marker = text.index(signature) + len(signature)
     reject_mutant(kernel, text[:marker] + ' (return false)' + text[marker:], 6, *SOURCES)
 
     # A changed call target, guard, or return sequence must invalidate
@@ -790,8 +800,8 @@ def check_replay(tmp, compiler):
     source = tmp / 'indexed.blade'
     source.write_text(demo('(at "abc" 1)'))
     for old, new in [('0xd139485a9148', '0xc139485a9148'),
-                     ('(branch o 0xe8) 153', '(branch o 0xe8) 154'),
-                     ('(le16 o 0xc357)', '(le16 o 0xc356)')]:
+                     ('(rel (mut-ref c.out) branch-offset 153', '(rel (mut-ref c.out) branch-offset 154'),
+                     ('(le16 (mut-ref c.out) 0xc357)', '(le16 (mut-ref c.out) 0xc356)')]:
         assert text.count(old) == 1
         reject_mutant(direct, text.replace(old, new), 8, source)
 

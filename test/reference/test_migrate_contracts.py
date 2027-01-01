@@ -1,7 +1,6 @@
 """Check contract migration against the canonical grammar, without modifying the checkout."""
 
 from pathlib import Path
-import re
 import shutil
 import sys
 
@@ -15,36 +14,11 @@ from migrate_contracts import migrate, parse
 TOOL = ROOT / 'tools/migrate_contracts.py'
 
 
-def productions(text):
-    sections = re.split(r'(?m)^(\w+)\s*::=', text)[1:]
-    return dict(zip(sections[::2], sections[1::2], strict=True))
-
-
 class Canonical(predict.Grammar):
-    """Use the documented overlay, not the additive parser accepting both syntaxes."""
+    """Check output against the published grammar, without a documentation overlay."""
 
     def __init__(self, tmp):
-        source = (ROOT / 'grammar/blade.ebnf').read_text()
-        doc = (ROOT / 'doc/design-contracts-prover.md').read_text()
-        grammar = productions(source)
-        grammar.update(productions(doc.split('```ebnf')[1]
-                                   .split('```')[0]))
-        grammar['decl'] = re.sub(r'"\(fn"[^|]+', 'function | contract | ghost ', grammar['decl'])
-        if 'quantifier' not in grammar['value']:
-            grammar['value'] += ' | quantifier'
-        grammar.pop('attribute', None)
-        # The named proof can start with a termination measure. Keep this
-        # extension until the design overlay also includes the production.
-        if 'namedproof' not in grammar:
-            grammar['ghost'] = grammar['ghost'].replace('"(proof" name tactic+',
-                                                        '"(proof" name namedproof')
-            grammar['namedproof'] = 'decreases tactic* | tactic+'
-        path = tmp / 'canonical.ebnf'
-        path.write_text('\n'.join(f'{k} ::= {v.strip()}' for k, v in grammar.items()))
-        self.rules, self.lexical, terms, _ = predict.read(path)
-        self.prediction = predict.predict(self.rules, terms)
-        self.terms = sorted(terms)
-        self.literal = {t[1:-1]: t for t in terms if t.startswith('"')}
+        super().__init__('blade.ebnf')
         self.machine()
 
     def check(self, path, text):

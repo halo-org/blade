@@ -120,21 +120,15 @@ class Blade:
         expected = []
         contracts = {d[1] for d in decls if d[0] == 'contract'}
         for d in decls:
-            if d[0] == 'contract':
+            if d[0] == 'spec-fn':
+                # A single expression is visible; explicit bodies are erased.
+                expected.append(d[:-1] if d[-1][:1] == ('body',) else d)
+            elif d[0] in ('contract', 'ghost-enum'):
                 expected.append(d)
-                continue
-            if d[0] == 'fn' and d[1] in contracts:
+            elif d[0] == 'fn':
+                assert d[1] in contracts, f'{path}: unpaired function {d[1]}'
                 expected.append(d[:3])
-                continue
-            if d[0] == 'fn':
-                # Function bodies are sequences, not necessarily a (body ...)
-                # slot. Retain formals, result type and header clauses only.
-                end = 5 if d[2][:1] == ('generic',) else 4
-                while end < len(d) and isinstance(d[end], tuple) and d[end][0] in (
-                        'ct', 'stack-fuel', 'intrinsic', 'uses', 'bounds', 'spec'):
-                    end += 1
-                expected.append(d[:end])
-            elif d[0] == 'axiom' or (d[0] == 'struct' and any(x[0] == 'inv' for x in d[2:])):
+            elif d[0] == 'struct' and any(x[0] == 'inv' for x in d[2:]):
                 expected.append(d)
         assert forms(data) == expected, f'{path}: header omission or implementation leak'
         return data

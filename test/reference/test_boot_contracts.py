@@ -1,25 +1,28 @@
-"""Exercise the transition grammar through the actual Lisp0 boot compiler."""
+"""Exercise contract binding and erasure through the actual Lisp0 boot compiler."""
 
 from native_cli import checked, read_exe, workspace
 from test_boot import BOOT, compile_program
 from test_lisp0 import build
 
 
-LEGACY = '''(module Demo
+PLAIN = '''(module Demo
   (export main)
   (import)
-  (fn main () u64 (return (plus (legacy 40))))
-  (fn plus ((x u64)) u64 (+ x 1))
-  (fn legacy ((x u64)) u64 (+ x 1)))'''
+  (contract main (params) (returns u64) (uses))
+  (fn main () (return (plus (bump 40))))
+  (contract plus (params (x u64)) (returns u64))
+  (fn plus (x) (+ x 1))
+  (contract bump (params (x u64)) (returns u64))
+  (fn bump (x) (+ x 1)))'''
 
 CANONICAL = '''(module Demo
   (export main (contract Increment))
   (import)
   (proof main (decreases 1) (show true))
-  (fn main () (return (plus (legacy 40))))
+  (fn main () (return (plus (bump 40))))
   (effect Console
     (contract plus (params (message u8)) (returns unit) (uses))
-    (op flush () unit))
+    (contract flush (params) (returns unit)))
   (contract main (params) (returns u64) (uses) (ensures (== result 42)))
   (contract plus Increment (bounds (stack 40) (steps 8)) (ct))
   (fn plus (x) (+ x 1))
@@ -30,7 +33,8 @@ CANONICAL = '''(module Demo
   (proof plus (by lemma x))
   (contract Increment (params (x u64)) (returns u64) (uses)
     (stack-fuel 1) (requires (< x 100)) (ensures (== result (successor x))))
-  (fn legacy ((x u64)) u64 (+ x 1)))'''
+  (contract bump (params (x u64)) (returns u64))
+  (fn bump (x) (+ x 1)))'''
 
 RECORDS = '''(module Records
   (export main)
@@ -46,12 +50,12 @@ RECORDS = '''(module Records
   (fn diff ((a b)) (- b (u64 a)))
   (contract inner (params (o Outer)) (returns u64))
   (fn inner ((_ (a b))) (if (== a 1) b 0))
-  (contract change (params (p (ref Pair))) (returns unit) (uses (write p)))
+  (contract change (params (p (mut-ref Pair))) (returns unit) (uses (write p)))
   (fn change (p) (set! p.b (+ p.b 1)) (return unit))
   (contract main (params) (returns u64) (uses))
   (fn main ()
     (let (mut p) (type Pair (make 9 10)))
-    (change (ref p))
+    (change (mut-ref p))
     (+ (sum p) (diff (make 3 14)) (inner (Outer 0 (make 1 11))))))'''
 
 INTERFACES = '''(module Library
@@ -113,7 +117,7 @@ def test_contracts():
             assert not output.exists()
 
         # Neither declaration order nor ghost forms change the runtime image.
-        assert run(LEGACY) == run(CANONICAL)
+        assert run(PLAIN) == run(CANONICAL)
         run(RECORDS)
         run(RECORDS.replace('(if (== a 1) b 0)',
                             '(if (== a 1) (body (let copy b) copy) (body 0))'))
@@ -147,6 +151,15 @@ def test_contracts():
                  (contract main (params) (returns u64) (uses))
                  (fn main () (if (== (narrow64 255 0) 0) (wide64 0 255) 0)))""")
 
+        reject('write through shared reference', RECORDS.replace('(mut-ref ', '(ref '))
+        reject('missing function contract', '(module M (export) (import) (fn f () 0))')
+        reject('missing function contract', '(module M (export) (import) (fn f () u64 0))')
+        reject('expected operation contract', CANONICAL.replace(
+            '(contract flush (params) (returns unit))', '(op flush () unit)'))
+        reject('invalid need', INTERFACES, INSTANCES.replace(
+            '(needs f (Apply T))', '(needs f ((x T)) T)'))
+        for declaration in ('(spec (ensures true))', '(op flush () unit)', '(needs f () unit)'):
+            reject('invalid declaration', f'(module M (export) (import) {declaration})')
         reject('missing function binder', CANONICAL.replace('(fn plus (x)', '(fn plus ()'))
         reject('binder differs', CANONICAL.replace('(fn plus (x)', '(fn plus (y)'))
         reject('unknown contract export', CANONICAL.replace('(contract Increment)', '(contract Typo)'))

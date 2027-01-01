@@ -243,17 +243,6 @@
     (let ((n (second steps)))
       (if (if (number? n) #t (if (symbol? n) (= (bytes-ref (symbol->bytes n) 0) 64) #f))
         nil (fail "symbolic bounds require Direct" b))))))
-; Carry the clause head in a spare slot while walking to the body.
-(define implementation (lambda (xs k)
-  (if (null? xs) (error "missing implementation")
-    (begin
-      (set! k (if (pair? (car xs)) (car (car xs)) (car xs)))
-      (if (= k 'bounds) (literal-bounds (car xs)) nil)
-      (if (assq k '((bounds) (ct) (intrinsic) (stack-fuel) (spec) (proof)))
-        (implementation (cdr xs) #f)
-        (if (= k 'uses)
-          (begin (capabilities (cdr (car xs))) (implementation (cdr xs) #f))
-          (if (= k 'meta) (error "unexpected meta") xs)))))))
 ; Contract slots are (name module declaration implementation . used).
 ; Keep this namespace separate from callable exports. Collect local slots
 ; before pairing any function, then resolve bases after reading all files.
@@ -300,6 +289,13 @@
       (if (= k 'bounds) (literal-bounds (car xs)) nil)
       (if (assq k '((requires) (ensures))) (set-cdr! (car xs) nil) nil)
       (signature-options (cdr xs) allowed)) nil)))
+(define check-writes (lambda (params caps)
+  (each (lambda (cap)
+    (if (if (pair? cap) (= (car cap) 'write) #f)
+      (each (lambda (name)
+        (let ((p (assq name params)))
+          (if (if p (= (head (second p)) 'ref) #f)
+            (fail "write through shared reference" name) nil))) (cdr cap)) nil)) caps)))
 (define check-signature (lambda (sig native)
   (if (= (head (car sig)) 'params) nil (error "expected contract params"))
   (if (if (= (head (second sig)) 'returns) (= (count (second sig)) 2) #f) nil
@@ -312,19 +308,28 @@
       (set! names (cons (car p) names))) (cdr (car sig))))
   (signature-options (rest2 sig)
     (if native '((ct) (extern) (uses) (bounds) (stack-fuel) (intrinsic) (requires) (ensures))
-      '((ct) (uses) (bounds) (requires) (ensures))))))
+      '((ct) (uses) (bounds) (requires) (ensures))))
+  (let ((uses (assq 'uses (rest2 sig))))
+    (if uses (check-writes (cdr (car sig)) (cdr uses)) nil))))
 (define declared-effects #f)
 (define prepare-effect (lambda (d)
   ; Declarations alone have no code. Invoking or handling an operation
   ; still requires the native compiler, just as an open effect row does.
   (set! declared-effects #t)
   (each (lambda (op)
-    (if (= (car op) 'contract) (check-signature (rest2 op) #f)
-      (if (= (car op) 'op) nil (fail "invalid operation" op)))) (rest2 d))
+    (if (= (head op) 'contract) (check-signature (rest2 op) #f)
+      (fail "expected operation contract" op))) (rest2 d))
   (set-cdr! (cdr d) nil)))
 (define collect-contracts (lambda (m ds)
-  (let ((slots nil))
+  (let ((slots nil) (header #t))
     (each (lambda (d)
+      (if (= (car d) 'axiom)
+        (begin
+          (if (if header (pair? (cdr d)) #f) nil (error "expected ABI axiom"))
+          (if (if (symbol? (second d)) (pair? (rest2 d)) #f) nil (error "expected ABI axiom"))
+          (each (lambda (x) (if (null? x) (error "expected ABI axiom") nil)) (rest2 d))
+          (set-cdr! d nil))
+        (set! header #f))
       (if (= (car d) 'contract)
         (begin
           (if (assq (second d) slots) (fail "duplicate contract" (second d)) nil)
@@ -336,17 +341,16 @@
     (each (lambda (d)
       (if (= (car d) 'fn)
         (let ((slot (assq (second d) slots)))
-          (if slot
-            (begin
-              (if (fourth slot) (fail "duplicate function" (second d)) nil)
-              (set-car! (rest3 (use-contract slot)) d))
-            (prepare-decls d nil)))
+          (if (not slot) (fail "missing function contract" (second d)) nil)
+          (if (fourth slot) (fail "duplicate function" (second d)) nil)
+          (set-car! (rest3 (use-contract slot)) d))
         (if (= (car d) 'instance) nil (prepare-other d (car d))))) ds))))
 (define type-count (lambda (xs)
   (if (if (pair? xs) (symbol? (car xs)) #f) (+ 1 (type-count (cdr xs))) 0)))
 (define check-need (lambda (m need)
   (if (if (= (head need) 'needs) (= (count need) 3) #f) nil (fail "invalid need" need))
   (let ((target (third need)))
+    (if (not (pair? target)) (fail "invalid need target" target) nil)
     (if (= (car target) 'contract) (check-signature (cdr target) #f)
       (let ((sig (signature-of (contract-target m (car target)))))
         (if (= (count (cdr target))
@@ -486,18 +490,6 @@
       (fail "contract has no callable export" (car slot)) nil)
     (if (cdr (rest3 slot)) nil (fail "unused contract" (car slot)))
     (set-cdr! (third slot) nil)) (cdr scope))))
-; Discard ghost clauses as each module arrives. This keeps them out of
-; the live set if the reader collects before processing a later file.
-(define prepare-decls (lambda (d xs)
-  (if (= (car d) 'fn)
-    (begin
-      (set! d (cdr d)) ; name, parameters, result, clauses and body
-      (if (if (pair? (car (cdr d)))
-            (= (car (car (cdr d))) 'generic) (= (car (cdr d)) 'generic))
-        (fail "generic declarations require Direct" (car d)) nil)
-      (set! d (cdr (cdr d))) (set-cdr! d (implementation (cdr d) #f)))
-    (prepare-other d (car d)))
-  (if (pair? xs) (prepare-decls (car xs) (cdr xs)) nil)))
 ; A field named secret, local or sealed is still a field unless its
 ; complete shape is a marker. A valid marker precedes all fields.
 (define quality-names '((no-copy) (linear) (secret) (local)))
@@ -516,6 +508,7 @@
       (if (if (= (car ty) 'secret) #t (= (head (second ty)) 'where))
         (fail "checked types require Direct" ty) nil)) nil)
   (if (= k 'meta) (error "unexpected meta") nil)
+  (if (assq k '((op) (needs) (spec))) (fail "invalid declaration" k) nil)
   (if (= k 'effect) (prepare-effect d) nil)
   (if (assq k '((ghost-enum) (spec-fn) (ghost-fn) (proof))) (set-cdr! d nil) nil)
   (if (= k 'pure) (error "misplaced (pure)") nil)
@@ -528,11 +521,7 @@
   (if (= (head (third m)) 'export) nil (error "expected export"))
   (if (= (head (fourth m)) 'import) nil (error "expected import"))
   (if (= (car m) 'module) nil (error "expected module"))
-  (let ((ds (rest2 (rest2 m))))
-    (if (assq 'contract ds) (collect-contracts m ds)
-      (begin
-        (each (lambda (key) (if (pair? key) (contract-export m nil key) nil)) (exports m))
-        (if (pair? ds) (prepare-decls (car ds) (cdr ds)) nil))))))
+  (collect-contracts m (rest2 (rest2 m)))))
 ; Use the same private bucket for the duplicate check and insertion.
 ; Then reuse slot for the export entry. Publish a name only if both
 ; the spelling and the declaring module match the reserved binding.
@@ -552,7 +541,7 @@
 (define register-items (lambda (m xs)
   (if (pair? xs)
     (begin
-      (if (assq (car (car xs)) '((fn) (const) (struct) (enum) (type) (extern-adapter)))
+      (if (assq (car (car xs)) '((fn) (const) (struct) (enum) (type) (extern-adapter) (template)))
         (register-item m (car xs) (car (cdr (car xs))) (cons m (car xs))
           (% (symbol-slot (car (cdr (car xs)))) private-slots) #f) nil)
       (register-items m (cdr xs))) nil)))
@@ -1724,7 +1713,8 @@
     (if (= (car (cdr item)) 'struct) (construct (cdr item) (cdr x))
       (if (= (car (cdr item)) 'enum) (tag-value (cons 'tag (cons (cdr item) x)))
         (if (= (car (cdr item)) 'extern-adapter) (fail "extern calls require Direct" (third item))
-          (fail "expected function" (third item)))))
+          (if (= (car (cdr item)) 'template) (fail "generic declarations require Direct" (third item))
+            (fail "expected function" (third item))))))
     (begin (set! item (constructor (car x) unions #f)) (make-variant (car item) (cdr item) (cdr x))))))
 (define restore-constant (lambda (m bindings t) (set! active m) (set! env bindings) t))
 (define constant (lambda (item)
@@ -2003,7 +1993,7 @@
 ; Save the open jumps before emitting the test. None may intervene
 ; between the epilogue and the branch, or shortening could move just
 ; the branch. A single exit can save four more bytes by inverting Jcc.
-(define erased-statements '((spec) (proof) (invariant) (decreases) (assert) (by)))
+(define erased-statements '((invariant) (decreases) (assert) (by)))
 (define zero-arm (lambda (xs seen)
   (if (null? xs) seen
     (if (pair? (car xs))
@@ -2196,7 +2186,7 @@
             (check-name xs (symbol->bytes xs)))))))))
 (define prologue "\x55\x48\x89\xe5\x48\x81\xec\x00\x00\x00\x00")
 ; Startup requires a main function, so this list is nonempty. Carry the
-; current declaration alongside the list of items, as in prepare-decls.
+; current declaration alongside the list of items.
 (define emit-functions (lambda (xs d)
   (set! active (car (car xs))) (set! env (car (cdr (cdr d))))
   (set! frame-offset 0) (set! bounds-site #f)

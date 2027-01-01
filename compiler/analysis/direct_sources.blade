@@ -121,6 +121,46 @@
 
     n)
 
+  (contract source-tokens
+    (params (c (mut-ref Driver)) (tokens (mut-slice Token)) (width u64)) (returns u64)
+    (uses (write c tokens))
+    (bounds (stack 592) (steps 736198300000000))
+    (ensures (unchanged c.source) (<= result (len tokens)) (<= result width)))
+
+  (fn source-tokens (c tokens width)
+    (let src (window c.source c.size width))
+    (when (== c.std 0) (return (lex src tokens)))
+    (let saved (view-as Token c.calls))
+    (let slot c.file-count)
+    (let base c.size)
+    (let cursor (+ 128 base))
+    (let room (and (< slot 128) (<= (+ cursor (len src)) (len saved))))
+    (when (and c.buffered (not c.syntax-only) room (!= (at saved 0 kind) 0))
+      (let row (at saved slot))
+      (let count (u64 row.kind))
+      (when
+        (and
+          (== row.start base)
+          (== row.size (len src))
+          (> count 0)
+          (<= count (len src))
+          (<= count (len tokens)))
+        (assert (<= count 1048576))
+        (for j 0 count
+          (invariant (<= j (len tokens)) (<= j width))
+          (set! (at tokens j) (at saved (+ cursor j))))
+
+        (return count)))
+    (let n (u64 (lex src tokens)))
+    (when (not c.syntax-only) (return n))
+    (when room
+      (set! (at saved slot) (Token n base (len src)))
+      (assert (<= n 1048576))
+      (for j 0 n
+        (invariant (<= j n))
+        (set! (at saved (+ cursor j)) (at tokens j))))
+    (return n))
+
   (struct ContractError (open-record)
     (code u64)
     (needs-catalog bool)
@@ -129,7 +169,6 @@
     (message (slice u8)))
 
   (struct Entry (open-record)
-    (node u32)
     (definition u32)
     (code u32)
     (proof-id u32)
@@ -224,7 +263,8 @@
     (UnresolvedOperation 66)
     (GenericLimit 67)
     (EffectLimit 68)
-    (DeclarationLimit 69))
+    (DeclarationLimit 69)
+    (MissingContract 70))
 
   (struct Lowering (open-record)
     (source (slice u8))
@@ -260,6 +300,7 @@
             (== (at tree i kind) (u32 Tok.Map))
             (== (at tree i kind) (u32 Tok.Seq))
             (== (at tree i kind) (u32 Tok.Proof))
+            (== (at tree i kind) (u32 Tok.Fn))
             (== (at tree i kind) (u32 Tok.SpecFn))
             (== (at tree i kind) (u32 Tok.GhostFn))
             (== (at tree i kind) (u32 Tok.GhostEnum))
@@ -283,6 +324,7 @@
         (when
           (or
             (== k Tok.Proof)
+            (== k Tok.Fn)
             (== k Tok.SpecFn)
             (== k Tok.GhostFn)
             (== k Tok.GhostEnum))
@@ -306,14 +348,19 @@
       (facts (mut-slice GhostFact))
       (defer-link bool)) (returns bool)
     (uses linux (read path source) (write tree facts))
-    (bounds (stack 10024) (steps 125000000000000)))
+    (bounds (stack 10048) (steps 125000000000000)))
 
   (fn check-ghosts (path source tree facts defer-link)
     (let issue (ghost-check source tree facts))
     (when (!= issue.code GhostError.Ok)
       (when defer-link (return false))
       (let site (at tree issue.node))
-      (diag-header 4 (ghost-message issue.code))
+      (cond
+        (on (and (== issue.code GhostError.Unbound) (== site.kind Tok.Fn))
+          (body
+            (diag-header 4 (contract-message Problem.MissingContract))))
+        (body
+          (diag-header 4 (ghost-message issue.code))))
       (diag-span path source site.start site.size "invalid ghost term or declaration")
       (let _ (exit-group 4)))
     (let n (len tree))
@@ -413,6 +460,8 @@
     (when (== problem Problem.UnknownExport) (return "unknown contract in export"))
     (when (== problem Problem.MissingImplementation)
       (return "export requires an implementation"))
+    (when (== problem Problem.MissingContract)
+      (return "function body requires a contract"))
     (when (== problem Problem.MissingProofTarget)
       (return "proof must name a local function and contract"))
     (when (== problem Problem.UnusedPrivate)
@@ -516,17 +565,19 @@
 
   (contract index-names (params (s (mut-ref Lowering))) (returns unit)
     (uses (write s))
-    (bounds (stack 336) (steps 34359738368)))
+    (bounds (stack 312) (steps 34359738368)))
 
   (fn index-names (s)
     (let (mut empty) (type Entry))
+    (let count (len s.tree))
     (let capacity (len s.entries))
     (assert (<= capacity 65536))
     (for k 0 capacity
       (invariant (<= k capacity))
-      (set! (at s.entries k) empty))
+      (set! (at s.ids (+ count k)) 0))
 
-    (let count (len s.tree))
+    (set! (at s.entries 0) empty)
+    (let (mut names) (type u64 0))
     (let limit (u64 (+ count (* 16 (len s.source)))))
     (assert (<= limit 135266304))
     (let (mut i) (type u64 1))
@@ -537,7 +588,7 @@
     (for step 0 limit
       (invariant (<= step limit) (> i 0))
       (when (>= i count) (return unit))
-      (let node (at s.tree i))
+      (let node (ref (at s.tree i)))
       (cond
         (on (and (!= node.kind Tok.Name) (!= node.kind Tok.Head))
           (body
@@ -553,27 +604,31 @@
               (set! bucket (+ 1 (% (^ hash (>> hash 32)) (- capacity 1))))
               (set! offset 0))))
         (body
-          (let slot (mut-ref (at s.entries bucket)))
-          (when (== slot.node 0)
-            (set! slot.node i)
-            (set! slot.dot dot)
-            (set! offset node.size))
-          (when (< offset node.size)
-            (let prior (at s.tree slot.node))
-            (if
-              (and
-                (== prior.size node.size)
-                (==
-                  (at s.source (+ offset node.start))
-                  (at s.source (+ offset prior.start))))
-              (body
-                (set! offset (+ offset 1)))
-              (body
-                (set! bucket (+ bucket 1))
-                (when (== bucket capacity) (set! bucket 1))
-                (set! offset 0))))
+          (let name (at s.ids (+ count bucket)))
+          (if (== name 0)
+            (body
+              (set! names (+ names 1))
+              (set! (at s.ids (+ count bucket)) i)
+              (set! (at s.ids i) names)
+              (set! (at s.entries names) empty)
+              (set! (at s.entries names dot) dot)
+              (set! offset node.size))
+            (body
+              (let prior (ref (at s.tree name)))
+              (if
+                (and
+                  (== prior.size node.size)
+                  (==
+                    (at s.source (+ offset node.start))
+                    (at s.source (+ offset prior.start))))
+                (body
+                  (set! offset (+ offset 1)))
+                (body
+                  (set! bucket (+ bucket 1))
+                  (when (== bucket capacity) (set! bucket 1))
+                  (set! offset 0)))
+              (when (== offset node.size) (set! (at s.ids i) (at s.ids name)))))
           (when (== offset node.size)
-            (set! (at s.ids i) bucket)
             (set! bucket 0)
             (set! hash 0)
             (set! dot 0)
@@ -835,7 +890,7 @@
     (let (mut offset) (type u64 0))
     (for step 0 2162688
       (invariant (<= step 2162688))
-      (let key (at s.entries bucket node))
+      (let key (at s.ids (+ (len s.tree) bucket)))
       (when (== key 0) (return 0))
       (let token (at s.tree key))
       (if
@@ -844,7 +899,7 @@
           (== (at s.source (+ offset token.start)) (at s.source (+ start offset))))
         (body
           (set! offset (+ offset 1))
-          (when (== offset length) (return bucket)))
+          (when (== offset length) (return (at s.ids key))))
         (body
           (set! bucket (+ bucket 1))
           (when (== bucket capacity) (set! bucket 1))
@@ -921,7 +976,7 @@
       (return 1))
     (when (== k Tok.Ref)
       (when (spelled s ty "mut-ref") (return 2))
-      (return 3))
+      (return 1))
     (when (== k Tok.MutSlice) (return 2))
     (when (== k Tok.Slice) (return 1))
     (when (or (== k Tok.Array) (== k Tok.Vec))
@@ -1036,10 +1091,7 @@
           (set! outer i))
         (set! active outer)
         (set! formal 0)
-        (when
-          (and
-            (or (== k Tok.Contract) (== k Tok.Fn))
-            (== (source-kind s (+ i 2)) Tok.Generic))
+        (when (and (== k Tok.Contract) (== (source-kind s (+ i 2)) Tok.Generic))
           (set! formal (+ i 3))))
       (when (and (== i formal) (== k Tok.Name))
         (let entry-id (symbol s i))
@@ -1161,58 +1213,63 @@
 
   (contract resolve-imports (params (s (mut-ref Lowering))) (returns unit)
     (uses (write s))
-    (bounds (stack 376) (steps 144115188075855)))
+    (bounds (stack 392) (steps 144115188075855)))
 
   (fn resolve-imports (s)
     (let n (len s.entries))
     (assert (<= n 65536))
-    (for id 1 n
-      (invariant (>= id 1) (<= id n))
-      (let (mut site) (at s.entries id referenced))
-      (let (mut wanted) (type u32 Tok.Contract))
-      (when (!= (at s.entries id lookup) 0)
-        (set! wanted (at s.entries id wanted))
-        (set! site (at s.entries id lookup)))
-      (let (mut key) id)
-      (when (!= (at s.entries id dot) 0)
-        (let node (at s.tree (at s.entries id node)))
-        (set!
-          (at s.entries id root)
-          (spelling-key s node.start (- (at s.entries id dot) 1)))
-        (when (or (!= site 0) (== (at s.entries id root) (symbol s 1)))
-          (set! key
-            (spelling-key s
-              (+ node.start (at s.entries id dot))
-              (- node.size (at s.entries id dot))))
-          (when (== (at s.entries id root) 0) (set! key 0))
-          (when (== (at s.entries id root) (symbol s 1))
-            (set! (at s.entries id member) key))))
-      (when
-        (and
-          (!= (at s.entries id lookup) 0)
-          (or (!= (at s.entries id referenced) 0) (!= (at s.entries id definition) 0)))
-        (let prior (at s.entries id referenced))
-        (return (reject s site prior Problem.NonTypeName)))
-      (when
-        (and (!= (at s.entries id lookup) 0) (== (at s.entries id root) (symbol s 1)))
-        (let k (source-kind s (at s.entries key other)))
-        (when (not (or (== k wanted) (and (== wanted Tok.Type) (type-declaration k))))
-          (return (reject s site 0 Problem.UnknownQualifiedName)))
-        (set! site 0))
-      (when (and (!= site 0) (== (at s.entries id definition) 0))
-        (let root (at s.entries id root))
-        (let d (catalog-target s key root site wanted))
-        (when (failed s) (return unit))
-        (when (== d 0)
-          (set! s.needs-catalog true)
-          (when (!= wanted Tok.Contract)
-            (return (reject s site 0 Problem.UnknownReusableName)))
+    (for bucket 1 n
+      (invariant (>= bucket 1) (<= bucket n))
+      (let name (at s.ids (+ (len s.tree) bucket)))
+      (when (!= name 0)
+        (let id (u64 (at s.ids name)))
+        (let (mut site) (at s.entries id referenced))
+        (let (mut wanted) (type u32 Tok.Contract))
+        (when (!= (at s.entries id lookup) 0)
+          (set! wanted (at s.entries id wanted))
+          (set! site (at s.entries id lookup)))
+        (let (mut key) id)
+        (when (!= (at s.entries id dot) 0)
+          (let node (at s.tree name))
+          (set!
+            (at s.entries id root)
+            (spelling-key s node.start (- (at s.entries id dot) 1)))
+          (when (or (!= site 0) (== (at s.entries id root) (symbol s 1)))
+            (set! key
+              (spelling-key s
+                (+ node.start (at s.entries id dot))
+                (- node.size (at s.entries id dot))))
+            (when (== (at s.entries id root) 0) (set! key 0))
+            (when (== (at s.entries id root) (symbol s 1))
+              (set! (at s.entries id member) key))))
+        (when
+          (and
+            (!= (at s.entries id lookup) 0)
+            (or
+              (!= (at s.entries id referenced) 0)
+              (!= (at s.entries id definition) 0)))
           (let prior (at s.entries id referenced))
-          (return (reject s prior 0 Problem.UnknownContract)))
-        (when (and (== wanted Tok.Contract) (== (source-kind s (+ d 2)) Tok.Name))
-          (let prior (at s.entries id referenced))
-          (return (reject s prior d Problem.DirectSignatureExpected)))
-        (set! (at s.entries id imported) d)))
+          (return (reject s site prior Problem.NonTypeName)))
+        (when
+          (and (!= (at s.entries id lookup) 0) (== (at s.entries id root) (symbol s 1)))
+          (let k (source-kind s (at s.entries key other)))
+          (when (not (or (== k wanted) (and (== wanted Tok.Type) (type-declaration k))))
+            (return (reject s site 0 Problem.UnknownQualifiedName)))
+          (set! site 0))
+        (when (and (!= site 0) (== (at s.entries id definition) 0))
+          (let root (at s.entries id root))
+          (let d (catalog-target s key root site wanted))
+          (when (failed s) (return unit))
+          (when (== d 0)
+            (set! s.needs-catalog true)
+            (when (!= wanted Tok.Contract)
+              (return (reject s site 0 Problem.UnknownReusableName)))
+            (let prior (at s.entries id referenced))
+            (return (reject s prior 0 Problem.UnknownContract)))
+          (when (and (== wanted Tok.Contract) (== (source-kind s (+ d 2)) Tok.Name))
+            (let prior (at s.entries id referenced))
+            (return (reject s prior d Problem.DirectSignatureExpected)))
+          (set! (at s.entries id imported) d))))
 
     unit)
 
@@ -1329,15 +1386,17 @@
 
   (contract validate-slots (params (s (mut-ref Lowering))) (returns unit)
     (uses (write s))
-    (bounds (stack 568) (steps 17179869184)))
+    (bounds (stack 584) (steps 17179869184)))
 
   (fn validate-slots (s)
     (let n (len s.entries))
     (assert (<= n 65536))
     (for i 1 n
       (invariant (>= i 1) (<= i n))
-      (when (!= (at s.entries i node) 0)
-        (validate-slot s i)
+      (let name (at s.ids (+ (len s.tree) i)))
+      (when (!= name 0)
+        (let id (at s.ids name))
+        (validate-slot s id)
         (when (failed s) (return unit))))
 
     unit)
@@ -1362,7 +1421,7 @@
   (contract copy-range (params (s (mut-ref Lowering)) (first u64) (end u64))
     (returns unit)
     (uses (write s))
-    (bounds (stack 120) (steps 67108864)))
+    (bounds (stack 96) (steps 67108864)))
 
   (fn copy-range (s first end)
     (when (or (> first end) (> (+ s.used (- end first)) (len s.out)))
@@ -1370,16 +1429,15 @@
     (assert (<= end 1048576))
     (for j first end
       (invariant (>= j first) (<= j end))
-      (let node (at s.tree j))
-      (set! (at s.out s.used) node)
-      (set! (at s.out s.used end) (+ s.used (- (u64 node.end) j)))
+      (set! (at s.out s.used) (at s.tree j))
+      (set! (at s.out s.used end) (+ s.used (- (u64 (at s.tree j end)) j)))
       (set! s.used (+ s.used 1)))
 
     unit)
 
   (contract copy-form (params (s (mut-ref Lowering)) (i u64)) (returns unit)
     (uses (write s))
-    (bounds (stack 168) (steps 67108992)))
+    (bounds (stack 144) (steps 67108992)))
 
   (fn copy-form (s i)
     (when (!= i 0)
@@ -1389,7 +1447,7 @@
 
   (contract emit-spec (params (s (mut-ref Lowering)) (base u64) (d u64)) (returns unit)
     (uses (write s))
-    (bounds (stack 248) (steps 268443648)))
+    (bounds (stack 224) (steps 268443648)))
 
   (fn emit-spec (s base d)
     (let pre (clause s base Tok.Requires))
@@ -1415,7 +1473,7 @@
   (contract emit-clauses (params (s (mut-ref Lowering)) (base u64) (d u64))
     (returns unit)
     (uses (write s))
-    (bounds (stack 328) (steps 671088640)))
+    (bounds (stack 304) (steps 671088640)))
 
   (fn emit-clauses (s base d)
     (let (mut ct) (clause s d Tok.Ct))
@@ -1630,18 +1688,17 @@
       (when (== (source-kind s i) Tok.Needs)
         (let target (+ i 2))
         (let k (source-kind s target))
-        (when (!= k Tok.Params)
-          (let (mut base) target)
-          (when (== k Tok.Head)
-            (set! base (resolved-base s target))
-            (type-arguments s base target false)
-            (when (failed s) (return unit)))
-          (when
-            (or
-              (!= (clause s base Tok.Extern) 0)
-              (!= (clause s base Tok.Intrinsic) 0)
-              (!= (clause s base Tok.StackFuel) 0))
-            (return (reject s target i Problem.InvalidOperation))))))
+        (let (mut base) target)
+        (when (== k Tok.Head)
+          (set! base (resolved-base s target))
+          (type-arguments s base target false)
+          (when (failed s) (return unit)))
+        (when
+          (or
+            (!= (clause s base Tok.Extern) 0)
+            (!= (clause s base Tok.Intrinsic) 0)
+            (!= (clause s base Tok.StackFuel) 0))
+          (return (reject s target i Problem.InvalidOperation)))))
 
     unit)
 
@@ -1678,14 +1735,11 @@
 
   (contract emit-need (params (s (mut-ref Lowering)) (i u64)) (returns unit)
     (uses (write s))
-    (bounds (stack 368) (steps 16777216)))
+    (bounds (stack 360) (steps 16777216)))
 
   (fn emit-need (s i)
     (let target (+ i 2))
     (let k (source-kind s target))
-    (when (== k Tok.Params)
-      (let after (stop s i))
-      (return (signature-part s i after false)))
     (let slot s.used)
     (put-node s i Tok.Needs 0x01000000)
     (let width (at s.tree (+ i 1) size))
@@ -1702,7 +1756,7 @@
 
   (contract emit-formals (params (s (mut-ref Lowering)) (i u64)) (returns unit)
     (uses (write s))
-    (bounds (stack 456) (steps 4294967296)))
+    (bounds (stack 448) (steps 4294967296)))
 
   (fn emit-formals (s i)
     (when (== i 0) (return unit))
@@ -1726,7 +1780,7 @@
 
   (contract emit-effect (params (s (mut-ref Lowering)) (d u64)) (returns unit)
     (uses (write s))
-    (bounds (stack 392) (steps 2147483648)))
+    (bounds (stack 384) (steps 2147483648)))
 
   (fn emit-effect (s d)
     (let header s.used)
@@ -1738,17 +1792,12 @@
     (for j 0 128
       (invariant (<= j 128))
       (when (>= item end) (return (close-node s header)))
-      (if (== (source-kind s item) Tok.Contract)
-        (body
-          (let op-id s.used)
-          (put-node s item Tok.Op 0)
-          (let width (at s.tree (+ item 1) size))
-          (put-node s (+ item 1) Tok.Name width)
-          (interface s item false)
-          (close-node s op-id))
-        (body
-          (let after (stop s item))
-          (signature-part s item after false)))
+      (let op-id s.used)
+      (put-node s item Tok.Op 0)
+      (let width (at s.tree (+ item 1) size))
+      (put-node s (+ item 1) Tok.Name width)
+      (interface s item false)
+      (close-node s op-id)
       (when (failed s) (return unit))
       (set! item (stop s item)))
 
@@ -1789,7 +1838,7 @@
 
   (contract emit-function (params (s (mut-ref Lowering)) (f u64)) (returns unit)
     (uses (write s))
-    (bounds (stack 720) (steps 16055803948)))
+    (bounds (stack 696) (steps 16055803948)))
 
   (fn emit-function (s f)
     (let row (at s.entries (symbol s (+ f 1))))
@@ -1798,15 +1847,9 @@
     (let body-id (stop s group))
     (let header s.used)
     (when (== d 0)
-      (when (!= (source-kind s group) Tok.Generic) (return (copy-form s f)))
-      (let flat (at s.tree f flat))
-      (put-node s f Tok.Fn flat)
-      (let width (at s.tree (+ f 1) size))
-      (put-node s (+ f 1) Tok.Name width)
-      (emit-formals s group)
-      (let limit (stop s f))
-      (copy-range s body-id limit)
-      (return (close-node s header)))
+      (when (and (== (source-kind s group) Tok.Params) (== (at s.tree group size) 0))
+        (return (copy-form s f)))
+      (return (reject s (+ f 1) 0 Problem.MissingContract)))
     (let (mut base) d)
     (when (== (source-kind s (+ d 2)) Tok.Name) (set! base (resolved-base s (+ d 2))))
     (check-extern s base body-id)
@@ -1840,7 +1883,7 @@
   (contract emit-module (params (s (mut-ref Lowering)) (exports u64) (first u64))
     (returns unit)
     (uses (write s))
-    (bounds (stack 848) (steps 140737488355328)))
+    (bounds (stack 824) (steps 140737488355328)))
 
   (fn emit-module (s exports first)
     (copy-range s 0 exports)
@@ -1902,7 +1945,7 @@
       (error (mut-ref ContractError))
       (runtime bool)) (returns u64)
     (uses (read source tree) (write out workspace error))
-    (bounds (stack 1272) (steps 286000000000000))
+    (bounds (stack 1248) (steps 286000000000000))
     (requires
       (forall i 0
         (len tree)
@@ -1927,8 +1970,8 @@
     (let count (len tree))
     (let (mut capacity) (+ 8 (* count 2)))
     (when (> capacity 65536) (set! capacity 65536))
-    (let keys (* count 4))
-    (let bytes (* capacity 96))
+    (let keys (* (+ count capacity) 4))
+    (let bytes (* capacity 92))
     (when
       (or
         (< count 4)
@@ -1976,7 +2019,7 @@
       (workspace (mut-slice u8))
       (error (mut-ref ContractError))) (returns u64)
     (uses (read source tree) (write out workspace error))
-    (bounds (stack 1336) (steps 287000000000000))
+    (bounds (stack 1312) (steps 287000000000000))
     (requires
       (forall i 0
         (len tree)
@@ -2054,7 +2097,7 @@
       (paths (slice u8))
       (base u64)) (returns u64)
     (uses linux (read path source files paths) (write tree scratch memory))
-    (bounds (stack 1488) (steps 287000000000000)))
+    (bounds (stack 1464) (steps 287000000000000)))
 
   (fn bind-contracts (path source tree count scratch memory files paths base)
     (let input (window tree 0 count))
@@ -2087,7 +2130,7 @@
       (n u64)
       (space (mut-slice u8))) (returns u64)
     (uses linux (read path source) (write tree space))
-    (bounds (stack 10272) (steps 417000000000000))
+    (bounds (stack 10296) (steps 417000000000000))
     (requires (<= n (len tree)) (disjoint source tree space))
     (ensures
       (<= result (len tree))
@@ -2279,7 +2322,7 @@
       (validate bool)
       (table (ref Predictor))) (returns u64)
     (uses linux (read path table) (write c tokens))
-    (bounds (stack 10360) (steps 1650000000000000)))
+    (bounds (stack 10384) (steps 1650000000000000)))
 
   (fn source-declarations (c path bytes tokens validate table)
     (when (not c.syntax-only) (inline-tests c path bytes))
@@ -2665,7 +2708,7 @@
       (table (ref Predictor))
       (validate bool)) (returns u64)
     (uses (trust Session.linux-io) linux (read table path) (write c tokens))
-    (bounds (stack 19480) (steps 1970324836974592))
+    (bounds (stack 15736) (steps 1970324836974592))
     (ensures
       (implies
         (!= result 0)
@@ -2686,9 +2729,9 @@
         (set! end (read-source path c.source base))
         (when (>= end (len c.source)) (return 0))))
     (let bytes (- end base))
-    (let slice-src (window c.source base bytes))
-    (let (mut n) (lex slice-src tokens))
+    (let (mut n) (source-tokens c tokens bytes))
     (when (and c.syntax-only (nonzero-word c.std)) (set! n (header-tokens tokens n)))
+    (let slice-src (window c.source base bytes))
     (when (== n 0)
       (explain-lex path slice-src)
       (return 0))
@@ -2954,7 +2997,7 @@
       (tokens (mut-slice Token))
       (table (ref Predictor))) (returns bool)
     (uses (trust Session.linux-io) linux (read table path) (write c tokens))
-    (bounds (stack 19576) (steps 2814749767106560))
+    (bounds (stack 15832) (steps 2814749767106560))
     (ensures
       (implies result
         (and

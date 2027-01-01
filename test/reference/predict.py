@@ -86,24 +86,9 @@ def predict(rules, terms):
     return table
 
 
-def classify(tokens):
-    """Disambiguate declaration headers; synthetic terminals cannot be spelled."""
-    words = list(tokens)
-    functions, contracts = [], set()
-    depth = 0
-    for i, text in enumerate(words):
-        if depth == 1 and i + 1 < len(words):
-            if text == '(contract':
-                contracts.add(words[i + 1])
-            elif text == '(fn':
-                functions.append(i)
-        if text in ('(legacy-fn', '(input-node'):
-            words[i] = '(f'
-        depth += text.startswith('(') - (text == ')')
-    for i in functions:
-        if words[i + 1] not in contracts:
-            words[i] = '(legacy-fn'
-    return words
+def source_tokens(tokens):
+    """The synthetic parameter-list token has no source spelling."""
+    return ('(f' if text == '(input-node' else text for text in tokens)
 
 
 class Grammar:
@@ -119,7 +104,7 @@ class Grammar:
         extra = [f'"({name}"' for name in heads.split()]
         if '"("' in terms:
             extra.append('"("')
-        extra += ['"(input-node"', '"(legacy-fn"']
+        extra += ['"(input-node"']
         # The lexer retains these kinds for lowered nodes. Their source
         # spellings are reserved, with no parser action in any state.
         internal = {f'"({name}"' for name in ('var', 'put', 'field', 'call', 'meta')}
@@ -138,7 +123,7 @@ class Grammar:
 
     def first_error(self, tokens):
         """Index of the first invalid token, len(tokens) at early EOF, or None."""
-        return self.classified_error(classify(tokens))
+        return self.classified_error(list(source_tokens(tokens)))
 
     def classified_error(self, tokens):
         pending = ('module',)
@@ -221,7 +206,7 @@ def check_tables(grammar):
             assert name not in constants, name
             constants[name] = value[1:-1] if value.startswith('"') else value
     # Keyword rows 65 and up skip close, literals and general identifiers.
-    heads = [x[2:-1] for x in grammar.terms[:65] + grammar.terms[72:-3]]
+    heads = [x[2:-1] for x in grammar.terms[:65] + grammar.terms[72:-2]]
     assert heads[:65] == sorted(heads[:65]) and heads[65] == "inv" and all(len(h) < 15 for h in heads)
     assert constants['Heads'] == ''.join(h.ljust(15) for h in heads)
     # Store printable row numbers relative to the first head with this initial.
@@ -292,7 +277,7 @@ def check_tables(grammar):
         taken.update(start + j for j in cells[state])
     assert constants['Placement'] == ''.join(f'{start:04x}' for start in offsets)
     assert all(cells[1:])  # Every decoded row has at least one edge.
-    assert max(offsets) + len(unique) <= 3949
+    assert max(offsets) + len(unique) <= 3020
     return b''.join(action.to_bytes(2,'little') for row in rows for action in row)
 
 def witness_words(grammar):
@@ -391,7 +376,7 @@ def span_machine(grammar):
 
     def scan(stream):
         state, stack = 1, []
-        for i, word in enumerate(classify(stream)):
+        for i, word in enumerate(source_tokens(stream)):
             term = grammar.literal.get(word)
             if term is None:
                 term, = (kind for kind, pattern in grammar.lexical.items()
@@ -527,20 +512,6 @@ def check_resume_stacks(grammar, valid):
     print(f'resume_stacks={len(contexts)} enabled={enabled} disabled={disabled}')
 
 
-def spell_witness(stream):
-    """Make the classifier reproduce the intended top-level machine action."""
-    out = []
-    depth = 0
-    for i, word in enumerate(stream):
-        if depth == 1 and word == '(fn':
-            out.extend('(contract paired (params ) (returns u64 ) )'.split())
-        if depth == 2 and word == 'x' and stream[i - 1] in ('(fn', '(legacy-fn'):
-            word = 'paired' if stream[i - 1] == '(fn' else 'legacy'
-        out.append('(fn' if word == '(legacy-fn' else word)
-        depth += word.startswith('(') - (word == ')')
-    return tuple(out)
-
-
 def check_predictions(grammar):
     # Compare packed machine witnesses to a direct walk over productions.
     valid, invalid = set(), set()
@@ -555,7 +526,7 @@ def check_predictions(grammar):
     check_resume_stacks(grammar, valid)
     print(f'prediction_cells={len(grammar.states) * len(grammar.terms)} '
           f'unique_witnesses={len(valid)} rejection_samples={len(invalid)}')
-    return {spell_witness(s) for s in valid}, {spell_witness(s) for s in invalid}
+    return valid, invalid
 
 
 if __name__ == '__main__':

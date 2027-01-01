@@ -13,7 +13,8 @@ from window_cases import WINDOW_SOURCE, check_windows
 BOOT = ROOT / 'bootstrap' / 'compiler' / 'boot.lisp'
 PROGRAMS = ROOT / 'test' / 'boot'
 FRONTEND = [ROOT / p for p in ('compiler/driver/arena.blade', 'compiler/syntax/lex.blade', 'compiler/syntax/parse.blade', 'compiler/syntax/fmt.blade')]
-GHOST = {'spec', 'proof', 'meta', 'ct', 'inv', 'invariant', 'decreases', 'assert', 'by'}
+GHOST = {'requires', 'ensures', 'ghost-enum', 'spec-fn', 'ghost-fn', 'proof',
+         'meta', 'ct', 'inv', 'invariant', 'decreases', 'assert', 'by'}
 
 
 def run(*argv, data=b'', status=0):
@@ -574,6 +575,24 @@ def wide_literals(vm, directory):
         assert p.stdout == b'' and not image.exists()
 
 
+def rejected_forms(vm, directory):
+    source, image = directory / 'body.blade', directory / 'body'
+
+    def reject(reason, declarations='', body=''):
+        source.write_text(f"""(module Body (export main) (import)
+            {declarations}
+            (contract main (params) (returns u64) (uses))
+            (fn main () {body} (return 0)))""")
+        checked(vm, BOOT, source, '-o', image, status=1, error=reason + b'\n')
+        assert not image.exists()
+
+    for header in ('(axiom)', '(axiom proof)', '(const n u64 0) (axiom late true)'):
+        reject(b'expected ABI axiom', declarations=header)
+    for body in ('(spec (ensures true))', '(proof (show true))',
+                 '(let (mut n) (type u64 0)) (let _ (ref-window (ref n)))'):
+        reject(b'unknown declaration', body=body)
+
+
 def main(directory):
     vm = build(directory)
     read_exe(vm)
@@ -604,6 +623,7 @@ def main(directory):
     descriptor_splits(vm, directory)
     primitive_names(vm, directory)
     wide_literals(vm, directory)
+    rejected_forms(vm, directory)
     frame_tests(vm, directory)
     frame_arithmetic(vm, directory)
     scalar_slots(vm, directory)

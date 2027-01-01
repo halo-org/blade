@@ -3,7 +3,7 @@ from array import array
 from hashlib import sha256
 from itertools import permutations, product
 from math import isqrt
-from operator import add, eq, le, lt, mul, ne, or_, sub, and_, not_, rshift, xor
+from operator import add, eq, le, lt, mul, ne, or_, sub, and_, not_, lshift, rshift, xor
 from random import Random
 import struct
 
@@ -12,10 +12,19 @@ from native_cli import Blade, ROOT, checked, forms, header, workspace
 FILES = sorted((ROOT / 'grammar/examples').glob('*.blade'))
 CHECKED = ROOT / 'grammar/examples/checked'
 functions = {}
+contracts = {}
+constants = {}
 for path in FILES:
     module, = forms(path.read_bytes())
     for decl in module[4:]:
-        if decl[0] == 'fn':
+        if decl[0] == 'const':
+            assert decl[1] == 'K' and decl[3][0] == 'u32s'
+            constants[decl[1]] = tuple(int(x, 0) for x in decl[3][1:])
+        elif decl[0] == 'contract':
+            assert decl[1] not in contracts, decl[1]
+            contracts[decl[1]] = {clause[0]: clause[1:] for clause in decl[2:]}
+        elif decl[0] == 'fn':
+            assert decl[2] == tuple(x[0] for x in contracts[decl[1]]['params'])
             assert decl[1] not in functions, decl[1]
             functions[decl[1]] = decl
 
@@ -33,6 +42,7 @@ def cube_fraction(p):
 
 primes = [i for i in range(2, 312) if all(i % j for j in range(2, isqrt(i) + 1))]
 K = tuple(map(cube_fraction, primes[:64]))
+assert constants == {"K": K}
 IV = [isqrt(p << 64) & 0xffffffff for p in primes[:8]]
 
 
@@ -78,7 +88,9 @@ ops = {
     'put32le': store(4), 'put64le': store(8), 'bit64': bit, '|': or_,
     '&': and_, 'not64': lambda a: a ^ ((1 << 64) - 1),
     'ctz64': lambda a: (a & -a).bit_length() - 1 if a else 64,
-    'zeros32': lambda n: [0]*n, 'be32': lambda b, i: struct.unpack_from('>I', b, i)[0],
+    'u8': lambda x: x & 255, 'u32': lambda x: x & 0xffffffff,
+    'u64': lambda x: x & 0xffffffffffffffff, '<<': lshift,
+    'be32': lambda b, i: struct.unpack_from('>I', b, i)[0],
     '>>': rshift,
     'add32': add32, '^': xor, 'not32': lambda a: a ^ 0xffffffff,
     'ror32': lambda x, k: ((x >> k) | (x << (32-k))) & 0xffffffff,
@@ -94,9 +106,9 @@ class Return(Exception):
 
 def execute(fn, *args, trace=None):
     form = functions[fn]
-    env = dict(zip((x[0] for x in form[2]), args, strict=True))
+    env = dict(zip(form[2], args, strict=True))
     assert len(env) == len(args), fn
-    env.update({'true': True, 'false': False, 'unit': None, 'std.K': K})
+    env.update({'true': True, 'false': False, 'unit': None, **constants})
 
     sorting = fn == 'quicksort'
     old = {'a': list(env['a'])} if sorting else {}
@@ -120,7 +132,18 @@ def execute(fn, *args, trace=None):
         if op in functions:
             if sorting and op == fn:
                 assert len(vals[0]) < len(env['a'])
-            return execute(op, *vals)
+            # These primitives are now implemented in the examples themselves.
+            # Keep the independent checks as well as running the actual bodies.
+            if op == 'swap' or op.startswith('put'):
+                expected = list(vals[0]) if op == 'swap' else bytearray(vals[0])
+                ops[op](expected, *vals[1:])
+                result = execute(op, *vals)
+                assert list(vals[0]) == list(expected)
+                return result
+            result = execute(op, *vals)
+            if op in ('ctz64', 'bit64'):
+                assert result == ops[op](*vals)
+            return result
         return ops[op](*vals)
 
     def block(body):
@@ -128,9 +151,14 @@ def execute(fn, *args, trace=None):
             if op == 'return':
                 raise Return(expr(a[0]))
             if op == 'let' and isinstance(a[0], tuple):
-                (mut, name), (typed, _, init) = a
+                (mut, name), (typed, ty, *init) = a
                 assert mut == 'mut' and typed == 'type'
-                env[name] = expr(init)
+                if init:
+                    value, = init
+                    env[name] = expr(value)
+                else:
+                    assert ty == ('array', 'u32', '64')
+                    env[name] = [0] * 64
             elif op == 'set!' and isinstance(a[0], tuple):
                 (at, base, offset), value = a
                 assert at == 'at'
@@ -164,19 +192,17 @@ def execute(fn, *args, trace=None):
                 assert result is None, f'unused result of {op}'
 
     if sorting:
-        spec = next(slot for slot in form[4:] if slot[0] == 'spec')
-        assert all(expr(e) for e in spec[1][1:]), 'precondition'
+        contract = contracts[fn]
+        assert all(expr(e) for e in contract['requires']), 'precondition'
     try:
-        body = form[4:]
-        while body[0][0] in ('uses', 'bounds', 'ct', 'spec', 'proof', 'intrinsic'):
-            body = body[1:]
+        body = form[3:]
         tail = body[-1]
         if isinstance(tail, str) or tail[0] != 'return':
             body = (*body[:-1], ('return', tail))
         block(body)
     except Return as value:
         if sorting:
-            assert all(expr(e) for e in spec[2][1:]), 'postcondition'
+            assert all(expr(e) for e in contract['ensures']), 'postcondition'
         return value.args[0]
     raise AssertionError(fn + ' did not return')
 
@@ -401,11 +427,13 @@ def vectors(name):
     # private copies, so the actual example declarations perform the work.
     if name == 'pixels':
         for byte in range(256):
-            yield f'(assert (== (popcount 8 {byte}) {byte.bit_count()}))'
+            yield f'(let n{byte} (popcount 8 {byte}))'
+            yield f'(assert (== n{byte} {byte.bit_count()}))'
         for level, visible in product(range(16), range(2)):
             selected = level if visible else 15 - level
             pair = f'(Swatch (Layers {level} {15 - level}) {visible})'
-            yield f'(assert (== (duplicate (render {pair})) {17 * selected}))'
+            yield f'(let v{level}_{visible} (duplicate (render {pair})))'
+            yield f'(assert (== v{level}_{visible} {17 * selected}))'
     elif name == 'samples':
         edges = (0, 1, 8, 9, 10, 11, 2**32, 2**63, 2**64 - 1)
         for i, (a, b) in enumerate(product(edges, repeat=2)):
@@ -448,11 +476,11 @@ def check_examples(cli):
     for name in ('pixels', 'samples', 'words', 'table', 'stream'):
         suffix = 'fixture' if name in ('table', 'stream') else 'blade'
         path = CHECKED / f'{name}.{suffix}'
-        prefix, original = path.read_text().split('(fn main ()')
+        prefix, original = path.read_text().split('(contract main ')
         assert original.strip().endswith('))')
         steps = list(vectors(name))
         # A batch holds the entire words test or 16 complete stream probes.
-        size = 96 if name == 'samples' else 48
+        size = 96 if name in ('pixels', 'samples') else 48
         for start in range(0, len(steps), size):
             body = ' '.join(steps[start:start + size])
             probe = (prefix + '(contract main (params) (returns u64) (uses) '

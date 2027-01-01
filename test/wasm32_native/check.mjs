@@ -116,15 +116,22 @@ function example(name, source, maxBytes = Infinity) {
     assert(bytes.length <= maxBytes, name + ' grew');
     return load(bytes);
 }
-const prefix = '(uses) (bounds (stack 4096) (heap 0) (steps 1000000))';
-const fixture = body => '(module Test (export run) (import) (fn run ((p u32)) u32 ' + prefix + ' ' + body + '))';
+const bounds = '(bounds (stack 4096) (heap 0) (steps 1000000))';
+const fixture = body => '(module Test (export run) (import) ' +
+    '(contract run (params (p u32)) (returns u32) (uses) ' + bounds + ') ' +
+    '(fn run (p) ' + body + '))';
+// Keep the local limit independent of duplicate-name rejection.
+const locals = n => Array.from({length: n}, (_, i) => '(let x' + i + ' 0)').join(' ');
 const wide = '(let (mut x) (type u32 p))' + '(set! x (+ x 1))'.repeat(2500) + '(return x)';
 assert.equal(example('wide', fixture(wide)).run(-1), 2499);
 const control = example('control', '(module Test (export run reset) (import) ' +
-    '(fn run ((n u32)) u32 ' + prefix +
-    ' (if (or (== n 0) (== (/ 7 n) 1)) (body (return (later 0x80000000))) (body (return (later 0xffffffff)))))' +
-    '(fn later ((x u32)) u32 ' + prefix + ' (return (^ x 64)))' +
-    '(fn reset ((dst (mut-slice u8))) unit ' + prefix + ' (set! (at dst 1) 512) (return unit)))');
+    '(contract run (params (n u32)) (returns u32) (uses) ' + bounds + ') ' +
+    '(fn run (n) (if (or (== n 0) (== (/ 7 n) 1)) ' +
+    '(body (return (later 0x80000000))) (body (return (later 0xffffffff)))))' +
+    '(contract later (params (x u32)) (returns u32) (uses) ' + bounds + ') ' +
+    '(fn later (x) (return (^ x 64)))' +
+    '(contract reset (params (dst (mut-slice u8))) (returns unit) (uses (write dst)) ' + bounds + ') ' +
+    '(fn reset (dst) (set! (at dst 1) 512) (return unit)))');
 assert.equal(control.run(0), 0x80000000 ^ 64);
 assert.equal(control.run(5), 0x80000000 ^ 64);
 assert.equal(control.run(2), -1 ^ 64);
@@ -138,12 +145,13 @@ assert.equal(captured.run(0), 0);
 assert.equal(captured.run(20), 20);
 const rejected = join(dir, 'rejected.wasm');
 writeFileSync(rejected, 'unchanged');
-function reject(source, status = 4, args = [...target(sample), '-o', rejected]) {
+function reject(source, status = 4, args = [...target(sample), '-o', rejected], reason) {
     writeFileSync(sample, source);
     const p = spawnSync(compiler, args, {encoding: 'utf8'});
     assert.ifError(p.error);
     assert.equal(p.status, status, p.stderr);
-    assert(p.stderr.includes('error[E' + String(status).padStart(3, '0') + ']:'), p.stderr);
+    const expected = reason ?? 'error[E' + String(status).padStart(3, '0') + ']:';
+    assert(p.stderr.includes(expected), p.stderr);
     assert.equal(readFileSync(rejected, 'utf8'), 'unchanged');
     assert.equal(readFileSync(sample, 'utf8'), source);
     ++rejections;
@@ -154,11 +162,11 @@ reject(fixture('(return p)'), 1, ['build', '--target=unknown', sample, '-o', rej
 for (const source of [fixture('(return unknown)'), fixture('(return (run))'),
         fixture('(return 4294967296)'), fixture('(return (at p 0))'), fixture('(let a 1)'),
         fixture('(return p)').replace('(p u32)', '(p u64)'),
-        fixture('(return p)').replace('(p u32)', '(p u32) (p u32)'),
+        fixture('(return p)').replace('(p u32)', '(p u32) (p u32)').replace('(fn run (p)', '(fn run (p p)'),
         fixture('(return p)').replace('(export run)', '(export run run)'),
         fixture('(set! (at p 0) 0) (return 0)').replace('(p u32)', '(p (slice u8))'),
         fixture('(when true (let x 7)) (return x)'),
-        fixture('(let x 0)'.repeat(127) + '(return 1)')]) reject(source);
+        fixture(locals(127) + '(return 1)')]) reject(source);
 assert.deepEqual([traps, rejections], [1, 14]);
 console.log('stage0_dev_release_equal=true wide_leb=true negative_cases=14');
 
@@ -236,7 +244,7 @@ assert.equal(example('guard-carried', fixture('(let (mut n) (type u32 0)) (while
 // value carried by a loop. A new outer local must not inherit a dead slot.
 assert.equal(example('split', fixture('(let (mut acc) (type u32 p)) (for i 0 3 (let tmp (+ i acc)) ' +
     '(set! acc tmp)) (let old acc) (set! acc 0) (return (+ old acc))')).run(15), 18);
-assert.equal(example('full', fixture('(let x 0)'.repeat(126) + '(set! p 0) (return p)')).run(7), 0);
+assert.equal(example('full', fixture(locals(126) + '(set! p 0) (return p)')).run(7), 0);
 
 // Compare shifted indices with ordinary wrapping i32 arithmetic, including
 // ranges where scaling would wrap the limit or skip a mixed use.
@@ -283,8 +291,8 @@ for (const [op, test] of [
     ['signed-gt', (x, y) => (x | 0) > (y | 0)],
 ]) {
     const {run} = example('tail-guard', '(module Test (export run) (import) (linear-memory) ' +
-        '(fn run ((x u32) (y u32) (take u32)) u32 ' + prefix +
-        ' (let (mut value) (type u32 3)) (if (== take 1)' +
+        '(contract run (params (x u32) (y u32) (take u32)) (returns u32) (uses) ' + bounds + ') ' +
+        '(fn run (x y take) (let (mut value) (type u32 3)) (if (== take 1)' +
         ' (body (when (' + op + ' x y) (set! value 7)))' +
         ' (body (set! value 11))) (return value)))');
     for (const x of limits) for (const y of limits) {
@@ -392,22 +400,31 @@ for (const base of [3, data.byteLength - 12]) {
 }
 for (const addr of [data.byteLength - 11, -1])
     trap(() => records.update(addr, 256, 64, 1), recordBytes);
-const record = (layout, body) => fixture(body).replace('(p u32)', '(p (ref T))')
+const record = (layout, body) => fixture(body)
+    .replace('(p u32)', '(p (mut-ref T))')
+    .replace('(uses)', '(uses (write p))')
     .replace('(import)', '(import) (struct T ' + layout + ')');
 const scalar = '(layout 4 4) (x u32 0)';
 assert.equal(example('field', record(scalar, '(set! p.x 123) (return p.x)')).run(9), 123);
-for (const layout of ['(layout 4 4) (x u32 4)', '(layout 8 4) (x u32 2)',
-                      '(layout 8 4) (x u32 0) (x u32 4)', '(layout 8 4) (x u32 0) (y u8 1)',
-                      '(layout 8 4) (x u64 0)', '(layout 8 1) (x u32 0)',
-                      '(layout 4 4) (inv true) (x u32 0)'])
-    reject(record(layout, '(return 1)'));
-for (const body of ['(return p.y)', '(return p.x.y)', '(return p)', '(return (at p 0))',
-                    '(set! p.y 8) (return 0)', '(return (run p.x))'])
-    reject(record(scalar, body));
-reject(record(scalar, '(return p.x)').replace('(ref T)', '(ref U)'));
+for (const [layout, status, reason] of [
+    ['(layout 4 4) (x u32 4)', 6, 'Unproved VC: x'],
+    ['(layout 8 4) (x u32 2)', 42],
+    ['(layout 8 4) (x u32 0) (x u32 4)', 42],
+    ['(layout 8 4) (x u32 0) (y u8 1)', 42],
+    ['(layout 8 4) (x u64 0)', 42],
+    ['(layout 8 1) (x u32 0)', 42],
+    ['(layout 4 4) (inv true) (x u32 0)', 6, 'Unproved VC: struct invariant true'],
+]) reject(record(layout, '(return 1)'), status, undefined, reason);
+for (const [body, status, reason] of [
+    ['(return p.y)', 24], ['(return p.x.y)', 24], ['(return p)', 21],
+    ['(return (at p 0))', 20], ['(set! p.y 8) (return 0)', 24],
+    ['(return (run p.x))', 54, 'recursive call cycle: run'],
+]) reject(record(scalar, body), status, undefined, reason);
+reject(record(scalar, '(return p.x)').replace('(mut-ref T)', '(mut-ref U)'), 12);
 reject(record(scalar, '(return p.x)').replace('(import)', '(import) (struct T ' + scalar + ')'));
 reject(record(scalar, '(return (other p))').replace('(import)', '(import) (struct U ' + scalar +
-    ') (fn other ((q (ref U))) u32 ' + prefix + ' (return q.x))'));
+    ') (contract other (params (q (ref U))) (returns u32) (uses (read q)) ' +
+    '(bounds (stack 128) (steps 256))) (fn other (q) (return q.x))'), 21);
 assert.deepEqual([traps, rejections], [19, 47]);
 console.log('struct_calls=128 struct_traps=4 struct_rejections=16');
 
@@ -420,8 +437,10 @@ for (const [from, to, code] of [
     ['Join 0', 'Join 0 u32', 36], ['Flag u8', 'Flag u64', 4],
     ['(import)', '(import) (enum Box u32 (Some 1 u64))', 4],
 ]) {
-    const changed = enums.replace(from, to);
-    assert.notEqual(changed, enums);
+    const mutated = enums.replace(from, to);
+    assert.notEqual(mutated, enums);
+    // Adding the payload makes Op an aggregate with an explicit read effect.
+    const changed = from === 'Join 0' ? mutated.replace('(uses)', '(uses (read op))') : mutated;
     for (const backend of ['wasm32', 'arm64']) {
         reject(changed, code, ['build', '--target=' + backend, sample, '-o', rejected]);
     }
@@ -431,10 +450,10 @@ console.log('enum_rejections=20');
 
 const nested = example('nested-enums', '(module Counter (export run) (import) ' +
     '(enum Op u32 (First 4) (Next 8) (Last 16)) (struct State (op Op) (count u32)) ' +
-    '(fn take ((s (ref State))) Op (uses (write s)) (bounds (stack 512) (steps 4096)) ' +
-    '(set! s.count (+ s.count 1)) s.op) ' +
-    '(fn run ((s (ref State)) (other Op) (n u32)) u32 (uses (write s)) ' +
-    '(bounds (stack 1024) (steps 65536)) (let v (match (take s) ' +
+    '(contract take (params (s (mut-ref State))) (returns Op) (uses (write s)) (bounds (stack 512) (steps 4096))) ' +
+    '(fn take (s) (set! s.count (+ s.count 1)) s.op) ' +
+    '(contract run (params (s (mut-ref State)) (other Op) (n u32)) (returns u32) (uses (write s)) ' +
+    '(bounds (stack 1024) (steps 65536))) (fn run (s other n) (let v (match (take s) ' +
     '(case First (match other (case Next n) (case _ Op.Last))) ' +
     '(case (or Next Last) (+ 1 n)))) (+ v s.count)))');
 const state = new Uint32Array(nested.memory.buffer, 128, 2);
@@ -535,12 +554,13 @@ console.log('deferred_read_cases=11');
 // has a mutable first argument and conditional zero-initialized locals;
 // the caller still needs the original argument after the call.
 const joined = example('joined', '(module Test (export run shared) (import) (linear-memory) ' +
-    '(fn bump ((x u32) (y u32)) u32 ' + prefix +
-    ' (let (mut z) (type u32 0)) (when (& y 1) (set! z 9))' +
+    '(contract bump (params (x u32) (y u32)) (returns u32) (uses) ' + bounds + ') ' +
+    '(fn bump (x y) (let (mut z) (type u32 0)) (when (& y 1) (set! z 9))' +
     ' (set! x (+ x z)) (when (& y 2) (return (shared x))) (return x))' +
-    '(fn shared ((x u32)) u32 ' + prefix + ' (return (^ x 63)))' +
-    '(fn run ((x u32) (n u32) (base u32)) u32 ' + prefix +
-    ' (let (mut value) (type u32 0))' +
+    '(contract shared (params (x u32)) (returns u32) (uses) ' + bounds + ') ' +
+    '(fn shared (x) (return (^ x 63)))' +
+    '(contract run (params (x u32) (n u32) (base u32)) (returns u32) (uses) ' + bounds + ') ' +
+    '(fn run (x n base) (let (mut value) (type u32 0))' +
     ' (while (!= n 0) (set! value (+ value (bump x n))) (set! n (- n 1)))' +
     ' (return (+ base (+ value (shared x))))))', 154);
 for (const x of [0, 17, 0x7fffffff, 0xffffffff]) {
@@ -555,11 +575,14 @@ for (const x of [0, 17, 0x7fffffff, 0xffffffff]) {
 // Nested calls retain argument order, including side effects and a trap in
 // the second argument. The final store must wait for both values.
 const calls = example('calls', '(module Test (export run) (import) (linear-memory) ' +
-    '(fn first ((p u32)) u32 ' + prefix + ' (store8 0 0 17) (return p))' +
-    '(fn second ((p u32)) u32 ' + prefix + ' (store8 0 1 23) (return (load32 p 0)))' +
-    '(fn add ((x u32) (y u32)) u32 ' + prefix + ' (return (+ x y)))' +
-    '(fn run ((p u32)) u32 ' + prefix +
-    ' (let value (add (first p) (second p))) (store32 0 4 value) (return 0)))', 86);
+    '(contract first (params (p u32)) (returns u32) (uses) ' + bounds + ') ' +
+    '(fn first (p) (store8 0 0 17) (return p))' +
+    '(contract second (params (p u32)) (returns u32) (uses) ' + bounds + ') ' +
+    '(fn second (p) (store8 0 1 23) (return (load32 p 0)))' +
+    '(contract add (params (x u32) (y u32)) (returns u32) (uses) ' + bounds + ') ' +
+    '(fn add (x y) (return (+ x y)))' +
+    '(contract run (params (p u32)) (returns u32) (uses) ' + bounds + ') ' +
+    '(fn run (p) (let value (add (first p) (second p))) (store32 0 4 value) (return 0)))', 86);
 const contents = new Uint8Array(calls.memory.buffer);
 for (const p of [0, 131068, 131069, 0xffffffff]) {
     contents.fill(0);
@@ -580,8 +603,8 @@ for (const middle of ['', '(set! z 9)', '(store32 0 8 z)', '(set! x (+ x 1))',
         '(when (== y 0) (return z))']) {
     const {run, memory} = example('copy-barrier',
         '(module Test (export run) (import) (linear-memory)' +
-        ' (fn run ((x u32) (y u32) (z u32)) u32 ' + prefix +
-        ' (store32 0 0 x) ' + middle + ' (set! z x) (store32 0 4 y) (return z)))');
+        ' (contract run (params (x u32) (y u32) (z u32)) (returns u32) (uses) ' + bounds + ') ' +
+        '(fn run (x y z) (store32 0 0 x) ' + middle + ' (set! z x) (store32 0 4 y) (return z)))');
     const data = new Uint32Array(memory.buffer);
     for (const x of limits) {
         for (const y of [0, 1]) {
@@ -687,9 +710,11 @@ console.log('forwarded_comparisons=75 second_load_faults=3');
 const bindings = n => Array.from({length: n}, (_, i) => '(let v' + i + ' 1)').join(' ');
 for (const [count, limit] of [[30, 256], [31, 259], [32, 264], [60, 348]]) {
     const source = '(module Wide (export run) (import) (linear-memory) ' +
-        '(fn inner ((p u32)) u32 ' + prefix + ' ' + bindings(31) +
+        '(contract inner (params (p u32)) (returns u32) (uses) ' + bounds + ') ' +
+        '(fn inner (p) ' + bindings(31) +
         ' (let x (load32 p 0)) (store32 p 0 13) (return (+ (+ x p) x))) ' +
-        '(fn run ((p u32)) u32 ' + prefix + ' ' + bindings(count) + ' (return (inner p))))';
+        '(contract run (params (p u32)) (returns u32) (uses) ' + bounds + ') ' +
+        '(fn run (p) ' + bindings(count) + ' (return (inner p))))';
     const {run, memory} = example('live-' + count, source, limit);
     const data = Buffer.from(memory.buffer);
     for (const x of [0, 1, 13, 0x7fffffff, 0x80000000, 0xffffffff]) {
@@ -709,8 +734,10 @@ for (const [name, expr, value] of [
     ['remainder', '(% x y)', (old, n) => n ? 13 % n : undefined],
 ]) {
     const source = '(module Inline (export run) (import) (linear-memory) ' +
-        '(fn mix ((x u32) (y u32)) u32 ' + prefix + ' (return ' + expr + ')) ' +
-        '(fn run ((p u32) (n u32)) u32 ' + prefix + ' (let key (mix p n)) ' +
+        '(contract mix (params (x u32) (y u32)) (returns u32) (uses) ' + bounds + ') ' +
+        '(fn mix (x y) (return ' + expr + ')) ' +
+        '(contract run (params (p u32) (n u32)) (returns u32) (uses) ' + bounds + ') ' +
+        '(fn run (p n) (let key (mix p n)) ' +
         '(store32 p 0 n) (return (- (load32 p 0) key))))';
     const {run, memory} = example('late-' + name, source);
     const data = Buffer.from(memory.buffer);

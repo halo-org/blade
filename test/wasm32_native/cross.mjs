@@ -182,7 +182,8 @@ for (const [kind, before, after] of [
     ['read', '(at values 1)', '(at values y)'],
     ['write', '(at values i)', '(at values y)'],
 ]) {
-    const guarded = source.replace('(spec', '(spec (requires (< y 4))').replace(before, after);
+    const guarded = source.replace('(ensures', '(requires (< y 4)) (ensures').replace(before, after);
+    assert(guarded.includes('(requires (< y 4))') && guarded.includes(after));
     writeFileSync(file, guarded);
     const {host, run} = portable(file, 'bad-' + kind);
     for (const y of [4, 0x80000000, 0xffffffff]) {
@@ -200,6 +201,7 @@ function rejectPortable(changed, status, armStatus = status) {
         const p = spawnSync(compiler, ['build', '--target=' + target, file, '-o', bad]);
         assert.ifError(p.error);
         assert.equal(p.status, target === 'arm64' ? armStatus : status, p.stderr.toString());
+        if (p.status === 24) assert.match(p.stderr.toString(), /returned slice may outlive its backing storage/);
         assert(!existsSync(bad));
         ++checked;
     }
@@ -210,8 +212,8 @@ let rejections = 0;
 for (const [before, after, status] of [
     ['(at values 1)', '(at values 4)', 6],
     ['(array u32 4)', '(array u32 126)', 4],
-    ['(fn mix', '(struct Nested (lane Lane)) (fn mix', 4],
-    ['(fn mix ((lane Lane)', '(struct Other (tag u8) (word u32)) (fn mix ((lane Other)', 21],
+    ['(contract mix', '(struct Nested (lane Lane)) (contract mix', 4],
+    ['(contract mix (params (lane Lane)', '(struct Other (tag u8) (word u32)) (contract mix (params (lane Other)', 21],
 ]) {
     const changed = source.replaceAll(before, after);
     assert.notEqual(changed, source);
@@ -219,20 +221,41 @@ for (const [before, after, status] of [
 }
 console.log(JSON.stringify({aggregate_rejections: rejections, aggregate_bounds_traps: 6}));
 
-// Raw Packet storage is private. Put the x86 stdin adapter inside the same
-// module, leaving the tested functions and declarations byte-for-byte intact.
+// Build Packet through its constructors in the native adapter; only integer
+// arrays support byte views. ARM and WebAssembly still receive the raw tag.
 const taggedFile = fixture('payloads.blade');
 const tagged = readFileSync(taggedFile, 'utf8');
 const nativeSource = join(dir, 'payloads-main.blade');
 const nativeTagged = join(dir, 'payloads-native');
 writeFileSync(nativeSource, tagged.trimEnd().slice(0, -1).replace('(export run)', '(export main)') +
-    ' (fn main () u64 (uses linux) (bounds (stack 4096) (steps 262144)) ' +
-    '(spec (ensures (<= result 2))) ' +
-    '(let (mut args) (type (array Packet 1))) ' +
-    '(when (!= (read 0 (view-as u8 args)) 12) (return 1)) ' +
-    '(let (mut result) (type (array u32 1))) ' +
-    '(set! (at result 0) (run (at args 0))) ' +
-    '(when (!= (write 1 (view-as u8 result)) 4) (return 2)) 0))');
+`
+  (contract main (params) (returns u64)
+    (uses linux)
+    (bounds (stack 4096) (steps 262144))
+    (ensures (<= result 2)))
+  (fn main ()
+    (let (mut args) (type (array u32 3)))
+    (when (!= (read 0 (view-as u8 args)) 12) (return 1))
+    (let tag (at args 0))
+    (let y (at args 1))
+    (let z (at args 2))
+    (let (mut pair) (type (array u32 2)))
+    (set! (at pair 0) y)
+    (set! (at pair 1) z)
+    (let (mut p) (type Packet (Empty)))
+    (cond
+      (on (== tag 1) (body (set! p (Word y))))
+      (on (== tag 4) (body (set! p (Both (Pair y z)))))
+      (on (== tag 7) (body (set! p (Bytes pair))))
+      (on (== tag 8) (body (set! p (Index y))))
+      (on (== tag 9) (body (set! p (Bad))))
+      (on (== tag 10) (body (set! p (Small (Header (u8 y) z)))))
+      (on (== tag 12) (body (set! p (Tiny (u8 y)))))
+      (on (== tag 0x40000000) (body (set! p (Other))))
+      (body (assert (== tag 0))))
+    (let (mut result) (type (array u32 1)))
+    (set! (at result 0) (run p))
+    (when (!= (write 1 (view-as u8 result)) 4) (return 2)) 0))`);
 execFileSync(compiler, ['audit', nativeSource]);
 emit(compiler, ['build', '--nonfunc', nativeSource], nativeTagged);
 execFileSync(compiler, ['verify', nativeTagged]);
@@ -278,10 +301,10 @@ for (const tag of [...Array(256).keys(), 0x3ffffffe, 0x3fffffff]) {
 for (const [before, after, status] of [
     ['(payload p Word)', '(payload p Empty)', 36],
     ['(payload p Word)', '(payload p Missing)', 23],
-    ['(fn fold', '(struct Nested (wrap Packet)) (fn fold', 4],
-    ['(fn fold', '(enum Nested u32 (Wrap 1 Packet)) (fn fold', 42],
-    ['(fn fold', '(enum Huge u32 (Big 1 u64)) (fn fold', 4],
-    ['(fn fold', '(enum Ptr u32 (Ref 1 (ref Pair))) (fn fold', 42],
+    ['(contract fold', '(struct Nested (wrap Packet)) (contract fold', 4],
+    ['(contract fold', '(enum Nested u32 (Wrap 1 Packet)) (contract fold', 42],
+    ['(contract fold', '(enum Huge u32 (Big 1 u64)) (contract fold', 4],
+    ['(contract fold', '(enum Ptr u32 (Ref 1 (ref Pair))) (contract fold', 42],
     ['(case Bad', '(case Empty', 36],
     ['(Pair (payload p Word) 11)', '13', 21],
     ['(case _ 19)', '(case (Other n) n)', 36],
@@ -436,18 +459,23 @@ for (const count of [0, 1, 7, 16]) {
 const pairs = readFileSync(fixture('handoff.blade'), 'utf8');
 const cuts = readFileSync(cutFile, 'utf8');
 const wide = '(enum Wide u32 (Many 1 Pair)) ' +
-    '(fn broad ((n Pair)) Wide (bounds (stack 128) (steps 256)) (Many n)) ';
+    '(contract broad (params (n Pair)) (returns Wide) (uses (read n)) (bounds (stack 128) (steps 256))) ' +
+    '(fn broad (n) (Many n)) ';
+// Exporting carry requires declaring access to its aggregate argument.
+const exportable = pairs.replace('(item Choice)) (returns Choice)',
+    '(item Choice)) (returns Choice) (uses (read item))');
+assert.notEqual(exportable, pairs);
 let pairRejections = 0;
 for (const [text, before, after, status, armStatus] of [
-    [pairs, '(export run)', '(export run carry)', 4, 7],
-    [pairs, '(fn flip', wide + '(fn flip', 4],
+    [exportable, '(export run)', '(export run carry)', 4, 7],
+    [pairs, '(contract flip', wide + '(contract flip', 4],
     [pairs, '(Pair p.second p.first)', '(Plain)', 21],
     [pairs, '(Item p.second)', '(Pair p.second p.first)', 21],
     [pairs, '(choose pair mode) Item', '(choose pair mode) Plain', 36],
     [cuts, '(export run)', '(export run target)', 4, 7],
     [cuts, '(checked-slices)', '', 4, 7],
-    [cuts, '(count u32)) (slice u32)', '(count u32)) (mut-slice u32)', 4],
-    [cuts, '(count u32)) (slice u32)', '(count u32)) (slice u8)', 4],
+    [cuts, '(returns (slice u32))', '(returns (mut-slice u32))', 4],
+    [cuts, '(returns (slice u32))', '(returns (slice u8))', 4],
     [cuts, '(span data 0 count)', '(span data 0)', 4],
     [cuts, '(target dst sink', '(span dst sink', 4],
     [cuts, '(window src start count)', 'start', 4],
@@ -517,8 +545,8 @@ for (const n of [0, 1, 3, 8, 16, 17, 0xffffffff]) {
 const rollSource = readFileSync(rolling, 'utf8');
 let rollRejections = 0;
 for (const [before, after, status] of [
-    ['(window src p n)', 'p', 21],
-    ['(window src p n)', '(window "a" p n)', 21],
+    ['(window src offset n)', 'offset', 24],
+    ['(window src offset n)', '(window "a" offset n)', 21],
     ['(roll s (at data j))', 'path', 21],
     ['(roll s (at data j))', '(roll path (at data j))', 21],
     ['(case (Right p)', '(case (Left p)', 36],
@@ -589,7 +617,7 @@ for (const [before, after, status] of [
     ['(Swap)', '(Swap x)', 34],
     ['(case (Mix x)', '(case (Swap x)', 36],
     ['(pick data offset)', '(pick data)', 31],
-    ['(window data start 1)', 'start', 21],
+    ['(window data start 1)', 'start', 24],
     ['(set! state (advance state (classify state lane)))', '(set! state (classify state lane))', 21],
 ]) {
     const changed = weaveSource.replace(before, after);
@@ -1374,9 +1402,10 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     writeFileSync(driver, `(module StepsMain
   (export main)
   (import Steps)
-  (fn main () u64
+  (contract main (params) (returns u64)
     (uses linux)
-    (bounds (stack 4096) (steps 65536))
+    (bounds (stack 4096) (steps 65536)))
+  (fn main ()
     (let (mut input) (type (array u32 4)))
     (let (mut output) (type (array u32 3)))
     (when (!= (read 0 (view-as u8 input)) 16) (return 1))
@@ -1388,9 +1417,10 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
   (import)
   (linear-memory)
 
-  (fn run ((src (slice u32)) (n u32) (dst (mut-slice u32))) u32
+  (contract run (params (src (slice u32)) (n u32) (dst (mut-slice u32))) (returns u32)
     (uses (read src) (write dst))
-    (bounds (stack 1024) (steps 4096))
+    (bounds (stack 1024) (steps 4096)))
+  (fn run (src n dst)
     (let choice (at src 1))
     (let (mut value) (type u32 (/ (at src 0) n)))
     (let ignored 65535)
@@ -1476,18 +1506,23 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
   (export run)
   (import)
   (linear-memory)
-  (fn accept ((word u32) (key u32)) bool
-    (bounds (stack 256) (steps 512))
+  (contract accept (params (word u32) (key u32)) (returns bool)
+    (uses)
+    (bounds (stack 256) (steps 512)))
+  (fn accept (word key)
     (when (< word 0x80000000) (return false))
     (when (== key 0) (return false))
     (return true))
-  (fn roundtrip ((word u32) (key u32)) u32
-    (bounds (stack 256) (steps 512))
+  (contract roundtrip (params (word u32) (key u32)) (returns u32)
+    (uses)
+    (bounds (stack 256) (steps 512)))
+  (fn roundtrip (word key)
     (let saved (+ word key))
     (return (- (+ key saved) saved)))
-  (fn run ((src (slice u32)) (n u32) (dst (mut-slice u32))) u32
+  (contract run (params (src (slice u32)) (n u32) (dst (mut-slice u32))) (returns u32)
     (uses (read src) (write dst))
-    (bounds (stack 1024) (steps 8192))
+    (bounds (stack 1024) (steps 8192)))
+  (fn run (src n dst)
     (let (mut zero) (type u32))
     (let key (+ n zero))
     (let word (at src 0))
@@ -1600,16 +1635,21 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
   (export run)
   (import)
   (linear-memory)
-  (fn biased ((x u32)) u32
-    (bounds (stack 128) (steps 256))
+  (contract biased (params (x u32)) (returns u32)
+    (uses)
+    (bounds (stack 128) (steps 256)))
+  (fn biased (x)
     (return (^ x 0x80000000)))
-  (fn pick ((x u32) (y u32)) u32
-    (bounds (stack 256) (steps 1024))
+  (contract pick (params (x u32) (y u32)) (returns u32)
+    (uses)
+    (bounds (stack 256) (steps 1024)))
+  (fn pick (x y)
     (when (< (biased x) (biased y)) (return (- x y)))
     (return (+ x y)))
-  (fn run ((src (slice u32)) (n u32) (dst (mut-slice u32))) u32
+  (contract run (params (src (slice u32)) (n u32) (dst (mut-slice u32))) (returns u32)
     (uses (read src) (write dst))
-    (bounds (stack 1024) (steps 8192))
+    (bounds (stack 1024) (steps 8192)))
+  (fn run (src n dst)
     (let choice (at src 1))
     (let (mut seed) (type u32 (pick (/ (at src 0) n) choice)))
     (let mask (^ seed ${bits}))
@@ -1701,9 +1741,10 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
   (export run)
   (import)
   (linear-memory)
-  (fn run ((src (slice u32)) (n u32) (dst (mut-slice u32))) u32
+  (contract run (params (src (slice u32)) (n u32) (dst (mut-slice u32))) (returns u32)
     (uses (read src) (write dst))
-    (bounds (stack 1024) (steps 8192))
+    (bounds (stack 1024) (steps 8192)))
+  (fn run (src n dst)
     (let word (at src 0))
     (let choice (at src 1))
     (set! (at dst 0) word)
@@ -1793,9 +1834,10 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
   (export run)
   (import)
   (linear-memory)
-  (fn run ((src (slice u32)) (n u32) (dst (mut-slice ${byte ? 'u8' : 'u32'}))) u32
+  (contract run (params (src (slice u32)) (n u32) (dst (mut-slice ${byte ? 'u8' : 'u32'}))) (returns u32)
     (uses (read src) (write dst))
-    (bounds (stack 1024) (steps 8192))
+    (bounds (stack 1024) (steps 8192)))
+  (fn run (src n dst)
     (for i 0 ${end}
       ${setup}(set! (at dst ${slot}) ${byte ? `(u8 ${rhs})` : rhs}))
     (return (% (u32 (at dst ${slot})) (at src 0)))))`);
@@ -1867,9 +1909,10 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
   (import)
   (linear-memory)
   ${defs}
-  (fn run ((src (slice u32)) (n u32) (dst (mut-slice u32))) u32
+  (contract run (params (src (slice u32)) (n u32) (dst (mut-slice u32))) (returns u32)
     (uses (read src) (write dst))
-    (bounds (stack 1024) (steps 8192))
+    (bounds (stack 1024) (steps 8192)))
+  (fn run (src n dst)
     ${body}))`;
         writeFileSync(file, kernel(helper));
         const native = nativeHelper === helper ? file : join(dir, name + '-native.blade');
@@ -2010,9 +2053,10 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     (return (mix (at src 0) n))`, (word, n, d, dest) => {
                 dest.writeUInt32LE(n);
                 return op === '+' ? word + n : word - n;
-            }, `(fn mix ((x u32) (k u32)) u32
+            }, `(contract mix (params (x u32) (k u32)) (returns u32)
     (uses)
-    (bounds (stack 64) (steps 64))
+    (bounds (stack 64) (steps 64)))
+  (fn mix (x k)
     (return (${op} x k)))`);
     }
     // A comparison produces zero or one. The upper limit of one must
@@ -2116,9 +2160,10 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
   (export run)
   (import)
   (linear-memory)
-  (fn run ((p u32) (n u32) (out u32)) u32
+  (contract run (params (p u32) (n u32) (out u32)) (returns u32)
     (uses)
-    (bounds (stack 256) (steps 8192))
+    (bounds (stack 256) (steps 8192)))
+  (fn run (p n out)
     (let v (u32 (${op} (load32 p 0) n)))
     (when (== v 0) (trap))
     (store32 out 4 7)
@@ -2319,9 +2364,10 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     (return (- (at src 0) v))`, (word, n, d, dest) => {
                 wire(8).copy(dest);
                 return word - apply(n ^ 3, (n + 11) & 31);
-            }, `(fn combine ((a u32) (b u32)) u32
+            }, `(contract combine (params (a u32) (b u32)) (returns u32)
     (uses)
-    (bounds (stack 64) (steps 64))
+    (bounds (stack 64) (steps 64)))
+  (fn combine (a b)
     (return (${op} a b)))`);
 
         const {run, heap} = exerciseTail('pair-' + name, 81,
@@ -2544,8 +2590,9 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     // fault in the count must still precede the unused destination load.
     // rotr32 is a portable intrinsic. Supply the same operation to the
     // native driver using shifts, keeping the run body identical.
-    const nativeRotate = `(fn rotr32 ((x u32) (n u32)) u32
-    (uses) (bounds (stack 128) (steps 256))
+    const nativeRotate = `(contract rotr32 (params (x u32) (n u32)) (returns u32)
+    (uses) (bounds (stack 128) (steps 256)))
+  (fn rotr32 (x n)
     (return (| (>> x (& n 31)) (<< x (& (- 0 n) 31)))))`;
     const beforeRotated = ready;
     let countTraps = 0, rotatedWraps = 0, rotatedPriority = 0;
@@ -2709,9 +2756,10 @@ assert.deepEqual([ready - beforeMasks, maskEarly, maskLate, maskWrap, maskPriori
   (export run)
   (import)
   (linear-memory)
-  (fn run ((p u32) (n u32) (out u32)) u32
+  (contract run (params (p u32) (n u32) (out u32)) (returns u32)
     (uses)
-    (bounds (stack 256) (steps 8192))
+    (bounds (stack 256) (steps 8192)))
+  (fn run (p n out)
     (let v (u32 (${op} (load32 p 0) ${zero ? 0 : 'n'})))
     (when (== v 0) (trap))
     (store32 out 0 41)
@@ -2757,9 +2805,10 @@ assert.deepEqual([ready - beforeMasks, maskEarly, maskLate, maskWrap, maskPriori
   (export run)
   (import)
   (checked-slices)
-  (fn run ((src (slice u32)) (dst (mut-slice u32))) u32
+  (contract run (params (src (slice u32)) (dst (mut-slice u32))) (returns u32)
     (uses (read src) (write dst))
-    (bounds (stack 1024) (steps 8192))
+    (bounds (stack 1024) (steps 8192)))
+  (fn run (src dst)
     (let data (window src 4 16))
     (let v (^ (at data 0) (at src 0)))
     (set! (at dst (at src 2)) v)
@@ -2801,17 +2850,20 @@ assert.deepEqual([ready - beforeMasks, maskEarly, maskLate, maskWrap, maskPriori
   (export run)
   (import)
   (checked-slices)
-  (fn pair ((src (slice u32)) (pos u32)) (slice u32)
+  (contract pair (params (src (slice u32)) (pos u32)) (returns (slice u32))
     (uses (read src))
-    (bounds (stack 256) (steps 1024))
+    (bounds (stack 256) (steps 1024)))
+  (fn pair (src pos)
     (return (window src pos 2)))
-  (fn target ((dst (mut-slice u32))) (mut-slice u32)
+  (contract target (params (dst (mut-slice u32))) (returns (mut-slice u32))
     (uses (write dst))
-    (bounds (stack 256) (steps 1024))
+    (bounds (stack 256) (steps 1024)))
+  (fn target (dst)
     (return (window dst 0 2)))
-  (fn run ((src (slice u32)) (dst (mut-slice u32))) u32
+  (contract run (params (src (slice u32)) (dst (mut-slice u32))) (returns u32)
     (uses (read src) (write dst))
-    (bounds (stack 2048) (steps 65536))
+    (bounds (stack 2048) (steps 65536)))
+  (fn run (src dst)
     (let left (pair (window src 4 16) (at src 0)))
     (let right (target (window dst ${offset} ${16 - offset})))
     (let x (at left 0))
@@ -2855,9 +2907,10 @@ assert.deepEqual([ready - beforeMasks, maskEarly, maskLate, maskWrap, maskPriori
   (export run)
   (import)
   (checked-slices)
-  (fn run ((src (slice u32)) (dst (mut-slice u32))) u32
+  (contract run (params (src (slice u32)) (dst (mut-slice u32))) (returns u32)
     (uses (read src) (write dst))
-    (bounds (stack 1024) (steps 8192))
+    (bounds (stack 1024) (steps 8192)))
+  (fn run (src dst)
     (for i 0 3 (set! (at dst i) (+ (at src 2) (u32 i))))
     (let slot (at src 1))
     (set! (at dst slot) (at src (at src 0)))
@@ -2894,9 +2947,10 @@ assert.deepEqual([ready - beforeMasks, maskEarly, maskLate, maskWrap, maskPriori
   (export run)
   (import)
   (checked-slices)
-  (fn run ((src (slice u32)) (dst (mut-slice u32))) u32
+  (contract run (params (src (slice u32)) (dst (mut-slice u32))) (returns u32)
     (uses (read src) (write dst))
-    (bounds (stack 1024) (steps 8192))
+    (bounds (stack 1024) (steps 8192)))
+  (fn run (src dst)
     (for i 0 2 (set! (at dst i) (^ (at src 2) (u32 i))))
     (let v (+ 1 (at src 0)))
     (set! (at dst 2) (at src v))
@@ -2934,9 +2988,10 @@ assert.deepEqual([ready - beforeMasks, maskEarly, maskLate, maskWrap, maskPriori
   (export run)
   (import)
   (checked-slices)
-  (fn run ((src (slice u32)) (dst (mut-slice u32))) u32
+  (contract run (params (src (slice u32)) (dst (mut-slice u32))) (returns u32)
     (uses (read src) (write dst))
-    (bounds (stack 1024) (steps 8192))
+    (bounds (stack 1024) (steps 8192)))
+  (fn run (src dst)
     (let n (at src 0))
     (let k (at src 1))
     (let v (at src (- (+ 10 n) (+ (* n 3) 2))))
@@ -2980,9 +3035,10 @@ assert.deepEqual([ready - beforeMasks, maskEarly, maskLate, maskWrap, maskPriori
   (export run)
   (import)
   (checked-slices)
-  (fn run ((src (slice u32)) (dst (mut-slice u32))) u32
+  (contract run (params (src (slice u32)) (dst (mut-slice u32))) (returns u32)
     (uses (read src) (write dst))
-    (bounds (stack 1024) (steps 8192))
+    (bounds (stack 1024) (steps 8192)))
+  (fn run (src dst)
     (let n (at src 0))
     (set! (at dst (at src 2)) n)
     (let (mut v) (type u32))
@@ -3022,9 +3078,10 @@ assert.deepEqual([ready - beforeMasks, maskEarly, maskLate, maskWrap, maskPriori
   (export run)
   (import)
   (linear-memory)
-  (fn run ((p u32) (n u32) (out u32)) u32
+  (contract run (params (p u32) (n u32) (out u32)) (returns u32)
     (uses)
-    (bounds (stack 1024) (steps 8192))
+    (bounds (stack 1024) (steps 8192)))
+  (fn run (p n out)
     (let v (+ (load8 p 4) n))
     ${middle}
     (let ignored (load32 p 4))
@@ -3077,9 +3134,10 @@ assert.deepEqual([ready - beforeMasks, maskEarly, maskLate, maskWrap, maskPriori
   (export run)
   (import)
   (checked-slices)
-  (fn run ((src (slice u32)) (dst (mut-slice u32))) u32
+  (contract run (params (src (slice u32)) (dst (mut-slice u32))) (returns u32)
     (uses (read src) (write dst))
-    (bounds (stack 1024) (steps 8192))
+    (bounds (stack 1024) (steps 8192)))
+  (fn run (src dst)
     (let j (at src 1))
     (let k (at src 2))
     (let v (- (at src 0) (at (window src 4 16) j)))
@@ -3121,9 +3179,10 @@ assert.deepEqual([ready - beforeMasks, maskEarly, maskLate, maskWrap, maskPriori
   (export run)
   (import)
   (linear-memory)
-  (fn run ((p u32) (n u32) (out u32)) u32
+  (contract run (params (p u32) (n u32) (out u32)) (returns u32)
     (uses)
-    (bounds (stack 1024) (steps 8192))
+    (bounds (stack 1024) (steps 8192)))
+  (fn run (p n out)
     (let v (+ (${byte ? 'load8' : 'load32'} p ${offset}) n))
     (let y (^ v ${mask}))
     (let ignored (load32 p ${offset + width - 4}))

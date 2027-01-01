@@ -2,36 +2,68 @@
   (export Pool take release)
   (import)
 
-  (type Page u32)
-
   (struct Pool (open-record) (layout 8 8)
     (used u64 0))
 
-  (fn take ((pool (ref Pool))) Page
-    (uses (write pool))
-    (bounds (stack 32) (steps 32))
-    (spec
-      (ensures
-        (== result (ctz64 (not64 (old pool.used))))
-        (== pool.used (| (old pool.used) (bit_or_zero result)))))
-    (proof
-      (by ctz64_first_set)
-      (by bitset_insert))
+  (spec-fn complement (params (bits u64)) (returns u64)
+    (^ bits (| (<< (u64 0xffffffff) 32) 0xffffffff)))
 
+  (spec-fn contains (params (bits u64) (page u32)) (returns bool)
+    (!= (& bits (<< (u64 1) (u64 page))) 0))
+
+  (spec-fn first-free (params (bits u64) (page u32)) (returns bool)
+    (and
+      (<= page 64)
+      (or (== page 64) (not (contains bits page)))
+      (forall i 0 page (contains bits (u32 i)))))
+
+  (spec-fn inserted (params (bits u64) (page u32)) (returns u64)
+    (if (== page 64) bits (| bits (<< (u64 1) (u64 page)))))
+
+  (contract bit64 (params (page u32)) (returns u64)
+    (bounds (stack 32) (steps 32))
+    (requires (< page 64))
+    (ensures (== result (<< (u64 1) (u64 page)))))
+
+  (fn bit64 (page) (<< (u64 1) (u64 page)))
+
+  (contract ctz64 (params (bits u64)) (returns u32)
+    (bounds (stack 96) (steps 4096))
+    (ensures (first-free (complement bits) result)))
+
+  (fn ctz64 (bits)
+    (for i 0 64
+      (invariant (<= i 64))
+      (when (!= (& bits (<< (u64 1) i)) 0) (return (u32 i))))
+
+    64)
+
+  (contract take (params (pool (mut-ref Pool))) (returns u32)
+    (uses (write pool))
+    (bounds (stack 192) (steps 8192))
+    (ensures
+      (first-free (old pool.used) result)
+      (== pool.used (inserted (old pool.used) result))))
+
+  (fn take (pool)
     (let available (not64 pool.used))
     (when (== available 0) (return 64))
     (let page (ctz64 available))
     (set! pool.used (| pool.used (bit64 page)))
     page)
 
-  (fn release ((pool (ref Pool)) (page u32)) unit
-    (uses (write pool))
-    (bounds (stack 32) (steps 16))
-    (spec
-      (requires (< page 64) (contains pool.used page))
-      (ensures (== pool.used (& (old pool.used) (not64 (bit64 page))))))
-    (proof
-      (by bitset_delete))
+  (proof take
+    (reveal first-free)
+    (reveal inserted)
+    (show (first-free (old pool.used) result))
+    (show (== pool.used (inserted (old pool.used) result))))
 
-    (set! pool.used (& pool.used (not64 (bit64 page))))
-    unit))
+  (contract release (params (pool (mut-ref Pool)) (page u32)) (returns unit)
+    (uses (write pool))
+    (bounds (stack 128) (steps 128))
+    (requires (< page 64) (contains pool.used page))
+    (ensures (== pool.used (& (old pool.used) (complement (<< (u64 1) (u64 page)))))))
+
+  (fn release (pool page) (set! pool.used (& pool.used (not64 (bit64 page)))) unit)
+
+  (proof release (reveal contains) (show (not (contains pool.used page)))))

@@ -15,24 +15,21 @@ from pathlib import Path
 from struct import pack
 import subprocess
 
-from native_cli import ROOT, checked, workspace
+from native_cli import ROOT, checked, forms, workspace
+from predict import Grammar
 from test_grammar import tokens
-from test_migrate_contracts import Canonical, migrate, parse
 
 CASES = ROOT / 'test/blade/prover/soundness_cases'
 PHASE_MINIMUM = {'contracts': 8, 'ghost': 8, 'prove': 10, 'cache': 5, 'bounds': 4}
 REPLAY = CASES / 'replay.fixture'
 
 
-def validate(tmp):
-    grammar = Canonical(tmp)
-    # The transition parser reclassifies unpaired fn as legacy-fn. Feed
-    # the original heads to the canonical table even for missing-contract.
-    parse = getattr(grammar, 'classified_error', grammar.first_error)
+def validate():
+    grammar = Grammar('blade.ebnf')
 
     def program(path):
         stream = tuple(tokens(path.read_text()))
-        error = parse(stream)
+        error = grammar.first_error(stream)
         if error is not None:
             raise AssertionError((path, error, stream[max(0, error - 8):error + 8]))
         return stream
@@ -62,12 +59,8 @@ def reject(*cmd):
     # not a successful semantic rejection. The positive control runs first.
     p = subprocess.run(cmd, capture_output=True, timeout=15)
     diagnostic = (p.stdout + p.stderr).lower()
-    # During migration an unpaired fn is classified as a legacy signature.
-    # Only that case can fail in the parser rather than the checker.
-    legacy = (Path(cmd[-1]).stem == 'missing-contract'
-              and diagnostic.startswith(b"error[e003]: syntax error: unexpected 'x'"))
     parse_error = b'error[e003]' in diagnostic or b'syntax error' in diagnostic
-    if (not 0 < p.returncode < 126 or not diagnostic.strip() or (parse_error and not legacy)
+    if (not 0 < p.returncode < 126 or not diagnostic.strip() or parse_error
             or any(msg in diagnostic for msg in (
                 b'usage:', b'could not open', b'parser capacity',
                 b'unknown option', b'internal error'))):
@@ -156,17 +149,18 @@ def replay(blade, tmp):
              'optimization/mir', 'syntax/lex', 'syntax/parse', 'analysis/check']
     dependencies = [ROOT / f'compiler/{f}.blade' for f in files]
 
-    # Canonicalize both replay providers, then check that formatting the
+    # Copy both canonical replay providers and check that formatting the
     # driver and providers preserves their native code byte for byte.
-    driver = REPLAY.read_text()
-    contract, body = parse(driver)[-2:]
-    assert contract.head == 'contract' and contract[1].atom == body[1].atom == 'main'
-    assert body.head == 'fn' and not body[2] and len(contract[2]) == 1
+    driver = REPLAY.read_bytes()
+    module, = forms(driver)
+    contract, body = module[-2:]
+    assert contract[:3] == ('contract', 'main', ('params',))
+    assert body[:3] == ('fn', 'main', ())
     for i, original in enumerate(dependencies[:2]):
         canonical = tmp / original.name
-        canonical.write_text(migrate(original.read_text()))
+        canonical.write_bytes(original.read_bytes())
         dependencies[i] = canonical
-    source.write_text(driver)
+    source.write_bytes(driver)
     native(blade, source, tmp / 'replay', *dependencies)
 
     for path in (source, *dependencies[:2]):
@@ -192,8 +186,7 @@ def main():
     mode.add_argument('--phase', choices=(*PHASE_MINIMUM, 'all'), default='all')
     parser.add_argument('--blade', type=Path, default=ROOT / 'build/blade')
     args = parser.parse_args()
-    with workspace() as tmp:
-        pairs = validate(tmp)
+    pairs = validate()
     if args.validate_corpus:
         return
     blade = args.blade.resolve(strict=True)

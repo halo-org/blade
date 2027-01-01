@@ -11,16 +11,17 @@ import grammar_examples
 
 FILES = grammar_examples.FILES
 BOUNDS = '(bounds (stack 128) (heap 0) (steps 4096))'
-SPEC = '(spec (requires (<= n 64)) (ensures (== result n)))'
-PROOF = '(proof (show (<= n 64)) (by monotone n))'
+SPEC = '(requires (<= n 64)) (ensures (== result n))'
+PROOF = '(proof run (show (<= n 64)) (assert (== result n)))'
 
 
 def module(decl):
     return f'(module Sys (export run) (import io) {decl})'
 
 
-def function(body='(return n)', slots='', bounds=BOUNDS):
-    return module(f'(fn run ((n u64)) u64 (uses) {bounds} {slots} {body})')
+def function(body='(return n)', slots='', bounds=BOUNDS, proof=''):
+    signature = f'(contract run (params (n u64)) (returns u64) (uses) {bounds} {slots})'
+    return module(f'{signature} (fn run (n) {body}) {proof}')
 
 
 TOKEN = re.compile(r"""\((?=[ \n\t\r]*[()])|[ \n\t\r]+|\([ \n\t\r]*[^() \t\n\r]+|\)|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^() \n\t\r"']+""")
@@ -50,13 +51,13 @@ def concise_pairs():
     # One edit per pair, e.g. distinguish a destructuring parameter from
     # a list of typed parameters, and a field projection from an index.
     cases = [
-        (module('(fn f ((((mut x) (y _)) Pair)) u64 x)'), '(y _)', '(y)'),
+        (module('(contract f (params (pair Pair)) (returns u64)) (fn f (((mut x) (y _))) x)'), '(y _)', '(y)'),
         (function('(let ((mut a) (_ b)) n) b'), '(mut a)', '(mut (a b))'),
         (function('(match n (case (Some ((mut x) _)) x))'), '((mut x) _)', '((mut x))'),
         (function('(match n (case (or A B) n) (case _ 0))'), '(or A B)', '(or A (B _))'),
         (function('(fn f ((a u64) (b u64)) (+ a b)) (f n n)'), '(b u64)', 'b'),
-        (module('(fn f ((r (mut-ref Row))) u64 r.n)'), '(mut-ref Row)', '(mut-ref (ref Row))'),
-        (module('(fn run ((f (mut-ref Frame)) (reply u64)) u64 (uses (write f)) '
+        (module('(contract f (params (r (mut-ref Row))) (returns u64)) (fn f (r) r.n)'), '(mut-ref Row)', '(mut-ref (ref Row))'),
+        (module('(contract run (params (f (mut-ref Frame)) (reply u64)) (returns u64) (uses (write f))) (fn run (f reply) '
                 '(resume f reply (handle (fetch reply) '
                 '(with Bus (op ask ((x u64)) u64 (escape x))))))'),
          '(escape x)', '(escape (let y x))'),
@@ -77,7 +78,7 @@ def negatives():
     for statement in ['(mut x)', '(mut x n n)', '(defer)', '(return (mut x n))']:
         yield function(statement)
     for declaration in ['(fn f (params) u64 0)', '(fn f (params (x u64)) u64 x)',
-                        '(fn f () u64)', '(fn f () u64 (body 0))',
+                        '(fn f ())', '(fn f () u64 (body 0))',
                         '(effect E (op f (params) u64))',
                         '(fn f (generic T (needs add (params (x T)) T)) () T 0)']:
         yield module(declaration)
@@ -89,6 +90,13 @@ def negatives():
     for obsolete in ['(call sink n)', '(var x u64 n)', '(put a 0 n)',
                      '(return (field p x))', '(set! (field p x) n)']:
         yield function(obsolete)
+    yield module('(fn f ((x u64)) u64 (uses) (bounds (stack 32) (steps 16)) x)')
+    yield module('(effect E (op read ((p T)) u64))')
+    yield module('(contract f (generic T (needs less ((x T) (y T)) bool)) (params (x T)) (returns T))')
+    yield function(slots='(spec (ensures (== result n)))')
+    yield function('(spec (ensures (== result n))) n')
+    for proof in ['(proof run)', '(proof run (return n))', '(proof run (by))', '(proof (by ok))']:
+        yield function(proof=proof)
     yield module('(meta checked-slices true)')
     yield module('(fn f () u64 (meta ct true) 0)')
     yield module('(const X u64 (comptime))')
@@ -101,15 +109,15 @@ def negatives():
     yield function('(match n (case (or A) 0))')
     yield function('(match n (case (or A 1) 0))')
     yield function('(match n (case (or A (Some x)) 0))')
-    yield module('(fn f (((x y))) u64 x)')
+    yield module('(fn f (((x y))) x)')
     for bad in ['(fn x)', '(fn ((x)) 0)', '(fn (x (y u64)) x)', '(fn () x y)',
                 '(fn ((x u64)))', '(fn name (params) true)', '(())']:
         yield function(bad)
     yield module('(ct)')
-    yield module('(fn f () u64 (ct true) 0)')
-    yield module('(fn f () u64 (stack-fuel x) 0)')
-    yield module('(fn f () u64 (intrinsic) 0)')
-    yield module('(fn f () u64 (checked-slices) 0)')
+    yield module('(contract f (params) (returns u64) (ct true))')
+    yield module('(contract f (params) (returns u64) (stack-fuel x))')
+    yield module('(contract f (params) (returns u64) (intrinsic))')
+    yield module('(contract f (params) (returns u64) (checked-slices))')
     yield module('(checked-slices true)')
     yield module('(arm64-linux false)')
     yield module('(rows)')
@@ -151,8 +159,8 @@ def negatives():
                  '(struct S (layout 8 8) (inv) (x u64 0))', '(struct S (layout 8 8) (inv true))',
                  '(struct S (layout 8) (a u64 0))', '(enum E u8 (A))', '(enum E u8)',
                  '(type S (slice u32 64))', '(type A (array u8))', '(type S (mut-slice))',
-                 '(type V (vec u32 x))', '(type T (ref u8 4))', '(fn f () u64 (bounds (stack 8) (steps 1)))',
-                 '(fn run () u64 (bounds) (uses) unit)']:
+                 '(type V (vec u32 x))', '(type T (ref u8 4))', '(contract f (params) (returns u64) (bounds (stack 8) (steps 1)) (requires))',
+                 '(contract run (params) (returns u64) (bounds) (uses))']:
         yield module(decl)
     for decl in ['(checked-slices)', '(const N u64 0)', '(type U u64)',
                  '(struct S (layout 8 8) (x u64 0))', '(enum E u8 (A 0))']:
@@ -161,7 +169,7 @@ def negatives():
     for slot in [SPEC+SPEC, PROOF+PROOF, PROOF+SPEC, '(spec)', '(proof)',
                  '(spec (requires true))', '(spec (requires) (ensures true))',
                  '(spec (ensures true) (requires true))', '(proof (return n))', '(proof (by))',
-                 '(body)', '(requires true)', '(invariant true)', '(uses)']:
+                 '(body)', '(requires)', '(invariant true)', '(uses)']:
         yield function(slots=slot)
     for bad in ['(stack x)', '(bounds (steps))', '(bounds (heap 0) (stack 1) (steps 10))',
                 '(bounds (stack 0) (heap 0))', '(bounds (stack -1) (heap 0) (steps 1))']:
@@ -198,14 +206,15 @@ def positives():
     yield function('(match n (case None 0) (case (Some x) x))')
     yield function('(match n (case (or Add Sub Mul) 1) (case (or Div Rem) 2) (case _ 0))')
     yield function('(match n (case (Some (a b)) (let c (+ a b)) c) (case None 0))')
-    yield module('(fn f (((x y) Pair) (((a _) (_ d)) Box)) u64 (+ a d x y))')
+    yield module('(contract f (params (pair Pair) (box Box)) (returns u64)) '
+                 '(fn f ((x y) ((a _) (_ d))) (+ a d x y))')
     yield function('(fn zero () 0) (fn above ((x u8)) (> x 5)) (return (zero))')
     yield function('(fold n 0 (fn ((a u64) (x u8)) (+ a (u64 x))))')
     yield function('(fold n 0 (fn (a x) (+ a (u64 x))))')
     yield function('(fn large (r) (> r.id n)) (large n)')
     yield function('(fn f (  (x u64) ) (spec (ensures (== result x))) x) (f n)')
-    yield module('(fn f () u64 (ct) (intrinsic sha256-block) 0)')
-    yield module('(fn f () u64 (stack-fuel 1) 0)')
+    yield module('(contract f (params) (returns u64) (ct) (intrinsic sha256-block)) (fn f () 0)')
+    yield module('(contract f (params) (returns u64) (stack-fuel 1)) (fn f () 0)')
     yield module('(checked-slices) (linear-memory) (arm64-linux "p")')
     yield '(module M (export) (import) (arm64 (ret 30)))'
     yield module('(struct Row (rows u64) (source u64))')
@@ -213,11 +222,11 @@ def positives():
     yield function('(let (mut i) n) (set! i 2) i')
     yield function('(let x (type u64 n)) (let (mut y) (type u8 2)) x')
     yield function('(let (mut xs) (type (array Row 2))) (set! (at xs 0 n) n) (at xs 0 n)')
-    yield module('(fn swap ((a (mut-ref Item)) (b (ref Item))) unit '
-                 '(swap (mut-ref x) (ref y)))')
-    yield module('(fn f () u64 unit)')
-    for slot in ['', SPEC, PROOF, SPEC+PROOF]:
-        yield function(slots=slot, bounds='')
+    yield module('(contract swap (params (a (mut-ref Item)) (b (ref Item))) (returns unit)) '
+                 '(fn swap (a b) (swap (mut-ref x) (ref y)))')
+    yield module('(contract f (params) (returns u64)) (fn f () unit)')
+    for slots, proof in [('', ''), (SPEC, ''), ('', PROOF), (SPEC, PROOF)]:
+        yield function(slots=slots, bounds='', proof=proof)
     yield module('(struct S (open-record) (n u64))')
     yield module('(struct S (open-record) (generic T) (n T))')
     yield module('(struct S (open-record) (layout 8 8) (n u64 0))')
@@ -231,17 +240,21 @@ def positives():
     for op in '+ * & | ^ and or'.split():
         yield function(f'(return ({op} n n n n))')
     yield function('(return (or true false true))')
-    yield module('(effect E (op f ((a u64)) u64 (uses) (spec (ensures (== result a)))))')
+    yield module('(effect E (contract f (params (a u64)) (returns u64) (uses) '
+                 '(ensures (== result a))))')
     for body in ['unit', '1', '(let x 1) (+ x 1)']:
         yield function(f'(handle x (with E (op f () u64 {body})))')
     yield function('(return (handle (E.f) (with E (state s) (op f () u64 (escape n)))))')
     # A user-defined resume is still an ordinary call.
-    yield module('(fn resume ((x u64)) u64 x) (fn run () u64 (resume 42))')
-    yield module('(struct S (layout 8 8) (handle u64 0)) (fn f ((handle u64)) u64 '
-                 + BOUNDS + ' (return (escape (state (with (op (effect handle)))))))')
+    yield module('(contract resume (params (x u64)) (returns u64)) (fn resume (x) x) '
+                 '(contract run (params) (returns u64)) (fn run () (resume 42))')
+    yield module('(struct S (layout 8 8) (handle u64 0)) '
+                 '(contract f (params (handle u64)) (returns u64) ' + BOUNDS + ') '
+                 '(fn f (handle) (return (escape (state (with (op (effect handle)))))))')
     yield '(module X (pure) (export) (import) (checked-slices))'
-    yield module('(struct S (layout 8 8) (pure u64 0)) (fn f ((pure u64)) u64 '
-                 + BOUNDS + ' (return (pure pure)))')
+    yield module('(struct S (layout 8 8) (pure u64 0)) '
+                 '(contract f (params (pure u64)) (returns u64) ' + BOUNDS + ') '
+                 '(fn f (pure) (return (pure pure)))')
     yield module('(struct R (generic T) (inv (<= self.n 4)) (n u8) (items (array T 4))) '
                  '(instance Bytes R u8)')
     yield module('(enum Result (generic T E) u16 (Ok 0 T) (Err 1 E)) '
@@ -250,10 +263,10 @@ def positives():
     yield function('(match (f n) (case None unit) (case (Some x) (return x)))')
     yield function('(match n (case A (cond (on true (body)) (body))))')
     yield module('(struct S (layout 8 8) (inv (< self.x 11) (ok self)) (x u64 0)) '
-                 '(fn run ((s S)) u64 (bounds (stack 64) (steps 64)) '
-                 '(spec (ensures (== result s.x))) (set! s.x E.Zero) (return s.x))')
-    for slots in ['', SPEC, PROOF, SPEC+PROOF]:
-        yield function(slots=slots)
+                 '(contract run (params (s S)) (returns u64) (bounds (stack 64) (steps 64)) '
+                 '(ensures (== result s.x))) (fn run (s) (set! s.x E.Zero) (return s.x))')
+    for slots, proof in [('', ''), (SPEC, ''), ('', PROOF), (SPEC, PROOF)]:
+        yield function(slots=slots, proof=proof)
     for op in '+ - * / % == != < <= > >= & | ^ << >> and or at'.split():
         yield function(f'(return ({op} n 0x1F))')
     yield function(r'(return "a (b); \"ok\"\\\n")')
@@ -261,8 +274,9 @@ def positives():
     yield module('(axiom clock (monotone ticks))')
     yield module('(axiom hw true) (axiom clock (monotone ticks)) (enum Value u32 (Nil 0) (Number 1 u64))')
     yield module('(struct S (layout 16 8) (ptr u64 0) (size u64 8))')
-    yield module('(fn run ((os linux) (a (mut-slice u8))) u64 (uses linux (write a)) '
-                 +BOUNDS+' (let fd (openat os 0 "x" 0 0)) (let p (mmap os 4096)) '
+    yield module('(contract run (params (os linux) (a (mut-slice u8))) (returns u64) '
+                 '(uses linux (write a)) ' + BOUNDS + ') '
+                 '(fn run (os a) (let fd (openat os 0 "x" 0 0)) (let p (mmap os 4096)) '
                  '(let n (read fd a)) (let _ (write 1 a)) (let _ (close fd)) (let _ (munmap p 4096)) '
                  '(when (== (argc) 1) (let _ (exit_group 2))) (return (argv 0)))')
     yield function('(let (mut arr) (type (array u8 8))) (let (mut i) (type u64 0)) '
@@ -273,7 +287,7 @@ def positives():
 
 
 def grammar_controls(grammar):
-    assert grammar.count == 85
+    assert grammar.count == 84
     # None of the old heads may have an action, even in unreachable contexts.
     rows = grammar.machine()
     for word in ('call', 'put', 'var', 'field', 'meta', 'input-node'):
@@ -281,7 +295,7 @@ def grammar_controls(grammar):
         assert all(row[index] == 0 for row in rows), word
     # Introduce FIRST/FIRST and FIRST/FOLLOW collisions. Each must
     # fail during table construction, not just reject a particular input.
-    for rule, extra in [('parameter', ['member', 'member']), ('uses?', ['bounds']),
+    for rule, extra in [('parameter', ['member', 'member']), ('options?', ['nativeattr']),
                         ('state?', ['method']), ('proof?', ['item']),
                         ('binding', ['name', 'binding']), ('step', ['decreases', 'step'])]:
         altered = grammar.rules | {rule: grammar.rules[rule] + [extra]}
@@ -411,11 +425,13 @@ def lexical_boundaries(exe, grammars):
     # instruction-level targets byte for byte against decimal immediates.
     native = r"""(module Values (export main) (import)
         (const Controls u64 (comptime (+ '\t' '\r' '\n')))
-        (fn main () u64 (mut x 'a') (set! x (+ x Controls)) (- x 129)))"""
+        (contract main (params) (returns u64) (uses))
+        (fn main () (mut x 'a') (set! x (+ x Controls)) (- x 129)))"""
     assert exe.text('test', data=native) == ''
     for target, source in [
             ('wasm32', r"""(module Scan (export run) (import)
-                (fn run () u32 (uses) (bounds (stack 128) (steps 512))
+                (contract run (params) (returns u32) (uses) (bounds (stack 128) (steps 512)))
+                (fn run ()
                     (mut x (type u32 'a')) (set! x (+ x '\t' '\n' '\r' '\0')) x))"""),
             ('arm64', r"""(module Hello (export) (import)
                 (arm64 (movz 0 'a' 0) (movz 8 '\t' 0) (svc)
@@ -496,8 +512,9 @@ def type_spans():
     # Keep the same leaf in aliases, records, variants and signatures.
     # At each nesting level a slice resumes at a close, an array at a size.
     sites = ('(type Alias LEAF)', '(struct Pair (a LEAF) (b u64))',
-             '(enum Item u8 (A 0 LEAF) (B 1))', '(fn x ((n LEAF)) u64 0)',
-             '(effect Read (op load ((n u64)) LEAF))')
+             '(enum Item u8 (A 0 LEAF) (B 1))',
+             '(contract x (params (n LEAF)) (returns u64)) (fn x (n) 0)',
+             '(effect Read (contract load (params (n u64)) (returns LEAF)))')
     pairs = (('(ref Pair)', '(ref Pair ~extra)'), ('(slice u8)', '(slice~)'),
              ('(mut-ref Item)', '(mut-ref ~7)'), ('(array u64 3)', '(array u64~)'))
     for depth in (0, 1, 2, 15, 63, 127):
@@ -635,11 +652,11 @@ def resumed_forms():
     sites = [module(decl) for decl in (
         '(struct Box (generic T) (data FOCUS) (next T))',
         '(enum Option (generic T) u8 (Some 1 FOCUS) (None 0))',
-        '(fn g (generic T (needs f ((x FOCUS)) T)) ((y T)) T y)',
-        '(fn g (generic T (needs f ((x T)) FOCUS) (needs h () T)) () T z)',
-        '(fn g (generic T) ((x FOCUS) (y T)) T y)',
-        '(effect E (op get ((x FOCUS)) T) (op put () unit))',
-        '(effect E (op get ((x T)) FOCUS (uses (read x))))')]
+        '(contract g (generic T (needs f (contract (params (x FOCUS)) (returns T)))) (params (y T)) (returns T))',
+        '(contract g (generic T (needs f (contract (params (x T)) (returns FOCUS))) (needs h (H T))) (params) (returns T))',
+        '(contract g (generic T) (params (x FOCUS) (y T)) (returns T))',
+        '(effect E (contract get (params (x FOCUS)) (returns T)) (contract put (params) (returns unit)))',
+        '(effect E (contract get (params (x T)) (returns FOCUS) (uses (read x))))')]
     sites.append(function('(handle n (with E (state s) (op get () FOCUS (escape n))))'))
     layers = ('(array FOCUS 7)', '(slice FOCUS)', '(mut-slice FOCUS)')
     leaves = ('(ref T~)', '(mut-ref T~)', '(array (slice T) 31~)', '(slice (array T 2)~)')
@@ -649,20 +666,20 @@ def resumed_forms():
     # annotation. Re-enter both tuple and headed destructuring.
     sites = (function('(let (Pair FOCUS _) n) n'), function('(let ((mut a) FOCUS) n) n'),
              function('(match n (case (Some FOCUS) n) (case _ 0))'),
-             module('(fn g (((Pair a FOCUS) Pair)) u64 a)'))
+             module('(fn g ((Pair a FOCUS)) a)'))
     layers = ('(Pair _ FOCUS)', '((mut x) FOCUS)')
     yield from continuations(sites, layers, ('(mut slot~)',))
 
     # The same nested expressions can be followed by another contract,
     # a proof step, a method or a loop body instead of another argument.
-    sites = (function(slots='(spec (requires FOCUS true) (ensures true))'),
-             function(slots='(spec (ensures true FOCUS)) (proof (by simp))'),
-             function(slots='(proof (show FOCUS) (by simp))'),
+    sites = (function(slots='(requires FOCUS true) (ensures true)'),
+             function(slots='(ensures true FOCUS)', proof='(proof run (by simp))'),
+             function(proof='(proof run (show FOCUS) (by simp))'),
              function('(for i 0 n (invariant true FOCUS) (decreases n) unit) n'),
              function('(while true (decreases FOCUS) unit) n'),
              function('(fn inner ((x T)) (spec (ensures FOCUS)) x) n'),
              module('(struct Box (generic T) (inv FOCUS true) (data T))'),
-             module('(effect E (op load () T (spec (ensures FOCUS))) (op save () unit))'))
+             module('(effect E (contract load (params) (returns T) (ensures FOCUS)) (contract save (params) (returns unit)))'))
     layers = ('(or false FOCUS)', '(if FOCUS true false)', '(f FOCUS n)')
     leaves = ('(old (get n)~)', '(<= n (len data)~)', '(not (== n 0)~)',
               '(if true (at data n) (old n)~)')
@@ -678,10 +695,10 @@ def contextual_forms():
         '(enum Result u8 (Ok 1 (slice T)) (handle 0 FOCUS))',
         '(struct S (layout 32 8) (escape FOCUS 0) (ct u64 24))',
         '(struct S (open-record) (generic T U) (with FOCUS) (pure U))',
-        '(fn f (generic T U (needs lift ((state T)) FOCUS)) ((x T)) U x)',
-        '(fn f (generic T U (needs map (((Pair x y) FOCUS)) U)) () T x)',
-        '(effect E (op load ((op FOCUS)) T (uses (read op))) (op end () T))',
-        '(effect E (op load () T) (op save (((mut x) FOCUS)) T (spec (ensures true))))'))
+        '(contract f (generic T U (needs lift (contract (params (state T)) (returns FOCUS)))) (params (x T)) (returns U))',
+        '(contract f (generic T U (needs map (contract (params (pair FOCUS)) (returns U)))) (params) (returns T))',
+        '(effect E (contract load (params (op FOCUS)) (returns T) (uses (read op))) (contract end (params) (returns T)))',
+        '(effect E (contract load (params) (returns T)) (contract save (params (x FOCUS)) (returns T) (ensures true)))'))
     layers = ('(mut-slice FOCUS)', '(array FOCUS 0xff)', '(array FOCUS 2)')
     leaves = ('(array U 0x10~)', '(ref io.Stream~)', '(mut-ref io.Item~)', '(slice (ref T)~)')
     yield from continuations(sites, layers, leaves)
@@ -693,21 +710,21 @@ def contextual_forms():
              function('(match n (case (or A B) 0) (case (with FOCUS) n))'),
              function('(match n (case (handle FOCUS _) n) (case _ 1))'),
              function('(handle n (with E (op get (((state FOCUS) T)) T n)))'),
-             module('(effect E (op load (((ct FOCUS) T) (x U)) T))'),
-             module('(fn f (generic T (needs a (((pure FOCUS) T)) T)) () T x)'),
-             module('(fn f ((x T) (((op _) FOCUS) U)) T x)'))
+             module('(test "load" (((ct FOCUS) T) (x U)) x)'),
+             module('(fn f ((pure FOCUS)) x)'),
+             module('(fn f (x ((op _) FOCUS)) x)'))
     layers = ('(escape FOCUS _)', '(_ FOCUS (mut y))', '(effect _ FOCUS)')
     yield from continuations(sites, layers, ('(mut cell~)',))
 
     # Calls with those same heads can also be complete expressions. A
     # close inside a proof, method or contract must restore that context.
-    sites = (function(slots='(proof (assert FOCUS) (by simp))'),
-             function(slots='(proof (decreases FOCUS) (show true))'),
+    sites = (function(proof='(proof run (assert FOCUS) (by simp))'),
+             function(proof='(proof run (decreases FOCUS) (show true))'),
              function('(fn ((op T)) (spec (requires FOCUS) (ensures true)) op) n'),
              function('(fn f (x y) (proof (by lemma FOCUS y)) x) n'),
              function('(handle (op n) (with E (op get () T (escape FOCUS n))))'),
              function('(while true (invariant FOCUS true) (decreases n) unit) n'),
-             module('(effect E (op get () T (spec (requires FOCUS) (ensures true))))'),
+             module('(effect E (contract get (params) (returns T) (requires FOCUS) (ensures true)))'),
              module('(struct S (layout 16 8) (inv true FOCUS) (state T 0))'))
     layers = ('(with FOCUS)', '(op n FOCUS)', '(pure (state FOCUS))')
     leaves = ('(len (source n)~)', '(comptime (effect n)~)',
@@ -837,9 +854,9 @@ def reference_forms():
         module('(type View FOCUS) (const top View 0)'),
         module('(struct Frame (layout 32 8) (part FOCUS 8) (tail u64 24))'),
         module('(enum Call u8 (Read 0 FOCUS) (Write 1 u64))'),
-        module('(fn read (generic T (needs open ((v T)) FOCUS)) ((s T)) T s)'),
-        module('(fn read (generic T (needs open ((v FOCUS) (w T)) T)) ((s T)) T s)'),
-        module('(effect Log (op append ((data FOCUS)) unit (uses (read data))))'),
+        module('(contract read (generic T (needs open (contract (params (v T)) (returns FOCUS)))) (params (s T)) (returns T))'),
+        module('(contract read (generic T (needs open (contract (params (v FOCUS) (w T)) (returns T)))) (params (s T)) (returns T))'),
+        module('(effect Log (contract append (params (data FOCUS)) (returns unit) (uses (read data))))'),
         function('(let view (type FOCUS (fetch n))) (return n)'),
         function('(apply (fn ((view FOCUS) (size u64)) size) ptr n)'),
         function('(handle n (with Log (op peek () FOCUS (return n))))'))
@@ -847,15 +864,15 @@ def reference_forms():
     yield from continuations(types, layers, leaves)
 
     values = (
-        module('(axiom alias FOCUS (attach item)) (fn read () u64 0)'),
+        module('(axiom alias FOCUS (attach item)) (contract read (params) (returns u64)) (fn read () 0)'),
         module('(const defaultView View (comptime FOCUS))'),
         module('(struct Frame (inv (bound FOCUS) true) (part View))'),
-        module('(effect Log (op peek () View (spec (ensures (aliases FOCUS result)))))'),
+        module('(effect Log (contract peek (params) (returns View) (ensures (aliases FOCUS result))))'),
         function('(let view (type View FOCUS)) (return n)'),
         function('(apply (fn ((view View)) FOCUS) ptr)'),
         function('(handle (peek) (with Log (op peek () View (escape FOCUS 0))))'),
         function('(set! (at views n ptr) FOCUS) (return n)'),
-        function(slots='(proof (by substitute n FOCUS) (by done))'))
+        function(proof='(proof run (by substitute n FOCUS) (by done))'))
     layers = ('(old FOCUS)', '(at (windows n) FOCUS ptr)', '(type View FOCUS)')
     yield from continuations(values, layers, leaves)
 
@@ -869,7 +886,7 @@ def optional_forms():
                 function('(let item CAST) (return item)'),
                 function('(if true CAST (empty n))'),
                 function('(handle CAST (with Cache (op fetch () Buffer n)))'),
-                function(slots='(proof (by rewrite CAST n) (show true))'))
+                function(proof='(proof run (by rewrite CAST n) (show true))'))
     sites = tuple(site.replace('CAST', cast) for site in contexts
                   for cast in ('(type FOCUS)', '(factory (type FOCUS (load n)))'))
     layers = ('(array FOCUS 0x20)', '(mut-slice FOCUS)', '(slice FOCUS)')
@@ -900,7 +917,7 @@ def arm_forms():
                 function('(match key (case Zero VALUE) (case _ n))'),
                 function('(fn select (x y) (body VALUE)) n'),
                 function('(handle n (with E (op get () T (escape VALUE))))'),
-                function(slots='(spec (requires VALUE) (ensures true))'),
+                function(slots='(requires VALUE) (ensures true)'),
                 module('(const flag bool (comptime VALUE))'))
     shapes = ('(cond FOCUS n)', '(cond (on false n) FOCUS (on last 1) 0)')
     sites = tuple(site.replace('VALUE', shape) for site in contexts for shape in shapes)
@@ -916,10 +933,10 @@ def member_forms():
     # fields and typed parameters before a sibling or the list close.
     sites = (module('(struct Packet (header T) FOCUS (tail U))'),
              module('(struct Frame (open-record) (size u32) FOCUS)'),
-             module('(fn run ((n u64) FOCUS (rest U)) T n)'),
-             module('(fn f (generic T (needs op ((x T) FOCUS) U)) () T x)'),
-             module('(effect Reader (op read ((s S) FOCUS (n u64)) T))'),
-             module('(effect Log (op add ((s S) FOCUS) unit (uses (write s))))'),
+             module('(contract run (params (n u64) FOCUS (rest U)) (returns T))'),
+             module('(contract f (generic T (needs op (contract (params (x T) FOCUS) (returns U)))) (params) (returns T))'),
+             module('(effect Reader (contract read (params (s S) FOCUS (n u64)) (returns T)))'),
+             module('(effect Log (contract add (params (s S) FOCUS) (returns unit) (uses (write s))))'),
              function('(handle n (with E (op get ((x T) FOCUS) T (return x))))'),
              function('(handle n (with E (state s) (op add ((x T) FOCUS (y T)) T x)))'),
              function('(apply (fn ((x T) FOCUS) (use x)) n n)'),
@@ -952,17 +969,15 @@ def layout_forms():
 
 
 def parameter_forms():
-    # Destructured parameters start with a bare left parenthesis, not
-    # a fused head. The diagnostic must mark only that delimiter, not
-    # the binding or the enclosing parameter list.
+    # Patterns with their own type remain valid in tests and handler methods.
     sites = tuple(module(site) for site in (
-        '(fn run (FOCUS) T n)', '(fn run ((prev T) FOCUS (next T)) T n)',
-        '(fn run (generic T (needs f (FOCUS) T)) () T n)',
-        '(fn run (generic T (needs f ((x T) FOCUS) T) (needs g () T)) () T n)',
-        '(effect E (op take (FOCUS) T))',
-        '(effect E (op take ((arg T) FOCUS (next T)) T (uses (read next))))'))
-    sites += (function('(handle n (with E (op get (FOCUS) T n)))'),
-              function('(handle n (with E (state s) (op get ((x T) FOCUS) T n)))'))
+        '(test "one" (FOCUS) n)', '(test "many" ((prev T) FOCUS (next T)) n)',
+        '(test "right" ((prev T) FOCUS) n)', '(test "left" (FOCUS (next T)) n)'))
+    sites += tuple(function(site) for site in (
+        '(handle n (with E (op take (FOCUS) T n)))',
+        '(handle n (with E (op take ((arg T) FOCUS (next T)) T n)))',
+        '(handle n (with E (op get (FOCUS) T n)))',
+        '(handle n (with E (state s) (op get ((x T) FOCUS) T n)))'))
     for ty in nested_forms('T', ('(array FOCUS 7)', '(slice FOCUS)')):
         leaves = tuple(f'( {binding} {ty}~)' for binding in
                        ('(mut n)', '(Pair n _)', '((mut n) tail)', '(op (mut n) (state v))'))
@@ -971,68 +986,65 @@ def parameter_forms():
 
 
 def contract_forms():
-    # Resume after ENSURES has already closed. A declared or local
-    # function may continue with a proof, but an operation must end.
-    sites = (function(slots='FOCUS'), function(bounds='', slots='FOCUS (proof (by done))'),
-             function('(fn aux (x) FOCUS (body x)) n'),
+    # Local expressions keep their own compact spec. In a declaration
+    # the contract is a header, not a slot inside an executable body.
+    local = (function('(fn aux (x) FOCUS (body x)) n'),
              function('(fn ((x T)) FOCUS (proof (show true)) x) n'),
              function('(apply (fn () FOCUS n))'),
-             function('(let f (fn inner ((v T)) FOCUS (proof (by done)) v)) (f n)'),
-             module('(effect E (op get () T FOCUS))'),
-             module('(effect E (op get () T (uses) FOCUS) (op drop () unit))'),
-             module('(effect E (op get ((p T)) T (uses (read p)) FOCUS))'),
-             module('(effect E (op first () T) (op last () unit (uses) FOCUS))'))
+             function('(let f (fn inner ((v T)) FOCUS (proof (by done)) v)) (f n)'))
+    declared = tuple(module(site) for site in (
+        'FOCUS (fn get () n)', '(fn get () n) FOCUS (proof get (by done))',
+        '(effect E FOCUS)', '(effect Droppable FOCUS (contract drop (params) (returns unit)))',
+        '(effect E (contract first (params) (returns T)) FOCUS)',
+        '(effect Sequenced FOCUS (contract last (params (p T)) (returns T) (uses (read p))))'))
     for term in nested_forms('(valid (old n))', ('(or false FOCUS)', '(not FOCUS)')):
-        leaves = (f'(spec (ensures {term})~)', f'(spec (ensures {term} true)~)',
-                  f'(spec (requires {term}) (ensures true)~)',
-                  f'(spec (requires true) (ensures true {term})~)')
-        for site in sites:
-            yield from marked_forms(site, leaves)
+        clauses = (f'(ensures {term})', f'(ensures {term} true)',
+                   f'(requires {term}) (ensures true)',
+                   f'(requires true) (ensures true {term})')
+        for site in local:
+            yield from marked_forms(site, (f'(spec {row}~)' for row in clauses))
+        for site in declared:
+            yield from marked_forms(site, (f'(contract get (params) (returns T) {row}~)'
+                                           for row in clauses))
 
 
 def need_forms():
-    # The result type ends a NEEDS clause. The next opener may start
-    # another operation requirement or, after GENERIC closes, the
-    # parameters of the enclosing function.
-    sites = tuple(module(site) for site in (
-        '(fn route (generic T FOCUS) () T x)',
-        '(fn route (generic T U FOCUS (needs stop () U)) ((x T)) U x)',
-        '(fn route (generic T (needs init () T) FOCUS) ((x T)) T x)',
-        '(fn route (generic T U (needs init () U) FOCUS (needs end () T)) () T x)',
-        '(fn route (generic T (needs end () T) FOCUS (needs init () T)) () T x)',
-        '(fn route (generic T (needs step ((s T)) T) FOCUS) ((x T) (rest (slice T))) T x)',
-        '(fn route (generic T U (needs merge ((t T) (u U)) T) FOCUS) ((x T)) T x)',
-        '(fn route (generic T U V FOCUS (needs apply ((u U)) V)) ((x T)) V x)'))
-    operations = ('make ()', 'read ((n u32))', 'join ((x T) (y T))',
-                  'shift (((mut pos) T) (data (mut-slice T)))')
+    slots = ('T FOCUS', 'T U FOCUS (needs stop (Stop U))',
+             'T (needs init (Init T)) FOCUS',
+             'T U (needs init (Init U)) FOCUS (needs end (End T))',
+             'T (needs end (End T)) FOCUS (needs init (Init T))',
+             'T (needs step (contract (params (s T)) (returns T))) FOCUS',
+             'T U (needs merge (contract (params (t T) (u U)) (returns T))) FOCUS',
+             'T U V FOCUS (needs apply (contract (params (u U)) (returns V)))')
+    operations = (('make', ''), ('read', '(n u32)'), ('join', '(x T) (y T)'),
+                  ('shift', '(pos T) (data (mut-slice T))'))
     for ty in nested_forms('(ref T)', ('(array FOCUS 7)', '(slice FOCUS)')):
-        leaves = tuple(f'(needs {op} {ty}~)' for op in operations)
-        for site in sites:
+        leaves = tuple(f'(needs {name} (contract (params {args}) (returns {ty}))~)'
+                       for name, args in operations)
+        for slot in slots:
+            site = module(f'(contract route (generic {slot}) (params (x T)) (returns T))')
             yield from marked_forms(site, leaves)
 
 
 def operation_forms():
-    # A completed SPEC inside an operation must return to the OP
-    # opener. In particular the next OP belongs to the effect, not to
-    # the operation whose postcondition just ended.
+    end = '(contract end (params) (returns unit))'
     sites = tuple(module(f'(effect Source {ops})') for ops in (
-        'FOCUS', '(op size () u64) FOCUS', '(op reset () unit) FOCUS (op end () unit)',
-        '(op start () unit) FOCUS (op end () unit)'))
-    headers = ('get () T', 'take ((n u64)) T (uses)',
-               'read ((p (ref T))) T (uses (read p))',
-               'copy ((p (ref T)) (q (mut-ref T))) unit (uses (read p) (write q))')
+        'FOCUS', '(contract size (params) (returns u64)) FOCUS',
+        f'(contract reset (params) (returns unit)) FOCUS {end}',
+        f'(contract start (params) (returns unit)) FOCUS {end}'))
+    headers = ('get (params) (returns T)', 'take (params (n u64)) (returns T) (uses)',
+               'read (params (p (ref T))) (returns T) (uses (read p))',
+               'copy (params (p (ref T)) (q (mut-ref T))) (returns unit) (uses (read p) (write q))')
     for expr in nested_forms('(ok (old state))', ('(not FOCUS)', '(and ready FOCUS)')):
-        leaves = tuple(f'(op {header} (spec {pre}(ensures {expr}))~)'
+        leaves = tuple(f'(contract {header} {pre}(ensures {expr})~)'
                        for header in headers for pre in ('', '(requires ready) '))
         for site in sites:
             yield from marked_forms(site, leaves)
 
 
 def proof_forms():
-    # The proof's close restores a declaration body or the single
-    # expression of a local function, even after a nested proof term.
-    sites = (function(slots='FOCUS'), function(bounds='', slots='FOCUS'),
-             function(slots='(spec (ensures true)) FOCUS'),
+    sites = (function(proof='FOCUS'), function(bounds='', proof='FOCUS'),
+             function(slots='(ensures true)', proof='FOCUS'),
              function('(fn helper (x) FOCUS x) n'),
              function('(fn helper ((v T)) (spec (ensures true)) FOCUS v) n'),
              function('(map (fn (n) FOCUS (callable n)) xs)'),
@@ -1046,7 +1058,9 @@ def proof_forms():
         leaves = (f'(proof (show {expr})~)', f'(proof (by induction n {expr})~)',
                   f'(proof (assert {expr}) (by apply x)~)',
                   f'(proof (decreases n) (show {expr})~)')
-        for site in sites:
+        for site in sites[:3]:
+            yield from marked_forms(site, (row.replace('(proof ', '(proof run ') for row in leaves))
+        for site in sites[3:]:
             yield from marked_forms(site, leaves)
 
 
@@ -1057,9 +1071,9 @@ def declaration_forms():
     sites = tuple(module(site) for site in (
         'FOCUS', '(axiom init true) FOCUS (const last T 1)',
         '(axiom a true) (axiom b false) FOCUS', '(checked-slices) FOCUS',
-        '(type Prev U) FOCUS (type Next V)', '(const start T 0) FOCUS (fn stop () T x)',
+        '(type Prev U) FOCUS (type Next V)', '(const start T 0) FOCUS (contract stop (params) (returns T)) (fn stop () x)',
         '(struct Cell (value T)) FOCUS (enum Flag u8 (Off 0) (On 1))',
-        '(effect Clock (op now () u64)) FOCUS (effect Device (op read () U))'))
+        '(effect Clock (contract now (params) (returns u64))) FOCUS (effect Device (contract read (params) (returns U)))'))
     for ty in nested_forms('(mut-ref io.State)', ('(slice FOCUS)', '(array FOCUS 11)')):
         leaves = (f'(type Alias {ty}~)', f'(type Table (array {ty} 32)~)',
                   f'(type Input (slice {ty})~)', f'(type Output (mut-slice {ty})~)')
@@ -1077,8 +1091,8 @@ def decreases_forms():
     # DECREASES is a proof step and a loop clause. After its sole
     # operand, a proof may close or resume with another step, but the
     # loop still requires a body. Include nested loops of both kinds.
-    sites = (function(slots='(proof FOCUS)'),
-             function(slots='(proof (by init) FOCUS (show true))'),
+    sites = (function(proof='(proof run FOCUS)'),
+             function(bounds='', proof='(proof run FOCUS (by init) (show true))'),
              function('(fn count (x) (proof FOCUS (assert true)) x) n'),
              function('(apply (fn ((t T)) (proof (show true) FOCUS) t) n)'),
              function('(for i 0 n FOCUS (use i)) n'),
@@ -1136,8 +1150,8 @@ def mutable_forms():
     sites = (function('(let FOCUS pair) n'), function('(let (Cell FOCUS tail) row) n'),
              function('(let (head FOCUS) row) n'),
              function('(match row (case (Cell FOCUS rest) n) (case _ 0))'),
-             module('(fn run ((FOCUS T)) U n)'),
-             module('(effect E (op read ((FOCUS T) (v T)) U))'),
+             module('(fn run (FOCUS) n)'),
+             module('(test "read" ((FOCUS T) (v T)) n)'),
              function('(apply (fn ((x T)) (body (let FOCUS x) n)) row)'),
              function('(handle n (with E (op get ((FOCUS T)) U n)))'))
     layers = ('(Pair FOCUS rest)', '(Head item FOCUS)')
@@ -1191,7 +1205,7 @@ def initializer_forms():
              function('(handle n (with Log (op get () T (escape FOCUS n))))'),
              function('(match n (case (Some v) FOCUS v) (case None 0))'),
              function('(for i FOCUS n (collect i)) n'),
-             function(slots='(proof (by rewrite FOCUS n) (by done))'),
+             function(proof='(proof run (by rewrite FOCUS n) (by done))'),
              module('(const table T (comptime FOCUS))'),
              module('(struct View (inv (valid FOCUS) true) (cell T))'))
     for ty in nested_forms('(ref io.Word)', ('(slice FOCUS)', '(array FOCUS 0x20)')):
@@ -1209,7 +1223,7 @@ def assertion_forms():
     # by a statement or another case. Neither may take another operand.
     proofs = ('(proof FOCUS)', '(proof (decreases n) FOCUS (show ok))',
               '(proof (by init) FOCUS)', '(proof (show ready) FOCUS (by done))')
-    sites = tuple(function(slots=proof) for proof in proofs)
+    sites = tuple(function(proof=proof.replace('(proof ', '(proof run ')) for proof in proofs)
     sites += tuple(function(f'(apply (fn check ((x T)) {proof} x) n)') for proof in proofs)
     sites += tuple(function(site) for site in (
         'FOCUS (return n)', '(return (body FOCUS n))', '(when ready FOCUS) n',
@@ -1251,9 +1265,9 @@ def show_forms():
     # followed by a close. Test declared and local proofs alike.
     proofs = ('(proof FOCUS)', '(proof (show ready) FOCUS (show done))',
               '(proof (by init) FOCUS (assert ready))',
-              '(proof (assert ok) FOCUS (decreases n))',
+              '(proof (decreases n) (assert ok) FOCUS)',
               '(proof (decreases n) FOCUS (by finish))')
-    sites = tuple(function(slots=proof) for proof in proofs)
+    sites = tuple(function(proof=proof.replace('(proof ', '(proof run ')) for proof in proofs)
     sites += tuple(function(f'(let f (fn ((x T)) {proof} x)) (f n)') for proof in proofs)
     for term in nested_forms('(ready n)', ('(and ok FOCUS)', '(not FOCUS)')):
         leaves = (f'(show {term}~)', f'(show (old {term})~)',
@@ -1276,8 +1290,8 @@ def length_forms():
         '(while ok (invariant FOCUS ready) (step)) n',
         '(when (== FOCUS n) (step)) n', '(cond (on ready FOCUS) n)',
         '(if active FOCUS (len other))', '(return (body (fetch) FOCUS))'))
-    sites += (function(slots='(spec (requires (< n FOCUS)) (ensures ok))'),
-              function(slots='(proof (by length FOCUS n) (show done))'),
+    sites += (function(slots='(requires (< n FOCUS)) (ensures ok)'),
+              function(proof='(proof run (by length FOCUS n) (show done))'),
               module('(const width u64 (comptime FOCUS))'),
               module('(struct Row (inv (<= FOCUS n) ready) (size u64))'))
     for data in nested_forms('(read-block n)', ('(tail FOCUS)', '(if ok FOCUS backup)')):
@@ -1320,7 +1334,13 @@ def snapshot_forms():
              '(spec (requires active) (ensures ok FOCUS))',
              '(proof (by step FOCUS n) (show ok))', '(proof (by init n FOCUS))',
              '(proof (assert FOCUS) (by advance n))', '(proof (show FOCUS))')
-    sites = tuple(function(slots=slot) for slot in slots)
+    sites = (function(slots='(ensures FOCUS)'), function(slots='(ensures stable FOCUS ready)'),
+             function(slots='(requires FOCUS ok) (ensures done)'),
+             function(slots='(requires active) (ensures ok FOCUS)'),
+             function(proof='(proof run (by step FOCUS n) (show ok))'),
+             function(proof='(proof run (by init n FOCUS))'),
+             function(proof='(proof run (assert FOCUS) (by advance n))'),
+             function(proof='(proof run (show FOCUS))'))
     sites += tuple(function(f'(let f (fn ((v T)) {slot} v)) (f n)') for slot in slots)
     for expr in nested_forms('(valid ptr)', ('(and live FOCUS)', '(not FOCUS)')):
         leaves = (f'(old {expr}~)', f'(old (if ok {expr} false)~)',
@@ -1361,9 +1381,9 @@ def negation_forms():
         '(and ok FOCUS done)', '(or FOCUS more)', '(assert FOCUS) n',
         '(return (if done FOCUS true))', '(let paused FOCUS) paused',
         '(fn test (v) (not FOCUS)) n'))
-    sites += (function(slots='(spec (requires FOCUS ok) (ensures ready))'),
-              function(slots='(spec (ensures ok FOCUS))'),
-              function(slots='(proof (by exclude FOCUS n) (show done))'),
+    sites += (function(slots='(requires FOCUS ok) (ensures ready)'),
+              function(slots='(ensures ok FOCUS)'),
+              function(proof='(proof run (by exclude FOCUS n) (show done))'),
               module('(struct Flag (inv FOCUS ready) (bit bool))'))
     for pred in nested_forms('(blocked n)', ('(or closed FOCUS)', '(not FOCUS)')):
         leaves = (f'(not {pred}~)', f'(not (== {pred} false)~)',
@@ -1418,8 +1438,8 @@ def comparison_forms():
         '(while FOCUS (advance)) n', '(for i 0 n (invariant valid FOCUS) (step)) n',
         '(and FOCUS ready)', '(or stopped FOCUS done)',
         '(not FOCUS)', '(assert FOCUS) n', '(return FOCUS)'))
-    sites += (function(slots='(spec (requires valid FOCUS live) (ensures valid))'),
-              function(slots='(proof (show FOCUS) (by close n))'))
+    sites += (function(slots='(requires valid FOCUS live) (ensures valid)'),
+              function(proof='(proof run (show FOCUS) (by close n))'))
     for term in nested_forms('(offset n)', ('(- limit FOCUS)', '(next FOCUS)')):
         leaves = tuple(f'({op} {term} (bound n)~)' for op in ('<', '<=', '==', '!=', '>=', '>'))
         for site in sites:
@@ -1519,11 +1539,11 @@ def array_extent_forms():
         '(const mask FOCUS 0)', '(struct Header (layout 128 8) (keys FOCUS 24))',
         '(struct Frame (items FOCUS) (count u32))',
         '(enum Packet u8 (Data 3 FOCUS) (End 4))',
-        '(fn get ((table FOCUS) (n u64)) T n)',
-        '(fn fetch (generic T (needs read () FOCUS)) () T x)',
-        '(fn rows () FOCUS (uses linux) (load))',
-        '(effect Log (op save ((row FOCUS)) unit (uses (read row))))',
-        '(effect Storage (op read () FOCUS) (op reset () unit))'))
+        '(contract get (params (table FOCUS) (n u64)) (returns T))',
+        '(contract fetch (generic T (needs read (contract (params) (returns FOCUS)))) (params) (returns T))',
+        '(contract rows (params) (returns FOCUS) (uses linux))',
+        '(effect Log (contract save (params (row FOCUS)) (returns unit) (uses (read row))))',
+        '(effect Storage (contract read (params) (returns FOCUS)) (contract reset (params) (returns unit)))'))
     sites += tuple(function(site) for site in (
         '(let data (type FOCUS 1)) n', '(type (mut-slice FOCUS) (view data))',
         '(apply (fn ((items FOCUS) (index T)) index) table n)',
@@ -1540,11 +1560,12 @@ def attribute_forms():
     # Attribute heads also serve as parameter labels. After a nested
     # result type the same head takes no argument, one integer or one
     # name. Only a close may resume the signature or start the body.
-    signatures = ('(fn run PARAMS TYPE FOCUS 0)',
-                  '(fn copy PARAMS TYPE FOCUS (uses) n)',
-                  '(fn get PARAMS TYPE FOCUS (spec (ensures true)) n)',
-                  '(fn make PARAMS TYPE FOCUS (bounds (stack 32) (steps 50)) value)')
-    params = ('()', '((ct T))', '((intrinsic T))', '((stack-fuel T))')
+    signatures = ('(contract run PARAMS (returns TYPE) FOCUS)',
+                  '(contract copy PARAMS (returns TYPE) (uses) FOCUS)',
+                  '(contract get PARAMS (returns TYPE) FOCUS (ensures true))',
+                  '(contract make PARAMS (returns TYPE) (bounds (stack 32) (steps 50)) FOCUS)')
+    params = ('(params)', '(params (ct T))', '(params (intrinsic T))',
+              '(params (stack-fuel T))')
     leaves = ('(ct~)', '(stack-fuel 3~)', '(intrinsic split-lt-u64~)',
               '(intrinsic sha256-block~)')
     for ty in nested_forms('(mut-ref Item)', ('(array FOCUS 9)', '(mut-slice FOCUS)')):
@@ -1561,10 +1582,10 @@ def slice_element_forms():
         '(type Data FOCUS)', '(type Block (array FOCUS 8))',
         '(const empty FOCUS 0)', '(struct Index (layout 64 8) (chunk FOCUS 16))',
         '(struct Row (key T) (tail FOCUS))', '(enum Entry u8 (Chunk 5 FOCUS) (End 6))',
-        '(fn run ((chunk FOCUS) (end T)) T end)', '(fn read () FOCUS (uses) data)',
-        '(fn run (generic T (needs read ((src T)) FOCUS)) () T n)',
-        '(effect Reader (op page () FOCUS) (op done () bool))',
-        '(effect Sink (op put ((v FOCUS)) unit (uses (read v))))'))
+        '(contract run (params (chunk FOCUS) (end T)) (returns T))', '(contract read (params) (returns FOCUS) (uses))',
+        '(contract run (generic T (needs read (contract (params (src T)) (returns FOCUS)))) (params) (returns T))',
+        '(effect Reader (contract page (params) (returns FOCUS)) (contract done (params) (returns bool)))',
+        '(effect Sink (contract put (params (v FOCUS)) (returns unit) (uses (read v))))'))
     sites += tuple(function(site) for site in (
         '(return (type FOCUS))', '(let dst (type FOCUS src)) (len dst)',
         '(type (array FOCUS 0x10) data)', '(apply (fn ((v FOCUS)) v) data)',
@@ -1579,12 +1600,13 @@ def slice_element_forms():
 def budget_forms():
     # After STEPS the entire BOUNDS clause must end. Resume with a
     # contract, proof or body after signatures with and without effects.
-    signatures = ('(fn read () TYPE', '(fn get ((v T)) TYPE (uses (read v))',
-                  '(fn step (generic T) ((x T)) TYPE (uses)',
-                  '(fn copy ((p T)) TYPE (ct) (uses (write p))')
-    tails = (('TYPE', 'value)'), ('(slice TYPE)', '(spec (ensures true)) (return n))'),
-             ('(array TYPE 4)', '(proof (by done)) n)'),
-             ('(array TYPE 8)', '(spec (ensures ok)) (proof (show ok)) (load p))'))
+    signatures = ('(contract read (params) (returns TYPE)',
+                  '(contract get (params (v T)) (returns TYPE) (uses (read v))',
+                  '(contract step (generic T) (params (x T)) (returns TYPE) (uses)',
+                  '(contract copy (params (p T)) (returns TYPE) (uses (write p))')
+    tails = (('TYPE', ')'), ('(slice TYPE)', '(ensures true))'),
+             ('(array TYPE 4)', '(ct))'),
+             ('(array TYPE 8)', '(ensures ok)) (proof copy (show ok))'))
     leaves = ('(bounds (stack 0) (steps 1)~)', '(bounds (stack 8) (steps 0xff)~)',
               '(bounds (stack 16) (heap 0) (steps 8)~)',
               '(bounds (stack 0x40) (heap 128) (steps 1024)~)')
@@ -1600,13 +1622,14 @@ def resource_limit_forms():
     # STACK and HEAP each take exactly one integer. After closing STACK
     # the parent accepts either HEAP or STEPS. After HEAP only STEPS is
     # possible, even when another clause follows the enclosing bounds.
-    headers = ('(fn load () RESULT', '(fn save ((src T)) RESULT (uses (read src))',
-               '(fn copy (generic T) ((item T)) RESULT (stack-fuel 2)',
-               '(fn put ((dst T)) RESULT (ct) (uses (write dst))')
-    continuations = (('TYPE', '', '(steps 1)) value)'),
-                     ('(array TYPE 4)', '(heap 8) ', '(steps 10)) (spec (ensures ok)) n)'),
-                     ('(array (slice TYPE) 8)', '', '(steps 0x40)) (proof (by done)) (return v))'),
-                     ('(mut-slice TYPE)', '(heap 0) ', '(steps 256)) (let x (copy n)) x)'))
+    headers = ('(contract load (params) (returns RESULT)',
+               '(contract save (params (src T)) (returns RESULT) (uses (read src))',
+               '(contract copy (generic T) (params (item T)) (returns RESULT)',
+               '(contract put (params (dst T)) (returns RESULT) (ct) (uses (write dst))')
+    continuations = (('TYPE', '', '(steps 1)))'),
+                     ('(array TYPE 4)', '(heap 8) ', '(steps 10)) (ensures ok))'),
+                     ('(array (slice TYPE) 8)', '', '(steps 0x40)) (stack-fuel 2))'),
+                     ('(mut-slice TYPE)', '(heap 0) ', '(steps 256)) (requires true))'))
     sizes = ('0', '1', '0x7f', '1024')
     stacks = tuple(f'(stack {size}~)' for size in sizes)
     heaps = tuple(f'(heap {size}~)' for size in sizes)
@@ -1652,6 +1675,9 @@ def recovery_boundaries(cli, grammars):
         note = "  = note: expected ')'"
         if child.startswith('(match '):
             note += " or '(case ...)'"
+        elif child.startswith('(proof run '):
+            note = ("  = note: expected '(assert ...)', '(by ...)', '(show ...)', ')', "
+                    "'(calc ...)' or '(cases ...)' (and 3 more)")
         elif child.startswith('(proof '):
             note = ("  = note: expected '(assert ...)', '(by ...)', '(decreases ...)', "
                     "'(show ...)' or ')'")
@@ -1694,7 +1720,7 @@ def recovery_boundaries(cli, grammars):
                     mark = '|    ' + '-' * len(stream[opener]) + ' ' + secondary
                     assert any(part.endswith(mark) for part in lines), lines
                 elif mode == 'fmt':
-                    assert tokens(results[0].stdout.decode()) == stream
+                    assert tokens(results[0].stdout.decode()) == canonical_tokens(stream)
             if reason:
                 refused += 1
             else:
@@ -1845,10 +1871,10 @@ def verify(exe, bench):
     src = function(
         '(when true (assert true) (for i 0 n (assert true))) '
         '(for i 0 n (assert true)) (while false (assert true)) (return n)',
-        SPEC+PROOF)
+        SPEC, proof=PROOF)
     src = src.replace('(import io)', '(import io) (axiom hw true) (checked-slices)')
     formatted = exe.text('fmt', data=src.replace(' ', '\n\n\n'))
-    assert re.findall(r'\n\n +[(]([\w-]+)', formatted) == ['axiom', 'checked-slices', 'fn', 'when', 'while', 'return']
+    assert re.findall(r'\n\n +[(]([\w-]+)', formatted) == ['axiom', 'checked-slices', 'contract', 'fn', 'while', 'return', 'proof']
     assert '\n\n\n' not in formatted and '(when true\n      (assert' in formatted
     assert '      (assert true)\n      (for i 0 n\n' in formatted
     # Flat single-action guards stay on one line up to 88 columns including closes.
@@ -1891,9 +1917,10 @@ def verify(exe, bench):
         assert exe.text('fmt', data=perturbed) == src
         assert exe.text('audit', data=perturbed) == exe.text('audit', f)
     audit = exe.text('audit',*FILES)
-    assert audit.count('(fn ')==audit.count('(spec')==6 and '(axiom put8 ' in audit
+    assert audit.count('(fn ') == audit.count('(contract ') == 6
+    assert '(ensures (exec-header out entry))' in audit and '(axiom ' not in audit
     assert not any(t in audit for t in ['(proof','(body','(invariant'])
-    assert exe.text('audit', data=function(slots=SPEC)) == exe.text('audit', data=function(slots=SPEC+PROOF))
+    assert exe.text('audit', data=function(slots=SPEC)) == exe.text('audit', data=function(slots=SPEC, proof=PROOF))
     print(f'negative_rejections={len(bad)} tests_passed={len(bad)+len(good)+len(FILES)+corpus_tests+item_tests+resume_tests} '
           f'spec_audit_lines={len(audit.splitlines())}')
     grammar_examples.run()

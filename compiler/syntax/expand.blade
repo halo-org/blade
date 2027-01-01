@@ -266,7 +266,7 @@
     (when
       (or
         (in-triple context Tok.Module Tok.Fn Tok.Body)
-        (in-pair context Tok.LegacyFn Tok.Proof)
+        (== context Tok.Proof)
         (in-pair context Tok.Contract Tok.Effect)
         (in-triple context Tok.Then Tok.Else Tok.GhostFn)
         (in-triple context Tok.For Tok.While Tok.When))
@@ -552,12 +552,58 @@
     (set! c.out.used 0)
     changed)
 
-  (contract requested (params (src (slice u8)) (tokens (mut-slice Token)))
-    (returns bool)
-    (uses (read src) (write tokens))
-    (bounds (stack 672) (steps 1125899906842624)))
+  (contract has-macros (params (src (slice u8)) (tokens (slice Token))) (returns bool)
+    (uses (read src tokens))
+    (bounds (stack 144) (steps 274877906944)))
 
-  (fn requested (src tokens)
+  (fn has-macros (src tokens)
+    (let n (len tokens))
+    (for i 0 n
+      (invariant (<= i n))
+      (let t (ref (at tokens i)))
+      (when (== t.kind Tok.Macro) (return true))
+      (when (and (== t.kind Tok.Head) (>= t.size 7))
+        (let x (window src t.start t.size))
+        (when
+          (or
+            (matches-word x "for-fields")
+            (matches-word x "for-variants")
+            (matches-word x "stringify")
+            (matches-word x "type-is")
+            (matches-word x "when-type")
+            (and
+              (or
+                (matches-word x "type-name")
+                (matches-word x "field-count")
+                (matches-word x "variant-count"))
+              (< (second-index i) n)
+              (== (at tokens (second-index i) kind) Tok.Close)))
+          (return true))))
+
+    false)
+
+  (contract requested (params (c (ref Driver)) (slot u64) (tokens (mut-slice Token)))
+    (returns bool)
+    (uses (read c) (write tokens))
+    (bounds (stack 744) (steps 1125899906842624)))
+
+  (fn requested (c slot tokens)
+    (let start (at c.files slot start))
+    (let bytes (- (at c.files slot end) start))
+    (let src (window c.source start bytes))
+    (let saved (view-as Token c.calls))
+    (let cursor (+ 128 start))
+    (let (mut known) false)
+    (when (and (!= c.std 0) (< slot 128) (<= (+ cursor bytes) (len saved)))
+      (let n (u64 (at saved slot kind)))
+      (when
+        (and
+          (> n 0)
+          (<= n bytes)
+          (== (at saved slot start) start)
+          (== (at saved slot size) bytes))
+        (when (not (has-macros src (window saved cursor n))) (return false))
+        (set! known true)))
     (let (mut candidate) false)
     (for i 0 (len src)
       (invariant (<= i (len src)))
@@ -585,30 +631,9 @@
           (set! candidate true))))
 
     (when (not candidate) (return false))
+    (when known (return true))
     (let n (lex src tokens))
-    (for i 0 n
-      (invariant (<= i n))
-      (let t (at tokens i))
-      (when (== t.kind Tok.Macro) (return true))
-      (when (and (== t.kind Tok.Head) (>= t.size 7))
-        (let x (window src t.start t.size))
-        (when
-          (or
-            (matches-word x "for-fields")
-            (matches-word x "for-variants")
-            (matches-word x "stringify")
-            (matches-word x "type-is")
-            (matches-word x "when-type")
-            (and
-              (or
-                (matches-word x "type-name")
-                (matches-word x "field-count")
-                (matches-word x "variant-count"))
-              (< (second-index i) n)
-              (== (at tokens (second-index i) kind) Tok.Close)))
-          (return true))))
-
-    false)
+    (return (has-macros src (window tokens 0 n))))
 
   (contract expand-sources
     (params
@@ -619,7 +644,7 @@
       (first u64)
       (inputs u64)) (returns u64)
     (uses (trust Session.linux-io) linux (write c tokens) (read table plan))
-    (bounds (stack 20160) (steps 9223372036854775808))
+    (bounds (stack 16416) (steps 9223372036854775808))
     (ensures (<= result inputs)))
 
   (fn expand-sources (c tokens table plan first inputs)
@@ -639,14 +664,12 @@
         (let path (argv (+ first f)))
         (set! (at c.files f end) (read-source path c.source base))
         (when (>= (at c.files f end) (len c.source)) (return 0)))
-      (when
-        (and
-          (not active)
-          (requested (window c.source base (- (at c.files f end) base)) tokens))
-        (set! active true))
+      (when (and (not active) (requested c f tokens)) (set! active true))
       (set! base (at c.files f end)))
 
     (when (not active) (return inputs))
+    (when (and (nonzero-word c.std) (nonzero-word (len c.calls)))
+      (set! (at (view-as Token c.calls) 0 kind) 0))
     (when (not (expand-buffered c tokens files)) (return 0))
     (return inputs))
 
