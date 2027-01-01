@@ -600,20 +600,20 @@ def walk_fixture(temp):
     lines = ['(module Scale', '  (export main)', '  (import)']
     for i in range(499):
         op = f'step{i-1}' if i else '+'
-        lines.extend(f'''  (fn step{i} ((x{i} u64) (y{i} u64)) u64
+        lines.extend(f'''  (contract step{i} (params (x{i} u64) (y{i} u64)) (returns u64)
     (uses)
-    (bounds (stack 65536) (heap 0) (steps 8192))
-
+    (bounds (stack 65536) (heap 0) (steps 8192)))
+  (fn step{i} (x{i} y{i})
     (let a{i} ({op} x{i} y{i}))
     (let b{i} (^ a{i} {i}))
     (let c{i} (+ b{i} x{i}))
     (let d{i} (* c{i} 9))
     (let e{i} (^ d{i} y{i}))
     (return e{i}))'''.splitlines())
-    lines.extend('''  (fn main () u64
+    lines.extend('''  (contract main (params) (returns u64)
     (uses)
-    (bounds (stack 65536) (heap 0) (steps 8192))
-
+    (bounds (stack 65536) (heap 0) (steps 8192)))
+  (fn main ()
     (let x (step498 1 2))
     (let y (& x 255))
     (return y))'''.splitlines())

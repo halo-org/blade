@@ -6,30 +6,27 @@
 
   (axiom unlink-path (nr 263) (args folder path flags))
 
-  (struct Fixture
-    (s ProveSession)
-    (file (array u8 10240))
-    (store (array u32 2560))
-    (index (array ProofSlot 64))
+  (struct ContextData
     (terms (array u32 6))
     (assumptions (array u32 2))
     (literals (array u32 1))
     (digest (array u32 8))
-    (vc ProofContext)
+    (vacant (array u32 1)))
+
+  (struct Fixture
     (pool (array u32 60))
-    (jobs (array ProofJob 64))
     (keys (array u8 2048))
     (revised (array u8 32))
     (stale (array u8 32))
-    (stacks (mut-slice ProofStack))
     (scratch (array u64 24))
     (serial (array ProofResult 64))
     (results (array ProofResult 64)))
 
-  (fn create-directory ((path (mut-slice u8))) bool
+  (contract create-directory (params (path (mut-slice u8))) (returns bool)
     (uses linux (syscall make-dir) (write path))
-    (bounds (stack 136) (heap 0) (steps 563))
+    (bounds (stack 136) (heap 0) (steps 563)))
 
+  (fn create-directory (path)
     (let prefix "/tmp/blade-session-")
     (let (mut ts) (type (array u64 2)))
     (when (!= (clock_gettime 1 ts) 0) (return false))
@@ -43,21 +40,43 @@
 
     (return (== (syscall2 83 (ptr path) 448) 0)))
 
-  (fn setup ((f (ref Fixture))) bool
-    (uses (write f))
-    (bounds (stack 4392) (heap 0) (steps 10094224326827823))
+  (contract fill
+    (params
+      (vc (mut-ref ProofContext))
+      (terms (slice u32))
+      (empty (slice u32))
+      (assumptions (slice u32))
+      (literals (slice u32))
+      (digest (slice u32))) (returns unit)
+    (uses (write vc) (read terms empty assumptions literals digest))
+    (bounds (stack 128) (steps 64)))
 
-    (set! f.s.file f.file)
-    (set! f.s.store f.store)
-    (set! f.s.index f.index)
-    (set! (at f.terms 0) 1)
-    (set! (at f.terms 1) 1)
-    (set! (at f.assumptions 1) 1)
-    (let empty (window f.terms 0 0))
+  (fn fill (vc terms empty assumptions literals digest)
+    (set! vc.terms terms)
+    (set! vc.children empty)
+    (set! vc.assumptions assumptions)
+    (set! vc.literals literals)
+    (set! vc.definitions empty)
+    (set! vc.goal 0)
+    (set! vc.digest digest))
+
+  (contract setup (params (f (mut-ref Fixture)) (data (mut-ref ContextData)))
+    (returns bool)
+    (uses (write f data))
+    (bounds (stack 4424) (heap 0) (steps 10094224326839229)))
+
+  (fn setup (f data)
+    (set! (at data.terms 0) 1)
+    (set! (at data.terms 1) 1)
+    (set! (at data.assumptions 1) 1)
+    (let empty (window data.vacant 0 0))
     (let (mut buf) (type (array u8 512)))
-    (set! f.vc (ProofContext f.terms empty f.assumptions f.literals empty 0 f.digest))
-    (let context (view-as u8 f.digest))
-    (when (not (context-digest (ref f.vc) buf context)) (return false))
+    (let seed
+      (ProofContext data.terms empty data.assumptions data.literals empty 0 empty))
+    (when (not (context-digest (ref seed) buf (view-as u8 data.digest))) (return false))
+    (let vc
+      (ProofContext data.terms empty data.assumptions data.literals empty 0
+        data.digest))
     (set! (at f.pool 0) 0x32435042)
     (set! (at f.pool 1) 2)
     (set! (at f.pool 2) 1)
@@ -65,10 +84,10 @@
     (set! (at f.pool 5) 1)
     (set! (at f.pool 6) 1)
     (for i 0 8
-      (set! (at f.pool (+ i 8)) (at f.digest i)))
+      (set! (at f.pool (+ i 8)) (at data.digest i)))
 
     (for i 0 6
-      (set! (at f.pool (+ i 16)) (at f.terms i)))
+      (set! (at f.pool (+ i 16)) (at data.terms i)))
 
     (set! (at f.pool 22) 1)
     (set! (at f.pool 24) 1)
@@ -81,58 +100,81 @@
     (let (mut api) (type (array u8 32)))
     (let (mut caller-api) (type (array u8 32)))
     (let (mut types) (type (array u8 4)))
-    (let (mut deps) (type (array ProofDependency 1)))
     (when (not (policy-digest "x86_64" "Core" "checked" types buf policy))
       (return false))
     (when (not (contract-digest "M.f" "x>=0" types buf api)) (return false))
     (when (not (contract-digest "M.g" "x>=0" types buf caller-api)) (return false))
-    (let (mut callee) (ProofInputs 0 policy api "x" "" (window deps 0 0) context))
-    (let (mut caller) (ProofInputs 1 policy caller-api "f(x)" "" deps context))
-    (set! (at deps 0) (ProofDependency "M.f" "contract" api))
-    (when (not (session-key (ref callee) (ref f.vc) buf (window f.keys 0 32)))
+    (let dep (ProofDependency "M.f" "contract" api))
+    (let deps (window (ref dep)))
+    (let callee
+      (ProofInputs 0 policy api "x" "" (window deps 0 0) (view-as u8 data.digest)))
+    (let (mut caller)
+      (ProofInputs 1 policy caller-api "f(x)" ""
+        (window deps 0 1)
+        (view-as u8 data.digest)))
+    (when (not (session-key (ref callee) (ref vc) buf (window f.keys 0 32)))
       (return false))
     (for i 0 64
-      (set! (at f.jobs i) (ProofJob f.vc 0 30 1000))
       (when (> i 0)
         (set! caller.ordinal (u32 i))
-        (when
-          (not (session-key (ref caller) (ref f.vc) buf (window f.keys (* i 32) 32)))
+        (when (not (session-key (ref caller) (ref vc) buf (window f.keys (* i 32) 32)))
           (return false))))
 
-    (set! callee.body-tree "x+0")
-    (when (not (session-key (ref callee) (ref f.vc) buf f.revised)) (return false))
+    (let revised
+      (ProofInputs 0 policy api "x+0" "" (window deps 0 0) (view-as u8 data.digest)))
+    (when (not (session-key (ref revised) (ref vc) buf f.revised)) (return false))
     (when (same-bytes (window f.keys 0 32) f.revised) (return false))
     (set! caller.ordinal 1)
-    (when (not (session-key (ref caller) (ref f.vc) buf f.stale)) (return false))
+    (when (not (session-key (ref caller) (ref vc) buf f.stale)) (return false))
     (when (not (same-bytes (window f.keys 32 32) f.stale)) (return false))
-    (when (not (contract-digest "M.f" "x>0" types buf api)) (return false))
-    (when (not (session-key (ref caller) (ref f.vc) buf f.stale)) (return false))
+    (let (mut newer) (type (array u8 32)))
+    (when (not (contract-digest "M.f" "x>0" types buf newer)) (return false))
+    (let update (ProofDependency "M.f" "contract" newer))
+    (let replacement
+      (ProofInputs 1 policy caller-api "f(x)" ""
+        (window (ref update))
+        (view-as u8 data.digest)))
+    (when (not (session-key (ref replacement) (ref vc) buf f.stale)) (return false))
     (when (same-bytes (window f.keys 32 32) f.stale) (return false))
-    (set! caller.context policy)
-    (when (session-key (ref caller) (ref f.vc) buf f.stale) (return false))
+    (let wrong (ProofInputs 1 policy caller-api "f(x)" "" (window (ref update)) policy))
+    (when (session-key (ref wrong) (ref vc) buf f.stale) (return false))
     (return true))
 
-  (fn compare ((f (ref Fixture)) (dir (slice u8)) (mixed bool)) bool
-    (uses linux (write f) (read dir))
-    (bounds (stack 7320) (heap 0) (steps 1111120988522954812))
+  (contract compare
+    (params
+      (f (mut-ref Fixture))
+      (s (mut-ref ProveSession))
+      (jobs (mut-slice ProofJob))
+      (stacks (mut-slice ProofStack))
+      (dir (slice u8))
+      (mixed bool)) (returns bool)
+    (uses
+      (trust ProveSession.scoped-address)
+      (trust ParallelProve.scoped-address) linux
+      (write f s jobs stacks)
+      (read dir))
+    (bounds (stack 7320) (heap 0) (steps 1111120988523241140)))
 
+  (fn compare (f s jobs stacks dir mixed)
     (for i 0 64
-      (when (and mixed (== (& i 1) 1)) (set! (at f.jobs i cert-offset) 30)))
+      (when (and mixed (== (& i 1) 1)) (set! (at jobs i cert-offset) 30)))
 
-    (let s (ref f.s))
     (when (not (session-open s dir "M")) (return false))
     (when (not mixed)
       (for i 0 64
-        (when (session-hit s (window f.keys (* 32 i) 32) (ref f.vc) f.scratch)
+        (when
+          (session-hit s
+            (window f.keys (* 32 i) 32)
+            (ref (at jobs 0 context)) f.scratch)
           (return false)))
 
       (when (!= s.misses 64) (return false)))
-    (let serial (session-batch s f.keys f.jobs f.pool 1 f.stacks f.scratch 3 f.serial))
+    (let serial (session-batch s f.keys jobs f.pool 1 stacks f.scratch 3 f.serial))
     (when (or (!= serial.spawned 0) (!= serial.processed 64)) (return false))
     (when (not (session-close s false)) (return false))
     (when (not (session-open s dir "M")) (return false))
     (when (and (not mixed) (!= s.loaded 0)) (return false))
-    (let multi (session-batch s f.keys f.jobs f.pool 8 f.stacks f.scratch 3 f.results))
+    (let multi (session-batch s f.keys jobs f.pool 8 stacks f.scratch 3 f.results))
     (when (or (!= multi.spawned 7) (!= multi.processed 64)) (return false))
     (when (not (same-bytes (view-as u8 f.serial) (view-as u8 f.results)))
       (return false))
@@ -148,27 +190,41 @@
         (body
           (when (or (!= r.status ProofStatus.Proved) (!= r.error-code ProofError.None))
             (return false))))
-      (set! (at f.jobs i cert-offset) 0))
+      (set! (at jobs i cert-offset) 0))
 
     (when (and mixed (!= s.count 32)) (return false))
     (return (session-close s (not mixed))))
 
-  (fn edit ((f (ref Fixture)) (dir (slice u8))) bool
-    (uses linux (write f) (read dir))
-    (bounds (stack 7272) (heap 0) (steps 556398271816446895))
+  (contract edit
+    (params
+      (f (mut-ref Fixture))
+      (s (mut-ref ProveSession))
+      (jobs (slice ProofJob))
+      (stacks (mut-slice ProofStack))
+      (dir (slice u8))) (returns bool)
+    (uses
+      (trust ProveSession.scoped-address)
+      (trust ParallelProve.scoped-address) linux
+      (write f s stacks)
+      (read dir jobs))
+    (bounds (stack 7272) (heap 0) (steps 556398271816648239)))
 
-    (let s (ref f.s))
+  (fn edit (f s jobs stacks dir)
     (when (not (session-open s dir "M")) (return false))
     (when (!= s.loaded 64) (return false))
-    (when (session-hit s f.revised (ref f.vc) f.scratch) (return false))
+    (when (session-hit s f.revised (ref (at jobs 0 context)) f.scratch) (return false))
     (for i 1 64
-      (when (not (session-hit s (window f.keys (* i 32) 32) (ref f.vc) f.scratch))
+      (when
+        (not
+          (session-hit s
+            (window f.keys (* i 32) 32)
+            (ref (at jobs 0 context)) f.scratch))
         (return false)))
 
     (when (or (!= s.hits 63) (!= s.misses 1)) (return false))
     (let batch
       (session-batch s f.revised
-        (window f.jobs 0 1) f.pool 8 f.stacks f.scratch 3 f.results))
+        (window jobs 0 1) f.pool 8 stacks f.scratch 3 f.results))
     (when
       (or
         (!= batch.spawned 0)
@@ -177,127 +233,205 @@
       (return false))
     (when (not (session-close s true)) (return false))
     (when (not (session-open s dir "M")) (return false))
-    (when (session-hit s (window f.keys 0 32) (ref f.vc) f.scratch) (return false))
-    (when (session-hit s f.stale (ref f.vc) f.scratch) (return false))
-    (when (not (session-hit s f.revised (ref f.vc) f.scratch)) (return false))
+    (when (session-hit s (window f.keys 0 32) (ref (at jobs 0 context)) f.scratch)
+      (return false))
+    (when (session-hit s f.stale (ref (at jobs 0 context)) f.scratch) (return false))
+    (when (not (session-hit s f.revised (ref (at jobs 0 context)) f.scratch))
+      (return false))
     (for i 1 64
-      (when (not (session-hit s (window f.keys (* i 32) 32) (ref f.vc) f.scratch))
+      (when
+        (not
+          (session-hit s
+            (window f.keys (* i 32) 32)
+            (ref (at jobs 0 context)) f.scratch))
         (return false)))
 
     (when (or (!= s.hits 64) s.dirty) (return false))
     (return (session-close s true)))
 
-  (fn damage ((f (ref Fixture)) (dir (slice u8)) (kind u64)) bool
-    (uses linux (write f) (read dir))
-    (bounds (stack 6160) (heap 0) (steps 259424000868175))
+  (contract damage
+    (params
+      (f (mut-ref Fixture))
+      (s (mut-ref ProveSession))
+      (jobs (slice ProofJob))
+      (dir (slice u8))
+      (kind u64)) (returns bool)
+    (uses (trust ProveSession.scoped-address) linux (write f s) (read dir jobs))
+    (bounds (stack 6160) (heap 0) (steps 259424001040409)))
 
-    (let s (ref f.s))
+  (fn damage (f s jobs dir kind)
     (when (not (session-open s dir "M")) (return false))
     (when (== s.loaded 0) (return false))
     (let (mut n) (type u64 200))
     (when (== kind 0)
       (set! n 10028)
-      (when (not (replay-table f.revised (ref f.vc) (window f.file 0 n) f.scratch))
+      (when
+        (not
+          (replay-table f.revised
+            (ref (at jobs 0 context))
+            (window s.file 0 n) f.scratch))
         (return false))
-      (set! (at f.file 9900) (^ (at f.file 9900) 1)))
+      (set! (at s.file 9900) (^ (at s.file 9900) 1)))
     (when (or (== kind 1) (== kind 4) (== kind 5))
-      (when (== kind 1) (set! (at f.file 164) 1))
-      (when (== kind 4) (set! (at f.file 44) 31))
-      (when (== kind 5) (set! (at f.file 64) 255))
+      (when (== kind 1) (set! (at s.file 164) 1))
+      (when (== kind 4) (set! (at s.file 44) 31))
+      (when (== kind 5) (set! (at s.file 64) 255))
       (let (mut hash) (type (array u8 32)))
-      (sha256 (window f.file 0 168) hash)
+      (sha256 (window s.file 0 168) hash)
       (for i 0 32
-        (set! (at f.file (+ i 168)) (at hash i))))
+        (set! (at s.file (+ i 168)) (at hash i))))
     (when (== kind 2) (set! n 199))
     (when (== kind 3) (set! n 201))
     (when (== kind 6) (set! n 0))
     (let fd (openat s.folder s.name 0xa0201 0))
     (when (< fd 0) (return false))
-    (let size (write fd (window f.file 0 n)))
+    (let size (write fd (window s.file 0 n)))
     (when (or (!= (close fd) 0) (!= (u64 size) n)) (return false))
     (when (not (session-close s false)) (return false))
     (when (not (session-open s dir "M")) (return false))
     (when (!= s.loaded (u64 (== kind 1))) (return false))
-    (when (session-hit s f.revised (ref f.vc) f.scratch) (return false))
-    (when (session-store s f.revised (ref f.vc) (window f.pool 30 30) f.scratch)
+    (when (session-hit s f.revised (ref (at jobs 0 context)) f.scratch) (return false))
+    (when
+      (session-store s f.revised
+        (ref (at jobs 0 context))
+        (window f.pool 30 30) f.scratch)
       (return false))
     (when (or s.dirty (!= s.count 0)) (return false))
-    (when (not (session-store s f.revised (ref f.vc) (window f.pool 0 30) f.scratch))
+    (when
+      (not
+        (session-store s f.revised
+          (ref (at jobs 0 context))
+          (window f.pool 0 30) f.scratch))
       (return false))
     (when (not (session-close s true)) (return false))
     (when (not (session-open s dir "M")) (return false))
-    (when (not (session-hit s f.revised (ref f.vc) f.scratch)) (return false))
+    (when (not (session-hit s f.revised (ref (at jobs 0 context)) f.scratch))
+      (return false))
     (return (session-close s true)))
 
-  (fn storage ((f (ref Fixture)) (dir (slice u8))) bool
-    (uses linux (write f) (read dir))
-    (bounds (stack 6424) (heap 0) (steps 297088295648208))
+  (contract storage
+    (params
+      (f (mut-ref Fixture))
+      (s (mut-ref ProveSession))
+      (jobs (slice ProofJob))
+      (dir (slice u8))) (returns bool)
+    (uses (trust ProveSession.scoped-address) linux (write f s) (read dir jobs))
+    (bounds (stack 6856) (heap 0) (steps 297088295648208)))
 
-    (let s (ref f.s))
+  (fn storage (f s jobs dir)
     (when (session-open s "" "M") (return false))
-    (when (session-hit s f.revised (ref f.vc) f.scratch) (return false))
-    (when (not (session-store s f.revised (ref f.vc) (window f.pool 0 30) f.scratch))
+    (when (session-hit s f.revised (ref (at jobs 0 context)) f.scratch) (return false))
+    (when
+      (not
+        (session-store s f.revised
+          (ref (at jobs 0 context))
+          (window f.pool 0 30) f.scratch))
       (return false))
     (when (not (session-open s dir "Other")) (return false))
-    (when (or (!= s.loaded 0) (session-hit s f.revised (ref f.vc) f.scratch))
+    (when
+      (or (!= s.loaded 0) (session-hit s f.revised (ref (at jobs 0 context)) f.scratch))
       (return false))
     (when (not (session-close s false)) (return false))
-    (set! s.store (view-as u32 f.file))
-    (when (session-open s dir "M") (return false))
-    (set! s.store (window f.store 0 49))
-    (when (not (session-open s dir "M")) (return false))
-    (when (not (session-store s f.stale (ref f.vc) (window f.pool 0 30) f.scratch))
+    (when (not (session-overlap s.file s.file)) (return false))
+    (let (mut small-session-name) (type (array u8 79)))
+    (let (mut small-session)
+      (ProveSession s.file
+        (window s.store 0 49) s.index small-session-name 0 false false false 0 0 0 0 0))
+    (let small (mut-ref small-session))
+    (when (not (session-open small dir "M")) (return false))
+    (when
+      (not
+        (session-store small f.stale
+          (ref (at jobs 0 context))
+          (window f.pool 0 30) f.scratch))
       (return false))
-    (when (session-close s true) (return false))
-    (set! s.store f.store)
-    (set! s.file (window f.file 0 199))
-    (when (not (session-open s dir "M")) (return false))
-    (when (session-hit s f.revised (ref f.vc) f.scratch) (return false))
-    (when (not (session-close s false)) (return false))
-    (set! s.file (window f.file 0 200))
-    (when (not (session-open s dir "M")) (return false))
-    (when (session-hit s f.stale (ref f.vc) f.scratch) (return false))
-    (let empty (window f.terms 0 0))
-    (let wrong (ProofContext f.terms empty empty empty empty 0 f.digest))
-    (when (session-hit s f.revised (ref wrong) f.scratch) (return false))
-    (when (session-hit s f.revised (ref f.vc) (window f.scratch 0 2)) (return false))
-    (when (not (session-hit s f.revised (ref f.vc) f.scratch)) (return false))
-    (return (session-close s true)))
+    (when (session-close small true) (return false))
+    (let (mut short-session-name) (type (array u8 79)))
+    (let (mut short-session)
+      (ProveSession
+        (window s.file 0 199) s.store s.index short-session-name 0 false false false 0 0
+        0 0 0))
+    (let short (mut-ref short-session))
+    (when (not (session-open short dir "M")) (return false))
+    (when (session-hit short f.revised (ref (at jobs 0 context)) f.scratch)
+      (return false))
+    (when (not (session-close short false)) (return false))
+    (let (mut full-session-name) (type (array u8 79)))
+    (let (mut full-session)
+      (ProveSession
+        (window s.file 0 200) s.store s.index full-session-name 0 false false false 0 0
+        0 0 0))
+    (let full (mut-ref full-session))
+    (when (not (session-open full dir "M")) (return false))
+    (when (session-hit full f.stale (ref (at jobs 0 context)) f.scratch) (return false))
+    (let first (ref (at jobs 0 context)))
+    (let empty first.children)
+    (let wrong (ProofContext first.terms empty empty empty empty 0 first.digest))
+    (when (session-hit full f.revised (ref wrong) f.scratch) (return false))
+    (when (session-hit full f.revised (ref (at jobs 0 context)) (window f.scratch 0 2))
+      (return false))
+    (when (not (session-hit full f.revised (ref (at jobs 0 context)) f.scratch))
+      (return false))
+    (return (session-close full true)))
 
-  (fn snapshot ((f (ref Fixture)) (dir (slice u8))) bool
-    (uses linux (write f) (read dir))
-    (bounds (stack 6648) (heap 0) (steps 216794210467552))
+  (contract snapshot
+    (params
+      (f (mut-ref Fixture))
+      (s (mut-ref ProveSession))
+      (jobs (slice ProofJob))
+      (dir (slice u8))) (returns bool)
+    (uses (trust ProveSession.scoped-address) linux (write f s) (read dir jobs))
+    (bounds (stack 6648) (heap 0) (steps 216794210639799)))
 
+  (fn snapshot (f s jobs dir)
     (let (mut image) (type (array u8 200)))
     (let (mut store) (type (array u32 50)))
     (let (mut slots) (type (array ProofSlot 1)))
-    (let (mut other) (type ProveSession))
-    (set! other.file image)
-    (set! other.store store)
-    (set! other.index slots)
-    (let reader (ref other))
-    (let writer (ref f.s))
+    (let (mut other-name) (type (array u8 79)))
+    (let (mut other)
+      (ProveSession image store slots other-name 0 false false false 0 0 0 0 0))
+    (let reader (mut-ref other))
     (when (not (session-open reader dir "M")) (return false))
-    (when (not (session-open writer dir "M")) (return false))
-    (when (not (session-store writer f.stale (ref f.vc) (window f.pool 0 30) f.scratch))
+    (when (not (session-open s dir "M")) (return false))
+    (when
+      (not
+        (session-store s f.stale
+          (ref (at jobs 0 context))
+          (window f.pool 0 30) f.scratch))
       (return false))
-    (when (not (session-close writer true)) (return false))
-    (when (not (session-hit reader f.revised (ref f.vc) f.scratch)) (return false))
-    (when (not (session-hit reader f.revised (ref f.vc) f.scratch)) (return false))
+    (when (not (session-close s true)) (return false))
+    (when (not (session-hit reader f.revised (ref (at jobs 0 context)) f.scratch))
+      (return false))
+    (when (not (session-hit reader f.revised (ref (at jobs 0 context)) f.scratch))
+      (return false))
     (when (or (!= reader.count 1) (not reader.writable)) (return false))
-    (when (session-hit reader f.stale (ref f.vc) f.scratch) (return false))
+    (when (session-hit reader f.stale (ref (at jobs 0 context)) f.scratch)
+      (return false))
     (when (not (session-close reader true)) (return false))
     (when (not (session-open reader dir "M")) (return false))
-    (when (session-hit reader f.revised (ref f.vc) f.scratch) (return false))
-    (when (not (session-hit reader f.stale (ref f.vc) f.scratch)) (return false))
+    (when (session-hit reader f.revised (ref (at jobs 0 context)) f.scratch)
+      (return false))
+    (when (not (session-hit reader f.stale (ref (at jobs 0 context)) f.scratch))
+      (return false))
     (return (session-close reader false)))
 
-  (fn benchmark ((f (ref Fixture)) (dir (slice u8))) bool
-    (uses linux (write f) (read dir))
-    (bounds (stack 7344) (heap 0) (steps 4451186174531580432))
+  (contract benchmark
+    (params
+      (f (mut-ref Fixture))
+      (s (mut-ref ProveSession))
+      (jobs (slice ProofJob))
+      (stacks (mut-slice ProofStack))
+      (dir (slice u8))) (returns bool)
+    (uses
+      (trust ProveSession.scoped-address)
+      (trust ParallelProve.scoped-address) linux
+      (write f s stacks)
+      (read dir jobs))
+    (bounds (stack 7344) (heap 0) (steps 4451186174533191208)))
 
+  (fn benchmark (f s jobs stacks dir)
     (for i 0 8
-      (when (not (edit f dir)) (return false))
+      (when (not (edit f s jobs stacks dir)) (return false))
       (for j 0 32
         (let old-byte (at f.keys j))
         (set! (at f.keys j) (at f.revised j))
@@ -305,50 +439,82 @@
 
     (return true))
 
-  (fn run ((f (ref Fixture)) (dir (slice u8))) u64
-    (uses linux (write f) (read dir))
-    (bounds (stack 7408) (heap 0) (steps 7242250498434284781))
+  (contract run
+    (params
+      (f (mut-ref Fixture))
+      (s (mut-ref ProveSession))
+      (jobs (mut-slice ProofJob))
+      (stacks (mut-slice ProofStack))
+      (dir (slice u8))) (returns u64)
+    (uses
+      (trust ProveSession.scoped-address)
+      (trust ParallelProve.scoped-address) linux
+      (write f s jobs stacks)
+      (read dir))
+    (bounds (stack 7408) (heap 0) (steps 7232156274111219642)))
 
-    (when (not (setup f)) (return 1))
-    (when (not (compare f dir false)) (return 2))
+  (fn run (f s jobs stacks dir)
+    (when (not (compare f s jobs stacks dir false)) (return 2))
     (when (and (== (argc) 2) (same-bytes (argv 1) "incremental"))
-      (when (not (benchmark f dir)) (return 12))
+      (when (not (benchmark f s jobs stacks dir)) (return 12))
       (return 0))
-    (when (not (compare f dir true)) (return 3))
-    (when (not (edit f dir)) (return 4))
+    (when (not (compare f s jobs stacks dir true)) (return 3))
+    (when (not (edit f s jobs stacks dir)) (return 4))
     (for i 0 7
-      (when (not (damage f dir i)) (return (+ i 5))))
+      (when (not (damage f s jobs dir i)) (return (+ i 5))))
 
-    (when (not (storage f dir)) (return 9))
-    (when (not (snapshot f dir)) (return 13))
+    (when (not (storage f s jobs dir)) (return 9))
+    (when (not (snapshot f s jobs dir)) (return 13))
     (return 0))
 
-  (fn exercise () u64
-    (uses linux (syscall unlink-path))
-    (bounds (stack 161008) (heap 0) (steps 7242363103908590017))
+  (contract exercise (params) (returns u64)
+    (uses
+      (trust ProveSession.scoped-address)
+      (trust ParallelProve.scoped-address) linux
+      (syscall unlink-path))
+    (bounds (stack 161008) (heap 0) (steps 7242363103912485767)))
 
+  (fn exercise ()
     (let (mut path) (type (array u8 36)))
     (when (not (create-directory path)) (return 10))
     (let dir (window path 0 35))
     (let (mut f) (type Fixture))
+    (let (mut data) (type ContextData))
+    (let (mut file) (type (array u8 10240)))
+    (let (mut store) (type (array u32 2560)))
+    (let (mut slots) (type (array ProofSlot 64)))
+    (let (mut session-name) (type (array u8 79)))
+    (let (mut session)
+      (ProveSession file store slots session-name 0 false false false 0 0 0 0 0))
+    (let s (mut-ref session))
+    (let (mut jobs) (type (array ProofJob 64)))
     (let (mut stacks) (type (array ProofStack 7)))
-    (set! f.stacks stacks)
-    (let result (run (ref f) dir))
-    (when f.s.opened
-      (let _ (session-close (ref f.s) false)))
-    (when (session-open (ref f.s) dir "M")
-      (let _ (syscall3 263 f.s.folder (ptr f.s.name) 0))
-      (let _ (session-close (ref f.s) false)))
+    (let (mut result) (type u64 1))
+    (when (setup (mut-ref f) (mut-ref data))
+      (for i 0 64
+        (fill
+          (mut-ref (at jobs i context)) data.terms
+          (window data.vacant 0 0) data.assumptions data.literals data.digest)
+        (set! (at jobs i cert-offset) 0)
+        (set! (at jobs i cert-len) 30)
+        (set! (at jobs i fuel) 1000))
+
+      (set! result (run (mut-ref f) s (window jobs 0 64) stacks dir)))
+    (when s.opened
+      (let _ (session-close s false)))
+    (when (session-open s dir "M")
+      (let _ (syscall3 263 s.folder (ptr s.name) 0))
+      (let _ (session-close s false)))
     (let rc (syscall3 263 4294967196 (ptr path) 512))
     (when (!= result 0) (return result))
     (when (!= rc 0) (return 11))
     (return 0))
 
-  (fn main () u64
-    (uses linux)
-    (bounds (stack 161024) (heap 0) (steps 7242363103908590027))
-    (spec
-      (ensures (<= result 1)))
+  (contract main (params) (returns u64)
+    (uses
+      (trust ProveSession.scoped-address)
+      (trust ParallelProve.scoped-address) linux)
+    (bounds (stack 161024) (heap 0) (steps 7242363103912485777))
+    (ensures (<= result 1)))
 
-    (when (!= (exercise) 0) (return 1))
-    (return 0)))
+  (fn main () (when (!= (exercise) 0) (return 1)) (return 0)))

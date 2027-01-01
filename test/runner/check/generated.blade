@@ -11,28 +11,29 @@
     (slice u8)
     "compiler/optimization/opt.blade compiler/targets/x64.blade compiler/targets/elf64.blade")
 
-  (fn clock () u64
-    (uses linux)
-    (bounds (stack 256) (steps 128))
+  (contract clock (params) (returns u64) (uses linux) (bounds (stack 256) (steps 128)))
 
+  (fn clock ()
     (let (mut ts) (type (array u64 2)))
     (assert (== (clock_gettime 1 ts) 0))
     (return (+ (* (at ts 0) 1000000000) (at ts 1))))
 
-  (fn image-fd ((file (slice u8))) u64
+  (contract image-fd (params (file (slice u8))) (returns u64)
     (uses linux (read file))
-    (bounds (stack 8192) (steps 1048576))
+    (bounds (stack 8192) (steps 1048576)))
 
+  (fn image-fd (file)
     (let (mut name) (type (array u8 4096)))
     (set! (at name (append name 0 file)) 0)
     (let fd (openat 4294967196 name 0 0))
     (need (>= fd 0) file)
     (return (u64 fd)))
 
-  (fn same-image ((a (slice u8)) (b (slice u8))) unit
+  (contract same-image (params (a (slice u8)) (b (slice u8))) (returns unit)
     (uses linux (read a b))
-    (bounds (stack 65536) (steps 281474976710656))
+    (bounds (stack 65536) (steps 281474976710656)))
 
+  (fn same-image (a b)
     (let left (image-fd a))
     (let right (image-fd b))
     (let (mut x) (type (array u8 16384)))
@@ -47,10 +48,11 @@
 
     (need false "oversized ISA images"))
 
-  (fn image-size ((file (slice u8))) u64
+  (contract image-size (params (file (slice u8))) (returns u64)
     (uses linux (read file))
-    (bounds (stack 32768) (steps 281474976710656))
+    (bounds (stack 32768) (steps 281474976710656)))
 
+  (fn image-size (file)
     (let fd (image-fd file))
     (let (mut chunk) (type (array u8 16384)))
     (let (mut size) (type u64 0))
@@ -66,23 +68,28 @@
     (need false "oversized ISA image")
     (return 0))
 
-  (fn image-vectors
-    ((s (ref Launch)) (template (slice u8)) (rows (slice u8)) (count u64) (width u64))
-    u64
-    (uses linux (write s) (read template rows))
-    (bounds (stack 393216) (heap 67108864) (steps 18446744073709551615))
+  (contract image-vectors
+    (params
+      (s (mut-ref Launch))
+      (template (slice u8))
+      (rows (slice u8))
+      (count u64)
+      (width u64)) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read template rows))
+    (bounds (stack 393216) (heap 67108864) (steps 18446744073709551615)))
 
+  (fn image-vectors (s template rows count width)
     (let (mut cases) (Cursor rows))
     (let (mut images) (type u64 0))
     (for i 0 count
-      (let settings (next-item (ref cases)))
-      (let even (hex-bytes (next-item (ref cases))))
-      (let odd (hex-bytes (next-item (ref cases))))
+      (let settings (next-item (mut-ref cases)))
+      (let even (hex-bytes (next-item (mut-ref cases))))
+      (let odd (hex-bytes (next-item (mut-ref cases))))
       (need
         (and (== (len even) width) (== (len odd) width) (not (same even odd))) settings)
       (store s "@/indexed.blade" (formatted template settings))
       (for tier 0 2
-        (let mode (select (== tier 0) "--internal-dev" "--internal-release"))
+        (let mode (choose-text (== tier 0) "--internal-dev" "--internal-release"))
         (let inputs (args mode "--nonfunc @/indexed.blade"))
         (build-image s (args dev inputs) "@/indexed-dev")
         (build-image s (args release inputs) "@/indexed-rel")
@@ -97,21 +104,22 @@
     (end-fields cases.data)
     (return images))
 
-  (fn indexed-calls ((s (ref Launch))) u64
-    (uses linux (write s))
-    (bounds (stack 524288) (heap 134217728) (steps 18446744073709551615))
+  (contract indexed-calls (params (s (mut-ref Launch))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 524288) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn indexed-calls (s)
     (let template
       (args
         (args
           (args "(module Indexed (export main) (import)"
-            "(fn lane ((base u64) (offset u64) (lo u64) (hi u64) (bias u64) (xs (slice u64)) (left u64) (right u64) (tail u64)) u64 (uses (read xs)) (bounds (stack 512) (steps 4096))")
+            "(contract lane (params (base u64) (offset u64) (lo u64) (hi u64) (bias u64) (xs (slice u64)) (left u64) (right u64) (tail u64)) (returns u64) (uses (read xs)) (bounds (stack 512) (steps 4096))) (fn lane (base offset lo hi bias xs left right tail)")
           (args
             "(let i (+ base offset)) (let a (^ (at xs i) lo)) (let b (^ (at xs (+ i 1)) hi))"
             "(when (== offset 1) (return (^ bias (| (<< b left) (>> a right))))) (return (^ tail (| (<< a right) (>> b left)))))"))
         (args
           (args
-            "(fn main () u64 (uses linux) (bounds (stack 8192) (steps 16384)) (let (mut words) (type (array u64 $1))) (let base (- (len words) 3))"
+            "(contract main (params) (returns u64) (uses linux) (bounds (stack 8192) (steps 16384))) (fn main () (let (mut words) (type (array u64 $1))) (let base (- (len words) 3))"
             "(set! (at words base) 0x0123456789abcdef) (set! (at words (+ base 1)) 0xff00001122334455) (set! (at words (+ base 2)) 0x8000000000000001)")
           (args
             "(let k $2) (let value (lane base (- (argc) 1) 0x5555555555555555 0xa5a5a5a5a5a5a5a5 0x8080808080808080 words k (- 63 k) 0xc001cafe12345678))"
@@ -145,21 +153,22 @@
     (need (== images 32) "indexed ISA image pairs")
     (return images))
 
-  (fn indexed-stores ((s (ref Launch))) u64
-    (uses linux (write s))
-    (bounds (stack 524288) (heap 134217728) (steps 18446744073709551615))
+  (contract indexed-stores (params (s (mut-ref Launch))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 524288) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn indexed-stores (s)
     (let template
       (args
         (args
           (args "(module Stores (export main) (import)"
-            "(fn place ((mask u64) (bias u64) (words (mut-slice u32)) (base u64) (lane u64) (left u64) (right u64) (top u64) (tag u64)) u64 (uses (write words)) (bounds (stack 512) (steps 4096))")
+            "(contract place (params (mask u64) (bias u64) (words (mut-slice u32)) (base u64) (lane u64) (left u64) (right u64) (top u64) (tag u64)) (returns u64) (uses (write words)) (bounds (stack 512) (steps 4096))) (fn place (mask bias words base lane left right top tag)")
           (args
             "(let i (+ base lane)) (let value (i64 (i32 (at words i)))) (when (< value 0) (let neg (u64 (>> value left))) (set! (at words (+ i 1)) (u32 (^ neg mask))) (return (+ neg tag left)))"
             "(let pos (| (<< (u64 value) right) (>> top left))) (set! (at words (- i 1)) (u32 (+ pos bias))) (return (^ (^ pos tag) left)))"))
         (args
           (args
-            "(fn main () u64 (uses linux) (bounds (stack 8192) (steps 16384)) (let (mut words) (type (array u32 $1))) (let base (- (len words) 2))"
+            "(contract main (params) (returns u64) (uses linux) (bounds (stack 8192) (steps 16384))) (fn main () (let (mut words) (type (array u32 $1))) (let base (- (len words) 2))"
             "(set! (at words base) 0x80000001) (set! (at words (+ base 1)) 0x7fffffed) (let k $2) (let lane (- (argc) 1))")
           (args
             "(let result (place 0x31337e57 0xc001aabb words base lane k (- 63 k) 0xfedcba9876543210 0x0123456789abcdef))"
@@ -200,21 +209,22 @@
     (need (== images 32) "indexed ISA store image pairs")
     (return images))
 
-  (fn indexed-division ((s (ref Launch))) u64
-    (uses linux (write s))
-    (bounds (stack 524288) (heap 134217728) (steps 18446744073709551615))
+  (contract indexed-division (params (s (mut-ref Launch))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 524288) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn indexed-division (s)
     (let template
       (args
         (args
           (args "(module Division (export main) (import)"
-            "(fn split ((bias u64) (base u64) (words (mut-slice u16)) (lane u64) (high u64) (scale u64) (tag u64)) u64 (uses (write words)) (bounds (stack 512) (steps 4096))")
+            "(contract split (params (bias u64) (base u64) (words (mut-slice u16)) (lane u64) (high u64) (scale u64) (tag u64)) (returns u64) (uses (write words)) (bounds (stack 512) (steps 4096))) (fn split (bias base words lane high scale tag)")
           (args
             "(let i (+ base lane)) (let lo (u64 (at words i))) (let hi (u64 (at words (+ i 1)))) (let value (| high (| (<< hi 16) lo))) (let divisor (+ scale lane))"
             "(let q (/ value divisor)) (let r (% value divisor)) (set! (at words i) (u16 q)) (set! (at words (+ i 1)) (u16 r)) (when (== lane 1) (return (^ r tag))) (return (^ q bias)))"))
         (args
           (args
-            "(fn main () u64 (uses linux) (bounds (stack 8192) (steps 16384)) (let (mut words) (type (array u16 $1))) (let base (- (len words) 4))"
+            "(contract main (params) (returns u64) (uses linux) (bounds (stack 8192) (steps 16384))) (fn main () (let (mut words) (type (array u16 $1))) (let base (- (len words) 4))"
             "(set! (at words base) 0x8001) (set! (at words (+ base 1)) 0x7fff) (set! (at words (+ base 2)) 0xffed) (set! (at words (+ base 3)) 0xf1ed)")
           (args
             "(let value (split 0x0807060504030201 base words (- (argc) 1) 0xd1758a9300000000 $2 0x0102030405060708))"
@@ -255,21 +265,22 @@
     (need (== images 32) "indexed ISA division image pairs")
     (return images))
 
-  (fn indexed-products ((s (ref Launch))) u64
-    (uses linux (write s))
-    (bounds (stack 524288) (heap 134217728) (steps 18446744073709551615))
+  (contract indexed-products (params (s (mut-ref Launch))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 524288) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn indexed-products (s)
     (let template
       (args
         (args
           (args "(module Products (export main) (import)"
-            "(fn split ((base u64) (words (mut-slice u32)) (lane u64) (bias u64) (left u64) (right u64)) u64 (uses (write words)) (bounds (stack 512) (steps 4096))")
+            "(contract split (params (base u64) (words (mut-slice u32)) (lane u64) (bias u64) (left u64) (right u64)) (returns u64) (uses (write words)) (bounds (stack 512) (steps 4096))) (fn split (base words lane bias left right)")
           (args
             "(let i (+ base lane)) (let j (- (+ base 3) lane)) (let a (i64 (i32 (at words i)))) (let b (i64 (i32 (at words j)))) (let product (* a b))"
             "(let total (+ (u64 product) bias)) (set! (at words i) (u32 total)) (set! (at words j) (u32 (>> total 32))) (when (< product 0) (return (+ left total))) (return (- total right)))"))
         (args
           (args
-            "(fn main () u64 (uses linux) (bounds (stack 8192) (steps 16384)) (let (mut words) (type (array u32 $1))) (let base (- (len words) 4))"
+            "(contract main (params) (returns u64) (uses linux) (bounds (stack 8192) (steps 16384))) (fn main () (let (mut words) (type (array u32 $1))) (let base (- (len words) 4))"
             "(set! (at words base) 0x80000001) (set! (at words (+ base 1)) 0x7fffffed) (set! (at words (+ base 2)) 0x7ffedcba) (set! (at words (+ base 3)) 0x00441100)")
           (args
             "(let value (split base words (- (argc) 1) $2 0x1111222233334444 0xaaaabbbbccccdddd))"
@@ -310,21 +321,22 @@
     (need (== images 32) "indexed ISA product image pairs")
     (return images))
 
-  (fn indexed-carries ((s (ref Launch))) u64
-    (uses linux (write s))
-    (bounds (stack 524288) (heap 134217728) (steps 18446744073709551615))
+  (contract indexed-carries (params (s (mut-ref Launch))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 524288) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn indexed-carries (s)
     (let template
       (args
         (args
           (args "(module Carries (export main) (import)"
-            "(fn add ((bytes (mut-slice u8)) (base u64) (lane u64) (addend u64) (overflow u64) (normal u64)) u64 (uses (write bytes)) (bounds (stack 512) (steps 4096))")
+            "(contract add (params (bytes (mut-slice u8)) (base u64) (lane u64) (addend u64) (overflow u64) (normal u64)) (returns u64) (uses (write bytes)) (bounds (stack 512) (steps 4096))) (fn add (bytes base lane addend overflow normal)")
           (args
             "(let (mut carry) (type u64 lane)) (let (mut mask) (type u64 0)) (for i 0 8 (let j (+ base (^ i (* lane 7)))) (let byte (u8 (>> addend (* 8 i))))"
             "(let value (+ carry (u64 byte) (u64 (at bytes j)))) (set! (at bytes j) (u8 value)) (set! carry (>> value 8)) (set! mask (| mask (<< carry i)))) (return (^ mask (select (== carry 1) overflow normal))))"))
         (args
           (args
-            "(fn main () u64 (uses linux) (bounds (stack 8192) (steps 16384)) (let (mut bytes) (type (array u8 $1))) (let base (- (len bytes) 8))"
+            "(contract main (params) (returns u64) (uses linux) (bounds (stack 8192) (steps 16384))) (fn main () (let (mut bytes) (type (array u8 $1))) (let base (- (len bytes) 8))"
             "(set! (at (view-as u64 (window bytes base 8)) 0) 0x80ff7f00ff01feff)")
           (args
             "(let value (add bytes base (- (argc) 1) $2 0x8badf00d00001122 0x5555aaaa00808000))"
@@ -365,21 +377,22 @@
     (need (== images 32) "indexed ISA byte carries")
     (return images))
 
-  (fn indexed-spins ((s (ref Launch))) u64
-    (uses linux (write s))
-    (bounds (stack 524288) (heap 134217728) (steps 18446744073709551615))
+  (contract indexed-spins (params (s (mut-ref Launch))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 524288) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn indexed-spins (s)
     (let template
       (args
         (args
           (args "(module Spins (export main) (import)"
-            "(fn spin ((words (mut-slice u16)) (distance u64) (lane u64) (negative u64) (positive u64) (salt u64)) u64 (uses (write words)) (bounds (stack 512) (steps 4096))")
+            "(contract spin (params (words (mut-slice u16)) (distance u64) (lane u64) (negative u64) (positive u64) (salt u64)) (returns u64) (uses (write words)) (bounds (stack 512) (steps 4096))) (fn spin (words distance lane negative positive salt)")
           (args
             "(let (mut total) (type u64 salt)) (for i 0 4 (let index (^ i (* lane 3))) (let x (u64 (at words index))) (let left (% (+ distance (* 5 i) lane) 16))"
             "(let value (u16 (| (<< x left) (>> x (- 16 left))))) (set! (at words index) value) (let diff (i64 (i16 value))) (set! total (+ (* total 17) (u64 diff) (select (< diff 0) negative positive)))) (return total))"))
         (args
           (args
-            "(fn main () u64 (uses linux) (bounds (stack 8192) (steps 16384)) (let (mut bytes) (type (array u8 $1))) (let base (- (len bytes) 8))"
+            "(contract main (params) (returns u64) (uses linux) (bounds (stack 8192) (steps 16384))) (fn main () (let (mut bytes) (type (array u8 $1))) (let base (- (len bytes) 8))"
             "(set! (at (view-as u64 (window bytes base 8)) 0) 0x8080ffff7ffe8001)")
           (args
             "(let total (spin (view-as u16 (window bytes base 8)) $2 (- (argc) 1) 0x7000000000000011 0x100000000000007f 0xfedcba9876543210))"
@@ -420,14 +433,16 @@
     (need (== images 32) "indexed ISA halfword rotations")
     (return images))
 
-  (fn layout-checks ((s (ref Launch)) (file (slice u8)) (key (slice u8))) unit
-    (uses linux (write s) (read file key))
-    (bounds (stack 524288) (heap 134217728) (steps 18446744073709551615))
+  (contract layout-checks
+    (params (s (mut-ref Launch)) (file (slice u8)) (key (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read file key))
+    (bounds (stack 524288) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn layout-checks (s file key)
     (let files (args "--nonfunc examples/unikernel/image.blade" file))
     (let expected (hex-bytes "0040000000000000"))
     (for tier 0 2
-      (let mode (select (== tier 0) "--internal-dev" "build"))
+      (let mode (choose-text (== tier 0) "--internal-dev" "build"))
       (let inputs (args mode files))
       (build-image s (args dev inputs) "@/map-dev")
       (build-image s (args release inputs) "@/map-rel")
@@ -438,18 +453,19 @@
 
     (return (count-field key 16384)))
 
-  (fn isa ((s (ref Launch)) (bench bool)) unit
-    (uses linux (write s))
-    (bounds (stack 786432) (heap 268435456) (steps 18446744073709551615))
+  (contract isa (params (s (mut-ref Launch)) (bench bool)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 786432) (heap 268435456) (steps 18446744073709551615)))
 
+  (fn isa (s bench)
     (let inputs (args middle (args emitter "test/blade/codegen/isa_check.blade")))
     (build-image s (args "build/blade_rel --internal-release" inputs) "@/generate")
     (build-image s (args "build/blade1 --internal-dev" inputs) "@/dev-gen")
     (let (mut controls) (type u64 0))
     (for group 0 24
-      (let image (select (== group 0) "@/native" "@/control"))
+      (let image (choose-text (== group 0) "@/native" "@/control"))
       (remove (path s image))
-      (let option (select (== group 0) "" (number group)))
+      (let option (choose-text (== group 0) "" (number group)))
       (execute s (args "@/generate" (args image option)) 0)
       (require s (same s.output "163234\n") "ISA generation count")
       (remove (path s "@/dev-image"))
@@ -490,10 +506,11 @@
       (count-field "mean_ns=" (/ (- end-time start-time) 100)))
     (return unit))
 
-  (fn differential ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+  (contract differential (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn differential (s)
     (canonical s "test/blade/compiler/diff_fuzz.blade")
     (build-image s "build/blade_rel build test/blade/compiler/diff_fuzz.blade" "@/gen")
     (build-image s "build/blade1 --internal-dev test/blade/compiler/diff_fuzz.blade"
@@ -513,7 +530,7 @@
       (let (mut rows) (type Cursor (Cursor s.output)))
       (while (> (len rows.data) 0)
         (decreases (len rows.data))
-        (let line (split (ref rows) 10))
+        (let line (split (mut-ref rows) 10))
         (when
           (and
             (> (len line) 8)
@@ -524,15 +541,15 @@
 
       (require s (== declarations 128) "generated function count")
       (set! functions (+ functions declarations))
-      (let (mut expected) (type (slice u8) ""))
+      (let (mut expected) (Cursor ""))
       (for tier 0 4
         (let mode
-          (select
+          (choose-text
             (< tier 2)
-            (select (== tier 0) "--internal-dev" "build")
-            (select (== tier 2) "--internal-release" "trace")))
+            (choose-text (== tier 0) "--internal-dev" "build")
+            (choose-text (== tier 2) "--internal-release" "trace")))
         (let inputs (args mode "@/batch"))
-        (let image (select (== tier 0) "@/dev" "@/other"))
+        (let image (choose-text (== tier 0) "@/dev" "@/other"))
         (build-image s (args dev inputs) "@/peer")
         (build-image s (args release inputs) image)
         (same-file s image "@/peer")
@@ -543,9 +560,11 @@
             (not (same (load (path s "@/dev")) (load (path s image))))
             "missing tuned changes"))
         (execute s image 0)
-        (when (== tier 0) (set! expected (join s.output "")))
+        (when (== tier 0)
+          (let value-335 (join s.output ""))
+          (set-text (mut-ref expected) value-335))
         (require s
-          (and (== (len s.output) 17) (same s.output expected)) "differential run")
+          (and (== (len s.output) 17) (same s.output expected.data)) "differential run")
         (set! runs (+ runs 1))))
 
     (count-field "diff_batches=" 8)
@@ -553,13 +572,14 @@
     (count-field "diff_runs=" runs)
     (return (count-field "diff_verifications=" verifications)))
 
-  (fn frontend ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
+  (contract frontend (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615)))
 
+  (fn frontend (s)
     (canonical s "test/blade/compiler/frontend_fuzz.blade")
     (build-image s
-      "build/blade_rel build compiler/syntax/lex.blade compiler/syntax/parse.blade compiler/syntax/fmt.blade compiler/analysis/check.blade compiler/diagnostics/diag.blade compiler/driver/manifest.blade compiler/syntax/normalize.blade std/encoding/bytes.blade test/blade/compiler/frontend_fuzz.blade"
+      "build/blade_rel build compiler/syntax/lex.blade compiler/syntax/parse.blade compiler/syntax/fmt.blade compiler/analysis/check.blade compiler/diagnostics/diag.blade compiler/driver/manifest.blade compiler/syntax/normalize.blade std/encoding/bytes.blade test/blade/compiler/scalar_contracts.blade test/blade/compiler/frontend_fuzz.blade"
       "@/fuzz")
     (execute s "@/fuzz --manifest plan.blade --all-rows" 0)
     (require s
@@ -573,19 +593,21 @@
     (let (mut controls) (type u64 0))
     (while (> (len cases.data) 0)
       (decreases (len cases.data))
-      (let id (next-item (ref cases)))
+      (let id (next-item (mut-ref cases)))
       (execute s (args "@/fuzz" id) 0)
       (save (path s "@/case") s.output)
       (cond
         (on (< controls 6)
           (body
             (when (< controls 2)
-              (save (path s (select (== controls 0) "@/a.blade" "@/b.blade")) s.output))
+              (save
+                (path s (choose-text (== controls 0) "@/a.blade" "@/b.blade"))
+                s.output))
             (execute s "build/blade_rel audit --strict @/case" 0)
             (require s (has s.output "ensures [proved] (== result 0)") id)
             (for tier 0 2
               (let cmd
-                (select
+                (choose-text
                   (== tier 0) "build/blade1 --internal-dev" "build/blade_rel build"))
               (build-image s (args cmd "--nonfunc @/case") "@/program")
               (verify-both s "@/program" 0)
@@ -607,7 +629,7 @@
           (let code (select (or (same id "overflow") (same id "hex")) 14 3))
           (for phase 0 2
             (let cmd
-              (select
+              (choose-text
                 (== phase 0) "audit --strict @/case" "build --nonfunc @/case -o @/bad"))
             (execute s (args dev cmd) code)
             (no-output s (path s "@/bad"))
@@ -619,12 +641,13 @@
 
     (return (count-field "frontend_fuzz_controls=" controls)))
 
-  (fn kernel-report ((output (slice u8))) unit
+  (contract kernel-report (params (output (slice u8))) (returns unit)
     (uses linux (read output))
-    (bounds (stack 65536) (heap 8192) (steps 1152921504606846976))
+    (bounds (stack 65536) (heap 8192) (steps 1152921504606846976)))
 
+  (fn kernel-report (output)
     (let (mut rows) (type Cursor (Cursor output)))
-    (let (mut row) (type Cursor (Cursor (split (ref rows) 10))))
+    (let (mut row) (type Cursor (Cursor (split (mut-ref rows) 10))))
     (need
       (and (== (len rows.data) 0) (== (find output "\n") (- (len output) 1)))
       "kernel report lines")
@@ -633,9 +656,9 @@
         (Cursor
           "fuzz_proofs fuzz_words fuzz_false_goals fuzz_rules fuzz_kinds fuzz_fingerprint")))
     (for i 0 6
-      (let key (next-item (ref names)))
-      (let (mut item) (type Cursor (Cursor (split (ref row) 32))))
-      (need (same key (split (ref item) 61)) key)
+      (let key (next-item (mut-ref names)))
+      (let (mut item) (type Cursor (Cursor (split (mut-ref row) 32))))
+      (need (same key (split (mut-ref item) 61)) key)
       (need (> (len item.data) 0) key)
       (when (< i 3) (need (!= (at item.data 0) 48) key))
       (when (== i 3) (need (same item.data "766") key))
@@ -647,49 +670,54 @@
     (need (!= (at output (- (len output) 2)) 32) "trailing space")
     (return (end-fields row.data)))
 
-  (fn twin-runs ((s (ref Launch)) (stress bool)) unit
-    (uses linux (write s))
-    (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615))
+  (contract twin-runs (params (s (mut-ref Launch)) (stress bool)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615)))
 
+  (fn twin-runs (s stress)
     (let file
-      (select stress "test/blade/stdlib/std_stress.blade"
+      (choose-text stress "test/blade/stdlib/std_stress.blade"
         "test/blade/compiler/kernel_fuzz.blade"))
     (canonical s file)
     (let inputs
       (args
-        (select stress
+        (choose-text stress
           "std/system/linux.blade std/encoding/io.blade std/system/fd_io.blade std/core/ct.blade std/crypto/sha256.blade std/crypto/hmac.blade std/crypto/chacha20.blade std/collections/slab.blade std/collections/ring.blade std/collections/sort.blade"
           (args middle
             "compiler/verification/vcgen.blade compiler/verification/kernel.blade compiler/verification/solver.blade test/blade/support.blade"))
         file))
-    (execute s (args "build/blade_rel core" (select stress inputs file)) 0)
-    (let (mut expected) (type (slice u8) ""))
+    (execute s (args "build/blade_rel core" (choose-text stress inputs file)) 0)
+    (let (mut expected) (Cursor ""))
     (for i 0 2
-      (let compiler (select (and stress (== i 0)) dev release))
-      (let mode (select (== i 0) "dev" "release"))
+      (let compiler (choose-text (and stress (== i 0)) dev release))
+      (let mode (choose-text (== i 0) "dev" "release"))
       (build-image s (args compiler (args (join "--internal-" mode) inputs)) "@/image")
       (execute s "@/image" 0)
       (when stress
         (let _ (write 1 (args mode s.errors))))
-      (when (== i 0) (set! expected (join s.output "")))
-      (require s (same expected s.output) "different transcripts"))
+      (when (== i 0)
+        (let value-117 (join s.output ""))
+        (set-text (mut-ref expected) value-117))
+      (require s (same expected.data s.output) "different transcripts"))
 
     (if stress
       (body
-        (let (mut transcript) (type Cursor (Cursor expected)))
-        (let count (split (ref transcript) 10))
+        (let (mut transcript) (type Cursor (Cursor expected.data)))
+        (let count (split (mut-ref transcript) 10))
         (need (and (> (len count) 0) (!= (at count 0) 48)) "missing stress count")
         (count-field "stress_cases=" (decimal count))
-        (count-field "transcript_bytes=" (len expected)))
+        (count-field "transcript_bytes=" (len expected.data)))
       (body
-        (kernel-report expected)
-        (let _ (write 1 expected))))
+        (kernel-report expected.data)
+        (let _ (write 1 expected.data))))
     (return unit))
 
-  (fn generated-checks ((s (ref Launch)) (suite (slice u8)) (node (slice u8))) bool
-    (uses linux (write s) (read suite node))
-    (bounds (stack 786432) (heap 1006632960) (steps 18446744073709551615))
+  (contract generated-checks
+    (params (s (mut-ref Launch)) (suite (slice u8)) (node (slice u8))) (returns bool)
+    (uses (trust Process.scoped-address) linux (write s) (read suite node))
+    (bounds (stack 786432) (heap 1006632960) (steps 18446744073709551615)))
 
+  (fn generated-checks (s suite node)
     (cond
       (on (or (same suite "isa") (same suite "isa_bench"))
         (body

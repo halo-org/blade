@@ -2,23 +2,11 @@
   (export fold-constants)
   (import Check Comptime DirectContext DirectCtTypes Lex Parse X64)
 
-  (fn set-operand ((c (ref Driver)) (id u64) (value u64)) unit
-    (uses (write c))
-    (bounds (stack 24) (steps 5))
-
-    (set! (at c.pc id) value))
-
-  (fn set-type ((v (ref CtMachine)) (id u64) (ty u64)) unit
-    (uses (write v))
-    (bounds (stack 24) (steps 8))
-
-    (set! (at v.info id ty) ty))
-
-  (fn problem ((fault u64)) (slice u8)
+  (contract problem (params (fault u64)) (returns (slice u8))
     (bounds (stack 24) (steps 66))
-    (spec
-      (ensures (> (len result) 0) (<= (len result) 43) (>= (len result) 25)))
+    (ensures (> (len result) 0) (<= (len result) 43) (>= (len result) 25)))
 
+  (fn problem (fault)
     (when (== fault CtFault.Fuel) (return "comptime step limit exceeded"))
     (when (== fault CtFault.Space) (return "comptime storage limit exceeded"))
     (when (== fault CtFault.Depth) (return "comptime frame limit exceeded"))
@@ -30,11 +18,11 @@
     (when (== fault CtFault.Cycle) (return "recursive comptime call graph"))
     (return "effectful or unsupported comptime operation"))
 
-  (fn remedy ((fault u64)) (slice u8)
+  (contract remedy (params (fault u64)) (returns (slice u8))
     (bounds (stack 24) (steps 59))
-    (spec
-      (ensures (> (len result) 0) (<= (len result) 70) (>= (len result) 43)))
+    (ensures (> (len result) 0) (<= (len result) 70) (>= (len result) 43)))
 
+  (fn remedy (fault)
     (when (== fault CtFault.Fuel)
       (return "reduce iterations; the module shares 1048576 steps"))
     (when (== fault CtFault.Space)
@@ -53,46 +41,54 @@
       (return "check assertions, arithmetic ranges and divisors before folding"))
     (return "use bounded unsigned values, booleans, records, enums and local arrays"))
 
-  (fn reject ((c (ref Driver)) (root u64) (id u64) (fault u64)) unit
+  (contract reject (params (c (ref Driver)) (root u64) (id u64) (fault u64))
+    (returns unit)
     (uses linux (read c))
-    (bounds (stack 784) (steps 2147483648))
+    (bounds (stack 816) (steps 2147483648)))
 
+  (fn reject (c root id fault)
     (when (== id root) (set! id (next-index root)))
     (die-span2 c id root 4
       (problem fault) "cannot evaluate this operation"
       "required by this comptime constant"
       (remedy fault)))
 
-  (fn push-name ((v (ref CtMachine)) (key u64) (start u64) (end u64)) unit
+  (contract push-name (params (v (mut-ref CtMachine)) (key u64) (start u64) (end u64))
+    (returns unit)
     (uses (write v))
-    (bounds (stack 64) (steps 24))
+    (bounds (stack 64) (steps 24)))
 
+  (fn push-name (v key start end)
     (when (>= v.count 1024)
       (set! v.fault CtFault.Space)
       (return unit))
     (set! (at v.locals v.count) (CtLocal key start end false))
     (set! v.count (+ v.count 1)))
 
-  (fn valid-number ((c (ref Driver)) (v (ref CtMachine)) (ty u64) (n u64)) bool
-    (uses (read c v))
-    (bounds (stack 144) (steps 17179869184))
+  (contract valid-number (params (c (ref Driver)) (ty u64) (n u64)) (returns bool)
+    (uses (read c))
+    (bounds (stack 176) (steps 17179869184)))
 
+  (fn valid-number (c ty n)
     (when (<= ty CtType.U64) (return (and (>= ty CtType.U8) (<= n (maximum ty)))))
-    (when (aggregate v ty) (return false))
+    (when (aggregate (view-as CtInfo c.values) c.nodes ty) (return false))
     (let d (- ty 256))
     (let first (u64 (members c d)))
     (let end (u64 (next c d)))
     (assert (<= end 1048576))
     (for i first end
       (invariant (>= i first))
-      (when (and (kind-is c i Tok.Head) (== n (at v.info i offset))) (return true)))
+      (when (and (kind-is c i Tok.Head) (== n (at (view-as CtInfo c.values) i offset)))
+        (return true)))
 
     false)
 
-  (fn input ((c (ref Driver)) (v (ref CtMachine)) (i u64)) unit
-    (uses (write c v))
-    (bounds (stack 1544) (steps 203000000000000000))
+  (contract input (params (c (mut-ref Driver)) (v (mut-ref CtMachine)) (i u64))
+    (returns unit)
+    (uses linux (write c v))
+    (bounds (stack 2208) (steps 203000000000000000)))
 
+  (fn input (c v i)
     (when (check-input c v i) (return unit))
     (let d (find-decl c i))
     (when (or (== d 0) (!= (kind c d) Tok.Const))
@@ -102,54 +98,57 @@
     (when (not (prepare-data c v ty i))
       (set! v.fault CtFault.Type)
       (return unit))
-    (set-type v i ty)
+    (set! (at (view-as CtInfo c.values) i ty) ty)
     (let x (after-second c d))
     (let k (kind c x))
     (when (and (== k Tok.Comptime) (>= (at c.nodes x flat) FoldedTable))
-      (set-operand c i CtOperand.Constant)
-      (set! (at v.info i offset) (- (at c.nodes x flat) FoldedTable))
+      (set! (at c.pc i) CtOperand.Constant)
+      (set! (at (view-as CtInfo c.values) i offset) (- (at c.nodes x flat) FoldedTable))
       (return unit))
     (if (and (== k Tok.Integer) (>= ty CtType.U8))
       (body
         (let n (number c x))
-        (when (not (valid-number c v ty n))
+        (when (not (valid-number c ty n))
           (set! v.fault CtFault.Type)
           (return unit))
-        (set-operand c x n))
+        (set! (at c.pc x) n))
       (body
         (when (or (!= ty CtType.Bool) (not (in-pair k Tok.False Tok.True)))
           (set! v.fault CtFault.Unknown)
           (return unit))
-        (set-operand c x (u64 (== k Tok.True)))))
-    (set-operand c d ty)
-    (set-operand c i (+ d 256)))
+        (set! (at c.pc x) (u64 (== k Tok.True)))))
+    (set! (at c.pc d) ty)
+    (set! (at c.pc i) (+ d 256)))
 
-  (fn analysis-frame ((id u64) (cursor u64) (base u64) (count u64) (end u64) (ty u64))
-    CtFrame
+  (contract analysis-frame
+    (params (id u64) (cursor u64) (base u64) (count u64) (end u64) (ty u64))
+    (returns CtFrame)
     (bounds (stack 88) (steps 11))
-    (spec
-      (ensures
-        (== result.id id)
-        (== result.phase 0)
-        (== result.cursor cursor)
-        (== result.base base)
-        (== result.count count)
-        (== result.used 0)
-        (== result.left end)
-        (== result.ty ty)))
+    (ensures
+      (== result.id id)
+      (== result.phase 0)
+      (== result.cursor cursor)
+      (== result.base base)
+      (== result.count count)
+      (== result.used 0)
+      (== result.left end)
+      (== result.ty ty)))
 
+  (fn analysis-frame (id cursor base count end ty)
     (CtFrame id 0 cursor base count 0 end ty))
 
-  (fn enter ((c (ref Driver)) (v (ref CtMachine)) (i u64)) unit
-    (uses (write c v))
-    (bounds (stack 1368) (steps 183000000000000000))
+  (contract enter (params (c (mut-ref Driver)) (v (mut-ref CtMachine)) (i u64))
+    (returns unit)
+    (uses linux (write c v))
+    (bounds (stack 1824) (steps 183000000000000000)))
 
+  (fn enter (c v i)
     (let cast (primitive-scalar c i ValueType.U64))
     (when (>= cast ValueType.U8)
       (when (or (== (next-index i) (next c i)) (!= (next c (next-index i)) (next c i)))
         (set! v.fault CtFault.Type)
         (return unit))
-      (set-operand c i cast)
+      (set! (at c.pc i) cast)
       (return unit))
     (let (mut d) (u64 (find-decl c i)))
     (let variant (== d 0))
@@ -159,16 +158,16 @@
       (when (not (prepare-data c v ty i))
         (set! v.fault CtFault.Type)
         (return unit))
-      (set-type v i ty)
-      (set-operand c i CtOperand.Record)
+      (set! (at (view-as CtInfo c.values) i ty) ty)
+      (set! (at c.pc i) CtOperand.Record)
       (when variant
-        (set! (at v.info i source) (field-id c d i))
-        (set-operand c i CtOperand.Variant))
+        (set! (at (view-as CtInfo c.values) i source) (field-id c d i))
+        (set! (at c.pc i) CtOperand.Variant))
       (return unit))
     (when (or variant (!= (kind c d) Tok.Fn) (!= (kind c (second-index d)) Tok.Params))
       (set! v.fault CtFault.Effect)
       (return unit))
-    (set-operand c i (+ d 256))
+    (set! (at c.pc i) (+ d 256))
     (when (== (ct-operand c d) 128)
       (set! v.fault CtFault.Cycle)
       (return unit))
@@ -183,15 +182,24 @@
       (set! v.fault CtFault.Type)
       (return unit))
     (let (mut b) (next c t))
-    (when (and (kind-is c b Tok.Uses) (== (next c b) (next-index b)))
-      (set! b (next-index b)))
+    (when (kind-is c b Tok.Uses)
+      (let group (next-index b))
+      (let stop (next c b))
+      (when
+        (or
+          (== group stop)
+          (and
+            (kind-is c group Tok.Head)
+            (== (next c group) stop)
+            (equal (word c group) "read")))
+        (set! b stop)))
     (when (kind-is c b Tok.Bounds) (set! b (next c b)))
     (when (!= (kind c b) Tok.Body)
       (set! v.site b)
       (set! v.fault CtFault.Effect)
       (return unit))
-    (set-operand c d 128)
-    (set-operand c (second-index d) b)
+    (set! (at c.pc d) 128)
+    (set! (at c.pc (second-index d)) b)
     (set!
       (at v.frames v.depth)
       (analysis-frame d b v.base v.count (next c d) result-type))
@@ -204,132 +212,150 @@
         (when (not (prepare-data c v ty node))
           (set! v.fault CtFault.Type)
           (return unit))
-        (set-operand c node ty)
-        (set-type v node ty)
+        (set! (at c.pc node) ty)
+        (set! (at (view-as CtInfo c.values) node ty) ty)
         (push-name v node b (next c d)))))
 
-  (fn close-forms ((c (ref Driver)) (v (ref CtMachine)) (sp u64)) bool
+  (contract close-forms (params (c (mut-ref Driver)) (v (mut-ref CtMachine)) (sp u64))
+    (returns bool)
     (uses (write c v))
-    (bounds (stack 456) (steps 4503599627370496))
+    (bounds (stack 704) (steps 4503599627370496)))
 
-    (let f (ref (at v.frames sp)))
-    (let limit (u64 f.used))
+  (fn close-forms (c v sp)
+    (let limit (u64 (at v.frames sp used)))
     (assert (<= limit 1048576))
     (for step 0 limit
       (invariant (<= step limit))
-      (when (or (== f.used 0) (< f.cursor (next c f.used))) (return true))
-      (let ty (type-node c v f.used f.ty))
+      (when
+        (or
+          (== (at v.frames sp used) 0)
+          (< (at v.frames sp cursor) (next c (at v.frames sp used))))
+        (return true))
+      (let form (at v.frames sp used))
+      (let target (at v.frames sp ty))
+      (let ty (type-node c form target))
       (when (== ty 0)
-        (set! v.site f.used)
+        (set! v.site (at v.frames sp used))
         (set! v.fault CtFault.Type)
         (return false))
-      (set-type v f.used ty)
-      (set! f.used (at v.info f.used parent)))
+      (set! (at (view-as CtInfo c.values) form ty) ty)
+      (set!
+        (at v.frames sp used)
+        (at (view-as CtInfo c.values) (at v.frames sp used) parent)))
 
     true)
 
-  (fn expire-locals ((v (ref CtMachine)) (sp u64)) unit
+  (contract expire-locals (params (v (mut-ref CtMachine)) (sp u64)) (returns unit)
     (uses (write v))
-    (bounds (stack 80) (steps 37916))
+    (bounds (stack 72) (steps 46102)))
 
-    (let f (ref (at v.frames sp)))
+  (fn expire-locals (v sp)
     (let live (u64 v.count))
     (assert (<= live 1024))
     (let base (u64 v.base))
     (for index base live
       (invariant (>= index base))
       (let entry (ref (at v.locals (- v.count 1))))
-      (when (< f.cursor entry.value) (return unit))
-      (when (== entry.name 0) (set! f.left entry.ty))
+      (when (< (at v.frames sp cursor) entry.value) (return unit))
+      (when (== entry.name 0) (set! (at v.frames sp left) entry.ty))
       (set! v.count (- v.count 1))))
 
-  (fn label-form ((k u64)) bool
+  (contract label-form (params (k u64)) (returns bool)
     (bounds (stack 16) (steps 13))
-    (spec
-      (ensures (== result (or (== k Tok.Field) (== k Tok.On) (== k Tok.Case)))))
+    (ensures
+      (== result
+        (or (== k (u64 Tok.Field)) (== k (u64 Tok.On)) (== k (u64 Tok.Case))))))
 
-    (or (== k Tok.Field) (== k Tok.On) (== k Tok.Case)))
+  (fn label-form (k) (or (== k Tok.Field) (== k Tok.On) (== k Tok.Case)))
 
-  (fn local-binder ((k u64)) bool
+  (contract local-binder (params (k u64)) (returns bool)
     (bounds (stack 16) (steps 13))
-    (spec
-      (ensures (== result (or (== k Tok.Var) (== k Tok.Let) (== k Tok.For)))))
+    (ensures
+      (== result (or (== k (u64 Tok.Var)) (== k (u64 Tok.Let)) (== k (u64 Tok.For))))))
 
-    (or (== k Tok.Var) (== k Tok.Let) (== k Tok.For)))
+  (fn local-binder (k) (or (== k Tok.Var) (== k Tok.Let) (== k Tok.For)))
 
-  (fn annotation ((parent u64)) CtInfo
+  (contract annotation (params (parent u64)) (returns CtInfo)
     (bounds (stack 56) (steps 7))
-    (spec
-      (ensures
-        (== result.ty 0)
-        (== result.source 0)
-        (== result.offset 0)
-        (== result.parent parent)))
+    (ensures
+      (== result.ty 0)
+      (== result.source 0)
+      (== result.offset 0)
+      (== result.parent parent)))
 
-    (CtInfo 0 0 0 parent))
+  (fn annotation (parent) (CtInfo 0 0 0 parent))
 
-  (fn annotate ((c (ref Driver)) (v (ref CtMachine)) (sp u64)) unit
-    (uses (write c v))
-    (bounds (stack 1664) (steps 204000000000000000))
+  (contract annotate (params (c (mut-ref Driver)) (v (mut-ref CtMachine)) (sp u64))
+    (returns unit)
+    (uses linux (write c v))
+    (bounds (stack 2392) (steps 204000000000000000)))
 
-    (let f (ref (at v.frames sp)))
-    (let i f.cursor)
+  (fn annotate (c v sp)
+    (let i (at v.frames sp cursor))
     (when (not (close-forms c v sp)) (return unit))
-    (when (>= i (next c f.id))
+    (when (>= i (next c (at v.frames sp id)))
       (when (!= sp 0)
-        (let b (ct-operand c (second-index f.id)))
-        (when (not (compatible c v f.ty b))
+        (let b (ct-operand c (second-index (at v.frames sp id))))
+        (when (not (compatible c (at v.frames sp ty) b))
           (set! v.site b)
           (set! v.fault CtFault.Type)
           (return unit))
-        (set-operand c f.id f.ty))
-      (set! v.base f.base)
-      (set! v.count f.count)
+        (set! (at c.pc (at v.frames sp id)) (at v.frames sp ty)))
+      (set! v.base (at v.frames sp base))
+      (set! v.count (at v.frames sp count))
       (set! v.depth sp)
       (return unit))
     (set! v.site i)
     (expire-locals v sp)
-    (when (and (kind-is c f.used Tok.When) (== i (block-start c f.used)))
+    (when
+      (and
+        (kind-is c (at v.frames sp used) Tok.When)
+        (== i (block-start c (at v.frames sp used))))
       (when (== v.fuel 0)
         (set! v.site (at v.frames 0 id))
         (set! v.fault CtFault.Fuel)
         (return unit))
       (set! v.fuel (- v.fuel 1))
-      (push-name v 0 f.left (next c f.used))
-      (set! f.left (next c f.used)))
+      (let left (at v.frames sp left))
+      (let tail (next c (at v.frames sp used)))
+      (push-name v 0 left tail)
+      (set! (at v.frames sp left) (next c (at v.frames sp used))))
     (let k (kind c i))
     (let a (next-index i))
-    (set! f.cursor a)
+    (set! (at v.frames sp cursor) a)
     (when
       (and
-        (!= f.used 0)
-        (label-form (kind c f.used))
-        (== i (next c (next-index f.used))))
-      (set! f.cursor (next c f.used))
+        (!= (at v.frames sp used) 0)
+        (label-form (kind c (at v.frames sp used)))
+        (== i (next c (next-index (at v.frames sp used)))))
+      (set! (at v.frames sp cursor) (next c (at v.frames sp used)))
       (return unit))
-    (set! (at v.info i) (annotation f.used))
-    (set! f.used i)
+    (set! (at (view-as CtInfo c.values) i) (annotation (at v.frames sp used)))
+    (set! (at v.frames sp used) i)
     (when (== k Tok.Body)
-      (push-name v 0 f.left (next c i))
-      (set! f.left (next c i))
+      (let first (at v.frames sp left))
+      (push-name v 0 first (next c i))
+      (set! (at v.frames sp left) (next c i))
       (return unit))
     (when (local-binder k)
-      (set! f.cursor (next-index a))
+      (set! (at v.frames sp cursor) (next-index a))
       (when (== k Tok.For)
-        (set-type v a CtType.U64)
+        (set! (at (view-as CtInfo c.values) a ty) CtType.U64)
         (return (push-name v a (last-child c i) (next c i))))
       (when (== k Tok.Var)
-        (let ty (declared c f.cursor))
+        (let ty (declared c (at v.frames sp cursor)))
         (when (not (prepare-data c v ty i))
           (set! v.fault CtFault.Type)
           (return unit))
-        (set-operand c i ty)
-        (set! f.cursor (next c f.cursor)))
-      (return (push-name v a (next c i) f.left)))
+        (set! (at c.pc i) ty)
+        (set! (at v.frames sp cursor) (next c (at v.frames sp cursor))))
+      (let extent (at v.frames sp left))
+      (return (push-name v a (next c i) extent)))
     (when (== k Tok.Head) (return (enter c v i)))
     (when (== k Tok.Name) (return (input c v i)))
     (when (== k Tok.Integer)
-      (set-operand c i (number c i))
+      (let literal (number c i))
+      (set! (at c.pc i) literal)
       (return unit))
     (when
       (not
@@ -344,10 +370,12 @@
           (and (== k Tok.Return) (!= sp 0))))
       (set! v.fault CtFault.Effect)))
 
-  (fn validate ((c (ref Driver)) (v (ref CtMachine)) (root u64)) unit
+  (contract validate (params (c (mut-ref Driver)) (v (mut-ref CtMachine)) (root u64))
+    (returns unit)
     (uses linux (write c v))
-    (bounds (stack 1792) (steps 205000000000000000))
+    (bounds (stack 2528) (steps 205000000000000000)))
 
+  (fn validate (c v root)
     (set! (at v.frames 0) (analysis-frame root (next-index root) 0 0 (next c root) 0))
     (set! v.depth 1)
     (set! v.base 0)
@@ -360,85 +388,107 @@
       (when (== v.depth 0) (return unit))
       (when (== v.fuel 0) (reject c root root CtFault.Fuel))
       (set! v.fuel (- v.fuel 1))
-      (annotate c v (previous-index v.depth))
+      (let top (previous-index v.depth))
+      (annotate c v top)
       (when (!= v.fault 0)
         (when (== v.fuel 0) (reject c root v.site CtFault.Fuel))
         (reject c root v.site v.fault)))
 
     (when (!= v.depth 0) (reject c root root CtFault.Fuel)))
 
-  (fn output-buffer ((source (mut-slice u8)) (start u64)) Buffer
-    (uses (write source))
-    (bounds (stack 56) (steps 6))
-    (spec
-      (ensures
-        (== result (Buffer source start false))
-        (== result.used start)
-        (== result.error false)))
-
-    (Buffer source start false))
-
-  (fn materialize ((c (ref Driver)) (v (ref CtMachine)) (root u64) (total u64)) u64
+  (contract materialize
+    (params (c (mut-ref Driver)) (v (mut-ref CtMachine)) (root u64) (total u64))
+    (returns u64)
     (uses linux (write c v))
-    (bounds (stack 928) (steps 140737488355328))
+    (bounds (stack 1016) (steps 140737488355328))
+    (requires (<= total CtOutput))
+    (ensures
+      (<= total result)
+      (<= result CtOutput)
+      (>= c.size (old c.size))
+      (<= v.fuel (old v.fuel))))
 
-    (let size (size-of v v.ty))
+  (fn materialize (c v root total)
+    (let size (size-of (view-as CtInfo c.values) v.ty))
     (when (> size (- CtOutput total)) (reject c root root CtFault.Output))
     (when (> size v.fuel) (reject c root root CtFault.Fuel))
     (set! v.fuel (- v.fuel size))
-    (let node (ref (at c.nodes root)))
-    (let (mut out) (output-buffer c.source c.size))
+    (let composite (aggregate (view-as CtInfo c.values) c.nodes v.ty))
+    (let node (mut-ref (at c.nodes root)))
+    (let (mut out) (Buffer c.source c.size false))
     (if (== v.ty CtType.Bool)
       (body
         (set! node.kind Tok.False)
         (when (!= v.value 0) (set! node.kind Tok.True)))
       (body
         (set! node.start c.size)
-        (if (aggregate v v.ty)
+        (if composite
           (body
-            (text (ref out) (window v.bytes v.value size))
+            (text (mut-ref out) (window (view-as u8 c.calls) v.value size))
             (set! node.flat (+ FoldedTable node.start)))
           (body
-            (show-count (ref out) "" v.value)
+            (show-count (mut-ref out) "" v.value)
             (set! node.kind Tok.Integer)))
         (set! node.size (- out.used c.size))))
     (when out.error (reject c root root CtFault.Space))
     (set! c.size out.used)
     (+ total size))
 
-  (fn clear-slot ((c (ref Driver)) (id u64) (blank CtInfo)) unit
-    (uses (write c))
-    (bounds (stack 40) (steps 20))
+  (contract clear-slot (params (c (mut-ref Driver)) (id u64) (blank CtInfo))
+    (returns unit)
+    (uses (write c) (read blank))
+    (bounds (stack 40) (steps 20)))
 
+  (fn clear-slot (c id blank)
     (when (!= (at c.nodes id kind) Tok.Enum) (set! (at c.pc id) 0))
     (set! (at (view-as CtInfo c.values) id) blank))
 
-  (fn fold-constants ((c (ref Driver))) unit
-    (uses linux (write c))
-    (bounds (stack 51360) (steps 216172782113783808))
-    (spec
-      (ensures
-        (forall d
-          (window c.decl 0 c.globals)
-          (implies
-            (and
-              (== (kind c d) Tok.Const)
-              (== (old (kind c (after-second c d))) Tok.Comptime))
-            (exists n
-              (and
-                (== n (at c.nodes (after-second c d)))
-                (or
-                  (one-of n.kind Tok.True Tok.False Tok.Integer)
-                  (and
-                    (== n.kind Tok.Comptime)
-                    (== n.flat (+ FoldedTable n.start))
-                    (<= (+ n.start n.size) c.size)))))))))
+  (contract evaluate
+    (params
+      (machine (mut-ref CtMachine))
+      (root u64)
+      (ty u64)
+      (info (slice CtInfo))
+      (data (slice u8))
+      (nodes (slice Node))
+      (symbols (slice u32))
+      (arguments (slice u64))
+      (bytes (mut-slice u8))) (returns bool)
+    (uses (read info data nodes symbols arguments) (write machine bytes))
+    (bounds (stack 840) (steps 1125899906842624))
+    (ensures
+      (implies result
+        (and (== machine.fault CtFault.Ok) (== machine.depth 0) (== machine.ty ty)))))
 
+  (fn evaluate (machine root ty info data nodes symbols arguments bytes)
+    (ce-eval machine root ty info data nodes symbols arguments bytes))
+
+  (contract fold-constants (params (c (mut-ref Driver))) (returns unit)
+    (uses linux (write c))
+    (bounds (stack 52000) (steps 216172782113783808))
+    (ensures
+      (forall d
+        (window c.decl 0 c.globals)
+        (implies
+          (and
+            (== (at c.nodes d kind) Tok.Const)
+            (== (old (at c.nodes (after-second c (u64 d)) kind)) Tok.Comptime))
+          (exists
+            ((n Node))
+            (and
+              (== n (at c.nodes (after-second c (u64 d))))
+              (or
+                (== n.kind Tok.True)
+                (== n.kind Tok.False)
+                (== n.kind Tok.Integer)
+                (and
+                  (== n.kind Tok.Comptime)
+                  (== n.flat (+ FoldedTable n.start))
+                  (<= (+ n.start n.size) c.size)))))))))
+
+  (fn fold-constants (c)
     (let (mut machine) (type CtMachine))
     (let (mut blank) (type CtInfo))
-    (set! machine.nodes c.nodes)
-    (set! machine.info (view-as CtInfo c.values))
-    (set! machine.data c.source)
     (let nodes (u64 c.count))
     (assert (<= nodes 1048576))
     (let (mut slots) (type u64))
@@ -447,9 +497,6 @@
       (clear-slot c slots blank)
       (set! slots (+ slots 1)))
 
-    (set! machine.symbols c.symbol)
-    (set! machine.arguments c.pc)
-    (set! machine.bytes (window (view-as u8 c.calls) 0 (- CtStorage CtStack)))
     (let (mut module-id) (type u64))
     (let (mut total) (type u64))
     (let globals (u64 c.globals))
@@ -465,13 +512,19 @@
             (set! total 0)
             (set! machine.fuel CtSteps))
           (let ty (declared c (second-index d)))
-          (when (not (prepare-data c (ref machine) ty d))
+          (when (not (prepare-data c (mut-ref machine) ty d))
             (when (zero-word machine.fuel) (reject c root root CtFault.Fuel))
             (reject c root (second-index d) CtFault.Type))
-          (validate c (ref machine) root)
-          (when (not (ce-eval (ref machine) (+ root 1) ty))
+          (validate c (mut-ref machine) root)
+          (when
+            (not
+              (evaluate
+                (mut-ref machine)
+                (+ root 1) ty
+                (view-as CtInfo c.values) c.source c.nodes c.symbol c.pc
+                (window (view-as u8 c.calls) 0 (- CtStorage CtStack))))
             (reject c root machine.site machine.fault))
-          (set! total (materialize c (ref machine) root total)))))
+          (set! total (materialize c (mut-ref machine) root total)))))
 
     (let last (- nodes 1))
     (for reset 0 nodes

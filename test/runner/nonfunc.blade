@@ -25,52 +25,63 @@
     (controls u64)
     (checks u64))
 
-  (fn resource-fixtures ((s (ref Launch))) (slice u8)
+  (contract resource-fixtures (params (s (ref Launch))) (returns (slice u8))
     (uses linux (read s))
-    (bounds (stack 65536) (heap 16777216) (steps 144115188075855872))
+    (bounds (stack 65536) (heap 16777216) (steps 144115188075855872)))
 
-    (fixture-group s "nonfunc"))
+  (fn resource-fixtures (s) (fixture-group s "nonfunc"))
 
-  (fn sample ((name (slice u8))) (slice u8)
+  (contract sample (params (name (slice u8))) (returns (slice u8))
     (uses linux (read name))
-    (bounds (stack 1024) (heap 8192) (steps 1099511627776))
+    (bounds (stack 1024) (heap 8192) (steps 1099511627776)))
 
-    (return (join "@/nonfunc/" (join name ".blade"))))
+  (fn sample (name) (return (join "@/nonfunc/" (join name ".blade"))))
 
-  (fn run-cc ((s (ref Launch)) (p (ref Profile)) (cmd (slice u8)) (status u64)) unit
-    (uses linux (write s) (read p cmd))
-    (bounds (stack 98304) (heap 65536) (steps 144115188075855872))
+  (contract run-cc
+    (params (s (mut-ref Launch)) (p (ref Profile)) (cmd (slice u8)) (status u64))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read p cmd))
+    (bounds (stack 98304) (heap 65536) (steps 144115188075855872)))
 
-    (return (execute s (args p.cc cmd) status)))
+  (fn run-cc (s p cmd status) (return (execute s (args p.cc cmd) status)))
 
-  (fn emit ((s (ref Launch)) (p (ref Profile)) (options (slice u8)) (file (slice u8)))
-    unit
-    (uses linux (write s) (read p options file))
-    (bounds (stack 98304) (heap 131072) (steps 144115188075855872))
+  (contract emit
+    (params
+      (s (mut-ref Launch))
+      (p (ref Profile))
+      (options (slice u8))
+      (file (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read p options file))
+    (bounds (stack 98304) (heap 131072) (steps 144115188075855872)))
 
-    (return (build-image s (args p.raw options) file)))
+  (fn emit (s p options file) (return (build-image s (args p.raw options) file)))
 
-  (fn deny ((s (ref Launch)) (p (ref Profile)) (cmd (slice u8)) (status u64)) unit
-    (uses linux (write s) (read p cmd))
-    (bounds (stack 131072) (heap 262144) (steps 288230376151711744))
+  (contract deny
+    (params (s (mut-ref Launch)) (p (ref Profile)) (cmd (slice u8)) (status u64))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read p cmd))
+    (bounds (stack 131072) (heap 262144) (steps 288230376151711744)))
 
+  (fn deny (s p cmd status)
     (let file (path s "@/rejected"))
     (no-output s file)
     (run-cc s p (args cmd "-o @/rejected") status)
     (return (no-output s file)))
 
-  (fn invalid
-    ((s (ref Launch))
-      (p (ref Profile))
+  (contract invalid
+    (params
+      (s (mut-ref Launch))
+      (p (mut-ref Profile))
       (file (slice u8))
       (status u64)
-      (message (slice u8))) unit
-    (uses linux (write s p) (read file message))
-    (bounds (stack 163840) (heap 524288) (steps 576460752303423488))
+      (message (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read file message))
+    (bounds (stack 163840) (heap 524288) (steps 576460752303423488)))
 
+  (fn invalid (s p file status message)
     (deny s p (args p.flag (args "--nonfunc" (args file lib))) status)
     (let (mut log) (type Cursor (Cursor s.errors)))
-    (let first (split (ref log) 10))
+    (let first (split (mut-ref log) 10))
     (let prefix (join message ": "))
     (require s
       (and (starts first prefix) (> (len first) (len prefix)) (> (len log.data) 0))
@@ -78,44 +89,66 @@
     (set! p.controls (+ p.controls 1))
     (return unit))
 
-  (fn charge ((s (ref Launch)) (size u64) (heap-size u64) (work u64)) unit
+  (contract charge (params (s (ref Launch)) (size u64) (heap-size u64) (work u64))
+    (returns unit)
     (uses linux (read s))
-    (bounds (stack 32768) (heap 16777216) (steps 288230376151711744))
+    (bounds (stack 32768) (heap 16777216) (steps 288230376151711744)))
 
+  (fn charge (s size heap-size work)
     (let src (replacement (read-file s "@/cost.src") "SIZE" (number size)))
     (let charged (replacement src "HEAP" (number heap-size)))
     (return (write-file s "@/cost" (replacement charged "STEPS" (number work)))))
 
-  (fn infer ((s (ref Launch)) (file (slice u8))) unit
+  (contract infer (params (s (ref Launch)) (file (slice u8))) (returns unit)
     (uses linux (read s file))
-    (bounds (stack 32768) (heap 8388608) (steps 288230376151711744))
+    (bounds (stack 32768) (heap 8388608) (steps 288230376151711744)))
 
-    (let (mut src) (type Cursor (Cursor (read-file s file))))
-    (let out (mmap (len src.data)))
+  (fn infer (s file)
+    (let src (read-file s file))
+    (let out (mmap (len src)))
     (let (mut n) (type u64 0))
-    (while (> (len src.data) 0)
-      (decreases (len src.data))
-      (let line (split (ref src) 10))
-      (when (not (starts line "    (bounds "))
-        (set! n (append out (append out n line) "\n"))))
+    (let (mut depth) (type u64 0))
+    (for i 0 (len src)
+      (let b (at src i))
+      (when (== b 40)
+        (when
+          (or
+            (> depth 0)
+            (and
+              (starts (rest src i) "(bounds ")
+              (not
+                (starts
+                  (rest src i)
+                  "(bounds (stack 1048576) (heap 1048576) (steps 18446744073709551615))"))))
+          (set! depth (+ depth 1))))
+      (if (== depth 0)
+        (body
+          (set! (at out n) b)
+          (set! n (+ n 1)))
+        (body
+          (when (== b 41) (set! depth (- depth 1))))))
 
+    (need (== depth 0) file)
     (return (write-file s "@/auto" (window out 0 n))))
 
-  (fn cost-error ((s (ref Launch)) (p (ref Profile)) (status u64) (files (slice u8)))
-    unit
-    (uses linux (write s p) (read files))
-    (bounds (stack 163840) (heap 1048576) (steps 576460752303423488))
+  (contract cost-error
+    (params (s (mut-ref Launch)) (p (mut-ref Profile)) (status u64) (files (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read files))
+    (bounds (stack 163840) (heap 1048576) (steps 576460752303423488)))
 
+  (fn cost-error (s p status files)
     (run-cc s p (args "cost" files) status)
     (require s (== (len s.output) 0) "partial cost report")
     (deny s p (args "build --nonfunc" files) status)
     (set! p.checks (+ p.checks 2))
     (return unit))
 
-  (fn costs ((s (ref Launch)) (p (ref Profile))) unit
-    (uses linux (write s p))
-    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+  (contract costs (params (s (mut-ref Launch)) (p (mut-ref Profile))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn costs (s p)
     (charge s 64 96 217)
     (run-cc s p "cost @/cost" 0)
     (no-output s (path s "@/cost.bproof"))
@@ -128,11 +161,16 @@
     (no-output s (path s "@/not-an-image"))
     (run-cc s p "cost --cache=@ @/cost" 1)
     (infer s "@/cost")
+    (cost-error s p 52 "@/auto")
+    (require s
+      (has s.errors "declared heap budget is 0 bytes, requires at least 72 bytes")
+      "derived export heap")
+    (write-file s "@/auto" (replacement (read-file s "@/auto") "(mmap 12)" "(argv 0)"))
     (run-cc s p "cost @/auto" 0)
     (require s
       (and
         (has s.output "(stack (bound inferred) (peak 64)")
-        (has s.output "(heap (bound inferred) (charged 72) (inferred 72)")
+        (has s.output "(heap (bound inferred) (charged 0) (inferred 0)")
         (has s.output "(steps (bound inferred) (charged 112) (inferred 112)"))
       "inferred totals")
     (build-image s (args p.cc "build --nonfunc @/auto") "@/strict-auto")
@@ -150,8 +188,8 @@
     (no-output s (path s "@/cert"))
     (for i 0 2
       (deny s p
-        (select (== i 0) "build --target=arm64 @/auto" "build --target=wasm32 @/auto")
-        4)
+        (choose-text
+          (== i 0) "build --target=arm64 @/auto" "build --target=wasm32 @/auto") 4)
       (require s (has s.errors "requires explicit") "explicit bounds"))
 
     (set! p.checks (+ p.checks 10))
@@ -194,17 +232,19 @@
     (set! p.checks (+ p.checks 4))
     (return unit))
 
-  (fn tight-budget
-    ((s (ref Launch))
-      (p (ref Profile))
+  (contract tight-budget
+    (params
+      (s (mut-ref Launch))
+      (p (mut-ref Profile))
       (name (slice u8))
       (files (slice u8))
-      (auto bool)) unit
-    (uses linux (write s p) (read name files))
-    (bounds (stack 196608) (heap 16777216) (steps 1152921504606846976))
+      (auto bool)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read name files))
+    (bounds (stack 196608) (heap 16777216) (steps 1152921504606846976)))
 
-    (let report (join (select auto "@/inferred." "@/explicit.") name))
-    (let image (select auto "@/inferred" "@/explicit"))
+  (fn tight-budget (s p name files auto)
+    (let report (join (choose-text auto "@/inferred." "@/explicit.") name))
+    (let image (choose-text auto "@/inferred" "@/explicit"))
     (let raw-image (join image ".raw"))
     (exact-output s (args p.cc (args "cost" files)) (read-file s report))
     (build-image s (args p.cc (args "build --nonfunc" files)) image)
@@ -222,33 +262,37 @@
       (set! p.checks (+ p.checks 3)))
     (return unit))
 
-  (fn one-short
-    ((s (ref Launch))
-      (p (ref Profile))
+  (contract one-short
+    (params
+      (s (mut-ref Launch))
+      (p (mut-ref Profile))
       (files (slice u8))
       (input (slice u8))
       (item (slice u8))
       (limit u64)
       (status u64)
-      (inferred-helper bool)) unit
-    (uses linux (write s p) (read files input item))
-    (bounds (stack 196608) (heap 33554432) (steps 2305843009213693952))
+      (inferred-helper bool)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read files input item))
+    (bounds (stack 196608) (heap 33554432) (steps 2305843009213693952)))
 
+  (fn one-short (s p files input item limit status inferred-helper)
     (one-short-at s p files input item limit limit status inferred-helper))
 
-  (fn one-short-at
-    ((s (ref Launch))
-      (p (ref Profile))
+  (contract one-short-at
+    (params
+      (s (mut-ref Launch))
+      (p (mut-ref Profile))
       (files (slice u8))
       (input (slice u8))
       (item (slice u8))
       (declared u64)
       (limit u64)
       (status u64)
-      (inferred-helper bool)) unit
-    (uses linux (write s p) (read files input item))
-    (bounds (stack 196608) (heap 33554432) (steps 2305843009213693952))
+      (inferred-helper bool)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read files input item))
+    (bounds (stack 196608) (heap 33554432) (steps 2305843009213693952)))
 
+  (fn one-short-at (s p files input item declared limit status inferred-helper)
     (need (> limit 0) item)
     (let prefix (join "(" (join item " ")))
     (let ceiling (number limit))
@@ -258,8 +302,8 @@
     (cost-error s p status files)
     (let message
       (join
-        (select (== status 8) "native CFG peak requires " "requires at least ")
-        (args ceiling (select (== status 53) "steps" "bytes"))))
+        (choose-text (== status 8) "native CFG peak requires " "requires at least ")
+        (args ceiling (choose-text (== status 53) "steps" "bytes"))))
     (require s (has s.errors message) item)
     (let checked (join s.errors ""))
     (if (and (== status 8) (not inferred-helper))
@@ -273,18 +317,19 @@
     (set! p.controls (+ p.controls 1))
     (return unit))
 
-  (fn precision ((s (ref Launch)) (p (ref Profile))) unit
-    (uses linux (write s p))
-    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+  (contract precision (params (s (mut-ref Launch)) (p (mut-ref Profile))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615)))
 
+  (fn precision (s p)
     (let (mut cases) (Cursor (read-file s "@/limits")))
     (let (mut count) (type u64 0))
     (while (!= (len cases.data) 0)
       (decreases (len cases.data))
-      (let (mut row) (Cursor (split (ref cases) 10)))
-      (let name (next-item (ref row)))
+      (let (mut row) (Cursor (split (mut-ref cases) 10)))
+      (let name (next-item (mut-ref row)))
       (let file (join "@/limit." name))
-      (let deps (select (same name "Sequence") "std/collections/seq.blade" ""))
+      (let deps (choose-text (same name "Sequence") "std/collections/seq.blade" ""))
       (let input (read-file s file))
       (canonical s file)
       (infer s file)
@@ -294,9 +339,9 @@
         (has (read-file s (join "@/explicit." name)) "(bound inferred)"))
       (let files (args "@/short" deps))
       (one-short s p files input "stack"
-        (decimal (next-item (ref row))) 8 inferred-helper)
+        (decimal (next-item (mut-ref row))) 8 inferred-helper)
       (one-short s p files input "heap"
-        (decimal (next-item (ref row))) 52 inferred-helper)
+        (decimal (next-item (mut-ref row))) 52 inferred-helper)
       (one-short s p files input "steps" (decimal row.data) 53 inferred-helper)
       (set! count (+ count 1)))
 
@@ -305,13 +350,13 @@
     (set! count 0)
     (while (!= (len edges.data) 0)
       (decreases (len edges.data))
-      (let (mut row) (Cursor (split (ref edges) 10)))
-      (let file (join "@/edge." (next-item (ref row))))
-      (let status (decimal (next-item (ref row))))
+      (let (mut row) (Cursor (split (mut-ref edges) 10)))
+      (let file (join "@/edge." (next-item (mut-ref row))))
+      (let status (decimal (next-item (mut-ref row))))
       (canonical s file)
       (infer s file)
       (for i 0 2
-        (let path-name (select (== i 0) file "@/auto"))
+        (let path-name (choose-text (== i 0) file "@/auto"))
         (cost-error s p status path-name)
         (require s (has s.errors row.data) file)
         (let checked (join s.errors ""))
@@ -327,11 +372,17 @@
     (need (== count 10) "saturation coverage")
     (return unit))
 
-  (fn inferred-program
-    ((s (ref Launch)) (p (ref Profile)) (files (slice u8)) (code u64) (frames u64)) unit
-    (uses linux (write s p) (read files))
-    (bounds (stack 196608) (heap 33554432) (steps 2305843009213693952))
+  (contract inferred-program
+    (params
+      (s (mut-ref Launch))
+      (p (mut-ref Profile))
+      (files (slice u8))
+      (code u64)
+      (frames u64)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read files))
+    (bounds (stack 196608) (heap 33554432) (steps 2305843009213693952)))
 
+  (fn inferred-program (s p files code frames)
     (let checked (args "--nonfunc" files))
     (build-image s (args p.cc (args "build" files)) "@/plain")
     (build-image s (args p.cc (args "build" checked)) "@/strict")
@@ -358,21 +409,23 @@
     (set! p.checks (+ p.checks 10))
     unit)
 
-  (fn inferred-error
-    ((s (ref Launch))
-      (p (ref Profile))
+  (contract inferred-error
+    (params
+      (s (mut-ref Launch))
+      (p (mut-ref Profile))
       (files (slice u8))
       (code u64)
-      (message (slice u8))) unit
-    (uses linux (write s p) (read files message))
-    (bounds (stack 196608) (heap 33554432) (steps 2305843009213693952))
+      (message (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read files message))
+    (bounds (stack 196608) (heap 33554432) (steps 2305843009213693952)))
 
+  (fn inferred-error (s p files code message)
     (let (mut modes)
       (Cursor
         "build|build --nonfunc|test|test --nonfunc|cost|audit --status --nonfunc|audit --strict --nonfunc"))
     (while (> (len modes.data) 0)
       (decreases (len modes.data))
-      (let mode (split (ref modes) 124))
+      (let mode (split (mut-ref modes) 124))
       (let cmd (args mode files))
       (if (starts mode "build")
         (body
@@ -382,10 +435,12 @@
       (require s (and (== (len s.output) 0) (has s.errors message)) cmd)
       (set! p.controls (+ p.controls 1))))
 
-  (fn omitted-bounds ((s (ref Launch)) (p (ref Profile))) unit
-    (uses linux (write s p))
-    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+  (contract omitted-bounds (params (s (mut-ref Launch)) (p (mut-ref Profile)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615)))
 
+  (fn omitted-bounds (s p)
     (let caller "test/blade/compiler/omitted_caller.blade")
     (let library "test/blade/compiler/omitted_bounds.blade")
     (let source (load caller))
@@ -412,10 +467,26 @@
     (write-file s "@/changed"
       (replacement source "(decreases (- n i))" "(decreases (- 5 i))"))
     (inferred-error s p changed 51 "unproved decreases")
-    (let alloc (replacement source "(fn main () u64" "(fn main () u64 (uses linux)"))
+    (let start (find source "(contract count "))
+    (let stop (find source "(fn count "))
+    (need (and (< start stop) (< stop (len source))) caller)
+    (let header (window source start (- stop start)))
+    (let (mut effectful) (type Cursor))
+    (if (has header "(uses)")
+      (body
+        (set-text (mut-ref effectful) (replacement header "(uses)" "(uses linux)")))
+      (body
+        (set-text
+          (mut-ref effectful)
+          (replacement header "(returns u64)" "(returns u64) (uses linux)"))))
+    (let expanded (replace-bytes source start (len header) effectful.data))
+    (let entry (find expanded "(contract main "))
+    (let alloc
+      (join
+        (window expanded 0 entry)
+        (replacement (rest expanded entry) "(uses)" "(uses linux)")))
     (write-file s "@/changed"
-      (replacement alloc "(assert (<= n 4))"
-        "(uses linux) (let _ (mmap 1)) (assert (<= n 4))"))
+      (replacement alloc "(assert (<= n 4))" "(let _ (mmap 1)) (assert (<= n 4))"))
     (inferred-error s p changed 52
       "declared heap budget is 0 bytes, requires at least 5 bytes")
     (write-file s "@/changed" (replacement (load library) "(old (& n 7))" "(old n)"))
@@ -429,7 +500,7 @@
       (replacement (read-file s "@/rec.src") "(stack-fuel 3)" ""))
     (inferred-error s p "@/changed" 8 "unbounded call cycle in native call graph")
     (write-file s "@/changed"
-      "(module Payload (export main) (import) (struct Box (inv (<= self.x 10)) (x u64)) (enum Item u8 (A 0 Box)) (fn main () u64 (spec (ensures (== result 0))) 0))")
+      "(module Payload (export main) (import) (struct Box (inv (<= self.x 10)) (x u64)) (enum Item u8 (A 0 Box)) (contract main (params) (returns u64) (uses) (ensures (== result 0))) (fn main () 0))")
     (inferred-error s p "@/changed" 6 "Unproved VC: struct invariant A")
     (infer s "test/blade/effects/suspend.fixture")
     (inferred-program s p "@/auto" 42 16)
@@ -439,44 +510,51 @@
           "(cost Suspend.step (frame 5) (stack (bound inferred) (peak 144))")
         (has s.output "(steps (bound inferred) (charged 189) (inferred 189))")
         (has s.output "(via Suspend.ask ")
-        (has s.output "(steps (bound inferred) (charged 194243) (inferred 194243)"))
+        (has s.output "(steps (bound inferred) (charged 188547) (inferred 188547)"))
       "suspended tasks"))
 
-  (fn standard () (slice u8)
+  (contract standard (params) (returns (slice u8))
     (uses linux)
-    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
+    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615)))
 
+  (fn standard ()
     (let (mut dirs) (type Cursor (Cursor (sources "std" "" ""))))
-    (let (mut files) (type (slice u8) frontend))
+    (let (mut files) (type Cursor))
+    (set-text (mut-ref files) frontend)
     (while (> (len dirs.data) 0)
       (decreases (len dirs.data))
-      (let name (next-item (ref dirs)))
+      (let name (next-item (mut-ref dirs)))
       (when (and (== (file-type name) 4) (not (same name "std/entry")))
         (let (mut paths) (type Cursor (Cursor (module-files name))))
         (while (> (len paths.data) 0)
           (decreases (len paths.data))
-          (let file (next-item (ref paths)))
-          (when (not (same file uring)) (set! files (args files file))))))
+          (let file (next-item (mut-ref paths)))
+          (when (not (same file uring))
+            (let next-files (args files.data file))
+            (set-text (mut-ref files) next-files)))))
 
-    (return files))
+    (return (join files.data "")))
 
-  (fn frontend-bounds ((s (ref Launch)) (p (ref Profile)) (parser (slice u8))) unit
-    (uses linux (write s p) (read parser))
-    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+  (contract frontend-bounds
+    (params (s (mut-ref Launch)) (p (mut-ref Profile)) (parser (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read parser))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615)))
 
+  (fn frontend-bounds (s p parser)
     (let _
       (compiler-stage s p "" "compiler/syntax/lex.blade" "(cost Lex.lex (frame "
-        736128313327704))
+        426614911402084))
     (let _
       (compiler-stage s p
         (args parser "compiler/driver/arena.blade") "compiler/syntax/fmt.blade"
-        "(trips 33619969)" 427545145839))
+        "(trips 33619969)" 416349696168))
     (let _
       (compiler-stage s p parser "compiler/diagnostics/inspect.blade" "(trips 33554433)"
-        9294578014))
+        7348420900))
     (let _
       (compiler-stage s p parser "compiler/diagnostics/mutate.blade"
-        "(cost Mutate.mutations (frame " 3075984106272135))
+        "(cost Mutate.mutations (frame " 2794505885267335))
     (let all
       (args parser
         "compiler/syntax/fmt.blade compiler/diagnostics/inspect.blade compiler/diagnostics/mutate.blade test/blade/compiler/frontend_pure.blade"))
@@ -486,11 +564,16 @@
     (set! p.checks (+ p.checks 3))
     (return unit))
 
-  (fn compiler-bounds
-    ((s (ref Launch)) (p (ref Profile)) (files (slice u8)) (edge (slice u8))) unit
-    (uses linux (write s p) (read files edge))
-    (bounds (stack 131072) (heap 2097152) (steps 576460752303423488))
+  (contract compiler-bounds
+    (params
+      (s (mut-ref Launch))
+      (p (mut-ref Profile))
+      (files (slice u8))
+      (edge (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read files edge))
+    (bounds (stack 131072) (heap 2097152) (steps 576460752303423488)))
 
+  (fn compiler-bounds (s p files edge)
     (let inputs (args files "@/budget-entry"))
     (run-cc s p (args "cost" inputs) 0)
     (require s (has s.output edge) edge)
@@ -499,47 +582,70 @@
     (set! p.checks (+ p.checks 2))
     (return unit))
 
-  (fn compiler-stage
-    ((s (ref Launch))
-      (p (ref Profile))
+  (contract compiler-stage
+    (params
+      (s (mut-ref Launch))
+      (p (mut-ref Profile))
       (files (slice u8))
       (file (slice u8))
       (edge (slice u8))
-      (target u64)) (slice u8)
-    (uses linux (write s p) (read files file edge))
-    (bounds (stack 229376) (heap 67108864) (steps 4611686018427387904))
+      (target u64)) (returns (slice u8))
+    (uses (trust Process.scoped-address) linux (write s p) (read files file edge))
+    (bounds (stack 229376) (heap 67108864) (steps 4611686018427387904)))
 
+  (fn compiler-stage (s p files file edge target)
+    (return (compiler-stage-at s p files file edge target target)))
+
+  (contract compiler-stage-at
+    (params
+      (s (mut-ref Launch))
+      (p (mut-ref Profile))
+      (files (slice u8))
+      (file (slice u8))
+      (edge (slice u8))
+      (target u64)
+      (charged u64)) (returns (slice u8))
+    (uses (trust Process.scoped-address) linux (write s p) (read files file edge))
+    (bounds (stack 229376) (heap 67108864) (steps 4611686018427387904)))
+
+  (fn compiler-stage-at (s p files file edge target charged)
     (let inputs (args files file))
     (compiler-bounds s p inputs edge)
-    (one-short s p
+    (one-short-at s p
       (args files "@/short @/budget-entry")
-      (load file) "steps" target 53 false)
+      (load file) "steps" target charged 53 false)
     (return inputs))
 
-  (fn pattern-bounds ((s (ref Launch)) (p (ref Profile)) (files (slice u8))) unit
-    (uses linux (write s p) (read files))
-    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+  (contract pattern-bounds
+    (params (s (mut-ref Launch)) (p (mut-ref Profile)) (files (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read files))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615)))
 
+  (fn pattern-bounds (s p files)
     (let input "compiler/syntax/patterns.blade")
     (let _
       (compiler-stage s p files input "(cost Patterns.bind-payload (frame "
-        1007295509198062))
+        471963708706270))
     (let short (args files "@/short @/budget-entry"))
     (let source (load input))
-    (one-short s p short source "steps" 956717806522440 53 false)
-    (one-short s p short source "steps" 260485581 53 false)
-    (one-short s p short source "steps" 216217647 53 false)
+    (one-short s p short source "steps" 421385998694347 53 false)
+    (one-short s p short source "steps" 256262600 53 false)
+    (one-short s p short source "steps" 197324847 53 false)
     (return unit))
 
-  (fn ct-type-bounds ((s (ref Launch)) (p (ref Profile)) (files (slice u8))) unit
-    (uses linux (write s p) (read files))
-    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+  (contract ct-type-bounds
+    (params (s (mut-ref Launch)) (p (mut-ref Profile)) (files (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read files))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615)))
 
+  (fn ct-type-bounds (s p files)
     (let input "compiler/analysis/direct_cttypes.blade")
     (let deps (args files "compiler/analysis/comptime.blade"))
     (let inputs
-      (compiler-stage s p deps input "(cost DirectCtTypes.check-input (frame "
-        202360970937524451))
+      (compiler-stage-at s p deps input "(cost DirectCtTypes.check-input (frame "
+        202360970937524451 202360842056831199))
     (emit s p (args "--nonfunc" (args inputs "@/budget-entry")) "@/ct-types")
     (run-cc s p "verify @/ct-types" 0)
     (execute s "@/ct-types" 0)
@@ -547,94 +653,113 @@
     (let short (args deps "@/short @/budget-entry"))
     (let source (load input))
     (one-short s p short source "steps" 172556901715 53 false)
-    (one-short s p short source "steps" 444705547 53 false)
+    (one-short-at s p short source "steps" 444705547 444705508 53 false)
     (one-short s p short source "steps" 173001607333 53 false)
-    (one-short s p short source "steps" 425721974 53 false)
-    (one-short s p short source "steps" 182808540236218540 53 false)
+    (one-short-at s p short source "steps" 425721974 383778934 53 false)
+    (one-short-at s p short source "steps" 182808540236218540 182808540024406189 53
+      false)
     (one-short s p short source "steps" 31457331 53 false)
     (one-short s p short source "steps" 31457455 53 false)
     (one-short s p short source "steps" 46092 53 false)
-    (one-short s p short source "steps" 182808885523192277 53 false)
+    (one-short s p short source "steps" 182808885523192303 53 false)
     (one-short s p short source "steps" 37748756 53 false)
-    (one-short s p short source "steps" 71 53 false)
+    (one-short s p short source "steps" 75 53 false)
     (one-short s p short source "steps" 13 53 false)
-    (one-short s p short source "steps" 70 53 false)
-    (one-short s p short source "steps" 140509599 53 false)
-    (one-short s p short source "steps" 38797347 53 false)
-    (one-short s p short source "steps" 32986165674255 53 false)
-    (one-short s p short source "steps" 177 53 false)
-    (one-short s p short source "steps" 32986360711711 53 false)
-    (one-short s p short source "stack" 40 8 false)
+    (one-short s p short source "steps" 72 53 false)
+    (one-short s p short source "steps" 145752454 53 false)
+    (one-short s p short source "steps" 40894499 53 false)
+    (one-short-at s p short source "steps" 32986165674255 32985580568852 53 false)
+    (one-short s p short source "steps" 187 53 false)
+    (one-short s p short source "steps" 32986365954586 53 false)
+    (let bounds "(stack 40) (steps 37748756)")
+    (let lower "(stack 39) (steps 37748756)")
+    (write-file s "@/short" (replacement source bounds lower))
+    (cost-error s p 8 short)
+    (let peak "native CFG peak requires 40 bytes")
+    (require s (has s.errors peak) "DirectCtTypes.separator")
+    (emit s p (args "--nonfunc" short) "@/unverified")
+    (run-cc s p "verify @/unverified" 8)
+    (require s (has s.errors peak) "DirectCtTypes.separator")
+    (set! p.controls (+ p.controls 1))
     (return unit))
 
-  (fn match-bounds ((s (ref Launch)) (p (ref Profile)) (files (slice u8))) unit
-    (uses linux (write s p) (read files))
-    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+  (contract match-bounds
+    (params (s (mut-ref Launch)) (p (mut-ref Profile)) (files (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read files))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615)))
 
+  (fn match-bounds (s p files)
     (let input "compiler/analysis/direct_match.blade")
     (let deps (args files "compiler/optimization/relopt.blade"))
     (let inputs
       (compiler-stage s p deps input "(cost DirectMatch.check-match (frame "
-        2048175865018894))
+        2048175865018906))
     (emit s p (args "--nonfunc" (args inputs "@/budget-entry")) "@/match")
     (run-cc s p "verify @/match" 0)
     (execute s "@/match" 0)
     (set! p.checks (+ p.checks 3))
     (let short (args deps "@/short @/budget-entry"))
     (let source (load input))
-    (one-short s p short source "steps" 84934690 53 false)
-    (one-short s p short source "steps" 125830220 53 false)
-    (one-short s p short source "steps" 427928568 53 false)
+    (one-short-at s p short source "steps" 84934690 67108898 53 false)
+    (one-short-at s p short source "steps" 125830220 117441546 53 false)
+    (one-short-at s p short source "steps" 427928568 427928558 53 false)
     (one-short s p short source "steps" 862238789589 53 false)
     (one-short s p short source "steps" 25 53 false)
-    (one-short s p short source "steps" 402653267 53 false)
+    (one-short s p short source "steps" 402653271 53 false)
     (one-short s p short source "steps" 3538960 53 false)
-    (one-short s p short source "steps" 112635439743018 53 false)
-    (one-short s p short source "steps" 114206441033561 53 false)
+    (one-short-at s p short source "steps" 112635439743018 112635433320490 53 false)
+    (one-short s p short source "steps" 114206441033570 53 false)
     (one-short s p short source "steps" 31457375 53 false)
-    (one-short s p short source "steps" 1239851227 53 false)
+    (one-short-at s p short source "steps" 1239851227 937752780 53 false)
     (one-short s p short source "steps" 1933626188031988 53 false)
     (one-short s p short source "stack" 96 8 false)
     (return unit))
 
-  (fn image-bounds ((s (ref Launch)) (p (ref Profile)) (files (slice u8))) unit
-    (uses linux (write s p) (read files))
-    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+  (contract image-bounds
+    (params (s (mut-ref Launch)) (p (mut-ref Profile)) (files (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read files))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615)))
 
+  (fn image-bounds (s p files)
     (let input "compiler/targets/direct_image.blade")
     (let deps
       (args files
         "compiler/optimization/relopt.blade compiler/targets/elf64.blade compiler/verification/tval.blade"))
     (let inputs
       (compiler-stage s p deps input "(cost DirectImage.relax-image (frame "
-        10830172335))
+        13324976295))
     (emit s p (args "--nonfunc" (args inputs "@/budget-entry")) "@/image")
     (run-cc s p "verify @/image" 0)
     (execute s "@/image" 0)
     (set! p.checks (+ p.checks 3))
     (let short (args deps "@/short @/budget-entry"))
     (let source (load input))
-    (one-short s p short source "steps" 274 53 false)
-    (one-short s p short source "steps" 48 53 false)
-    (one-short s p short source "steps" 639 53 false)
-    (one-short s p short source "steps" 919 53 false)
-    (one-short s p short source "steps" 16086559298235020 53 false)
-    (one-short s p short source "steps" 576362259990642439 53 false)
-    (one-short s p short source "steps" 15728673 53 false)
-    (one-short s p short source "steps" 22554 53 false)
-    (one-short s p short source "steps" 15377 53 false)
-    (one-short-at s p short source "stack" 136 120 8 false)
+    (one-short-at s p short source "steps" 274 249 53 false)
+    (one-short s p short source "steps" 56 53 false)
+    (one-short-at s p short source "steps" 639 617 53 false)
+    (one-short s p short source "steps" 923 53 false)
+    (one-short s p short source "steps" 16086559298280060 53 false)
+    (one-short s p short source "steps" 576362259990650631 53 false)
+    (one-short s p short source "steps" 19922965 53 false)
+    (one-short s p short source "steps" 29712 53 false)
+    (one-short s p short source "steps" 19463 53 false)
+    (one-short s p short source "stack" 128 8 false)
     (fragment-bounds s p inputs)
     (return unit))
 
-  (fn fragment-bounds ((s (ref Launch)) (p (ref Profile)) (files (slice u8))) unit
-    (uses linux (write s p) (read files))
-    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+  (contract fragment-bounds
+    (params (s (mut-ref Launch)) (p (mut-ref Profile)) (files (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read files))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615)))
 
+  (fn fragment-bounds (s p files)
     (let input "compiler/targets/direct_fragments.blade")
     (let inputs
       (compiler-stage s p files input "(cost DirectFragments.relax-revision (frame "
-        22738490302))
+        27729552477))
     (emit s p (args "--nonfunc" (args inputs "@/budget-entry")) "@/fragments")
     (run-cc s p "verify @/fragments" 0)
     (execute s "@/fragments" 0)
@@ -642,22 +767,22 @@
     (let short (args files "@/short @/budget-entry"))
     (let source (load input))
     (one-short s p short source "steps" 519203 53 false)
-    (one-short s p short source "steps" 368677 53 false)
-    (one-short s p short source "steps" 69 53 false)
+    (one-short s p short source "steps" 368679 53 false)
+    (one-short s p short source "steps" 1106078 53 false)
     (one-short s p short source "steps" 37748768 53 false)
     (one-short s p short source "steps" 22 53 false)
     (one-short s p short source "steps" 18 53 false)
-    (one-short s p short source "steps" 60 53 false)
-    (one-short s p short source "steps" 810211557445 53 false)
-    (one-short s p short source "steps" 373923923 53 false)
-    (one-short s p short source "steps" 810589040990 53 false)
-    (one-short s p short source "steps" 205582818 53 false)
+    (one-short-at s p short source "steps" 60 57 53 false)
+    (one-short s p short source "steps" 810276634687 53 false)
+    (one-short s p short source "steps" 376021077 53 false)
+    (one-short s p short source "steps" 810656264537 53 false)
+    (one-short-at s p short source "steps" 205582818 205582816 53 false)
     (one-short s p short source "steps" 785 53 false)
-    (one-short s p short source "steps" 1076494647 53 false)
-    (one-short s p short source "steps" 2751836199 53 false)
+    (one-short s p short source "steps" 1077018950 53 false)
+    (one-short-at s p short source "steps" 2751836199 1946501159 53 false)
     (for i 0 2
-      (let name (select (== i 0) "relaxation-map" "type-pages"))
-      (let start (find source (join "(fn " name)))
+      (let name (choose-text (== i 0) "relaxation-map" "type-pages"))
+      (let start (find source (join "(contract " name)))
       (let pos (+ start (find (rest source start) "(steps 8)")))
       (write-file s "@/short" (replace-bytes source pos (len "(steps 8)") "(steps 7)"))
       (cost-error s p 53 short)
@@ -669,14 +794,17 @@
 
     (return unit))
 
-  (fn context-bounds ((s (ref Launch)) (p (ref Profile)) (files (slice u8))) unit
-    (uses linux (write s p) (read files))
-    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+  (contract context-bounds
+    (params (s (mut-ref Launch)) (p (mut-ref Profile)) (files (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read files))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615)))
 
+  (fn context-bounds (s p files)
     (let input "compiler/analysis/direct_context.blade")
     (let inputs
-      (compiler-stage s p files input "(cost DirectContext.type-width (frame "
-        56587318568859))
+      (compiler-stage-at s p files input "(cost DirectContext.type-width (frame "
+        56587318568859 56587318568856))
     (ct-type-bounds s p inputs)
     (match-bounds s p inputs)
     (image-bounds s p inputs)
@@ -687,54 +815,61 @@
     (set! p.checks (+ p.checks 3))
     (let short (args files "@/short @/budget-entry"))
     (let source (load input))
-    (one-short s p short source "steps" 783915565236 53 false)
-    (one-short s p short source "steps" 342139864307 53 false)
-    (one-short s p short source "steps" 342441962688 53 false)
-    (one-short s p short source "steps" 172252814256 53 false)
+    (one-short-at s p short source "steps" 783915565236 783586406572 53 false)
+    (one-short-at s p short source "steps" 342139864307 304680535197 53 false)
+    (one-short-at s p short source "steps" 342441962688 342441962654 53 false)
+    (one-short-at s p short source "steps" 172252814256 172252777392 53 false)
     (one-short s p short source "steps" 342473420041 53 false)
-    (one-short s p short source "steps" 541619846065 53 false)
-    (one-short s p short source "steps" 3141948055242 53 false)
+    (one-short-at s p short source "steps" 541619846065 524439976881 53 false)
+    (one-short s p short source "steps" 3141948055260 53 false)
     (one-short s p short source "steps" 6597433622559 53 false)
     (return unit))
 
-  (fn validator ((s (ref Launch)) (p (ref Profile)) (files (slice u8))) unit
-    (uses linux (write s p) (read files))
-    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+  (contract validator
+    (params (s (mut-ref Launch)) (p (mut-ref Profile)) (files (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read files))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615)))
 
+  (fn validator (s p files)
     (let input "compiler/verification/tval.blade")
     (let _
-      (compiler-stage s p files input "(cost TVal.audit-image (frame " 891105472482398))
+      (compiler-stage s p files input "(cost TVal.audit-image (frame " 891309484028132))
     (let short (args files "@/short @/budget-entry"))
     (let source (load input))
-    (one-short s p short source "steps" 1372765717060 53 false)
-    (one-short s p short source "steps" 185441749233 53 false)
-    (one-short s p short source "steps" 29403464390 53 false)
+    (one-short-at s p short source "steps" 1372765717060 1372765699274 53 false)
+    (one-short-at s p short source "steps" 185441749233 108487810297 53 false)
+    (one-short s p short source "steps" 29453271770 53 false)
     (one-short s p short source "steps" 13193338 53 false)
     (return unit))
 
-  (fn local-budget
-    ((s (ref Launch))
-      (p (ref Profile))
+  (contract local-budget
+    (params
+      (s (mut-ref Launch))
+      (p (mut-ref Profile))
       (name (slice u8))
+      (declared u64)
       (limit u64)
-      (guard (slice u8))) unit
-    (uses linux (write s p) (read name guard))
-    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+      (guard (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read name guard))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976)))
 
+  (fn local-budget (s p name declared limit guard)
     (let dir
-      (cond
-        (on (or (same name "audit") (same name "proof") (same name "resources"))
-          "verification")
-        (on (or (same name "fragments") (same name "image")) "targets")
-        (on (same name "query") "diagnostics")
-        (on (same name "registers") "optimization")
-        "analysis"))
+      (choose-text
+        (or (same name "audit") (same name "proof") (same name "resources"))
+        "verification"
+        (choose-text
+          (or (same name "fragments") (same name "image")) "targets"
+          (choose-text
+            (same name "query") "diagnostics"
+            (choose-text (same name "registers") "optimization" "analysis")))))
     (let file (join "compiler/" (join dir (join "/direct_" (join name ".blade")))))
     (let ledger (join "test/blade/compiler/direct_" (join name ".local")))
     (exact-output s (args "@/direct-local" file) (load ledger))
     (set! p.checks (+ p.checks 1))
     (let source (load file))
-    (let exact (join "(steps " (join (number limit) ")")))
+    (let exact (join "(steps " (join (number declared) ")")))
     (let short (join "(steps " (join (number (- limit 1)) ")")))
     (write-file s "@/short" (replacement source exact short))
     (execute s "@/direct-local @/short" 53)
@@ -751,37 +886,42 @@
     (set! p.controls (+ p.controls 2))
     (return unit))
 
-  (fn direct-bounds ((s (ref Launch)) (p (ref Profile)) (machine (slice u8))) unit
-    (uses linux (write s p) (read machine))
-    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+  (contract direct-bounds
+    (params (s (mut-ref Launch)) (p (mut-ref Profile)) (machine (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read machine))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn direct-bounds (s p machine)
     (let files
       (args machine
         "compiler/analysis/comptime.blade compiler/verification/vcgen.blade compiler/verification/kernel.blade compiler/verification/solver.blade compiler/verification/cache.blade compiler/diagnostics/diag.blade compiler/driver/session.blade compiler/analysis/direct_context.blade compiler/analysis/direct_cttypes.blade compiler/analysis/direct_comptime.blade compiler/analysis/direct_static.blade compiler/analysis/direct_generics.blade compiler/analysis/direct_effects.blade compiler/analysis/direct_loans.blade compiler/verification/direct_proof.blade compiler/verification/direct_proof_order.blade compiler/verification/direct_proof_post.blade compiler/verification/direct_resources.blade compiler/syntax/normalize.blade compiler/syntax/patterns.blade compiler/verification/ghost_check.blade compiler/analysis/direct_sources.blade test/blade/compiler/direct_local.blade"))
     (build-image s (args p.cc (args "build" files)) "@/direct-local")
     (run-cc s p "verify @/direct-local" 0)
     (set! p.checks (+ p.checks 2))
-    (local-budget s p "context" 23068698 "(assert (<= links 4096))")
-    (local-budget s p "comptime" 37916 "(assert (<= live 1024))")
-    (local-budget s p "sources" 106488 "(assert (<= id 1048576))")
-    (local-budget s p "static" 5388 "(assert (<= site 1048576))")
-    (local-budget s p "audit" 146800660 "(assert (<= total 4194304))")
-    (local-budget s p "fragments" 37748768 "(assert (<= n 2097152))")
-    (local-budget s p "image" 15728673 "(assert (<= n 1048576))")
-    (local-budget s p "generics" 39845916 "(assert (<= formals-end 1048576))")
-    (local-budget s p "loans" 3398 "(assert (<= files 128))")
-    (local-budget s p "match" 84934690 "(assert (<= limit 1048576))")
-    (local-budget s p "providers" 104857620 "(assert (<= size 4194304))")
-    (local-budget s p "query" 32505900 "(assert (<= limit 1048576))")
-    (local-budget s p "cttypes" 38797347 "(assert (<= last 1048576))")
-    (local-budget s p "resources" 47185934 "(assert (<= limit 1048576))")
-    (local-budget s p "effects" 37748748 "(assert (<= current 1048576))")
+    (local-budget s p "context" 23068698 23068698 "(assert (<= links 4096))")
+    (local-budget s p "comptime" 46102 46102 "(assert (<= live 1024))")
+    (local-budget s p "sources" 106488 106488 "(assert (<= id 1048576))")
+    (local-budget s p "static" 5388 5388 "(assert (<= site 1048576))")
+    (local-budget s p "audit" 146800660 146800660 "(assert (<= total 4194304))")
+    (local-budget s p "fragments" 37748768 37748768 "(assert (<= n 2097152))")
+    (local-budget s p "image" 19922965 19922965 "(assert (<= n 1048576))")
+    (local-budget s p "generics" 39845916 39845916 "(assert (<= formals-end 1048576))")
+    (local-budget s p "loans" 3398 3398 "(assert (<= files 128))")
+    (local-budget s p "match" 84934690 67108898 "(assert (<= limit 1048576))")
+    (local-budget s p "providers" 104857620 104857620 "(assert (<= size 4194304))")
+    (local-budget s p "query" 32505900 32505900 "(assert (<= limit 1048576))")
+    (local-budget s p "cttypes" 40894499 40894499 "(assert (<= last 1048576))")
+    (local-budget s p "resources" 47185934 47185934 "(assert (<= limit 1048576))")
+    (local-budget s p "effects" 37748748 37748748 "(assert (<= current 1048576))")
     (return unit))
 
-  (fn inferred-ct ((s (ref Launch)) (p (ref Profile))) unit
-    (uses linux (write s p))
-    (bounds (stack 196608) (heap 67108864) (steps 1152921504606846976))
+  (contract inferred-ct (params (s (mut-ref Launch)) (p (mut-ref Profile)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p))
+    (bounds (stack 196608) (heap 67108864) (steps 1152921504606846976)))
 
+  (fn inferred-ct (s p)
     (infer s "test/effects/ct.blade")
     (emit s p "--nonfunc @/auto" "@/ct-effect")
     (run-cc s p "verify @/ct-effect" 0)
@@ -792,13 +932,17 @@
         "(when (== x 0) (return 90)) (return (^ x 90))"))
     (for i 0 2
       (let bad
-        (select (== i 0) "@/ct-branch" "@/auto test/blade/ct/ct_verify_branch.blade"))
+        (choose-text
+          (== i 0) "@/ct-branch" "@/auto test/blade/ct/ct_verify_branch.blade"))
       (deny s p (args p.flag (args "--nonfunc" bad)) 8)
       (require s (and (has s.errors "error[E008]") (has s.errors "constant-time")) bad)
       (set! p.controls (+ p.controls 1)))
 
     (let private (replacement source "(export main)" "(export)"))
-    (write-file s "@/ct-peer" (replacement private "(fn main " "(fn effect-entry "))
+    (write-file s "@/ct-peer"
+      (replacement
+        (replacement private "(contract main " "(contract effect-entry ") "(fn main "
+        "(fn effect-entry "))
     (emit s p "--nonfunc --std @/ct-peer test/blade/ct/ct_verify_aead_stream.blade"
       "@/ct-stream")
     (run-cc s p "verify @/ct-stream" 0)
@@ -806,22 +950,26 @@
     (set! p.checks (+ p.checks 6))
     (return unit))
 
-  (fn contains-ct ((files (slice u8))) bool
+  (contract contains-ct (params (files (slice u8))) (returns bool)
     (uses linux (read files))
-    (bounds (stack 16384) (heap 1073741824) (steps 1152921504606846976))
+    (bounds (stack 16384) (heap 1073741824) (steps 1152921504606846976)))
 
+  (fn contains-ct (files)
     (let (mut paths) (Cursor files))
     (while (> (len paths.data) 0)
       (decreases (len paths.data))
-      (let file (next-item (ref paths)))
+      (let file (next-item (mut-ref paths)))
       (when (has (load file) "(ct)") (return true)))
 
     (return false))
 
-  (fn frontend-shard ((s (ref Launch)) (p (ref Profile)) (roots (slice u8))) unit
-    (uses linux (write s p) (read roots))
-    (bounds (stack 196608) (heap 2097152) (steps 1152921504606846976))
+  (contract frontend-shard
+    (params (s (mut-ref Launch)) (p (mut-ref Profile)) (roots (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read roots))
+    (bounds (stack 196608) (heap 2097152) (steps 1152921504606846976)))
 
+  (fn frontend-shard (s p roots)
     (let inputs (args (args "--std" frontend) roots))
     (let all
       (args inputs "test/property/property.blade test/blade/nonfunc/frontend.blade"))
@@ -832,54 +980,55 @@
     (set! p.checks (+ p.checks 2))
     (return unit))
 
-  (fn modules ((s (ref Launch)) (p (ref Profile))) u64
-    (uses linux (write s p))
-    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+  (contract modules (params (s (mut-ref Launch)) (p (mut-ref Profile))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s p))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615)))
 
+  (fn modules (s p)
     (inferred-ct s p)
     (write-file s "@/budget-entry"
-      "(module Probe (export main) (import) (fn main () u64 (bounds (stack 16) (steps 4)) (spec (ensures (== result 0))) (return 0)))")
+      "(module Probe (export main) (import) (contract main (params) (returns u64) (uses) (bounds (stack 16) (steps 4)) (ensures (== result 0))) (fn main () (return 0)))")
     (let parser "compiler/syntax/lex.blade compiler/syntax/parse.blade")
     (frontend-bounds s p parser)
     (let _
       (compiler-stage s p parser "compiler/analysis/comptime.blade"
-        "(cost Comptime.ce-eval (frame " 814133469275942))
+        "(cost Comptime.ce-eval (frame " 572237949988065))
     (let checked
       (compiler-stage s p parser "compiler/analysis/check.blade"
-        "(cost Check.check (frame " 5068683880191551))
+        "(cost Check.check (frame " 4976192333809277))
     (let middle
       (compiler-stage s p checked "compiler/optimization/mir.blade"
-        "(cost Mir.lower (frame " 108256424598855618))
+        "(cost Mir.lower (frame " 142992197046875557))
     (let planned
       (compiler-stage s p middle "compiler/optimization/opt.blade"
-        "(cost Opt.optimize (frame " 46905970))
+        "(cost Opt.optimize (frame " 46746843))
     (let machine
       (compiler-stage s p planned "compiler/targets/x64.blade"
-        "(cost X64.encode (frame " 546874742))
-    (one-short s p
+        "(cost X64.encode (frame " 547722611))
+    (one-short-at s p
       (args planned "@/short @/budget-entry")
-      (load "compiler/targets/x64.blade") "steps" 319 53 false)
+      (load "compiler/targets/x64.blade") "steps" 319 220 53 false)
     (let linked
       (compiler-stage s p machine "compiler/targets/elf64.blade"
-        "(cost Elf64.link (frame " 38086004828))
+        "(cost Elf64.link (frame " 38117108656))
     (validator s p linked)
     (direct-bounds s p machine)
     (let _
       (compiler-stage s p machine "compiler/optimization/relopt.blade"
-        "(cost RelOpt.rounded-code (frame " 2954))
+        "(cost RelOpt.rounded-code (frame " 2631))
     (let vcs
       (compiler-stage s p middle "compiler/verification/vcgen.blade"
-        "(cost Vcgen.vcgen (frame " 18349585))
+        "(cost Vcgen.vcgen (frame " 16907837))
     (let diagnostics
       (compiler-stage s p checked "compiler/diagnostics/diag.blade"
-        "(cost Diag.explain-lex (frame " 958787079032873))
+        "(cost Diag.explain-lex (frame " 650920593614489))
     (pattern-bounds s p diagnostics)
     (let _
       (compiler-stage s p diagnostics "compiler/driver/manifest.blade"
-        "(cost Manifest.plan-rows (frame " 181558551592447260))
+        "(cost Manifest.plan-rows (frame " 181559513566556953))
     (let _
       (compiler-stage s p diagnostics "compiler/syntax/normalize.blade"
-        "(cost Normalize.normalize (frame " 1139292349627624))
+        "(cost Normalize.normalize (frame " 1138164933677034))
     (let good (args (sample "good") lib))
     (emit s p (args "--nonfunc" good) "@/good")
     (execute s "@/good" 0)
@@ -898,35 +1047,40 @@
     (set! p.checks (+ p.checks 2))
     (let files (standard))
     (let dependencies (load "test/runner/nonfunc.deps"))
-    (let (mut roots) (type (slice u8) ""))
+    (let (mut roots) (type Cursor))
+    (set-text (mut-ref roots) "")
     (let (mut group) (type Cursor (Cursor files)))
     (let (mut count) (type u64 0))
     (while (> (len group.data) 0)
       (decreases (len group.data))
-      (let file (next-item (ref group)))
+      (let file (next-item (mut-ref group)))
       (let (mut deps) (type Cursor (Cursor (lookup "test/runner/nonfunc.deps" file))))
-      (let (mut entry) (type (slice u8) "entry"))
-      (when (> (len deps.data) 0) (set! entry (next-item (ref deps))))
-      (let client (join sample-dir (join "/" (join entry ".blade"))))
+      (let (mut entry) (type Cursor))
+      (set-text (mut-ref entry) "entry")
+      (when (> (len deps.data) 0) (set-text (mut-ref entry) (next-item (mut-ref deps))))
+      (let client (join sample-dir (join "/" (join entry.data ".blade"))))
       (let sources (args file deps.data))
       (when (and (starts file "std/") (not (has dependencies (join " " file))))
         (if (contains-ct sources)
           (body
             (frontend-shard s p file))
           (body
-            (set! roots (args roots file)))))
+            (let next-roots (args roots.data file))
+            (set-text (mut-ref roots) next-roots))))
       (let inputs (args sources client))
       (emit s p (args "--nonfunc" inputs) "@/strict")
       (emit s p inputs "@/control")
       (same-file s "@/strict" "@/control")
       (set! count (+ count 1))
-      (when (same entry "sort")
+      (when (same entry.data "sort")
         (execute s "@/strict" 0)
         (set! p.checks (+ p.checks 1))))
 
-    (let shards (source-shards roots 32 32))
-    (for i 0 (len shards)
-      (frontend-shard s p (at shards i data)))
+    (let (mut shards) (Cursor (source-shards roots.data 32 32)))
+    (while (> (len shards.data) 0)
+      (decreases (len shards.data))
+      (let group (split (mut-ref shards) 0))
+      (frontend-shard s p group))
 
     (set! p.checks (+ p.checks count))
     (execute s (args p.raw (args (sample "nested") "-o @/good")) 50)
@@ -936,13 +1090,13 @@
     (same-file s "@/good" "@/plain")
     (let kernel
       (compiler-stage s p vcs "compiler/verification/kernel.blade"
-        "(cost Kernel.verify (frame " 20731290997))
+        "(cost Kernel.verify (frame " 20731432324))
     (let solver
       (compiler-stage s p kernel "compiler/verification/solver.blade"
-        "(cost Solver.solve (frame " 19371799308388))
+        "(cost Solver.solve (frame " 19371924903374))
     (let short (args kernel "@/short @/budget-entry"))
     (let source (load "compiler/verification/solver.blade"))
-    (one-short s p short source "steps" 19327571021290 53 false)
+    (one-short-at s p short source "steps" 19327696314866 17512773969394 53 false)
     (one-short s p short source "steps" 435369 53 false)
     (emit s p (args "--nonfunc" (args (sample "claims") solver)) "@/claims")
     (execute s "@/claims" 0)
@@ -950,38 +1104,42 @@
       (args kernel
         "compiler/diagnostics/diag.blade compiler/optimization/opt.blade compiler/targets/x64.blade"))
     (let _
-      (compiler-stage s p session-files "compiler/driver/session.blade"
-        "(cost Session.replay-tape (frame " 12847721059684346))
+      (compiler-stage-at s p session-files "compiler/driver/session.blade"
+        "(cost Session.replay-tape (frame " 12847721059684346 12846915867610408))
     (write-file s "@/budget-entry"
-      "(module Probe (export main) (import) (fn main () u64 (bounds (stack 32) (steps 4)) (spec (ensures (== result 0))) (return 0)))")
+      "(module Probe (export main) (import) (contract main (params) (returns u64) (uses) (bounds (stack 32) (steps 4)) (ensures (== result 0))) (fn main () (return 0)))")
     (let _
-      (compiler-stage s p solver "compiler/verification/cache.blade"
-        "(cost Cache.cache-prepare (frame " 624003029179241648))
+      (compiler-stage-at s p solver "compiler/verification/cache.blade"
+        "(cost Cache.cache-prepare (frame " 624003029179241648 623789753776508179))
     (context-bounds s p
       (args solver
         "compiler/verification/cache.blade compiler/diagnostics/diag.blade compiler/optimization/opt.blade compiler/targets/x64.blade compiler/driver/session.blade"))
     (return count))
 
-  (fn rejects
-    ((s (ref Launch))
-      (p (ref Profile))
+  (contract rejects
+    (params
+      (s (mut-ref Launch))
+      (p (mut-ref Profile))
       (names (slice u8))
       (status u64)
-      (reason (slice u8))) unit
-    (uses linux (write s p) (read names reason))
-    (bounds (stack 196608) (heap 16777216) (steps 9223372036854775808))
+      (reason (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read names reason))
+    (bounds (stack 196608) (heap 16777216) (steps 9223372036854775808)))
 
+  (fn rejects (s p names status reason)
     (let (mut rows) (type Cursor (Cursor names)))
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
-      (invalid s p (sample (next-item (ref rows))) status reason))
+      (invalid s p (sample (next-item (mut-ref rows))) status reason))
 
     (return unit))
 
-  (fn invariants ((s (ref Launch)) (p (ref Profile))) unit
-    (uses linux (write s p))
-    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+  (contract invariants (params (s (mut-ref Launch)) (p (mut-ref Profile)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615)))
 
+  (fn invariants (s p)
     (rejects s p "negative nested alias inline" 50 "non-positive recursive type")
     (rejects s p
       "missing growing escape shadow wrap mutate-index wrong-rank unguarded guarded-rank"
@@ -1004,7 +1162,7 @@
       (type Cursor (Cursor (sources (path s "@/nonfunc") "inv-" ".blade"))))
     (while (> (len cases.data) 0)
       (decreases (len cases.data))
-      (let file (next-item (ref cases)))
+      (let file (next-item (mut-ref cases)))
       (let descriptor (finishes file "/inv-descriptor.blade"))
       (if descriptor
         (body
@@ -1034,26 +1192,30 @@
     (set! p.checks (+ p.checks 4))
     (return unit))
 
-  (fn accept-raw ((s (ref Launch)) (p (ref Profile)) (file (slice u8))) unit
-    (uses linux (write s p) (read file))
-    (bounds (stack 131072) (heap 8388608) (steps 576460752303423488))
+  (contract accept-raw
+    (params (s (mut-ref Launch)) (p (mut-ref Profile)) (file (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read file))
+    (bounds (stack 131072) (heap 8388608) (steps 576460752303423488)))
 
+  (fn accept-raw (s p file)
     (emit s p (args "--nonfunc" file) "@/strict")
     (emit s p file "@/plain")
     (same-file s "@/strict" "@/plain")
     (set! p.checks (+ p.checks 1))
     (return unit))
 
-  (fn raw
-    ((s (ref Launch))
+  (contract raw
+    (params
+      (s (ref Launch))
       (nr (slice u8))
       (names (slice u8))
       (budget u64)
       (instruction (slice u8))
-      (work u64)) unit
+      (work u64)) (returns unit)
     (uses linux (read s nr names instruction))
-    (bounds (stack 32768) (heap 16777216) (steps 288230376151711744))
+    (bounds (stack 32768) (heap 16777216) (steps 288230376151711744)))
 
+  (fn raw (s nr names budget instruction work)
     (let src (replacement (read-file s "@/probe.src") "NR" nr))
     (let signature (replacement src "ARGS" names))
     (let costs-text
@@ -1062,24 +1224,27 @@
         (number work)))
     (return (write-file s probe (replacement costs-text "CALL" instruction))))
 
-  (fn reject-heap ((s (ref Launch)) (p (ref Profile)) (file (slice u8))) unit
-    (uses linux (write s p) (read file))
-    (bounds (stack 196608) (heap 1048576) (steps 1152921504606846976))
+  (contract reject-heap
+    (params (s (mut-ref Launch)) (p (mut-ref Profile)) (file (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p) (read file))
+    (bounds (stack 196608) (heap 1048576) (steps 1152921504606846976)))
 
+  (fn reject-heap (s p file)
     (emit s p file "@/plain")
     (return (invalid s p file 52 "heap budget")))
 
-  (fn syscalls ((s (ref Launch)) (p (ref Profile))) unit
-    (uses linux (write s p))
-    (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
+  (contract syscalls (params (s (mut-ref Launch)) (p (mut-ref Profile))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p))
+    (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn syscalls (s p)
     (let (mut bad)
       (type Cursor
         (Cursor
           "shadow-call raw-heap unknown-syscall heap-changed heap-inside heap-shadowed heap-short heap-sibling")))
     (while (> (len bad.data) 0)
       (decreases (len bad.data))
-      (reject-heap s p (sample (next-item (ref bad)))))
+      (reject-heap s p (sample (next-item (mut-ref bad)))))
 
     (accept-raw s p raw-file)
     (let (mut pairs)
@@ -1088,17 +1253,21 @@
           "291:1 48:2 293:2 72:3 53:4 232:4 233:4 44:6 45:6 426:6 60:1 84:1 50:2 83:2 41:3 42:3 49:3 51:3 263:3 262:4 264:4 288:4 54:5 56:5 202:6")))
     (while (> (len pairs.data) 0)
       (decreases (len pairs.data))
-      (let (mut row) (type Cursor (Cursor (next-item (ref pairs)))))
-      (let nr (split (ref row) 58))
+      (let (mut row) (type Cursor (Cursor (next-item (mut-ref pairs)))))
+      (let nr (split (mut-ref row) 58))
       (let arity (decimal row.data))
-      (let (mut names) (type (slice u8) ""))
-      (let (mut zeros) (type (slice u8) ""))
+      (let (mut names) (type Cursor))
+      (set-text (mut-ref names) "")
+      (let (mut zeros) (type Cursor))
+      (set-text (mut-ref zeros) "")
       (for n 1 7
         (let index (number n))
-        (set! names (join names (join " a" index)))
-        (set! zeros (join zeros " 0"))
-        (let op (args (join "syscall" index) (join nr zeros)))
-        (raw s nr names 0 op 128)
+        (let next-names (join names.data (join " a" index)))
+        (set-text (mut-ref names) next-names)
+        (let next-zeros (join zeros.data " 0"))
+        (set-text (mut-ref zeros) next-zeros)
+        (let op (args (join "syscall" index) (join nr zeros.data)))
+        (raw s nr names.data 0 op 128)
         (if (== n arity)
           (body
             (accept-raw s p probe))
@@ -1113,19 +1282,21 @@
     (invalid s p probe 53 "steps budget")
     (raw s "72" "fd cmd arg" 0 "syscall3 72 0 0 (len (mmap 1))" 128)
     (reject-heap s p probe)
-    (let names "base size prot flags fd off")
+    (let params "base size prot flags fd off")
     (let mapping "syscall6 9 0 4096 3 0x22 0xffffffffffffffff 0")
-    (raw s "9" names 4096 mapping 128)
+    (raw s "9" params 4096 mapping 128)
     (accept-raw s p probe)
-    (raw s "9" names 4095 mapping 128)
+    (raw s "9" params 4095 mapping 128)
     (reject-heap s p probe)
-    (raw s "9" names 4096 "syscall6 9 0 (argc) 3 0x22 0xffffffffffffffff 0" 128)
+    (raw s "9" params 4096 "syscall6 9 0 (argc) 3 0x22 0xffffffffffffffff 0" 128)
     (return (reject-heap s p probe)))
 
-  (fn when-scopes ((s (ref Launch)) (p (ref Profile))) unit
-    (uses linux (write s p))
-    (bounds (stack 262144) (heap 16777216) (steps 18446744073709551615))
+  (contract when-scopes (params (s (mut-ref Launch)) (p (mut-ref Profile)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p))
+    (bounds (stack 262144) (heap 16777216) (steps 18446744073709551615)))
 
+  (fn when-scopes (s p)
     (let file "@/when.src")
     (canonical s file)
     (let source (read-file s file))
@@ -1160,10 +1331,11 @@
     (require s (has s.errors "comptime evaluation trapped") "nested evaluation trap")
     (set! p.controls (+ p.controls 5)))
 
-  (fn replay ((s (ref Launch)) (p (ref Profile))) unit
-    (uses linux (write s p))
-    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+  (contract replay (params (s (mut-ref Launch)) (p (mut-ref Profile))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s p))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn replay (s p)
     (let pair "@/app.blade @/lib.blade")
     (run-cc s p (args "fmt" (sample "good")) 0)
     (write-file s "@/app.blade" s.output)
@@ -1175,7 +1347,7 @@
       (type Cursor (Cursor "--nonfunc --cache=@|--cache=@ --nonfunc|--cache=@")))
     (while (> (len orders.data) 0)
       (decreases (len orders.data))
-      (emit s p (args (split (ref orders) 124) pair) "@/replay")
+      (emit s p (args (split (mut-ref orders) 124) pair) "@/replay")
       (same-file s "@/good" "@/replay")
       (require s (starts s.errors "cache hit: ") "cache hit"))
 
@@ -1197,10 +1369,11 @@
     (set! p.checks (+ p.checks 4))
     (return unit))
 
-  (fn resource-suite ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 524288) (heap 2147483648) (steps 18446744073709551615))
+  (contract resource-suite (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 524288) (heap 2147483648) (steps 18446744073709551615)))
 
+  (fn resource-suite (s)
     (fixtures s "test/runner/nonfunc.sources")
     (fixtures s "test/runner/fixtures/bounds.sources")
     (let dir (resource-fixtures s))
@@ -1209,19 +1382,19 @@
     (let (mut checks) (type u64 0))
     (while (> (len files.data) 0)
       (decreases (len files.data))
-      (canonical s (next-item (ref files)))
+      (canonical s (next-item (mut-ref files)))
       (set! checks (+ checks 1)))
 
     (need (>= checks 63) "resource fixture coverage")
     (for i 0 2
-      (let mode (select (== i 0) "dev" "release"))
+      (let mode (choose-text (== i 0) "dev" "release"))
       (let (mut profile)
         (type Profile
           (Profile mode
-            (select (== i 0) dev release)
+            (choose-text (== i 0) dev release)
             (compile-mode mode)
             (join "--internal-" mode) 0 0)))
-      (let p (ref profile))
+      (let p (mut-ref profile))
       (costs s p)
       (precision s p)
       (omitted-bounds s p)

@@ -6,14 +6,14 @@
 
   (const calls
     (slice u8)
-    "backend verify-body compile probe-image read-input verify-file direct-inspection help-text usage-error source-args mutation-index option-prefix link prove replay-image vcgen solve verify normalize expand-control check lower io-error explain-io audit-native audit-diagnose explain-verify write-all explain-cli explain-cli-arg mutations validate-attributes mutation-record emit-mutant fmt describe-module build-core save explicit-bounds effect-image wasm-build arm64 explain-lex explain-parse explain-check check-diagnose explain-compile-status diag-header usage mutate-sources inspect-sources run-command arg-text listed list-buffers print-list input-error")
+    "backend verify-body compile probe-image read-input verify-file direct-inspection help-text usage-error source-args mutation-index option-prefix link prove replay-image vcgen solve verify portable-parsed portable-contracts normalize expand-control check lower io-error explain-io audit-native audit-diagnose explain-verify write-all explain-cli explain-cli-arg mutations validate-attributes mutation-record emit-mutant fmt describe-module build-core save explicit-bounds effect-image wasm-build arm64 explain-lex explain-parse explain-check check-diagnose explain-compile-status diag-header usage mutate-sources inspect-sources run-command arg-text listed list-buffers print-list input-error")
 
-  (fn port ((name (slice u8)) (suffix (slice u8))) (slice u8)
-    (uses (read name suffix))
-    (bounds (stack 4096) (steps 1099511627776))
+  (contract port (params (name (slice u8)) (suffix (slice u8))) (returns (slice u8))
+    (uses linux (read name suffix))
+    (bounds (stack 4096) (steps 1099511627776)))
 
+  (fn port (name suffix)
     (when (same name "argv") (return "argument env"))
-    (when (same name "mmap") (return "allocate env"))
     (when (same name "openat") (return "open-file env"))
     (when (and (same name "read") (== (find suffix " fd ") 0)) (return "read-file env"))
     (when (same name "close") (return "close-file env"))
@@ -23,15 +23,16 @@
     (let (mut names) (Cursor calls))
     (while (> (len names.data) 0)
       (decreases (len names.data))
-      (when (same name (next-item (ref names))) (return "env")))
+      (when (same name (next-item (mut-ref names))) (return "env")))
 
     "")
 
-  (fn dispatch ((source (slice u8))) (slice u8)
+  (contract dispatch (params (source (slice u8))) (returns (slice u8))
     (uses linux (read source))
-    (bounds (stack 65536) (heap 12582912) (steps 18446744073709551615))
+    (bounds (stack 65536) (heap 12582912) (steps 18446744073709551615)))
 
-    (let code (rest source (find source "(fn backend")))
+  (fn dispatch (source)
+    (let code (rest source (find source "(contract backend")))
     (let tokens (view-as Token (mmap 131072)))
     (let n (lex code tokens))
     (need (> n 0) "dispatch tokens")
@@ -40,13 +41,16 @@
       (append out 0
         "(module Main (export dispatch verify-body compile probe-image) (import Lex Parse Ports) "))
     (let (mut start) 0)
+    (let (mut readonly) false)
     (for i 0 n
       (let t (at tokens i))
       (when (>= t.start start)
         (let end (+ (u64 t.start) t.size))
         (let name (window code t.start t.size))
+        (when (and (> i 0) (== (at tokens (- i 1) kind) Tok.Contract))
+          (set! readonly (same name "arg-text")))
         (let suffix (rest code end))
-        (let (mut replacement) (type (slice u8) ""))
+        (let (mut replacement) (type Cursor (Cursor "")))
         (let (mut left) (type u64 t.start))
         (let (mut right) (type u64 end))
         (let (mut digits) (type (array u8 20)))
@@ -57,32 +61,58 @@
               (set! left number.start)
               (set! right (+ left number.size))
               (let budget (decimal (window code left number.size)))
-              (set! replacement (window digits 0 (u64-to-dec digits (+ budget 8192))))))
-          (on (and (== t.kind Tok.Group) (>= i 2) (== (at tokens (- i 2) kind) Tok.Fn))
+              (let size (u64-to-dec digits (+ budget 8192)))
+              (let updated1 (join (window digits 0 size) ""))
+              (set-text (mut-ref replacement) updated1)))
+          (on (and (>= i 2) (== (at tokens (- i 2) kind) Tok.Fn))
             (body
-              (set! replacement "((env (ref Cli))")))
-          (on (== t.kind Tok.Uses) (body (set! replacement "uses (write env)")))
+              (if (== t.kind Tok.Group)
+                (body
+                  (set-text (mut-ref replacement) "(env"))
+                (body
+                  (set! right left)
+                  (set-text (mut-ref replacement) "env ")))))
+          (on (== t.kind Tok.Params)
+            (body
+              (set-text
+                (mut-ref replacement)
+                (choose-text readonly "params (env (ref Cli))"
+                  "params (env (mut-ref Cli))"))))
+          (on (== t.kind Tok.Uses)
+            (body
+              (set-text
+                (mut-ref replacement)
+                (choose-text readonly "uses (read env)" "uses (write env)"))))
           (on (and (== t.kind Tok.Name) (same name "main"))
             (body
-              (set! replacement "dispatch")))
+              (set-text (mut-ref replacement) "dispatch")))
           (on (or (== t.kind Tok.Head) (same name "arm64"))
             (body
               (cond
+                (on (same name "mmap")
+                  (body
+                    (let stop (find suffix ")"))
+                    (set! right (+ end stop))
+                    (let size (window suffix 0 stop))
+                    (let call (join "mmap (allocation-size env" (join size ")")))
+                    (set-text (mut-ref replacement) call)))
                 (on (or (same name "trust") (same name "argc"))
                   (body
                     (set! left (- left 1))
                     (set! right (+ end (+ (find suffix ")") 1)))
-                    (set! replacement (select (same name "argc") "env.count" " "))))
+                    (let updated5 (choose-text (same name "argc") "env.count" " "))
+                    (set-text (mut-ref replacement) updated5)))
                 (body
-                  (set! replacement (port name suffix))
-                  (when (same replacement "env")
+                  (let updated6 (port name suffix))
+                  (set-text (mut-ref replacement) updated6)
+                  (when (same replacement.data "env")
                     (set! left end)
-                    (set! replacement " env"))))))
+                    (set-text (mut-ref replacement) " env"))))))
           (body
-            (set! replacement "")))
-        (when (> (len replacement) 0)
+            (set-text (mut-ref replacement) "")))
+        (when (> (len replacement.data) 0)
           (set! used (append out used (window code start (- left start))))
-          (set! used (append out used replacement))
+          (set! used (append out used replacement.data))
           (set! start right))))
 
     (watch
@@ -90,10 +120,15 @@
         (window out 0 (append out used (rest code start))) "(let dir (open-file"
         "(assert (== (at parent end) 0)) (let dir (open-file")))
 
-  (fn prepare ((session (ref Launch)) (name (slice u8)) (source (slice u8)) (index u64))
-    (slice u8)
+  (contract prepare
+    (params
+      (session (mut-ref Launch))
+      (name (slice u8))
+      (source (slice u8))
+      (index u64)) (returns (slice u8))
     (uses linux (write session) (read name source))
-    (bounds (stack 131072) (heap 268435456) (steps 18446744073709551615))
+    (bounds (stack 131072) (heap 268435456) (steps 18446744073709551615)))
 
+  (fn prepare (session name source index)
     (need (same name "main") name)
     (dispatch source)))

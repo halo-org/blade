@@ -1273,8 +1273,8 @@ def independent_controls(tmp):
     # The stack-fuel helper selects the wide ABI. Use a local copy so
     # this check need not wait for the concurrent native image build.
     wide = tmp/'wide.blade'
-    wide.write_text('(module Wide (export) (import) (fn unused () u64 (stack-fuel 1) '
-                    '(bounds (stack 32) (steps 8)) (return 0)))\n')
+    wide.write_text('(module Wide (export) (import) (contract unused (params) (returns u64) '
+                    '(bounds (stack 32) (steps 8)) (stack-fuel 1)) (fn unused () (return 0)))\n')
     json = ['--nonfunc', '--std', '--std-dir', ROOT/'std', ROOT/'test/blade/stdlib/std_json.blade']
     directories = [[codegen/'register_homes.blade'], json, [*json, wide]]
     with ThreadPoolExecutor(max_workers=10) as pool:

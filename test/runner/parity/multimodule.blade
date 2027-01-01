@@ -14,166 +14,213 @@
     "compiler/driver/arena.blade compiler/syntax/lex.blade compiler/syntax/parse.blade compiler/analysis/check.blade compiler/optimization/mir.blade compiler/verification/vcgen.blade compiler/verification/solver.blade compiler/verification/kernel.blade test/multimodule/corrupt.blade")
 
   (struct Matrix
-    (s (ref Launch))
-    (cc (slice u8))
-    (mode (slice u8))
-    (dir (slice u8))
+    (checked bool)
+    (local bool)
+    (mode Cursor)
+    (dir Cursor)
     (checks u64)
     (controls u64)
     (flips u64))
 
-  (fn deny ((m (ref Matrix)) (cmd (slice u8)) (reason (slice u8))) unit
-    (uses linux (write m) (read cmd reason))
-    (bounds (stack 131072) (heap 8388608) (steps 144115188075855872))
+  (contract compiler (params (m (ref Matrix))) (returns (slice u8))
+    (uses (read m))
+    (bounds (stack 128) (steps 128)))
 
-    (execute m.s (args cmd "-o @/rejected") 6)
-    (no-output m.s (path m.s "@/rejected"))
-    (require m.s (has m.s.errors (join "Unproved VC: " (join reason " "))) reason)
+  (fn compiler (m)
+    (when m.local
+      (when m.checked (return "@/tools/blade1"))
+      (return "@/tools/blade_rel"))
+    (when m.checked (return dev))
+    (return release))
+
+  (contract deny
+    (params
+      (s (mut-ref Launch))
+      (m (mut-ref Matrix))
+      (cmd (slice u8))
+      (reason (slice u8))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m) (read cmd reason))
+    (bounds (stack 131072) (heap 8388608) (steps 144115188075855872)))
+
+  (fn deny (s m cmd reason)
+    (execute s (args cmd "-o @/rejected") 6)
+    (no-output s (path s "@/rejected"))
+    (require s (has s.errors (join "Unproved VC: " (join reason " "))) reason)
     (set! m.controls (+ m.controls 1))
     (return unit))
 
-  (fn cache-log ((s (ref Launch)) (files (slice u8)) (state (slice u8))) unit
+  (contract cache-log (params (s (ref Launch)) (files (slice u8)) (state (slice u8)))
+    (returns unit)
     (uses linux (read s files state))
-    (bounds (stack 32768) (heap 4194304) (steps 288230376151711744))
+    (bounds (stack 32768) (heap 4194304) (steps 288230376151711744)))
 
+  (fn cache-log (s files state)
     (let (mut list) (type Cursor (Cursor files)))
     (let (mut log) (type Cursor (Cursor s.errors)))
     (while (> (len list.data) 0)
       (decreases (len list.data))
-      (let wanted (args state (next-item (ref list))))
-      (require s (same (split (ref log) 10) wanted) wanted))
+      (let wanted (args state (next-item (mut-ref list))))
+      (require s (same (split (mut-ref log) 10) wanted) wanted))
 
     (require s
       (and (== (len log.data) 0) (== (at s.errors (- (len s.errors) 1)) 10))
       "ordered module cache log")
     (return unit))
 
-  (fn cache ((m (ref Matrix)) (cmd (slice u8)) (files (slice u8)) (state (slice u8)))
-    unit
-    (uses linux (write m) (read cmd files state))
-    (bounds (stack 131072) (heap 8388608) (steps 288230376151711744))
+  (contract cache
+    (params
+      (s (mut-ref Launch))
+      (m (mut-ref Matrix))
+      (cmd (slice u8))
+      (files (slice u8))
+      (state (slice u8))) (returns unit)
+    (uses
+      (write s)
+      (trust Process.scoped-address) linux
+      (write m)
+      (read cmd files state))
+    (bounds (stack 131072) (heap 8388608) (steps 288230376151711744)))
 
-    (execute m.s (args cmd (args "--cache=@" (args files "-o @/replay"))) 0)
-    (cache-log m.s files state)
-    (execute m.s "@/replay" 0)
+  (fn cache (s m cmd files state)
+    (execute s (args cmd (args "--cache=@" (args files "-o @/replay"))) 0)
+    (cache-log s files state)
+    (execute s "@/replay" 0)
     (set! m.checks (+ m.checks 2))
     (return unit))
 
   (struct Block
     (text (slice u8)))
 
-  (fn replay-session ((s (ref Launch)) (cmd (slice u8)) (reference (slice u8))) unit
-    (uses linux (write s) (read cmd reference))
-    (bounds (stack 65536) (heap 8388608) (steps 576460752303423488))
+  (contract replay-session
+    (params (s (mut-ref Launch)) (cmd (slice u8)) (reference (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read cmd reference))
+    (bounds (stack 65536) (heap 8388608) (steps 576460752303423488)))
 
+  (fn replay-session (s cmd reference)
     (let file (path s "@/session-image"))
     (let peer (open-peer s (args cmd "-o @/session-image")))
     (for n 0 2
       (remove file)
       (exchange s peer "(build)\n"
-        (select (== n 0) "(ok rebuilt)\n" "(ok unchanged)\n"))
+        (choose-text (== n 0) "(ok rebuilt)\n" "(ok unchanged)\n"))
       (same-file s reference "@/session-image"))
 
     (exchange s peer "(quit)\n" "")
     (close-peer s peer 0)
     (return (require s (== (len s.errors) 0) "quiet session")))
 
-  (fn replay-order ((m (ref Matrix)) (order (slice u8)) (report (slice u8))) unit
-    (uses linux (write m) (read order report))
-    (bounds (stack 131072) (heap 33554432) (steps 2305843009213693952))
+  (contract replay-order
+    (params
+      (s (mut-ref Launch))
+      (m (mut-ref Matrix))
+      (order (slice u8))
+      (report (slice u8))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m) (read order report))
+    (bounds (stack 131072) (heap 33554432) (steps 2305843009213693952)))
 
-    (let s m.s)
+  (fn replay-order (s m order report)
     (let cwd (working-directory))
-    (let other (select (same m.cc dev) "./tools/blade_rel" "./tools/blade1"))
+    (let other
+      (choose-text (same (compiler m) dev) "./tools/blade_rel" "./tools/blade1"))
     (let (mut list) (type Cursor (Cursor order)))
-    (let (mut relative) (type (slice u8) ""))
+    (let (mut relative) (Cursor ""))
     (while (> (len list.data) 0)
       (decreases (len list.data))
-      (let arg (next-item (ref list)))
+      (let arg (next-item (mut-ref list)))
       (need (== (find arg s.directory) 0) arg)
-      (set! relative (args relative (rest arg (+ 1 (len s.directory))))))
+      (let value-69 (args relative.data (rest arg (+ 1 (len s.directory)))))
+      (set-text (mut-ref relative) value-69))
 
     (enter s.directory)
-    (execute s (args other (args "audit --status" relative)) 0)
+    (execute s (args other (args "audit --status" relative.data)) 0)
     (require s
       (same report s.output) "status transcript across tiers and working directories")
-    (let raw (args other (args m.mode (args "--invariants" relative))))
+    (let raw (args other (args m.mode.data (args "--invariants" relative.data))))
     (remove "other")
     (execute s (args raw "-o other") 0)
     (enter cwd)
     (same-file s "@/plain" "@/other")
     (set! m.checks (+ m.checks 3))
-    (when (same m.cc release)
+    (when (same (compiler m) release)
       (let options (args "--invariants" order))
       (remove (path s "@/built"))
       (execute s (args dev (args "build" (args options "-o @/built"))) 0)
       (same-file s "@/plain" "@/built")
-      (replay-session s (args m.cc (args "session" options)) "@/plain")
+      (replay-session s (args (compiler m) (args "session" options)) "@/plain")
       (set! m.checks (+ m.checks 3)))
     (return unit))
 
-  (fn packet ((m (ref Matrix)) (cmd (slice u8)) (files (slice u8))) unit
-    (uses linux (write m) (read cmd files))
-    (bounds (stack 262144) (heap 67108864) (steps 1152921504606846976))
+  (contract packet
+    (params
+      (s (mut-ref Launch))
+      (m (mut-ref Matrix))
+      (cmd (slice u8))
+      (files (slice u8))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m) (read cmd files))
+    (bounds (stack 262144) (heap 67108864) (steps 1152921504606846976)))
 
-    (cache m cmd files "cache miss:")
-    (execute m.s (args m.cc (args "audit --status" files)) 0)
-    (let (mut tail) (type (slice u8) (join m.s.output "")))
+  (fn packet (s m cmd files)
+    (cache s m cmd files "cache miss:")
+    (execute s (args (compiler m) (args "audit --status" files)) 0)
+    (let (mut tail) (Cursor (join s.output "")))
     (let (mut marks)
       (type Cursor
         (Cursor
           "export fn Layout.header-size|private struct Packet.Tally|export fn Header.header-sum|proved_clauses=")))
     (let (mut blocks) (type (array Block 4)))
     (for k 0 4
-      (let end (find tail (split (ref marks) 124)))
-      (need (and (> end 0) (< end (len tail))) "packet declaration block")
-      (set! (at blocks k) (Block (window tail 0 end)))
-      (set! tail (rest tail end)))
+      (let end (find tail.data (split (mut-ref marks) 124)))
+      (need (and (> end 0) (< end (len tail.data))) "packet declaration block")
+      (set! (at blocks k) (Block (join (window tail.data 0 end) "")))
+      (skip-text (mut-ref tail) end))
 
     (let (mut orders) (type u64 0))
     (for permutation 0 256
       (let (mut i) (type u64 permutation))
-      (let (mut order) (type (slice u8) ""))
-      (let (mut expected) (type (slice u8) ""))
+      (let (mut order) (Cursor ""))
+      (let (mut expected) (Cursor ""))
       (let (mut mask) (type u64 0))
       (for j 0 4
         (let slot (& i 3))
-        (set! expected (join expected (at blocks slot text)))
+        (let value-172 (join expected.data (at blocks slot text)))
+        (set-text (mut-ref expected) value-172)
         (set! i (>> i 2))
         (set! mask (| mask (<< (u64 1) slot)))
         (let (mut left) (type Cursor (Cursor files)))
         (for k 0 slot
-          (let _ (next-item (ref left))))
+          (let _ (next-item (mut-ref left))))
 
-        (set! order (args order (next-item (ref left)))))
+        (let value-226 (args order.data (next-item (mut-ref left))))
+        (set-text (mut-ref order) value-226))
 
       (when (== mask 15)
-        (execute m.s (args m.cc (args "audit --strict" order)) 0)
-        (require m.s
+        (execute s (args (compiler m) (args "audit --strict" order.data)) 0)
+        (require s
           (and
-            (has m.s.output
+            (has s.output
               "proved_clauses=14 unproved_clauses=1 unproved_export_clauses=0")
-            (== (lines m.s.output "invariant [proved]") 2)) order)
-        (let report (join expected tail))
-        (require m.s (same m.s.output report) "audit declaration order")
-        (execute m.s (args cmd (args order "-o @/plain")) 0)
-        (execute m.s "@/plain" 0)
-        (cache m cmd order "cache hit:")
-        (same-file m.s "@/plain" "@/replay")
-        (replay-order m order report)
+            (== (lines s.output "invariant [proved]") 2)) order.data)
+        (let report (join expected.data tail.data))
+        (require s (same s.output report) "audit declaration order")
+        (execute s (args cmd (args order.data "-o @/plain")) 0)
+        (execute s "@/plain" 0)
+        (cache s m cmd order.data "cache hit:")
+        (same-file s "@/plain" "@/replay")
+        (replay-order s m order.data report)
         (set! m.checks (+ m.checks 4))
         (set! orders (+ orders 1))))
 
     (need (== orders 24) "all 24 packet orders")
     (return
-      (deny m
-        (args "@/tampered" (args m.mode (args "--invariants" files)))
+      (deny s m
+        (args "@/tampered" (args m.mode.data (args "--invariants" files)))
         "certificate replay")))
 
-  (fn layout-module ((i u64)) (slice u8)
+  (contract layout-module (params (i u64)) (returns (slice u8))
     (uses linux)
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn layout-module (i)
     (when (== i 0)
       (return "(module D0 (export V0) (import) (struct V0 (open-record) (value u64)))"))
     (when (== i 15) (return (load "test/multimodule/diamond.entry")))
@@ -189,62 +236,72 @@
         "(module D$1 (export V$1) (import D$2 D$3) (struct V$1 (open-record) (left V$2) (right V$3)))"
         (join (number i) (join "|" pair)))))
 
-  (fn diamond-order ((k u64)) (slice u8)
+  (contract diamond-order (params (k u64)) (returns (slice u8))
     (uses linux)
-    (bounds (stack 32768) (heap 4194304) (steps 288230376151711744))
+    (bounds (stack 32768) (heap 4194304) (steps 288230376151711744)))
 
-    (let (mut list) (type (slice u8) ""))
+  (fn diamond-order (k)
+    (let (mut list) (Cursor ""))
     (let (mut mask) (type u64 0))
     (for j 0 16
       (let i (% (+ k (* j (+ 1 (* k 2)))) 16))
       (set! mask (| mask (<< (u64 1) i)))
-      (set! list (args list (join "@/graph/D" (join (number i) ".blade")))))
+      (let value-56 (args list.data (join "@/graph/D" (join (number i) ".blade"))))
+      (set-text (mut-ref list) value-56))
 
     (need (== mask 65535) "permutation of all sixteen modules")
-    (return list))
+    (return (join list.data "")))
 
-  (fn compare-graph ((m (ref Matrix)) (inputs (slice u8)) (audit (slice u8))) unit
-    (uses linux (write m) (read inputs audit))
-    (bounds (stack 131072) (heap 67108864) (steps 2305843009213693952))
+  (contract compare-graph
+    (params
+      (s (mut-ref Launch))
+      (m (mut-ref Matrix))
+      (inputs (slice u8))
+      (audit (slice u8))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m) (read inputs audit))
+    (bounds (stack 131072) (heap 67108864) (steps 2305843009213693952)))
 
-    (let s m.s)
-    (execute s (args m.cc (args "audit --status" inputs)) 0)
+  (fn compare-graph (s m inputs audit)
+    (execute s (args (compiler m) (args "audit --status" inputs)) 0)
     (require s (same s.output audit) "identical graph proof transcript")
     (for i 0 3
       (let mode
-        (select
+        (choose-text
           (== i 0) "--internal-dev"
-          (select (== i 1) "--internal-release" "build")))
+          (choose-text (== i 1) "--internal-release" "build")))
       (remove (path s "@/compiled"))
-      (execute s (args m.cc (args mode (args inputs "-o @/compiled"))) 0)
-      (same-file s "@/compiled" (select (== i 0) "@/graph-dev" "@/graph-rel")))
+      (execute s (args (compiler m) (args mode (args inputs "-o @/compiled"))) 0)
+      (same-file s "@/compiled" (choose-text (== i 0) "@/graph-dev" "@/graph-rel")))
 
     (set! m.checks (+ m.checks 4))
     (return unit))
 
-  (fn check-cache ((m (ref Matrix)) (files (slice u8)) (cold bool)) unit
-    (uses linux (write m) (read files))
-    (bounds (stack 131072) (heap 67108864) (steps 2305843009213693952))
+  (contract check-cache
+    (params (s (mut-ref Launch)) (m (mut-ref Matrix)) (files (slice u8)) (cold bool))
+    (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m) (read files))
+    (bounds (stack 131072) (heap 67108864) (steps 2305843009213693952)))
 
-    (let s m.s)
+  (fn check-cache (s m files cold)
     (for i 0 2
       (let mode
-        (select
+        (choose-text
           (== i 0) "--internal-dev --cache=@/dev-pairs" "build --cache=@/rel-pairs"))
       (remove (path s "@/compiled"))
-      (execute s (args m.cc (args mode (args files "-o @/compiled"))) 0)
-      (let state (select cold "cache miss:" "cache hit:"))
+      (execute s (args (compiler m) (args mode (args files "-o @/compiled"))) 0)
+      (let state (choose-text cold "cache miss:" "cache hit:"))
       (cache-log s (path s files) state)
-      (same-file s "@/compiled" (select (== i 0) "@/graph-dev" "@/graph-rel")))
+      (same-file s "@/compiled" (choose-text (== i 0) "@/graph-dev" "@/graph-rel")))
 
     (set! m.checks (+ m.checks 4))
     (return unit))
 
-  (fn damaged-pair ((m (ref Matrix)) (files (slice u8))) unit
-    (uses linux (write m) (read files))
-    (bounds (stack 131072) (heap 33554432) (steps 1152921504606846976))
+  (contract damaged-pair
+    (params (s (mut-ref Launch)) (m (mut-ref Matrix)) (files (slice u8))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m) (read files))
+    (bounds (stack 131072) (heap 33554432) (steps 1152921504606846976)))
 
-    (let s m.s)
+  (fn damaged-pair (s m files)
     (let file (path s "@/rel-pairs/D15.bproof"))
     (let original (load file))
     (need (> (len original) 33) file)
@@ -254,7 +311,7 @@
     (let changed (replace-bytes original pos 1 byte))
     (save file changed)
     (for i 0 2
-      (let cmd (args (select (== i 0) dev release) "build --cache=@/rel-pairs"))
+      (let cmd (args (choose-text (== i 0) dev release) "build --cache=@/rel-pairs"))
       (execute s (args cmd (args files "-o @/rejected")) 8)
       (no-output s (path s "@/rejected"))
       (require s (has s.errors "Invalid cache pair:") "damaged graph proof")
@@ -263,27 +320,29 @@
 
     (return (save file original)))
 
-  (fn diamonds ((m (ref Matrix))) unit
-    (uses linux (write m))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract diamonds (params (s (mut-ref Launch)) (m (mut-ref Matrix))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
-    (let s m.s)
+  (fn diamonds (s m)
     (let root (working-directory))
-    (let scratch s.directory)
+    (let scratch (join s.directory ""))
     (let dir (path s "@/graph"))
     (directory dir)
     (directory (path s "@/dev-pairs"))
     (directory (path s "@/rel-pairs"))
-    (let (mut index) (type (slice u8) "(module Standard (export) (import)"))
+    (let (mut index) (Cursor "(module Standard (export) (import)"))
     (for i 0 16
       (let file (join "@/graph/D" (join (number i) ".blade")))
       (save (path s file) (layout-module i))
       (execute s (args "build/blade_rel fmt" file) 0)
       (save (path s file) s.output)
       (when (< i 15)
-        (set! index (join index (formatted " (source D$1 \"D$1.blade\")" (number i))))))
+        (let value-89
+          (join index.data (formatted " (source D$1 \"D$1.blade\")" (number i))))
+        (set-text (mut-ref index) value-89)))
 
-    (save (path s "@/graph/catalog") (join index ")\n"))
+    (save (path s "@/graph/catalog") (join index.data ")\n"))
     (let original (sources dir "" ""))
     (let files (diamond-order 0))
     (execute s (args "build/blade1 --internal-dev" (args files "-o @/graph-dev")) 0)
@@ -298,129 +357,152 @@
       (when (== k 8)
         (enter scratch)
         (set! s.directory "."))
-      (set! m.cc (select (== (% k 2) 0) "@/tools/blade1" "@/tools/blade_rel"))
+      (set! m.checked (== (% k 2) 0))
+      (set! m.local true)
       (let order (diamond-order k))
-      (compare-graph m order report)
-      (check-cache m order (== k 0))
-      (replay-session s (args m.cc (args "session" order)) "@/graph-rel")
+      (compare-graph s m order report)
+      (check-cache s m order (== k 0))
+      (replay-session s (args (compiler m) (args "session" order)) "@/graph-rel")
       (set! m.checks (+ m.checks 2))
       (when (< (% k 8) 2)
-        (compare-graph m "--std-dir @/graph @/graph/D15.blade" report)))
+        (compare-graph s m "--std-dir @/graph @/graph/D15.blade" report)))
 
     (enter root)
     (set! s.directory scratch)
-    (damaged-pair m files)
-    (check-cache m files false)
+    (damaged-pair s m files)
+    (check-cache s m files false)
     (need (same original (sources dir "" "")) "no implicit graph sidecars")
     (set! m.checks (+ m.checks 1))
     (return unit))
 
-  (fn controls ((m (ref Matrix)) (mode (slice u8)) (cmd (slice u8)) (files (slice u8)))
-    unit
-    (uses linux (write m) (read mode cmd files))
-    (bounds (stack 262144) (heap 268435456) (steps 4611686018427387904))
+  (contract controls
+    (params
+      (s (mut-ref Launch))
+      (m (mut-ref Matrix))
+      (mode (slice u8))
+      (cmd (slice u8))
+      (files (slice u8))) (returns unit)
+    (uses
+      (write s)
+      (trust Process.scoped-address) linux
+      (write m)
+      (read mode cmd files))
+    (bounds (stack 262144) (heap 268435456) (steps 4611686018427387904)))
 
+  (fn controls (s m mode cmd files)
     (let (mut table)
       (type Cursor (Cursor (load "test/runner/parity/multimodule.cases"))))
     (while (> (len table.data) 0)
       (decreases (len table.data))
-      (let (mut row) (type Cursor (Cursor (split (ref table) 10))))
-      (let kind (split (ref row) 124))
-      (let reason (split (ref row) 124))
+      (let (mut row) (type Cursor (Cursor (split (mut-ref table) 10))))
+      (let kind (split (mut-ref row) 124))
+      (let reason (split (mut-ref row) 124))
       (cond
         (on (same kind "packet")
           (body
-            (let file (join m.dir (join "/" (join (split (ref row) 124) ".blade"))))
+            (let file
+              (join m.dir.data (join "/" (join (split (mut-ref row) 124) ".blade"))))
             (let source (load file))
-            (let before (split (ref row) 124))
+            (let before (split (mut-ref row) 124))
             (save file (replacement source before row.data))
-            (deny m (args cmd (args "--cache=@" files)) reason)
+            (deny s m (args cmd (args "--cache=@" files)) reason)
             (save file source)))
         (on (same kind "cycle")
           (body
-            (deny m (args cmd (sources negatives row.data ".blade")) reason)))
+            (deny s m (args cmd (sources negatives row.data ".blade")) reason)))
         (on (same kind "caller")
           (body
-            (let libs (args (join m.dir "/layout.blade") (join m.dir "/bytes.blade")))
+            (let libs
+              (args (join m.dir.data "/layout.blade") (join m.dir.data "/bytes.blade")))
             (let bad (join negatives (join "/" (join row.data ".blade"))))
-            (deny m (args cmd (args libs bad)) reason)))
+            (deny s m (args cmd (args libs bad)) reason)))
         (on (same kind "static")
           (body
             (let prefix
-              "(module Demo (export main) (import) (fn main () u64 (uses linux) (bounds (stack 64) (heap 0) (steps 64)) (return ")
-            (save (path m.s "@/static.blade") (join prefix (join row.data ")))\n")))
-            (deny m (args mode "@/static.blade") reason)))
+              "(module Demo (export main) (import) (contract main (params) (returns u64) (uses linux) (bounds (stack 64) (heap 0) (steps 64))) (fn main () (return ")
+            (save (path s "@/static.blade") (join prefix (join row.data ")))\n")))
+            (deny s m (args mode "@/static.blade") reason)))
         (body
           (need (or (same kind "checked") (same kind "bounds")) kind)
           (let libs
-            (select
+            (choose-text
               (same kind "checked") lib
               (args lib "test/multimodule/bounds.blade")))
           (while (> (len row.data) 0)
             (decreases (len row.data))
-            (let file (join base (join (next-item (ref row)) ".blade")))
-            (deny m (args mode (args file libs)) reason)))))
+            (let file (join base (join (next-item (mut-ref row)) ".blade")))
+            (deny s m (args mode (args file libs)) reason)))))
 
     (return unit))
 
-  (fn assertions ((m (ref Matrix)) (cmd (slice u8))) unit
-    (uses linux (write m) (read cmd))
-    (bounds (stack 262144) (heap 134217728) (steps 1152921504606846976))
+  (contract assertions
+    (params (s (mut-ref Launch)) (m (mut-ref Matrix)) (cmd (slice u8))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m) (read cmd))
+    (bounds (stack 262144) (heap 134217728) (steps 1152921504606846976)))
 
+  (fn assertions (s m cmd)
     (let files (args "@/assert-call.blade" lib))
-    (let checked (args m.cc (args "build --nonfunc" files)))
+    (let checked (args (compiler m) (args "build --nonfunc" files)))
     (let fixture
-      "(module Calls (export main) (import Checked) (fn probe ((k u64)) u64 (bounds (stack 256) (steps 8192)) (spec (requires (< k 41)) (ensures (== result 42))) (assert (<= (successor (+ k 1)) 42)) (return 42)) (fn main () u64 (bounds (stack 512) (steps 32768)) (spec (ensures (== result 42))) (return (probe 40))))\n")
-    (let file (path m.s "@/assert-call.blade"))
+      "(module Calls (export main) (import Checked) (contract probe (params (k u64)) (returns u64) (uses) (bounds (stack 256) (steps 8192)) (requires (< k 41)) (ensures (== result 42))) (fn probe (k) (assert (<= (successor (+ k 1)) 42)) (return 42)) (contract main (params) (returns u64) (uses) (bounds (stack 512) (steps 32768)) (ensures (== result 42))) (fn main () (return (probe 40))))\n")
+    (let file (path s "@/assert-call.blade"))
     (save file fixture)
-    (execute m.s (args m.cc (args "audit --status" files)) 0)
-    (require m.s
-      (has m.s.output "requires [proved] (and (> x 0) (< x 42))") "successor requires")
-    (execute m.s (args checked "-o @/asserted") 0)
-    (execute m.s "@/asserted" 42)
+    (execute s (args (compiler m) (args "audit --status" files)) 0)
+    (require s
+      (has s.output "requires [proved] (and (> x 0) (< x 42))") "successor requires")
+    (execute s (args checked "-o @/asserted") 0)
+    (execute s "@/asserted" 42)
     (save file (replacement fixture "(+ k 1)" "(+ k 2)"))
-    (deny m checked "requires probe:")
-    (deny m (args cmd files) "requires probe:")
+    (deny s m checked "requires probe:")
+    (deny s m (args cmd files) "requires probe:")
     (let good (args lib "test/multimodule/good.blade"))
-    (execute m.s (args cmd (args good "-o @/good")) 0)
-    (execute m.s "@/good" 42)
-    (execute m.s (args cmd (args proofs "-o @/corrupt")) 0)
-    (execute m.s "@/corrupt" 0)
+    (execute s (args cmd (args good "-o @/good")) 0)
+    (execute s "@/good" 42)
+    (execute s (args cmd (args proofs "-o @/corrupt")) 0)
+    (execute s "@/corrupt" 0)
     (set! m.controls (+ m.controls 2))
     (set! m.flips (+ m.flips 256))
-    (execute m.s
+    (execute s
       (args cmd "--cache=@ @/facade.blade @/bounds.blade @/checked.blade -o @/cold") 0)
-    (execute m.s
+    (execute s
       (args cmd "--cache=@ @/bounds.blade @/checked.blade @/facade.blade -o @/warm") 0)
-    (require m.s (== (prefix-lines m.s.errors "cache hit: ") 3) "warm cache")
-    (execute m.s "@/cold" 42)
-    (execute m.s "@/warm" 42)
+    (require s (== (prefix-lines s.errors "cache hit: ") 3) "warm cache")
+    (execute s "@/cold" 42)
+    (execute s "@/warm" 42)
     (set! m.checks (+ m.checks 6))
-    (return (deny m (args "@/tampered" (args m.mode good)) "certificate replay")))
+    (return
+      (deny s m (args "@/tampered" (args m.mode.data good)) "certificate replay")))
 
   (const host (slice u8) "--manifest @/plan --row host")
 
-  (fn reject-composition ((m (ref Matrix)) (table (slice u8)) (inputs (slice u8))) unit
-    (uses linux (write m) (read table inputs))
-    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+  (contract reject-composition
+    (params
+      (s (mut-ref Launch))
+      (m (mut-ref Matrix))
+      (table (slice u8))
+      (inputs (slice u8))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m) (read table inputs))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904)))
 
-    (let s m.s)
+  (fn reject-composition (s m table inputs)
     (let (mut rows) (type Cursor (Cursor (load table))))
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
-      (let (mut row) (type Cursor (Cursor (split (ref rows) 10))))
-      (let status (decimal (split (ref row) 124)))
-      (let reason (split (ref row) 124))
-      (let name (join "@/woven/" (join (split (ref row) 124) ".blade")))
+      (let (mut row) (type Cursor (Cursor (split (mut-ref rows) 10))))
+      (let status (decimal (split (mut-ref row) 124)))
+      (let reason (split (mut-ref row) 124))
+      (let name (join "@/woven/" (join (split (mut-ref row) 124) ".blade")))
       (let file (path s name))
-      (let before (split (ref row) 124))
+      (let before (split (mut-ref row) 124))
       (let original (load file))
       (save file (replacement original before row.data))
       (for i 0 3
         (let action
-          (select (== i 0) "check" (select (== i 1) "audit --status" "build")))
-        (let command (args m.cc (args action inputs)))
-        (execute s (select (== i 2) (args command "-o @/rejected") command) status)
+          (choose-text
+            (== i 0) "check"
+            (choose-text (== i 1) "audit --status" "build")))
+        (let command (args (compiler m) (args action inputs)))
+        (execute s (choose-text (== i 2) (args command "-o @/rejected") command) status)
         (require s (has s.errors reason) reason)
         (no-output s (path s "@/rejected"))
         (set! m.controls (+ m.controls 1)))
@@ -429,11 +511,12 @@
 
     (return unit))
 
-  (fn revise-composition ((m (ref Matrix))) unit
-    (uses linux (write m))
-    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+  (contract revise-composition (params (s (mut-ref Launch)) (m (mut-ref Matrix)))
+    (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904)))
 
-    (let s m.s)
+  (fn revise-composition (s m)
     (let api (path s "@/woven/token.blade"))
     (let client (path s "@/woven/left.blade"))
     (let token (load api))
@@ -442,31 +525,34 @@
     (save api (replacement padded "(Cell n)" "(Cell 17 n)"))
     (for i 0 2
       (when (== i 1) (save client (replacement left "(+ x 1)" "(+ x 2)")))
-      (let compile (args m.cc "build --nonfunc --invariants"))
+      (let compile (args (compiler m) "build --nonfunc --invariants"))
       (build-image s (args compile (args "--cache=@/woven-cache" host)) "@/revised")
       (build-image s (args compile host) "@/fresh")
       (same-file s "@/revised" "@/fresh")
       (require s
-        (not (same (fetch s "@/selected") (fetch s "@/revised"))) "stale composition")
+        (not (same (load (path s "@/selected")) (load (path s "@/revised"))))
+        "stale composition")
       (execute s "@/revised" (select (== i 0) 42 46))
       (set! m.checks (+ m.checks 3)))
 
     (save client left)
     (return (save api token)))
 
-  (fn composition ((m (ref Matrix))) unit
-    (uses linux (write m))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract composition (params (s (mut-ref Launch)) (m (mut-ref Matrix)))
+    (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
-    (let s m.s)
+  (fn composition (s m)
     (directory (path s "@/woven"))
     (directory (path s "@/woven-cache"))
     (fixtures s "test/multimodule/composition.sources")
     (let order
       "@/woven/entry.blade @/woven/lower.blade @/woven/upper.blade @/woven/join.blade @/woven/left.blade @/woven/right.blade @/woven/leaf.blade @/woven/pipeline.blade @/woven/token.blade")
     (for i 0 2
-      (set! m.cc (select (== i 0) dev release))
-      (execute s (args m.cc (args "audit --status" host)) 0)
+      (set! m.checked (== i 0))
+      (set! m.local false)
+      (execute s (args (compiler m) (args "audit --status" host)) 0)
       (let report s.output)
       (require s (== (prefix-lines report "source ") 9) "nine-module graph")
       (require s (exact-line report "(type Token)") "abstract Token")
@@ -494,31 +580,32 @@
           "proved_clauses=9 unproved_clauses=5 unproved_export_clauses=1 unproved_bounds=30")
         "composed proof summary")
       (set! m.checks (+ m.checks 15))
-      (execute s (args m.cc (args "audit --strict" host)) 6)
+      (execute s (args (compiler m) (args "audit --strict" host)) 6)
       (require s
         (has s.errors "unproved exported 'ensures' clause") "strict opaque provider")
       (require s (has s.errors "woven/token.blade:") "provider location")
       (set! m.controls (+ m.controls 1))
-      (let compile (args m.cc "build --nonfunc --invariants"))
+      (let compile (args (compiler m) "build --nonfunc --invariants"))
       (build-image s (args compile order) "@/direct")
       (build-image s (args compile (args "--cache=@/woven-cache" host)) "@/selected")
-      (cache-log s (path s order) (select (== i 0) "cache miss:" "cache hit:"))
+      (cache-log s (path s order) (choose-text (== i 0) "cache miss:" "cache hit:"))
       (same-file s "@/selected" "@/direct")
       (verify-both s "@/selected" 0)
       (execute s "@/selected" 42)
       (set! m.checks (+ m.checks 5))
-      (reject-composition m "test/multimodule/composition.cases" host))
+      (reject-composition s m "test/multimodule/composition.cases" host))
 
-    (return (revise-composition m)))
+    (return (revise-composition s m)))
 
   (const braided (slice u8) "--manifest @/braid-plan --row host")
 
-  (fn weave ((paths (slice Block)) (k u64)) (slice u8)
+  (contract weave (params (paths (slice Block)) (k u64)) (returns (slice u8))
     (uses linux (read paths))
-    (bounds (stack 8192) (heap 2097152) (steps 144115188075855872))
+    (bounds (stack 8192) (heap 2097152) (steps 144115188075855872)))
 
+  (fn weave (paths k)
     (let count (len paths))
-    (let (mut order) (type (slice u8) ""))
+    (let (mut order) (Cursor ""))
     (let (mut seen) (type u64 0))
     (let stride
       (cond
@@ -530,17 +617,19 @@
     (for j 0 count
       (let i (% (+ k (* j step)) count))
       (set! seen (| seen (<< (u64 1) i)))
-      (set! order (args order (at paths i text))))
+      (let value-93 (args order.data (at paths i text)))
+      (set-text (mut-ref order) value-93))
 
     (need
       (== seen (>> (u64 0xffffffffffffffff) (- 64 count)))
       "all generic and opaque providers")
-    (return order))
+    (return (join order.data "")))
 
-  (fn woven-order ((k u64) (count u64) (customs bool)) (slice u8)
+  (contract woven-order (params (k u64) (count u64) (customs bool)) (returns (slice u8))
     (uses linux)
-    (bounds (stack 32768) (heap 4194304) (steps 288230376151711744))
+    (bounds (stack 32768) (heap 4194304) (steps 288230376151711744)))
 
+  (fn woven-order (k count customs)
     (let core
       "root sum east west blend red blue bridge lower upper join left right leaf pipeline token")
     (let extra
@@ -553,36 +642,43 @@
     (let delivery-nodes "post origin depot tariff courier express consignment terminal")
     (let delivery-files (args delivery-nodes transit-files))
     (let extra-nodes
-      (select customs "crating imports exports permit duties inspections border customs"
+      (choose-text customs
+        "crating imports exports permit duties inspections border customs"
         "waybill outlet counter zone rebate invoice settlement billing"))
     (let (mut stems)
       (Cursor
-        (cond
-          (on (== count 16) core)
-          (on (== count 32) combined)
-          (on (== count 40) voyage-files)
-          (on (== count 48) transit-files)
-          (on (== count 56) delivery-files)
-          (args extra-nodes delivery-files))))
+        (choose-text
+          (== count 16) core
+          (choose-text
+            (== count 32) combined
+            (choose-text
+              (== count 40) voyage-files
+              (choose-text
+                (== count 48) transit-files
+                (choose-text
+                  (== count 56) delivery-files
+                  (args extra-nodes delivery-files))))))))
     (let (mut paths) (type (array Block 64)))
     (for i 0 count
-      (let name (next-item (ref stems)))
-      (set! (at paths i text) (join "@/woven/" (join name ".blade"))))
+      (let name (next-item (mut-ref stems)))
+      (let file (join "@/woven/" (join name ".blade")))
+      (set! (at paths i) (Block file)))
 
     (end-fields stems.data)
     (return (weave (window paths 0 count) k)))
 
-  (fn braid-order ((k u64)) (slice u8)
+  (contract braid-order (params (k u64)) (returns (slice u8))
     (uses linux)
-    (bounds (stack 65536) (heap 4194304) (steps 288230376151711744))
+    (bounds (stack 65536) (heap 4194304) (steps 288230376151711744)))
 
-    (return (woven-order k 16 false)))
+  (fn braid-order (k) (return (woven-order k 16 false)))
 
-  (fn braid-proof ((m (ref Matrix)) (order (slice u8))) unit
-    (uses linux (write m) (read order))
-    (bounds (stack 262144) (heap 67108864) (steps 4611686018427387904))
+  (contract braid-proof
+    (params (s (mut-ref Launch)) (m (mut-ref Matrix)) (order (slice u8))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m) (read order))
+    (bounds (stack 262144) (heap 67108864) (steps 4611686018427387904)))
 
-    (let s m.s)
+  (fn braid-proof (s m order)
     (let cmd (args "audit --status" order))
     (execute s (args dev cmd) 0)
     (let report (join s.output ""))
@@ -606,12 +702,12 @@
       "nested generic obligations")
     (let (mut arms) (type Cursor (Cursor "Left Right Red Blue East West")))
     (for i 0 6
-      (let prefix (args "private fn" (next-item (ref arms))))
+      (let prefix (args "private fn" (next-item (mut-ref arms))))
       (require s (exact-line report (join prefix ".advance")) prefix)
       (require s (exact-line report (join prefix ".apply-one")) prefix)
       (set! m.checks (+ m.checks 2)))
 
-    (execute s (args m.cc (args "audit" order)) 0)
+    (execute s (args (compiler m) (args "audit" order)) 0)
     (require s (== (prefix-lines s.output "module ") 16) "complete public graph")
     (require s (exact-line s.output "(type Token)") "opaque provider")
     (require s (not (has s.output "Cell")) "hidden token layout")
@@ -619,25 +715,28 @@
     (set! m.checks (+ m.checks 12))
     (return unit))
 
-  (fn braid-images ((m (ref Matrix)) (k u64)) unit
-    (uses linux (write m))
-    (bounds (stack 393216) (heap 268435456) (steps 9223372036854775808))
+  (contract braid-images (params (s (mut-ref Launch)) (m (mut-ref Matrix)) (k u64))
+    (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m))
+    (bounds (stack 393216) (heap 268435456) (steps 9223372036854775808)))
 
-    (let s m.s)
+  (fn braid-images (s m k)
     (let order (braid-order k))
-    (set! m.cc (select (== (% k 2) 0) dev release))
-    (braid-proof m order)
-    (let first (args m.cc "build --nonfunc --invariants"))
-    (let other (select (same m.cc dev) release dev))
+    (set! m.checked (== (% k 2) 0))
+    (set! m.local false)
+    (braid-proof s m order)
+    (let first (args (compiler m) "build --nonfunc --invariants"))
+    (let other (choose-text (same (compiler m) dev) release dev))
     (let second (args other "build --nonfunc --invariants --cache=@/braid-pairs"))
     (build-image s (args first order) "@/uncached")
     (build-image s (args second order) "@/replayed")
-    (cache-log s (path s order) (select (== k 0) "cache miss:" "cache hit:"))
+    (cache-log s (path s order) (choose-text (== k 0) "cache miss:" "cache hit:"))
     (same-file s "@/uncached" "@/replayed")
     (verify-both s "@/replayed" 0)
     (execute s "@/replayed" 29)
     (build-image s
-      (args m.cc (args "--internal-dev --nonfunc --invariants" order)) "@/checked")
+      (args (compiler m) (args "--internal-dev --nonfunc --invariants" order))
+      "@/checked")
     (verify-both s "@/checked" 0)
     (execute s "@/checked" 29)
     (set! m.checks (+ m.checks 8))
@@ -647,12 +746,17 @@
       (set! m.checks (+ m.checks 1)))
     (return unit))
 
-  (fn proof-controls
-    ((m (ref Matrix)) (owner (slice u8)) (sibling (slice u8)) (records u64)) unit
-    (uses linux (write m) (read owner sibling))
-    (bounds (stack 262144) (heap 67108864) (steps 4611686018427387904))
+  (contract proof-controls
+    (params
+      (s (mut-ref Launch))
+      (m (mut-ref Matrix))
+      (owner (slice u8))
+      (sibling (slice u8))
+      (records u64)) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m) (read owner sibling))
+    (bounds (stack 262144) (heap 67108864) (steps 4611686018427387904)))
 
-    (let s m.s)
+  (fn proof-controls (s m owner sibling records)
     (let dir (path s "@/braid-pairs/"))
     (let file (join dir (join owner ".bproof")))
     (let original (load file))
@@ -674,33 +778,39 @@
     (let command (args cached "-o @/rejected"))
     (let data (window original proof-header (* records 6)))
     (for fault 0 (+ bits 5)
-      (let (mut changed) peer)
+      (let (mut changed) (Cursor peer))
       (when (< fault bits)
         (let pos (+ proof-header (/ fault 8)))
         (set! (at byte 0) (^ (at original pos) (u8 (<< 1 (% fault 8)))))
-        (set! changed (replace-bytes original pos 1 byte))
+        (let edit-1 (replace-bytes original pos 1 byte))
+        (set-text (mut-ref changed) edit-1)
         (set! m.flips (+ m.flips 1)))
       (when (== fault (+ bits 1))
-        (set! changed (window original 0 (- (len original) 1))))
-      (when (== fault (+ bits 2)) (set! changed (join original byte)))
+        (let edit-2 (window original 0 (- (len original) 1)))
+        (set-text (mut-ref changed) edit-2))
+      (when (== fault (+ bits 2))
+        (let edit-3 (join original byte))
+        (set-text (mut-ref changed) edit-3))
       (when (== fault (+ bits 3))
-        (set! changed (replace-bytes original proof-header (len data) "")))
+        (let edit-4 (replace-bytes original proof-header (len data) ""))
+        (set-text (mut-ref changed) edit-4))
       (when (== fault (+ bits 4))
-        (set! changed (replace-bytes original proof-header 0 data)))
-      (need (not (same original changed)) "unchanged certificate edit")
-      (save file changed)
+        (let edit-5 (replace-bytes original proof-header 0 data))
+        (set-text (mut-ref changed) edit-5))
+      (need (not (same original changed.data)) "unchanged certificate edit")
+      (save file changed.data)
       (for tier 0 2
-        (execute s (args (select (== tier 0) dev release) command) 8)
+        (execute s (args (choose-text (== tier 0) dev release) command) 8)
         (no-output s (path s "@/rejected"))
         (require s (has s.errors "Invalid cache pair:") owner)
-        (need (same changed (load file)) "failed replay must not publish")
-        (need (same peer (load other)) "failed replay changed sibling")
-        (need (same contract (load iface)) "failed replay changed interface")
+        (need (same changed.data (load file)) "failed replay must not publish")
+        (need (same peer (load other)) "failed replay changed.data sibling")
+        (need (same contract (load iface)) "failed replay changed.data interface")
         (set! m.controls (+ m.controls 1))))
 
     (save file original)
     (for tier 0 2
-      (build-image s (args (select (== tier 0) dev release) cached) "@/recovered")
+      (build-image s (args (choose-text (== tier 0) dev release) cached) "@/recovered")
       (cache-log s (path s (braid-order 0)) "cache hit:")
       (same-file s "@/manifest-image" "@/recovered")
       (execute s "@/recovered" 29)
@@ -708,14 +818,15 @@
 
     (return unit))
 
-  (fn isolate-replay ((m (ref Matrix))) unit
-    (uses linux (write m))
-    (bounds (stack 262144) (heap 67108864) (steps 4611686018427387904))
+  (contract isolate-replay (params (s (mut-ref Launch)) (m (mut-ref Matrix)))
+    (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m))
+    (bounds (stack 262144) (heap 67108864) (steps 4611686018427387904)))
 
-    (let s m.s)
+  (fn isolate-replay (s m)
     (let tool "@/tampered build --nonfunc --invariants")
     (let cached (args tool (args "--cache=@/braid-pairs" braided)))
-    (deny m (args tool braided) "certificate replay seal:")
+    (deny s m (args tool braided) "certificate replay seal:")
     (build-image s cached "@/warm")
     (cache-log s (path s (braid-order 0)) "cache hit:")
     (same-file s "@/manifest-image" "@/warm")
@@ -725,7 +836,7 @@
     (let proof (load cert))
     (remove iface)
     (remove cert)
-    (deny m cached "certificate replay seal:")
+    (deny s m cached "certificate replay seal:")
     (no-output s iface)
     (no-output s cert)
     (save iface original)
@@ -733,17 +844,18 @@
     (set! m.checks (+ m.checks 4))
     (return unit))
 
-  (fn braid ((m (ref Matrix))) unit
-    (uses linux (write m))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract braid (params (s (mut-ref Launch)) (m (mut-ref Matrix))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
-    (let s m.s)
+  (fn braid (s m)
     (directory (path s "@/braid-pairs"))
     (fixtures s "test/multimodule/braid.sources")
     (for k 0 16
-      (braid-images m k))
+      (braid-images s m k))
 
-    (let select-row (args m.cc "build --nonfunc --invariants --cache=@/braid-pairs"))
+    (let select-row
+      (args (compiler m) "build --nonfunc --invariants --cache=@/braid-pairs"))
     (build-image s (args select-row braided) "@/row-image")
     (cache-log s (path s (braid-order 0)) "cache miss:")
     (same-file s "@/manifest-image" "@/row-image")
@@ -752,24 +864,26 @@
       (type Cursor
         (Cursor "Left Right Right Left Red Blue Blue Red East West West East")))
     (for pair 0 6
-      (let owner (next-item (ref arms)))
-      (proof-controls m owner (next-item (ref arms)) 6))
+      (let owner (next-item (mut-ref arms)))
+      (proof-controls s m owner (next-item (mut-ref arms)) 6))
 
     (let (mut joins)
       (type Cursor
         (Cursor
           "Upper Lower Lower Upper Blend Join Join Sum Sum Bridge Bridge Leaf Leaf Blend")))
     (for pair 0 7
-      (let owner (next-item (ref joins)))
-      (proof-controls m owner (next-item (ref joins)) 3))
+      (let owner (next-item (mut-ref joins)))
+      (proof-controls s m owner (next-item (mut-ref joins)) 3))
 
-    (proof-controls m "Root" "Tokens" 4)
-    (proof-controls m "Tokens" "Root" 4)
-    (isolate-replay m)
+    (proof-controls s m "Root" "Tokens" 4)
+    (proof-controls s m "Tokens" "Root" 4)
+    (isolate-replay s m)
     (for tier 0 2
-      (set! m.cc (select (== tier 0) dev release))
-      (reject-composition m "test/multimodule/braid.cases" braided)
-      (let command (args m.cc "build --nonfunc --invariants --cache=@/braid-pairs"))
+      (set! m.checked (== tier 0))
+      (set! m.local false)
+      (reject-composition s m "test/multimodule/braid.cases" braided)
+      (let command
+        (args (compiler m) "build --nonfunc --invariants --cache=@/braid-pairs"))
       (build-image s (args command braided) "@/restored")
       (cache-log s (path s (braid-order 0)) "cache hit:")
       (same-file s "@/manifest-image" "@/restored")
@@ -778,11 +892,12 @@
 
     (return unit))
 
-  (fn record-cases ((m (ref Matrix))) unit
-    (uses linux (write m))
-    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+  (contract record-cases (params (s (mut-ref Launch)) (m (mut-ref Matrix)))
+    (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904)))
 
-    (let s m.s)
+  (fn record-cases (s m)
     (let file "test/multimodule/records.blade")
     (canonical s file)
     (let sources
@@ -790,10 +905,10 @@
         (args "compiler/verification/cache.blade test/blade/support.blade" file)))
     (for tier 0 2
       (let compiler
-        (select
+        (choose-text
           (== tier 0) "build/blade1 --internal-dev"
           "build/blade_rel --internal-release"))
-      (let program (select (== tier 0) "@/records-dev" "@/records-rel"))
+      (let program (choose-text (== tier 0) "@/records-dev" "@/records-rel"))
       (build-image s (args compiler sources) program)
       (execute s program 0)
       (require s
@@ -804,11 +919,12 @@
 
     (return unit))
 
-  (fn sealed-records ((m (ref Matrix)) (owner (slice u8))) unit
-    (uses linux (write m) (read owner))
-    (bounds (stack 262144) (heap 67108864) (steps 4611686018427387904))
+  (contract sealed-records
+    (params (s (mut-ref Launch)) (m (mut-ref Matrix)) (owner (slice u8))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m) (read owner))
+    (bounds (stack 262144) (heap 67108864) (steps 4611686018427387904)))
 
-    (let s m.s)
+  (fn sealed-records (s m owner)
     (let stem (path s (join "@/braid-pairs/" owner)))
     (let proof (join stem ".bproof"))
     (let iface (join stem ".biface"))
@@ -824,41 +940,47 @@
         (args braided "-o @/rejected")))
     (let (mut byte) (type (array u8 1)))
     (for fault 0 (+ bits size 2)
-      (let (mut edited) (type (slice u8) original))
+      (let (mut edited) (Cursor original))
       (let (mut status) (type u64 6))
       (cond
         (on (< fault bits)
           (body
             (let offset (+ 72 (/ fault 8)))
             (set! (at byte 0) (^ (at original offset) (u8 (<< 1 (% fault 8)))))
-            (set! edited (replace-bytes original offset 1 byte))
+            (let value-173 (replace-bytes original offset 1 byte))
+            (set-text (mut-ref edited) value-173)
             (set! m.flips (+ m.flips 1))))
         (on (< fault (+ bits size))
           (body
             (let kept (- fault bits))
-            (set! edited (window original 0 (+ 104 kept)))
+            (let value-207 (window original 0 (+ 104 kept)))
+            (set-text (mut-ref edited) value-207)
             (when (!= (% kept 2) 0) (set! status 8))))
         (body
           (let extra (select (== fault (+ bits size)) 2 6))
-          (set! edited (replace-bytes original (- n 32) 0 (window original 72 extra)))
+          (let value-247 (replace-bytes original (- n 32) 0 (window original 72 extra)))
+          (set-text (mut-ref edited) value-247)
           (set! status 8)))
-      (let seal (select (== (% fault 2) 0) "@/records-dev seal" "@/records-rel seal"))
-      (feed s seal edited 0)
+      (let seal
+        (choose-text (== (% fault 2) 0) "@/records-dev seal" "@/records-rel seal"))
+      (feed s seal edited.data 0)
       (let changed-proof (snapshot s.output))
       (need
         (and
-          (== (len changed-proof) (len edited))
+          (== (len changed-proof) (len edited.data))
           (not (same original changed-proof))
           (same (window changed-proof 0 72) (window original 0 72))) owner)
       (save proof changed-proof)
-      (let (mut diagnostic) (type (slice u8) ""))
+      (let (mut diagnostic) (Cursor ""))
       (for tier 0 2
-        (execute s (args (select (== tier 0) dev release) command) status)
-        (when (== tier 0) (set! diagnostic (snapshot s.errors)))
-        (require s (and (same s.errors diagnostic) (== (len s.output) 0)) owner)
-        (when (== status 6) (require s (has diagnostic "Unproved VC:") owner))
-        (when (!= (% (len edited) 2) 0)
-          (require s (has diagnostic "Invalid cache pair:") owner))
+        (execute s (args (choose-text (== tier 0) dev release) command) status)
+        (when (== tier 0)
+          (let value-365 (snapshot s.errors))
+          (set-text (mut-ref diagnostic) value-365))
+        (require s (and (same s.errors diagnostic.data) (== (len s.output) 0)) owner)
+        (when (== status 6) (require s (has diagnostic.data "Unproved VC:") owner))
+        (when (!= (% (len edited.data) 2) 0)
+          (require s (has diagnostic.data "Invalid cache pair:") owner))
         (no-output s (path s "@/rejected"))
         (need (same changed-proof (load proof)) "failed replay published a proof")
         (need (same contract (load iface)) "failed replay published an interface")
@@ -866,26 +988,34 @@
 
     (save proof original))
 
-  (fn promote ((m (ref Matrix)) (owner (slice u8)) (name (slice u8))) unit
-    (uses linux (write m) (read owner name))
-    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+  (contract promote
+    (params
+      (s (mut-ref Launch))
+      (m (mut-ref Matrix))
+      (owner (slice u8))
+      (name (slice u8))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m) (read owner name))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904)))
 
-    (let s m.s)
+  (fn promote (s m owner name)
     (let file (path s (join "@/woven/" (join name ".blade"))))
     (let original (load file))
     (let before (join "(export " name))
     (save file (changed original (join before ")") (join before " advance)")))
-    (let (mut report) (type (slice u8) ""))
+    (let (mut report) (Cursor ""))
     (for tier 0 2
-      (let cc (select (== tier 0) dev release))
+      (let cc (choose-text (== tier 0) dev release))
       (execute s (args cc (args "audit --status" braided)) 0)
-      (when (== tier 0) (set! report (snapshot s.output)))
-      (require s (same report s.output) "specialized export audit parity")
-      (require s (exact-line report (join "export fn " (join owner ".advance"))) owner)
+      (when (== tier 0)
+        (let value-84 (snapshot s.output))
+        (set-text (mut-ref report) value-84))
+      (require s (same report.data s.output) "specialized export audit parity")
       (require s
-        (exact-line report (join "private fn " (join owner ".apply-one"))) owner)
+        (exact-line report.data (join "export fn " (join owner ".advance"))) owner)
       (require s
-        (exact-line report
+        (exact-line report.data (join "private fn " (join owner ".apply-one"))) owner)
+      (require s
+        (exact-line report.data
           "proved_clauses=16 unproved_clauses=13 unproved_export_clauses=2 unproved_bounds=68")
         owner)
       (build-image s
@@ -895,30 +1025,32 @@
 
     (save file original))
 
-  (fn extended ((m (ref Matrix))) unit
-    (uses linux (write m))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract extended (params (s (mut-ref Launch)) (m (mut-ref Matrix))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
-    (record-cases m)
+  (fn extended (s m)
+    (record-cases s m)
     (let (mut modules)
       (Cursor
         "Root Sum East West Blend Red Blue Bridge Lower Upper Join Left Right Leaf Pipeline Tokens"))
     (for i 0 16
-      (sealed-records m (next-item (ref modules))))
+      (sealed-records s m (next-item (mut-ref modules))))
 
     (end-fields modules.data)
     (let (mut arms)
       (Cursor "Left left Right right Blue blue Red red East east West west"))
     (for i 0 6
-      (let name (next-item (ref arms)))
-      (promote m name (next-item (ref arms))))
+      (let name (next-item (mut-ref arms)))
+      (promote s m name (next-item (mut-ref arms))))
 
     (end-fields arms.data)
-    (let s m.s)
     (for tier 0 2
-      (set! m.cc (select (== tier 0) dev release))
-      (reject-composition m "test/multimodule/exports.cases" braided)
-      (let command (args m.cc "build --nonfunc --invariants --cache=@/braid-pairs"))
+      (set! m.checked (== tier 0))
+      (set! m.local false)
+      (reject-composition s m "test/multimodule/exports.cases" braided)
+      (let command
+        (args (compiler m) "build --nonfunc --invariants --cache=@/braid-pairs"))
       (build-image s (args command braided) "@/restored")
       (cache-log s (path s (braid-order 0)) "cache hit:")
       (same-file s "@/manifest-image" "@/restored")
@@ -929,11 +1061,11 @@
       (and (== m.checks 18075) (== m.controls 471930) (== m.flips 1241696))
       "extended record matrix"))
 
-  (fn ribbon ((m (ref Matrix))) unit
-    (uses linux (write m))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract ribbon (params (s (mut-ref Launch)) (m (mut-ref Matrix))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
-    (let s m.s)
+  (fn ribbon (s m)
     (fixtures s "test/multimodule/ribbon.sources")
     (directory (path s "@/ribbon-pairs"))
     (directory (path s "@/dev-ribbon"))
@@ -945,12 +1077,15 @@
     (let plan "--manifest @/ribbon-plan --row host")
     (let prefix
       "@/woven/ribbon.blade @/woven/first.blade @/woven/second.blade @/woven/double.blade @/woven/forward.blade @/woven/back.blade @/woven/merge.blade @/woven/finish.blade")
-    (let (mut expected) (type (slice u8) ""))
+    (let (mut expected) (Cursor ""))
     (for tier 0 2
-      (set! m.cc (select (== tier 0) dev release))
-      (execute s (args m.cc (args "audit --status" plan)) 0)
-      (when (== tier 0) (set! expected (snapshot s.output)))
-      (require s (same s.output expected) "ribbon audit parity")
+      (set! m.checked (== tier 0))
+      (set! m.local false)
+      (execute s (args (compiler m) (args "audit --status" plan)) 0)
+      (when (== tier 0)
+        (let value-96 (snapshot s.output))
+        (set-text (mut-ref expected) value-96))
+      (require s (same s.output expected.data) "ribbon audit parity")
       (require s (== (prefix-lines s.output "source ") 24) "complete ribbon graph")
       (require s
         (== (lines s.output "ensures [proved] (<= result 765)") 2) "shared projections")
@@ -958,13 +1093,13 @@
         (exact-line s.output
           "proved_clauses=23 unproved_clauses=14 unproved_export_clauses=2 unproved_bounds=84")
         "ribbon proofs")
-      (reject-composition m "test/multimodule/ribbon.cases" plan)
-      (let command (args m.cc "build --nonfunc --invariants"))
+      (reject-composition s m "test/multimodule/ribbon.cases" plan)
+      (let command (args (compiler m) "build --nonfunc --invariants"))
       (build-image s (args command (args prefix (braid-order 0))) "@/direct")
       (build-image s (args command (args "--cache=@/ribbon-pairs" plan)) "@/ribbon")
       (cache-log s
         (path s (args prefix (braid-order 0)))
-        (select (== tier 0) "cache miss:" "cache hit:"))
+        (choose-text (== tier 0) "cache miss:" "cache hit:"))
       (same-file s "@/direct" "@/ribbon")
       (verify-both s "@/ribbon" 0)
       (execute s "@/ribbon" 93)
@@ -972,12 +1107,12 @@
 
     (for k 0 16
       (let tail (braid-order k))
-      (let order (select (== (% k 2) 0) (args prefix tail) (args tail prefix)))
-      (let cc (select (== (% k 2) 0) dev release))
+      (let order (choose-text (== (% k 2) 0) (args prefix tail) (args tail prefix)))
+      (let cc (choose-text (== (% k 2) 0) dev release))
       (let command
         (args cc "--internal-dev --nonfunc --invariants --cache=@/dev-ribbon"))
       (build-image s (args command order) "@/direct")
-      (cache-log s (path s order) (select (== k 0) "cache miss:" "cache hit:"))
+      (cache-log s (path s order) (choose-text (== k 0) "cache miss:" "cache hit:"))
       (verify-both s "@/direct" 0)
       (execute s "@/direct" 93)
       (set! m.checks (+ m.checks 4)))
@@ -986,11 +1121,11 @@
       (and (== m.checks 18157) (== m.controls 472170) (== m.flips 1241696))
       "ribbon replay matrix"))
 
-  (fn cascade ((m (ref Matrix))) unit
-    (uses linux (write m))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract cascade (params (s (mut-ref Launch)) (m (mut-ref Matrix))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
-    (let s m.s)
+  (fn cascade (s m)
     (fixtures s "test/multimodule/cascade.sources")
     (directory (path s "@/cascade-pairs"))
     (let first "  (source Ribbon")
@@ -1002,15 +1137,17 @@
     (let base-order (woven-order 0 32 false))
     (let build "build --nonfunc --invariants")
     (let cached (args build "--cache=@/cascade-pairs"))
-    (let (mut audit) (type (slice u8) ""))
+    (let (mut audit) (Cursor ""))
     (for tier 0 2
-      (set! m.cc (select (== tier 0) dev release))
-      (execute s (args m.cc (args "audit --status" plan)) 0)
+      (set! m.checked (== tier 0))
+      (set! m.local false)
+      (execute s (args (compiler m) (args "audit --status" plan)) 0)
       (if (== tier 0)
         (body
-          (set! audit (snapshot s.output)))
+          (let value-107 (snapshot s.output))
+          (set-text (mut-ref audit) value-107))
         (body
-          (require s (same audit s.output) "cascade audit parity")
+          (require s (same audit.data s.output) "cascade audit parity")
           (set! m.checks (+ m.checks 1))))
       (require s (== (prefix-lines s.output "source ") 32) "cascade source graph")
       (require s (exact-line s.output "private fn North.adjust") "north helper")
@@ -1021,10 +1158,12 @@
         (exact-line s.output
           "proved_clauses=34 unproved_clauses=14 unproved_export_clauses=2 unproved_bounds=106")
         "cascade proofs")
-      (reject-composition m "test/multimodule/cascade.cases" plan)
-      (build-image s (args m.cc (args build base-order)) "@/direct")
-      (build-image s (args m.cc (args cached plan)) "@/cascade")
-      (cache-log s (path s base-order) (select (== tier 0) "cache miss:" "cache hit:"))
+      (reject-composition s m "test/multimodule/cascade.cases" plan)
+      (build-image s (args (compiler m) (args build base-order)) "@/direct")
+      (build-image s (args (compiler m) (args cached plan)) "@/cascade")
+      (cache-log s
+        (path s base-order)
+        (choose-text (== tier 0) "cache miss:" "cache hit:"))
       (same-file s "@/direct" "@/cascade")
       (verify-both s "@/cascade" 0)
       (execute s "@/cascade" 71)
@@ -1032,17 +1171,19 @@
 
     (for k 0 32
       (let order (woven-order k 32 false))
-      (let cc (select (== (% k 2) 0) dev release))
+      (let cc (choose-text (== (% k 2) 0) dev release))
       (build-image s (args cc (args cached order)) "@/direct")
-      (cache-log s (path s order) (select (== k 0) "cache miss:" "cache hit:"))
+      (cache-log s (path s order) (choose-text (== k 0) "cache miss:" "cache hit:"))
       (verify-both s "@/direct" 0)
       (execute s "@/direct" 71)
       (set! m.checks (+ m.checks 4)))
 
     (for tier 0 2
-      (let cc (select (== tier 0) release dev))
+      (let cc (choose-text (== tier 0) release dev))
       (build-image s (args cc (args cached plan)) "@/recovered")
-      (cache-log s (path s base-order) (select (== tier 0) "cache miss:" "cache hit:"))
+      (cache-log s
+        (path s base-order)
+        (choose-text (== tier 0) "cache miss:" "cache hit:"))
       (same-file s "@/cascade" "@/recovered")
       (execute s "@/recovered" 71)
       (set! m.checks (+ m.checks 3)))
@@ -1051,13 +1192,14 @@
       (and (== m.checks 18312) (== m.controls 472446) (== m.flips 1241696))
       "cascade replay matrix"))
 
-  (fn interleaved-records ((m (ref Matrix))) unit
-    (uses linux (write m))
-    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+  (contract interleaved-records (params (s (mut-ref Launch)) (m (mut-ref Matrix)))
+    (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904)))
 
-    (let s m.s)
+  (fn interleaved-records (s m)
     (for tier 0 2
-      (let program (select (== tier 0) "@/records-dev" "@/records-rel"))
+      (let program (choose-text (== tier 0) "@/records-dev" "@/records-rel"))
       (execute s (args program "interleave") 0)
       (require s (same s.output "4158 532224 10395") "independent record cursors")
       (set! m.controls (+ m.controls 4158))
@@ -1068,11 +1210,11 @@
       (and (== m.checks 39102) (== m.controls 480762) (== m.flips 2306144))
       "interleaved proof records"))
 
-  (fn voyage ((m (ref Matrix))) unit
-    (uses linux (write m))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract voyage (params (s (mut-ref Launch)) (m (mut-ref Matrix))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
-    (let s m.s)
+  (fn voyage (s m)
     (fixtures s "test/multimodule/voyage.sources")
     (directory (path s "@/voyage-pairs"))
     (let first "  (source North")
@@ -1085,33 +1227,39 @@
     (let base-order (woven-order 0 40 false))
     (let build "build --nonfunc --invariants")
     (let cached (args build "--cache=@/voyage-pairs"))
-    (let (mut audit) (type (slice u8) ""))
+    (let (mut audit) (Cursor ""))
     (for tier 0 2
-      (set! m.cc (select (== tier 0) dev release))
-      (execute s (args m.cc (args "audit --status" plan)) 0)
+      (set! m.checked (== tier 0))
+      (set! m.local false)
+      (execute s (args (compiler m) (args "audit --status" plan)) 0)
       (if (== tier 0)
         (body
-          (set! audit (snapshot s.output)))
+          (let value-129 (snapshot s.output))
+          (set-text (mut-ref audit) value-129))
         (body
-          (require s (same audit s.output) "voyage audit parity")
+          (require s (same audit.data s.output) "voyage audit parity")
           (set! m.checks (+ m.checks 1))))
-      (require s (== (prefix-lines audit "source ") 40) "complete voyage graph")
-      (require s (exact-line audit "private fn Port.advance") "port specialization")
+      (require s (== (prefix-lines audit.data "source ") 40) "complete voyage graph")
       (require s
-        (exact-line audit "private fn Starboard.advance") "starboard specialization")
-      (require s (exact-line audit "(type Stamp)") "exported stamp")
-      (require s (not (has audit "(struct Signal")) "opaque stamp")
+        (exact-line audit.data "private fn Port.advance") "port specialization")
       (require s
-        (exact-line audit "  ensures [proved] (<= result 3570)") "landing bound")
+        (exact-line audit.data "private fn Starboard.advance")
+        "starboard specialization")
+      (require s (exact-line audit.data "(type Stamp)") "exported stamp")
+      (require s (not (has audit.data "(struct Signal")) "opaque stamp")
       (require s
-        (exact-line audit
+        (exact-line audit.data "  ensures [proved] (<= result 3570)") "landing bound")
+      (require s
+        (exact-line audit.data
           "proved_clauses=43 unproved_clauses=19 unproved_export_clauses=3 unproved_bounds=138")
         "voyage proofs")
-      (reject-composition m "test/multimodule/voyage.cases" plan)
-      (reject-composition m "test/multimodule/voyage.cases"
+      (reject-composition s m "test/multimodule/voyage.cases" plan)
+      (reject-composition s m "test/multimodule/voyage.cases"
         "--manifest @/voyage-last --row host")
-      (build-image s (args m.cc (args cached plan)) "@/voyage")
-      (cache-log s (path s base-order) (select (== tier 0) "cache miss:" "cache hit:"))
+      (build-image s (args (compiler m) (args cached plan)) "@/voyage")
+      (cache-log s
+        (path s base-order)
+        (choose-text (== tier 0) "cache miss:" "cache hit:"))
       (verify-both s "@/voyage" 0)
       (execute s "@/voyage" 84)
       (set! m.checks (+ m.checks 11)))
@@ -1119,9 +1267,9 @@
     (for k 0 40
       (let order (woven-order k 40 false))
       (let even (== (% k 2) 0))
-      (build-image s (args (select even release dev) (args build order)) "@/cold")
-      (build-image s (args (select even dev release) (args cached order)) "@/warm")
-      (cache-log s (path s order) (select (== k 0) "cache miss:" "cache hit:"))
+      (build-image s (args (choose-text even release dev) (args build order)) "@/cold")
+      (build-image s (args (choose-text even dev release) (args cached order)) "@/warm")
+      (cache-log s (path s order) (choose-text (== k 0) "cache miss:" "cache hit:"))
       (same-file s "@/cold" "@/warm")
       (verify-both s "@/warm" 0)
       (execute s "@/warm" 84)
@@ -1131,13 +1279,14 @@
       (and (== m.checks 39365) (== m.controls 481242) (== m.flips 2306144))
       "voyage cache replay"))
 
-  (fn retry-records ((m (ref Matrix))) unit
-    (uses linux (write m))
-    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+  (contract retry-records (params (s (mut-ref Launch)) (m (mut-ref Matrix)))
+    (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904)))
 
-    (let s m.s)
+  (fn retry-records (s m)
     (for tier 0 2
-      (let program (select (== tier 0) "@/records-dev" "@/records-rel"))
+      (let program (choose-text (== tier 0) "@/records-dev" "@/records-rel"))
       (execute s (args program "retry") 0)
       (require s (same s.output "76960 599040 8320") "partial proof retries")
       (set! m.controls (+ m.controls 76960))
@@ -1148,56 +1297,68 @@
       (and (== m.checks 56005) (== m.controls 635162) (== m.flips 3504224))
       "retried proof records"))
 
-  (fn manifest-order ((s (ref Launch)) (name (slice u8)) (k u64) (dev-mode bool))
-    (slice u8)
+  (contract manifest-order
+    (params (s (mut-ref Launch)) (name (slice u8)) (k u64) (dev-mode bool))
+    (returns (slice u8))
     (uses linux (write s) (read name))
-    (bounds (stack 65536) (heap 16777216) (steps 1152921504606846976))
+    (bounds (stack 65536) (heap 16777216) (steps 1152921504606846976)))
 
+  (fn manifest-order (s name k dev-mode)
     (let plan (load (path s (join "@/" (join name "-plan")))))
     (let start (find plan "  (source "))
     (let header (window plan 0 start))
-    (let prefix (select dev-mode (replacement header "release" "dev") header))
+    (let prefix (choose-text dev-mode (replacement header "release" "dev") header))
     (let end (- (len plan) 2))
     (need (same (rest plan end) ")\n") "closing graph plan")
     (let (mut rows) (Cursor (window plan start (- end start))))
     (let (mut nodes) (type (array Block 64)))
     (for i 0 64
-      (let row (split (ref rows) 10))
+      (let row (split (mut-ref rows) 10))
       (need (== (find row "  (source ") 0) "manifest source line")
-      (set! (at nodes i text) row))
+      (set! (at nodes i) (Block row)))
 
     (end-fields rows.data)
     (save (path s "@/permuted-plan") (join prefix (join (weave nodes k) ")\n")))
     (return "--manifest @/permuted-plan --row host"))
 
-  (fn replay-orders ((m (ref Matrix)) (name (slice u8)) (count u64) (expected u64)) unit
-    (uses linux (write m) (read name))
-    (bounds (stack 393216) (heap 536870912) (steps 18446744073709551615))
+  (contract replay-orders
+    (params
+      (s (mut-ref Launch))
+      (m (mut-ref Matrix))
+      (name (slice u8))
+      (count u64)
+      (expected u64)) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m) (read name))
+    (bounds (stack 393216) (heap 536870912) (steps 18446744073709551615)))
 
-    (let s m.s)
+  (fn replay-orders (s m name count expected)
     (for tier 0 2
       (let dev-mode (== tier 0))
-      (let cache-dir (join (select dev-mode "@/dev-" "@/release-") name))
+      (let cache-dir (join (choose-text dev-mode "@/dev-" "@/release-") name))
       (directory (path s cache-dir))
-      (let mode (select dev-mode "--internal-dev" "--internal-release"))
+      (let mode (choose-text dev-mode "--internal-dev" "--internal-release"))
       (let compile (args mode "--nonfunc --invariants"))
       (let cached (args compile (join "--cache=" cache-dir)))
       (for k 0 count
         (let order (woven-order k count (same name "customs")))
-        (let inputs (select (== count 64) (manifest-order s name k dev-mode) order))
+        (let inputs
+          (choose-text (== count 64) (manifest-order s name k dev-mode) order))
         (let left (== (% k 2) tier))
-        (build-image s (args (select left dev release) (args compile inputs)) "@/cold")
+        (build-image s
+          (args (choose-text left dev release) (args compile inputs)) "@/cold")
         (when (== count 64)
-          (build-image s (args (select left dev release) (args cached inputs)) "@/seed")
+          (build-image s
+            (args (choose-text left dev release) (args cached inputs)) "@/seed")
           (cache-log s (path s order) "cache miss:")
           (same-file s "@/cold" "@/seed")
           (verify-both s "@/seed" 0)
           (execute s "@/seed" expected)
           (set! m.checks (+ m.checks 5)))
-        (build-image s (args (select left release dev) (args cached inputs)) "@/warm")
+        (build-image s
+          (args (choose-text left release dev) (args cached inputs)) "@/warm")
         (cache-log s
           (path s order)
-          (select (and (!= count 64) (== k 0)) "cache miss:" "cache hit:"))
+          (choose-text (and (!= count 64) (== k 0)) "cache miss:" "cache hit:"))
         (same-file s "@/cold" "@/warm")
         (verify-both s "@/warm" 0)
         (execute s "@/warm" expected)
@@ -1205,11 +1366,11 @@
 
     (return unit))
 
-  (fn transit ((m (ref Matrix))) unit
-    (uses linux (write m))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract transit (params (s (mut-ref Launch)) (m (mut-ref Matrix))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
-    (let s m.s)
+  (fn transit (s m)
     (fixtures s "test/multimodule/transit.sources")
     (directory (path s "@/transit-host"))
     (let nodes (fetch s "@/transit-nodes"))
@@ -1221,54 +1382,60 @@
     (let plan "--manifest @/transit-plan --row host")
     (let base-order (woven-order 0 48 false))
     (let build "build --nonfunc --invariants")
-    (let (mut audit) (type (slice u8) ""))
+    (let (mut audit) (Cursor ""))
     (for tier 0 2
-      (set! m.cc (select (== tier 0) dev release))
-      (execute s (args m.cc (args "audit --status" plan)) 0)
+      (set! m.checked (== tier 0))
+      (set! m.local false)
+      (execute s (args (compiler m) (args "audit --status" plan)) 0)
       (if (== tier 0)
         (body
-          (set! audit (snapshot s.output)))
+          (let value-122 (snapshot s.output))
+          (set-text (mut-ref audit) value-122))
         (body
-          (require s (same audit s.output) "transit audit parity")
+          (require s (same audit.data s.output) "transit audit parity")
           (set! m.checks (+ m.checks 1))))
-      (require s (== (prefix-lines audit "source ") 48) "complete transit graph")
-      (require s (exact-line audit "private fn Rail.fare") "rail fare")
-      (require s (exact-line audit "private fn Road.fare") "road fare")
+      (require s (== (prefix-lines audit.data "source ") 48) "complete transit graph")
+      (require s (exact-line audit.data "private fn Rail.fare") "rail fare")
+      (require s (exact-line audit.data "private fn Road.fare") "road fare")
       (require s
-        (exact-line audit "private fn Transfer.advance") "transfer specialization")
+        (exact-line audit.data "private fn Transfer.advance") "transfer specialization")
       (require s
-        (exact-line audit "(struct Trip (open-record) (point Position) (legs Arms))")
-        "open itinerary")
-      (require s (exact-line audit "(type Stamp)") "opaque transfer ticket")
-      (require s (not (has audit "(struct Signal")) "hidden ticket representation")
+        (exact-line audit.data
+          "(struct Trip (open-record) (point Position) (legs Arms))") "open itinerary")
+      (require s (exact-line audit.data "(type Stamp)") "opaque transfer ticket")
+      (require s (not (has audit.data "(struct Signal")) "hidden ticket representation")
       (require s
-        (exact-line audit "  ensures [proved] (<= result 6375)") "arrival bound")
+        (exact-line audit.data "  ensures [proved] (<= result 6375)") "arrival bound")
       (require s
-        (exact-line audit
+        (exact-line audit.data
           "proved_clauses=51 unproved_clauses=23 unproved_export_clauses=5 unproved_bounds=164")
         "transit proofs")
-      (reject-composition m "test/multimodule/transit.cases" plan)
-      (reject-composition m "test/multimodule/transit.cases"
+      (reject-composition s m "test/multimodule/transit.cases" plan)
+      (reject-composition s m "test/multimodule/transit.cases"
         "--manifest @/transit-last --row host")
-      (build-image s (args m.cc (args build base-order)) "@/direct")
+      (build-image s (args (compiler m) (args build base-order)) "@/direct")
       (build-image s
-        (args m.cc (args build (args "--cache=@/transit-host" plan))) "@/transit")
-      (cache-log s (path s base-order) (select (== tier 0) "cache miss:" "cache hit:"))
+        (args (compiler m) (args build (args "--cache=@/transit-host" plan)))
+        "@/transit")
+      (cache-log s
+        (path s base-order)
+        (choose-text (== tier 0) "cache miss:" "cache hit:"))
       (same-file s "@/direct" "@/transit")
       (verify-both s "@/transit" 0)
       (execute s "@/transit" 235)
       (set! m.checks (+ m.checks 14)))
 
-    (replay-orders m "transit" 48 235)
+    (replay-orders s m "transit" 48 235)
     (need
       (and (== m.checks 56610) (== m.controls 635738) (== m.flips 3504224))
       "transit replay matrix"))
 
-  (fn shipments ((m (ref Matrix)) (name (slice u8))) unit
-    (uses linux (write m) (read name))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract shipments
+    (params (s (mut-ref Launch)) (m (mut-ref Matrix)) (name (slice u8))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m) (read name))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
-    (let s m.s)
+  (fn shipments (s m name)
     (let customs (same name "customs"))
     (let extended (or customs (same name "billing")))
     (let count (select extended (u64 64) (u64 56)))
@@ -1279,8 +1446,8 @@
     (let cache-dir (join prefix "-host"))
     (directory (path s cache-dir))
     (let nodes (fetch s (join prefix "-nodes")))
-    (let earlier (fetch s (select extended "@/delivery-plan" "@/transit-plan")))
-    (let first (select extended "  (source Post" "  (source Itinerary"))
+    (let earlier (fetch s (choose-text extended "@/delivery-plan" "@/transit-plan")))
+    (let first (choose-text extended "  (source Post" "  (source Itinerary"))
     (let last "  (source Root")
     (let primary (join prefix "-plan"))
     (let secondary (join prefix "-last"))
@@ -1290,98 +1457,110 @@
     (let base-order (woven-order 0 count customs))
     (let build "build --nonfunc --invariants")
     (let cached (args build (join "--cache=" cache-dir)))
-    (let (mut audit) (type (slice u8) ""))
+    (let (mut audit) (Cursor ""))
     (for tier 0 2
-      (set! m.cc (select (== tier 0) dev release))
-      (execute s (args m.cc (args "audit --status" plan)) 0)
+      (set! m.checked (== tier 0))
+      (set! m.local false)
+      (execute s (args (compiler m) (args "audit --status" plan)) 0)
       (if (== tier 0)
         (body
-          (set! audit (snapshot s.output)))
+          (let value-234 (snapshot s.output))
+          (set-text (mut-ref audit) value-234))
         (body
-          (require s (same audit s.output) name)
+          (require s (same audit.data s.output) name)
           (set! m.checks (+ m.checks 1))))
-      (require s (== (prefix-lines audit "source ") count) "complete shipment graph")
+      (require s
+        (== (prefix-lines audit.data "source ") count) "complete shipment graph")
       (cond
         (on customs
           (body
             (require s
-              (exact-line audit "private fn Imports.adjust-fee")
+              (exact-line audit.data "private fn Imports.adjust-fee")
               "inbound fee specialization")
             (require s
-              (exact-line audit "private fn Exports.adjust-fee")
+              (exact-line audit.data "private fn Exports.adjust-fee")
               "outbound fee specialization")
-            (require s (exact-line audit "export fn Border.cross") "crossing export")
             (require s
-              (exact-line audit
+              (exact-line audit.data "export fn Border.cross") "crossing export")
+            (require s
+              (exact-line audit.data
                 "(struct Crate (open-record) (goods Parcel) (route Trip))")
               "crate layout")
             (require s
-              (exact-line audit
+              (exact-line audit.data
                 "(struct Pass (open-record) (cargo Crate) (seal Stamp))") "pass layout")
             (require s
-              (exact-line audit "  ensures [proved] (<= result 18615)") "customs bound")
+              (exact-line audit.data "  ensures [proved] (<= result 18615)")
+              "customs bound")
             (require s
-              (exact-line audit
+              (exact-line audit.data
                 "proved_clauses=64 unproved_clauses=34 unproved_export_clauses=8 unproved_bounds=220")
               "customs proofs")))
         (on extended
           (body
             (require s
-              (exact-line audit "private fn Outlet.price") "outlet specialization")
+              (exact-line audit.data "private fn Outlet.price") "outlet specialization")
             (require s
-              (exact-line audit "private fn Counter.price") "counter specialization")
+              (exact-line audit.data "private fn Counter.price")
+              "counter specialization")
             (require s
-              (exact-line audit "export fn Settlement.settle") "settlement export")
+              (exact-line audit.data "export fn Settlement.settle") "settlement export")
             (require s
-              (exact-line audit
+              (exact-line audit.data
                 "(struct Bill (open-record) (parcel Parcel) (note Stamp))")
               "nested bill")
             (require s
-              (exact-line audit "  ensures [proved] (<= result 18870)") "billing bound")
+              (exact-line audit.data "  ensures [proved] (<= result 18870)")
+              "billing bound")
             (require s
-              (exact-line audit
+              (exact-line audit.data
                 "proved_clauses=65 unproved_clauses=33 unproved_export_clauses=7 unproved_bounds=220")
               "billing proofs")))
         (body
           (require s
-            (exact-line audit "private fn Origin.adjust") "origin specialization")
+            (exact-line audit.data "private fn Origin.adjust") "origin specialization")
           (require s
-            (exact-line audit "private fn Depot.adjust") "depot specialization")
+            (exact-line audit.data "private fn Depot.adjust") "depot specialization")
           (require s
-            (exact-line audit "export fn Consignment.delivery") "delivery export")
+            (exact-line audit.data "export fn Consignment.delivery") "delivery export")
           (require s
-            (exact-line audit
+            (exact-line audit.data
               "(struct Parcel (open-record) (outward Stamp) (returning Stamp))")
             "open parcel")
           (require s
-            (exact-line audit "  ensures [proved] (<= result 11220)") "terminal bound")
+            (exact-line audit.data "  ensures [proved] (<= result 11220)")
+            "terminal bound")
           (require s
-            (exact-line audit
+            (exact-line audit.data
               "proved_clauses=58 unproved_clauses=28 unproved_export_clauses=6 unproved_bounds=192")
             "delivery proofs")))
-      (require s (exact-line audit "(type Stamp)") "opaque transfer ticket")
-      (require s (not (has audit "(struct Signal")) "hidden ticket representation")
+      (require s (exact-line audit.data "(type Stamp)") "opaque transfer ticket")
+      (require s (not (has audit.data "(struct Signal")) "hidden ticket representation")
       (let faults (join source ".cases"))
-      (reject-composition m faults plan)
-      (reject-composition m faults (args "--manifest" (args secondary "--row host")))
+      (reject-composition s m faults plan)
+      (reject-composition s m faults (args "--manifest" (args secondary "--row host")))
       (build-image s
-        (args m.cc (args build (select extended plan base-order))) "@/direct")
-      (build-image s (args m.cc (args cached plan)) prefix)
-      (cache-log s (path s base-order) (select (== tier 0) "cache miss:" "cache hit:"))
+        (args (compiler m) (args build (choose-text extended plan base-order)))
+        "@/direct")
+      (build-image s (args (compiler m) (args cached plan)) prefix)
+      (cache-log s
+        (path s base-order)
+        (choose-text (== tier 0) "cache miss:" "cache hit:"))
       (same-file s "@/direct" prefix)
       (verify-both s prefix 0)
       (execute s prefix expected)
       (set! m.checks (+ m.checks (select customs 15 14))))
 
-    (replay-orders m name count expected))
+    (replay-orders s m name count expected))
 
-  (fn mirrored-records ((m (ref Matrix))) unit
-    (uses linux (write m))
-    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+  (contract mirrored-records (params (s (mut-ref Launch)) (m (mut-ref Matrix)))
+    (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904)))
 
-    (let s m.s)
+  (fn mirrored-records (s m)
     (for tier 0 2
-      (let program (select (== tier 0) "@/records-dev" "@/records-rel"))
+      (let program (choose-text (== tier 0) "@/records-dev" "@/records-rel"))
       (execute s (args program "mirror") 0)
       (require s (same s.output "536640 1064960 6240") "mirrored proof failures")
       (set! m.controls (+ m.controls 536640))
@@ -1392,13 +1571,14 @@
       (and (== m.checks 69090) (== m.controls 1709018) (== m.flips 5634144))
       "mirrored proof records"))
 
-  (fn refilled-records ((m (ref Matrix))) unit
-    (uses linux (write m))
-    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+  (contract refilled-records (params (s (mut-ref Launch)) (m (mut-ref Matrix)))
+    (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904)))
 
-    (let s m.s)
+  (fn refilled-records (s m)
     (for tier 0 2
-      (let program (select (== tier 0) "@/records-dev" "@/records-rel"))
+      (let program (choose-text (== tier 0) "@/records-dev" "@/records-rel"))
       (execute s (args program "refill") 0)
       (require s (same s.output "4158 1064448 12474") "neighboring proof refills")
       (set! m.controls (+ m.controls 4158))
@@ -1409,13 +1589,14 @@
       (and (== m.checks 94739) (== m.controls 1717814) (== m.flips 7763040))
       "refilled proof records"))
 
-  (fn recovered-records ((m (ref Matrix))) unit
-    (uses linux (write m))
-    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+  (contract recovered-records (params (s (mut-ref Launch)) (m (mut-ref Matrix)))
+    (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write m))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904)))
 
-    (let s m.s)
+  (fn recovered-records (s m)
     (for tier 0 2
-      (let program (select (== tier 0) "@/records-dev" "@/records-rel"))
+      (let program (choose-text (== tier 0) "@/records-dev" "@/records-rel"))
       (execute s (args program "recover") 0)
       (require s (same s.output "536640 1064960 6240") "invalid compact tag retry")
       (set! m.controls (+ m.controls 536640))
@@ -1426,10 +1607,11 @@
       (and (== m.checks 108656) (== m.controls 2791574) (== m.flips 9892960))
       "recovering between wide records"))
 
-  (fn multimodule ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract multimodule (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn multimodule (s)
     (link (join (working-directory) "/build") (path s "@/tools"))
     (let solver (load "compiler/verification/solver.blade"))
     (save
@@ -1442,58 +1624,61 @@
         "@/solver.blade"))
     (execute s (args "build/blade1 --internal-dev" (args files "-o @/tampered")) 0)
     (let original (module-files "test/multimodule/packet"))
-    (let (mut fixtures) (type Cursor (Cursor (args original (module-files negatives)))))
-    (while (> (len fixtures.data) 0)
-      (decreases (len fixtures.data))
-      (canonical s (next-item (ref fixtures))))
+    (let (mut batch-list)
+      (type Cursor (Cursor (args original (module-files negatives)))))
+    (while (> (len batch-list.data) 0)
+      (decreases (len batch-list.data))
+      (canonical s (next-item (mut-ref batch-list))))
 
     (copy-files
       "test/multimodule/facade.blade test/multimodule/bounds.blade test/multimodule/checked.blade"
       s.directory)
     (let (mut matrix) (type Matrix))
-    (let m (ref matrix))
-    (set! m.s s)
+    (let m (mut-ref matrix))
     (for i 0 2
-      (set! m.cc (select (== i 0) dev release))
-      (set! m.mode (select (== i 0) "--internal-dev" "--internal-release"))
-      (set! m.dir (path s (select (== i 0) "@/dev" "@/release")))
-      (directory m.dir)
-      (copy-files original m.dir)
-      (let group (module-files m.dir))
-      (let cmd (args m.cc m.mode))
+      (set! m.checked (== i 0))
+      (set! m.local false)
+      (let value-126 (choose-text (== i 0) "--internal-dev" "--internal-release"))
+      (set-text (mut-ref m.mode) value-126)
+      (let value-137 (path s (choose-text (== i 0) "@/dev" "@/release")))
+      (set-text (mut-ref m.dir) value-137)
+      (directory m.dir.data)
+      (copy-files original m.dir.data)
+      (let group (module-files m.dir.data))
+      (let cmd (args (compiler m) m.mode.data))
       (let inv (args cmd "--invariants"))
-      (packet m inv group)
-      (assertions m cmd)
-      (controls m cmd inv group))
+      (packet s m inv group)
+      (assertions s m cmd)
+      (controls s m cmd inv group))
 
-    (diamonds m)
+    (diamonds s m)
     (need
       (and (== m.checks 704) (== m.controls 96) (== m.flips 512)) "multimodule matrix")
-    (composition m)
+    (composition s m)
     (need (and (== m.checks 750) (== m.controls 218)) "composition matrix")
-    (braid m)
+    (braid s m)
     (need
       (and (== m.checks 1365) (== m.controls 6946) (== m.flips 3632))
       "braided proof matrix")
-    (extended m)
-    (ribbon m)
-    (cascade m)
-    (interleaved-records m)
-    (voyage m)
-    (retry-records m)
-    (transit m)
-    (mirrored-records m)
-    (shipments m "delivery")
+    (extended s m)
+    (ribbon s m)
+    (cascade s m)
+    (interleaved-records s m)
+    (voyage s m)
+    (retry-records s m)
+    (transit s m)
+    (mirrored-records s m)
+    (shipments s m "delivery")
     (need
       (and (== m.checks 69791) (== m.controls 1709498) (== m.flips 5634144))
       "delivery replay matrix")
-    (refilled-records m)
-    (shipments m "billing")
+    (refilled-records s m)
+    (shipments s m "billing")
     (need
       (and (== m.checks 96176) (== m.controls 1718294) (== m.flips 7763040))
       "billing replay matrix")
-    (recovered-records m)
-    (shipments m "customs")
+    (recovered-records s m)
+    (shipments s m "customs")
     (need
       (and (== m.checks 110095) (== m.controls 2792186) (== m.flips 9892960))
       "customs replay matrix")

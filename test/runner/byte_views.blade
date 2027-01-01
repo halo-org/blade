@@ -6,61 +6,78 @@
 
   (const test-file (slice u8) "test/blade/stdlib/std_bytes.blade")
 
-  (fn view ((s (ref Launch)) (template (slice u8)) (id u64)) unit
-    (uses linux (write s) (read template))
-    (bounds (stack 327680) (heap 33554432) (steps 18446744073709551615))
+  (contract view (params (s (mut-ref Launch)) (template (slice u8)) (id u64))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read template))
+    (bounds (stack 327680) (heap 33554432) (steps 18446744073709551615)))
 
-    (let op (select (== id 1) "<" "<="))
+  (fn view (s template id)
+    (let op (choose-text (== id 1) "<" "<="))
     (let code (select (== id 0) 0 (select (== id 4) 24 6)))
-    (let (mut helper) (type (slice u8) ""))
-    (let (mut setup) (type (slice u8) ""))
-    (let (mut result) (type (slice u8) "(window s 0 (len s))"))
-    (cond
-      (on (== id 2) (body (set! result "\"longer\"")))
-      (on (== id 3) (body (set! result "(window other 0 (len other))")))
-      (on (== id 4) (body (set! setup "(set! s other)")))
-      (on (== id 5) (body (set! setup "(let s other)")))
-      (on (== id 6) (body (set! setup "(let alias (ref s))")))
-      (on (== id 7)
-        (body
-          (set! helper
-            "(fn window ((s (slice u8)) (i u64) (n u64)) (slice u8) (uses (read s)) (bounds (stack 64) (steps 64)) (return \"longer\"))")))
-      (body))
+    (let helper
+      (choose-text
+        (== id 7)
+        "(contract window (params (s (slice u8)) (i u64) (n u64)) (returns (slice u8)) (uses (read s)) (bounds (stack 64) (steps 64))) (fn window (s i n) (return \"longer\"))"
+        ""))
+    (let setup
+      (choose-text
+        (== id 4) "(set! s other)"
+        (choose-text
+          (== id 5) "(let s other)"
+          (choose-text (== id 6) "(let alias (ref (at s 0)))" ""))))
+    (let result
+      (choose-text
+        (== id 2) "\"longer\""
+        (choose-text
+          (== id 3) "(window other 0 (len other))"
+          (choose-text (== id 6) "(window alias)" "(window s 0 (len s))"))))
     (let finish (args setup (join "(return " (join result ")"))))
-    (save (path s "@/view") (bind template helper op finish))
-    (let verdict (select (== code 0) "ensures [proved] (" "ensures [unproved] ("))
+    (let source
+      (choose-text
+        (or (== id 3) (== id 5))
+        (change-one template "(window s 0 i)" "(window other 0 i)") template))
+    (save (path s "@/view") (bind source helper op finish))
+    (let verdict (choose-text (== code 0) "ensures [proved] (" "ensures [unproved] ("))
     (let evidence (join verdict (join op " (len result) (len s))")))
-    (let (mut first) (type (slice u8) ""))
-    (let (mut error) (type (slice u8) ""))
+    (let (mut first) (Cursor ""))
+    (let (mut error) (Cursor ""))
     (for i 0 2
-      (let cc (select (== i 0) dev release))
-      (execute s (args cc "audit --status @/view") 0)
+      (let cc (choose-text (== i 0) dev release))
+      (execute s (args cc "audit --status @/view") (select (== code 24) 24 0))
       (let status (join s.output ""))
-      (require s (has status evidence) evidence)
+      (if (== code 24)
+        (body
+          (require s
+            (and
+              (== (len status) 0)
+              (has s.errors "a loan cannot be rebound or stored")) "rebind status"))
+        (body
+          (require s (has status evidence) evidence)))
       (execute s (args cc "audit --strict @/view") code)
       (if (== code 24)
         (body
           (require s
             (and
               (== (len s.output) 0)
-              (has s.errors "cannot rebind a read-only slice parameter")) "rebind"))
+              (has s.errors "a loan cannot be rebound or stored")) "rebind"))
         (body
           (require s (same status s.output) "strict report")))
       (if (== i 0)
         (body
-          (set! first status)
-          (set! error (join s.errors "")))
+          (set-text (mut-ref first) status)
+          (set-text (mut-ref error) (join s.errors "")))
         (body
           (require s
-            (and (same status first) (same s.errors error))
+            (and (same status first.data) (same s.errors error.data))
             "window audit tier mismatch"))))
 
     (return unit))
 
-  (fn slices ((s (ref Launch)) (c (ref Totals))) unit
-    (uses linux (write s c))
-    (bounds (stack 393216) (heap 268435456) (steps 18446744073709551615))
+  (contract slices (params (s (mut-ref Launch)) (c (mut-ref Totals))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s c))
+    (bounds (stack 393216) (heap 268435456) (steps 18446744073709551615)))
 
+  (fn slices (s c)
     (let template (fixture c "view"))
     (for i 0 8
       (view s template i))
@@ -68,9 +85,9 @@
     (set! c.controls (+ c.controls 7))
     (let sub (fixture c "sub"))
     (for i 0 2
-      (save (path s "@/sub") (bind sub (select (== i 0) "s" "other") "" ""))
+      (save (path s "@/sub") (bind sub (choose-text (== i 0) "s" "other") "" ""))
       (for j 0 2
-        (let cmd (args (select (== j 0) dev release) "audit --strict @/sub"))
+        (let cmd (args (choose-text (== j 0) dev release) "audit --strict @/sub"))
         (if (== i 0)
           (body
             (execute s cmd 0)
@@ -84,23 +101,28 @@
     (let rebind (fixture c "rebind"))
     (save
       (path s "@/copy.blade")
-      (bind rebind "(let (mut s) (type (slice u8) s))" "" ""))
-    (save (path s "@/bad.blade") (bind rebind "" "" ""))
+      (bind rebind "(let s \"longer\") (return (len s))" "" ""))
+    (save
+      (path s "@/bad.blade")
+      (bind rebind "(set! s \"longer\") (return (len s))" "" ""))
     (save (path s "@/window.blade") (fixture c "window"))
     (let (mut modes) (type Cursor (Cursor "dev build release trace")))
     (for i 0 4
-      (let tier (next-item (ref modes)))
+      (let tier (next-item (mut-ref modes)))
       (let cc (compile-mode tier))
       (build-image s
-        (args (select (== i 0) "build/blade_rel --internal-dev" cc) "@/window.blade")
+        (args
+          (choose-text (== i 0) "build/blade_rel --internal-dev" cc) "@/window.blade")
         "@/window")
       (execute s "@/window" 0)
       (execute s "@/window read" 255)
       (execute s "@/window write only" 255)
-      (reject s
-        (args cc "@/bad.blade") 24
-        "error[E024]: cannot rebind a read-only slice parameter")
-      (require s (has s.errors "copy the slice into a local 'var'") "copy hint")
+      (reject s (args cc "@/bad.blade") 24 "error[E024]: invalid borrow")
+      (require s
+        (and
+          (has s.errors "a loan cannot be rebound or stored")
+          (has s.errors "use distinct writable storage or end the conflicting loan"))
+        "rebind hint")
       (build-image s (args cc "@/copy.blade") "@/program")
       (execute s "@/program" 0)
       (set! c.checks (+ c.checks 2))
@@ -108,14 +130,15 @@
 
     (return unit))
 
-  (fn lanes ((s (ref Launch)) (c (ref Totals))) unit
-    (uses linux (write s c))
-    (bounds (stack 393216) (heap 268435456) (steps 18446744073709551615))
+  (contract lanes (params (s (mut-ref Launch)) (c (mut-ref Totals))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s c))
+    (bounds (stack 393216) (heap 268435456) (steps 18446744073709551615)))
 
+  (fn lanes (s c)
     (save (path s "@/lanes.blade") (fixture c "lanes"))
     (for i 0 2
       (let cc
-        (select (== i 0) "build/blade_rel --internal-dev" "build/blade_rel build"))
+        (choose-text (== i 0) "build/blade_rel --internal-dev" "build/blade_rel build"))
       (build-image s (args cc "@/lanes.blade") "@/lanes")
       (verify-both s "@/lanes" 0)
       (let code (load (path s "@/lanes")))
@@ -125,43 +148,49 @@
         (require s (== (has code (view-as u8 prefix)) (== i 1)) "byte window guard"))
 
       (execute s "@/lanes" 0)
-      (let (mut cmd) (type (slice u8) "@/lanes"))
+      (let (mut cmd) (Cursor "@/lanes"))
       (for j 0 7
-        (set! cmd (args cmd "x"))
-        (execute s cmd 255))
+        (let next-cmd (args cmd.data "x"))
+        (set-text (mut-ref cmd) next-cmd)
+        (execute s cmd.data 255))
 
       (set! c.checks (+ c.checks 4))
       (set! c.controls (+ c.controls 7)))
 
     (return unit))
 
-  (fn check-place
-    ((s (ref Launch))
-      (c (ref Totals))
+  (contract check-place
+    (params
+      (s (mut-ref Launch))
+      (c (mut-ref Totals))
       (label (slice u8))
       (program (slice u8))
-      (mutable bool)) unit
-    (uses linux (write s c) (read label program))
-    (bounds (stack 327680) (heap 268435456) (steps 18446744073709551615))
+      (kind u64)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s c) (read label program))
+    (bounds (stack 327680) (heap 268435456) (steps 18446744073709551615)))
 
+  (fn check-place (s c label program kind)
+    (let mutable (== kind 2))
     (let exports
-      (select
+      (choose-text
         (has program "(struct Container") "(export run Record Container)"
         "(export run Record)"))
     (let native (change-one program "(export run)" exports))
     (save (path s "@/rows.blade") native)
     (let loan (same label "mutref"))
-    (let code (select loan 24 43))
+    (let code (select (== kind 0) 24 4))
     (let reason
-      (select loan "error[E024]: invalid borrow"
-        "error[E043]: cannot write through immutable '(slice ...)'"))
+      (choose-text
+        (== kind 0) "error[E024]: invalid borrow"
+        "error[E004]: access in uses contradicts the parameter mode"))
     (let loop (same label "loop"))
     (let (mut modes) (type Cursor (Cursor "dev release build trace")))
     (for tier 0 4
-      (let cc (compile-mode (next-item (ref modes))))
+      (let cc (compile-mode (next-item (mut-ref modes))))
       (let files "@/rows.blade @/driver.blade")
       (let cmd
-        (args cc (select (and (== tier 2) (not loop)) (args "--nonfunc" files) files)))
+        (args cc
+          (choose-text (and (== tier 2) (not loop)) (args "--nonfunc" files) files)))
       (if mutable
         (body
           (build-image s cmd "@/store")
@@ -174,7 +203,7 @@
     (when loop (return unit))
     (save (path s "@/rows.blade") program)
     (for i 0 2
-      (let target (select (== i 0) "--target=wasm32" "--target=arm64"))
+      (let target (choose-text (== i 0) "--target=wasm32" "--target=arm64"))
       (let cmd (args (args "build/blade_rel build" target) "@/rows.blade"))
       (if mutable
         (body
@@ -190,20 +219,25 @@
             (set! c.checks (+ c.checks 1))))
         (body
           (let scalar (same label "scalar"))
-          (reject s cmd (select scalar 4 code) (select scalar "error[E004]:" reason))
+          (reject s cmd
+            (select scalar 4 code)
+            (choose-text scalar "error[E004]:" reason))
           (set! c.controls (+ c.controls 1)))))
 
     (return unit))
 
-  (fn projections ((s (ref Launch)) (c (ref Totals))) unit
-    (uses linux (write s c))
-    (bounds (stack 393216) (heap 268435456) (steps 18446744073709551615))
+  (contract projections (params (s (mut-ref Launch)) (c (mut-ref Totals)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s c))
+    (bounds (stack 393216) (heap 268435456) (steps 18446744073709551615)))
 
+  (fn projections (s c)
     (save (path s "@/place-reads.blade") (fixture c "place-reads"))
     (let (mut tiers) (type Cursor (Cursor "dev release build trace")))
     (for tier 0 4
       (build-image s
-        (args (compile-mode (next-item (ref tiers))) "@/place-reads.blade") "@/reads")
+        (args (compile-mode (next-item (mut-ref tiers))) "@/place-reads.blade")
+        "@/reads")
       (execute s "@/reads" 0)
       (set! c.checks (+ c.checks 1)))
 
@@ -212,49 +246,51 @@
     (let (mut cases) (type Cursor (Cursor (fixture c "places"))))
     (while (> (len cases.data) 0)
       (decreases (len cases.data))
-      (let (mut row) (type Cursor (Cursor (split (ref cases) 10))))
-      (let label (split (ref row) 124))
-      (let element (split (ref row) 124))
-      (let statement (split (ref row) 124))
+      (let (mut row) (type Cursor (Cursor (split (mut-ref cases) 10))))
+      (let label (split (mut-ref row) 124))
+      (let element (split (mut-ref row) 124))
+      (let statement (split (mut-ref row) 124))
       (let readback row.data)
-      (let (mut module-text) (type (slice u8) template))
+      (let (mut module-text) (Cursor template))
       (when
         (or
           (same element "Container")
           (same label "writer")
           (same label "field-ref")
           (same label "call-ref"))
-        (let key (select (same element "Container") "container" label))
-        (set! module-text
-          (change-one template "(fn touch" (join (fixture c key) "(fn touch"))))
+        (let key (choose-text (same element "Container") "container" label))
+        (set-text
+          (mut-ref module-text)
+          (change-one template "(contract touch"
+            (join (fixture c key) "(contract touch"))))
       (save (path s "@/driver.blade") (bind driver element readback ""))
-      (let body-text
-        (args "(bounds (stack 512) (steps 4096))" (args statement readback)))
+      (let body-text (args statement readback))
       (for k 0 3
         (let mutable (== k 2))
-        (let shape (select mutable "mut-slice" "slice"))
-        (let effect (select (== k 0) "(uses (read rows))" "(uses (write rows))"))
+        (let shape (choose-text mutable "mut-slice" "slice"))
         (let inferred (and mutable (same label "mutref")))
-        (let (mut code)
-          (type
-            (slice u8)
-            (bind module-text shape element
-              (select inferred body-text (args effect body-text)))))
-        (when inferred (set! code (change-one code "(uses (write rows))" "")))
-        (check-place s c label code mutable)))
+        (let effect (choose-text inferred "" "(uses (write rows))"))
+        (let template-text
+          (choose-text
+            (== k 0) module-text.data
+            (change-one module-text.data "(uses (read rows))" effect)))
+        (let code (bind template-text shape element body-text))
+        (check-place s c label code k)))
 
     (return unit))
 
-  (fn typed-views ((s (ref Launch)) (c (ref Totals))) unit
-    (uses linux (write s c))
-    (bounds (stack 393216) (heap 268435456) (steps 18446744073709551615))
+  (contract typed-views (params (s (mut-ref Launch)) (c (mut-ref Totals)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s c))
+    (bounds (stack 393216) (heap 268435456) (steps 18446744073709551615)))
 
+  (fn typed-views (s c)
     (let before c.controls)
     (let template (fixture c "typed"))
     (let (mut widths) (Cursor "u16 2 u32 4 u64 8"))
     (for i 0 3
-      (let lane (next-item (ref widths)))
-      (let source (bind template lane (next-item (ref widths)) ""))
+      (let lane (next-item (mut-ref widths)))
+      (let source (bind template lane (next-item (mut-ref widths)) ""))
       (let shared (replacement source "(mut-slice u8)" "(slice u8)"))
       (let constant
         (replacement source "(window view 1 1) start" "(window view 1 1) 1"))
@@ -263,40 +299,45 @@
       (save (path s "@/typed") source)
       (let (mut tiers) (Cursor "dev build release"))
       (for j 0 3
-        (let cc (compile-mode (next-item (ref tiers))))
+        (let cc (compile-mode (next-item (mut-ref tiers))))
         (build-image s (args cc "@/typed") "@/views")
         (verify-both s "@/views" 0)
         (quiet s "@/views" 0)
         (set! c.checks (+ c.checks 1))
-        (let (mut cmd) (type (slice u8) "@/views"))
+        (let (mut cmd) (Cursor "@/views"))
         (for mode 2 15
-          (set! cmd (args cmd "x"))
-          (quiet s cmd 255)
+          (let next-cmd (args cmd.data "x"))
+          (set-text (mut-ref cmd) next-cmd)
+          (quiet s cmd.data 255)
           (set! c.controls (+ c.controls 1)))
 
         (let bounds-error "Unproved VC: slice index lanes: set!")
-        (let write-error "error[E043]: cannot write through immutable '(slice ...)'")
+        (let write-error "error[E024]: invalid borrow")
         (reject s (args cc "@/constant") 6 bounds-error)
         (require s (exact-line s.errors bounds-error) lane)
-        (reject s (args cc "@/shared") 43 write-error)
+        (reject s (args cc "@/shared") 24 write-error)
         (require s
           (and
             (exact-line s.errors write-error)
+            (has s.errors "write requires a known exclusive loan")
             (has s.errors "Core check failed: view")) lane)
         (set! c.controls (+ c.controls 2))))
 
     (need (== (- c.controls before) 135) "typed view controls"))
 
-  (fn paired-views ((s (ref Launch)) (c (ref Totals)) (overlap bool)) unit
-    (uses linux (write s c))
-    (bounds (stack 393216) (heap 268435456) (steps 18446744073709551615))
+  (contract paired-views
+    (params (s (mut-ref Launch)) (c (mut-ref Totals)) (overlap bool)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s c))
+    (bounds (stack 393216) (heap 268435456) (steps 18446744073709551615)))
 
-    (let template (fixture c (select overlap "overlap" "cascade")))
+  (fn paired-views (s c overlap)
+    (let template (fixture c (choose-text overlap "overlap" "cascade")))
     (let read
-      (select overlap "(at left next)" "(window bytes end (- (len bytes) end))"))
-    (let empty (select overlap "(at (window left 1 0) next)" "(window bytes end 0)"))
+      (choose-text overlap "(at left next)" "(window bytes end (- (len bytes) end))"))
+    (let empty
+      (choose-text overlap "(at (window left 1 0) next)" "(window bytes end 0)"))
     (let reason
-      (select overlap "Unproved VC: slice index stamp: at"
+      (choose-text overlap "Unproved VC: slice index stamp: at"
         "Unproved VC: slice index rewrite: set!"))
     (let success (select overlap 2 1))
     (let last (select overlap 16 8))
@@ -305,12 +346,12 @@
     (let start c.controls)
     (let (mut outer) (Cursor widths))
     (for x 0 3
-      (let first (next-item (ref outer)))
-      (let a (join "(let a (u64 " (join (next-item (ref outer)) "))")))
+      (let first (next-item (mut-ref outer)))
+      (let a (join "(let a (u64 " (join (next-item (mut-ref outer)) "))")))
       (let (mut inner) (Cursor widths))
       (for y 0 3
-        (let second (next-item (ref inner)))
-        (let b (join "(let b (u64 " (join (next-item (ref inner)) "))")))
+        (let second (next-item (mut-ref inner)))
+        (let b (join "(let b (u64 " (join (next-item (mut-ref inner)) "))")))
         (let source (bind template first second (args a b)))
         (save (path s "@/cascade") source)
         (save (path s "@/empty") (replacement source read empty))
@@ -318,23 +359,24 @@
         (save (path s "@/shared") (replacement shared "(write raw)" "(read raw)"))
         (let (mut tiers) (Cursor "dev build release"))
         (for i 0 3
-          (let cc (compile-mode (next-item (ref tiers))))
+          (let cc (compile-mode (next-item (mut-ref tiers))))
           (build-image s (args cc "@/cascade") "@/views")
           (verify-both s "@/views" 0)
-          (let (mut command) (type (slice u8) "@/views"))
+          (let (mut command) (Cursor "@/views"))
           (for mode 1 (+ last 1)
             (if (or (<= mode success) (and overlap (>= mode 11) (< mode 15)))
               (body
-                (quiet s command 0)
+                (quiet s command.data 0)
                 (set! c.checks (+ c.checks 1)))
               (body
-                (quiet s command 255)
+                (quiet s command.data 255)
                 (set! c.controls (+ c.controls 1))))
-            (set! command (args command "x")))
+            (let next-command (args command.data "x"))
+            (set-text (mut-ref command) next-command))
 
-          (reject s
-            (args cc "@/shared") 43
-            "error[E043]: cannot write through immutable '(slice ...)'")
+          (reject s (args cc "@/shared") 24 "error[E024]: invalid borrow")
+          (require s
+            (has s.errors "write requires a known exclusive loan") "shared view")
           (reject s (args cc "@/empty") 6 reason)
           (set! c.controls (+ c.controls 2)))))
 
@@ -342,13 +384,13 @@
       (== (- c.checks accepted) (* (select overlap 6 1) 27)) "paired view executions")
     (need (== (- c.controls start) (select overlap 324 243)) "paired view controls"))
 
-  (fn byte-views ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
+  (contract byte-views (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615)))
 
-    (let (mut totals) (type Totals))
-    (let c (ref totals))
-    (set! c.fixtures (load "test/runner/fixtures/bytes.sources"))
+  (fn byte-views (s)
+    (let (mut totals) (Totals (load "test/runner/fixtures/bytes.sources") 0 0 0))
+    (let c (mut-ref totals))
     (let _ (check-sources s (args lib test-file)))
     (execute s (args "build/blade_rel audit --status" (args test-file lib)) 0)
     (require s
@@ -366,14 +408,14 @@
     (let template (fixture c "input"))
     (let (mut modes) (type Cursor (Cursor "dev build release")))
     (for i 0 3
-      (let cc (compile-mode (next-item (ref modes))))
+      (let cc (compile-mode (next-item (mut-ref modes))))
       (when (< i 2)
         (build-image s
           (args cc "--nonfunc --std test/property/encoding.blade") "@/model")
         (verify-both s "@/model" 0)
         (execute s "@/model" 0)
         (set! c.checks (+ c.checks 1)))
-      (let files (select (== i 0) (args test-file lib) (args lib test-file)))
+      (let files (choose-text (== i 0) (args test-file lib) (args lib test-file)))
       (build-image s (args cc (args "--nonfunc" files)) "@/program")
       (when (< i 2) (verify-both s "@/program" 0))
       (execute s "@/program" 0)
@@ -383,10 +425,10 @@
           (Cursor
             "(at src (copy-bytes dst src))|(at dst (fill-bytes dst 1))|(fill-bytes large 1)")))
       (for j 0 3
-        (save (path s "@/input") (bind template (split (ref probes) 124) "" ""))
-        (execute s (args (select (== i 0) dev release) "fmt @/input") 0)
+        (save (path s "@/input") (bind template (split (mut-ref probes) 124) "" ""))
+        (execute s (args (choose-text (== i 0) dev release) "fmt @/input") 0)
         (save (path s "@/bad.blade") s.output)
-        (let reason (select (== j 2) "requires" "slice index"))
+        (let reason (choose-text (== j 2) "requires" "slice index"))
         (reject s
           (args cc (args "--nonfunc @/bad.blade" lib)) 6
           (args "Unproved VC:" (args reason "invalid:")))

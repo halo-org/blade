@@ -7,34 +7,66 @@
     (nodes (array Node 512))
     (symbols (array u32 512))
     (data (array u8 4096))
+    (paths (array u8 16384))
     (used u64)
     (end u64))
 
-  (fn emit ((value u64)) unit
-    (uses linux)
-    (bounds (stack 128) (steps 1024))
+  (contract first-for (params (fault u64)) (returns (slice u8))
+    (uses)
+    (bounds (stack 128) (steps 1024)))
 
+  (fn first-for (fault)
+    (cond
+      (on (== fault 1) "(module A (export) (import C B) (const value u64 1))")
+      (on (== fault 2) "(module A (export) (import Z) (const value u64 1))")
+      (on (== fault 3) "(module A (export) (import C C) (const value u64 1))")
+      (on (== fault 4) "(module A (export) (import B C A) (const value u64 1))")
+      (on (>= fault 12) "(module A (export) (import) (const value u64 1))")
+      "(module A (export) (import B C) (const value u64 1))"))
+
+  (contract dir-for (params (fault u64)) (returns (slice u8))
+    (uses)
+    (bounds (stack 128) (steps 1024)))
+
+  (fn dir-for (fault)
+    (cond
+      (on (== fault 6) "")
+      (on (== fault 7) "!")
+      (on (== fault 8) "C")
+      (on (== fault 9) "D")
+      "M"))
+
+  (contract emit (params (value u64)) (returns unit)
+    (uses linux)
+    (bounds (stack 128) (steps 1024)))
+
+  (fn emit (value)
     (let (mut data) (type (array u64 1)))
     (set! (at data 0) value)
     (let _ (write 1 (view-as u8 data)))
     unit)
 
-  (fn add ((p (ref Plan)) (index u64) (text (slice u8))) unit
+  (contract add (params (p (mut-ref Plan)) (index u64) (text (slice u8))) (returns unit)
     (uses (read text) (write p))
-    (bounds (stack 65536) (steps 1152921504606846976))
+    (bounds (stack 65536) (steps 1152921504606846976)))
 
+  (fn add (p index text)
     (let (mut tokens) (type (array Token 128)))
     (let (mut tree) (type (array Node 128)))
     (let n (lex text tokens))
     (let count (parse (window tokens 0 n) tree))
     (assert (> count 3))
-    (let row (ref (at p.rows index)))
+    (let (mut row) (type CacheEntry))
     (set! row.root p.end)
     (set! row.name-start (at tree 1 start))
     (set! row.name-size (at tree 1 size))
-    (set! row.path (window text row.name-start row.name-size))
-    (set! row.src text)
+    (let _
+      (copy-in p.paths (* (+ index 1) 4096) (window text row.name-start row.name-size)))
+    (set! row.path (| (<< (+ index 1) 32) row.name-size))
+    (set! row.src p.used)
+    (set! row.size (len text))
     (set! row.extra 3)
+    (set! (at p.rows index) row)
     (for i 0 count
       (let id (+ p.end i))
       (let item (at tree i))
@@ -43,63 +75,55 @@
       (set! (at p.nodes id start) (+ p.used item.start))
       (set! (at p.nodes id end) (+ p.end item.end)))
 
-    (set! p.used (copy-in p.data p.used text))
+    (let next (copy-in p.data p.used text))
+    (set! p.used next)
     (set! p.end (+ p.end count))
     unit)
 
-  (fn graph ((fault u64) (options u8) (roots u64) (templates bool) (size u64)) unit
+  (contract graph
+    (params (fault u64) (options u8) (roots u64) (templates bool) (size u64))
+    (returns unit)
     (uses linux)
-    (bounds (stack 131072) (heap 134217728) (steps 1152921504606846976))
+    (bounds (stack 131072) (heap 134217728) (steps 1152921504606846976)))
 
+  (fn graph (fault options roots templates size)
     (let (mut plan) (type Plan))
-    (let p (ref plan))
-    (let (mut first) "(module A (export) (import B C) (const value u64 1))")
-    (when (== fault 1)
-      (set! first "(module A (export) (import C B) (const value u64 1))"))
-    (when (== fault 2)
-      (set! first "(module A (export) (import Z) (const value u64 1))"))
-    (when (== fault 3)
-      (set! first "(module A (export) (import C C) (const value u64 1))"))
-    (when (== fault 4)
-      (set! first "(module A (export) (import B C A) (const value u64 1))"))
-    (when (>= fault 12) (set! first "(module A (export) (import) (const value u64 1))"))
+    (let p (mut-ref plan))
+    (let first (first-for fault))
     (add p 0 first)
-    (add p 1
-      (select
-        (== fault 5) "(module B (export) (import A) (const value u64 1))"
-        "(module B (export) (import C) (const value u64 1))"))
+    (if (== fault 5)
+      (body
+        (add p 1 "(module B (export) (import A) (const value u64 1))"))
+      (body
+        (add p 1 "(module B (export) (import C) (const value u64 1))")))
     (add p 2 "(module C (export) (import) (fn f () u64 (uses) (return 1)))")
-    (let (mut dir) "M")
-    (when (== fault 6) (set! dir ""))
-    (when (== fault 7) (set! dir "!"))
-    (when (== fault 8) (set! dir "C"))
-    (when (== fault 9) (set! dir "D"))
+    (let dir (dir-for fault))
     (let rows
       (window p.rows 0
         (select (== fault 10) (u64 0) (select (== fault 12) (u64 1) (u64 3)))))
     (let memory (mmap (select (== fault 11) (u64 8192) (u64 134217728))))
     (let source (window p.data 0 p.used))
-    (let selection (window source 0 size))
     (let ok
-      (cache-prepare rows dir p.nodes p.symbols source 3 p.end templates selection roots
-        0 options memory))
+      (cache-prepare rows dir p.nodes p.symbols source 3 p.end templates
+        (window source 0 size) roots 0 options memory p.paths))
     (emit (u64 ok))
     (for i 0 (len rows)
       (let row (ref (at rows i)))
       (emit (u64 row.check-paths))
       (emit row.index)
-      (emit (len row.iface))
-      (emit (len row.records))
-      (assert (and (< (len row.iface) 8192) (< (len row.records) 8192)))
-      (let _ (write 1 row.iface))
-      (let _ (write 1 row.records)))
+      (emit row.iface-size)
+      (emit row.records-size)
+      (assert (and (< row.iface-size 8192) (< row.records-size 8192)))
+      (let _ (write 1 (window memory row.iface row.iface-size)))
+      (let _ (write 1 (window memory row.records row.records-size))))
 
     unit)
 
-  (fn encoding ((size u32) (span u32) (tag u32) (flat u32)) unit
+  (contract encoding (params (size u32) (span u32) (tag u32) (flat u32)) (returns unit)
     (uses linux)
-    (bounds (stack 32768) (steps 1152921504606846976))
+    (bounds (stack 32768) (steps 1152921504606846976)))
 
+  (fn encoding (size span tag flat)
     (let (mut data) (type (array u8 256)))
     (let (mut nodes) (type (array Node 256)))
     (let (mut out) (type (array u8 4096)))
@@ -115,29 +139,31 @@
     (let _ (write 1 (window out 0 n)))
     unit)
 
-  (fn schedule ((src (slice u8))) unit
+  (contract schedule (params (src (slice u8))) (returns unit)
     (uses linux (read src))
-    (bounds (stack 131072) (steps 1152921504606846976))
+    (bounds (stack 131072) (steps 1152921504606846976)))
 
+  (fn schedule (src)
     (let (mut plan) (type Plan))
-    (let p (ref plan))
+    (let p (mut-ref plan))
     (add p 0 src)
     (add p 1 "(module B (export) (import) (const b u64 2))")
     (add p 2 "(module C (export) (import) (const c u64 3))")
     (let (mut api) (type (array u8 32)))
     (set! (at api 0) 57)
-    (set! (at p.rows 2 iface) api)
+    (set! (at p.rows 2 iface-size) (len api))
     (let (mut waiting) (type (array u64 2)))
     (let (mut data) (type (array u8 128)))
-    (emit (dependencies data p.rows p.nodes p.symbols 0 4 waiting))
+    (emit (dependencies data p.rows p.nodes p.symbols 0 4 waiting api))
     (emit (at waiting 0))
     (let _ (write 1 data))
     unit)
 
-  (fn capacities () unit
+  (contract capacities (params) (returns unit)
     (uses linux)
-    (bounds (stack 131072) (heap 167772160) (steps 1152921504606846976))
+    (bounds (stack 131072) (heap 167772160) (steps 1152921504606846976)))
 
+  (fn capacities ()
     (let (mut rows) (type (array CacheEntry 128)))
     (let memory (mmap 134217728))
     (let nodes (view-as Node (mmap 20971520)))
@@ -147,9 +173,10 @@
     (emit
       (u64
         (cache-prepare
-          (window rows 0 0) "M" nodes symbols source 3 1048576 false "" 0 0 0 memory)))
+          (window rows 0 0) "M" nodes symbols source 3 1048576 false "" 0 0 0 memory
+          "")))
     (let (mut plan) (type Plan))
-    (let p (ref plan))
+    (let p (mut-ref plan))
     (add p 0 "(module A (export) (import) (const value u64 1))")
     (for i 0 128
       (set! (at rows i) (at p.rows 0)))
@@ -157,14 +184,15 @@
     (emit
       (u64
         (cache-prepare rows "M" p.nodes p.symbols
-          (window p.data 0 p.used) 3 p.end false "" 0 0 0 memory)))
-    (emit (len (at rows 127 iface)))
+          (window p.data 0 p.used) 3 p.end false "" 0 0 0 memory p.paths)))
+    (emit (at rows 127 iface-size))
     unit)
 
-  (fn main () u64
+  (contract main (params) (returns u64)
     (uses linux)
-    (bounds (stack 262144) (heap 4294967296) (steps 18446744073709551615))
+    (bounds (stack 262144) (heap 4294967296) (steps 18446744073709551615)))
 
+  (fn main ()
     (capacities)
     (encoding 255 255 Tok.Struct 0)
     (encoding 256 4 Tok.Generic Tok.Struct)

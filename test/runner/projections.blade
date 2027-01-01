@@ -1,13 +1,18 @@
 (module ProjectionCases
   (export projections)
-  (import Lex Parse Process NativeTest LibraryCases ContractCases)
+  (import Lex Parse Process NativeTest LibraryCases ContractCases BootFiles)
 
-  (fn audit
-    ((s (ref Launch)) (stem (slice u8)) (text (slice u8)) (lost u64) (label (slice u8)))
-    unit
-    (uses linux (write s) (read stem text label))
-    (bounds (stack 131072) (heap 8388608) (steps 288230376151711744))
+  (contract audit
+    (params
+      (s (mut-ref Launch))
+      (stem (slice u8))
+      (text (slice u8))
+      (lost u64)
+      (label (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read stem text label))
+    (bounds (stack 131072) (heap 8388608) (steps 288230376151711744)))
 
+  (fn audit (s stem text lost label)
     (save (path s "@/subject") text)
     (execute s (args release "audit --status @/subject") 0)
     (let status (join s.output ""))
@@ -71,7 +76,7 @@
       (on (same stem "net/netaddr")
         (body
           (set! owner "export fn NetAddr.routes-init")
-          (set! line "  ensures [proved] (== (route-count (ref result)) 0)")
+          (set! line "  ensures [proved] (== (route-count result) 0)")
           (replayed status "export fn NetAddr.format-ip"
             "  ensures [proved] (<= result (len out))")))
       (on (same stem "encoding/csv")
@@ -81,7 +86,8 @@
       (body
         (need (same stem "encoding/utf8") stem)))
     (when (> (len owner) 0)
-      (let marker (select (== lost 0) "  ensures [proved] " "  ensures [unproved] "))
+      (let marker
+        (choose-text (== lost 0) "  ensures [proved] " "  ensures [unproved] "))
       (replayed status owner (join marker (rest line (len "  ensures [proved] ")))))
     (require s (== (exact-count status line) (- count lost)) label)
     (when (and (> lost 0) (has line "ensures [proved]"))
@@ -93,23 +99,30 @@
     (execute s (args dev "audit --status @/subject") 0)
     (require s (same s.output status) label)
     (for i 0 2
-      (execute s (args (select (== i 0) dev release) "audit --strict @/subject") 6)
+      (execute s (args (choose-text (== i 0) dev release) "audit --strict @/subject") 6)
       (require s (same s.output status) label))
 
     (return unit))
 
-  (fn edit-guard ((src Source) (name (slice u8)) (before (slice u8)) (after (slice u8)))
-    (slice u8)
-    (uses linux (read src name before after))
-    (bounds (stack 16384) (heap 4194304) (steps 1152921504606846976))
+  (contract edit-guard
+    (params
+      (src (ref Source))
+      (name (slice u8))
+      (before (slice u8))
+      (after (slice u8))
+      (projection (slice u8))) (returns (slice u8))
+    (uses linux (read src name before after projection))
+    (bounds (stack 16384) (heap 4194304) (steps 1152921504606846976)))
 
-    (let (mut template) name)
+  (fn edit-guard (src name before after projection)
+    (let (mut template) (type Cursor))
+    (set-text (mut-ref template) (join name ""))
     (for i 0 (len src.nodes)
       (when
         (and (== (at src.nodes i kind) Tok.Instance) (same (spelling src (+ i 1)) name))
-        (set! template (spelling src (+ i 2)))))
+        (set-text (mut-ref template) (join (spelling src (+ i 2)) ""))))
 
-    (let id (function-id src template))
+    (let id (function-id src template.data))
     (let end (at src.nodes id end))
     (let (mut stop) (len src.data))
     (when (< end (len src.nodes)) (set! stop (at src.nodes end start)))
@@ -118,19 +131,43 @@
       (when (and (== node.kind Tok.Body) (== node.end end))
         (let start (- node.start (u32 (is-head (at src.nodes (+ j 1) kind)))))
         (let body-text (window src.data start (- stop start)))
-        (let mutant (edit-source (Source body-text src.nodes) "*" before after))
-        (return (join (window src.data 0 start) (join mutant (rest src.data stop))))))
+        (let (mut edits) (Cursor projection))
+        (let (mut view) (Cursor body-text))
+        (while (and (> (len edits.data) 0) (!= (at edits.data 0) 33))
+          (decreases (len edits.data))
+          (let needle (split (mut-ref edits) 35))
+          (let typed (split (mut-ref edits) 35))
+          (need (and (> (len needle) 0) (> (len typed) 0)) name)
+          (let projected (replacement view.data needle typed))
+          (set-text (mut-ref view) projected))
+
+        (let variant (Source view.data src.nodes))
+        (let mutant (edit-source (ref variant) "*" before after))
+        (let (mut subject)
+          (Cursor (join (window src.data 0 start) (join mutant (rest src.data stop)))))
+        (while (> (len edits.data) 0)
+          (decreases (len edits.data))
+          (let anchor (split (mut-ref edits) 35))
+          (let annotated (split (mut-ref edits) 35))
+          (need
+            (and (> (len anchor) 1) (== (at anchor 0) 33) (> (len annotated) 0)) name)
+          (let strengthened (replacement subject.data (rest anchor 1) annotated))
+          (set-text (mut-ref subject) strengthened))
+
+        (return (join subject.data ""))))
 
     (need false name)
     (return ""))
 
-  (fn frame-root ((clause (slice u8)) (replacement (slice u8))) (slice u8)
+  (contract frame-root (params (clause (slice u8)) (replacement (slice u8)))
+    (returns (slice u8))
     (uses linux (read clause replacement))
-    (bounds (stack 16384) (heap 65536) (steps 36028797018963968))
+    (bounds (stack 16384) (heap 65536) (steps 36028797018963968)))
 
+  (fn frame-root (clause replacement)
     (when (== (find clause "(== ") 0)
       (let (mut row) (Cursor (rest clause 4)))
-      (let field (split (ref row) 32))
+      (let field (split (mut-ref row) 32))
       (need (same row.data (join "(old " (join field "))"))) clause)
       (need (has replacement (join "(set! " (join field " "))) replacement)
       (let dot (find field "."))
@@ -141,68 +178,116 @@
     (need (same clause (join "(unchanged " (join root ")"))) clause)
     (return root))
 
-  (fn check-guard ((s (ref Launch)) (line (slice u8))) unit
-    (uses linux (write s) (read line))
-    (bounds (stack 131072) (heap 16777216) (steps 4611686018427387904))
+  (contract check-guard (params (s (mut-ref Launch)) (line (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read line))
+    (bounds (stack 131072) (heap 16777216) (steps 4611686018427387904)))
 
+  (fn check-guard (s line)
     (let (mut row) (Cursor line))
-    (let src (source (split (ref row) 35)))
-    (let (mut inputs) (args (split (ref row) 35) "@/subject"))
+    (let src (source (split (mut-ref row) 35)))
+    (let (mut inputs) (type Cursor))
+    (set-text (mut-ref inputs) (args (split (mut-ref row) 35) "@/subject"))
+    (when
+      (and
+        (has line "compiler/analysis/direct_generics.blade")
+        (not (has line "compiler/syntax/normalize.blade")))
+      (let normalized (args inputs.data "compiler/syntax/normalize.blade"))
+      (set-text (mut-ref inputs) normalized))
     (when (has line "compiler/verification/direct_proof.blade")
-      (set! inputs
-        (args inputs
-          "compiler/verification/direct_proof_order.blade compiler/verification/direct_proof_post.blade")))
+      (let next-inputs
+        (args inputs.data
+          "compiler/verification/direct_proof_order.blade compiler/verification/direct_proof_post.blade"))
+      (set-text (mut-ref inputs) next-inputs))
     (when (has line "compiler/verification/direct_proof_post.blade")
-      (set! inputs (args inputs "compiler/verification/direct_proof_order.blade")))
-    (let target (split (ref row) 35))
+      (let next-inputs-2
+        (args inputs.data "compiler/verification/direct_proof_order.blade"))
+      (set-text (mut-ref inputs) next-inputs-2))
+    (let target (split (mut-ref row) 35))
     (let entry (== (find target "entry ") 0))
     (let strict (or entry (== (find target "strict ") 0)))
     (let boundary (== (find target "pure ") 0))
-    (let prefix (select entry "entry " (select boundary "pure " "strict ")))
-    (let owner (rest target (select (or strict boundary) (len prefix) (u64 0))))
+    (let borrow (== (find target "borrow ") 0))
+    (let runtime (== (find target "runtime ") 0))
+    (let prefix
+      (choose-text borrow "borrow "
+        (choose-text runtime "runtime "
+          (choose-text entry "entry " (choose-text boundary "pure " "strict ")))))
+    (let owner
+      (rest target (select (or strict boundary runtime borrow) (len prefix) (u64 0))))
     (let private (== (find owner "private ") 0))
     (let name (rest owner (select private (len "private ") (u64 0))))
     (let scope (rest name (+ (find name ".") 1)))
-    (let heading (join (select private "private fn " "export fn ") name))
-    (let condition (split (ref row) 35))
+    (let heading (join (choose-text private "private fn " "export fn ") name))
+    (let condition (split (mut-ref row) 35))
     (let loop (== (find condition "invariant ") 0))
-    (let claim (select loop "  invariant " "  ensures "))
+    (let claim (choose-text loop "  invariant " "  ensures "))
     (let clause (rest condition (select loop (len "invariant ") (u64 0))))
-    (let before (split (ref row) 35))
-    (let mutant (edit-guard src scope before row.data))
-    (let command (args "audit --status" inputs))
+    (let before (split (mut-ref row) 35))
+    (let after (split (mut-ref row) 35))
+    (let mutant (edit-guard (ref src) scope before after row.data))
+    (let (mut baseline) (Cursor src.data))
+    (when (> (len row.data) 0)
+      (let projected (edit-guard (ref src) scope before before row.data))
+      (set-text (mut-ref baseline) projected))
+    (let previous-output-size s.output-size)
+    (when (== (find name "Main.") 0) (set! s.output-size 786432))
+    (let command (args "audit --status" inputs.data))
     (for i 0 2
-      (save (path s "@/subject") (select (== i 0) src.data mutant))
-      (let expected (select (== i 0) 0 (select boundary 56 (select strict 6 0))))
+      (let subject (choose-text (== i 0) baseline.data mutant))
+      (if (and (same name "Ct.ct_eq_bytes") (same clause "(<= different 255)"))
+        (body
+          (save
+            (path s "@/subject")
+            (replacement subject "(invariant (tracks-diff x y i different))"
+              "(invariant (tracks-diff x y i different) (<= different 255))")))
+        (body
+          (save (path s "@/subject") subject)))
+      (let expected
+        (select (== i 0) 0 (select boundary 56 (select strict 6 (select borrow 24 0)))))
       (execute s (args release command) expected)
       (let status (join s.output ""))
       (let error (join s.errors ""))
+      (when (== expected 24) (require s (has error "error[E024]: invalid borrow") line))
       (when (== expected 56)
-        (let root (frame-root clause row.data))
+        (let root (frame-root clause after))
         (let head (join "pure: " (join name (join ": " root))))
         (let tail
           (join "\nerror[E056]: pure module boundary violated by '" (join root "'\n")))
         (require s (== (find error (join head tail)) 0) line))
       (when (== expected 6)
         (let failure
-          (select entry "Unproved VC: invariant entry " "Unproved VC: invariant step "))
-        (let vc (select loop failure "Unproved VC: ensures "))
+          (choose-text entry "Unproved VC: invariant entry "
+            "Unproved VC: invariant step "))
+        (let vc (choose-text loop failure "Unproved VC: ensures "))
         (require s (has error (join vc (join scope ":"))) line)
         (when entry (require s loop line))
-        (when loop (require s (has error (select entry clause row.data)) line)))
+        (when loop (require s (has error (choose-text entry clause after)) line)))
       (when (== expected 0)
-        (let marker (select (== i 0) "[proved] " "[unproved] "))
+        (let marker
+          (choose-text (and (== i 0) (not runtime)) "[proved] " "[unproved] "))
         (replayed status heading (join claim (join marker clause))))
       (execute s (args dev command) expected)
-      (require s (and (same s.output status) (same s.errors error)) line))
+      (require s (and (same s.output status) (same s.errors error)) line)
+      (when runtime
+        (for tier 0 2
+          (let compiler (compile-mode (choose-text (== tier 0) "dev" "release")))
+          (build-image s (args compiler (args "--nonfunc" inputs.data)) "@/guard")
+          (verify-both s "@/guard" 0)
+          (execute s "@/guard" (select (== i 0) 0 255)))))
 
+    (set! s.output-size previous-output-size)
     (return unit))
 
-  (fn kernel-guards
-    ((s (ref Launch)) (owner (slice u8)) (claim (slice u8)) (edits (slice u8))) u64
-    (uses linux (write s) (read owner claim edits))
-    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+  (contract kernel-guards
+    (params
+      (s (mut-ref Launch))
+      (owner (slice u8))
+      (claim (slice u8))
+      (edits (slice u8))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read owner claim edits))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn kernel-guards (s owner claim edits)
     (let deps
       "compiler/verification/kernel.blade#compiler/syntax/lex.blade compiler/syntax/parse.blade compiler/analysis/check.blade compiler/optimization/mir.blade compiler/verification/vcgen.blade#")
     (let prefix (join deps (join owner (join "#" (join claim "#")))))
@@ -210,18 +295,23 @@
     (let (mut count) (type u64 0))
     (while (> (len pairs.data) 0)
       (decreases (len pairs.data))
-      (let before (split (ref pairs) 35))
-      (let after (split (ref pairs) 35))
+      (let before (split (mut-ref pairs) 35))
+      (let after (split (mut-ref pairs) 35))
       (need (and (> (len before) 0) (> (len after) 0)) owner)
-      (check-guard s (join prefix (join before (join "#" after))))
+      (let cast
+        (choose-text
+          (same owner "private Kernel.unsigned-mask") "#ValueType.U8#(u8 ValueType.U8)"
+          ""))
+      (check-guard s (join prefix (join before (join "#" (join after cast)))))
       (set! count (+ count 1)))
 
     count)
 
-  (fn field-copies ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 131072) (heap 33554432) (steps 4611686018427387904))
+  (contract field-copies (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 131072) (heap 33554432) (steps 4611686018427387904)))
 
+  (fn field-copies (s)
     (let src (source "test/runner/fixtures/record_copy.blade"))
     (let file (path s "@/subject"))
     (save file src.data)
@@ -230,9 +320,9 @@
         "status|(return r.status)|(return Status.Ready)|snapshot|(View r.credit r.status)|(View r.other r.status)|snapshot|(View r.credit r.status)|(View r.credit Status.Ready)|empty|(return r)|(set! r.status Status.Ready) (return r)|credit|(return r.credit)|(return r.other)"))
     (for i 0 6
       (when (!= i 0)
-        (let name (split (ref edits) 124))
-        (let before (split (ref edits) 124))
-        (save file (edit-guard src name before (split (ref edits) 124))))
+        (let name (split (mut-ref edits) 124))
+        (let before (split (mut-ref edits) 124))
+        (save file (edit-guard (ref src) name before (split (mut-ref edits) 124) "")))
       (let expected (select (== i 0) 0 6))
       (execute s (args release "audit --strict @/subject") expected)
       (let status (join s.output ""))
@@ -250,30 +340,31 @@
 
     (return unit))
 
-  (fn induction ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 131072) (heap 33554432) (steps 4611686018427387904))
+  (contract induction (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 131072) (heap 33554432) (steps 4611686018427387904)))
 
+  (fn induction (s)
     (let file (path s "@/subject"))
     (save file
-      "(module Step (export scan) (import) (fn scan ((n u64) (split u64)) u64 (bounds (stack 512) (steps 10000)) (spec (ensures (<= result n))) (let (mut i) (type u64 0)) (while (< i n) (invariant (<= i n)) (decreases (- n i)) (if (< i split) (body (set! i (+ i 1))) (body (set! i n)))) (return i)))")
+      "(module Step (export scan) (import) (contract scan (params (n u64) (split u64)) (returns u64) (uses) (bounds (stack 512) (steps 10000)) (ensures (<= result n))) (fn scan (n split) (let (mut i) (type u64 0)) (while (< i n) (invariant (<= i n)) (decreases (- n i)) (if (< i split) (body (set! i (+ i 1))) (body (set! i n)))) (return i)))")
     (let src (source file))
     (let (mut edits)
       (Cursor
         "type u64 0|type u64 1|while (< i n)|while (<= i n)|(+ i 1)|(+ i 2)|(set! i n)|(set! i (+ n 1))|(return i)|(return (+ i 1))"))
     (for i 0 6
       (when (!= i 0)
-        (let before (split (ref edits) 124))
-        (save file (edit-source src "scan" before (split (ref edits) 124))))
+        (let before (split (mut-ref edits) 124))
+        (save file (edit-source (ref src) "scan" before (split (mut-ref edits) 124))))
       (let expected (select (== i 0) 0 6))
       (execute s (args release "audit --strict @/subject") expected)
       (let status (join s.output ""))
       (replayed status "export fn Step.scan"
-        (select
+        (choose-text
           (== i 0) "  ensures [proved] (<= result n)"
           "  ensures [unproved] (<= result n)"))
       (replayed status "export fn Step.scan"
-        (select
+        (choose-text
           (or (== i 0) (== i 5)) "  invariant [proved] (<= i n)"
           "  invariant [unproved] (<= i n)"))
       (execute s (args dev "audit --strict @/subject") expected)
@@ -281,28 +372,33 @@
 
     (return unit))
 
-  (fn constructors ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 131072) (heap 33554432) (steps 4611686018427387904))
+  (contract constructors (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 131072) (heap 33554432) (steps 4611686018427387904)))
 
+  (fn constructors (s)
     (let src (source (filename "collections/bytering")))
     (for i 0 3
-      (let (mut text) (type (slice u8) src.data))
+      (let (mut text) (type Cursor))
+      (set-text (mut-ref text) (join src.data ""))
       (when (== i 1)
-        (set! text
-          (edit-source src "ring-len" "(return r.size)" "(return (len r.buf))")))
+        (set-text
+          (mut-ref text)
+          (edit-source (ref src) "ring-len" "(return r.size)" "(return (len r.buf))")))
       (when (== i 2)
-        (set! text
-          (edit-source src "ring-capacity" "(return (len r.buf))" "(return r.size)")))
-      (save (path s "@/subject") text)
+        (set-text
+          (mut-ref text)
+          (edit-source
+            (ref src) "ring-capacity" "(return (len r.buf))" "(return r.size)")))
+      (save (path s "@/subject") text.data)
       (execute s (args release "audit --status @/subject") 0)
       (let status (join s.output ""))
       (replayed status "export fn ByteRings.ring-init"
-        (select
+        (choose-text
           (== i 1) "  ensures [unproved] (== (ring-len result) 0)"
           "  ensures [proved] (== (ring-len result) 0)"))
       (replayed status "export fn ByteRings.ring-init"
-        (select
+        (choose-text
           (== i 2) "  ensures [unproved] (== (ring-capacity result) (len buf))"
           "  ensures [proved] (== (ring-capacity result) (len buf))"))
       (execute s (args dev "audit --status @/subject") 0)
@@ -312,21 +408,23 @@
       "std/encoding/json.blade#std/encoding/utf8.blade#Json.json-position#(== result (JsonPosition r.offset r.depth))#(JsonPosition r.offset r.depth)#(JsonPosition r.offset 0)")
     (return unit))
 
-  (fn search-bounds ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 131072) (heap 33554432) (steps 4611686018427387904))
+  (contract search-bounds (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 131072) (heap 33554432) (steps 4611686018427387904)))
 
+  (fn search-bounds (s)
     (let src (source (filename "collections/sort")))
-    (let broken (edit-guard src "search" "(return size)" "(return 1025)"))
+    (let broken (edit-guard (ref src) "search" "(return size)" "(return 1025)" ""))
+    (let edited-source (Source broken src.nodes))
     (let wide
       (edit-source
-        (Source broken src.nodes) "*"
+        (ref edited-source) "*"
         "(instance binary_search search u32)\n\n  (instance quicksort-u64 sort u64)\n\n  (instance binary-search-u64 search u64)"
         "(instance binary-search-u64 search u64)\n\n  (instance quicksort-u64 sort u64)\n\n  (instance binary_search search u32)"))
     (for i 0 3
       (save
         (path s "@/subject")
-        (select (== i 0) src.data (select (== i 1) broken wide)))
+        (choose-text (== i 0) src.data (choose-text (== i 1) broken wide)))
       (let expected (select (== i 0) 0 6))
       (execute s (args release "audit --status @/subject") expected)
       (let status (join s.output ""))
@@ -338,7 +436,7 @@
           (replayed status "export fn Sort.binary-search-u64"
             "  ensures [proved] (<= result 1024)"))
         (body
-          (let name (select (== i 1) "binary_search" "binary-search-u64"))
+          (let name (choose-text (== i 1) "binary_search" "binary-search-u64"))
           (require s
             (has error (join "Unproved VC: ensures " (join name ": <="))) name)))
       (execute s (args dev "audit --status @/subject") expected)
@@ -346,32 +444,36 @@
 
     (return unit))
 
-  (fn paired-clauses ((s (ref Launch)) (sections (slice u8))) u64
-    (uses linux (write s) (read sections))
-    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+  (contract paired-clauses (params (s (mut-ref Launch)) (sections (slice u8)))
+    (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read sections))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn paired-clauses (s sections)
     (let (mut cases) (Cursor sections))
     (let (mut count) (type u64 0))
     (for group 0 6
-      (let (mut edits) (Cursor (split (ref cases) 64)))
-      (let (mut head) (Cursor (split (ref edits) 10)))
-      (let stem (split (ref head) 35))
+      (let (mut edits) (Cursor (split (mut-ref cases) 64)))
+      (let (mut head) (Cursor (split (mut-ref edits) 10)))
+      (let stem (split (mut-ref head) 35))
       (let src (source (filename stem)))
-      (let owner (args "export fn" (split (ref head) 35)))
-      (let clause (split (ref head) 35))
+      (let owner (args "export fn" (split (mut-ref head) 35)))
+      (let clause (split (mut-ref head) 35))
       (let retained (join "  ensures [proved] " head.data))
       (for i 0 6
-        (let (mut text) src.data)
+        (let (mut text) (type Cursor))
+        (set-text (mut-ref text) (join src.data ""))
         (when (> i 0)
-          (let (mut edit) (Cursor (split (ref edits) 10)))
-          (let name (split (ref edit) 35))
-          (let before (split (ref edit) 35))
-          (set! text (edit-source src name before edit.data))
+          (let (mut edit) (Cursor (split (mut-ref edits) 10)))
+          (let name (split (mut-ref edit) 35))
+          (let before (split (mut-ref edit) 35))
+          (set-text (mut-ref text) (edit-source (ref src) name before edit.data))
           (set! count (+ count 1)))
-        (save (path s "@/subject") text)
+        (save (path s "@/subject") text.data)
         (execute s (args release "audit --status @/subject") 0)
         (let status (join s.output ""))
-        (let marker (select (== i 0) "  ensures [proved] " "  ensures [unproved] "))
+        (let marker
+          (choose-text (== i 0) "  ensures [proved] " "  ensures [unproved] "))
         (replayed status owner (join marker clause))
         (replayed status owner retained)
         (execute s (args dev "audit --status @/subject") 0)
@@ -387,10 +489,11 @@
     (need (and (== count 30) (== (len cases.data) 0)) "projection pairs")
     (return count))
 
-  (fn predicates ((s (ref Launch))) u64
-    (uses linux (write s))
-    (bounds (stack 229376) (heap 268435456) (steps 18446744073709551615))
+  (contract predicates (params (s (mut-ref Launch))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 229376) (heap 268435456) (steps 18446744073709551615)))
 
+  (fn predicates (s)
     (let kernel
       (+
         (kernel-guards s "private Kernel.in-range"
@@ -405,8 +508,8 @@
           "(== result (<< (u64 1) (+ (- i 1) (* 30 (u64 negative)))))"
           "(u64 1)#(u64 2)#(- i 1)#(- i 0)#(* 30 (u64 negative))#(* 31 (u64 negative))#(u64 negative)#(u64 (not negative))")
         (kernel-guards s "private Kernel.unsigned-mask"
-          "(== result (>> (u64 0xffffffffffffffff) (- 64 (<< 8 (- ty ValueType.U8)))))"
-          "0xffffffffffffffff#0x7fffffffffffffff#(- 64#(- 63#(<< 8#(<< 7#(- ty ValueType.U8)#(- ty ValueType.U16)")
+          "(== result (>> (u64 0xffffffffffffffff) (- 64 (<< 8 (- ty (u8 ValueType.U8))))))"
+          "0xffffffffffffffff#0x7fffffffffffffff#(- 64#(- 63#(<< 8#(<< 7#(- ty (u8 ValueType.U8))#(- ty (u8 ValueType.U16))")
         (kernel-guards s "Kernel.flip-signs"
           "(== result (| (>> m 30) (<< (& m 0x3fffffff) 30)))"
           "(>> m 30)#(>> m 31)#(<< (& m 0x3fffffff) 30)#(<< (& m 0x3fffffff) 31)#0x3fffffff#0x7fffffff")))
@@ -419,12 +522,14 @@
             "Arena.pool-start#(== result p.offset)#(return p.offset)#(return p.stride)#"
             "Arena.pool-count#(== result p.count)#(return p.count)#(return p.capacity)#"))))
     (for i 0 3
-      (let (mut row) (type (slice u8) "compiler/driver/arena.blade##strict "))
+      (let (mut row) (type Cursor))
+      (set-text (mut-ref row) "compiler/driver/arena.blade##strict ")
       (for j 0 3
-        (set! row (join row (join (split (ref cases) 35) "#"))))
+        (let next-row (join row.data (join (split (mut-ref cases) 35) "#")))
+        (set-text (mut-ref row) next-row))
 
-      (check-guard s (join row (split (ref cases) 35)))
-      (check-guard s (join row "(return 0)")))
+      (check-guard s (join row.data (split (mut-ref cases) 35)))
+      (check-guard s (join row.data "(return 0)")))
 
     (let head
       "compiler/syntax/lex.blade##Lex.is-head#(== result (or (< kind Tok.Close) (or (== kind Tok.Head) (and (>= kind Tok.Inv) (< kind BadToken)))))#")
@@ -440,34 +545,36 @@
       "compiler/syntax/parse.blade#compiler/syntax/lex.blade#private Parse.transition#(implies (!= result 0) (!= state 0))#(return 0)#(return 1)")
     (return (+ kernel 12)))
 
-  (fn projections ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+  (contract projections (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615)))
 
+  (fn projections (s)
     (induction s)
     (constructors s)
     (field-copies s)
     (search-bounds s)
     (let (mut sections) (Cursor (load "test/runner/projections.cases")))
-    (let (mut input) (Cursor (split (ref sections) 64)))
-    (let (mut previous) (type (slice u8) ""))
+    (let (mut input) (Cursor (split (mut-ref sections) 64)))
+    (let (mut previous) (type Cursor))
+    (set-text (mut-ref previous) "")
     (let (mut checks) (type u64 0))
     (let (mut controls) (type u64 0))
     (while (> (len input.data) 0)
       (decreases (len input.data))
-      (let line (split (ref input) 10))
+      (let line (split (mut-ref input) 10))
       (let (mut row) (type Cursor (Cursor line)))
-      (let stem (split (ref row) 35))
-      (let lost (decimal (split (ref row) 35)))
+      (let stem (split (mut-ref row) 35))
+      (let lost (decimal (split (mut-ref row) 35)))
       (need (and (> lost 0) (<= lost 6)) line)
-      (let scope (split (ref row) 35))
-      (let before (split (ref row) 35))
+      (let scope (split (mut-ref row) 35))
+      (let before (split (mut-ref row) 35))
       (let src (source (filename stem)))
-      (when (not (same previous stem))
+      (when (not (same previous.data stem))
         (audit s stem src.data 0 stem)
         (set! checks (+ checks 1))
-        (set! previous stem))
-      (audit s stem (edit-source src scope before row.data) lost line)
+        (set-text (mut-ref previous) stem))
+      (audit s stem (edit-source (ref src) scope before row.data) lost line)
       (set! controls (+ controls 1)))
 
     (need (and (== checks 15) (>= controls 97)) "missing proof cases")
@@ -478,7 +585,7 @@
     (let (mut count) (type u64 0))
     (while (> (len guards.data) 0)
       (decreases (len guards.data))
-      (check-guard s (split (ref guards) 10))
+      (check-guard s (split (mut-ref guards) 10))
       (set! count (+ count 1)))
 
     (need (>= count 249) "missing success guards")
@@ -520,7 +627,7 @@
     (replayed status "export fn Snapshot.shadowed"
       "  ensures [unproved] (<= result.value (len src))")
     (replayed status "export fn Snapshot.widen"
-      "  ensures [unproved] (== result.value s.byte)")
+      "  ensures [unproved] (== result.value (u64 s.byte))")
     (replayed status "export fn Snapshot.mistaken"
       "  ensures [unproved] (== result.count 1)")
     (replayed status "export fn Snapshot.mistaken"
@@ -528,9 +635,9 @@
     (replayed status "export fn Snapshot.forwarded"
       "  ensures [unproved] (== result.count 0)")
     (replayed status "export fn Snapshot.fixed"
-      "  ensures [unproved] (== result.count false)")
+      "  ensures [unproved] (== result.count (u64 false))")
     (replayed status "export fn Snapshot.fixed"
-      "  ensures [unproved] (== result.failed 1)")
+      "  ensures [unproved] (== (u64 result.failed) 1)")
     (replayed status "export fn Snapshot.guarded"
       "  ensures [unproved] (== result.count (old n))")
     (replayed status "export fn Snapshot.guarded"

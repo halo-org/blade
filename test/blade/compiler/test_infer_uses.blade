@@ -7,10 +7,12 @@
 
   (axiom wait-child (nr 61) (args pid status options usage))
 
-  (fn check-probe ((c (ref Driver)) (expected (slice u8))) bool
+  (contract check-probe (params (c (mut-ref Driver)) (expected (slice u8)))
+    (returns bool)
     (uses (write c) (read expected))
-    (bounds (stack 4096) (steps 288230376151711744))
+    (bounds (stack 4096) (steps 288230376151711744)))
 
+  (fn check-probe (c expected)
     (when (== (len expected) 0) (return true))
     (for j 0 c.globals
       (let d (at c.decl j))
@@ -19,29 +21,33 @@
         (when (== row 0) (return false))
         (set! c.out.used 0)
         (for i row (next c row)
-          (when (!= i row) (text c.out " "))
-          (text c.out (word c i)))
+          (when (!= i row) (text (mut-ref c.out) " "))
+          (text
+            (mut-ref c.out)
+            (window c.source (at c.nodes i start) (at c.nodes i size))))
 
         (return (equal (window c.out.data 0 c.out.used) expected))))
 
     (return false))
 
-  (fn analyze ((src (slice u8)) (expected (slice u8))) u64
-    (uses linux (read src expected))
-    (bounds (stack 262144) (heap 8388608) (steps 2305843009213693952))
+  (contract analyze (params (src (slice u8)) (expected (slice u8))) (returns u64)
+    (uses (trust Session.linux-io) linux (read src expected))
+    (bounds (stack 262144) (heap 8388608) (steps 2305843009213693952)))
 
+  (fn analyze (src expected)
     (let (mut state) (type Driver))
-    (let c (ref state))
-    (let (mut output) (Buffer (mmap 4096) 0 false))
+    (let c (mut-ref state))
     (let table (make-predictor))
     (let tokens (view-as Token (mmap 3145728)))
-    (set! c.out (ref output))
-    (set! c.calls (view-as Fixup (link-space tokens)))
+    (set! c.out.data (mmap 4096))
+    (set! c.calls (view-as Fixup (mmap 1048576)))
     (set! c.nodes (view-as Node (mmap 81920)))
     (set! c.files (view-as SourceFile (mmap 4096)))
+    (set! c.paths (mmap 8192))
     (set! c.source (mmap 16384))
     (set! c.names (view-as NameKey (mmap 1048576)))
     (set! c.module-id (view-as u32 (mmap 16384)))
+    (set! c.flow (view-as u32 (mmap 16384)))
     (set! c.symbol (view-as u32 (mmap 16384)))
     (set! c.binding (view-as u32 (mmap 16384)))
     (set! c.decl (view-as u32 (mmap 16384)))
@@ -64,9 +70,8 @@
       (when (not (load-module c "caller.blade" tokens (ref table))) (return 80)))
     (for j 0 c.globals
       (let d (at c.decl j))
-      (when (and (kind-is c d Tok.Fn) (not (equal (word c (+ d 1)) "legacy")))
-        (set! (at c.nodes d flat) 0x01000000)
-        (when (published c d) (set! (at c.nodes d flat) 0x02000000))))
+      (when (and (kind-is c d Tok.Fn) (equal (word c (+ d 1)) "legacy"))
+        (set! (at c.nodes d flat) 0)))
 
     (when (not (prepare-modules c tokens false)) (return 81))
     (when (!= c.pure-roots 0)
@@ -77,10 +82,16 @@
     (when (not (check-probe c expected)) (return 82))
     (return 0))
 
-  (fn trial ((src (slice u8)) (expected (slice u8)) (code u64)) bool
-    (uses linux (syscall clone-child) (syscall wait-child) (read src expected))
-    (bounds (stack 524288) (heap 8388608) (steps 4611686018427387904))
+  (contract trial (params (src (slice u8)) (expected (slice u8)) (code u64))
+    (returns bool)
+    (uses
+      (trust Session.linux-io) linux
+      (syscall clone-child)
+      (syscall wait-child)
+      (read src expected))
+    (bounds (stack 524288) (heap 8388608) (steps 4611686018427387904)))
 
+  (fn trial (src expected code)
     (let pid (i64 (syscall5 56 17 0 0 0 0)))
     (when (== pid 0)
       (when (!= code 0)
@@ -91,422 +102,453 @@
     (let child (i64 (syscall4 61 pid (ptr (view-as u8 status)) 0 0)))
     (return (and (== child pid) (== (at status 0) (<< code 8)))))
 
-  (fn main () u64
-    (uses linux)
-    (bounds (stack 1048576) (heap 536870912) (steps 18446744073709551615))
+  (contract main (params) (returns u64)
+    (uses (trust Session.linux-io) linux)
+    (bounds (stack 1048576) (heap 536870912) (steps 18446744073709551615)))
 
+  (fn main ()
     (when
-      (not (trial "(module M (export) (import) (fn probe ((n u64)) u64 n))" "uses" 0))
+      (not
+        (trial
+          "(module M (export) (import) (contract probe (params (n u64)) (returns u64)) (fn probe (n) n))"
+          "uses" 0))
       (return 1))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn probe ((src (slice u8)) (dst (mut-slice u8))) unit (set! (at dst 0) (at src 0))))"
+          "(module M (export) (import) (contract probe (params (src (slice u8)) (dst (mut-slice u8))) (returns unit)) (fn probe (src dst) (set! (at dst 0) (at src 0))))"
           "uses read src write dst" 0))
       (return 2))
     (when
       (not
         (trial
-          "(module M (export) (import) (struct Item (n u64)) (fn probe ((x (ref Item)) (y (mut-ref Item))) unit (set! y.n x.n)))"
+          "(module M (export) (import) (struct Item (n u64)) (contract probe (params (x (ref Item)) (y (mut-ref Item))) (returns unit)) (fn probe (x y) (set! y.n x.n)))"
           "uses read x write y" 0))
       (return 3))
     (when
       (not
         (trial
-          "(module M (export) (import) (struct Box (n u64)) (fn probe ((box Box)) u64 box.n))"
+          "(module M (export) (import) (struct Box (n u64)) (contract probe (params (box Box)) (returns u64)) (fn probe (box) box.n))"
           "uses read box" 0))
       (return 4))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn probe () u64 (middle)) (fn middle () u64 (leaf)) (fn leaf () u64 (argc)))"
+          "(module M (export) (import) (contract probe (params) (returns u64)) (fn probe () (middle)) (contract middle (params) (returns u64)) (fn middle () (leaf)) (contract leaf (params) (returns u64)) (fn leaf () (argc)))"
           "uses linux" 0))
       (return 5))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn leaf () u64 (argc)) (fn middle () u64 (leaf)) (fn probe () u64 (middle)))"
+          "(module M (export) (import) (contract leaf (params) (returns u64)) (fn leaf () (argc)) (contract middle (params) (returns u64)) (fn middle () (leaf)) (contract probe (params) (returns u64)) (fn probe () (middle)))"
           "uses linux" 0))
       (return 6))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn a () u64 (probe)) (fn probe () u64 (b)) (fn b () u64 (+ (a) (argc))))"
+          "(module M (export) (import) (contract a (params) (returns u64)) (fn a () (probe)) (contract probe (params) (returns u64)) (fn probe () (b)) (contract b (params) (returns u64)) (fn b () (+ (a) (argc))))"
           "uses linux" 0))
       (return 7))
     (when
       (not
         (trial
-          "(module M (export) (import) (axiom host (trusted)) (fn probe () u64 (middle)) (fn middle () u64 (leaf)) (fn leaf () u64 (uses linux (trust host)) 0))"
+          "(module M (export) (import) (axiom host (trusted)) (contract probe (params) (returns u64)) (fn probe () (middle)) (contract middle (params) (returns u64)) (fn middle () (leaf)) (contract leaf (params) (returns u64) (uses linux (trust host))) (fn leaf () 0))"
           "uses linux trust M.host" 0))
       (return 8))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn argc () u64 42) (fn probe () u64 (argc)))"
+          "(module M (export) (import) (contract argc (params) (returns u64)) (fn argc () 42) (contract probe (params) (returns u64)) (fn probe () (argc)))"
           "uses" 0))
       (return 9))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn probe ((src (slice u8)) (dst (mut-slice u8))) unit (copy src dst)) (fn copy ((a (slice u8)) (b (mut-slice u8))) unit (set! (at b 0) (at a 0))))"
+          "(module M (export) (import) (contract probe (params (src (slice u8)) (dst (mut-slice u8))) (returns unit)) (fn probe (src dst) (copy src dst)) (contract copy (params (a (slice u8)) (b (mut-slice u8))) (returns unit)) (fn copy (a b) (set! (at b 0) (at a 0))))"
           "uses read src write dst" 0))
       (return 10))
     (when
       (not
         (trial
-          "(module M (export) (import) (effect E (op ask () u64)) (fn probe () u64 (handle (middle) (with E (op ask () u64 7)))) (fn middle () u64 (ask)) (fn ask () u64 (E.ask)))"
+          "(module M (export) (import) (effect E (contract ask (params) (returns u64))) (contract probe (params) (returns u64)) (fn probe () (handle (middle) (with E (op ask () u64 7)))) (contract middle (params) (returns u64)) (fn middle () (ask)) (contract ask (params) (returns u64)) (fn ask () (E.ask)))"
           "uses" 0))
       (return 11))
     (when
       (not
         (trial
-          "(module M (export) (import) (effect E (op ask () u64)) (fn probe () u64 (handle (ask) (with E (op ask () u64 (argc))))) (fn ask () u64 (E.ask)))"
+          "(module M (export) (import) (effect E (contract ask (params) (returns u64))) (contract probe (params) (returns u64)) (fn probe () (handle (ask) (with E (op ask () u64 (argc))))) (contract ask (params) (returns u64)) (fn ask () (E.ask)))"
           "uses linux" 0))
       (return 12))
     (when
       (not
         (trial
-          "(module M (export) (import) (struct X (n u64)) (fn probe ((x (ref X))) unit (uses (write x)) (set! x.n 1)) (fn call () u64 (let (mut x) (type X)) (probe (ref x)) x.n))"
+          "(module M (export) (import) (struct X (n u64)) (contract probe (params (x (mut-ref X))) (returns unit) (uses (write x))) (fn probe (x) (set! x.n 1)) (contract call (params) (returns u64)) (fn call () (let (mut x) (type X)) (probe (mut-ref x)) x.n))"
           "uses write x" 0))
       (return 13))
     (when
-      (not (trial "(module M (export) (import) (fn probe () u64 (uses) 0))" "uses" 0))
+      (not
+        (trial
+          "(module M (export) (import) (contract probe (params) (returns u64) (uses)) (fn probe () 0))"
+          "uses" 0))
       (return 14))
     (when
       (not
         (trial
-          "(module M (export f) (import) (fn f () u64 (uses linux) (g)) (fn g () u64 (argc)))"
+          "(module M (export f) (import) (contract f (params) (returns u64) (uses linux)) (fn f () (g)) (contract g (params) (returns u64)) (fn g () (argc)))"
           "" 0))
       (return 15))
-    (when (not (trial "(module M (export f) (import) (fn f () u64 0))" "" 4))
+    (when
+      (not
+        (trial
+          "(module M (export f) (import) (contract f (params) (returns u64)) (fn f () 0))"
+          "" 4))
       (return 16))
     (when
       (not
         (trial
-          "(module M (export f) (import) (fn f () u64 (uses) (g)) (fn g () u64 (argc)))"
+          "(module M (export f) (import) (contract f (params) (returns u64) (uses)) (fn f () (g)) (contract g (params) (returns u64)) (fn g () (argc)))"
           "" 4))
       (return 17))
     (when
       (not
         (trial
-          "(module M (export f) (import) (fn f ((a (slice u8))) u64 (uses) (len a)))" ""
-          4))
+          "(module M (export f) (import) (contract f (params (a (slice u8))) (returns u64) (uses)) (fn f (a) (len a)))"
+          "" 4))
       (return 18))
     (when
       (not
         (trial
-          "(module M (export f) (import) (fn f ((a (mut-slice u8))) u64 (uses (read a)) (len a)))"
+          "(module M (export f) (import) (contract f (params (a (mut-slice u8))) (returns u64) (uses (read a))) (fn f (a) (len a)))"
           "" 4))
       (return 19))
     (when
       (not
         (trial
-          "(module M (export f) (import) (axiom ax (trusted)) (fn f () u64 (uses) (g)) (fn g () u64 (h)) (fn h () u64 (uses (trust M.ax)) 0))"
+          "(module M (export f) (import) (axiom ax (trusted)) (contract f (params) (returns u64) (uses)) (fn f () (g)) (contract g (params) (returns u64)) (fn g () (h)) (contract h (params) (returns u64) (uses (trust M.ax))) (fn h () 0))"
           "" 4))
       (return 20))
     (when
       (not
         (trial
-          "(module M (export f) (import) (effect E (op ask () u64)) (fn f () u64 (uses) (q)) (fn q () u64 (E.ask)))"
+          "(module M (export f) (import) (effect E (contract ask (params) (returns u64))) (contract f (params) (returns u64) (uses)) (fn f () (q)) (contract q (params) (returns u64)) (fn q () (E.ask)))"
           "" 4))
       (return 21))
-    (when (not (trial "(module M (export) (import) (fn f () u64 (uses) (argc)))" "" 4))
+    (when
+      (not
+        (trial
+          "(module M (export) (import) (contract f (params) (returns u64) (uses)) (fn f () (argc)))"
+          "" 4))
       (return 22))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn f () u64 (uses) (a)) (fn a () u64 (b)) (fn b () u64 (+ (a) (argc))))"
+          "(module M (export) (import) (contract f (params) (returns u64) (uses)) (fn f () (a)) (contract a (params) (returns u64)) (fn a () (b)) (contract b (params) (returns u64)) (fn b () (+ (a) (argc))))"
           "" 4))
       (return 23))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn f () u64 (uses) (legacy)) (fn legacy () u64 (argc)))"
+          "(module M (export) (import) (contract f (params) (returns u64) (uses)) (fn f () (legacy)) (contract legacy (params) (returns u64)) (fn legacy () (argc)))"
           "" 4))
       (return 24))
     (when
       (not
-        (trial "(module M (export) (import) (fn f () u64 (uses (trust M.fake)) 0))" ""
-          4))
+        (trial
+          "(module M (export) (import) (contract f (params) (returns u64) (uses (trust M.fake))) (fn f () 0))"
+          "" 4))
       (return 25))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn f ((a (slice u8))) u64 (uses (write a)) (len a)))"
+          "(module M (export) (import) (contract f (params (a (slice u8))) (returns u64) (uses (write a))) (fn f (a) (len a)))"
           "" 4))
       (return 26))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn f ((a (slice u8))) u64 (uses (read a a)) (len a)))"
+          "(module M (export) (import) (contract f (params (a (slice u8))) (returns u64) (uses (read a a))) (fn f (a) (len a)))"
           "" 4))
       (return 27))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn f ((a (slice u8))) u64 (uses (read a) (read a)) (len a)))"
+          "(module M (export) (import) (contract f (params (a (slice u8))) (returns u64) (uses (read a) (read a))) (fn f (a) (len a)))"
           "" 4))
       (return 28))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn f ((a (slice u8))) u64 (uses (read b)) (len a)))"
+          "(module M (export) (import) (contract f (params (a (slice u8))) (returns u64) (uses (read b))) (fn f (a) (len a)))"
           "" 4))
       (return 29))
     (when
       (not
-        (trial "(module M (export) (import) (fn f ((n u64)) u64 (uses (read n)) n))" ""
-          4))
+        (trial
+          "(module M (export) (import) (contract f (params (n u64)) (returns u64) (uses (read n))) (fn f (n) n))"
+          "" 4))
       (return 30))
     (when
       (not
         (trial
-          "(module M (export) (import) (struct Item (x u64)) (fn f ((s Item)) u64 (uses) s.x))"
+          "(module M (export) (import) (struct Item (x u64)) (contract f (params (s Item)) (returns u64) (uses)) (fn f (s) s.x))"
           "" 4))
       (return 31))
     (when
       (not
         (trial
-          "(module M (export) (import) (effect E (op ask () u64)) (fn f () u64 (uses) (handle (ask) (with E (op ask () u64 (argc))))) (fn ask () u64 (E.ask)))"
+          "(module M (export) (import) (effect E (contract ask (params) (returns u64))) (contract f (params) (returns u64) (uses)) (fn f () (handle (ask) (with E (op ask () u64 (argc))))) (contract ask (params) (returns u64)) (fn ask () (E.ask)))"
           "" 4))
       (return 32))
     (when
       (not
         (trial
-          "(module M (export) (import) (effect E (op ask () u64) (op other () u64)) (fn f () u64 (handle (ask) (with E (op ask () u64 1)))) (fn ask () u64 (E.ask)))"
+          "(module M (export) (import) (effect E (contract ask (params) (returns u64)) (contract other (params) (returns u64))) (contract f (params) (returns u64)) (fn f () (handle (ask) (with E (op ask () u64 1)))) (contract ask (params) (returns u64)) (fn ask () (E.ask)))"
           "" 4))
       (return 33))
-    (when (not (trial "(module M (pure) (export) (import) (fn f () u64 (argc)))" "" 56))
+    (when
+      (not
+        (trial
+          "(module M (pure) (export) (import) (contract f (params) (returns u64)) (fn f () (argc)))"
+          "" 56))
       (return 34))
     (when
       (not
         (trial
-          "(module M (pure) (export) (import) (fn f () u64 (g)) (fn g () u64 (argc)))"
+          "(module M (pure) (export) (import) (contract f (params) (returns u64)) (fn f () (g)) (contract g (params) (returns u64)) (fn g () (argc)))"
           "" 56))
       (return 35))
     (when
       (not
         (trial
-          "(module M (export) (import) (struct X (n u64)) (fn f ((x (ref X))) unit (set! x.n 1)))"
+          "(module M (export) (import) (struct X (n u64)) (contract f (params (x (ref X))) (returns unit)) (fn f (x) (set! x.n 1)))"
           "" 24))
       (return 36))
     (when
       (not
         (trial
-          "(module M (export) (import) (struct X (n u64)) (fn f ((x (ref X))) unit (write-x x)) (fn write-x ((x (ref X))) unit (uses (write x)) (set! x.n 1)))"
+          "(module M (export) (import) (struct X (n u64)) (contract f (params (x (ref X))) (returns unit)) (fn f (x) (write-x x)) (contract write-x (params (x (mut-ref X))) (returns unit) (uses (write x))) (fn write-x (x) (set! x.n 1)))"
           "" 24))
       (return 37))
     (when
       (not
         (trial
-          "(module M (export) (import) (struct X (n u64)) (fn f ((x (ref X))) unit (let y x) (set! y.n 1)))"
+          "(module M (export) (import) (struct X (n u64)) (contract f (params (x (ref X))) (returns unit)) (fn f (x) (let y x) (set! y.n 1)))"
           "" 24))
       (return 38))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn f ((a (slice u8))) unit (set! (at a 0) 1)))"
+          "(module M (export) (import) (contract f (params (a (slice u8))) (returns unit)) (fn f (a) (set! (at a 0) 1)))"
           "" 24))
       (return 39))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn f ((a (slice u8))) unit (let w (window a 0 1)) (set! (at w 0) 1)))"
+          "(module M (export) (import) (contract f (params (a (slice u8))) (returns unit)) (fn f (a) (let w (window a 0 1)) (set! (at w 0) 1)))"
           "" 24))
       (return 40))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn f ((a (mut-slice u8))) unit (g a a)) (fn g ((x (slice u8)) (y (mut-slice u8))) unit (set! (at y 0) (at x 0))))"
+          "(module M (export) (import) (contract f (params (a (mut-slice u8))) (returns unit)) (fn f (a) (g a a)) (contract g (params (x (slice u8)) (y (mut-slice u8))) (returns unit)) (fn g (x y) (set! (at y 0) (at x 0))))"
           "" 24))
       (return 41))
     (when
-      (not (trial "(module M (export legacy) (import) (fn legacy () u64 (argc)))" "" 0))
+      (not
+        (trial
+          "(module M (export legacy) (import) (contract legacy (params) (returns u64) (uses linux)) (fn legacy () (argc)))"
+          "" 0))
       (return 42))
     (when
       (not
         (trial
-          "(module A (export leaf) (import) (axiom io (trusted)) (fn leaf () u64 (uses (trust io)) 1))@(module M (export) (import A) (fn probe () u64 (leaf)))"
+          "(module A (export leaf) (import) (axiom io (trusted)) (contract leaf (params) (returns u64) (uses (trust io))) (fn leaf () 1))@(module M (export) (import A) (contract probe (params) (returns u64)) (fn probe () (leaf)))"
           "uses trust A.io" 0))
       (return 43))
     (when
       (not
         (trial
-          "(module A (export leaf) (import) (axiom io (trusted)) (fn leaf () u64 (uses (trust io)) 1))@(module M (export call) (import A) (axiom io (trusted)) (fn call () u64 (uses (trust M.io)) (leaf)))"
+          "(module A (export leaf) (import) (axiom io (trusted)) (contract leaf (params) (returns u64) (uses (trust io))) (fn leaf () 1))@(module M (export call) (import A) (axiom io (trusted)) (contract call (params) (returns u64) (uses (trust M.io))) (fn call () (leaf)))"
           "" 4))
       (return 44))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn legacy () u64 (uses (trust unresolved)) 0) (fn f () u64 (legacy)))"
+          "(module M (export) (import) (contract legacy (params) (returns u64) (uses (trust unresolved))) (fn legacy () 0) (contract f (params) (returns u64)) (fn f () (legacy)))"
           "" 4))
       (return 45))
     (when
       (not
         (trial
-          "(module M (export) (import) (axiom ax (trusted)) (fn probe () u64 (proof (by trust ax)) 1))"
+          "(module M (export) (import) (axiom ax (trusted)) (contract probe (params) (returns u64)) (fn probe () 1) (proof probe (by trust ax)))"
           "uses trust M.ax" 0))
       (return 46))
     (when
       (not
         (trial
-          "(module M (export) (import) (axiom ax (trusted)) (fn f () u64 (uses) (proof (by trust ax)) 1))"
+          "(module M (export) (import) (axiom ax (trusted)) (contract f (params) (returns u64) (uses)) (fn f () 1) (proof f (by trust ax)))"
           "" 4))
       (return 47))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn probe ((n u64)) u64 (let (mut i) (+ n 1)) (set! i 3) i))"
+          "(module M (export) (import) (contract probe (params (n u64)) (returns u64)) (fn probe (n) (let (mut i) (+ n 1)) (set! i 3) i))"
           "uses" 0))
       (return 48))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn probe () u8 (let (mut x) (type (array u8 4))) (set! (at x 0) 1) (at x 0)))"
+          "(module M (export) (import) (contract probe (params) (returns u8)) (fn probe () (let (mut x) (type (array u8 4))) (set! (at x 0) 1) (at x 0)))"
           "uses" 0))
       (return 49))
     (when
       (not
         (trial
-          "(module M (export) (import) (struct Box (n u64)) (fn probe ((x Box)) u64 (let (mut y) x) (set! y.n 3) y.n))"
+          "(module M (export) (import) (struct Box (n u64)) (contract probe (params (x Box)) (returns u64)) (fn probe (x) (let (mut y) x) (set! y.n 3) y.n))"
           "uses read x" 0))
       (return 50))
     (when
       (not
         (trial
-          "(module M (export) (import) (struct X (n u64)) (fn legacy ((x (ref X))) unit (uses (write x)) (set! x.n 1)) (fn probe () u64 (let (mut x) (type X)) (legacy (ref x)) x.n))"
+          "(module M (export) (import) (struct X (n u64)) (contract legacy (params (x (mut-ref X))) (returns unit) (uses (write x))) (fn legacy (x) (set! x.n 1)) (contract probe (params) (returns u64)) (fn probe () (let (mut x) (type X)) (legacy (mut-ref x)) x.n))"
           "uses" 0))
       (return 51))
     (when
       (not
         (trial
-          "(module M (export) (import) (struct X (n u64)) (fn f ((x (ref X)) (y (ref X))) unit (uses (write x) (read y)) (spec (requires (disjoint x y)) (ensures true)) (set! x.n y.n)))"
+          "(module M (export) (import) (struct X (n u64)) (contract f (params (x (mut-ref X)) (y (ref X))) (returns unit) (uses (write x) (read y)) (requires (disjoint x y)) (ensures true)) (fn f (x y) (set! x.n y.n)))"
           "" 0))
       (return 52))
     (when
       (not
         (trial
-          "(module M (export) (import) (struct Box (data (mut-slice u8))) (fn f ((b Box)) unit (let (mut tmp) b) (set! (at tmp.data 0) 1)))"
+          "(module M (export) (import) (struct Box (data (mut-slice u8))) (contract f (params (b Box)) (returns unit)) (fn f (b) (let (mut tmp) b) (set! (at tmp.data 0) 1)))"
           "" 24))
       (return 53))
     (when
       (not
         (trial
-          "(module M (export) (import) (struct Box (data (mut-slice u8))) (fn f ((b Box)) unit (let (mut tmp) (type Box b)) (set! (at tmp.data 0) 1)))"
+          "(module M (export) (import) (struct Box (data (mut-slice u8))) (contract f (params (b Box)) (returns unit)) (fn f (b) (let (mut tmp) (type Box b)) (set! (at tmp.data 0) 1)))"
           "" 24))
       (return 54))
     (when
       (not
         (trial
-          "(module M (export) (import) (struct Box (data (mut-slice u8))) (struct Pair (first Box)) (fn f ((p Pair)) unit (let (mut tmp) p) (set! (at tmp.first.data 0) 1)))"
+          "(module M (export) (import) (struct Box (data (mut-slice u8))) (struct Pair (first Box)) (contract f (params (p Pair)) (returns unit)) (fn f (p) (let (mut tmp) p) (set! (at tmp.first.data 0) 1)))"
           "" 24))
       (return 55))
     (when
       (not
         (trial
-          "(module M (export) (import) (struct Box (data (mut-slice u8))) (fn f ((b Box)) unit (let (mut tmp) b) (write-box (ref tmp))) (fn write-box ((p (ref Box))) unit (uses (write p)) (set! (at p.data 0) 1)))"
+          "(module M (export) (import) (struct Box (data (mut-slice u8))) (contract f (params (b Box)) (returns unit)) (fn f (b) (let (mut tmp) b) (write-box (ref tmp))) (contract write-box (params (p (ref Box))) (returns unit) (uses (write p))) (fn write-box (p) (set! (at p.data 0) 1)))"
           "" 24))
       (return 56))
     (when
       (not
         (trial
-          "(module M (export) (import) (struct X (n u64)) (fn f ((x (ref X))) unit (set-it (mut-ref x.n))) (fn set-it ((x (mut-ref u64))) unit unit))"
+          "(module M (export) (import) (struct X (n u64)) (contract f (params (x (ref X))) (returns unit)) (fn f (x) (set-it (mut-ref x.n))) (contract set-it (params (x (mut-ref u64))) (returns unit)) (fn set-it (x) unit))"
           "" 24))
       (return 57))
     (when
       (not
         (trial
-          "(module M (export) (import) (axiom io (nr 1) (args fd src n)) (fn probe () u64 (uses linux (syscall io)) (syscall3 1 1 0 0)))"
+          "(module M (export) (import) (axiom io (nr 1) (args fd src n)) (contract probe (params) (returns u64) (uses linux (syscall io))) (fn probe () (syscall3 1 1 0 0)))"
           "uses linux syscall io" 0))
       (return 58))
     (when
       (not
         (trial
-          "(module M (export) (import) (axiom io (nr 1) (args fd src n)) (axiom map (nr 9) (args 0 size 3 0x22 0xffffffffffffffff 0)) (fn f () u64 (uses linux (syscall io) (syscall map)) 0) (fn g () u64 (uses linux (syscall io)) 0))"
+          "(module M (export) (import) (axiom io (nr 1) (args fd src n)) (axiom map (nr 9) (args 0 size 3 0x22 0xffffffffffffffff 0)) (contract f (params) (returns u64) (uses linux (syscall io) (syscall map))) (fn f () 0) (contract g (params) (returns u64) (uses linux (syscall io))) (fn g () 0))"
           "" 0))
       (return 59))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn f () u64 (uses stdin stdout argv linux) 0))"
+          "(module M (export) (import) (contract f (params) (returns u64) (uses stdin stdout argv linux)) (fn f () 0))"
           "" 0))
       (return 60))
     (when
       (not
-        (trial "(module M (export f) (import) (fn f () u64 (uses (syscall missing)) 0))"
+        (trial
+          "(module M (export f) (import) (contract f (params) (returns u64) (uses (syscall missing))) (fn f () 0))"
           "" 4))
       (return 61))
     (when
       (not
         (trial
-          "(module M (export) (import) (axiom ax (trusted)) (fn f () u64 (uses (syscall ax)) 0))"
+          "(module M (export) (import) (axiom ax (trusted)) (contract f (params) (returns u64) (uses (syscall ax))) (fn f () 0))"
           "" 4))
       (return 62))
     (when
       (not
         (trial
-          "(module M (export) (import) (axiom io (nr 1) (args fd src n)) (fn f () u64 (uses (syscall io io)) 0))"
+          "(module M (export) (import) (axiom io (nr 1) (args fd src n)) (contract f (params) (returns u64) (uses (syscall io io))) (fn f () 0))"
           "" 4))
       (return 63))
     (when
       (not
         (trial
-          "(module M (export) (import) (axiom io (nr 1) (args fd src n)) (fn f () u64 (uses (syscall io) (syscall io)) 0))"
+          "(module M (export) (import) (axiom io (nr 1) (args fd src n)) (contract f (params) (returns u64) (uses (syscall io) (syscall io))) (fn f () 0))"
           "" 4))
       (return 64))
     (when
       (not
         (trial
-          "(module M (export) (import) (axiom io (nr 1)) (fn f () u64 (uses (syscall io)) 0))"
+          "(module M (export) (import) (axiom io (nr 1)) (contract f (params) (returns u64) (uses (syscall io))) (fn f () 0))"
           "" 4))
       (return 65))
     (when
       (not
         (trial
-          "(module M (export) (import) (axiom io (nr 1) (nr 2) (args fd)) (fn f () u64 (uses (syscall io)) 0))"
+          "(module M (export) (import) (axiom io (nr 1) (nr 2) (args fd)) (contract f (params) (returns u64) (uses (syscall io))) (fn f () 0))"
           "" 4))
       (return 66))
     (when
       (not
         (trial
-          "(module M (export) (import) (axiom io (nr invalid) (args fd)) (fn f () u64 (uses (syscall io)) 0))"
+          "(module M (export) (import) (axiom io (nr invalid) (args fd)) (contract f (params) (returns u64) (uses (syscall io))) (fn f () 0))"
           "" 4))
       (return 67))
     (when
       (not
         (trial
-          "(module M (export) (import) (axiom io (nr 1) (args a b c d e f g)) (fn f () u64 (uses (syscall io)) 0))"
+          "(module M (export) (import) (axiom io (nr 1) (args a b c d e f g)) (contract f (params) (returns u64) (uses (syscall io))) (fn f () 0))"
           "" 4))
       (return 68))
     (when
       (not
         (trial
-          "(module A (export) (import) (axiom io (nr 1) (args fd src n)))@(module M (export) (import A) (fn f () u64 (uses (syscall A.io)) 0))"
+          "(module A (export) (import) (axiom io (nr 1) (args fd src n)))@(module M (export) (import A) (contract f (params) (returns u64) (uses (syscall A.io))) (fn f () 0))"
           "" 4))
       (return 69))
     (when
       (not
-        (trial "(module M (export) (import) (fn f () u64 (uses stdin stdin) 0))" "" 4))
+        (trial
+          "(module M (export) (import) (contract f (params) (returns u64) (uses stdin stdin)) (fn f () 0))"
+          "" 4))
       (return 70))
     (when
       (not
-        (trial "(module M (export) (import) (fn f () u64 (uses stdout stdout) 0))" ""
-          4))
+        (trial
+          "(module M (export) (import) (contract f (params) (returns u64) (uses stdout stdout)) (fn f () 0))"
+          "" 4))
       (return 71))
     (when
       (not
-        (trial "(module M (export) (import) (fn f () u64 (uses argv linux argv) 0))" ""
-          4))
+        (trial
+          "(module M (export) (import) (contract f (params) (returns u64) (uses argv linux argv)) (fn f () 0))"
+          "" 4))
       (return 72))
     (when
       (not
-        (trial "(module M (export) (import) (fn f () u64 (uses linux linux) 0))" "" 4))
+        (trial
+          "(module M (export) (import) (contract f (params) (returns u64) (uses linux linux)) (fn f () 0))"
+          "" 4))
       (return 73))
     (when
       (not
         (trial
-          "(module M (export) (import) (fn legacy () u64 (uses (syscall missing) stdin stdin) 0) (fn probe () u64 0))"
+          "(module M (export) (import) (contract legacy (params) (returns u64) (uses (syscall missing) stdin stdin)) (fn legacy () 0) (contract probe (params) (returns u64)) (fn probe () 0))"
           "" 0))
       (return 74))
     (return 0)))

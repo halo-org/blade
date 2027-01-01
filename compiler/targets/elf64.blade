@@ -16,13 +16,18 @@
 
   (const ManifestMagic u64 0x31565442)
 
-  (fn header ((o (ref Buffer))) unit
+  (contract header (params (o (mut-ref Buffer))) (returns unit)
     (uses (write o))
     (bounds (stack 144) (steps 33698))
-    (spec
-      (requires (== 0 o.used))
-      (ensures (== o.used (min 141 (len o.data))) (or o.error (== o.used 141))))
+    (requires (== 0 o.used))
+    (ensures
+      (<= o.used (len o.data))
+      (<= o.used 141)
+      (implies (< (len o.data) 141) (and o.error (== o.used (len o.data))))
+      (implies (>= (len o.data) 141) (== o.used 141))
+      (or o.error (== o.used 141))))
 
+  (fn header (o)
     (when (< (len o.data) StartupBytes)
       (set! o.error true)
       (set! o.used (len o.data))
@@ -33,25 +38,47 @@
       (fixed o
         "0000000000000000 0000400000000000 0000400000000000 0000000000000000 0000000000000000 0010000000000000 488b3c24 48ffcf e800000000 89c7 b8e7000000 0f05")))
 
-  (fn prepare ((procedures (mut-slice Proc)) (entry u64) (release bool)) bool
+  (contract prepare (params (entry u64) (release bool) (procedures (mut-slice Proc)))
+    (returns bool)
     (uses (write procedures))
-    (bounds (stack 608) (steps 3043891288))
-    (spec
-      (requires (< entry (len procedures)) (<= (len procedures) 64))
-      (ensures (implies result (closed-reachable-set procedures entry))))
+    (bounds (stack 1912) (steps 3020731500))
+    (requires (< entry (len procedures)) (<= (len procedures) 64))
+    (ensures
+      (implies result
+        (and
+          (at procedures entry live)
+          (forall i 0
+            (len procedures)
+            (and
+              (at procedures i verified)
+              (> (at procedures i end) 1)
+              (<= (at procedures i end) 257)
+              (implies
+                (at procedures i live)
+                (forall j 1
+                  (at procedures i end)
+                  (implies
+                    (== (at (at procedures i plan) j op) 22)
+                    (exists k 0
+                      (len procedures)
+                      (and
+                        (at procedures k live)
+                        (==
+                          (at procedures k node)
+                          (at (at procedures i plan) j a)))))))))))))
 
+  (fn prepare (entry release procedures)
     (let count (len procedures))
     (assert (<= count 64))
     (for i 0 count
       (invariant (<= i count))
-      (let procedure (ref (at procedures i)))
       (when
         (or
-          (not procedure.verified)
-          (!= (lookup procedures procedure.node) i)
-          (not (optimize procedures procedure release)))
+          (not (at procedures i verified))
+          (!= (lookup procedures (at procedures i node)) i)
+          (not (optimize-at procedures i release)))
         (return false))
-      (set! procedure.live (== i entry)))
+      (set! (at procedures i live) (== i entry)))
 
     (let (mut queue) (type (array u8 64)))
     (set! (at queue 0) entry)
@@ -59,14 +86,14 @@
     (for next 0 count
       (invariant (<= next count) (<= used count))
       (when (>= next used) (return true))
-      (let procedure (ref (at procedures (at queue next))))
-      (let limit (u64 procedure.end))
+      (let current (at queue next))
+      (let limit (u64 (at procedures current end)))
       (assert (<= limit 257))
       (for j 1 limit
-        (invariant (>= j 1) (<= j procedure.end))
-        (let step (ref (at procedure.plan j)))
-        (when (== step.op Opcode.Invoke)
-          (let callee (lookup procedures step.a))
+        (invariant (>= j 1) (<= j (at procedures current end)))
+        (let op (at (at procedures current plan) j op))
+        (when (== op Opcode.Invoke)
+          (let callee (lookup procedures (at (at procedures current plan) j a)))
           (when (>= callee count) (return false))
           (when (not (at procedures callee live))
             (set! (at procedures callee live) true)
@@ -75,49 +102,77 @@
 
     true)
 
-  (fn reset ((o (ref Buffer))) unit
+  (contract reset (params (o (mut-ref Buffer))) (returns unit)
     (uses (write o))
     (bounds (stack 24) (steps 9))
-    (spec
-      (ensures (== o.used 0) (== o.error false)))
+    (ensures (== o.used 0) (== o.error false)))
 
-    (set! o.used 0)
-    (set! o.error false)
-    (return unit))
+  (fn reset (o) (set! o.used 0) (set! o.error false) (return unit))
 
-  (fn link ((procedures (mut-slice Proc)) (entry u64) (release bool) (o (ref Buffer)))
-    bool
+  (spec-fn rx-image (params (b (ref Buffer))) (returns bool)
+    (and
+      (== (at b.data 0) 127)
+      (== (at b.data 1) 69)
+      (== (at b.data 2) 76)
+      (== (at b.data 3) 70)
+      (== (at b.data 18) 62)
+      (== (at b.data 68) 5)))
+
+  (spec-fn image-sizes (params (b (ref Buffer)) (size u64)) (returns bool)
+    (forall j 0 8
+      (and
+        (== (u64 (at b.data (+ 96 j))) (& (>> size (u64 (* j 8))) 255))
+        (== (at b.data (+ 96 j)) (at b.data (+ 104 j))))))
+
+  (spec-fn witness-word (params (b (ref Buffer)) (offset u64) (v u64)) (returns bool)
+    (forall j 0 4
+      (== (u64 (at b.data (+ offset (u64 j)))) (& (>> v (u64 (* j 8))) 255))))
+
+  (contract link
+    (params
+      (procedures (mut-slice Proc))
+      (entry u64)
+      (release bool)
+      (o (mut-ref Buffer))) (returns bool)
     (uses (write procedures o))
-    (bounds (stack 704) (steps 38086004828))
-    (spec
-      (requires (verified-program procedures) (< (len o.data) 2147483648))
-      (ensures
-        (buffer-bounded o)
-        (implies result (< (old entry) (len (old procedures))))
-        (implies result
-          (all
-            (static-rx-elf o entry procedures)
-            (< entry (len procedures))
-            (<= (len procedures) 64)
-            (>= o.used 141)
-            (elf-load-sizes o 96 104 o.used)))))
+    (bounds (stack 2016) (steps 38117108656))
+    (requires
+      (forall i 0 (len procedures) (at procedures i verified))
+      (< (len o.data) 2147483648))
+    (ensures
+      (<= o.used (len o.data))
+      (implies result (< (old entry) (len (old procedures))))
+      (implies result
+        (and
+          (not o.error)
+          (< entry (len procedures))
+          (<= (len procedures) 64)
+          (at procedures entry live)
+          (>= o.used 141)
+          (rx-image o)
+          (== (at o.data 4) 2)
+          (== (at o.data 5) 1)
+          (== (at o.data 16) 2)
+          (image-sizes o o.used)))))
 
+  (fn link (procedures entry release o)
     (let count (len procedures))
     (when (>= entry count)
       (reset o)
       (return false))
     (reset o)
-    (when (> (len procedures) 64) (return false))
+    (when (or (> (len procedures) 64) (not (prepare entry release procedures)))
+      (return false))
     (assert (<= count 64))
-    (when (not (prepare procedures entry release)) (return false))
     (header o)
     (for i 0 count
       (invariant (<= i count))
-      (let procedure (ref (at procedures i)))
+      (let procedure (mut-ref (at procedures i)))
       (when (and procedure.live (not (encode o procedure))) (return false)))
 
-    (patch o LoadFileSize o.used FieldSize.ElfSize)
-    (patch o LoadMemorySize o.used FieldSize.ElfSize)
+    (let size o.used)
+    (patch o LoadFileSize size FieldSize.ElfSize)
+    (patch o LoadMemorySize size FieldSize.ElfSize)
     (rel o EntryCall (at procedures entry base))
     (for slot 0 count
       (invariant (<= slot count))
@@ -126,17 +181,32 @@
 
     (not o.error))
 
-  (fn manifest ((procedures (slice Proc)) (entry u64) (o (ref Buffer)) (m (ref Buffer)))
-    bool
+  (contract manifest
+    (params (procedures (slice Proc)) (entry u64) (o (ref Buffer)) (m (mut-ref Buffer)))
+    (returns bool)
     (uses (read procedures o) (write m))
-    (bounds (stack 176) (steps 48928089))
-    (spec
-      (requires (static-rx-elf o entry procedures) (disjoint o m) (<= o.used 2097152))
-      (ensures
-        (buffer-bounded m)
-        (implies result
-          (and (exact-image-witness m procedures o) (>= m.used (+ 16 o.used))))))
+    (bounds (stack 176) (steps 48911577))
+    (requires
+      (and
+        (< entry (len procedures))
+        (<= (len procedures) 64)
+        (>= o.used 141)
+        (rx-image o))
+      (disjoint o m)
+      (<= o.used 2097152))
+    (ensures
+      (<= m.used (len m.data))
+      (implies result
+        (and
+          (not m.error)
+          (>= m.used (+ 16 o.used))
+          (witness-word m 0 0x31565442)
+          (witness-word m 4 o.used)
+          (witness-word m 8 (at procedures entry node))
+          (witness-word m 12 (len procedures))
+          (forall i 0 o.used (== (at m.data (+ i 16)) (at o.data i)))))))
 
+  (fn manifest (procedures entry o m)
     (set! m.used 0)
     (set! m.error false)
     (le m ManifestMagic FieldSize.ManifestWord)
@@ -165,10 +235,10 @@
           (le m procedure.base FieldSize.ManifestWord)
           (le m procedure.tail FieldSize.ManifestWord)
           (le m (- procedure.end 1) FieldSize.ManifestWord)
-          (let limit (u64 procedure.end))
+          (let limit (u64 (at procedures i end)))
           (assert (<= limit 257))
           (for j 1 limit
-            (invariant (<= j procedure.end))
+            (invariant (<= j limit))
             (le m (at procedure.plan j pc) FieldSize.ManifestWord)
             (le m (at procedure.plan j root) FieldSize.ManifestWord)
             (le m (at procedure.plan j loc) FieldSize.ManifestWord)))

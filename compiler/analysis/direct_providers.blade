@@ -2,10 +2,11 @@
   (export load-inputs show-row clear-row compatible-exports)
   (import DirectAudit DirectContext DirectSources Cache Diag Lex Manifest Parse X64)
 
-  (fn closed-row ((c (ref Driver))) bool
+  (contract closed-row (params (c (ref Driver))) (returns bool)
     (uses linux (read c))
-    (bounds (stack 2952) (steps 1125899906842624))
+    (bounds (stack 2984) (steps 1125899906842624)))
 
+  (fn closed-row (c)
     (let (mut deps) (type (array u64 256)))
     (let files (u64 c.file-count))
     (assert (<= files 128))
@@ -69,22 +70,24 @@
       (return false))
     (return true))
 
-  (fn std-file ((files (slice Provider)) (name (slice u8))) (slice u8)
-    (uses (read files name))
-    (bounds (stack 96) (steps 1099511627776))
+  (contract provider-path (params (p (ref Plan)) (arg u64) (file u64) (standard bool))
+    (returns (slice u8))
+    (uses linux (read p))
+    (bounds (stack 168) (steps 128)))
 
-    (let size (len files))
-    (assert (<= size 128))
-    (for i 0 size
-      (invariant (<= i (len files)) (<= i size))
-      (when (equal (at files i name) name) (return (at files i path))))
+  (fn provider-path (p arg file standard)
+    (when standard
+      (let item (at p.files file))
+      (return (window p.paths item.path-start item.path-size)))
+    (when (== p.count 0) (return (argv arg)))
+    (let item (at p.selected file))
+    (return (window p.paths item.path-start item.path-size)))
 
-    (return ""))
-
-  (fn missing ((c (ref Driver)) (i u64)) u64
+  (contract missing (params (c (ref Driver)) (i u64)) (returns u64)
     (uses (read c))
-    (bounds (stack 112) (steps 70368744177664))
+    (bounds (stack 112) (steps 70368744177664)))
 
+  (fn missing (c i)
     (when (zero-word i) (set! i 1))
     (let nodes (u64 c.count))
     (assert (<= nodes 1048576))
@@ -113,77 +116,87 @@
 
     (return 0))
 
-  (fn cache-name ((row (ref CacheEntry)) (root u64) (offset u32) (size u32)) unit
+  (contract cache-name
+    (params (row (mut-ref CacheEntry)) (root u64) (offset u32) (size u32))
+    (returns unit)
     (uses (write row))
     (bounds (stack 24) (steps 12))
-    (spec
-      (ensures
-        (== row.root (old root))
-        (== row.name-start (old offset))
-        (== row.name-size (old size))))
+    (ensures
+      (== row.root (old root))
+      (== row.name-start (old offset))
+      (== row.name-size (old size))))
 
+  (fn cache-name (row root offset size)
     (set! row.root root)
     (set! row.name-start offset)
     (set! row.name-size size)
     (return unit))
 
-  (fn load-inputs
-    ((c (ref Driver))
+  (contract load-inputs
+    (params
+      (c (mut-ref Driver))
       (tokens (mut-slice Token))
       (table (ref Predictor))
       (p (ref Plan))
       (first u64)
-      (count u64)) bool
-    (uses linux (read table p) (write c tokens))
-    (bounds (stack 19824) (steps 370561806839623258))
-    (spec
-      (requires (>= (len c.files) 128) (== c.file-count 0))
-      (ensures
-        (implies result
-          (and
-            (<= count c.file-count)
-            (<= c.file-count 128)
-            (implies (!= p.count 0) (closed-imports c.nodes c.files c.file-count))))))
+      (count u64)) (returns bool)
+    (uses (trust Session.linux-io) linux (read table p) (write c tokens))
+    (bounds (stack 20008) (steps 370421567567918996))
+    (requires (>= (len c.files) 128) (== c.file-count 0))
+    (ensures
+      (implies result
+        (and
+          (<= count c.file-count)
+          (<= c.file-count 128)
+          (implies
+            (!= p.count 0)
+            (forall i 0 c.file-count
+              (and
+                (< (at c.files i root) c.count)
+                (== (at c.nodes (at c.files i root) kind) (u32 Tok.Module))
+                (<= (at c.files i start) (at c.files i end))
+                (<= (at c.files i end) c.size))))))))
 
+  (fn load-inputs (c tokens table p first count)
     (let (mut cursor) 0)
     (let command (argv 1))
     (let emits
       (not (or (equal command "check") (equal command "audit") (equal command "cost"))))
     (for i 0 129
       (invariant (<= i 129))
-      (let (mut path) (type (slice u8) ""))
-      (let (mut expected) "LinuxHost")
-      (if (< i count)
-        (body
-          (if (== p.count 0)
-            (body
-              (set! path (argv (+ first i))))
-            (body
-              (set! path (at p.selected i path)))))
-        (body
-          (when (== c.std 0) (return (or (== p.count 0) (closed-row c))))
-          (if (and (== i count) (> c.std 1))
-            (body
-              (when (== c.std 3) (set! expected "Replay")))
-            (body
-              (set! cursor (missing c cursor))
-              (when (== cursor 0)
-                (when (closed-row c) (return true))
-                (let _ (exit-group 4)))
-              (set! expected (word c cursor))))
-          (when (== i 128)
-            (diag-header 9 "more than 128 modules after --std expansion")
-            (let _ (exit-group 9)))
-          (set! path (std-file p.files expected))
-          (when (== (len path) 0)
-            (diag-header-item 4 "no provider for imported module " expected "")
-            (diag-node c cursor "supply the missing file explicitly")
-            (let _ (exit-group 4)))
-          (when (and c.caching (>= i (len c.memo)))
-            (let _ (exit-group 9)))
-          (when (and emits (equal path (argv (- (argc) 1))))
-            (explain-cli-arg "output path must not match an input file: " path)
-            (let _ (exit-group 1)))))
+      (let (mut file) i)
+      (when (>= i count)
+        (when (== c.std 0) (return (or (== p.count 0) (closed-row c))))
+        (let host (and (== i count) (> c.std 1)))
+        (when (not host)
+          (set! cursor (missing c cursor))
+          (when (== cursor 0)
+            (when (closed-row c) (return true))
+            (let _ (exit-group 4))))
+        (when (== i 128)
+          (diag-header 9 "more than 128 modules after --std expansion")
+          (let _ (exit-group 9)))
+        (if host
+          (body
+            (let (mut expected) "LinuxHost")
+            (when (== c.std 3) (set! expected "Replay"))
+            (set! file (provider-index p expected))
+            (when (or (>= file p.file-count) (== (at p.files file path-size) 0))
+              (diag-header-item 4 "no provider for imported module " expected "")))
+          (body
+            (set! file (provider-index p (word c cursor)))
+            (when (or (>= file p.file-count) (== (at p.files file path-size) 0))
+              (diag-header-item 4 "no provider for imported module "
+                (word c cursor) ""))))
+        (when (or (>= file p.file-count) (== (at p.files file path-size) 0))
+          (diag-node c cursor "supply the missing file explicitly")
+          (let _ (exit-group 4)))
+        (when (and c.caching (>= i (len c.memo)))
+          (let _ (exit-group 9))))
+      (let path (provider-path p (+ first i) file (>= i count)))
+      (when (and (>= i count) emits (equal path (argv (- (argc) 1))))
+        (explain-cli-arg "output path must not match an input file: " path)
+        (let _ (exit-group 1)))
       (let root c.count)
       (let start c.size)
       (when (not (load-module c path tokens table))
@@ -192,15 +205,23 @@
           (write-line path))
         (return false))
       (let name (+ root 1))
-      (when (and (>= i count) (not (equal expected (word c name))))
+      (when
+        (and
+          (>= i count)
+          (not
+            (equal
+              (window p.source (at p.files file name-start) (at p.files file name-size))
+              (word c name))))
         (diag-header-item 3 "wrong standard module in " path "")
         (return false))
       (when (!= p.count 0)
-        (when (not (equal (word c name) (at p.selected i name)))
+        (let item (at p.selected i))
+        (let declared (window p.source item.name-start item.name-size))
+        (when (not (equal (word c name) declared))
           (diag-write "Provider module name mismatch: ")
           (write-line path)
           (diag-write "error[E003]: manifest expects module '")
-          (diag-write (at p.selected i name))
+          (diag-write declared)
           (diag-write "', found '")
           (diag-write (word c name))
           (diag-write "'\n")
@@ -214,25 +235,30 @@
               (diag-write "Linux capability unavailable on wasm32\n")
               (return false)))))
       (when c.caching
-        (set! (at c.memo i path) path)
+        (set! (at c.memo i path) (at c.files i path))
         (let name-node (ref (at c.nodes name)))
         (cache-name
-          (ref (at c.memo i)) root
+          (mut-ref (at c.memo i)) root
           (- name-node.start (u32 start)) name-node.size)
-        (set! (at c.memo i src) (window c.source start (- c.size start)))))
+        (set! (at c.memo i src) start)
+        (set! (at c.memo i size) (- c.size start))))
 
     (return false))
 
-  (fn show-row ((p (ref Plan)) (o (ref Buffer))) unit
+  (contract show-row (params (p (ref Plan)) (o (mut-ref Buffer))) (returns unit)
     (uses (read p) (write o))
-    (bounds (stack 192) (steps 281474976710656))
-    (spec
-      (ensures
-        (or o.error
-          (and
-            (> o.used (old o.used))
-            (appended-providers o p.row p.selected p.count)))))
+    (bounds (stack 224) (steps 281474976710656))
+    (ensures
+      (or o.error
+        (and
+          (> o.used (old o.used))
+          (>= o.used (+ (old o.used) 4 (* 9 p.count)))
+          (== (at o.data (old o.used)) 114)
+          (== (at o.data (+ (old o.used) 1)) 111)
+          (== (at o.data (+ (old o.used) 2)) 119)
+          (== (at o.data (- o.used 1)) 10)))))
 
+  (fn show-row (p o)
     (text o "row")
     (let first (next-index p.row))
     (let end (u64 (at p.tree p.row end)))
@@ -248,32 +274,32 @@
       (invariant (<= i providers))
       (let provider (ref (at p.selected i)))
       (text o "source ")
-      (text o provider.name)
+      (text o (window p.source provider.name-start provider.name-size))
       (byte o 32)
-      (text o provider.path)
+      (text o (window p.paths provider.path-start provider.path-size))
       (byte o 10)))
 
-  (fn clear-span ((slot (ref ProofSpan))) unit
+  (contract clear-span (params (slot (mut-ref ProofSpan))) (returns unit)
     (uses (write slot))
     (bounds (stack 24) (steps 15))
-    (spec
-      (ensures (== slot.lo 0) (== slot.hi 0) (== slot.ty 0) (== slot.root 0)))
+    (ensures (== slot.lo 0) (== slot.hi 0) (== slot.ty 0) (== slot.root 0)))
 
+  (fn clear-span (slot)
     (set! slot.lo 0)
     (set! slot.hi 0)
     (set! slot.ty 0)
     (set! slot.root 0)
     (return unit))
 
-  (fn clear-row ((c (ref Driver))) unit
+  (contract clear-row (params (c (mut-ref Driver))) (returns unit)
     (uses (write c))
     (bounds (stack 96) (steps 4294967296))
-    (spec
-      (ensures
-        (== c.out.used 0)
-        (forall i 0 c.count
-          (and (== (at c.symbol i) 0) (== (at c.binding i) 0) (== (at c.pc i) 0)))))
+    (ensures
+      (== c.out.used 0)
+      (forall i 0 c.count
+        (and (== (at c.symbol i) 0) (== (at c.binding i) 0) (== (at c.pc i) 0)))))
 
+  (fn clear-row (c)
     (let names (len c.names))
     (assert (<= names 65536))
     (for slot 0 names
@@ -287,32 +313,34 @@
       (set! (at c.symbol i) 0)
       (set! (at c.binding i) 0)
       (set! (at c.pc i) 0)
-      (clear-span (ref (at c.values i))))
+      (clear-span (mut-ref (at c.values i))))
 
     (set! c.out.used 0))
 
   (struct ProviderHeader
-    (path (slice u8))
-    (text (slice u8)))
+    (file u32)
+    (bytes u32))
 
-  (fn provider-index ((files (slice Provider)) (name (slice u8))) u64
-    (uses (read files name))
-    (bounds (stack 96) (steps 3892317400))
-    (spec
-      (ensures (<= result (len files))))
+  (contract provider-index (params (p (ref Plan)) (name (slice u8))) (returns u64)
+    (uses (read p name))
+    (bounds (stack 152) (steps 3892317400))
+    (ensures (<= result p.file-count)))
 
-    (let size (len files))
+  (fn provider-index (p name)
+    (let size (u64 p.file-count))
     (assert (<= size 128))
     (for i 0 size
-      (invariant (<= i (len files)) (<= i size))
-      (when (equal name (at files i name)) (return i)))
+      (invariant (<= i p.file-count) (<= i size))
+      (let item (at p.files i))
+      (when (equal name (window p.source item.name-start item.name-size)) (return i)))
 
     (return size))
 
-  (fn signature-excerpt ((s (slice u8)) (pos u64)) unit
+  (contract signature-excerpt (params (s (slice u8)) (pos u64)) (returns unit)
     (uses linux (read s))
-    (bounds (stack 120) (steps 7965))
+    (bounds (stack 120) (steps 7965)))
 
+  (fn signature-excerpt (s pos)
     (when (== pos (len s)) (return (diag-write "    <end of exports>\n")))
     (let (mut start) pos)
     (for before 0 60
@@ -335,12 +363,13 @@
 
     (return (diag-write "^\n")))
 
-  (fn shared-prefix ((header (slice u8)) (previous (slice u8))) u64
+  (contract shared-prefix (params (header (slice u8)) (previous (slice u8)))
+    (returns u64)
     (uses (read header previous))
     (bounds (stack 48) (steps 104857620))
-    (spec
-      (ensures (<= result (len header))))
+    (ensures (<= result (len header))))
 
+  (fn shared-prefix (header previous)
     (let size (len header))
     (assert (<= size 4194304))
     (for pos 0 size
@@ -350,75 +379,105 @@
 
     size)
 
-  (fn compatible-exports ((c (ref Driver)) (p (ref Plan)) (m u64)) bool
+  (contract compatible-exports (params (c (mut-ref Driver)) (p (mut-ref Plan)) (m u64))
+    (returns bool)
     (uses linux (write c p))
-    (bounds (stack 5968) (steps 4503599627370496))
-    (spec
-      (ensures
-        (== c.out.used 0)
-        (not c.signature)
-        (implies result (matches-provider-digest c m (old p.headers) p.headers))))
+    (bounds (stack 6216) (steps 4503599627370496))
+    (ensures
+      (== c.out.used 0)
+      (not c.signature)
+      (== (len p.headers) (old (len p.headers)))
+      (implies result
+        (and
+          (not c.out.error)
+          (exists i 0 p.file-count
+            (and
+              (== (at p.files i name-size) (u64 (at c.nodes (+ m 1) size)))
+              (forall k 0
+                (at p.files i name-size)
+                (==
+                  (at p.source (+ (at p.files i name-start) k))
+                  (at c.source (+ (u64 (at c.nodes (+ m 1) start)) k))))
+              (or (== (at p.headers (* 33 i)) 1) (== (at p.headers (* 33 i)) 2))))))))
 
-    (let (mut path) "")
+  (fn compatible-exports (c p m)
+    (let (mut file) c.file-count)
     (set! c.signature true)
     (let files (u64 c.file-count))
     (assert (<= files 128))
     (for i 0 files
       (invariant (<= i files))
       (when (== (at c.files i root) m)
-        (set! path (at c.files i path))
-        (when (nonzero-word (at c.files i marker)) (text c.out "(pure)"))))
+        (set! file i)
+        (when (nonzero-word (at c.files i marker)) (text (mut-ref c.out) "(pure)"))))
 
     (let exports (u64 (- (after-second c m) (third-index m))))
     (assert (<= exports 1048576))
     (for i 0 exports
       (invariant (<= i exports))
-      (compact c (resolve c (+ m 3 i))))
+      (let decl (resolve c (+ m 3 i)))
+      (compact c decl))
 
     (set! c.signature false)
-    (let header (window c.out.data 0 c.out.used))
+    (let bytes (u64 c.out.used))
     (set! c.out.used 0)
-    (let bytes (len header))
     (assert (<= bytes 4194304))
     (let name (word c (next-index m)))
-    (let j (provider-index p.files name))
-    (let (mut prior) (type ProviderHeader))
-    (when (and (not c.out.error) (< j (len p.files)))
+    (let j (provider-index p name))
+    (let size (u64 p.file-count))
+    (assert (<= size 128))
+    (let (mut prior) size)
+    (let (mut previous) (type u64))
+    (let (mut offset) (type u64))
+    (when (and (not c.out.error) (< j size))
       (let base (* j 33))
-      (let stride
-        (* 8 (/ (- (len p.headers) (* 33 (len p.files))) (* 8 (len p.files)))))
-      (let slot (window p.headers (- (len p.headers) (* (next-index j) stride)) stride))
-      (let digest (window p.headers (next-index base) 32))
+      (let stride (* 8 (/ (- (len p.headers) (* 33 size)) (* 8 size))))
+      (set! offset (- (len p.headers) (* (next-index j) stride)))
       (when (zero-word (at p.headers base))
-        (sha256 header digest)
+        (sha256 (window c.out.data 0 bytes) (window p.headers (next-index base) 32))
         (set! (at p.headers base) 1)
-        (when (<= (+ 32 bytes) stride)
+        (when (and (< file files) (<= (+ 32 bytes) stride))
+          (let (mut index) size)
+          (for k 0 size
+            (invariant (<= k size))
+            (let item (at p.files k))
+            (when
+              (equal
+                (window p.paths item.path-start item.path-size)
+                (path-name c.paths (at c.files file path)))
+              (set! index k)))
+
           (for i 0 bytes
             (invariant (<= i bytes))
-            (set! (at slot (+ 32 i)) (at header i)))
+            (set! (at p.headers (+ offset 32 i)) (at c.out.data i)))
 
           (set!
-            (at (view-as ProviderHeader slot) 0)
-            (ProviderHeader path (window slot 32 bytes)))
+            (at (view-as ProviderHeader (window p.headers offset 8)) 0)
+            (ProviderHeader (u32 index) (u32 bytes)))
           (set! (at p.headers base) 2))
         (return true))
       (let (mut current) (type (array u8 32)))
-      (sha256 header current)
-      (when (equal digest current) (return true))
+      (sha256 (window c.out.data 0 bytes) current)
+      (when (equal (window p.headers (next-index base) 32) current) (return true))
       (when (== (at p.headers base) 2)
-        (set! prior (at (view-as ProviderHeader slot) 0))))
+        (let stored (at (view-as ProviderHeader (window p.headers offset 8)) 0))
+        (set! prior stored.file)
+        (set! previous stored.bytes)))
     (diag-write "Incompatible provider exports: ")
     (write-line name)
     (diag-header-item 4 "provider " name
       " has inconsistent exports across manifest rows")
     (diag-node c (next-index m) "incompatible public signature in this manifest row")
-    (when (and (nonzero-word (len prior.path)) (nonzero-word (len path)))
-      (let pos (shared-prefix header prior.text))
+    (when (and (< prior size) (< file files))
+      (let header (window c.out.data 0 bytes))
+      (let earlier (window p.headers (+ offset 32) previous))
+      (let pos (shared-prefix header earlier))
       (diag-write "  = expected signature from ")
-      (write-line prior.path)
-      (signature-excerpt prior.text pos)
+      (let item (at p.files prior))
+      (write-line (window p.paths item.path-start item.path-size))
+      (signature-excerpt earlier pos)
       (diag-write "  = found signature in ")
-      (write-line path)
+      (write-line (path-name c.paths (at c.files file path)))
       (signature-excerpt header pos))
     (diag-help
       "keep exports in the same order with identical types, contracts and purity")

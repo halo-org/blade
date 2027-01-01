@@ -12,18 +12,18 @@
 
   (axiom wait-read (nr 232) (args epoll events count timeout))
 
-  (fn now () u64
-    (uses linux)
-    (bounds (stack 256) (steps 1024))
+  (contract now (params) (returns u64) (uses linux) (bounds (stack 256) (steps 1024)))
 
+  (fn now ()
     (let (mut t) (type (array u64 2)))
     (assert (== (clock_gettime 1 t) 0))
     (return (+ (* (at t 0) 1000000000) (at t 1))))
 
-  (fn report ((name (slice u8)) (ns u64)) unit
+  (contract report (params (name (slice u8)) (ns u64)) (returns unit)
     (uses linux (read name))
-    (bounds (stack 512) (steps 65536))
+    (bounds (stack 512) (steps 65536)))
 
+  (fn report (name ns)
     (assert (> ns 0))
     (let (mut digits) (type (array u8 21)))
     (set! (at digits 20) 10)
@@ -39,10 +39,24 @@
     (assert (== (write 1 (window digits pos (- 21 pos))) (- 21 pos)))
     (return unit))
 
-  (fn partial ((input u32) (output u32)) unit
-    (uses linux (syscall shrink-pipe))
-    (bounds (stack 131072) (steps 2199023255552))
+  (contract set-job
+    (params (job (mut-ref UringJob)) (op UringOp) (fd u32) (buf (mut-slice u8)))
+    (returns unit)
+    (uses (write job buf))
+    (bounds (stack 24) (heap 0) (steps 15)))
 
+  (fn set-job (job op fd buf)
+    (set! job.op op)
+    (set! job.fd fd)
+    (set! job.buf buf)
+    (set! job.result 0)
+    (return unit))
+
+  (contract partial (params (input u32) (output u32)) (returns unit)
+    (uses linux (trust IoUring.scoped-address IoUring.ring-map) (syscall shrink-pipe))
+    (bounds (stack 131072) (steps 2199023255552)))
+
+  (fn partial (input output)
     (let (mut data) (type (array u8 8192)))
     (let (mut copy) (type (array u8 8192)))
     (for i 0 8192
@@ -51,21 +65,22 @@
 
     (assert (== (syscall3 72 output 1031 4096) 4096))
     (let (mut jobs) (type (array UringJob 2)))
-    (set! (at jobs 0) (uring-job UringOp.Write output (window data 0 8192)))
-    (set! (at jobs 1) (uring-job UringOp.Read input (window copy 0 8192)))
+    (set-job (mut-ref (at jobs 0)) UringOp.Write output (window data 0 8192))
+    (set-job (mut-ref (at jobs 1)) UringOp.Read input (window copy 0 8192))
     (assert (== (uring-run (window jobs 0 2) 1) 0))
     (assert (== (at jobs 0 result) 4096))
     (assert (== (at jobs 1 result) 4096))
     (for i 0 4096
-      (assert (== (at data i) (at copy i)))
-      (assert (== (at copy (+ i 4096)) 123)))
+      (assert (== (at (at jobs 0 buf) i) (at (at jobs 1 buf) i)))
+      (assert (== (at (at jobs 1 buf) (+ i 4096)) 123)))
 
     (return unit))
 
-  (fn scatter () unit
-    (uses linux (syscall pipes))
-    (bounds (stack 81920) (steps 1099511627776))
+  (contract scatter (params) (returns unit)
+    (uses linux (trust IoUring.scoped-address IoUring.ring-map) (syscall pipes))
+    (bounds (stack 81920) (steps 1099511627776)))
 
+  (fn scatter ()
     (let (mut jobs) (type (array UringJob 16)))
     (let (mut src) (type (array u8 8)))
     (let (mut dst) (type (array u8 16)))
@@ -73,45 +88,48 @@
     (for i 0 8
       (assert (== (syscall2 293 (ptr (view-as u8 fds)) 0x80800) 0))
       (set! (at src i) (+ 17 i))
-      (set! (at jobs i) (uring-job UringOp.Write (at fds 1) (window src i 1)))
-      (set!
-        (at jobs (- 15 i))
-        (uring-job UringOp.Read (at fds 0) (window dst (* i 2) 2))))
+      (set-job (mut-ref (at jobs i)) UringOp.Write (at fds 1) (window src i 1))
+      (set-job
+        (mut-ref (at jobs (- 15 i))) UringOp.Read
+        (at fds 0)
+        (window dst (* i 2) 2)))
 
     (assert (== (uring-run (window jobs 0 16) 8) 0))
     (for i 0 16
-      (let job (at jobs i))
-      (assert (== job.result 1))
-      (assert (== (close job.fd) 0)))
+      (assert (== (at jobs i result) 1))
+      (assert (== (close (at jobs i fd)) 0)))
 
     (for i 0 8
-      (assert (== (at dst (* i 2)) (+ 17 i)))
-      (assert (== (at dst (+ (* i 2) 1)) 0)))
+      (assert (== (at (at jobs (- 15 i) buf) 0) (+ 17 i)))
+      (assert (== (at (at jobs (- 15 i) buf) 1) 0)))
 
     (return unit))
 
-  (fn cancel ((input u32)) unit
-    (uses linux)
-    (bounds (stack 81920) (steps 2199023255552))
+  (contract cancel (params (input u32)) (returns unit)
+    (uses linux (trust IoUring.scoped-address IoUring.ring-map))
+    (bounds (stack 81920) (steps 2199023255552)))
 
+  (fn cancel (input)
     (let (mut jobs) (type (array UringJob 4)))
     (let (mut data) (type (array u8 1)))
     (set! (at data 0) 67)
-    (set! (at jobs 0) (uring-job UringOp.PollIn input (window data 0 0)))
-    (set! (at jobs 1) (UringJob UringOp.Cancel 0 (window data 0 0) 1))
-    (set! (at jobs 2) (uring-job UringOp.Read 0xffffffff (window data 0 1)))
+    (set-job (mut-ref (at jobs 0)) UringOp.PollIn input (window data 0 0))
+    (set-job (mut-ref (at jobs 1)) UringOp.Cancel 0 (window data 0 0))
+    (set! (at jobs 1 result) 1)
+    (set-job (mut-ref (at jobs 2)) UringOp.Read 0xffffffff (window data 0 1))
     (assert (== (uring-run (window jobs 0 4) 4) 0))
     (assert (== (u32 (at jobs 0 result)) 0xffffff83))
     (assert (== (at jobs 1 result) 0))
     (assert (== (u32 (at jobs 2 result)) 0xfffffff7))
     (assert (== (at jobs 3 result) 0))
-    (assert (== (at data 0) 67))
+    (assert (== (at (at jobs 2 buf) 0) 67))
     (return unit))
 
-  (fn controls () unit
-    (uses linux)
-    (bounds (stack 98304) (steps 2199023255552))
+  (contract controls (params) (returns unit)
+    (uses linux (trust IoUring.scoped-address IoUring.ring-map))
+    (bounds (stack 98304) (steps 2199023255552)))
 
+  (fn controls ()
     (let (mut jobs) (type (array UringJob 3)))
     (let (mut buf) (type (array u8 8193)))
     (let (mut sample) (uring-job UringOp.Read 0xabcdef01 (window buf 1 8191)))
@@ -121,17 +139,17 @@
     (assert (== (len sample.buf) 8191))
     (set! (at sample.buf 0) 77)
     (assert (== (at buf 1) 77))
-    (let all (window jobs 0 3))
-    (assert (== (uring-run all 0) 22))
-    (assert (== (uring-run all 9) 22))
+    (assert (== (uring-run (window jobs 0 3) 0) 22))
+    (assert (== (uring-run (window jobs 0 3) 9) 22))
     (assert (== (uring-run (window jobs 0 0) 1) 22))
-    (set! (at jobs 2) (UringJob UringOp.Read 0 (window buf 0 8193) 20))
-    (assert (== (uring-run all 2) 22))
+    (set-job (mut-ref (at jobs 2)) UringOp.Read 0 (window buf 0 8193))
+    (set! (at jobs 2 result) 20)
+    (assert (== (uring-run (window jobs 0 3) 2) 22))
     (assert (== (at jobs 2 result) 20))
-    (set! (at jobs 2) (uring-job UringOp.Cancel 0 (window buf 0 0)))
-    (assert (== (uring-run all 2) 22))
-    (set! (at jobs 1) (uring-job UringOp.PollIn 0 (window buf 0 0)))
-    (assert (== (uring-run all 2) 22))
+    (set-job (mut-ref (at jobs 2)) UringOp.Cancel 0 (window buf 0 0))
+    (assert (== (uring-run (window jobs 0 3) 2) 22))
+    (set-job (mut-ref (at jobs 1)) UringOp.PollIn 0 (window buf 0 0))
+    (assert (== (uring-run (window jobs 0 3) 2) 22))
     (set! (at jobs 0 result) 77)
     (set! (at jobs 1 result) 88)
     (set! (at jobs 2 result) 99)
@@ -141,18 +159,19 @@
     (assert (== (at jobs 2 result) 99))
     (return unit))
 
-  (fn bench-ring ((input u32) (output u32)) u64
-    (uses linux)
-    (bounds (stack 131072) (steps 2199023255552))
+  (contract bench-ring (params (input u32) (output u32)) (returns u64)
+    (uses linux (trust IoUring.scoped-address IoUring.ring-map))
+    (bounds (stack 131072) (steps 2199023255552)))
 
+  (fn bench-ring (input output)
     (let (mut jobs) (type (array UringJob 1024)))
     (let (mut sent) (type (array u8 512)))
     (let (mut got) (type (array u8 512)))
     (for i 0 512
       (set! (at sent i) (+ 1 (/ i 8)))
       (let k (+ (* (/ i 8) 16) (% i 8)))
-      (set! (at jobs k) (uring-job UringOp.Write output (window sent i 1)))
-      (set! (at jobs (+ k 8)) (uring-job UringOp.Read input (window got i 1))))
+      (set-job (mut-ref (at jobs k)) UringOp.Write output (window sent i 1))
+      (set-job (mut-ref (at jobs (+ k 8))) UringOp.Read input (window got i 1)))
 
     (let start (now))
     (let status (uring-run (window jobs 0 1024) 8))
@@ -162,14 +181,16 @@
       (assert (== (at jobs k result) 1)))
 
     (for j 0 512
-      (assert (== (at sent j) (at got j))))
+      (let k (+ (* (/ j 8) 16) (% j 8)))
+      (assert (== (at (at jobs k buf) 0) (at (at jobs (+ k 8) buf) 0))))
 
     (return ns))
 
-  (fn bench-sync ((input u32) (output u32) (epoll bool)) u64
+  (contract bench-sync (params (input u32) (output u32) (epoll bool)) (returns u64)
     (uses linux (syscall create) (syscall add-watch) (syscall wait-read))
-    (bounds (stack 4096) (steps 16777216))
+    (bounds (stack 4096) (steps 16777216)))
 
+  (fn bench-sync (input output epoll)
     (let (mut sent) (type (array u8 512)))
     (let (mut got) (type (array u8 512)))
     (let (mut event) (type (array u32 3)))
@@ -201,10 +222,11 @@
 
     (return ns))
 
-  (fn run () unit
-    (uses linux (syscall pipes))
-    (bounds (stack 196608) (steps 35184372088832))
+  (contract run (params) (returns unit)
+    (uses linux (trust IoUring.scoped-address IoUring.ring-map) (syscall pipes))
+    (bounds (stack 196608) (steps 35184372088832)))
 
+  (fn run ()
     (controls)
     (let (mut jobs) (type (array UringJob 34)))
     (for i 0 34
@@ -232,11 +254,9 @@
     (assert (== (close output) 0))
     (return unit))
 
-  (fn main () u64
-    (uses linux)
+  (contract main (params) (returns u64)
+    (uses linux (trust IoUring.scoped-address IoUring.ring-map))
     (bounds (stack 262144) (steps 70368744177664))
-    (spec
-      (ensures (== result 0)))
+    (ensures (== result 0)))
 
-    (run)
-    (return 0)))
+  (fn main () (run) (return 0)))

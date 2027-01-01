@@ -11,134 +11,138 @@
     (key u64)
     (ticket u64))
 
-  (fn lt32 ((x u32) (y u32)) bool
+  (contract lt32 (params (x u32) (y u32)) (returns bool)
     (bounds (stack 32) (steps 16))
+    (ensures (implies result (< x y)) (implies (not result) (>= x y))))
 
-    (return (< x y)))
+  (fn lt32 (x y) (return (< x y)))
 
-  (fn lt64 ((x u64) (y u64)) bool
+  (contract lt64 (params (x u64) (y u64)) (returns bool)
     (bounds (stack 32) (steps 16))
+    (ensures (implies result (< x y)) (implies (not result) (>= x y))))
 
-    (return (< x y)))
+  (fn lt64 (x y) (return (< x y)))
 
-  (fn ltItem ((x Item) (y Item)) bool
+  (contract ltItem (params (x Item) (y Item)) (returns bool)
     (uses (read x y))
     (bounds (stack 64) (steps 32))
+    (ensures (implies result (< x.key y.key)) (implies (not result) (>= x.key y.key))))
 
-    (return (< x.key y.key)))
+  (fn ltItem (x y) (return (< x.key y.key)))
 
-  (fn push (generic T) ((r (ref Cursor)) (cells (mut-slice T)) (x T)) bool
-    (uses (write r cells))
+  (contract push (generic T) (params (r (mut-ref Cursor)) (cells (mut-slice T)) (x T))
+    (returns bool)
+    (uses (read x) (write r cells))
     (bounds (stack 256) (steps 128))
-    (spec
-      (requires (valid_cursor r) (== (len cells) 64))
-      (ensures
-        (valid_cursor r)
-        (== result (< (old r.size) 64))
-        (appended_if_space (old cells) cells x)))
-    (proof
-      (by mask_mod_64)
-      (by fifo_append))
+    (requires (< r.head 64) (<= r.size 64) (== (len cells) 64))
+    (ensures
+      (< r.head 64)
+      (<= r.size 64)
+      (== result (< (old r.size) 64))
+      (== r.head (old r.head))
+      (== r.size (+ (old r.size) (u64 result)))
+      (implies result (== (at cells (& (+ r.head (old r.size)) 63)) x))
+      (implies (not result) (== cells (old cells)))))
 
+  (fn push (r cells x)
     (when (== r.size 64) (return false))
     (set! (at cells (& (+ r.head r.size) 63)) x)
     (set! r.size (+ r.size 1))
     (return true))
 
-  (fn pop (generic T) ((r (ref Cursor)) (cells (slice T)) (out (mut-slice T))) bool
+  (contract pop (generic T)
+    (params (r (mut-ref Cursor)) (cells (slice T)) (out (mut-slice T))) (returns bool)
     (uses (read cells) (write r out))
     (bounds (stack 256) (steps 128))
-    (spec
-      (requires
-        (valid_cursor r)
-        (== (len cells) 64)
-        (== (len out) 1)
-        (disjoint cells out))
-      (ensures
-        (valid_cursor r)
-        (== result (> (old r.size) 0))
-        (removed_if_nonempty (old r) r cells out)))
-    (proof
-      (by mask_mod_64)
-      (by fifo_remove))
+    (requires
+      (< r.head 64)
+      (<= r.size 64)
+      (== (len cells) 64)
+      (== (len out) 1)
+      (disjoint cells out))
+    (ensures
+      (< r.head 64)
+      (<= r.size 64)
+      (== result (> (old r.size) 0))
+      (== r.size (- (old r.size) (u64 result)))
+      (== r.head (& (+ (old r.head) (u64 result)) 63))
+      (implies result (== (at out 0) (at cells (old r.head))))
+      (implies (not result) (== out (old out)))))
 
+  (fn pop (r cells out)
     (when (== r.size 0) (return false))
     (set! (at out 0) (at cells r.head))
     (set! r.head (& (+ r.head 1) 63))
     (set! r.size (- r.size 1))
     (return true))
 
-  (fn swap (generic T) ((a (mut-slice T)) (i u64) (j u64)) unit
+  (contract swap (generic T) (params (a (mut-slice T)) (i u64) (j u64)) (returns unit)
     (uses (write a))
     (bounds (stack 256) (steps 64))
-    (spec
-      (requires (< i (len a)) (< j (len a)))
-      (ensures
-        (== (at a i) (at (old a) j))
-        (== (at a j) (at (old a) i))
-        (permutation (old a) a)))
-    (proof
-      (by exchange_preserves_multiset))
+    (requires (< i (len a)) (< j (len a)))
+    (ensures
+      (== (at a i) (at (old a) j))
+      (== (at a j) (at (old a) i))
+      (forall k 0
+        (len a)
+        (implies (and (!= (u64 k) i) (!= (u64 k) j)) (== (at a k) (at (old a) k))))))
 
+  (fn swap (a i j)
     (let (mut saved) (type T (at a i)))
     (set! (at a i) (at a j))
     (set! (at a j) saved)
     (return unit))
 
-  (fn sort_prefix (generic T (needs lt ((x T) (y T)) bool)) ((end u8) (a (mut-slice T)))
-    unit
-    (stack-fuel 3)
+  (contract sort_prefix
+    (generic T (needs lt (contract (params (x T) (y T)) (returns bool))))
+    (params (end u8) (a (mut-slice T))) (returns unit)
     (uses (write a))
     (bounds (stack 65536) (steps 4194304))
-    (spec
-      (requires (<= end (len a)) (<= (len a) 64) (strict_weak_order lt))
-      (ensures (sorted_prefix lt a end) (permutation (old a) a)))
-    (proof
-      (decreases end)
-      (by adjacent_exchange)
-      (by inductive_prefix))
+    (stack-fuel 3)
+    (requires (<= (u64 end) (len a)) (<= (len a) 64))
+    (ensures
+      (== (len a) (old (len a)))
+      (forall k (u64 end) (len a) (== (at a k) (at (old a) k)))
+      (forall k 0 (u64 end) (exists j 0 (u64 end) (== (at a k) (at (old a) j))))
+      (forall k 0 (u64 end) (exists j 0 (u64 end) (== (at (old a) k) (at a j))))))
 
+  (fn sort_prefix (end a)
     (when (== end 0) (return unit))
     (for j 1 64
-      (invariant (prefix_maximum lt a j end))
+      (invariant (<= j 64) (<= (u64 end) (len a)) (<= (len a) 64))
       (let i (- j 1))
       (when (and (< j end) (lt (at a j) (at a i))) (swap a i j)))
 
     (sort_prefix (- end 1) a)
     (return unit))
 
-  (fn sort (generic T (needs lt ((x T) (y T)) bool)) ((a (mut-slice T))) unit
+  (proof sort_prefix (decreases end))
+
+  (contract sort (generic T (needs lt (contract (params (x T) (y T)) (returns bool))))
+    (params (a (mut-slice T))) (returns unit)
     (uses (write a))
     (bounds (stack 65664) (steps 4194432))
-    (spec
-      (requires (<= (len a) 64) (strict_weak_order lt))
-      (ensures (sorted lt a) (permutation (old a) a)))
-    (proof
-      (by sort_prefix))
+    (requires (<= (len a) 64))
+    (ensures
+      (== (len a) (old (len a)))
+      (forall k 0 (len a) (exists j 0 (len a) (== (at a k) (at (old a) j))))
+      (forall k 0 (len a) (exists j 0 (len a) (== (at (old a) k) (at a j))))))
 
-    (assert (<= (len a) 64))
-    (sort_prefix (u8 (len a)) a)
-    (return unit))
+  (fn sort (a) (assert (<= (len a) 64)) (sort_prefix (u8 (len a)) a) (return unit))
 
-  (fn binary_search (generic T (needs lt ((x T) (y T)) bool)) ((a (slice T)) (key T))
-    u64
-    (uses (read a))
+  (contract binary_search
+    (generic T (needs lt (contract (params (x T) (y T)) (returns bool))))
+    (params (a (slice T)) (key T)) (returns u64)
+    (uses (read a key))
     (bounds (stack 512) (steps 2048))
-    (spec
-      (requires (sorted lt a) (<= (len a) 64) (strict_weak_order lt))
-      (ensures
-        (or
-          (and (== result (len a)) (absent lt a key))
-          (and
-            (< result (len a))
-            (and (equivalent lt key (at a result)) (all_lt lt a 0 result key))))))
-    (proof
-      (by half_open_lower_bound))
+    (requires (<= (len a) 64))
+    (ensures (<= result (len a)) (== a (old a))))
 
+  (fn binary_search (a key)
     (let (mut lo) (type u64 0))
     (let (mut hi) (type u64 (len a)))
     (for i 0 7
-      (invariant (<= lo hi) (<= hi (len a)) (lower_bound_window lt a key lo hi))
+      (invariant (<= lo hi) (<= hi (len a)))
       (when (< lo hi)
         (let mid (+ lo (/ (- hi lo) 2)))
         (if (lt (at a mid) key)

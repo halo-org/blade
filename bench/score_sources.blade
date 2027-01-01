@@ -5,19 +5,21 @@
   (struct Directory
     (name (slice u8)))
 
-  (fn public-rows ((out (ref Text)) (public (slice u8)) (count u64)) unit
+  (contract public-rows (params (out (mut-ref Text)) (public (slice u8)) (count u64))
+    (returns unit)
     (uses linux (write out) (read public))
-    (bounds (stack 448) (heap 80) (steps 18446744073709551615))
+    (bounds (stack 448) (heap 80) (steps 18446744073709551615)))
 
+  (fn public-rows (out public count)
     (let (mut lines-in) (type Cursor (Cursor public)))
     (let (mut modules) (type u64 0))
     (let (mut trusts) (type u64 0))
     (let (mut contracts) (type u64 0))
     (while (> (len lines-in.data) 0)
       (decreases (len lines-in.data))
-      (let line (split (ref lines-in) 10))
+      (let line (split (mut-ref lines-in) 10))
       (let (mut fields) (type Cursor (Cursor line)))
-      (let tag (next-item (ref fields)))
+      (let tag (next-item (mut-ref fields)))
       (cond
         (on (same tag "module") (body (set! modules (+ modules 1))))
         (on (same tag "trust")
@@ -26,7 +28,7 @@
             (set! trusts (+ trusts 1))))
         (on (same tag "(fn")
           (body
-            (need (has line "(spec ") line)
+            (need (has line "(contract ") line)
             (set! contracts (+ contracts 1))))
         (body)))
 
@@ -36,11 +38,16 @@
     (count-row out "audit exported_contracts" contracts)
     (return (count-row out "audit public_trust_view_lines" (total-lines public))))
 
-  (fn audit-rows ((s (ref Launch)) (out (ref Text)) (cc (slice u8)) (files (slice u8)))
-    unit
-    (uses linux (write s out) (read cc files))
-    (bounds (stack 11120) (heap 268435456) (steps 18446744073709551615))
+  (contract audit-rows
+    (params
+      (s (mut-ref Launch))
+      (out (mut-ref Text))
+      (cc (slice u8))
+      (files (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s out) (read cc files))
+    (bounds (stack 11120) (heap 268435456) (steps 18446744073709551615)))
 
+  (fn audit-rows (s out cc files)
     (require-ok s (args cc (args "core" files)))
     (let public (run s (args cc (args "audit" files))))
     (require-ok s
@@ -52,7 +59,7 @@
     (let (mut specs) (type u64 0))
     (while (> (len todo.data) 0)
       (decreases (len todo.data))
-      (let src (load (next-item (ref todo))))
+      (let src (load (next-item (mut-ref todo))))
       (feed s "@/headers" src 0)
       (set! count (+ count 1))
       (set! loc (+ loc (total-lines src)))
@@ -62,48 +69,59 @@
     (public-rows out public count)
     (return (count-row out "audit spec_audit_lines" specs)))
 
-  (fn language ((file (slice u8))) u64
+  (contract language (params (file (slice u8))) (returns u64)
     (uses (read file))
     (bounds (stack 368) (steps 1099511627776))
-    (spec
-      (ensures (<= result 8)))
+    (ensures (<= result 8)))
 
+  (fn language (file)
     (when (or (== (len file) 0) (== (at file (- (len file) 1)) 46)) (return 8))
-    (let (mut parts) (type Cursor (Cursor file)))
-    (let _ (split (ref parts) 46))
-    (let (mut kind) (type (slice u8) ""))
-    (while (> (len parts.data) 0)
-      (decreases (len parts.data))
-      (set! kind (split (ref parts) 46)))
+    (let (mut first) (type u64 0))
+    (for i 0 (len file)
+      (when (== (at file i) 46) (set! first (+ i 1))))
 
-    (when (same kind "S") (return 2))
-    (let (mut types) (type Cursor (Cursor "blade lisp asm hex ebnf c h py")))
-    (for i 0 8
-      (invariant (<= i 8))
-      (when (same kind (next-item (ref types))) (return i)))
-
+    (when (== first 0) (return 8))
+    (let kind (window file first (- (len file) first)))
+    (when (same kind "blade") (return 0))
+    (when (same kind "lisp") (return 1))
+    (when (or (same kind "S") (same kind "asm")) (return 2))
+    (when (same kind "hex") (return 3))
+    (when (same kind "ebnf") (return 4))
+    (when (same kind "c") (return 5))
+    (when (same kind "h") (return 6))
+    (when (same kind "py") (return 7))
     (return 8))
 
-  (fn scan ((totals (mut-slice u64))) unit
-    (uses linux (write totals))
-    (bounds (stack 21248) (heap 2147483648) (steps 18446744073709551615))
+  (contract set-dir (params (entry (mut-ref Directory)) (name (slice u8)))
+    (returns unit)
+    (uses (write entry) (read name))
+    (bounds (stack 24) (steps 8)))
 
+  (fn set-dir (entry name) (set! entry.name name) unit)
+
+  (contract scan (params (totals (mut-slice u64))) (returns unit)
+    (uses linux (write totals))
+    (bounds (stack 21248) (heap 2147483648) (steps 18446744073709551615)))
+
+  (fn scan (totals)
     (let (mut queue) (type (array Directory 1024)))
     (set! (at queue 0) (Directory "."))
     (let (mut end) (type u64 1))
     (let (mut i) (type u64 0))
     (while (< i end)
       (decreases (- (len queue) i))
-      (let dir (at queue i name))
+      (let dir (join (at queue i name) ""))
       (let prefix (join dir "/"))
-      (let (mut data) (type (slice u8) (directory-data dir)))
-      (while (> (len data) 0)
-        (decreases (len data))
+      (let contents (directory-data dir))
+      (let (mut offset) (type u64 0))
+      (while (< offset (len contents))
+        (decreases (- (len contents) offset))
+        (let data (rest contents offset))
         (need (>= (len data) 20) "scoreboard: truncated directory entry")
         (let width (+ (u64 (at data 16)) (<< (u64 (at data 17)) 8)))
         (need (and (> width 19) (<= width (len data))) dir)
         (let (mut field-data) (type Cursor (Cursor (window data 19 (- width 19)))))
-        (let leaf (split (ref field-data) 0))
+        (let leaf (split (mut-ref field-data) 0))
         (need
           (and (> (len leaf) 0) (< (len leaf) (- width 19)))
           "scoreboard: invalid directory entry")
@@ -114,30 +132,35 @@
           (when (== kind 0) (set! kind (file-type file)))
           (when (== kind 4)
             (need (< end (len queue)) "scoreboard: directory limit")
-            (set! (at queue end) (Directory file))
+            (set-dir (mut-ref (at queue end)) file)
             (set! end (+ end 1)))
           (when (== kind 8)
             (let slot (language leaf))
             (when (< slot (len totals))
               (need (not (has file "\n")) "scoreboard: newline in source path")
               (set! (at totals slot) (+ (at totals slot) (total-lines (load file)))))))
-        (set! data (rest data width)))
+        (set! offset (+ offset width)))
 
       (set! i (+ i 1)))
 
     (return unit))
 
-  (fn source-rows ((s (ref Launch)) (out (ref Text)) (cc (slice u8)) (files (slice u8)))
-    unit
-    (uses linux (write s out) (read cc files))
-    (bounds (stack 21432) (heap 4294967296) (steps 18446744073709551615))
+  (contract source-rows
+    (params
+      (s (mut-ref Launch))
+      (out (mut-ref Text))
+      (cc (slice u8))
+      (files (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s out) (read cc files))
+    (bounds (stack 21432) (heap 4294967296) (steps 18446744073709551615)))
 
+  (fn source-rows (s out cc files)
     (audit-rows s out cc files)
     (let (mut totals) (type (array u64 8)))
     (scan totals)
     (count-row out "loc boot.lisp" (total-lines (load "bootstrap/compiler/boot.lisp")))
     (let (mut labels) (type Cursor (Cursor "blade lisp asm hex ebnf c h python")))
     (for i 0 (len totals)
-      (count-row out (args "loc" (next-item (ref labels))) (at totals i)))
+      (count-row out (args "loc" (next-item (mut-ref labels))) (at totals i)))
 
     (return unit)))

@@ -2,27 +2,35 @@
   (export main)
   (import Lex NativeTest ContractSource ContractBudgets ContractStack)
 
-  (fn declared-limit ((d (ref Decl)) (key (slice u8))) u64
-    (uses linux (read d key))
-    (bounds (stack 4096) (steps 8796093022208))
+  (contract declared-limit (params (docs (slice Document)) (d Decl) (key (slice u8)))
+    (returns u64)
+    (uses linux (read docs d key))
+    (bounds (stack 4096) (steps 8796093022208)))
 
-    (let f d.file)
+  (fn declared-limit (docs d key)
+    (let file (source-of docs d.file))
+    (let f (ref file))
     (let (mut start) d.code)
     (while (and (> start 0) (!= (kind f start) Tok.Fn))
       (decreases start)
       (set! start (- start 1)))
 
-    (need (and (> start 0) (same (word f (+ start 1)) d.name)) "limit owner")
-    (let bounds-id (slot f start "bounds"))
-    (need (> bounds-id start) "declared bounds")
+    (need
+      (and (> start 0) (same (word f (+ start 1)) (decl-name docs d))) "limit owner")
+    (let head (header-id f start))
+    (let bounds-id (slot f head "bounds"))
+    (need (> bounds-id head) "declared bounds")
     (let limit (slot f bounds-id key))
     (need (and (> limit bounds-id) (== (descendants f limit) 1)) "declared limit")
     (return (number f (+ limit 1))))
 
-  (fn change-limit ((ds (mut-slice Decl)) (fault (slice u8))) unit
-    (uses linux (write ds) (read fault))
-    (bounds (stack 1048576) (steps 4611686018427387904))
+  (contract change-limit
+    (params (docs (slice Document)) (ds (mut-slice Decl)) (fault (slice u8)))
+    (returns unit)
+    (uses linux (write ds) (read docs fault))
+    (bounds (stack 1048576) (steps 4611686018427387904)))
 
+  (fn change-limit (docs ds fault)
     (let count (u64 (len ds)))
     (let backend (or (same fault "backend-high") (same fault "backend-low")))
     (let owner (select backend "X64" "Main"))
@@ -30,38 +38,43 @@
     (let (mut matches) (type u64 0))
     (for j 0 count
       (invariant (<= j count))
-      (let entry (ref (at ds j)))
-      (when (and (same owner entry.owner) (same name entry.name))
+      (let entry (at ds j))
+      (when
+        (and (same owner (decl-owner docs entry)) (same name (decl-name docs entry)))
         (need
           (and (> entry.step-limit 0) (< entry.step-limit 0xffffffffffffffff))
           "step perturbation range")
-        (need (== (declared-limit entry "stack") entry.stack-limit) "original stack")
-        (need (== (declared-limit entry "steps") entry.step-limit) "original steps")
+        (need
+          (== (declared-limit docs entry "stack") entry.stack-limit) "original stack")
+        (need
+          (== (declared-limit docs entry "steps") entry.step-limit) "original steps")
         (when (not backend)
-          (need (== (declared-limit entry "heap") entry.heap-limit) "original heap"))
+          (need
+            (== (declared-limit docs entry "heap") entry.heap-limit) "original heap"))
         (set! matches (+ matches 1))))
 
     (need (== matches 1) "unique mutation target")
     (for i 0 count
       (invariant (<= i count))
       (let before (at ds i))
-      (let d (ref (at ds i)))
+      (let (mut d) (type Decl (at ds i)))
       (if backend
         (body
-          (when (and (same d.owner "X64") (same d.name "mov"))
+          (when (and (same (decl-owner docs d) "X64") (same (decl-name docs d) "mov"))
             (set! d.step-limit
               (select (same fault "backend-low") (- d.step-limit 1) (+ d.step-limit 1)))
             (need (== d.heap-limit before.heap-limit) "backend heap unchanged")
             (need (== d.stack-limit before.stack-limit) "backend stack unchanged")
-            (let original (declared-limit d "steps"))
+            (let original (declared-limit docs d "steps"))
             (need (== original before.step-limit) "backend source limit")
             (need
               (==
                 (+ d.step-limit (u64 (same fault "backend-low")))
                 (+ original (u64 (same fault "backend-high")))) "backend step delta")
-            (return (resources ds))))
+            (set! (at ds i) d)
+            (return (resources docs ds))))
         (body
-          (when (and (same d.owner "Main") (same d.name "main"))
+          (when (and (same (decl-owner docs d) "Main") (same (decl-name docs d) "main"))
             (if (same fault "heap")
               (body
                 (set! d.heap-limit (+ d.heap-limit 4096)))
@@ -70,11 +83,11 @@
             (need (== d.stack-limit before.stack-limit) "entry stack unchanged")
             (need
               (== d.heap-limit
-                (+ (declared-limit d "heap") (* 4096 (u64 (same fault "heap")))))
+                (+ (declared-limit docs d "heap") (* 4096 (u64 (same fault "heap")))))
               "entry source heap delta")
             (need
               (== d.step-limit
-                (+ (declared-limit d "steps") (u64 (same fault "steps"))))
+                (+ (declared-limit docs d "steps") (u64 (same fault "steps"))))
               "entry source step delta")
             (need
               (== (!= d.heap-limit before.heap-limit) (same fault "heap"))
@@ -82,14 +95,16 @@
             (need
               (== (!= d.step-limit before.step-limit) (same fault "steps"))
               "entry step delta")
-            (return (resources ds))))))
+            (set! (at ds i) d)
+            (return (resources docs ds))))))
 
     (return (need false "missing budget control target")))
 
-  (fn corrupt ((image (mut-slice u8)) (fault (slice u8))) unit
+  (contract corrupt (params (image (mut-slice u8)) (fault (slice u8))) (returns unit)
     (uses linux (write image) (read fault))
-    (bounds (stack 2048) (steps 8388608))
+    (bounds (stack 2048) (steps 8388608)))
 
+  (fn corrupt (image fault)
     (need (and (> (len image) 165) (== (at image 149) 0x55)) "probe prologue")
     (when (same fault "frame")
       (need (and (== (at image 155) 0xec) (== (at image 156) 0)) "probe frame")
@@ -114,10 +129,11 @@
     (set! (at image 163) 0x50)
     (return unit))
 
-  (fn copy ((data (slice u8))) (mut-slice u8)
+  (contract copy (params (data (slice u8))) (returns (mut-slice u8))
     (uses linux (read data))
-    (bounds (stack 256) (heap 4194304) (steps 4294967296))
+    (bounds (stack 256) (heap 4194304) (steps 4294967296)))
 
+  (fn copy (data)
     (let size (u64 (len data)))
     (let image (mmap size))
     (for i 0 size
@@ -126,21 +142,22 @@
 
     (return image))
 
-  (fn main () u64
+  (contract main (params) (returns u64)
     (uses linux)
     (bounds (stack 2097152) (heap 3221225472) (steps 8070450532247928832))
-    (spec
-      (ensures (== result 0)))
+    (ensures (== result 0)))
 
-    (let table (view-as Decl (mmap 425984)))
-    (let n (collect table 6))
+  (fn main ()
+    (let (mut docs) (type (array Document 128)))
+    (let table (view-as Decl (mmap 327680)))
+    (let n (collect docs table 6))
     (let ds (window table 0 n))
     (let fault (argv 1))
     (when
       (or
         (or (same fault "heap") (same fault "steps"))
         (or (same fault "backend-high") (same fault "backend-low")))
-      (change-limit ds fault)
+      (change-limit docs ds fault)
       (return 0))
     (let original (load (argv 2) 4194304))
     (let image (copy original))
@@ -219,10 +236,10 @@
 
     (for slack 0 17
       (let size (+ 166 slack))
-      (let view (window storage 1 size))
       (for i 0 (len storage)
         (set! (at storage i) (^ 165 i)))
 
+      (let view (window storage 1 size))
       (for i 149 166
         (set! (at view i) (at original i)))
 
@@ -357,5 +374,5 @@
 
     (need (same restored original) "restore only the modified span")
     (need (not (same restored image)) "independent control copy")
-    (stacks ds image false 3)
+    (stacks docs ds image false 3)
     (return 0)))

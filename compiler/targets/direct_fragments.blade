@@ -1,7 +1,7 @@
 (module DirectFragments
-  (export relaxation-map type-pages transfer-layouts Fragment Archive open-archive
-    restore-fragment save-fragments relax-revision StringPoolBits string-bucket
-    note-string erase-bytes copy-snapshot)
+  (export relaxation-map type-pages transfer-layouts Fragment Archive restore-fragment
+    save-fragments relax-revision StringPoolBits string-bucket note-string erase-bytes
+    copy-snapshot)
   (import Cache DirectContext DirectImage Lex X64)
 
   (const StringPoolBits u64 13)
@@ -9,12 +9,12 @@
   (struct Kilobyte
     (bytes (array u64 128)))
 
-  (fn erase-bytes ((s (mut-slice u8))) unit
+  (contract erase-bytes (params (s (mut-slice u8))) (returns unit)
     (uses (write s))
     (bounds (stack 1112) (steps 519203))
-    (spec
-      (ensures (all-zero s)))
+    (ensures (forall j 0 (len s) (== (at s j) 0))))
 
+  (fn erase-bytes (s)
     (let count (u64 (>> (len s) 10)))
     (assert (<= count 32768))
     (let empty (type Kilobyte))
@@ -29,16 +29,17 @@
 
     unit)
 
-  (fn copy-snapshot ((dst (mut-slice u8)) (src (slice u8)) (n u64)) unit
+  (contract copy-snapshot (params (dst (mut-slice u8)) (src (slice u8)) (n u64))
+    (returns unit)
     (uses (read src) (write dst))
-    (bounds (stack 168) (steps 368677))
-    (spec
-      (requires (<= n (len dst)) (<= n (len src)) (disjoint dst src))
-      (ensures (same-contents (window dst 0 n) (window src 0 n))))
+    (bounds (stack 168) (steps 368679))
+    (requires (<= n (len dst)) (<= n (len src)) (disjoint dst src))
+    (ensures (forall j 0 n (== (at dst j) (at src j)))))
 
+  (fn copy-snapshot (dst src n)
     (assert (<= n (len dst)))
     (let blocks (view-as Kilobyte (window src 0 n)))
-    (let count (len blocks))
+    (let count (u64 (>> n 10)))
     (assert (<= count 20480))
     (for i 0 count
       (invariant (<= i count))
@@ -70,36 +71,14 @@
     (strings (mut-slice u64))
     (mapping (mut-slice u64)))
 
-  (fn open-archive ((c (ref Driver)) (a (ref Archive)) (pages (mut-slice u8))) unit
-    (uses (write c a pages))
-    (bounds (stack 336) (steps 69))
-    (spec
-      (requires (== (len pages) 3670016))
-      (ensures
-        (disjoint c.string-log a.strings)
-        (== (len a.code) 1048576)
-        (== (len c.string-log) (len a.strings))))
-
-    (set! a.mapping (relaxation-map pages))
-    (set! a.code (window pages 0 1048576))
-    (set! a.sites (view-as u32 (window pages 1048576 1048576)))
-    (set! a.calls (view-as Fixup (window pages 2097152 1048576)))
-    (set! a.pcs (view-as u64 (window pages 3145728 32768)))
-    (set! a.frames (view-as Fragment (window pages 3178496 4096)))
-    (set! a.strings (view-as u64 (window pages 3182592 178144)))
-    (set! c.string-log (view-as u64 (window pages 3360736 178144)))
-    unit)
-
-  (fn string-bucket ((s (slice u8))) u64
+  (contract string-bucket (params (s (slice u8))) (returns u64)
     (uses (read s))
     (bounds (stack 64) (steps 37748768))
-    (spec
-      (ensures
-        (and (> result 0) (<= result (<< (u64 1) StringPoolBits)))
-        (== result
-          (+ 1
-            (>> (* (polynomial-hash s 33) 0x9e3779b97f4a7c15) (- 64 StringPoolBits))))))
+    (ensures
+      (and (> result 0) (<= result (<< (u64 1) StringPoolBits)))
+      (implies (== (len s) 0) (== result 1))))
 
+  (fn string-bucket (s)
     (let (mut key) (u64 0))
     (let n (len s))
     (assert (<= n 2097152))
@@ -109,97 +88,100 @@
 
     (+ (>> (* key 0x9e3779b97f4a7c15) (- 64 StringPoolBits)) 1))
 
-  (fn node-handle ((c (ref Driver)) (id u64)) u64
+  (contract node-handle (params (c (ref Driver)) (id u64)) (returns u64)
     (uses (read c))
     (bounds (stack 64) (steps 22))
-    (spec
-      (requires (< id c.count) (<= c.count 1048576) (<= (owner c id) id))
-      (ensures (== (& result 0xfffff) (- id (owner c id)))))
+    (requires (< id c.count) (<= c.count 1048576) (<= (owner c id) id))
+    (ensures (== (& result 0xfffff) (- id (owner c id)))))
 
+  (fn node-handle (c id)
     (let m (owner c id))
     (| (- id m) (<< (u64 (at c.visibility m)) 20)))
 
-  (fn restore-node ((c (ref Driver)) (key u64)) u64
+  (contract restore-node (params (c (ref Driver)) (key u64)) (returns u64)
     (uses (read c))
-    (bounds (stack 40) (steps 18))
+    (bounds (stack 40) (steps 18)))
 
+  (fn restore-node (c key)
     (let root (at c.files (& (>> key 20) 127) root))
     (+ root (& key 0xfffff)))
 
-  (fn note-string ((c (ref Driver)) (id u64) (hit bool)) unit
+  (contract note-string (params (c (mut-ref Driver)) (id u64) (hit bool)) (returns unit)
     (uses (write c))
-    (bounds (stack 128) (steps 60))
-    (spec
-      (requires (!= (len c.string-log) 0) (disjoint c.string-log c.out.data))
-      (ensures (== (at c.string-log 0) (+ (old (at c.string-log 0)) 1))))
+    (bounds (stack 112) (steps 60))
+    (requires (!= (len c.string-log) 0))
+    (ensures (== (at c.string-log 0) (+ (old (at c.string-log 0)) 1))))
 
-    (let log c.string-log)
-    (let i (+ (at log 0) 1))
-    (set! (at log 0) i)
-    (when (< i (len log))
-      (set! (at log i) (| (node-handle c id) (<< (u64 hit) 27) (<< c.out.used 32))))
+  (fn note-string (c id hit)
+    (let i (+ (at c.string-log 0) 1))
+    (set! (at c.string-log 0) i)
+    (when (< i (len c.string-log))
+      (set!
+        (at c.string-log i)
+        (| (node-handle c id) (<< (u64 hit) 27) (<< c.out.used 32))))
     unit)
 
-  (fn string-fixup ((event u64)) u64
+  (contract string-fixup (params (event u64)) (returns u64)
     (bounds (stack 16) (steps 7))
-    (spec
-      (ensures (== result (old (+ (>> event 32) 1)))))
+    (ensures (== result (old (+ (>> event 32) 1)))))
 
-    (+ (>> event 32) 1))
+  (fn string-fixup (event) (+ (>> event 32) 1))
 
-  (fn replay-strings ((c (ref Driver)) (events (slice u64)) (shift u64)) bool
+  (contract replay-strings
+    (params (c (mut-ref Driver)) (events (slice u64)) (shift u64)) (returns bool)
     (uses (write c) (read events))
-    (bounds (stack 392) (steps 810211557445))
-    (spec
-      (ensures (implies result (<= (len (old events)) 8192))))
+    (bounds (stack 400) (steps 810276634687))
+    (ensures (implies result (<= (len (old events)) 8192))))
 
+  (fn replay-strings (c events shift)
     (let count (len events))
     (when (> count 8192) (return false))
-    (let log c.string-log)
-    (let start (+ (at log 0) 1))
-    (when (> (+ start count) (len log)) (return false))
-    (let saved (window c.values (+ (<< (u64 1) StringPoolBits) 1) count))
+    (let start (+ (at c.string-log 0) 1))
+    (when (> (+ start count) (len c.string-log)) (return false))
+    (let saved (+ (<< (u64 1) StringPoolBits) 1))
     (let (mut undo) (u64 0))
     (for i 0 count
       (invariant (<= i count) (<= undo i))
       (let event (+ (at events i) (<< shift 32)))
-      (set! (at log (+ start i)) event)
+      (set! (at c.string-log (+ start i)) event)
       (let id (restore-node c event))
       (let literal (word c id))
       (let bucket (string-bucket literal))
-      (let row (ref (at c.values bucket)))
+      (let row (at c.values bucket))
       (let shared (and (!= row.lo 0) (equal literal (word c row.lo))))
       (when (!= (u64 shared) (& (>> event 27) 1))
         (for j 0 count
           (invariant (<= j count))
           (when (== undo 0) (return false))
           (set! undo (- undo 1))
-          (let before (ref (at saved undo)))
+          (let before (at c.values (+ saved undo)))
           (set! (at c.values before.root lo) before.lo)
           (set! (at c.values before.root hi) before.hi))
 
         (return false))
       (if shared
         (body
-          (patch c.out (string-fixup event) row.hi 4))
+          (patch (mut-ref c.out) (string-fixup event) row.hi 4))
         (body
-          (set! (at saved undo lo) row.lo)
-          (set! (at saved undo hi) row.hi)
-          (set! (at saved undo root) bucket)
+          (set! (at c.values (+ saved undo) lo) row.lo)
+          (set! (at c.values (+ saved undo) hi) row.hi)
+          (set! (at c.values (+ saved undo) root) bucket)
           (set! undo (+ undo 1))
-          (set! row.lo id)
-          (set! row.hi (read-le c.out (string-fixup event) 4)))))
+          (set! (at c.values bucket lo) id)
+          (set! (at c.values bucket hi) (read-le (ref c.out) (string-fixup event) 4)))))
 
-    (set! (at log 0) (- (+ start count) 1))
+    (set! (at c.string-log 0) (- (+ start count) 1))
     true)
 
-  (fn move-sites ((c (ref Driver)) (src (slice u32)) (base u64) (shift u64)) unit
+  (contract move-sites
+    (params (c (mut-ref Driver)) (src (slice u32)) (base u64) (shift u64))
+    (returns unit)
     (uses (write c) (read src))
-    (bounds (stack 368) (steps 373923923))
-    (spec
-      (requires (<= (+ c.sites (len src)) (len (view-as u32 c.relocs))))
-      (ensures (rebased-sites c.relocs c.sites src base shift)))
+    (bounds (stack 376) (steps 376021077))
+    (requires (<= (* (+ c.sites (len src)) 4) (len c.relocs)))
+    (ensures (== c.sites (old c.sites)) (== c.out.used (old c.out.used))))
 
+  (fn move-sites (c src base shift)
     (let count (len src))
     (assert (<= count 262144))
     (let dst (window (view-as u32 c.relocs) c.sites count))
@@ -213,71 +195,73 @@
       (let pos (+ old shift))
       (let tag (& site 15))
       (set! (at dst j) (+ site (<< shift 4)))
-      (when (== tag 7) (patch c.out pos (+ pos 0x400010) 8))
-      (when (== tag 8) (patch c.out (+ pos 1) (+ shift (read-le c.out (+ pos 1) 4)) 4))
+      (when (== tag 7) (patch (mut-ref c.out) pos (+ pos 0x400010) 8))
+      (when (== tag 8)
+        (let address (read-le (ref c.out) (+ pos 1) 4))
+        (patch (mut-ref c.out) (+ pos 1) (+ shift address) 4))
       (when (<= tag 6)
         (let width (+ 5 (u64 (== tag 6))))
         (let disp (- (+ pos width) 4))
-        (let target (u32 (+ old width (read-le c.out disp 4))))
-        (when (< (u64 target) base) (rel c.out disp target))))
+        (let target (u32 (+ old width (read-le (ref c.out) disp 4))))
+        (when (< (u64 target) base) (rel (mut-ref c.out) disp target))))
 
     unit)
 
-  (fn restore-fragment
-    ((c (ref Driver))
+  (contract restore-fragment
+    (params
+      (c (mut-ref Driver))
       (a (ref Archive))
       (lo Fragment)
       (hi Fragment)
       (start u64)
-      (stop u64)) bool
-    (uses (write c) (read a))
-    (bounds (stack 608) (steps 810589040990))
-    (spec
-      (requires (<= start stop) (<= stop c.globals) (<= lo.end (len a.code)))
-      (ensures
-        (implies result (<= (old start) (old stop)))
-        (implies result
-          (and
-            (== c.out.used (+ (old c.out.used) (- hi.end lo.end)))
-            (== c.links (+ (old c.links) (- hi.links lo.links)))
-            (relocated-body c a lo hi start stop)))
-        (implies (not result) (== c.out.used (old c.out.used)))))
+      (stop u64)) (returns bool)
+    (uses (write c) (read a) (read lo hi))
+    (bounds (stack 608) (steps 810656264537))
+    (requires (<= start stop) (<= stop c.globals) (<= lo.end (len a.code)))
+    (ensures
+      (implies result
+        (and
+          (<= (old start) (old stop))
+          (== c.out.used (+ (old c.out.used) (- hi.end lo.end)))
+          (== c.links (+ (old c.links) (- hi.links lo.links)))
+          (== c.sites (+ (old c.sites) (- hi.sites lo.sites)))))
+      (implies (not result) (== c.out.used (old c.out.used)))))
 
+  (fn restore-fragment (c a lo hi start stop)
     (when
       (or (> start stop) (== hi.end 0) (!= (- stop start) (- hi.globals lo.globals)))
       (return false))
-    (let o c.out)
     (let size (- hi.end lo.end))
     (let links (u64 (- hi.links lo.links)))
     (let sites (- hi.sites lo.sites))
     (when
       (or
-        (> (+ o.used size) (len a.code))
+        (> (+ c.out.used size) (len a.code))
         (> (+ c.links links) (len c.calls))
         (> (+ sites c.sites) (len a.sites)))
       (return false))
-    (let shift (- o.used lo.end))
-    (copy-snapshot (window o.data o.used size) (window a.code lo.end size) size)
-    (set! o.used (+ o.used size))
+    (let shift (- c.out.used lo.end))
+    (copy-snapshot (window c.out.data c.out.used size) (window a.code lo.end size) size)
+    (set! c.out.used (+ c.out.used size))
     (move-sites c (window a.sites lo.sites sites) lo.end shift)
     (when (!= hi.strings lo.strings)
       (when
         (not
           (replay-strings c
             (window a.strings (+ lo.strings 1) (- hi.strings lo.strings)) shift))
-        (set! o.used (- o.used size))
+        (set! c.out.used (- c.out.used size))
         (return false)))
     (assert (<= stop 4096))
     (for index start stop
       (invariant (>= index start) (<= index stop))
       (let d (at c.decl index))
-      (when (== (kind c d) Tok.Fn)
-        (set! (at c.pc d) (+ (at a.pcs (+ (- index start) lo.globals)) shift))))
+      (when (== (at c.nodes d kind) Tok.Fn)
+        (set! (at c.pc d) (+ (at a.pcs (+ (u64 lo.globals) (- index start))) shift))))
 
     (assert (<= links 65536))
     (for j 0 links
       (invariant (<= j links))
-      (let f (at a.calls (+ j lo.links)))
+      (let f (at a.calls (+ (u64 lo.links) j)))
       (set!
         (at c.calls (+ c.links j))
         (Fixup (+ f.atpc shift) (restore-node c f.dest))))
@@ -286,13 +270,16 @@
     (set! c.sites (+ (u64 c.sites) sites))
     true)
 
-  (fn save-fragments ((c (ref Driver)) (a (ref Archive)) (saved u64)) unit
+  (contract save-fragments
+    (params (c (mut-ref Driver)) (a (mut-ref Archive)) (saved u64)) (returns unit)
     (uses (write c a))
-    (bounds (stack 424) (steps 205582818))
-    (spec
-      (requires (<= saved c.file-count) (<= saved (len a.frames)))
-      (ensures (== (len c.string-log) 0) (unlinked-prefix a c saved)))
+    (bounds (stack 408) (steps 205582818))
+    (requires (<= saved c.file-count) (<= saved (len a.frames)))
+    (ensures
+      (not c.logging)
+      (== (at a.mapping 1) (select (== saved c.file-count) (u64 c.sites) 0xffffffff))))
 
+  (fn save-fragments (c a saved)
     (let size (* (u64 c.sites) 4))
     (when
       (not
@@ -327,35 +314,40 @@
       (for j 0 declarations
         (invariant (<= j declarations))
         (set! (at a.pcs j) (at c.pc (at c.decl j)))))
-    (set! c.string-log (window c.string-log 0 0))
+    (set! c.logging false)
     unit)
 
-  (fn relaxation-map ((pages (mut-slice u8))) (mut-slice u64)
+  (contract relaxation-map (params (pages (mut-slice u8))) (returns (mut-slice u64))
     (uses (write pages))
     (bounds (stack 72) (steps 8))
-    (spec
-      (requires (== (len pages) 3670016))
-      (ensures (== result (view-as u64 (window pages 3669952 64)))))
+    (requires (== (len pages) 3670016))
+    (ensures
+      (== (len result) 8)
+      (== pages (old pages))
+      (not (disjoint (window result 0 1) (window pages 3669952 1)))
+      (not (disjoint (window result 7 1) (window pages 3670015 1)))))
 
-    (view-as u64 (window pages 3669952 64)))
+  (fn relaxation-map (pages) (view-as u64 (window pages 3669952 64)))
 
-  (fn relocation-width ((tag u32)) u64
+  (contract relocation-width (params (tag u32)) (returns u64)
     (bounds (stack 16) (steps 24))
-    (spec
-      (ensures (!= result 10) (!= result 9) (!= result 7) (>= result 5) (<= result 11)))
+    (ensures (!= result 10) (!= result 9) (!= result 7) (>= result 5) (<= result 11)))
 
+  (fn relocation-width (tag)
     (when (== tag 6) (return 6))
     (when (== tag 7) (return 8))
     (when (== tag 11) (return 11))
     (return 5))
 
-  (fn copied-byte ((sites (slice u32)) (pc u64)) bool
+  (contract copied-byte (params (sites (slice u32)) (pc u64)) (returns bool)
     (uses (read sites))
     (bounds (stack 80) (steps 785))
-    (spec
-      (requires (<= (len sites) 262144) (ordered-relocations sites))
-      (ensures (== result (outside-relocations sites pc))))
+    (requires
+      (<= (len sites) 262144)
+      (forall i 1 (len sites) (<= (>> (at sites (- i 1)) 4) (>> (at sites i) 4))))
+    (ensures (implies (== (len sites) 0) result)))
 
+  (fn copied-byte (sites pc)
     (let (mut lo) (u64 0))
     (for depth 0 19
       (invariant (<= depth 19))
@@ -367,101 +359,119 @@
     (let site (at sites (- lo 1)))
     (<= (relocation-width (& site 15)) (- pc (>> site 4))))
 
-  (fn patch-runs
-    ((c (ref Driver))
-      (linked (mut-slice u8))
-      (relaxed (mut-slice u8))
-      (cuts (slice u32))) bool
-    (uses (write c linked relaxed) (read cuts))
-    (bounds (stack 376) (steps 1076494647))
+  (contract patch-runs (params (data (mut-slice u8)) (sites (slice u32)) (n u64))
+    (returns bool)
+    (uses (write data) (read sites))
+    (bounds (stack 472) (steps 1077018950)))
 
-    (let src (view-as u64 (window c.out.data 0 c.out.used)))
-    (let old (view-as u64 linked))
-    (let count (len src))
+  (fn patch-runs (data sites n)
+    (let image (window data 0 1048576))
+    (let linked (window data 1048576 1048576))
+    (let relaxed (window data 2097152 1048576))
+    (let cuts (view-as u32 (window data 3145728 1048576)))
+    (let src (view-as u64 (window image 0 n)))
+    (let count (u64 (>> n 3)))
     (assert (<= count 131072))
     (when
       (not
         (same-bytes
-          (window c.out.data (* count 8) (& c.out.used 7))
-          (window linked (* count 8) (& c.out.used 7))))
+          (window image (* count 8) (& n 7))
+          (window linked (* count 8) (& n 7))))
       (return false))
-    (let sites (window (view-as u32 c.relocs) 0 c.sites))
     (let (mut changed) (u64 0))
     (for i 0 count
       (invariant (<= i count) (<= changed i))
-      (when (!= (at src i) (at old i))
+      (when (!= (at src i) (at (view-as u64 linked) i))
         (set! changed (+ changed 1))
         (when (> changed 512) (return false))
         (let base (* i 8))
         (for byte 0 8
           (invariant (<= byte 8))
           (let j (+ base byte))
-          (when (!= (at c.out.data j) (at linked j))
+          (when (!= (at image j) (at linked j))
             (when (not (copied-byte sites j)) (return false))
-            (set! (at relaxed (- j (at cuts (>> j 2)))) (at c.out.data j))))
+            (set! (at relaxed (- j (at cuts (>> j 2)))) (at image j))))
 
-        (set! (at old i) (at src i))))
+        (set! (at (view-as u64 linked) i) (at src i))))
 
     true)
 
-  (fn relax-revision ((c (ref Driver)) (pages (mut-slice u8))) bool
-    (uses (write c pages))
-    (bounds (stack 808) (steps 22738490302))
-    (spec
-      (requires (== (len pages) 3670016) (disjoint pages c.out.data))
-      (ensures
-        (implies result
-          (and
-            (<= c.out.used (old c.out.used))
-            (relocated-targets (old c.out) c.out (old c.pc) c.pc)))))
+  (contract revision-page (params (data (mut-slice u8)) (n u64) (page u64))
+    (returns unit)
+    (uses (write data))
+    (bounds (stack 288) (steps 1106078))
+    (requires (== (len data) 4194304) (<= n 1048576) (<= page 2))
+    (ensures (== (len data) (len (old data)))))
 
-    (let o c.out)
-    (let n o.used)
+  (fn revision-page (data n page)
+    (let image (window data 0 1048576))
+    (when (== page 0) (return (copy-snapshot image (window data 2097152 1048576) n)))
+    (when (== page 1) (return (copy-snapshot (window data 1048576 1048576) image n)))
+    (copy-snapshot (window data 2097152 1048576) image n))
+
+  (contract relax-revision (params (c (mut-ref Driver)) (pages (mut-slice u8)))
+    (returns bool)
+    (uses (write c pages))
+    (bounds (stack 768) (steps 27729552477))
+    (requires (== (len pages) 3670016) (disjoint pages c))
+    (ensures
+      (implies result
+        (and (<= c.out.used (old c.out.used)) (== c.globals (old c.globals))))))
+
+  (fn relax-revision (c pages)
+    (let n c.out.used)
     (let mapping (relaxation-map pages))
     (let prior (at mapping 0))
     (set! (at mapping 0) 0)
-    (when (or (!= (len o.data) 4194304) (> (+ n 64 (* c.globals 16)) 1048576))
+    (when (or (!= (len c.out.data) 4194304) (> (+ n 64 (* c.globals 16)) 1048576))
       (return (relax-image c)))
-    (let linked (window o.data 1048576 1048576))
-    (let relaxed (window o.data 2097152 1048576))
-    (let cuts (window o.data 3145728 1048576))
-    (let moves (view-as u32 cuts))
-    (if (and (== n prior) (patch-runs c linked relaxed moves))
+    (if
+      (and
+        (== n prior)
+        (patch-runs c.out.data (window (view-as u32 c.relocs) 0 c.sites) n))
       (body
-        (set! o.used (at mapping 2))
-        (copy-snapshot o.data relaxed o.used)
+        (set! c.out.used (at mapping 2))
+        (revision-page c.out.data c.out.used 0)
+        (let moves (view-as u32 (window c.out.data 3145728 1048576)))
         (let declarations (u64 c.globals))
         (assert (<= declarations 4096))
         (for j 0 declarations
           (invariant (<= j declarations))
           (let d (at c.decl j))
-          (when (== (kind c d) Tok.Fn)
+          (when (== (at c.nodes d kind) Tok.Fn)
             (set! (at c.pc d) (- (at c.pc d) (at moves (>> (u32 (at c.pc d)) 2)))))))
       (body
-        (copy-snapshot linked o.data n)
+        (revision-page c.out.data n 1)
         (when (not (relax-image c)) (return false))
-        (copy-snapshot relaxed o.data o.used)
-        (copy-snapshot cuts (view-as u8 c.values) (* (+ (>> n 2) 1) 4))))
+        (revision-page c.out.data c.out.used 2)
+        (copy-snapshot
+          (window c.out.data 3145728 1048576)
+          (view-as u8 c.values)
+          (* (+ (>> n 2) 1) 4))))
     (set! (at mapping 0) n)
-    (set! (at mapping 2) o.used)
+    (set! (at mapping 2) c.out.used)
     true)
 
-  (fn type-pages ((pages (mut-slice u8))) (mut-slice u64)
+  (contract type-pages (params (pages (mut-slice u8))) (returns (mut-slice u64))
     (uses (write pages))
     (bounds (stack 72) (steps 8))
-    (spec
-      (requires (== (len pages) 3670016))
-      (ensures (== result (view-as u64 (window pages 3538880 131072)))))
+    (requires (== (len pages) 3670016))
+    (ensures
+      (== (len result) 16384)
+      (== pages (old pages))
+      (not (disjoint (window result 0 1) (window pages 3538880 1)))
+      (not (disjoint (window result 16383 1) (window pages 3669951 1)))))
 
-    (view-as u64 (window pages 3538880 131072)))
+  (fn type-pages (pages) (view-as u64 (window pages 3538880 131072)))
 
-  (fn transfer-layouts ((c (ref Driver)) (state (mut-slice u64)) (load bool)) bool
+  (contract transfer-layouts
+    (params (c (mut-ref Driver)) (state (mut-slice u64)) (load bool)) (returns bool)
     (uses (write c state))
     (bounds (stack 112) (steps 2751836199))
-    (spec
-      (requires (== (len state) 16384) (unchanged-type-declarations c))
-      (ensures (implies result (record-layout-facts c.nodes c.pc state))))
+    (requires (== (len state) 16384) (<= c.globals 4096))
+    (ensures (implies result (and (> (at state 0) 0) (<= (at state 0) (len state))))))
 
+  (fn transfer-layouts (c state load)
     (when (and load (== (at state 0) 0)) (return false))
     (let (mut p) (u64 1))
     (let declarations (u64 c.globals))

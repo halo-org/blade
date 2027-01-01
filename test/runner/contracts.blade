@@ -6,44 +6,58 @@
     (slice u8)
     "build/blade_rel --internal-release compiler/syntax/lex.blade compiler/syntax/parse.blade compiler/syntax/fmt.blade compiler/analysis/check.blade compiler/optimization/mir.blade compiler/optimization/opt.blade compiler/targets/x64.blade compiler/targets/elf64.blade compiler/verification/tval.blade test/blade/support.blade test/blade/compiler/contract_source.blade test/blade/compiler/contract_budgets.blade test/blade/compiler/contract_stack.blade")
 
-  (fn probe ((s (ref Launch)) (stack-size (slice u8)) (contract (slice u8))) unit
-    (uses linux (write s) (read stack-size contract))
-    (bounds (stack 65536) (heap 8388608) (steps 288230376151711744))
+  (contract probe
+    (params (s (mut-ref Launch)) (stack-size (slice u8)) (contract (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read stack-size contract))
+    (bounds (stack 65536) (heap 8388608) (steps 288230376151711744)))
 
+  (fn probe (s stack-size contract)
     (let prefix
-      "(module Probe (export pass) (import) (fn pass ((n u64)) u64 (bounds (stack ")
+      "(module Probe (export pass) (import) (contract pass (params (n u64)) (returns u64) (uses) (bounds (stack ")
     (let signature (join (join prefix stack-size) ") (steps 32))"))
-    (save (path s "@/raw") (args signature (args contract "(return n)))\n")))
+    (save
+      (path s "@/raw")
+      (args signature (args contract ") (fn pass (n) (return n)))\n")))
     (execute s "build/blade_rel fmt @/raw" 0)
     (return (save (path s "@/probe.blade") s.output)))
 
-  (fn reject ((s (ref Launch)) (cmd (slice u8)) (reason (slice u8))) unit
-    (uses linux (write s) (read cmd reason))
-    (bounds (stack 65536) (heap 65536) (steps 288230376151711744))
+  (contract reject (params (s (mut-ref Launch)) (cmd (slice u8)) (reason (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read cmd reason))
+    (bounds (stack 65536) (heap 65536) (steps 288230376151711744)))
 
+  (fn reject (s cmd reason)
     (execute s cmd 1)
     (let (mut message) (type Cursor (Cursor s.errors)))
     (return
-      (require s (same (split (ref message) 10) (args "contracts:" reason)) reason)))
+      (require s
+        (same (split (mut-ref message) 10) (args "contracts:" reason)) reason)))
 
-  (fn replayed ((status (slice u8)) (owner (slice u8)) (clause (slice u8))) unit
+  (contract replayed (params (status (slice u8)) (owner (slice u8)) (clause (slice u8)))
+    (returns unit)
     (uses linux (read status owner clause))
-    (bounds (stack 2048) (steps 1125899906842624))
+    (bounds (stack 2048) (steps 1125899906842624)))
 
-    (let (mut rows) (type Cursor (Cursor status)))
+  (fn replayed (status owner clause)
+    (let (mut pos) (type u64 0))
     (let (mut selected) (type bool false))
-    (while (> (len rows.data) 0)
-      (decreases (len rows.data))
-      (let row (split (ref rows) 10))
+    (while (< pos (len status))
+      (decreases (- (len status) pos))
+      (let size (find (rest status pos) "\n"))
+      (let row (window status pos size))
       (when (and selected (same row clause)) (return unit))
-      (when (and (> (len row) 0) (!= (at row 0) 32)) (set! selected (same row owner))))
+      (when (and (> (len row) 0) (!= (at row 0) 32)) (set! selected (same row owner)))
+      (let end (+ pos size))
+      (set! pos (+ end (u64 (< end (len status))))))
 
     (return (need false owner)))
 
-  (fn linked-contracts ((s (ref Launch))) u64
-    (uses linux (write s))
-    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+  (contract linked-contracts (params (s (mut-ref Launch))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn linked-contracts (s)
     (let root (path s "@/strict_corpus/"))
     (let stripe (join root "stripe.blade"))
     (let files
@@ -72,27 +86,31 @@
     (remove image)
     (while (> (len cases.data) 0)
       (decreases (len cases.data))
-      (let line (split (ref cases) 10))
+      (let line (split (mut-ref cases) 10))
       (let (mut row) (Cursor line))
-      (let module-name (split (ref row) 124))
+      (let module-name (split (mut-ref row) 124))
       (let charged (same module-name "charged"))
       (let file
-        (join (select charged "test/blade/nonfunc/" root) (join module-name ".blade")))
-      (let before (split (ref row) 124))
-      (let after (split (ref row) 124))
-      (let expected (decimal (split (ref row) 124)))
+        (join
+          (choose-text charged "test/blade/nonfunc/" root)
+          (join module-name ".blade")))
+      (let before (split (mut-ref row) 124))
+      (let after (split (mut-ref row) 124))
+      (let expected (decimal (split (mut-ref row) 124)))
       (need (and (> expected 0) (> (len row.data) 0)) line)
       (save (path s "@/changed.blade") (replacement (load file) before after))
       (let (mut cmd)
-        (args "build --nonfunc @/changed.blade" (args stripe "-o @/rejected")))
+        (Cursor (args "build --nonfunc @/changed.blade" (args stripe "-o @/rejected"))))
       (when (not charged)
-        (set! cmd (args "audit --strict" (replacement files file "@/changed.blade"))))
-      (execute s (args release cmd) expected)
+        (set-text
+          (mut-ref cmd)
+          (args "audit --strict" (replacement files file "@/changed.blade"))))
+      (execute s (args release cmd.data) expected)
       (require s (has s.errors row.data) line)
       (no-output s image)
       (let out (join s.output ""))
       (let err (join s.errors ""))
-      (execute s (args dev cmd) expected)
+      (execute s (args dev cmd.data) expected)
       (require s (and (same s.output out) (same s.errors err)) line)
       (no-output s image)
       (set! controls (+ controls 2)))
@@ -100,49 +118,69 @@
     (need (>= controls 46) "linked contract controls")
     controls)
 
-  (fn trust-view ((view (slice u8))) unit
+  (contract trust-view (params (view (slice u8))) (returns unit)
     (uses linux (read view))
-    (bounds (stack 32768) (heap 16777216) (steps 18446744073709551615))
+    (bounds (stack 32768) (heap 16777216) (steps 18446744073709551615)))
 
+  (fn trust-view (view)
     (let (mut records) (Cursor view))
     (let (mut count) (type u64 0))
     (while (> (len records.data) 0)
       (decreases (len records.data))
-      (let row (split (ref records) 10))
+      (let row (split (mut-ref records) 10))
       (when (== (find row "module ") 0)
         (let name (rest row 7))
         (let prefix (args "trust" name))
         (let process
-          "RunCmd.clone-child RunCmd.execute-file RunCmd.wait-child RunCmd.redirect RunCmd.make-directory RunCmd.unlink-at")
-        (let storage "ProveSession.replace-table ProveSession.discard-table")
+          "RunCmd.clone-child RunCmd.execute-file RunCmd.wait-child RunCmd.redirect RunCmd.make-directory RunCmd.unlink-at RunCmd.scoped-address")
+        (let storage
+          "ProveSession.scoped-address ProveSession.replace-table ProveSession.discard-table")
         (let worker
-          "ParallelProve.spawn-worker ParallelProve.wait-worker ParallelProve.leave-worker")
-        (let expected
-          (cond
-            (on (same name "Main")
-              (args
-                (args (args prefix "Arena.mmap Session.linux-io") process)
-                (args storage worker)))
-            (on (same name "ParallelProve") (args prefix worker))
-            (on (same name "ProveSession") (args (args prefix storage) worker))
-            (on (same name "ProveCmd")
-              (args
-                (args (args prefix storage) process)
-                (args "Session.linux-io" worker)))
-            (on (same name "RunCmd") (args (args prefix process) "Session.linux-io"))
-            (on (same name "Direct")
-              (args
-                (args (args prefix "Arena.mmap Session.linux-io") storage)
-                (args process worker)))
-            (on (or (same name "Arena") (same name "ARM64") (same name "Wasm32"))
-              (args prefix "Arena.mmap"))
-            (on
-              (or
-                (same name "Expand")
-                (same name "Session")
-                (== (find name "Direct") 0))
-              (args prefix "Session.linux-io"))
-            prefix))
+          "ParallelProve.spawn-worker ParallelProve.wait-worker ParallelProve.leave-worker ParallelProve.scoped-address")
+        (let (mut expected-choice) (Cursor ""))
+        (cond
+          (on (same name "Main")
+            (body
+              (set-text
+                (mut-ref expected-choice)
+                (args
+                  (args (args prefix "Arena.mmap Session.linux-io") process)
+                  (args storage worker)))))
+          (on (same name "ParallelProve")
+            (body
+              (set-text (mut-ref expected-choice) (args prefix worker))))
+          (on (same name "ProveSession")
+            (body
+              (set-text (mut-ref expected-choice) (args (args prefix storage) worker))))
+          (on (same name "ProveCmd")
+            (body
+              (set-text
+                (mut-ref expected-choice)
+                (args
+                  (args (args prefix storage) process)
+                  (args "Session.linux-io" worker)))))
+          (on (same name "RunCmd")
+            (body
+              (set-text
+                (mut-ref expected-choice)
+                (args (args prefix process) "Session.linux-io"))))
+          (on (same name "Direct")
+            (body
+              (set-text
+                (mut-ref expected-choice)
+                (args
+                  (args (args prefix "Arena.mmap Session.linux-io") storage)
+                  (args process worker)))))
+          (on (or (same name "Arena") (same name "ARM64") (same name "Wasm32"))
+            (body
+              (set-text (mut-ref expected-choice) (args prefix "Arena.mmap"))))
+          (on
+            (or (same name "Expand") (same name "Session") (== (find name "Direct") 0))
+            (body
+              (set-text (mut-ref expected-choice) (args prefix "Session.linux-io"))))
+          (body
+            (set-text (mut-ref expected-choice) (join prefix ""))))
+        (let expected expected-choice.data)
         (need
           (and (== (exact-count view row) 1) (== (exact-count view expected) 1))
           expected)
@@ -153,18 +191,20 @@
         (and (>= count 44) (== count (prefix-lines view "trust ")))
         "compiler trust closure")))
 
-  (fn grid-report ((s (ref Launch)) (files (slice u8)) (ranked bool)) unit
-    (uses linux (write s) (read files))
-    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+  (contract grid-report (params (s (mut-ref Launch)) (files (slice u8)) (ranked bool))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read files))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn grid-report (s files ranked)
     (let public (args "audit" files))
     (execute s (args release public) 0)
     (let view (join s.output ""))
     (let n (select ranked (u64 2) (u64 4)))
     (let (mut names)
-      (Cursor (select ranked "Cells Ranked" "Cells Rows Columns GridChecks")))
+      (Cursor (choose-text ranked "Cells Ranked" "Cells Rows Columns GridChecks")))
     (for i 0 n
-      (let name (next-item (ref names)))
+      (let name (next-item (mut-ref names)))
       (require s
         (and
           (== (exact-count view (args "module" name)) 1)
@@ -185,7 +225,7 @@
     (execute s (args release audit) 0)
     (let status (join s.output ""))
     (let summary
-      (select ranked
+      (choose-text ranked
         "proved_clauses=11 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=27 unproved_bounds=0"
         "proved_clauses=45 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=39 unproved_bounds=0"))
     (require s (and (exact-line status summary) (== (len s.errors) 0)) files)
@@ -207,8 +247,8 @@
     (execute s (args dev audit) 0)
     (require s (and (same status s.output) (== (len s.errors) 0)) files)
     (for tier 0 2
-      (let cc (select (== tier 0) dev release))
-      (let image (select (== tier 0) "@/grid-dev" "@/grid-rel"))
+      (let cc (choose-text (== tier 0) dev release))
+      (let image (choose-text (== tier 0) "@/grid-dev" "@/grid-rel"))
       (execute s (args cc (args "build --nonfunc" (args files (args "-o" image)))) 0)
       (execute s (args cc (args "verify" image)) 0)
       (execute s image 0)
@@ -217,10 +257,11 @@
     (return
       (need (same (load (path s "@/grid-dev")) (load (path s "@/grid-rel"))) files)))
 
-  (fn grid-contracts ((s (ref Launch))) u64
-    (uses linux (write s))
-    (bounds (stack 196608) (heap 268435456) (steps 18446744073709551615))
+  (contract grid-contracts (params (s (mut-ref Launch))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 196608) (heap 268435456) (steps 18446744073709551615)))
 
+  (fn grid-contracts (s)
     (let root (path s "@/strict_corpus/"))
     (let cells (join root "cells.blade"))
     (let rows (join root "rows.blade"))
@@ -234,20 +275,21 @@
         (set! (at order i) i))
 
       (let (mut code) (type u64 rank))
-      (let (mut inputs) (type (slice u8) ""))
+      (let (mut inputs) (Cursor ""))
       (for j 0 4
         (let n (- 4 j))
         (let index (% code n))
         (let id (at order index))
         (let file
-          (select
+          (choose-text
             (== id 0) cells
-            (select (== id 1) rows (select (== id 2) columns grid))))
-        (set! inputs (select (== j 0) file (args inputs file)))
+            (choose-text (== id 1) rows (choose-text (== id 2) columns grid))))
+        (let next-inputs (choose-text (== j 0) file (args inputs.data file)))
+        (set-text (mut-ref inputs) next-inputs)
         (set! (at order index) (at order (- n 1)))
         (set! code (/ code n)))
 
-      (grid-report s inputs false))
+      (grid-report s inputs.data false))
 
     (grid-report s (args cells ranked) true)
     (grid-report s (args ranked cells) true)
@@ -257,21 +299,22 @@
     (remove image)
     (while (> (len cases.data) 0)
       (decreases (len cases.data))
-      (let line (split (ref cases) 10))
+      (let line (split (mut-ref cases) 10))
       (let (mut edit) (Cursor line))
-      (let stem (split (ref edit) 124))
+      (let stem (split (mut-ref edit) 124))
       (let rank (same stem "ranked"))
-      (let file (select rank ranked (join root (join stem ".blade"))))
-      (let before (split (ref edit) 124))
-      (let after (split (ref edit) 124))
-      (let status (decimal (split (ref edit) 124)))
+      (let file (choose-text rank ranked (join root (join stem ".blade"))))
+      (let before (split (mut-ref edit) 124))
+      (let after (split (mut-ref edit) 124))
+      (let status (decimal (split (mut-ref edit) 124)))
       (need (and (> status 0) (> (len edit.data) 0)) line)
       (save (path s "@/mutant") (replacement (load file) before after))
-      (let inputs (replacement (select rank (args cells ranked) files) file "@/mutant"))
-      (let flags (select (== status 24) inputs (args "--nonfunc" inputs)))
+      (let inputs
+        (replacement (choose-text rank (args cells ranked) files) file "@/mutant"))
+      (let flags (choose-text (== status 24) inputs (args "--nonfunc" inputs)))
       (for mode 0 2
         (let command
-          (select
+          (choose-text
             (== mode 0)
             (args "audit --strict" flags)
             (args "build" (args flags "-o @/refused-grid"))))
@@ -288,10 +331,11 @@
     (need (== controls 228) "grid rejection pairs")
     (return controls))
 
-  (fn contracts ((s (ref Launch)) (listing bool)) unit
-    (uses linux (write s))
-    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+  (contract contracts (params (s (mut-ref Launch)) (listing bool)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615)))
 
+  (fn contracts (s listing)
     (let _ (fixture-group s "strict_corpus"))
     (let files (module-files "compiler"))
     (let (mut required)
@@ -300,7 +344,7 @@
           "arena lex parse fmt expand check mir vcgen kernel solver opt x64 elf64 tval direct wasm32 main")))
     (while (> (len required.data) 0)
       (decreases (len required.data))
-      (let file (join "/" (join (next-item (ref required)) ".blade")))
+      (let file (join "/" (join (next-item (mut-ref required)) ".blade")))
       (need (has files file) file))
 
     (let (mut passes)
@@ -308,7 +352,7 @@
         "DirectSources.ingest DirectProviders.load-inputs DirectImage.infer-stacks"))
     (while (> (len passes.data) 0)
       (decreases (len passes.data))
-      (let target (next-item (ref passes)))
+      (let target (next-item (mut-ref passes)))
       (execute s (args "build/blade_rel inspect --why-slow" (args target files)) 0)
       (require s
         (and
@@ -395,10 +439,10 @@
     (execute s (args boot "-o @/blade0") 0)
     (let ledger "test/blade/compiler/stage0.cases")
     (let tiers "build/blade1 build/blade_rel")
-    (let command (select listing "@/check --list @/blade0" "@/check @/blade0"))
+    (let command (choose-text listing "@/check --list @/blade0" "@/check @/blade0"))
     (execute s (args command (args tiers (args ledger files))) 0)
     (need (== (write 1 s.output) (len s.output)) "report")
-    (let valid "(spec (ensures (== result n)))")
+    (let valid "(ensures (== result n))")
     (probe s "16" valid)
     (execute s "build/blade_rel audit @/probe.blade" 0)
     (execute s (args boot "@/probe.blade -o @/control") 0)
@@ -406,7 +450,7 @@
       (args (args "@/check @/blade0 build/blade1 build/blade_rel" "@/gaps") files))
     (let gaps (load ledger))
     (let (mut cursor) (Cursor gaps))
-    (save (path s "@/gaps") (join (next-item (ref cursor)) " 0\n"))
+    (save (path s "@/gaps") (join (next-item (mut-ref cursor)) " 0\n"))
     (reject s check-gaps "stage-0 delta size")
     (save (path s "@/gaps") "")
     (reject s check-gaps "missing stage-0 delta")
@@ -428,20 +472,20 @@
         (Cursor
           "heap main mmap budget|steps step ceiling|backend-high backend step ceiling|backend-low backend step ceiling|frame stack mismatch|join unbalanced CFG join|unaligned not an instruction boundary|negative invalid RSP adjustment|misaligned invalid RSP adjustment")))
     (for i 0 9
-      (let (mut row) (type Cursor (Cursor (split (ref faults) 124))))
-      (let fault (next-item (ref row)))
+      (let (mut row) (type Cursor (Cursor (split (mut-ref faults) 124))))
+      (let fault (next-item (mut-ref row)))
       (reject s (args "@/mutate" (args fault inputs)) row.data))
 
     (probe s "24" valid)
     (reject s checker "stack mismatch")
-    (probe s "16" "(spec (requires true) (ensures (> result 0)))")
+    (probe s "16" "(requires true) (ensures (> result 0))")
     (reject s checker "pass")
     (let (mut rejected)
       (type Cursor
         (Cursor
-          "|(spec (requires false) (ensures (== result n)))|(spec (requires true) (ensures (== n n)))|(spec (requires true) (ensures (or (> result n) (not (> result n)))))")))
+          "|(requires false) (ensures (== result n))|(requires true) (ensures (== n n))|(requires true) (ensures (or (> result n) (not (> result n))))")))
     (for i 0 4
-      (probe s "16" (split (ref rejected) 124))
+      (probe s "16" (split (mut-ref rejected) 124))
       (execute s "build/blade_rel audit @/probe.blade" 4))
 
     (return

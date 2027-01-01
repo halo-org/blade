@@ -3,10 +3,11 @@
   (import Process NativeTest Diag Normalize Arena Lex Parse Check Mir Vcgen Solver
     Kernel Opt X64 Elf64 TVal)
 
-  (fn field32 ((bytes (slice u8)) (offset u64)) u64
+  (contract field32 (params (bytes (slice u8)) (offset u64)) (returns u64)
     (uses (read bytes))
-    (bounds (stack 128) (steps 1024))
+    (bounds (stack 128) (steps 1024)))
 
+  (fn field32 (bytes offset)
     (assert (<= (+ offset 4) (len bytes)))
     (let (mut value) (type u64 0))
     (for i 0 4
@@ -14,10 +15,12 @@
 
     (return value))
 
-  (fn records ((fs (slice Proc)) (image-size u64) (data (slice u8))) unit
+  (contract records (params (fs (slice Proc)) (image-size u64) (data (slice u8)))
+    (returns unit)
     (uses (read fs data))
-    (bounds (stack 1024) (steps 1099511627776))
+    (bounds (stack 1024) (steps 1099511627776)))
 
+  (fn records (fs image-size data)
     (let (mut pos) (+ 16 image-size))
     (for i 0 (len fs)
       (let f (ref (at fs i)))
@@ -46,106 +49,115 @@
     (assert (== pos (len data)))
     (return unit))
 
-  (fn sidecar-cuts ((fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (ref Buffer)))
-    unit
+  (contract sidecar-cuts
+    (params (fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (mut-ref Buffer)))
+    (returns unit)
     (uses (read fs o) (write cert))
-    (bounds (stack 2048) (steps 288230376151711744))
+    (bounds (stack 2048) (steps 288230376151711744)))
 
-    (let bytes cert.data)
+  (fn sidecar-cuts (fs entry o cert)
     (for cut 0 cert.used
-      (set! cert.data (window bytes 0 cut))
-      (assert (not (replay-image fs entry o cert))))
+      (let short (Buffer (window cert.data 0 cut) cert.used false))
+      (assert (not (replay-image fs entry o (ref short)))))
 
-    (set! cert.data bytes)
     (let start (+ 16 o.used))
     (let fields (/ (- cert.used start) 4))
     (for i 1 fields
       (let pos (+ start (* 4 i)))
       (let prev (- pos 4))
-      (let x (field32 bytes prev))
-      (let y (field32 bytes pos))
+      (let x (field32 cert.data prev))
+      (let y (field32 cert.data pos))
       (when (!= x y)
         (for j 0 4
-          (set! (at bytes (+ prev j)) (u8 (>> y (* j 8))))
-          (set! (at bytes (+ pos j)) (u8 (>> x (* j 8)))))
+          (set! (at cert.data (+ prev j)) (u8 (>> y (* j 8))))
+          (set! (at cert.data (+ pos j)) (u8 (>> x (* j 8)))))
 
         (assert (not (replay-image fs entry o cert)))
         (for j 0 4
-          (set! (at bytes (+ prev j)) (u8 (>> x (* j 8))))
-          (set! (at bytes (+ pos j)) (u8 (>> y (* j 8)))))))
+          (set! (at cert.data (+ prev j)) (u8 (>> x (* j 8))))
+          (set! (at cert.data (+ pos j)) (u8 (>> y (* j 8)))))))
 
     (assert (replay-image fs entry o cert))
     (return unit))
 
-  (fn displaced-records
-    ((fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (ref Buffer))) unit
+  (contract displaced-records
+    (params (fs (slice Proc)) (entry u64) (o (mut-ref Buffer)) (cert (ref Buffer)))
+    (returns unit)
     (uses linux (read fs cert) (write o))
-    (bounds (stack 2048) (heap 16777216) (steps 288230376151711744))
+    (bounds (stack 2048) (heap 16777216) (steps 288230376151711744)))
 
+  (fn displaced-records (fs entry o cert)
     (let size o.used)
     (let boundary (+ 16 size))
     (let n cert.used)
     (let tail (window cert.data boundary (- n boundary)))
     (let copy (mmap n))
     (let (mut shortened) (Buffer copy n false))
-    (let _ (append copy 0 (window cert.data 0 n)))
+    (let _ (append shortened.data 0 (window cert.data 0 n)))
     (assert (replay-image fs entry o (ref shortened)))
     (for drop 1 17
       (when (< drop size)
         (set! o.used (- size drop))
         (set! shortened.used (- n drop))
         (for j 0 4
-          (set! (at copy (+ 4 j)) (u8 (>> o.used (* j 8)))))
+          (set! (at shortened.data (+ 4 j)) (u8 (>> o.used (* j 8)))))
 
-        (assert (== (append copy (- boundary drop) tail) shortened.used))
+        (assert (== (append shortened.data (- boundary drop) tail) shortened.used))
         (assert (not (replay-image fs entry o (ref shortened))))))
 
     (set! o.used size)
-    (let _ (append copy 0 (window cert.data 0 n)))
+    (let _ (append shortened.data 0 (window cert.data 0 n)))
     (set! shortened.used (- n 4))
     (for i 0 (/ (len tail) 4)
       (let gap (* i 4))
       (let after (+ gap 4))
       (let rest (window tail after (- (len tail) after)))
       (let pos (+ boundary gap))
-      (assert (== (append copy pos rest) shortened.used))
+      (assert (== (append shortened.data pos rest) shortened.used))
       (assert (not (replay-image fs entry o (ref shortened))))
-      (let _ (append copy pos (window tail gap 4))))
+      (let _ (append shortened.data pos (window tail gap 4))))
 
-    (assert (== (append copy boundary tail) n))
+    (assert (== (append shortened.data boundary tail) n))
     (set! shortened.used n)
     (assert (replay-image fs entry o (ref shortened)))
     (return unit))
 
-  (fn swapped-fields
-    ((fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (ref Buffer))) unit
+  (contract swapped-fields
+    (params (fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (mut-ref Buffer)))
+    (returns unit)
     (uses (read fs o) (write cert))
-    (bounds (stack 2048) (steps 288230376151711744))
+    (bounds (stack 2048) (steps 288230376151711744)))
 
+  (fn swapped-fields (fs entry o cert)
     (let boundary (+ 16 o.used))
-    (let tail (window cert.data boundary (- cert.used boundary)))
-    (assert (== (% (len tail) 4) 0))
-    (for i 0 (/ (len tail) 4)
+    (let size (- cert.used boundary))
+    (assert (== (% size 4) 0))
+    (for i 0 (/ size 4)
       (let a (* i 4))
       (for stride 1 4
         (let b (+ a (* stride 4)))
-        (when (and (< b (len tail)) (!= (field32 tail a) (field32 tail b)))
+        (when
+          (and
+            (< b size)
+            (!= (field32 cert.data (+ boundary a)) (field32 cert.data (+ boundary b))))
           (for pass 0 2
             (for j 0 4
-              (let old (at tail (+ a j)))
-              (set! (at tail (+ a j)) (at tail (+ b j)))
-              (set! (at tail (+ b j)) old))
+              (let old (at cert.data (+ boundary a j)))
+              (set! (at cert.data (+ boundary a j)) (at cert.data (+ boundary b j)))
+              (set! (at cert.data (+ boundary b j)) old))
 
             (assert (== (replay-image fs entry o cert) (== pass 1)))))))
 
     (assert (replay-image fs entry o cert))
     (return unit))
 
-  (fn rotated-lanes ((fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (ref Buffer)))
-    unit
+  (contract rotated-lanes
+    (params (fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (mut-ref Buffer)))
+    (returns unit)
     (uses (read fs o) (write cert))
-    (bounds (stack 2048) (steps 288230376151711744))
+    (bounds (stack 2048) (steps 288230376151711744)))
 
+  (fn rotated-lanes (fs entry o cert)
     (let start (+ 16 o.used))
     (for i start (- cert.used 8)
       (let a (at cert.data i))
@@ -162,11 +174,13 @@
     (assert (replay-image fs entry o cert))
     (return unit))
 
-  (fn repeated-columns
-    ((fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (ref Buffer))) unit
+  (contract repeated-columns
+    (params (fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (mut-ref Buffer)))
+    (returns unit)
     (uses (read fs o) (write cert))
-    (bounds (stack 2048) (steps 288230376151711744))
+    (bounds (stack 2048) (steps 288230376151711744)))
 
+  (fn repeated-columns (fs entry o cert)
     (let start (+ 16 o.used))
     (for i start (- cert.used 12)
       (let saved (at cert.data i))
@@ -182,11 +196,13 @@
     (assert (replay-image fs entry o cert))
     (return unit))
 
-  (fn entry-aliases ((fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (ref Buffer)))
-    unit
+  (contract entry-aliases
+    (params (fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (mut-ref Buffer)))
+    (returns unit)
     (uses (read fs o) (write cert))
-    (bounds (stack 2048) (steps 288230376151711744))
+    (bounds (stack 2048) (steps 288230376151711744)))
 
+  (fn entry-aliases (fs entry o cert)
     (let (mut pos) (+ 16 o.used))
     (for i 0 entry
       (let f (ref (at fs i)))
@@ -207,11 +223,13 @@
     (assert (replay-image fs entry o cert))
     (return unit))
 
-  (fn paired-addresses
-    ((fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (ref Buffer))) unit
+  (contract paired-addresses
+    (params (fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (mut-ref Buffer)))
+    (returns unit)
     (uses (read fs o) (write cert))
-    (bounds (stack 2048) (steps 288230376151711744))
+    (bounds (stack 2048) (steps 288230376151711744)))
 
+  (fn paired-addresses (fs entry o cert)
     (let (mut pos) (+ 16 o.used))
     (for i 0 (len fs)
       (let f (ref (at fs i)))
@@ -237,11 +255,13 @@
     (assert (== pos cert.used))
     (return unit))
 
-  (fn substituted-rows
-    ((fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (ref Buffer))) unit
+  (contract substituted-rows
+    (params (fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (mut-ref Buffer)))
+    (returns unit)
     (uses (read fs o) (write cert))
-    (bounds (stack 2048) (steps 288230376151711744))
+    (bounds (stack 2048) (steps 288230376151711744)))
 
+  (fn substituted-rows (fs entry o cert)
     (let (mut pos) (+ 16 o.used))
     (for i 0 (len fs)
       (let f (ref (at fs i)))
@@ -252,26 +272,24 @@
         (for j 1 rows
           (let src (+ pos (* 12 (- j 1))))
           (let dst (+ pos (* 12 j)))
-          (let a (window cert.data src 12))
-          (let b (window cert.data dst 12))
-          (when (not (same a b))
+          (when (not (same (window cert.data src 12) (window cert.data dst 12)))
             (for pass 0 2
               (for k 0 12
-                (let old (at a k))
-                (set! (at a k) (at b k))
-                (set! (at b k) old))
+                (let old (at cert.data (+ src k)))
+                (set! (at cert.data (+ src k)) (at cert.data (+ dst k)))
+                (set! (at cert.data (+ dst k)) old))
 
               (assert (== (replay-image fs entry o cert) (== pass 1)))))
-          (when (!= (field32 a 4) (field32 b 4))
-            (let root (field32 b 4))
-            (let loc (field32 b 8))
+          (when (!= (field32 cert.data (+ src 4)) (field32 cert.data (+ dst 4)))
+            (let root (field32 cert.data (+ dst 4)))
+            (let loc (field32 cert.data (+ dst 8)))
             (for k 4 12
-              (set! (at b k) (at a k)))
+              (set! (at cert.data (+ dst k)) (at cert.data (+ src k))))
 
             (assert (not (replay-image fs entry o cert)))
             (for k 0 4
-              (set! (at b (+ k 4)) (u8 (>> root (* k 8))))
-              (set! (at b (+ k 8)) (u8 (>> loc (* k 8)))))))
+              (set! (at cert.data (+ dst k 4)) (u8 (>> root (* k 8))))
+              (set! (at cert.data (+ dst k 8)) (u8 (>> loc (* k 8)))))))
 
         (set! pos (+ pos (* 12 rows)))))
 
@@ -279,11 +297,13 @@
     (assert (replay-image fs entry o cert))
     (return unit))
 
-  (fn plan-columns ((fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (ref Buffer)))
-    unit
+  (contract plan-columns
+    (params (fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (mut-ref Buffer)))
+    (returns unit)
     (uses (read fs o) (write cert))
-    (bounds (stack 2048) (steps 288230376151711744))
+    (bounds (stack 2048) (steps 288230376151711744)))
 
+  (fn plan-columns (fs entry o cert)
     (let (mut pos) (+ 16 o.used))
     (for i 0 (len fs)
       (let f (ref (at fs i)))
@@ -291,16 +311,24 @@
       (when f.live
         (set! pos (+ pos 8))
         (for index 1 f.end
-          (let row (window cert.data pos 12))
           (for lane 0 4
             (let root (+ 4 lane))
             (let loc (+ 8 lane))
-            (let before (^ (at row lane) (at row root) (at row loc)))
+            (let before
+              (^
+                (at cert.data (+ pos lane))
+                (at cert.data (+ pos root))
+                (at cert.data (+ pos loc))))
             (for pass 0 2
-              (set! (at row lane) (^ (at row lane) 0x81))
-              (set! (at row root) (^ (at row root) 0x18))
-              (set! (at row loc) (^ (at row loc) 0x99))
-              (assert (== (^ (at row lane) (at row root) (at row loc)) before))
+              (set! (at cert.data (+ pos lane)) (^ (at cert.data (+ pos lane)) 0x81))
+              (set! (at cert.data (+ pos root)) (^ (at cert.data (+ pos root)) 0x18))
+              (set! (at cert.data (+ pos loc)) (^ (at cert.data (+ pos loc)) 0x99))
+              (assert
+                (==
+                  (^
+                    (at cert.data (+ pos lane))
+                    (at cert.data (+ pos root))
+                    (at cert.data (+ pos loc))) before))
               (assert (== (replay-image fs entry o cert) (== pass 1)))))
 
           (set! pos (+ pos 12)))))
@@ -308,11 +336,13 @@
     (assert (== pos cert.used))
     (return unit))
 
-  (fn row-seams ((fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (ref Buffer)))
-    unit
+  (contract row-seams
+    (params (fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (mut-ref Buffer)))
+    (returns unit)
     (uses (read fs o) (write cert))
-    (bounds (stack 2048) (steps 288230376151711744))
+    (bounds (stack 2048) (steps 288230376151711744)))
 
+  (fn row-seams (fs entry o cert)
     (let (mut pos) (+ 16 o.used))
     (for i 0 (len fs)
       (let f (ref (at fs i)))
@@ -321,29 +351,30 @@
         (set! pos (+ pos 8))
         (for index 1 f.end
           (when (> index 1)
-            (let seam (window cert.data (- pos 4) 8))
             (for lane 0 4
               (let other (- 7 lane))
-              (let prior (at seam lane))
-              (let next (at seam other))
+              (let prior (at cert.data (+ (- pos 4) lane)))
+              (let next (at cert.data (+ (- pos 4) other)))
               (let mask (u8 (<< (u64 17) lane)))
-              (set! (at seam lane) (^ prior mask))
-              (set! (at seam other) (^ next mask))
+              (set! (at cert.data (+ (- pos 4) lane)) (^ prior mask))
+              (set! (at cert.data (+ (- pos 4) other)) (^ next mask))
               (assert (not (replay-image fs entry o cert)))
-              (set! (at seam lane) prior)
+              (set! (at cert.data (+ (- pos 4) lane)) prior)
               (assert (not (replay-image fs entry o cert)))
-              (set! (at seam other) next)
+              (set! (at cert.data (+ (- pos 4) other)) next)
               (assert (replay-image fs entry o cert))))
           (set! pos (+ pos 12)))))
 
     (assert (== pos cert.used))
     (return unit))
 
-  (fn mapped-edits ((fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (ref Buffer)))
-    unit
+  (contract mapped-edits
+    (params (fs (slice Proc)) (entry u64) (o (mut-ref Buffer)) (cert (mut-ref Buffer)))
+    (returns unit)
     (uses (read fs) (write o cert))
-    (bounds (stack 2048) (steps 288230376151711744))
+    (bounds (stack 2048) (steps 288230376151711744)))
 
+  (fn mapped-edits (fs entry o cert)
     (let (mut pos) (+ 16 o.used))
     (for i 0 (len fs)
       (let f (ref (at fs i)))
@@ -395,22 +426,24 @@
     (assert (== pos cert.used))
     (return unit))
 
-  (fn backend
-    ((fs (mut-slice Proc))
+  (contract backend
+    (params
+      (fs (mut-slice Proc))
       (entry u64)
       (release bool)
-      (o (ref Buffer))
-      (cert (ref Buffer))) u64
+      (o (mut-ref Buffer))
+      (cert (mut-ref Buffer))) (returns u64)
     (uses linux (write fs o cert))
-    (bounds (stack 12288) (steps 900719925474099200))
+    (bounds (stack 12288) (steps 900719925474099200)))
 
+  (fn backend (fs entry release o cert)
     (let (mut scratch) (type (array u8 8192)))
     (let (mut plan) (Buffer scratch 0 false))
     (let (mut tally) (type Score))
-    (let s (ref tally))
-    (expect s (link fs entry release (ref plan)) 70)
-    (expect s (replay-image fs entry o cert) 71)
-    (expect s (same (window o.data 0 o.used) (window plan.data 0 plan.used)) 72)
+    (let s (mut-ref tally))
+    (expect-result (link fs entry release (mut-ref plan)) 70 s)
+    (expect-result (replay-image fs entry o cert) 71 s)
+    (expect-result (same (window o.data 0 o.used) (window plan.data 0 plan.used)) 72 s)
     (assert (>= cert.used (+ 16 o.used)))
     (assert (same (window cert.data 0 4) "BTV1"))
     (assert (same (window cert.data 16 o.used) (window o.data 0 o.used)))
@@ -433,18 +466,18 @@
     (substituted-rows fs entry o cert)
     (swapped-fields fs entry o cert)
     (assert (not (replay-image fs (len fs) o cert)))
-    (for side 0 2
-      (let target (select (== side 0) o cert))
-      (let full target.data)
-      (set! target.data (window full 0 (- target.used 1)))
-      (assert (not (replay-image fs entry o cert)))
-      (set! target.data (window full 0 target.used))
-      (assert (replay-image fs entry o cert))
-      (set! target.error true)
-      (assert (not (replay-image fs entry o cert)))
-      (set! target.error false)
-      (set! target.data full))
-
+    (let (mut short-o) (Buffer (window o.data 0 (- o.used 1)) o.used false))
+    (assert (not (replay-image fs entry (ref short-o) cert)))
+    (let (mut exact-o) (Buffer (window o.data 0 o.used) o.used false))
+    (assert (replay-image fs entry (ref exact-o) cert))
+    (set! exact-o.error true)
+    (assert (not (replay-image fs entry (ref exact-o) cert)))
+    (let (mut short-cert) (Buffer (window cert.data 0 (- cert.used 1)) cert.used false))
+    (assert (not (replay-image fs entry o (ref short-cert))))
+    (let (mut exact-cert) (Buffer (window cert.data 0 cert.used) cert.used false))
+    (assert (replay-image fs entry o (ref exact-cert)))
+    (set! exact-cert.error true)
+    (assert (not (replay-image fs entry o (ref exact-cert))))
     (for i 1 cert.used
       (let before (at cert.data (- i 1)))
       (let after (at cert.data i))
@@ -505,46 +538,49 @@
       (for i 0 cert.used
         (let saved (at cert.data i))
         (set! (at cert.data i) (^ saved mask))
-        (expect s (not (replay-image fs entry o cert)) 73)
+        (expect-result (not (replay-image fs entry o cert)) 73 s)
         (set! (at cert.data i) saved))
 
       (for i 0 o.used
         (let saved (at o.data i))
         (set! (at o.data i) (^ saved mask))
-        (expect s (not (replay-image fs entry o cert)) 74)
+        (expect-result (not (replay-image fs entry o cert)) 74 s)
         (set! (at cert.data (+ 16 i)) (^ saved mask))
-        (expect s (not (replay-image fs entry o cert)) 75)
+        (expect-result (not (replay-image fs entry o cert)) 75 s)
         (set! (at cert.data (+ 16 i)) saved)
         (set! (at o.data i) saved)))
 
     (set! cert.used (- cert.used 1))
-    (expect s (not (replay-image fs entry o cert)) 76)
+    (expect-result (not (replay-image fs entry o cert)) 76 s)
     (set! cert.used (+ cert.used 2))
-    (expect s (not (replay-image fs entry o cert)) 77)
+    (expect-result (not (replay-image fs entry o cert)) 77 s)
     (set! cert.used (- cert.used 1))
     (set! o.used (- o.used 1))
-    (expect s (not (replay-image fs entry o cert)) 78)
+    (expect-result (not (replay-image fs entry o cert)) 78 s)
     (set! o.used (+ o.used 2))
-    (expect s (not (replay-image fs entry o cert)) 79)
+    (expect-result (not (replay-image fs entry o cert)) 79 s)
     (set! o.used (- o.used 1))
-    (expect s (replay-image fs entry o cert) 80)
+    (expect-result (replay-image fs entry o cert) 80 s)
     (report tally.checks)
     (return 0))
 
-  (fn artifact-buffer ((file (slice u8))) Buffer
+  (contract artifact-buffer (params (file (slice u8))) (returns Buffer)
     (uses linux (read file))
-    (bounds (stack 16384) (heap 4194304) (steps 1152921504606846976))
+    (bounds (stack 16384) (heap 4194304) (steps 1152921504606846976)))
 
+  (fn artifact-buffer (file)
     (let data (load file))
     (let copy (mmap (+ (len data) 1)))
-    (return (Buffer copy (append copy 0 data) false)))
+    (let used (append copy 0 data))
+    (return (Buffer copy used false)))
 
-  (fn main () u64
-    (uses linux)
-    (bounds (stack 65536) (heap 33554432) (steps 18446744073709551615))
+  (contract main (params) (returns u64)
+    (uses linux (trust Arena.mmap))
+    (bounds (stack 65536) (heap 33554432) (steps 18446744073709551615)))
 
+  (fn main ()
     (need (== (argc) 5) "replay MODE SOURCE IMAGE CERTIFICATE")
     (let source (load (argv 2)))
     (let (mut image) (artifact-buffer (argv 3)))
     (let (mut cert) (artifact-buffer (argv 4)))
-    (return (compile source (same (argv 1) "release") (ref image) (ref cert)))))
+    (return (compile source (same (argv 1) "release") (mut-ref image) (mut-ref cert)))))

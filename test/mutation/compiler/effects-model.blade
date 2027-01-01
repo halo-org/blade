@@ -1,32 +1,56 @@
 (module EffectModel
-  (export execute-case vectors emit)
+  (export effect-setup execute-case vectors emit)
   (import DirectEffects DirectContext DirectSources DirectGenerics Lex Parse Staging
     Process ChildProbe)
 
-  (fn emit ((value u64)) unit
-    (uses linux)
-    (bounds (stack 1024) (steps 8192))
+  (contract effect-setup (params (c (mut-ref Driver))) (returns unit)
+    (uses linux (write c))
+    (bounds (stack 32768) (heap 37748736) (steps 2305843009213693952)))
 
+  (fn effect-setup (c)
+    (setup c)
+    (set! c.flow (view-as u32 (mmap 1048576)))
+    (set! c.catches (view-as Catch (mmap 1024))))
+
+  (contract emit (params (value u64)) (returns unit)
+    (uses linux)
+    (bounds (stack 1024) (steps 8192)))
+
+  (fn emit (value)
     (let (mut data) (type (array u64 1)))
     (set! (at data 0) value)
     (let _ (write 1 (view-as u8 data)))
     unit)
 
-  (fn execute-case
-    ((p (ref Predictor)) (status u64) (sources (slice u8)) (checking bool) (trace bool))
-    unit
-    (uses linux (read p sources))
-    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+  (contract checked-links (params (tokens (mut-slice Token))) (returns (mut-slice u8))
+    (uses (write tokens))
+    (bounds (stack 512) (steps 1048576)))
 
+  (fn checked-links (tokens)
+    (assert (== (len tokens) 262144))
+    (assert (<= (len tokens) 1537228672809129301))
+    (link-space (window tokens 0 262144)))
+
+  (contract execute-case
+    (params
+      (p (ref Predictor))
+      (status u64)
+      (sources (slice u8))
+      (checking bool)
+      (trace bool)) (returns unit)
+    (uses (trust Session.linux-io) linux (read p sources))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615)))
+
+  (fn execute-case (p status sources checking trace)
     (when (child status)
       (let (mut driver) (type Driver))
-      (let c (ref driver))
-      (setup c)
+      (let c (mut-ref driver))
+      (effect-setup c)
       (let tokens (view-as Token (mmap 3145728)))
       (let (mut parts) (Cursor sources))
       (while (> (len parts.data) 0)
         (decreases (len parts.data))
-        (let item (split (ref parts) 124))
+        (let item (split (mut-ref parts) 124))
         (if (== (at item 0) 40)
           (body
             (input c p tokens item))
@@ -38,20 +62,19 @@
       (when c.effects
         (set! c.tags 1)
         (set! c.open-head 1)
-        (let links (view-as Evidence (link-space tokens)))
+        (let links (view-as Evidence (checked-links tokens)))
         (set! (at links 0 mask) 1)
-        (let flow (view-as u32 (window (view-as u8 tokens) 2097152 1048576)))
         (for i 0 (* 4 c.count)
           (set! (at c.values i) (span-record 1 1 1 1))
-          (set! (at flow i) 1)))
+          (set! (at c.flow i) 1)))
       (when (not (prepare-modules c tokens checking))
         (let _ (exit-group 4)))
       (when (and (not c.effects) (> c.file-count 1))
-        (index-visibility c
-          (window (view-as u8 tokens) 0 262144)
-          (view-as u64 (window (view-as u8 tokens) 1310720 512))))
+        (set! c.visibility (mmap 262144))
+        (set! c.import-masks (view-as u64 (mmap 512)))
+        (index-visibility c))
       (when (!= c.pure-roots 0)
-        (when (not c.effects) (set! c.nodes (window c.nodes 0 c.count)))
+        (when (not c.effects) (trim-nodes c.count c))
         (let checked (view-as u64 (mmap 32768)))
         (for i 0 c.globals
           (set! (at checked i) 0xffffffffffffffff))
@@ -64,24 +87,24 @@
         (check-pure c (window checked 0 c.globals))
         (let _ (write 1 (view-as u8 (window checked 0 c.globals)))))
       (emit c.boundary)
-      (when (not c.effects) (set! c.nodes (window c.nodes 0 c.count)))
+      (when (not c.effects) (trim-nodes c.count c))
       (when (and (!= c.entry 0) (not checking)) (emit (fx-entry c c.entry)))
       (when c.effects
-        (let bytes (view-as u8 tokens))
-        (let _ (write 1 (window bytes 0 (* 64 c.globals))))
-        (let _ (write 1 (window (link-space tokens) 0 1024)))
-        (let _ (write 1 (window bytes 1311744 (* 8 c.globals))))
+        (let _ (write 1 (window (view-as u8 tokens) 0 (* 64 c.globals))))
+        (let _ (write 1 (window (checked-links tokens) 0 1024)))
+        (let _ (write 1 (window (view-as u8 tokens) 1311744 (* 8 c.globals))))
         (let _ (write 1 (view-as u8 (window c.catches 0 c.tags)))))
       (snapshot c)
       (let _ (exit-group 0))))
 
-  (fn vectors ((p (ref Predictor)) (file (slice u8))) unit
-    (uses linux (read p file))
-    (bounds (stack 524288) (heap 34359738368) (steps 18446744073709551615))
+  (contract vectors (params (p (ref Predictor)) (file (slice u8))) (returns unit)
+    (uses (trust Session.linux-io) linux (read p file))
+    (bounds (stack 524288) (heap 34359738368) (steps 18446744073709551615)))
 
+  (fn vectors (p file)
     (let (mut rows) (Cursor (load file)))
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
-      (let (mut row) (Cursor (split (ref rows) 10)))
-      (let status (decimal (split (ref row) 124)))
+      (let (mut row) (Cursor (split (mut-ref rows) 10)))
+      (let status (decimal (split (mut-ref row) 124)))
       (execute-case p status row.data false false))))

@@ -16,27 +16,30 @@
     (mutant (slice u8))
     (raw (slice u8))
     (format (slice u8))
-    (line (mut-slice u8)))
+    (line (array u8 1024)))
 
-  (fn commands ((s (ref Launch))) Commands
-    (uses linux (read s))
-    (bounds (stack 4096) (heap 66560) (steps 8796093022208))
+  (contract commands (params (directory (slice u8))) (returns Commands)
+    (uses linux (read directory))
+    (bounds (stack 4096) (heap 66560) (steps 8796093022208)))
 
-    (let image (path s "@/image"))
+  (fn commands (directory)
+    (let (mut line) (type (array u8 1024)))
+    (let image (join directory "/image"))
     (let verify (args "verify" image))
-    (let raw (path s "@/raw.blade"))
+    (let raw (join directory "/raw.blade"))
     (return
       (Commands image
         (args dev verify)
         (args release verify)
-        (path s "@/mutant.blade") raw
-        (args release (args "fmt" raw))
-        (mmap 1024))))
+        (join directory "/mutant.blade") raw
+        (args release (args "fmt" raw)) line)))
 
-  (fn build-image ((s (ref Launch)) (cmd (ref Commands)) (build (slice u8))) u64
-    (uses linux (write s) (read cmd build))
-    (bounds (stack 65536) (heap 65536) (steps 144115188075855872))
+  (contract build-image
+    (params (s (mut-ref Launch)) (cmd (ref Commands)) (build (slice u8))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read cmd build))
+    (bounds (stack 65536) (heap 65536) (steps 144115188075855872)))
 
+  (fn build-image (s cmd build)
     (let image cmd.image)
     (remove image)
     (let code (invoke s build false))
@@ -45,9 +48,10 @@
       (no-output s image)
       (if (== code 6)
         (body
-          (require s (has s.errors "Unproved VC:") "expected a proof diagnostic"))
+          (let ok1 (has s.errors "Unproved VC:"))
+          (require s ok1 "expected a proof diagnostic"))
         (body
-          (require s
+          (let ok2
             (or
               (and
                 (== code 8)
@@ -73,8 +77,8 @@
                   (has s.errors
                     "error[E053]: function 'target-ok' exceeds declared steps budget")
                   (has s.errors
-                    "error[E053]: function 'ip-literal' exceeds declared steps budget"))))
-            "unexpected build failure")))
+                    "error[E053]: function 'ip-literal' exceeds declared steps budget")))))
+          (require s ok2 "unexpected build failure")))
       (return code))
     (require s (== (len s.errors) 0) "unexpected compiler diagnostic")
     (fresh s image)
@@ -82,11 +86,16 @@
     (execute s cmd.verify-dev 0)
     (return 0))
 
-  (fn run-image
-    ((s (ref Launch)) (cmd (ref Commands)) (build (slice u8)) (test (slice u8))) Verdict
-    (uses linux (write s) (read cmd build test))
-    (bounds (stack 67584) (heap 81920) (steps 216172782113783808))
+  (contract run-image
+    (params
+      (s (mut-ref Launch))
+      (cmd (ref Commands))
+      (build (slice u8))
+      (test (slice u8))) (returns Verdict)
+    (uses (trust Process.scoped-address) linux (write s) (read cmd build test))
+    (bounds (stack 67584) (heap 81920) (steps 216172782113783808)))
 
+  (fn run-image (s cmd build test)
     (let code (build-image s cmd build))
     (when (!= code 0) (return (classify-mutation code 0)))
     (let result (invoke s test false))
@@ -94,43 +103,53 @@
     (require s (or (== result 0) (== result 255)) "expected success or assertion trap")
     (return (classify-mutation code result)))
 
-  (fn check-image ((s (ref Launch)) (build (slice u8)) (test (slice u8))) Verdict
-    (uses linux (write s) (read build test))
-    (bounds (stack 69632) (heap 132096) (steps 288230376151711744))
+  (contract check-image
+    (params (s (mut-ref Launch)) (build (slice u8)) (test (slice u8))) (returns Verdict)
+    (uses (trust Process.scoped-address) linux (write s) (read build test))
+    (bounds (stack 69632) (heap 132096) (steps 288230376151711744)))
 
-    (let cmd (commands s))
+  (fn check-image (s build test)
+    (let cmd (commands (join s.directory "")))
     (return (run-image s (ref cmd) build test)))
 
-  (fn scalar-sha
-    ((s (ref Launch)) (command (slice u8)) (source (slice u8)) (tail (slice u8)))
-    Verdict
-    (uses linux (write s) (read command source tail))
-    (bounds (stack 131072) (heap 16777216) (steps 576460752303423488))
+  (contract scalar-sha
+    (params
+      (s (mut-ref Launch))
+      (command (slice u8))
+      (source (slice u8))
+      (tail (slice u8))) (returns Verdict)
+    (uses (trust Process.scoped-address) linux (write s) (read command source tail))
+    (bounds (stack 131072) (heap 16777216) (steps 576460752303423488)))
 
+  (fn scalar-sha (s command source tail)
     (let file (path s "@/scalar-sha.blade"))
     (save file (substitute source "(intrinsic sha256-block)" ""))
     (return (check-image s (args command (args file tail)) "@/image")))
 
-  (fn edit
-    ((s (ref Launch))
-      (cmd (ref Commands))
+  (contract edit
+    (params
+      (s (mut-ref Launch))
+      (cmd (mut-ref Commands))
       (source (slice u8))
       (file (slice u8))
       (site (ref Mutation))
-      (index u64)) unit
-    (uses linux (write s cmd) (read source file site))
-    (bounds (stack 131072) (heap 131072) (steps 144115188075855872))
+      (index u64)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s cmd) (read source file site))
+    (bounds (stack 131072) (heap 131072) (steps 144115188075855872)))
 
+  (fn edit (s cmd source file site index)
     (let (mut buf) (type (array u8 40960)))
     (let size (emit-mutant source site buf))
     (need (> size 0) "failed to emit mutation")
-    (let line cmd.line)
-    (let start (append line (append line 0 release) " mutate --index "))
+    (let line (window cmd.line 0 1024))
+    (let cc (append line 0 release))
+    (let start (append line cc " mutate --index "))
     (let pos (+ start (u64-to-dec (window line start 20) index)))
-    (let end (append line (append line pos " ") file))
+    (let sep (append line pos " "))
+    (let end (append line sep file))
     (execute s (window line 0 end) 0)
-    (require s
-      (and (> (len s.output) 0) (not (same s.output source))) "unchanged mutation")
+    (let ok1 (and (> (len s.output) 0) (not (same s.output source))))
+    (require s ok1 "unchanged mutation")
     (let changed cmd.mutant)
     (remove changed)
     (save changed s.output)
@@ -142,40 +161,44 @@
       (remove raw)
       (save raw bytes)
       (execute s cmd.format 0)
-      (require s (same s.output (window cli 0 n)) "CLI and engine edits disagree"))
+      (let ok2 (same s.output (window cli 0 n)))
+      (require s ok2 "CLI and engine edits disagree"))
     (return unit))
 
   (const BTreeFile (slice u8) "std/collections/btree.blade")
 
-  (fn record-probe
-    ((s (ref Launch))
+  (contract record-probe
+    (params
+      (s (mut-ref Launch))
       (source (slice u8))
       (command (slice u8))
       (tail (slice u8))
-      (tree bool)) Verdict
-    (uses linux (write s) (read source command tail))
-    (bounds (stack 131072) (heap 16777216) (steps 576460752303423488))
+      (tree bool)) (returns Verdict)
+    (uses (trust Process.scoped-address) linux (write s) (read source command tail))
+    (bounds (stack 131072) (heap 16777216) (steps 576460752303423488)))
 
+  (fn record-probe (s source command tail tree)
     (let image (path s "@/image"))
     (let sealed (load image))
-    (let (mut opened) (type (slice u8) ""))
+    (let (mut opened) (type Cursor (Cursor "")))
     (if tree
       (body
         (let one (substitute source "(type BTree BTreeState)" ""))
         (let two (substitute one "(struct BTreeState" "(struct BTree (open-record)"))
-        (set! opened (substitute two "(BTreeState " "(BTree ")))
+        (let updated1 (substitute two "(BTreeState " "(BTree "))
+        (set-text (mut-ref opened) updated1))
       (body
         (let one (substitute source "(type JsonReader JsonDecode)" ""))
         (let two
           (substitute one "(struct JsonDecode" "(struct JsonReader (open-record)"))
-        (set! opened (substitute two "(type JsonDecode)" "(type JsonReader)"))))
+        (let updated2 (substitute two "(type JsonDecode)" "(type JsonReader)"))
+        (set-text (mut-ref opened) updated2)))
     (let file (path s "@/open.blade"))
     (remove file)
-    (save file opened)
+    (save file opened.data)
     (let build (args command "@/open.blade"))
-    (require s
-      (== (check-image s (args build tail) "@/image") Verdict.Survived)
-      "opening the record changed the model test")
+    (let ok1 (== (check-image s (args build tail) "@/image") Verdict.Survived))
+    (require s ok1 "opening the record changed the model test")
     (need (same sealed (load image)) "opening the record changed the image")
     (let probe
       (args build
@@ -188,38 +211,41 @@
       "layout test did not build")
     (return result))
 
-  (fn rfc-image ((s (ref Launch)) (file (slice u8)) (extra (slice u8))) Verdict
-    (uses linux (write s) (read file extra))
-    (bounds (stack 131072) (heap 1048576) (steps 576460752303423488))
+  (contract rfc-image (params (s (mut-ref Launch)) (file (slice u8)) (extra (slice u8)))
+    (returns Verdict)
+    (uses (trust Process.scoped-address) linux (write s) (read file extra))
+    (bounds (stack 131072) (heap 1048576) (steps 576460752303423488)))
 
+  (fn rfc-image (s file extra)
     (let command (args release "--internal-release --nonfunc --invariants"))
     (let image (path s "@/rfc"))
     (remove image)
     (execute s (args (args command file) (args extra "-o @/rfc")) 0)
     (fresh s image)
     (execute s (args release "verify @/rfc") 8)
-    (require s
-      (has s.errors "constant-time '(ct)' check failed")
-      "unexpected RFC verifier result")
+    (let ok1 (has s.errors "constant-time '(ct)' check failed"))
+    (require s ok1 "unexpected RFC verifier result")
     (let status (invoke s "@/rfc" false))
     (require s
       (and (== (len s.errors) 0) (or (== status 0) (== status 255)))
       "RFC vector execution failed")
     (return (classify-mutation 0 status)))
 
-  (fn supplement
-    ((s (ref Launch))
+  (contract supplement
+    (params
+      (s (mut-ref Launch))
       (command (slice u8))
       (file (slice u8))
       (extra (slice u8))
       (model bool)
-      (mutant bool)) Verdict
-    (uses linux (write s) (read command file extra))
-    (bounds (stack 131072) (heap 16777216) (steps 576460752303423488))
+      (mutant bool)) (returns Verdict)
+    (uses (trust Process.scoped-address) linux (write s) (read command file extra))
+    (bounds (stack 131072) (heap 16777216) (steps 576460752303423488)))
 
+  (fn supplement (s command file extra model mutant)
     (when (same extra "test/blade/stdlib/std_chacha20.blade")
       (return (rfc-image s file extra)))
-    (let (mut input) (type (slice u8) file))
+    (let (mut input) (type Cursor (Cursor file)))
     (when model
       (let source (load file))
       (let guard
@@ -227,10 +253,11 @@
           "(> n (- 0xffffffffffffffff r.offset))"))
       (need (has source guard) "expected total offset guard")
       (let reduced (substitute source "0xffffffffffffffff" "0x1ffff"))
-      (set! input (path s "@/reduced.blade"))
-      (remove input)
-      (save input reduced))
-    (let build (args (args command input) (args extra "-o @/image")))
+      (let updated3 (path s "@/reduced.blade"))
+      (set-text (mut-ref input) updated3)
+      (remove input.data)
+      (save input.data reduced))
+    (let build (args (args command input.data) (args extra "-o @/image")))
     (let result (check-image s build "@/image"))
     (require s
       (and
@@ -243,11 +270,13 @@
 
   (const CsvFile (slice u8) "std/encoding/csv.blade")
 
-  (fn edge-test ((s (ref Launch)) (command (slice u8)) (source (slice u8)) (probe u64))
-    Verdict
-    (uses linux (write s) (read command source))
-    (bounds (stack 131072) (heap 134217728) (steps 576460752303423488))
+  (contract edge-test
+    (params (s (mut-ref Launch)) (command (slice u8)) (source (slice u8)) (probe u64))
+    (returns Verdict)
+    (uses (trust Process.scoped-address) linux (write s) (read command source))
+    (bounds (stack 131072) (heap 134217728) (steps 576460752303423488)))
 
+  (fn edge-test (s command source probe)
     (let model (library-model source probe))
     (let target (path s "@/edge.blade"))
     (remove target)
@@ -259,9 +288,10 @@
       "limit model must compile and verify")
     (return verdict))
 
-  (fn limit-site ((utf8 bool) (index u64)) bool
-    (bounds (stack 64) (steps 128))
+  (contract limit-site (params (utf8 bool) (index u64)) (returns bool)
+    (bounds (stack 64) (steps 128)))
 
+  (fn limit-site (utf8 index)
     (return
       (select utf8
         (or
@@ -271,55 +301,60 @@
           (and (>= index 123) (<= index 125)))
         (or (and (>= index 71) (<= index 73)) (== index 85)))))
 
-  (fn limit-model ((source (slice u8)) (utf8 bool) (index u64)) (slice u8)
+  (contract limit-model (params (source (slice u8)) (utf8 bool) (index u64))
+    (returns (slice u8))
     (uses linux (read source))
-    (bounds (stack 4096) (heap 16777216) (steps 562949953421312))
+    (bounds (stack 4096) (heap 16777216) (steps 562949953421312)))
 
+  (fn limit-model (source utf8 index)
     (let guard "0xffffffff) (return")
     (let omitted (== index (select utf8 38 71)))
     (need (!= omitted (has source guard)) "expected upper bound mutation")
-    (let (mut data) (type (slice u8) source))
-    (when (not omitted) (set! data (substitute source guard "127) (return")))
+    (let (mut data) (type Cursor (Cursor source)))
+    (when (not omitted)
+      (let updated4 (substitute source guard "127) (return"))
+      (set-text (mut-ref data) updated4))
     (when utf8
       (let scalar-limit
-        (substitute data "(assert (<= size 4294967295))" "(assert (<= size 128))"))
+        (substitute data.data "(assert (<= size 4294967295))" "(assert (<= size 128))"))
       (when (== index 123)
         (need
           (not (has scalar-limit "4294967295) (return"))
           "expected omitted validator limit")
         (return scalar-limit))
       (return (substitute scalar-limit "4294967295) (return" "127) (return")))
-    (let size (substitute data "(for i 0 4294967295" "(for i 0 127"))
+    (let size (substitute data.data "(for i 0 4294967295" "(for i 0 127"))
     (return (substitute size "(assert (<= n 4294967295))" "(assert (<= n 128))")))
 
-  (fn bounded-test
-    ((s (ref Launch))
+  (contract bounded-test
+    (params
+      (s (mut-ref Launch))
       (command (slice u8))
       (input (slice u8))
       (extra (slice u8))
       (utf8 bool)
-      (index u64)) Verdict
-    (uses linux (write s) (read command input extra))
-    (bounds (stack 131072) (heap 33554432) (steps 1152921504606846976))
+      (index u64)) (returns Verdict)
+    (uses (trust Process.scoped-address) linux (write s) (read command input extra))
+    (bounds (stack 131072) (heap 33554432) (steps 1152921504606846976)))
 
+  (fn bounded-test (s command input extra utf8 index)
     (let source (load input))
     (when (and utf8 (== index 0))
       (let full (args (args command input) (args extra "-o @/image")))
-      (require s
-        (== (check-image s full "@/image valid") Verdict.Survived)
-        "full valid scalar control failed")
-      (require s
-        (== (check-image s full "@/image invalid") Verdict.Survived)
-        "full invalid scalar control failed"))
+      (let ok1 (== (check-image s full "@/image valid") Verdict.Survived))
+      (require s ok1 "full valid scalar control failed")
+      (let ok2 (== (check-image s full "@/image invalid") Verdict.Survived))
+      (require s ok2 "full invalid scalar control failed"))
     (let file (path s "@/reduced.blade"))
     (remove file)
     (save file (limit-model source utf8 index))
     (return (supplement s command file extra false false)))
 
-  (fn explain ((expected (ref Cursor)) (row (slice u8))) unit
+  (contract explain (params (expected (mut-ref Cursor)) (row (slice u8))) (returns unit)
     (uses linux (write expected) (read row))
-    (bounds (stack 4096) (steps 8796093022208))
+    (bounds (stack 4096) (steps 8796093022208)))
 
+  (fn explain (expected row)
     (let line (split expected 10))
     (need (same (window row 0 (- (len row) 1)) line) "unexpected survivor")
     (let reason (split expected 10))
@@ -328,16 +363,18 @@
       "missing equivalence reason")
     (return unit))
 
-  (fn campaign
-    ((s (ref Launch))
-      (totals (ref Totals))
-      (plan (ref Cursor))
-      (allowed (ref Cursor))
+  (contract campaign
+    (params
+      (s (mut-ref Launch))
+      (totals (mut-ref Totals))
+      (plan (mut-ref Cursor))
+      (allowed (mut-ref Cursor))
       (part u64)
-      (pieces u64)) unit
-    (uses linux (write s totals allowed plan))
-    (bounds (stack 1572864) (heap 1073741824) (steps 18446744073709551615))
+      (pieces u64)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s totals allowed plan))
+    (bounds (stack 1572864) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn campaign (s totals plan allowed part pieces)
     (let expected (decimal (split plan 124)))
     (let proofs (decimal (split plan 124)))
     (let rejected (decimal (split plan 124)))
@@ -351,7 +388,8 @@
     (let limited (or utf8 (same file CsvFile)))
     (let source (load file))
     (execute s (args release (args "fmt" file)) 0)
-    (require s (same s.output source) "campaign requires canonical input")
+    (let ok1 (same s.output source))
+    (require s ok1 "campaign requires canonical input")
     (let (mut tokens) (type (array Token 8192)))
     (let (mut nodes) (type (array Node 8192)))
     (let (mut spans) (type (array SourceSpan 8192)))
@@ -374,21 +412,22 @@
       (set! used (+ used n)))
 
     (execute s (args release (args "mutate --all" file)) 0)
-    (require s (same s.output (window rows 0 used)) "CLI and engine sites disagree")
+    (let ok2 (same s.output (window rows 0 used)))
+    (require s ok2 "CLI and engine sites disagree")
     (let command (args release "build --nonfunc --invariants"))
     (let tail (args closure "-o @/image"))
-    (let (mut cmd) (type Commands (commands s)))
+    (let (mut cmd) (type Commands (commands (join s.directory ""))))
     (let test (args cmd.image seed))
     (let baseline (run-image s (ref cmd) (args command (args file tail)) test))
     (require s (== baseline Verdict.Survived) "unmodified module failed")
     (let (mut trace) (type (array u8 40960)))
     (require s (== (== (len s.output) 0) (== (len seed) 0)) "unexpected baseline trace")
-    (let reference (window trace 0 (append trace 0 s.output)))
+    (let recorded (append trace 0 s.output))
+    (let reference (window trace 0 recorded))
     (let sha (same file "std/crypto/sha256.blade"))
     (when sha
-      (require s
-        (== (scalar-sha s command source tail) Verdict.Survived)
-        "scalar SHA-256 baseline failed"))
+      (let ok3 (== (scalar-sha s command source tail) Verdict.Survived))
+      (require s ok3 "scalar SHA-256 baseline failed"))
     (let build (path s (args command (args "@/mutant.blade" tail))))
     (let scalar-build (args command (args "@/mutant.blade" (args extra "-o @/image"))))
     (when utf8
@@ -407,16 +446,15 @@
     (let tree (same file BTreeFile))
     (let layout (or tree model))
     (when layout
-      (require s
-        (== (record-probe s source command tail tree) Verdict.Survived)
-        "unmodified record probe failed"))
+      (let ok4 (== (record-probe s source command tail tree) Verdict.Survived))
+      (require s ok4 "unmodified record probe failed"))
     (when (> (len extra) 0)
-      (require s
+      (let ok5
         (==
           (select limited
             (bounded-test s command file extra utf8 0)
-            (supplement s command file extra model false)) Verdict.Survived)
-        "baseline supplement failed"))
+            (supplement s command file extra model false)) Verdict.Survived))
+      (require s ok5 "baseline supplement failed"))
     (let models totals.models)
     (let survivors totals.equivalent)
     (let tests totals.tests)
@@ -424,7 +462,7 @@
     (let prior totals.rejected)
     (for i first end
       (let site (ref (at sites i)))
-      (edit s (ref cmd) source file site (+ i 1))
+      (edit s (mut-ref cmd) source file site (+ i 1))
       (let index (+ i 1))
       (let probe (probe-for file index))
       (let repeats (and (same file WriteFile) (== site.change Change.OmitStore)))
@@ -436,17 +474,17 @@
       (let (mut verdict) (type Verdict Verdict.Survived))
       (if (probe-only probe index (window source site.start (- site.end site.start)))
         (body
-          (require s
-            (== (build-image s (ref cmd) build) 0) "model requires verified mutant"))
+          (let ok6 (== (build-image s (ref cmd) build) 0))
+          (require s ok6 "model requires verified mutant"))
         (body
           (set! verdict
             (run-image s
               (ref cmd)
-              (select scalar-path scalar-build build)
-              (select scalar-path control (select repeats cmd.image test))))))
+              (choose-text scalar-path scalar-build build)
+              (choose-text scalar-path control (choose-text repeats cmd.image test))))))
       (when sha
         (let scalar (scalar-sha s command (load cmd.mutant) tail))
-        (require s
+        (let ok7
           (and
             (!= scalar Verdict.Survived)
             (or
@@ -454,8 +492,8 @@
               (and
                 (== verdict Verdict.Survived)
                 (== scalar Verdict.TestKilled)
-                (< site.start (find source "(fn compress-input")))))
-          "unexpected SHA-256 dispatch or scalar verdict")
+                (< site.start (find source "(fn compress-input"))))))
+        (require s ok7 "unexpected SHA-256 dispatch or scalar verdict")
         (set! verdict scalar))
       (when
         (and
@@ -465,7 +503,8 @@
           (not (same reference s.output)))
         (set! verdict Verdict.TestKilled))
       (when (and layout (== verdict Verdict.Survived))
-        (require s (same reference s.output) "surviving model trace differs")
+        (let ok8 (same reference s.output))
+        (require s ok8 "surviving model trace differs")
         (set! verdict
           (record-probe s (load (path s "@/mutant.blade")) command tail tree)))
       (let scaled (or (!= probe Probe.NoProbe) limit (and model (== index 227))))
@@ -477,7 +516,8 @@
         (and
           (== verdict Verdict.Survived)
           (and (> (len extra) 0) (or (not (or model limited)) scaled)))
-        (require s (same reference s.output) "surviving trace differs")
+        (let ok9 (same reference s.output))
+        (require s ok9 "surviving trace differs")
         (let mutant (path s "@/mutant.blade"))
         (set! verdict
           (select limit
@@ -485,9 +525,8 @@
             (supplement s command mutant extra model true))))
       (when (!= probe Probe.NoProbe)
         (require s (== verdict Verdict.Survived) "expected limit survivor")
-        (require s
-          (== (edge-test s command source probe) Verdict.Survived)
-          "original failed limit model")
+        (let ok10 (== (edge-test s command source probe) Verdict.Survived))
+        (require s ok10 "original failed limit model")
         (set! verdict (edge-test s command (load (path s "@/mutant.blade")) probe)))
       (when scaled
         (need
@@ -501,7 +540,7 @@
         (set! totals.tests (+ totals.tests 1)))
       (when (== verdict Verdict.ProofKilled) (set! totals.proofs (+ totals.proofs 1)))
       (when (== verdict Verdict.CompileRejected)
-        (require s
+        (let ok11
           (select
             (taint-site file index)
             (has s.errors "constant-time call-site taint evidence check failed")
@@ -557,11 +596,12 @@
                   (or
                     (== site.change Change.Boundary)
                     (== site.change Change.OmitGuard))
-                  (has s.errors "error[E053]: cannot bound step cost")))))
-          "unexpected rejection for mutation kind")
+                  (has s.errors "error[E053]: cannot bound step cost"))))))
+        (require s ok11 "unexpected rejection for mutation kind")
         (set! totals.rejected (+ totals.rejected 1)))
       (when (== verdict Verdict.Survived)
-        (require s (same reference s.output) "surviving trace differs")
+        (let ok12 (same reference s.output))
+        (require s ok12 "surviving trace differs")
         (explain allowed row)
         (set! totals.equivalent (+ totals.equivalent 1))))
 
@@ -576,35 +616,37 @@
     (need (== (- totals.rejected prior) rejected) "unexpected rejection count")
     (return unit))
 
-  (fn metric ((name (slice u8)) (count u64)) unit
+  (contract metric (params (name (slice u8)) (count u64)) (returns unit)
     (uses linux (read name))
-    (bounds (stack 4096) (steps 4398046511104))
+    (bounds (stack 4096) (steps 4398046511104)))
 
+  (fn metric (name count)
     (need (and (write-str 1 name) (write-u64 1 count) (write-line 1 "")) "short report")
     (return unit))
 
-  (fn main () u64
-    (uses linux)
-    (bounds (stack 2097152) (heap 34359738368) (steps 18446744073709551615))
+  (contract main (params) (returns u64)
+    (uses (trust Process.scoped-address) linux)
+    (bounds (stack 2097152) (heap 34359738368) (steps 18446744073709551615)))
 
+  (fn main ()
     (let (mut session) (type Launch))
-    (let s (ref session))
+    (let s (mut-ref session))
     (need (or (== (argc) 2) (== (argc) 3)) "campaign PRIVATE-DIRECTORY [SUITE]")
-    (let (mut suite) (type (slice u8) ""))
-    (when (== (argc) 3) (set! suite (argv 2)))
+    (let (mut suite) (type Cursor (Cursor "")))
+    (when (== (argc) 3) (set-text (mut-ref suite) (argv 2)))
     (start s (argv 1))
     (let (mut totals) (type Totals))
     (let (mut cases) (type Cursor (Cursor (load "test/mutation/equivalent.cases"))))
     (let (mut plans) (type Cursor (Cursor (load "test/mutation/campaign.cases"))))
-    (let _ (split (ref plans) 10))
-    (let (mut pending) (type (slice u8) ""))
+    (let _ (split (mut-ref plans) 10))
+    (let (mut pending) (type Cursor (Cursor "")))
     (let (mut previous) (type u64 0))
     (for i 0 55
-      (let (mut plan) (type Cursor (Cursor (split (ref plans) 10))))
-      (let group (split (ref plan) 124))
-      (let count (decimal (split (ref plan) 124)))
+      (let (mut plan) (type Cursor (Cursor (split (mut-ref plans) 10))))
+      (let group (split (mut-ref plan) 124))
+      (let count (decimal (split (mut-ref plan) 124)))
       (let (mut name) (type Cursor (Cursor group)))
-      (let base (split (ref name) 45))
+      (let base (split (mut-ref name) 45))
       (let part (select (== (len name.data) 0) (u64 0) (decimal name.data)))
       (let pieces (select (same base "noise") (u64 4) (u64 2)))
       (need
@@ -614,28 +656,29 @@
       (when (!= part 0)
         (let (mut copy) (type Cursor (Cursor plan.data)))
         (for k 0 4
-          (let _ (split (ref copy) 124)))
+          (let _ (split (mut-ref copy) 124)))
 
         (let key (args base copy.data))
         (if (== part 1)
           (body
-            (set! pending key))
+            (set-text (mut-ref pending) key))
           (body
             (need
-              (same key pending) "campaign parts must use the same module and tests")))
+              (same key pending.data)
+              "campaign parts must use the same module and tests")))
         (set! previous (select (== part pieces) (u64 0) part))
-        (when (== previous 0) (set! pending "")))
+        (when (== previous 0) (set-text (mut-ref pending) "")))
       (let old totals.equivalent)
-      (if (or (== (len suite) 0) (same group suite) (same base suite))
+      (if (or (== (len suite.data) 0) (same group suite.data) (same base suite.data))
         (body
-          (campaign s (ref totals) (ref plan) (ref cases) part pieces)
+          (campaign s (mut-ref totals) (mut-ref plan) (mut-ref cases) part pieces)
           (need (== (- totals.equivalent old) count) "unexpected equivalence count"))
         (body
           (for j 0 count
-            (let _ (split (ref cases) 10))
-            (let _ (split (ref cases) 10))))))
+            (let _ (split (mut-ref cases) 10))
+            (let _ (split (mut-ref cases) 10))))))
 
-    (need (== (len pending) 0) "missing campaign part")
+    (need (== (len pending.data) 0) "missing campaign part")
     (need (== (len plans.data) 0) "unrun campaign")
     (need (== (len cases.data) 0) "stale equivalent mutation")
     (need (> totals.tests 0) "unknown suite")

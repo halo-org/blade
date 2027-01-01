@@ -18,43 +18,56 @@
 
   (const stages
     (slice u8)
-    "compiler/syntax/lex.blade compiler/syntax/parse.blade compiler/syntax/fmt.blade compiler/analysis/check.blade compiler/optimization/mir.blade compiler/verification/vcgen.blade compiler/verification/kernel.blade compiler/verification/solver.blade compiler/optimization/opt.blade compiler/targets/x64.blade compiler/targets/elf64.blade compiler/verification/tval.blade test/blade/support.blade test/blade/compiler/pipeline.blade")
+    "compiler/syntax/lex.blade compiler/syntax/parse.blade compiler/syntax/fmt.blade compiler/analysis/check.blade compiler/optimization/mir.blade compiler/verification/vcgen.blade compiler/verification/kernel.blade compiler/verification/solver.blade compiler/optimization/opt.blade compiler/targets/x64.blade compiler/targets/elf64.blade compiler/verification/tval.blade test/blade/support.blade test/blade/compiler/scalar_contracts.blade test/blade/compiler/pipeline.blade")
 
-  (fn program ((session (ref Launch)) (expression (slice u8))) unit
+  (contract program (params (session (ref Launch)) (expression (slice u8)))
+    (returns unit)
     (uses linux (read session expression))
-    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn program (session expression)
     (save
       (path session "@/input")
       (join
-        "(module Case (export main) (import) (fn main () u64 (bounds (stack 64) (heap 0) (steps 64)) (return "
+        (args
+          "(module Case (export main) (import) (contract main (params) (returns u64)"
+          (args
+            (choose-text (has expression "syscall") "(uses linux)" "(uses)")
+            "(bounds (stack 64) (heap 0) (steps 64))) (fn main () (return "))
         (join expression ")))\n"))))
 
-  (fn denied ((session (ref Launch)) (command (slice u8)) (expected u64)) unit
-    (uses linux (write session) (read command))
-    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+  (contract denied
+    (params (session (mut-ref Launch)) (command (slice u8)) (expected u64))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write session) (read command))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn denied (session command expected)
     (execute session
       (args command "--certificate=@/bad.btv @/input -o @/rejected") expected)
     (no-output session (path session "@/rejected"))
     (no-output session (path session "@/bad.btv")))
 
-  (fn roundtrip ((session (ref Launch)) (compiler (slice u8)) (mode (slice u8)))
-    (slice u8)
-    (uses linux (write session) (read compiler mode))
-    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+  (contract roundtrip
+    (params (session (mut-ref Launch)) (compiler (slice u8)) (mode (slice u8)))
+    (returns (slice u8))
+    (uses (trust Process.scoped-address) linux (write session) (read compiler mode))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn roundtrip (session compiler mode)
     (build-image session (args compiler standard-inputs) "@/std")
     (let file (join "@/" (join mode ".roundtrip")))
     (execute session (args "@/std" file) 0)
     (require session (same (load (path session file)) "Blade") "round trip")
     (return (join session.output "")))
 
-  (fn fake-runner
-    ((s (ref Launch)) (dir (slice u8)) (report (slice u8)) (code (slice u8))) unit
-    (uses linux (write s) (read dir report code))
-    (bounds (stack 131072) (heap 8388608) (steps 18446744073709551615))
+  (contract fake-runner
+    (params (s (mut-ref Launch)) (dir (slice u8)) (report (slice u8)) (code (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read dir report code))
+    (bounds (stack 131072) (heap 8388608) (steps 18446744073709551615)))
 
+  (fn fake-runner (s dir report code)
     (directory (path s dir))
     (let agent (load (path s "@/agent")))
     (save
@@ -62,10 +75,11 @@
       (replacement (replacement agent "REPORT" report) "EXIT" code))
     (return (build-image s "@/bin/blade_rel build @/input" (join dir "/runner"))))
 
-  (fn group-controls ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
+  (contract group-controls (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615)))
 
+  (fn group-controls (s)
     (fixtures s "test/runner/entry/pipeline.sources")
     (let entry (args (argv 0) "group"))
     (let (mut dirs) (Cursor "@/good @/failed @/missing @/duplicate @/empty"))
@@ -73,9 +87,9 @@
       (Cursor
         "checks=2 controls=3|checks=2 controls=3|checks=2|checks=2 controls=3 checks=4|checks=0 controls=0"))
     (for i 0 5
-      (let dir (next-item (ref dirs)))
-      (let report (split (ref reports) 124))
-      (fake-runner s dir report (select (== i 1) "23" "0"))
+      (let dir (next-item (mut-ref dirs)))
+      (let report (split (mut-ref reports) 124))
+      (fake-runner s dir report (choose-text (== i 1) "23" "0"))
       (let cmd (args entry (args dir "cli_checks --full none")))
       (let marker (path s (join dir "/cli_native.ran")))
       (let count (path s (join dir "/cli_checks.count")))
@@ -87,9 +101,10 @@
         (body
           (execute s cmd 1)
           (let reason
-            (select
+            (choose-text
               (== i 1) "Expected exit 0, got 23"
-              (select (== i 4) "missing check count" "missing or duplicate counter")))
+              (choose-text
+                (== i 4) "missing check count" "missing or duplicate counter")))
           (require s (and (== (len s.output) 0) (has s.errors reason)) dir)
           (no-output s marker)
           (no-output s count))))
@@ -102,39 +117,42 @@
     (no-output s (path s "@/late/chacha20.ran"))
     (return (no-output s (path s "@/late/ct.count"))))
 
-  (fn pipeline-controls ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615))
+  (contract pipeline-controls (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615)))
 
+  (fn pipeline-controls (s)
     (directory (path s "@/tools"))
     (for i 0 2
       (let no-image (== i 0))
-      (program s (select no-image "0" "19"))
+      (program s (choose-text no-image "0" "19"))
       (build-image s "@/bin/blade_rel build @/input" "@/tools/blade_rel")
-      (let dir (select no-image "@/silent" "@/error"))
+      (let dir (choose-text no-image "@/silent" "@/error"))
       (execute s (args (argv 0) (args "native" (args dir "@/tools"))) 1)
-      (let reason (select no-image "/silent/std" "Expected exit 0, got 19"))
+      (let reason (choose-text no-image "/silent/std" "Expected exit 0, got 19"))
       (require s (and (== (len s.output) 0) (has s.errors reason)) dir)
       (no-output s (path s (join dir "/std"))))
 
     (return unit))
 
-  (fn slot-checks ((s (ref Launch)) (cmd (slice u8)) (compiler (slice u8))) u64
-    (uses linux (write s) (read cmd compiler))
-    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+  (contract slot-checks
+    (params (s (mut-ref Launch)) (cmd (slice u8)) (compiler (slice u8))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read cmd compiler))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615)))
 
+  (fn slot-checks (s cmd compiler)
     (let src
       (args
         (args
           (args
             (args "(module Slots (export main) (import)"
-              "(fn pack ((a u64) (b u64) (c u64) (d u64) (e u64) (f u64) (g u64) (h u64)) u64")
-            (args "(bounds (stack 512) (steps 512))"
+              "(contract pack (params (a u64) (b u64) (c u64) (d u64) (e u64) (f u64) (g u64) (h u64)) (returns u64) (uses)")
+            (args "(bounds (stack 512) (steps 512))) (fn pack (a b c d e f g h)"
               "(return (| (u64 (u8 a)) (<< (u64 (u8 b)) 8) (<< (u64 (u8 c)) 16) (<< (u64 (u8 d)) 24)"))
           (args
             (args
               "(<< (u64 (u8 e)) 32) (<< (u64 (u8 f)) 40) (<< (u64 (u8 g)) 48) (<< (u64 (u8 h)) 56))))"
-              "(fn main () u64 (uses linux) (bounds (stack 4096) (steps 65536))")
+              "(contract main (params) (returns u64) (uses linux) (bounds (stack 4096) (steps 65536))) (fn main ()")
             (args "(let n (+ 240 (argc)))"
               "(let a (+ n 1)) (let b (+ n 2)) (let c (+ n 3)) (let d (+ n 4))")))
         (args
@@ -153,10 +171,10 @@
     (build-image s build "@/slots")
     (execute s (args compiler "verify @/slots") 0)
     (let lanes "123456788765432182435781")
-    (let (mut invoke) (type (slice u8) "@/slots"))
+    (let (mut invoke) (Cursor "@/slots"))
     (let (mut checks) (type u64 0))
     (for n 1 25
-      (execute s invoke (len lanes))
+      (execute s invoke.data (len lanes))
       (require s
         (and (== (len s.output) (len lanes)) (== (len s.errors) 0)) "ABI output")
       (for i 0 (len lanes)
@@ -166,15 +184,16 @@
           "stack argument order and live registers")
         (set! checks (+ checks 1)))
 
-      (set! invoke (args invoke "x")))
+      (let value-177 (args invoke.data "x"))
+      (set-text (mut-ref invoke) value-177))
 
     (let (mut edits)
       (Cursor
         "31|(pack y b d|(pack y b|32|f h d b)|f h d b g)|21|c e g a f|c e false a f|6|output 2|output 3"))
     (for i 0 4
-      (let code (decimal (split (ref edits) 124)))
-      (let before (split (ref edits) 124))
-      (save file (replacement src before (split (ref edits) 124)))
+      (let code (decimal (split (mut-ref edits) 124)))
+      (let before (split (mut-ref edits) 124))
+      (save file (replacement src before (split (mut-ref edits) 124)))
       (execute s (args build "-o @/rejected") code)
       (no-output s (path s "@/rejected"))
       (require s (== (len s.output) 0) "slot diagnostics on stdout"))
@@ -186,17 +205,19 @@
     (require s (has s.errors "declared stack bound exceeded") "ABI peak check")
     (return checks))
 
-  (fn lane-checks ((s (ref Launch)) (cmd (slice u8)) (compiler (slice u8))) u64
-    (uses linux (write s) (read cmd compiler))
-    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+  (contract lane-checks
+    (params (s (mut-ref Launch)) (cmd (slice u8)) (compiler (slice u8))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read cmd compiler))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615)))
 
+  (fn lane-checks (s cmd compiler)
     (build-image s (args cmd "test/blade/cli/lanes.fixture") "@/lanes")
     (execute s (args compiler "verify @/lanes") 0)
     (let (mut expected) (type (array u8 8)))
-    (let (mut invoke) (type (slice u8) "@/lanes"))
+    (let (mut invoke) (Cursor "@/lanes"))
     (let (mut checks) (type u64 0))
     (for n 1 25
-      (execute s invoke 128)
+      (execute s invoke.data 128)
       (require s (and (== (len s.output) 128) (== (len s.errors) 0)) "mixed ABI output")
       (for row 0 16
         (let k (+ n (* row 17)))
@@ -217,28 +238,32 @@
             "mixed argument byte")
           (set! checks (+ checks 1))))
 
-      (set! invoke (args invoke "x")))
+      (let value-278 (args invoke.data "x"))
+      (set-text (mut-ref invoke) value-278))
 
     (return checks))
 
-  (fn shifted ((value u64) (bits u64) (count u64)) u64
-    (bounds (stack 128) (steps 512))
+  (contract shifted (params (value u64) (bits u64) (count u64)) (returns u64)
+    (bounds (stack 128) (steps 512)))
 
+  (fn shifted (value bits count)
     (let limit (<< (u64 1) bits))
     (let divisor (<< (u64 1) (% count bits)))
     (let fill (select (< value (/ limit 2)) (u64 0) (- limit (/ limit divisor))))
     (return (+ fill (/ value divisor))))
 
-  (fn signed-checks ((s (ref Launch)) (cmd (slice u8)) (compiler (slice u8))) u64
-    (uses linux (write s) (read cmd compiler))
-    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+  (contract signed-checks
+    (params (s (mut-ref Launch)) (cmd (slice u8)) (compiler (slice u8))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read cmd compiler))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615)))
 
+  (fn signed-checks (s cmd compiler)
     (build-image s (args cmd "test/blade/cli/signs.fixture") "@/signs")
     (execute s (args compiler "verify @/signs") 0)
-    (let (mut invoke) (type (slice u8) "@/signs"))
+    (let (mut invoke) (Cursor "@/signs"))
     (let (mut checks) (type u64 0))
     (for argc-value 1 33
-      (execute s invoke 0)
+      (execute s invoke.data 0)
       (require s (and (== (len s.output) 512) (== (len s.errors) 0)) "shift output")
       (for row 0 64
         (let n (+ row argc-value))
@@ -254,21 +279,24 @@
             (== (u64 (at s.output (+ (* row 8) lane))) octet) "signed shift byte")
           (set! checks (+ checks 1))))
 
-      (set! invoke (args invoke "x")))
+      (let value-201 (args invoke.data "x"))
+      (set-text (mut-ref invoke) value-201))
 
     (need (== checks 16384) "signed shift coverage")
     (return checks))
 
-  (fn stitch-checks ((s (ref Launch)) (cmd (slice u8)) (compiler (slice u8))) u64
-    (uses linux (write s) (read cmd compiler))
-    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+  (contract stitch-checks
+    (params (s (mut-ref Launch)) (cmd (slice u8)) (compiler (slice u8))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read cmd compiler))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615)))
 
+  (fn stitch-checks (s cmd compiler)
     (build-image s (args cmd "test/blade/cli/stitch.fixture") "@/stitch")
     (execute s (args compiler "verify @/stitch") 0)
-    (let (mut invoke) (type (slice u8) "@/stitch"))
+    (let (mut invoke) (Cursor "@/stitch"))
     (let (mut checks) (type u64 0))
     (for n 1 33
-      (execute s invoke 194)
+      (execute s invoke.data 194)
       (require s (and (== (len s.output) 194) (== (len s.errors) 0)) "window output")
       (for i 0 194
         (let (mut block) (type u64 0))
@@ -283,21 +311,24 @@
         (require s (== (u64 (at s.output i)) want) "overlapping window byte")
         (set! checks (+ checks 1)))
 
-      (set! invoke (args invoke "x")))
+      (let value-219 (args invoke.data "x"))
+      (set-text (mut-ref invoke) value-219))
 
     (need (== checks 6208) "window coverage")
     (return checks))
 
-  (fn scatter-checks ((s (ref Launch)) (cmd (slice u8)) (compiler (slice u8))) u64
-    (uses linux (write s) (read cmd compiler))
-    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+  (contract scatter-checks
+    (params (s (mut-ref Launch)) (cmd (slice u8)) (compiler (slice u8))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read cmd compiler))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615)))
 
+  (fn scatter-checks (s cmd compiler)
     (build-image s (args cmd "test/blade/cli/scatter.fixture") "@/scatter")
     (execute s (args compiler "verify @/scatter") 0)
-    (let (mut invoke) (type (slice u8) "@/scatter"))
+    (let (mut invoke) (Cursor "@/scatter"))
     (let (mut checks) (type u64 0))
     (for n 1 33
-      (execute s invoke 248)
+      (execute s invoke.data 248)
       (require s (and (== (len s.output) 248) (== (len s.errors) 0)) "scatter output")
       (for i 0 248
         (let lane (/ i 31))
@@ -307,15 +338,17 @@
         (require s (== (u64 (at s.output i)) want) "transposed grid byte")
         (set! checks (+ checks 1)))
 
-      (set! invoke (args invoke "x")))
+      (let value-149 (args invoke.data "x"))
+      (set-text (mut-ref invoke) value-149))
 
     (need (== checks 7936) "scatter coverage")
     (return checks))
 
-  (fn pipeline-checks ((session (ref Launch))) unit
-    (uses linux (write session))
-    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+  (contract pipeline-checks (params (session (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write session))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn pipeline-checks (session)
     (let expected (roundtrip session "@/bin/blade_rel build" "build"))
     (let standard-count (decimal expected))
     (need (> standard-count 0) "standard checks")
@@ -324,18 +357,18 @@
     (let (mut total) 0)
     (let (mut extra) 0)
     (for tier 0 2
-      (let mode (select (== tier 0) "dev" "release"))
-      (let compiler (select (== tier 0) "@/bin/blade1" "@/bin/blade_rel"))
+      (let mode (choose-text (== tier 0) "dev" "release"))
+      (let compiler (choose-text (== tier 0) "@/bin/blade1" "@/bin/blade_rel"))
       (let raw (args compiler (join "--internal-" mode)))
-      (let certified (args compiler (select (== tier 0) "--internal-dev" "build")))
-      (require session (same (roundtrip session raw mode) expected) mode)
+      (let certified (args compiler (choose-text (== tier 0) "--internal-dev" "build")))
+      (let actual (roundtrip session raw mode))
+      (require session (same actual expected) mode)
       (build-image session (args raw stages) "@/pipeline")
       (feed session "@/pipeline" (load "test/blade/compiler/pipeline.blade") 0)
       (let count (decimal session.output))
       (require session (> count 0) "pipeline checks")
       (need
-        (report-output 1
-          (args (join mode ":") (join "std=" (number standard-count))) false)
+        (write-str 1 (args (join mode ":") (join "std=" (number standard-count))))
         "pipeline report")
       (count-field " pipeline=" count)
       (set! total
@@ -366,6 +399,5 @@
       (fresh session (path session certificate))
       (execute session image 9))
 
-    (need
-      (report-output 1 (join "native checks=" (number total)) false) "pipeline report")
+    (need (write-str 1 (join "native checks=" (number total))) "pipeline report")
     (count-field " controls=" (+ ControlCount extra))))

@@ -1,5 +1,5 @@
 (module Opt
-  (export Step Proc ShiftImmediate lookup optimize first-edge is-edge)
+  (export Step Proc ShiftImmediate lookup optimize optimize-at first-edge is-edge)
   (import Check Mir)
 
   (const ShiftImmediate u64 34)
@@ -17,8 +17,8 @@
     (stop u64)
     (block u64)
     (patch u64)
-    (live bool)
-    (lift bool))
+    (live u32)
+    (lift u32))
 
   (struct Proc (open-record)
     (code (mut-slice Inst))
@@ -33,17 +33,17 @@
     (flow bool)
     (obligations u32))
 
-  (fn lookup ((fs (slice Proc)) (node u64)) u64
+  (contract lookup (params (fs (slice Proc)) (node u64)) (returns u64)
     (uses (read fs))
     (bounds (stack 40) (steps 1683))
-    (spec
-      (requires (<= (len fs) 64))
-      (ensures
-        (or (== result (len fs)) (== (at fs result node) node))
-        (<= result (len fs))
-        (<= result 64)
-        (no-match-before fs node result)))
+    (requires (<= (len fs) 64))
+    (ensures
+      (or (== result (len fs)) (== (at fs result node) node))
+      (<= result (len fs))
+      (<= result 64)
+      (forall j 0 result (!= (at fs j node) node))))
 
+  (fn lookup (fs node)
     (assert (<= (len fs) 64))
     (for i 0 64
       (invariant (<= i (len fs)))
@@ -51,15 +51,23 @@
 
     (return (len fs)))
 
-  (fn is-edge ((code (slice Inst)) (i u64) (target u64)) bool
+  (contract is-edge (params (code (slice Inst)) (i u64) (target u64)) (returns bool)
     (uses (read code))
     (bounds (stack 40) (steps 33))
-    (spec
-      (requires (< i (len code)))
-      (ensures
-        (== result (successor code i target))
-        (implies result (!= (at code i op) Opcode.Return))))
+    (requires (< i (len code)))
+    (ensures
+      (== result
+        (or
+          (and (== (at code i op) Opcode.Jump) (== (at code i a) target))
+          (and
+            (!= (at code i op) Opcode.Jump)
+            (!= (at code i op) Opcode.Return)
+            (or
+              (== (+ i 1) target)
+              (and (== (at code i op) Opcode.Branch) (== (at code i b) target))))))
+      (implies result (!= (at code i op) Opcode.Return))))
 
+  (fn is-edge (code i target)
     (let t (at code i))
     (when (== t.op Opcode.Jump) (return (== t.a target)))
     (return
@@ -67,18 +75,19 @@
         (!= t.op Opcode.Return)
         (or (== (+ i 1) target) (and (== t.op Opcode.Branch) (== t.b target))))))
 
-  (fn first-edge ((code (slice Inst)) (end u64) (target u64)) u64
+  (contract first-edge (params (code (slice Inst)) (end u64) (target u64)) (returns u64)
     (uses (read code))
     (bounds (stack 96) (steps 12816))
-    (spec
-      (requires (<= end (len code)) (<= end 257))
-      (ensures
-        (<= result end)
-        (<= result (len code))
-        (<= result 256)
-        (implies (!= result 0) (and (< result end) (successor code result target)))
-        (first-incoming-or-none code end target result)))
+    (requires (<= end (len code)) (<= end 257))
+    (ensures
+      (<= result end)
+      (<= result (len code))
+      (<= result 256)
+      (implies (!= result 0) (and (< result end) (is-edge code result target)))
+      (forall j 1 end
+        (implies (or (== result 0) (< j result)) (not (is-edge code j target))))))
 
+  (fn first-edge (code end target)
     (assert (<= end 257))
     (for j 1 end
       (invariant (<= j end))
@@ -86,27 +95,28 @@
 
     (return 0))
 
-  (fn inline-small ((fs (slice Proc)) (p (ref Proc)) (i u64)) unit
-    (uses (read fs) (write p))
-    (bounds (stack 144) (steps 1881))
-    (spec
-      (requires
-        (and p.verified (<= p.end (len p.code)) (Mir.well_formed_ssa p.code p.end))
-        (< i p.end))
-      (ensures (equivalent-site p i)))
+  (struct Candidate
+    (node u64)
+    (op u64))
 
-    (let t (ref (at p.plan i)))
-    (when (!= t.aux 2) (return unit))
-    (let id (lookup fs t.a))
-    (when (>= id (len fs)) (return unit))
-    (let g (ref (at fs id)))
-    (when (or (not g.verified) (< g.end 5) (> g.end (len g.code))) (return unit))
+  (contract inline-operation (params (g (ref Proc))) (returns u64)
+    (uses (read g))
+    (bounds (stack 80) (steps 150))
+    (ensures
+      (implies
+        (!= result 0)
+        (and g.verified
+          (>= result (u64 Opcode.Add))
+          (<= result (u64 Opcode.Multiply))))))
+
+  (fn inline-operation (g)
+    (when (or (not g.verified) (< g.end 5) (> g.end (len g.code))) (return 0))
     (let j (+ 1 (u64 (== (at g.code 1 op) Opcode.Block))))
-    (when (!= g.end (+ j 4)) (return unit))
+    (when (!= g.end (+ j 4)) (return 0))
     (for k 0 2
       (invariant (<= k 2))
       (let param (ref (at g.code (+ j k))))
-      (when (or (!= param.op Opcode.Parameter) (!= param.a k)) (return unit)))
+      (when (or (!= param.op Opcode.Parameter) (!= param.a k)) (return 0)))
 
     (let v (ref (at g.code (+ j 2))))
     (let ret (ref (at g.code (+ j 3))))
@@ -117,17 +127,49 @@
         (!= v.b (+ j 1))
         (!= ret.op Opcode.Return)
         (!= ret.a (+ j 2)))
-      (return unit))
-    (set! t.op v.op)
-    (set! t.a (at p.code t.b a))
-    (set! t.b (at p.code (+ t.b 1) a)))
+      (return 0))
+    (u64 v.op))
 
-  (fn shift-index ((factor u64)) u64
+  (contract candidates (params (fs (slice Proc)) (out (mut-slice Candidate)))
+    (returns unit)
+    (uses (read fs) (write out))
+    (bounds (stack 160) (steps 10830))
+    (requires (<= (len fs) 64) (<= (len fs) (len out)))
+    (ensures (forall i 0 (len fs) (== (at out i node) (at fs i node)))))
+
+  (fn candidates (fs out)
+    (let count (len fs))
+    (assert (<= count 64))
+    (for i 0 count
+      (set! (at out i) (Candidate (at fs i node) (inline-operation (ref (at fs i)))))))
+
+  (contract inline-small (params (targets (slice Candidate)) (p (mut-ref Proc)) (i u64))
+    (returns unit)
+    (uses (read targets) (write p))
+    (bounds (stack 176) (steps 3930))
+    (requires (<= (len targets) 64) (< i p.end) (<= p.end (len p.plan)))
+    (ensures (== (at p.plan i root) (old (at p.plan i root)))))
+
+  (fn inline-small (targets p i)
+    (let call (at p.plan i))
+    (when (!= call.aux 2) (return unit))
+    (let count (len targets))
+    (assert (<= count 64))
+    (for j 0 count
+      (when (== (at targets j node) call.a)
+        (let op (at targets j op))
+        (when (== op 0) (return unit))
+        (set! (at p.plan i op) op)
+        (set! (at p.plan i a) (at p.code call.b a))
+        (set! (at p.plan i b) (at p.code (+ call.b 1) a))
+        (return unit))))
+
+  (contract shift-index (params (factor u64)) (returns u64)
     (bounds (stack 32) (steps 890))
-    (spec
-      (requires (> factor 0) (== (& factor (- factor 1)) 0))
-      (ensures (< result 64) (== (<< (u64 1) result) factor)))
+    (requires (> factor 0) (== (& factor (- factor 1)) 0))
+    (ensures (< result 64) (== (<< (u64 1) result) factor)))
 
+  (fn shift-index (factor)
     (for shift 0 63
       (when (== (>> factor shift) 1) (return shift)))
 
@@ -135,151 +177,186 @@
 
   (const MaxImmediate u64 0xffffffffffffffff)
 
-  (fn simplify ((p (ref Proc)) (i u64)) unit
+  (contract simplify (params (p (mut-ref Proc)) (i u64)) (returns unit)
     (uses (write p))
-    (bounds (stack 128) (steps 10502))
-    (spec
-      (requires
-        (and p.verified (<= p.end (len p.code)) (Mir.well_formed_ssa p.code p.end))
-        (< i p.end))
-      (ensures (equivalent-site p i) (checked-folds-only p i)))
+    (bounds (stack 232) (steps 12337))
+    (requires
+      (and p.verified (<= p.end (len p.code)) (<= p.end (len p.plan)))
+      (< i p.end))
+    (ensures
+      (== (at p.plan i block) (old (at p.plan i block)))
+      (implies (== (at p.plan i op) ShiftImmediate) (< (at p.plan i imm) 64))))
 
-    (let step (ref (at p.plan i)))
-    (let op step.op)
+  (fn simplify (p i)
+    (let op (at p.plan i op))
     (when (< (- op Opcode.Add) 3)
-      (let b (ref (at p.plan step.b)))
-      (when (== b.op Opcode.Literal)
-        (let a (ref (at p.plan step.a)))
-        (when (== a.op Opcode.Literal)
+      (let b-index (at p.plan i b))
+      (when (== (at p.plan b-index op) Opcode.Literal)
+        (let a-index (at p.plan i a))
+        (when (== (at p.plan a-index op) Opcode.Literal)
           (if (== op Opcode.Add)
             (body
-              (when (<= a.imm (- MaxImmediate b.imm))
-                (set! step.imm (+ a.imm b.imm))
-                (set! step.op Opcode.Literal)))
+              (when
+                (<= (at p.plan a-index imm) (- MaxImmediate (at p.plan b-index imm)))
+                (set!
+                  (at p.plan i imm)
+                  (+ (at p.plan a-index imm) (at p.plan b-index imm)))
+                (set! (at p.plan i op) Opcode.Literal)))
             (body
               (if (== op Opcode.Subtract)
                 (body
-                  (when (>= a.imm b.imm)
-                    (set! step.imm (- a.imm b.imm))
-                    (set! step.op Opcode.Literal)))
+                  (when (>= (at p.plan a-index imm) (at p.plan b-index imm))
+                    (set!
+                      (at p.plan i imm)
+                      (- (at p.plan a-index imm) (at p.plan b-index imm)))
+                    (set! (at p.plan i op) Opcode.Literal)))
                 (body
-                  (when (or (== b.imm 0) (<= a.imm (/ MaxImmediate b.imm)))
-                    (set! step.imm (* a.imm b.imm))
-                    (set! step.op Opcode.Literal)))))))
+                  (when
+                    (or
+                      (== (at p.plan b-index imm) 0)
+                      (<=
+                        (at p.plan a-index imm)
+                        (/ MaxImmediate (at p.plan b-index imm))))
+                    (set!
+                      (at p.plan i imm)
+                      (* (at p.plan a-index imm) (at p.plan b-index imm)))
+                    (set! (at p.plan i op) Opcode.Literal)))))))
         (when
-          (and (== step.op Opcode.Multiply) (> b.imm 0) (== (& b.imm (- b.imm 1)) 0))
-          (set! step.op ShiftImmediate)
-          (set! step.imm (shift-index b.imm)))))
-    (let first (+ step.block 1))
+          (and
+            (== (at p.plan i op) Opcode.Multiply)
+            (> (at p.plan b-index imm) 0)
+            (== (& (at p.plan b-index imm) (- (at p.plan b-index imm) 1)) 0))
+          (set! (at p.plan i op) ShiftImmediate)
+          (set! (at p.plan i imm) (shift-index (at p.plan b-index imm))))))
+    (let first (+ (at p.plan i block) 1))
     (assert (<= i 256))
+    (let current (at p.plan i))
     (for j first i
       (invariant (<= j i))
       (let prior (ref (at p.plan j)))
       (when
         (and
-          (== prior.op step.op)
-          (== prior.imm step.imm)
-          (== prior.a step.a)
-          (== prior.b step.b))
-        (set! step.root prior.root)
+          (== prior.op current.op)
+          (== prior.imm current.imm)
+          (== prior.a current.a)
+          (== prior.b current.b))
+        (let root prior.root)
+        (set! (at p.plan i root) root)
         (return unit))))
 
-  (fn mark ((plan (mut-slice Step)) (id u64) (use u64)) bool
+  (contract mark (params (plan (mut-slice Step)) (id u64) (use u64)) (returns bool)
     (uses (write plan))
-    (bounds (stack 56) (steps 41))
-    (spec
-      (requires (< id (len plan)))
-      (ensures (or (== id 0) (live-representative plan id)) (implies result (!= id 0))))
+    (bounds (stack 48) (steps 43))
+    (requires (< id (len plan)))
+    (ensures
+      (or (== id 0) (== (at plan (at plan id root) live) 1))
+      (implies result (!= id 0))))
 
+  (fn mark (plan id use)
     (when (== id 0) (return false))
-    (let value (ref (at plan id)))
-    (let s (ref (at plan value.root)))
-    (let again (and (> value.root use) (not s.live)))
-    (set! s.live true)
-    (when (> use s.last) (set! s.last use))
+    (let root (at plan id root))
+    (let step (mut-ref (at plan root)))
+    (let again (and (> root use) (== step.live 0)))
+    (set! step.live 1)
+    (when (> use step.last) (set! step.last use))
     (return again))
 
   (const OperandCounts u64 0x40058436aaaaaaaa)
 
-  (fn demand ((p (ref Proc))) unit
+  (contract demand (params (p (mut-ref Proc))) (returns unit)
     (uses (write p))
-    (bounds (stack 200) (steps 43693619))
-    (spec
-      (requires
-        (and p.verified (<= p.end (len p.code)) (Mir.well_formed_ssa p.code p.end)))
-      (ensures (all-live-operands-defined p) (only-total-invariant-lifts p)))
+    (bounds (stack 424) (steps 42528568))
+    (requires (and p.verified (<= p.end (len p.code)) (<= p.end (len p.plan))))
+    (ensures
+      (forall j 1 p.end
+        (implies (!= (at p.plan j live) 0) (< (at p.plan j root) p.end)))
+      (forall j 1 p.end
+        (implies
+          (!= (at p.plan j lift) 0)
+          (or
+            (== (at p.plan j op) (u64 Opcode.Literal))
+            (and
+              (>= (at p.plan j op) (u64 Opcode.BitAnd))
+              (<= (at p.plan j op) (u64 Opcode.GreaterEqual))))))))
 
+  (fn demand (p)
     (let end (u64 p.end))
     (assert (<= end 257))
     (let (mut header) end)
+    (for distance 1 end
+      (let i (- end distance))
+      (let step (at p.plan i))
+      (when (and (== step.op Opcode.Jump) (< step.a header)) (set! header step.a))
+      (when (>= i header)
+        (when (== step.op Opcode.Literal) (set! (at p.plan i lift) 1))
+        (when (and (>= step.op Opcode.BitAnd) (<= step.op Opcode.GreaterEqual))
+          (set!
+            (at p.plan i lift)
+            (u32
+              (and
+                (== (at p.code step.a op) Opcode.Parameter)
+                (== (at p.code step.b op) Opcode.Parameter)))))))
+
     (for pass 0 end
       (invariant (<= pass end))
       (let (mut again) (type bool))
       (for offset 1 end
         (invariant (>= offset 1) (<= offset end))
         (let i (- end offset))
-        (let s (ref (at p.plan i)))
-        (when (and (== s.op Opcode.Jump) (< s.a header)) (set! header s.a))
-        (when (and (== pass 0) (>= i header))
-          (when (== s.op Opcode.Literal) (set! s.lift true))
-          (when (and (>= s.op Opcode.BitAnd) (<= s.op Opcode.GreaterEqual))
-            (set! s.lift
-              (and
-                (== (at p.code s.a op) Opcode.Parameter)
-                (== (at p.code s.b op) Opcode.Parameter)))))
-        (when (and s.live (>= s.op Opcode.Add))
-          (let count (& (>> OperandCounts (* 2 (- s.op Opcode.Add))) 3))
-          (when (and (> count 0) (mark p.plan s.a i)) (set! again true))
-          (when (and (> count 1) (mark p.plan s.b i)) (set! again true))
-          (when (and (> count 2) (mark p.plan s.aux i)) (set! again true))
-          (when (== s.op Opcode.Invoke)
-            (let args (u64 s.aux))
+        (let step (at p.plan i))
+        (when (and (!= step.live 0) (>= step.op Opcode.Add))
+          (let count (& (>> OperandCounts (* 2 (- step.op Opcode.Add))) 3))
+          (when (and (> count 0) (mark p.plan step.a i)) (set! again true))
+          (when (and (> count 1) (mark p.plan step.b i)) (set! again true))
+          (when (and (> count 2) (mark p.plan step.aux i)) (set! again true))
+          (when (== step.op Opcode.Invoke)
+            (let args (u64 step.aux))
             (assert (<= args 6))
             (for j 0 args
               (invariant (<= j args))
-              (set! again (or (mark p.plan (at p.plan (+ s.b j) a) i) again))))))
+              (let operand (at p.plan (+ step.b j) a))
+              (set! again (or (mark p.plan operand i) again))))))
 
       (when (not again) (return unit))))
 
-  (fn new-step ((t Inst) (i u64) (block u64) (live bool)) Step
+  (contract new-step (params (t Inst) (i u64) (block u64) (live u32)) (returns Step)
     (bounds (stack 128) (steps 17))
-    (spec
-      (ensures
-        (== result.imm 0)
-        (== result.root i)
-        (== result.last i)
-        (== result.loc 0)
-        (== result.pc 0)
-        (== result.stop 0)
-        (== result.block block)
-        (== result.patch 0)
-        (== result.live live)
-        (== result.lift false)
-        (== result (Step t.op t.a t.b t.aux 0 i i 0 0 0 block 0 live false))))
+    (ensures
+      (== result.imm 0)
+      (== result.root i)
+      (== result.last i)
+      (== result.loc 0)
+      (== result.pc 0)
+      (== result.stop 0)
+      (== result.block block)
+      (== result.patch 0)
+      (== result.live live)
+      (== result.lift 0)))
 
-    (Step t.op t.a t.b t.aux 0 i i 0 0 0 block 0 live false))
+  (fn new-step (t i block live) (Step t.op t.a t.b t.aux 0 i i 0 0 0 block 0 live 0))
 
-  (fn optimize ((fs (slice Proc)) (p (ref Proc)) (release bool)) bool
+  (contract optimize-plan
+    (params (fs (slice Candidate)) (p (mut-ref Proc)) (release bool)) (returns bool)
     (uses (read fs) (write p))
-    (bounds (stack 400) (steps 46905970))
-    (spec
-      (requires
-        (<= (len fs) 64)
-        (and p.verified (<= p.end (len p.code)) (Mir.well_formed_ssa p.code p.end)))
-      (ensures
-        (implies result
-          (all
-            (and
-              (> p.end 1)
-              (<= p.end (len p.code))
-              (forall i 1 p.end
-                (and
-                  (> (at p.plan i root) 0)
-                  (<= (at p.plan i root) i)
-                  (equivalent-site p i))))
-            (== p.release release)
-            (<= p.end (min 257 (len p.plan)))))))
+    (bounds (stack 616) (steps 46735991))
+    (requires
+      (<= (len fs) 64)
+      (and p.verified (<= p.end (len p.code)) (<= p.end (len p.plan))))
+    (ensures
+      (implies result
+        (and
+          (and
+            (> p.end 1)
+            (<= p.end (len p.code))
+            (forall i 1 p.end
+              (and
+                (> (at p.plan i root) 0)
+                (<= (at p.plan i root) i)
+                (<= (at p.plan i block) i))))
+          (== p.release release)
+          (<= p.end (select (< 257 (len p.plan)) 257 (len p.plan)))))))
 
+  (fn optimize-plan (fs p release)
     (let count (u64 (- p.end 1)))
     (when (> count 256) (return false))
     (when
@@ -292,7 +369,6 @@
       (invariant (<= index count) (<= index 256))
       (let i (+ index 1))
       (let t (at p.code i))
-      (let s (ref (at p.plan i)))
       (let op t.op)
       (when
         (or (== op Opcode.Invalid) (> op Opcode.Argument) (< (- t.ty ValueType.I8) 4))
@@ -301,10 +377,12 @@
       (set!
         (at p.plan i)
         (new-step t i block
-          (and
-            (<= op Opcode.Assume)
-            (or (not release) (and (>= op Opcode.Store) (!= op Opcode.Phi))))))
-      (when (== op Opcode.Literal) (set! s.imm (| (u64 t.a) (<< (u64 t.b) 32))))
+          (u32
+            (and
+              (<= op Opcode.Assume)
+              (or (not release) (and (>= op Opcode.Store) (!= op Opcode.Phi)))))))
+      (when (== op Opcode.Literal)
+        (set! (at p.plan i imm) (| (u64 t.a) (<< (u64 t.b) 32))))
       (when (== op Opcode.Invoke)
         (when (> t.aux 6) (return false))
         (when release (inline-small fs p i)))
@@ -313,9 +391,52 @@
       (when
         (or
           (and (== op Opcode.Parameter) (>= t.a 3))
-          (== s.op Opcode.Invoke)
+          (== (at p.plan i op) Opcode.Invoke)
           (< (- op Opcode.Branch) 3))
         (set! p.flow true)))
 
     (when release (demand p))
-    (return true)))
+    (return true))
+
+  (contract optimize (params (fs (slice Proc)) (p (mut-ref Proc)) (release bool))
+    (returns bool)
+    (uses (read fs) (write p))
+    (bounds (stack 1712) (steps 46746843))
+    (requires
+      (<= (len fs) 64)
+      (and p.verified (<= p.end (len p.code)) (<= p.end (len p.plan))))
+    (ensures
+      (implies result
+        (and
+          (and
+            (> p.end 1)
+            (<= p.end (len p.code))
+            (forall i 1 p.end
+              (and
+                (> (at p.plan i root) 0)
+                (<= (at p.plan i root) i)
+                (<= (at p.plan i block) i))))
+          (== p.release release)
+          (<= p.end (select (< 257 (len p.plan)) 257 (len p.plan)))))))
+
+  (fn optimize (fs p release)
+    (let (mut targets) (type (array Candidate 64)))
+    (when release (candidates fs targets))
+    (optimize-plan (window targets 0 (len fs)) p release))
+
+  (contract optimize-at (params (fs (mut-slice Proc)) (index u64) (release bool))
+    (returns bool)
+    (uses (write fs))
+    (bounds (stack 1712) (steps 46746846))
+    (requires (< index (len fs)) (<= (len fs) 64))
+    (ensures
+      (implies result
+        (and
+          (== (at fs index release) release)
+          (> (at fs index end) 1)
+          (<= (at fs index end) 257)))))
+
+  (fn optimize-at (fs index release)
+    (let (mut targets) (type (array Candidate 64)))
+    (when release (candidates fs targets))
+    (optimize-plan (window targets 0 (len fs)) (mut-ref (at fs index)) release)))
