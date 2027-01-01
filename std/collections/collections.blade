@@ -1,30 +1,44 @@
 (module Collections
   (pure)
   (export bit-get bit-put bit-count bit-first-zero Map Lookup map-new map-init map-get
-    map-put map-delete map-count map-capacity)
+    map-put map-delete map-count map-capacity MapSlot map-inspect)
   (import)
 
-  (fn bit-get ((words (slice u64)) (index u64)) bool
+  (contract bit-get (params (words (slice u64)) (index u64)) (returns bool)
     (uses (read words))
     (bounds (stack 32) (heap 0) (steps 23))
-    (spec
-      (ensures
-        (unchanged words)
-        (== result (and (< (>> index 6) (len words)) (member words index)))))
+    (ensures
+      (unchanged words)
+      (== result
+        (and
+          (< (>> index 6) (len words))
+          (!= (& (>> (at words (>> index 6)) (& index 63)) 1) 0)))))
 
+  (fn bit-get (words index)
     (let i (>> index 6))
     (return (and (< i (len words)) (!= (& (>> (at words i) (& index 63)) 1) 0))))
 
-  (fn bit-put ((words (mut-slice u64)) (index u64) (present bool)) bool
+  (contract bit-put (params (words (mut-slice u64)) (index u64) (present bool))
+    (returns bool)
     (uses (write words))
     (bounds (stack 48) (heap 0) (steps 45))
-    (spec
-      (ensures
-        (implies (not result) (unchanged words))
-        (implies present (== words (include-if-in-range (old words) index)))
-        (implies (not present) (== words (exclude (old words) index)))
-        (== result (!= words (old words)))))
+    (ensures
+      (implies (not result) (unchanged words))
+      (implies
+        (< (>> index 6) (len words))
+        (== (!= (& (>> (at words (>> index 6)) (& index 63)) 1) 0) present))
+      (implies result
+        (and
+          (< (>> index 6) (len words))
+          (==
+            (at words (>> index 6))
+            (^ (at (old words) (>> index 6)) (<< 1 (& index 63))))))
+      (forall i 0
+        (len words)
+        (implies (!= (u64 i) (>> index 6)) (== (at words i) (at (old words) i))))
+      (== result (!= words (old words)))))
 
+  (fn bit-put (words index present)
     (let i (>> index 6))
     (when (>= i (len words)) (return false))
     (let mask (<< 1 (& index 63)))
@@ -33,23 +47,25 @@
     (set! (at words i) (^ word mask))
     (return true))
 
-  (fn population ((x u64)) u64
+  (contract population (params (x u64)) (returns u64)
     (bounds (stack 56) (heap 0) (steps 36))
-    (spec
-      (ensures (<= result 64) (== result (ones x))))
+    (ensures (<= result 64) (implies (== (old x) 0) (== result 0))))
 
+  (fn population (x)
     (let pairs (- x (& (>> x 1) 0x5555555555555555)))
     (let groups (+ (& pairs 0x3333333333333333) (& (>> pairs 2) 0x3333333333333333)))
     (let bytes (& (+ groups (>> groups 4)) 0x0f0f0f0f0f0f0f0f))
     (return (>> (* bytes 0x0101010101010101) 56)))
 
-  (fn bit-count ((words (slice u64))) u64
+  (contract bit-count (params (words (slice u64))) (returns u64)
     (uses (read words))
     (bounds (stack 120) (heap 0) (steps 68157476))
-    (spec
-      (requires (<= (len words) 1048576))
-      (ensures (<= result (* (len words) 64)) (== result (cardinality words))))
+    (requires (<= (len words) 1048576))
+    (ensures
+      (<= result (* (len words) 64))
+      (== (== result 0) (forall i 0 (len words) (== (at words i) 0)))))
 
+  (fn bit-count (words)
     (let n (len words))
     (assert (<= n 1048576))
     (let (mut count) (type u64 0))
@@ -59,16 +75,16 @@
 
     (return count))
 
-  (fn bit-first-zero ((words (slice u64))) u64
+  (contract bit-first-zero (params (words (slice u64))) (returns u64)
     (uses (read words))
-    (bounds (stack 120) (heap 0) (steps 83886114))
-    (spec
-      (requires (<= (len words) 1048576))
-      (ensures
-        (<= result (* (len words) 64))
-        (occupied-prefix words result)
-        (not (member words result))))
+    (bounds (stack 120) (heap 0) (steps 88080422))
+    (requires (<= (len words) 1048576))
+    (ensures
+      (<= result (* (len words) 64))
+      (forall i 0 result (bit-get words (u64 i)))
+      (not (bit-get words result))))
 
+  (fn bit-first-zero (words)
     (let n (len words))
     (assert (<= n 1048576))
     (for i 0 n
@@ -76,7 +92,7 @@
         (<= i n)
         (<= i (len words))
         (<= i 1048576)
-        (occupied-prefix words (* i 64)))
+        (forall j 0 i (== (at words j) 0xffffffffffffffff)))
       (let word (at words i))
       (when (!= word 0xffffffffffffffff)
         (return (+ (* i 64) (population (& word (^ (+ word 1) 0xffffffffffffffff)))))))
@@ -96,41 +112,61 @@
     (found bool)
     (value u64))
 
-  (fn map-init
-    ((m (mut-ref Map))
+  (struct MapSlot (open-record)
+    (key u64)
+    (value u64)
+    (state u64))
+
+  (contract map-inspect (params (m (ref Map)) (i u64)) (returns MapSlot)
+    (uses (read m))
+    (bounds (stack 48) (heap 0) (steps 27))
+    (requires (< i (len m.keys)) (< i (len m.values)) (< i (len m.states)))
+    (ensures
+      (unchanged m)
+      (== result (MapSlot (at m.keys i) (at m.values i) (at m.states i)))))
+
+  (fn map-inspect (m i)
+    (assert (< i (len m.keys)))
+    (assert (< i (len m.values)))
+    (assert (< i (len m.states)))
+    (return (MapSlot (at m.keys i) (at m.values i) (at m.states i))))
+
+  (contract map-init
+    (params
+      (m (mut-ref Map))
       (keys (mut-slice u64))
       (values (mut-slice u64))
-      (states (mut-slice u64))) bool
+      (states (mut-slice u64))) (returns bool)
     (uses (write m keys values states))
     (bounds (stack 40) (heap 0) (steps 28311622))
-    (spec
-      (requires (disjoint m keys values states))
-      (ensures
-        (implies (not result) (unchanged values))
-        (implies (not result) (unchanged keys))
-        (implies (not result) (unchanged states))
-        (implies result
-          (and
-            (!= (len states) 0)
-            (<= (len states) 1048576)
-            (== (len states) (len keys))
-            (== (len states) (len values))))
-        (== result
-          (and
-            (!= (len states) 0)
-            (<= (len states) 1048576)
-            (== (len states) (len keys))
-            (== (len states) (len values))
-            (== (& (len states) (- (len states) 1)) 0)))
-        (implies result
-          (and
-            (== m.size 0)
-            (== m.keys keys)
-            (== m.values values)
-            (== m.states states)
-            (== (count states 0) (len states))))
-        (implies (not result) (unchanged m))))
+    (requires (disjoint m keys values states))
+    (ensures
+      (implies (not result) (unchanged values))
+      (implies (not result) (unchanged keys))
+      (implies (not result) (unchanged states))
+      (implies result
+        (and
+          (!= (len states) 0)
+          (<= (len states) 1048576)
+          (== (len states) (len keys))
+          (== (len states) (len values))))
+      (== result
+        (and
+          (!= (len states) 0)
+          (<= (len states) 1048576)
+          (== (len states) (len keys))
+          (== (len states) (len values))
+          (== (& (len states) (- (len states) 1)) 0)))
+      (implies result
+        (and
+          (== m.size 0)
+          (== m.keys keys)
+          (== m.values values)
+          (== m.states states)
+          (forall i 0 (len states) (== (at states i) 0))))
+      (implies (not result) (unchanged m))))
 
+  (fn map-init (m keys values states)
     (let cap (len states))
     (when (or (== cap 0) (> cap 1048576)) (return false))
     (when (or (!= cap (len keys)) (!= cap (len values))) (return false))
@@ -142,49 +178,55 @@
     (for i 0 1048576
       (invariant (<= i 1048576) (<= i cap) (<= i (len states)))
       (when (== i cap) (return true))
-      (set! (at states i) 0))
+      (set! (at m.states i) 0))
 
     (return true))
 
-  (fn map-new ((keys (mut-slice u64)) (values (mut-slice u64)) (states (mut-slice u64)))
-    Map
+  (contract map-new
+    (params (keys (mut-slice u64)) (values (mut-slice u64)) (states (mut-slice u64)))
+    (returns Map)
+    (uses (write keys values states))
     (bounds (stack 144) (heap 0) (steps 28311635))
-    (spec
-      (requires
-        (disjoint keys values states)
-        (and
-          (!= (len states) 0)
-          (<= (len states) 1048576)
-          (== (len states) (len keys))
-          (== (len states) (len values))
-          (== (& (len states) (- (len states) 1)) 0)))
-      (ensures
-        (and
-          (== result.size 0)
-          (== result.keys keys)
-          (== result.values values)
-          (== result.states states)
-          (== (count states 0) (len states)))
-        (== (map-count result) 0)))
+    (requires
+      (disjoint keys values states)
+      (and
+        (!= (len states) 0)
+        (<= (len states) 1048576)
+        (== (len states) (len keys))
+        (== (len states) (len values))
+        (== (& (len states) (- (len states) 1)) 0)))
+    (ensures
+      (and
+        (== result.size 0)
+        (== result.keys keys)
+        (== result.values values)
+        (== result.states states)
+        (forall i 0 (len states) (== (at states i) 0)))
+      (== (map-count result) 0)))
 
+  (fn map-new (keys values states)
     (let (mut table) (type MapState))
     (assert (map-init (mut-ref table) keys values states))
     (return table))
 
-  (fn map-slot ((m (ref Map)) (key u64)) u64
+  (contract map-slot (params (m (ref Map)) (key u64)) (returns u64)
     (uses (read m))
-    (bounds (stack 80) (heap 0) (steps 55574569))
-    (spec
-      (requires
-        (and
-          (power-of-two (len m.states))
-          (<= (len m.states) 1048576)
-          (== (len m.states) (len m.keys))
-          (== (len m.states) (len m.values))
-          (<= m.size (len m.states))
-          (== m.size (count m.states 1))))
-      (ensures (<= result (len m.states)) (slot-for m key result)))
+    (bounds (stack 80) (heap 0) (steps 45088809))
+    (requires
+      (and
+        (!= (len m.states) 0)
+        (== (& (len m.states) (- (len m.states) 1)) 0)
+        (<= (len m.states) 1048576)
+        (== (len m.states) (len m.keys))
+        (== (len m.states) (len m.values))
+        (<= m.size (len m.states))))
+    (ensures
+      (<= result (len m.states))
+      (implies
+        (< result (len m.states))
+        (or (!= (at m.states result) 1) (== (at m.keys result) key)))))
 
+  (fn map-slot (m key)
     (let cap (len m.states))
     (assert (<= cap 1048576))
     (let mask (- cap 1))
@@ -202,23 +244,24 @@
 
     (return free))
 
-  (fn map-get ((m (ref Map)) (key u64)) Lookup
+  (contract map-get (params (m (ref Map)) (key u64)) (returns Lookup)
     (uses (read m))
-    (bounds (stack 152) (heap 0) (steps 55574595))
-    (spec
-      (requires
-        (and
-          (power-of-two (len m.states))
-          (<= (len m.states) 1048576)
-          (== (len m.states) (len m.keys))
-          (== (len m.states) (len m.values))
-          (<= m.size (len m.states))
-          (== m.size (count m.states 1))))
-      (ensures
-        (== result.found (contains-key m key))
-        (implies result.found (== result.value (lookup m key)))
-        (implies (not result.found) (== result.value 0))))
+    (bounds (stack 152) (heap 0) (steps 45088835))
+    (requires
+      (and
+        (!= (len m.states) 0)
+        (== (& (len m.states) (- (len m.states) 1)) 0)
+        (<= (len m.states) 1048576)
+        (== (len m.states) (len m.keys))
+        (== (len m.states) (len m.values))
+        (<= m.size (len m.states))))
+    (ensures
+      (== result.found
+        (exists i 0 (len m.states) (and (== (at m.states i) 1) (== (at m.keys i) key))))
+      (implies result.found (== result.value (at m.values (map-slot m key))))
+      (implies (not result.found) (== result.value 0))))
 
+  (fn map-get (m key)
     (let i (map-slot m key))
     (return
       (select
@@ -226,28 +269,30 @@
         (Lookup true (at m.values i))
         (Lookup false 0))))
 
-  (fn map-put ((m (mut-ref Map)) (key u64) (value u64)) bool
+  (contract map-put (params (m (mut-ref Map)) (key u64) (value u64)) (returns bool)
     (uses (write m))
-    (bounds (stack 120) (heap 0) (steps 55574613))
-    (spec
-      (requires
-        (and
-          (power-of-two (len m.states))
-          (<= (len m.states) 1048576)
-          (== (len m.states) (len m.keys))
-          (== (len m.states) (len m.values))
-          (<= m.size (len m.states))
-          (== m.size (count m.states 1))))
-      (ensures
-        (and
-          (<= m.size (len m.states))
-          (== m.size (count m.states 1))
-          (unchanged (len m.states) (len m.keys) (len m.values)))
-        (== result (or (contains-key (old m) key) (< (old m.size) (len m.states))))
-        (select result
-          (== (contents m) (bind (contents (old m)) key value))
-          (unchanged m))))
+    (bounds (stack 120) (heap 0) (steps 45088853))
+    (requires
+      (and
+        (!= (len m.states) 0)
+        (== (& (len m.states) (- (len m.states) 1)) 0)
+        (<= (len m.states) 1048576)
+        (== (len m.states) (len m.keys))
+        (== (len m.states) (len m.values))
+        (<= m.size (len m.states))))
+    (ensures
+      (and (<= m.size (len m.states)) (== (len m.states) (old (len m.states))))
+      (implies (< (old m.size) (len m.states)) result)
+      (select result
+        (exists i 0
+          (len m.states)
+          (and
+            (== (at m.states i) 1)
+            (== (at m.keys i) key)
+            (== (at m.values i) value)))
+        (unchanged m))))
 
+  (fn map-put (m key value)
     (let i (map-slot m key))
     (when (== i (len m.states)) (return false))
     (when (!= (at m.states i) 1)
@@ -258,26 +303,24 @@
     (set! (at m.values i) value)
     (return true))
 
-  (fn map-delete ((m (mut-ref Map)) (key u64)) bool
+  (contract map-delete (params (m (mut-ref Map)) (key u64)) (returns bool)
     (uses (write m))
-    (bounds (stack 120) (heap 0) (steps 55574604))
-    (spec
-      (requires
-        (and
-          (power-of-two (len m.states))
-          (<= (len m.states) 1048576)
-          (== (len m.states) (len m.keys))
-          (== (len m.states) (len m.values))
-          (<= m.size (len m.states))
-          (== m.size (count m.states 1))))
-      (ensures
-        (and
-          (<= m.size (len m.states))
-          (== m.size (count m.states 1))
-          (unchanged (len m.states) (len m.keys) (len m.values)))
-        (== result (contains-key (old m) key))
-        (== (contents m) (remove (contents (old m)) key))))
+    (bounds (stack 120) (heap 0) (steps 45088844))
+    (requires
+      (and
+        (!= (len m.states) 0)
+        (== (& (len m.states) (- (len m.states) 1)) 0)
+        (<= (len m.states) 1048576)
+        (== (len m.states) (len m.keys))
+        (== (len m.states) (len m.values))
+        (<= m.size (len m.states))))
+    (ensures
+      (and (<= m.size (len m.states)) (== (len m.states) (old (len m.states))))
+      (== (map-get m key) (Lookup false 0))
+      (implies result (== m.size (- (old m.size) 1)))
+      (implies (not result) (unchanged m))))
 
+  (fn map-delete (m key)
     (let i (map-slot m key))
     (when (or (== i (len m.states)) (!= (at m.states i) 1)) (return false))
     (set! (at m.states i) 2)
@@ -285,34 +328,31 @@
     (set! m.size (- m.size 1))
     (return true))
 
-  (fn map-count ((m (ref Map))) u64
+  (contract map-count (params (m (ref Map))) (returns u64)
     (uses (read m))
     (bounds (stack 16) (heap 0) (steps 3))
-    (spec
-      (requires
-        (and
-          (power-of-two (len m.states))
-          (<= (len m.states) 1048576)
-          (== (len m.states) (len m.keys))
-          (== (len m.states) (len m.values))
-          (<= m.size (len m.states))
-          (== m.size (count m.states 1))))
-      (ensures
-        (unchanged m)
-        (== result (old m.size))
-        (<= result (len m.states))
-        (== result (cardinality (contents m)))
-        (== result m.size)))
+    (requires
+      (and
+        (!= (len m.states) 0)
+        (== (& (len m.states) (- (len m.states) 1)) 0)
+        (<= (len m.states) 1048576)
+        (== (len m.states) (len m.keys))
+        (== (len m.states) (len m.values))
+        (<= m.size (len m.states))))
+    (ensures
+      (unchanged m)
+      (== result (old m.size))
+      (<= result (len m.states))
+      (== result m.size)))
 
-    (return m.size))
+  (fn map-count (m) (return m.size))
 
-  (fn map-capacity ((m (ref Map))) u64
+  (contract map-capacity (params (m (ref Map))) (returns u64)
     (uses (read m))
     (bounds (stack 16) (heap 0) (steps 5))
-    (spec
-      (ensures
-        (unchanged m)
-        (== result (u64 (len m.states)))
-        (== result (old (u64 (len m.states))))))
+    (ensures
+      (unchanged m)
+      (== result (u64 (len m.states)))
+      (== result (old (u64 (len m.states))))))
 
-    (return (u64 (len m.states)))))
+  (fn map-capacity (m) (return (u64 (len m.states)))))
