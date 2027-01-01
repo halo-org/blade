@@ -33,8 +33,8 @@ def reject_output(status, out, *args):
 
 
 def demo(expr):
-    return ('(module Demo (export main) (import) (fn main () u64 '
-            f'(bounds (stack 64) (steps 64)) (return {expr})))')
+    return ('(module Demo (export main) (import) (contract main (params) (returns u64) (uses) '
+            f'(bounds (stack 64) (steps 64))) (fn main () (return {expr})))')
 
 
 def verified_cases(tmp, compiler, mode):
@@ -63,14 +63,16 @@ def module_cases(tmp, compiler, mode):
     lib, app, out = tmp / 'pair.blade', tmp / 'app.blade', tmp / 'native'
     cmd = [compiler, '--internal-' + mode]
     app.write_text(f'''(module App (export main) (import PairLib)
-      (fn main () u64 (uses linux) {BOUNDS}
+      (contract main (params) (returns u64) (uses linux) {BOUNDS})
+      (fn main ()
         (let p (make 12)) (let a (mmap 8))
         (set! (at a 1) p.right) (return (+ p.left (at a (argc))))))''')
     previous = None
     for n in (3, 37):
         lib.write_text(f'''(module PairLib (export Pair make) (import)
           (struct Pair (open-record) (layout 16 8) (left u64 0) (right u64 8))
-          (fn make ((x u64)) Pair (uses) {BOUNDS}
+          (contract make (params (x u64)) (returns Pair) (uses) {BOUNDS})
+          (fn make (x)
             (return (Pair x {n}))))''')
         run(*cmd, app, lib, '-o', out)
         image = read_exe(out)
@@ -81,7 +83,7 @@ def module_cases(tmp, compiler, mode):
         out.unlink()
     # Compact and explicit equivalents must emit the same machine code.
     lib.write_text(lib.read_text().replace('(left u64 0)', '(inv (> self.left 0)) (left u64 0)')
-                   .replace('(uses) ', '').replace('(heap 0) ', ''))
+                   .replace('(heap 0) ', ''))
     run(*cmd, app, lib, '-o', out)
     assert read_exe(out) == previous
     out.unlink()
@@ -100,7 +102,10 @@ def module_cases(tmp, compiler, mode):
     for expr, status in [('(/ 1 0)', 6), ('(- 0 1)', 6), ('(>> 1 64)', 6),
                          ('(+ 18446744073709551615 1)', 6), ('(argc 2)', 34),
                          ('missing', 12), ('true', 21), ('(+ 1)', 3)]:
-        app.write_text(demo(expr))
+        source = demo(expr)
+        if expr == '(argc 2)':
+            source = source.replace('(uses)', '(uses linux)')
+        app.write_text(source)
         reject_output(status, out, *cmd, app, lib)
     app.write_text(demo('Answer.Yes').replace('(import)', '(import) (enum Answer u64 (Yes 42))'))
     run(*cmd, app, '-o', out)
@@ -109,7 +114,8 @@ def module_cases(tmp, compiler, mode):
     # A field and a local of the same name remain distinct.
     app.write_text('''(module Demo (export main) (import)
       (struct S (layout 8 8) (inv (<= self.x 10)) (x u64 0))
-      (fn main () u64 (bounds (stack 256) (steps 128))
+      (contract main (params) (returns u64) (uses) (bounds (stack 256) (steps 128)))
+      (fn main ()
         (let (mut r) (type S)) (set! r.x 5) (let x 7) (return (+ x r.x))))''')
     run(*cmd, '--nonfunc', app, '-o', out)
     run(out, expected=12)
@@ -117,7 +123,7 @@ def module_cases(tmp, compiler, mode):
     app.write_text(app.read_text().replace('self.x', 'self.unknown'))
     reject_output(42, out, *cmd, app)
     # Omitting heap declares zero, not an unbounded allocation allowance.
-    app.write_text(demo('(len (mmap 8))').replace('(bounds', '(uses linux) (bounds'))
+    app.write_text(demo('(len (mmap 8))').replace('(uses)', '(uses linux)'))
     reject_output(52, out, *cmd, '--nonfunc', app)
     app.write_text(demo('9'))
     lib.write_text('(module Bad (export) (import) (struct Bad (layout 8 8) (x u64 4)))')
@@ -130,7 +136,8 @@ def binding_cases(tmp, compiler, vm):
                          ('', '(for i.x 0 1 (assert true))'), ('(x.y u64)', '')]:
         app.write_text(f"""(module Demo (export main) (import)
           (fn f ({params}) u64 {BOUNDS} {stmt} (return 0))
-          (fn main () u64 {BOUNDS} (return 0)))""")
+          (contract main (params) (returns u64) (uses) {BOUNDS})
+          (fn main () (return 0)))""")
         for command, status, message in [
                 ([compiler, 'build'], 9, b'error[E003]: dotted local binding'),
                 ([vm, ROOT / 'bootstrap' / 'compiler' / 'boot.lisp'], 1, b'dotted local binding')]:
@@ -171,7 +178,8 @@ def retired_forms(tmp, compiler, vm):
             ('', '', '(set! (field r value) 1)', b'not assignable', b'record.member')]:
         app.write_text(f"""(module Demo (export main) (import) {decl}
           (struct R (value u64))
-          (fn sink () unit {BOUNDS} unit)
+          (contract sink (params) (returns unit) {BOUNDS})
+          (fn sink () unit)
           (fn main () u64 {attr} {BOUNDS}
             (let (mut data) (type (array u8 2)))
             (let (mut r) (type R)) {statement} (return 0)))""")
@@ -184,12 +192,14 @@ def lookup_cases(tmp, vm):
     lib, app, out = tmp / 'owner.blade', tmp / 'consumer.blade', tmp / 'names'
     lib.write_text(f'''(module Owner (export Box Word make) (import)
         (struct Word (open-record) (n u32)) (struct Box (open-record) (value Word))
-        (fn make () Box {BOUNDS} (return (Box (Word 1024)))))''')
+        (contract make (params) (returns Box) (uses) {BOUNDS})
+        (fn make () (return (Box (Word 1024)))))''')
     names = range(1025)
     decls = ' '.join(f'(const k{i} u64 {i})' for i in names)
     checks = ' '.join(f'(when (!= k{i} {i}) (return 1))' for i in names)
     app.write_text(f'''(module Consumer (export main) (import Owner) (struct Word (n u8))
-        {decls} (fn main () u64 (bounds (stack 256) (steps 65536))
+        {decls} (contract main (params) (returns u64) (uses) (bounds (stack 256) (steps 65536)))
+        (fn main ()
           {checks} (let b (make)) (return (u64 (>> b.value.n 8)))))''')
     boot = (vm, ROOT / 'bootstrap' / 'compiler' / 'boot.lisp', app, lib, '-o', out)
     run(*boot)
@@ -206,6 +216,7 @@ def operand_cases(tmp, compiler):
     # Cross both signed-disp8 boundaries with parameters and local copies.
     ns = range(1, 19)
     params = ' '.join(f'(p{i} u64)' for i in ns)
+    binders = ' '.join(f'p{i}' for i in ns)
     args = ' '.join(map(str, ns))
     copies = ' '.join(f'(let (mut x{i}) (type u64 p{i}))' for i in ns)
     tests = [f'(== x{i} {i})' for i in ns] + [
@@ -228,13 +239,15 @@ def operand_cases(tmp, compiler):
                       for i, expr in enumerate(tests, 1))
     source = tmp / 'operands.blade'
     source.write_text(f'''(module Operands (export main) (import)
-      (fn test ({params}) u64 (uses) (bounds (stack 512) (heap 0) (steps 4096))
+      (contract test (params {params}) (returns u64) (uses linux) (bounds (stack 512) (heap 0) (steps 4096)))
+      (fn test ({binders})
         {copies} (let (mut a) (type i8 (i8 255))) (let (mut b) (type i16 (i16 65535)))
         (let (mut c) (type i32 (i32 4294967295)))
         (let (mut d) (type u16 65535))
         (let (mut buf) (type (array u16 4))) (set! (at buf 3) d)
         {checks} (return 0))
-      (fn main () u64 (uses) (bounds (stack 1024) (heap 0) (steps 8192))
+      (contract main (params) (returns u64) (uses linux) (bounds (stack 1024) (heap 0) (steps 8192)))
+      (fn main ()
         (return (test {args}))))''')
     sizes = []
     for mode in ('dev', 'release'):
@@ -244,7 +257,7 @@ def operand_cases(tmp, compiler):
         run(out)
     assert sizes[1] < sizes[0]
     for expr in ('(/ 8 (- (argc) 1))', '(>> 1 (+ 63 (argc)))'):
-        source.write_text(demo(expr))
+        source.write_text(demo(expr).replace("(uses)", "(uses linux)"))
         out.unlink()
         run(compiler, '--internal-release', source, '-o', out)
         run(out, expected=255)
@@ -306,7 +319,8 @@ def quotient_cases(tmp, root):
     size = len(writes) + 1
     source = tmp / 'quotients.blade'
     source.write_text(f"""(module Quotients (export main) (import)
-      (fn main () u64 (uses linux) (bounds (stack 4096) (steps 1048576))
+      (contract main (params) (returns u64) (uses linux) (bounds (stack 4096) (steps 1048576)))
+      (fn main ()
         (let (mut src) (type (array u64 2)))
         (let (mut dst) (type (array u64 {size})))
         (assert (== (read 0 src) 16))
@@ -345,8 +359,9 @@ def register_profiles(tmp, root, name, body):
     fixture = (ROOT / 'test/blade/codegen/register_homes.blade').read_text()
     source, wide = tmp / (name + '.blade'), tmp / (name + '-wide.blade')
     wide.write_text('''(module Wide (export) (import)
-      (fn unused () u64 (stack-fuel 1) (bounds (stack 32) (steps 8)) 0))''')
-    source.write_text(fixture[:fixture.index('(fn main ')] + body)
+      (contract unused (params) (returns u64) (bounds (stack 32) (steps 8)) (stack-fuel 1))
+      (fn unused () 0))''')
+    source.write_text(fixture[:fixture.index('(contract main ' if '(contract main ' in fixture else '(fn main ')] + body)
     dev, rel = root / 'blade1', root / 'blade_rel'
     for compiler, mode in ((dev, '--internal-dev'), (rel, 'build'), (rel, '--internal-release')):
         for extra in ([], [wide]):
@@ -361,7 +376,8 @@ def register_cases(tmp, root):
     # Keep the original callees. Exercise the same mutable and immutable
     # bounds with register homes and with the stack-only calling convention.
     body = '''
-      (fn main () u64 (uses linux) (bounds (stack 16384) (steps 1125899906842624))
+      (contract main (params) (returns u64) (uses linux) (bounds (stack 16384) (steps 1125899906842624)))
+      (fn main ()
         (let (mut src) (type (array u64 384)))
         (let (mut dst) (type (array u64 384)))
         (assert (== (read 0 src) 3072))
@@ -407,7 +423,8 @@ def operand_rows(tmp, root):
     # instruction stream cannot reverse those effects. The nested call on
     # the right also forces the left value to survive a call boundary.
     body = '''
-      (fn main () u64 (uses linux) (bounds (stack 16384) (steps 1125899906842624))
+      (contract main (params) (returns u64) (uses linux) (bounds (stack 16384) (steps 1125899906842624)))
+      (fn main ()
         (let (mut src) (type (array u64 256)))
         (let (mut dst) (type (array u64 512)))
         (let (mut a) (type (array u8 384)))
@@ -421,11 +438,11 @@ def operand_rows(tmp, root):
           (let p (* i 4)) (let q (* i 8))
           (set! c.n (at src p))
           (let d (at src (+ p 1)))
-          (set! (at dst q) (u64 (< (tick (ref c)) (- (tick (ref c)) d))))
-          (set! (at dst (+ q 1)) (u64 (>= (tick (ref c)) (- (tick (ref c)) d))))
-          (set! (at dst (+ q 2)) (u64 (> (i32 (tick (ref c))) (i32 (- (tick (ref c)) d)))))
-          (set! (at dst (+ q 3)) (u64 (<= (i32 (tick (ref c))) (i32 (- (tick (ref c)) d)))))
-          (set! (at dst (+ q 4)) (- (tick (ref c)) (tick (ref c))))
+          (set! (at dst q) (u64 (< (tick (mut-ref c)) (- (tick (mut-ref c)) d))))
+          (set! (at dst (+ q 1)) (u64 (>= (tick (mut-ref c)) (- (tick (mut-ref c)) d))))
+          (set! (at dst (+ q 2)) (u64 (> (i32 (tick (mut-ref c))) (i32 (- (tick (mut-ref c)) d)))))
+          (set! (at dst (+ q 3)) (u64 (<= (i32 (tick (mut-ref c))) (i32 (- (tick (mut-ref c)) d)))))
+          (set! (at dst (+ q 4)) (- (tick (mut-ref c)) (tick (mut-ref c))))
           (set! (at dst (+ q 5)) (narrow a (u32 (at src (+ p 2)))))
           (set! (at dst (+ q 6)) (wide a (at src (+ p 3))))
           (set! (at dst (+ q 7)) c.n))
@@ -476,7 +493,8 @@ def arithmetic_rows(tmp, root):
     rows = traps = 0
     for width in (8, 16, 32, 64):
         body = f"""
-          (fn main () u64 (uses linux) (bounds (stack 16384) (steps 1125899906842624))
+          (contract main (params) (returns u64) (uses linux) (bounds (stack 16384) (steps 1125899906842624)))
+          (fn main ()
             (let (mut src) (type (array u64 192)))
             (let (mut dst) (type (array u64 256)))
             (assert (== (read 0 src) 1536))
@@ -527,7 +545,8 @@ def double_word_rows(tmp, root):
     rows = 0
     for width in (8, 16, 32, 64):
         body = f"""
-          (fn main () u64 (uses linux) (bounds (stack 16384) (steps 1125899906842624))
+          (contract main (params) (returns u64) (uses linux) (bounds (stack 16384) (steps 1125899906842624)))
+          (fn main ()
             (let (mut src) (type (array u64 256)))
             (let (mut dst) (type (array u64 384)))
             (assert (== (read 0 src) 2048))
@@ -578,7 +597,8 @@ def comparison_rows(tmp, root):
     rows = 0
     for width in (8, 16, 32, 64):
         body = f"""
-          (fn main () u64 (uses linux) (bounds (stack 16384) (steps 1125899906842624))
+          (contract main (params) (returns u64) (uses linux) (bounds (stack 16384) (steps 1125899906842624)))
+          (fn main ()
             (let (mut src) (type (array u64 256)))
             (let (mut dst) (type (array u64 256)))
             (assert (== (read 0 src) 2048))
@@ -626,13 +646,15 @@ def window_rows(tmp, root):
     rows = 0
     for width in (8, 16, 32, 64):
         body = f"""
-          (fn extract ((lo u{width}) (hi u{width}) (k u{width})) u{width}
-            (bounds (stack 256) (steps 1024))
+          (contract extract (params (lo u{width}) (hi u{width}) (k u{width})) (returns u{width})
+            (bounds (stack 256) (steps 1024)))
+          (fn extract (lo hi k)
             (when (== k 0) (return lo))
             (when (>= k {2*width}) (return 0))
             (when (>= k {width}) (return (>> hi (- k {width}))))
             (return (| (>> lo k) (<< hi (- (u{width} {width}) k)))))
-          (fn main () u64 (uses linux) (bounds (stack 16384) (steps 1125899906842624))
+          (contract main (params) (returns u64) (uses linux) (bounds (stack 16384) (steps 1125899906842624)))
+          (fn main ()
             (let (mut src) (type (array u64 192)))
             (let (mut dst) (type (array u64 64)))
             (assert (== (read 0 src) 1536))
@@ -708,9 +730,11 @@ def loan_cases(tmp, root):
             args.reverse()
         source.write_text(f'''(module Loans (export main) (import)
           (struct Cell (n u{8 * width})) (struct Pair (left Cell) (right Cell))
-          (fn copy ({' '.join(params)}) unit (let r src.right) (set! dst.n r.n))
-          (fn main () u64 (uses linux) (bounds (stack 1024) (steps 1048576))
-            (spec (ensures (== result 0)))
+          (contract copy (params {' '.join(params)}) (returns unit))
+          (fn copy ({'dst src' if reverse else 'src dst'}) (let r src.right) (set! dst.n r.n))
+          (contract main (params) (returns u64) (uses linux) (bounds (stack 1024) (steps 1048576))
+            (ensures (== result 0)))
+          (fn main ()
             (let (mut rows) (type (array Pair 3)))
             (for i 0 3
               (set! (at rows i) (Pair (Cell (u{8 * width} (+ i 1))) (Cell (u{8 * width} (+ i 4))))))
@@ -767,24 +791,29 @@ def check_replay(tmp, compiler):
     source.write_text(demo('(at "abc" 1)'))
     for old, new in [('0xd139485a9148', '0xc139485a9148'),
                      ('(branch o 0xe8) 153', '(branch o 0xe8) 154'),
-                     ('(le o 0xc357 2)', '(le o 0xc356 2)')]:
+                     ('(le16 o 0xc357)', '(le16 o 0xc356)')]:
         assert text.count(old) == 1
         reject_mutant(direct, text.replace(old, new), 8, source)
 
 
 APP = '''(module App (export main) (import Gauge)
-  (fn main () u64 (spec (ensures (known-score result))) (score "abcd" (Pair 3 5))))
+  (spec-fn known-score (params (value u64)) (returns bool) (<= value 255))
+  (contract main (params) (returns u64) (uses) (ensures (known-score result)))
+  (fn main () (score "abcd" (Pair 3 5))))
 '''
 GAUGE = '''(module Gauge
   (export Pair score Limit)
   (import Seq)
   (struct Pair (open-record) (x u64) (y u64))
-  (fn bump ((n u64)) u64 (^ n 1))
+  (contract bump (params (n u64)) (returns u64))
+  (fn bump (n) (^ n 1))
   (const Limit u64 (comptime (bump 99)))
-  (fn total (((a b) Pair)) u64 (if (< a b) (| a b) a))
-  (fn score ((xs (slice u8)) (p Pair)) u64
-    (uses (read xs))
-    (spec (ensures (<= result 255)))
+  (contract total (params (p Pair)) (returns u64) (uses (read p)))
+  (fn total ((a b)) (if (< a b) (| a b) a))
+  (contract score (params (xs (slice u8)) (p Pair)) (returns u64)
+    (uses (read xs p))
+    (ensures (<= result 255)))
+  (fn score (xs p)
     (let threshold (u8 Limit))
     (let n (count-if xs (fn ((x u8)) (> x threshold))))
     (u64 (u8 (^ n (total p))))))
@@ -848,15 +877,15 @@ def query_cases(compiler, files):
 
     queries = [
         'describe Gauge.Limit export (const Limit u64 98)',
-        'describe Gauge.total private (fn total ((_ Pair)) u64)',
+        'describe Gauge.total private (fn total ((p Pair)) u64 (uses (read p)))',
         'describe Gauge.score export (fn score ((xs (slice u8)) (p Pair)) u64 '
-        '(uses (read xs)) (spec (ensures (<= result 255))))',
+        '(uses (read xs p)) (contract (ensures (<= result 255))))',
         'callers Gauge.bump Gauge.Limit',
         'callers Gauge.total Gauge.score',
         'callers Seq.count-if Gauge.score',
         'callers Gauge.score App.main',
-        'effects App.main (uses) (reachable Gauge.score (uses (read xs))) '
-        '(reachable Seq.count-if (uses (read xs)))',
+        'effects App.main (uses) (reachable Gauge.score (uses (read xs p))) '
+        '(reachable Seq.count-if (uses (read xs))) (reachable Gauge.total (uses (read p)))',
         'affected Gauge.bump (module App (export main)) (module Gauge (export score Limit))',
         'affected Seq.count-if (module App (export main)) (module Gauge (export score)) '
         '(module Seq (export count-if))',
@@ -909,14 +938,14 @@ def query_cases(compiler, files):
 def mutation_cases(work, compiler, files):
     # Pin both coordinate systems. Derive expected mutant syntax from the
     # original bytes, not from Blade's formatter or another compiler tier.
-    cases = [(1, 2, 58, 'return', 97, 122, '0', 0),
-             (2, 5, 27, 'return', 128, 135, '0', 3),
-             (2, 5, 31, 'constant', 133, 134, '0', 6),
-             (2, 7, 33, 'swap', 221, 228, (229, 230), 1),
-             (2, 7, 37, 'boundary', 214, 215, '<=', 5),
+    cases = [(1, 4, 16, 'return', 209, 234, '0', 0),
+             (2, 6, 17, 'return', 167, 174, '0', 3),
+             (2, 6, 21, 'constant', 172, 173, '0', 6),
+             (2, 9, 22, 'swap', 316, 323, (324, 325), 1),
+             (2, 9, 26, 'boundary', 309, 310, '<=', 5),
              # Count 'b' too at the inclusive boundary: (3 xor 7) == 4.
-             (2, 12, 39, 'boundary', 403, 404, '>=', 4),
-             (2, 13, 6, 'return', 425, 451, '0', 0)]
+             (2, 15, 39, 'boundary', 536, 537, '>=', 4),
+             (2, 16, 6, 'return', 558, 584, '0', 0)]
     source = [APP, GAUGE]
     listed, patches = [], []
     command = (compiler, 'mutate')
@@ -985,18 +1014,18 @@ def witness_cases(work, root):
 
     plus = bytering.index('+ cursor', write)
 
-    ring = (f'fast: SURVIVED 58 std/collections/bytering.blade:{location(bytering, read + 1)}:'
+    ring = (f'fast: SURVIVED 64 std/collections/bytering.blade:{location(bytering, read + 1)}:'
             'omit-store (set! cursor (+ cursor 1)) -> <omit>\n')
     fifo = (ring + 'witness seed=0x2 observation=10 original=0 mutant=1 model=0 '
             'initial=empty,capacity:3 trace: push 1 push 0 read 2\n'
-            'replay: ./test.sh --witness bytering 58 --replay 2\n')
-    tree = (f'fast: SURVIVED 201 std/collections/btree.blade:{location(btree, start)}:'
+            'replay: ./test.sh --witness bytering 64 --replay 2\n')
+    tree = (f'fast: SURVIVED 228 std/collections/btree.blade:{location(btree, start)}:'
             'constant 0 -> 1\n'
             'witness seed=0x2 observation=389 original=7 mutant=8 model=7 initial=empty trace: '
             'put 11=0 put 6=0 put 12=0 put 10=0 put 4=0 put 2=0 put 3=0 put 9=0 put 8=0 '
             'put 13=0 put 7=0 put 1=0 put 16=0 put 5=0 put 14=0 put 0=0 remove 0 put 7=0\n'
-            'replay: ./test.sh --witness btree 201 --replay 2\n')
-    for model, index, expected in [('bytering', '58', fifo), ('btree', '201', tree)]:
+            'replay: ./test.sh --witness btree 228 --replay 2\n')
+    for model, index, expected in [('bytering', '64', fifo), ('btree', '228', tree)]:
         check(model, f'{model} {index}', expected)
         check(model + '-replay', f'{model} {index} --replay 2', expected)
         src = ROOT / 'std/collections' / f'{model}.blade'
@@ -1004,12 +1033,12 @@ def witness_cases(work, root):
         assert changed == mutants[model].encode()
         assert changed == (work / (model + '-replay') / 'mutant.blade').read_bytes()
         assert forms(changed) == forms(checked(compiler, 'mutate', '--index', index, src).stdout)
-    check('miss', 'bytering 58 --replay 1', ring + 'no distinguishing input in seeded search\n', 1)
-    check('trap', 'bytering 48',
-          f'fast: SURVIVED 48 std/collections/bytering.blade:{location(bytering, plus)}:'
+    check('miss', 'bytering 64 --replay 1', ring + 'no distinguishing input in seeded search\n', 1)
+    check('trap', 'bytering 54',
+          f'fast: SURVIVED 54 std/collections/bytering.blade:{location(bytering, plus)}:'
           'arithmetic (+ cursor 1) -> (- cursor 1)\ntrap during property search; no semantic witness\n', 1)
     check('zero', 'bytering 0', '', 1, b'invalid mutation index\n')
-    check('bad', 'bytering 58 --replay x', '', 1,
+    check('bad', 'bytering 64 --replay x', '', 1,
           b'./test.sh --witness [bytering|btree INDEX [--replay HEX]]\n')
 
 

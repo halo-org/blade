@@ -1,19 +1,24 @@
 (module AuditCliProbe
   (export main)
   (import AuditProbe DirectAudit DirectQuery DirectContext X64 DriverProbe Process
-    ChildProbe Lex Diag)
+    ChildProbe Lex Diag Parse DirectSources)
 
   (const sample (slice u8) "test/blade/compiler/audit_partial.blade")
 
-  (fn inspect () u64
-    (uses linux)
-    (bounds (stack 524288) (heap 16777216) (steps 18446744073709551615))
+  (contract inspect (params) (returns u64)
+    (uses (trust Session.linux-io) linux)
+    (bounds (stack 524288) (heap 33554432) (steps 18446744073709551615)))
 
+  (fn inspect ()
     (let (mut store) (type Driver))
-    (let c (ref store))
-    (let (mut o) (type Buffer))
-    (setup c (ref o) (load sample))
-    (set! (at c.files 0) (SourceFile sample 0 c.size 1 0))
+    (let c (mut-ref store))
+    (allocate-fixture c)
+    (set! c.relocs (mmap 4194304))
+    (let table (make-predictor))
+    (let tokens (view-as Token (mmap 3145728)))
+    (assert (load-module c sample tokens (ref table)))
+    (bind-globals c)
+    (setup-output c)
     (when (equal (argv 1) "inspect")
       (let (mut decl) (type (array u64 128)))
       (for j 0 c.globals
@@ -23,13 +28,17 @@
     (when (not (public-view c 1)) (return 4))
     (when (== (argc) 3) (return (send-output c)))
     (set! c.globals 0)
+    (set! c.reporting true)
     (set! c.strict-audit (equal (argv 2) "--strict"))
     (clause-view c))
 
-  (fn check ((s (ref Launch)) (cmd (slice u8)) (status u64) (closed bool)) unit
-    (uses linux (write s) (read cmd))
-    (bounds (stack 65536) (heap 4194304) (steps 288230376151711744))
+  (contract check
+    (params (s (mut-ref Launch)) (cmd (slice u8)) (status u64) (closed bool))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read cmd))
+    (bounds (stack 65536) (heap 4194304) (steps 288230376151711744)))
 
+  (fn check (s cmd status closed)
     (let command (args cmd sample))
     (assert (== (invoke s (args (argv 0) command) closed) status))
     (let out (join s.output ""))
@@ -44,15 +53,16 @@
     (let _ (write 2 err))
     unit)
 
-  (fn instance-check ((source (slice u8)) (report bool) (status u64)) unit
+  (contract instance-check (params (source (slice u8)) (report bool) (status u64))
+    (returns unit)
     (uses linux (read source))
-    (bounds (stack 524288) (heap 16777216) (steps 18446744073709551615))
+    (bounds (stack 524288) (heap 33554432) (steps 18446744073709551615)))
 
+  (fn instance-check (source report status)
     (when (child status)
       (let (mut store) (type Driver))
-      (let c (ref store))
-      (let (mut o) (type Buffer))
-      (setup c (ref o) source)
+      (let c (mut-ref store))
+      (setup c source)
       (set! c.templates true)
       (for i c.count (+ c.count 128)
         (set! (at c.pc i) 13))
@@ -65,28 +75,28 @@
       (let _ (exit-group 0)))
     unit)
 
-  (fn gaps () unit
+  (contract gaps (params) (returns unit)
     (uses linux)
-    (bounds (stack 524288) (heap 16777216) (steps 18446744073709551615))
+    (bounds (stack 524288) (heap 33554432) (steps 18446744073709551615)))
 
+  (fn gaps ()
     (let (mut store) (type Driver))
-    (let c (ref store))
-    (let (mut o) (type Buffer))
-    (setup c (ref o) "(module A (export) (import) (struct S (x u8)) (fn f () u8 2))")
+    (let c (mut-ref store))
+    (setup c "(module A (export) (import) (struct S (x u8)) (fn f () u8 2))")
     (let d (at c.decl 1))
     (let key (+ d 1))
-    (set! o.used 1)
+    (set! c.out.used 1)
     (flush c)
-    (set! (at o.data 0) 97)
+    (set! (at c.out.data 0) 97)
     (flush c)
-    (set! o.used 5)
+    (set! c.out.used 5)
     (for i 1 5
-      (set! (at o.data i) (+ 97 i)))
+      (set! (at c.out.data i) (+ 97 i)))
 
     (flush c)
-    (set! o.error true)
+    (set! c.out.error true)
     (flush c)
-    (set! o.error false)
+    (set! c.out.error false)
     (set! c.audit-gap key)
     (set! c.audit-kind Tok.Requires)
     (flush c)
@@ -116,15 +126,15 @@
     (emit (static-request c d))
     unit)
 
-  (fn status-check ((source (slice u8)) (expected u64)) unit
+  (contract status-check (params (source (slice u8)) (expected u64)) (returns unit)
     (uses linux (read source))
-    (bounds (stack 524288) (heap 16777216) (steps 18446744073709551615))
+    (bounds (stack 524288) (heap 33554432) (steps 18446744073709551615)))
 
+  (fn status-check (source expected)
     (when (child expected)
       (let (mut store) (type Driver))
-      (let c (ref store))
-      (let (mut o) (type Buffer))
-      (setup c (ref o) source)
+      (let c (mut-ref store))
+      (setup c source)
       (for i 0 c.count
         (set! (at c.pc i) 7)
         (set! (at c.binding i) 0)
@@ -132,23 +142,25 @@
           (set! (at c.nodes i kind) Tok.Fn)))
 
       (set! c.globals 0)
-      (set! c.evidence (window c.evidence 0 0))
+      (set! c.reporting true)
       (emit (clause-view c))
       (emit (len c.evidence))
       (set! (at c.evidence 0) 43)
+      (assert (== (at c.evidence 0) 43))
       (emit (at c.relocs 0))
       (evidence c)
       (let _ (exit-group 0)))
     unit)
 
-  (fn main () u64
-    (uses linux)
-    (bounds (stack 1048576) (heap 134217728) (steps 18446744073709551615))
+  (contract main (params) (returns u64)
+    (uses (trust Process.scoped-address Session.linux-io) linux)
+    (bounds (stack 1048576) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn main ()
     (when (> (argc) 1) (return (inspect)))
     (let (mut launch) (type Launch))
-    (let s (ref launch))
-    (set! s.memory (mmap 1048576))
+    (let s (mut-ref launch))
+    (set! s.capture-limit 1048576)
     (set! s.output-size 524288)
     (check s "audit" 0 false)
     (check s "audit --status" 0 false)

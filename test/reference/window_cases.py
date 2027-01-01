@@ -5,7 +5,8 @@ from itertools import product
 from native_cli import Blade, ROOT, checked, workspace
 
 WINDOW_SOURCE = '''(module Windows (export main) (import) (checked-slices)
-  (fn main () u64 (uses linux) (bounds (stack 2048) (steps 65536))
+  (contract main (params) (returns u64) (uses linux) (bounds (stack 2048) (steps 65536)))
+  (fn main ()
     (let (mut data) (type (array u8 10)))
     (for i 0 10 (set! (at data i) (u8 (+ i 65))))
     (let (mut pos) (type u64 (len (argv 2))))
@@ -43,13 +44,15 @@ def check_windows(image):
 
 
 WORD_SOURCE = '''(module Words (export main) (import) (checked-slices)
-  (fn amount ((n u64)) u64 (bounds (stack 128) (steps 128))
+  (contract amount (params (n u64)) (returns u64) (bounds (stack 128) (steps 128)))
+  (fn amount (n)
     (when (== n 11) (return 0xffffffffffffffff))
     (when (== n 12) (return 0xfffffffffffffffe))
     (when (== n 13) (return 0x8000000000000000))
     (when (== n 14) (return 0x4000000000000000))
     (when (== n 15) (return 0x2000000000000000)) (return n))
-  (fn main () u64 (uses linux) (bounds (stack 4096) (steps 65536))
+  (contract main (params) (returns u64) (uses linux) (bounds (stack 4096) (steps 65536)))
+  (fn main ()
     (let (mut data) (type (array {word} 9)))
     (for i 0 9 (set! (at data i) ({word} (+ 0x1020304050607080 i))))
     (let base (amount (len (argv 1))))
@@ -165,10 +168,12 @@ def byte_views(image, width):
 
 
 CROSS_SOURCE = '''(module Cross (export main) (import) (checked-slices)
-  (fn amount ((n u64)) u64 (bounds (stack 128) (steps 128))
+  (contract amount (params (n u64)) (returns u64) (bounds (stack 128) (steps 128)))
+  (fn amount (n)
     (when (== n 255) (return 0xffffffffffffffff))
     (when (== n 254) (return 0x8000000000000000)) n)
-  (fn main () u64 (uses linux) (bounds (stack 4096) (steps 65536))
+  (contract main (params) (returns u64) (uses linux) (bounds (stack 4096) (steps 65536)))
+  (fn main ()
     (let (mut data) (type (array {word} 19)))
     (for i 0 19 (set! (at data i) ({word} (+ 0x1020304050607080 i))))
     (let base (len (argv 1)))

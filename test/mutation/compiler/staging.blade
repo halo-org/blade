@@ -1,12 +1,29 @@
 (module Staging
-  (export setup input snapshot scenario section fragments capacity)
+  (export trim-nodes setup input snapshot scenario section fragments capacity)
   (import DirectContext DirectGenerics DirectSources DirectEffects Lex Parse Diag Cache
     Process ChildProbe)
 
-  (fn setup ((c (ref Driver))) unit
+  (contract trim-nodes (params (width u64) (c (mut-ref Driver))) (returns unit)
     (uses linux (write c))
-    (bounds (stack 16384) (heap 33554432) (steps 18446744073709551615))
+    (bounds (stack 512) (heap 10485760) (steps 1099511627776)))
 
+  (fn trim-nodes (width c)
+    (assert (<= width (len c.nodes)))
+    (let saved (view-as Node (mmap (* width 20))))
+    (for i 0 width
+      (set! (at saved i) (at c.nodes i)))
+
+    (set! c.nodes (view-as Node (mmap (* width 20))))
+    (for i 0 width
+      (set! (at c.nodes i) (at saved i)))
+
+    unit)
+
+  (contract setup (params (c (mut-ref Driver))) (returns unit)
+    (uses linux (write c))
+    (bounds (stack 16384) (heap 33554432) (steps 18446744073709551615)))
+
+  (fn setup (c)
     (set! c.nodes (view-as Node (mmap 5242880)))
     (set! c.module-id (view-as u32 (mmap 1048576)))
     (set! c.symbol (view-as u32 (mmap 1048576)))
@@ -14,29 +31,37 @@
     (set! c.names (view-as NameKey (mmap 1048576)))
     (set! c.decl (view-as u32 (mmap 16384)))
     (set! c.pc (view-as u64 (mmap 2097152)))
+    (set! c.flow (view-as u32 (mmap 1048576)))
     (set! c.locals (view-as Local (mmap 32768)))
     (set! c.values (view-as ProofSpan (mmap 8388608)))
     (set! c.scratch (view-as u64 (mmap 32768)))
     (set! c.source (mmap 2097152))
-    (set! c.files (view-as SourceFile (mmap 6144)))
+    (set! c.paths (mmap 524288))
+    (set! c.files (view-as SourceFile (mmap 5120)))
     (set! c.count 1)
     (set! c.memo (view-as CacheEntry (mmap 12288)))
+    (set! c.relocs (mmap 4194304))
     (set! c.buffered true))
 
-  (fn input
-    ((c (ref Driver)) (p (ref Predictor)) (tokens (mut-slice Token)) (src (slice u8)))
-    unit
-    (uses linux (read p src) (write c tokens))
-    (bounds (stack 32768) (steps 18446744073709551615))
+  (contract input
+    (params
+      (c (mut-ref Driver))
+      (p (ref Predictor))
+      (tokens (mut-slice Token))
+      (src (slice u8))) (returns unit)
+    (uses (trust Session.linux-io) linux (read p src) (write c tokens))
+    (bounds (stack 32768) (steps 18446744073709551615)))
 
+  (fn input (c p tokens src)
     (set! (at c.memo c.file-count root) c.count)
     (set! (at c.files c.file-count end) (append c.source c.size src))
     (assert (load-module c "probe.blade" tokens p)))
 
-  (fn snapshot ((c (ref Driver))) unit
+  (contract snapshot (params (c (ref Driver))) (returns unit)
     (uses linux (read c))
-    (bounds (stack 8192) (steps 18446744073709551615))
+    (bounds (stack 8192) (steps 18446744073709551615)))
 
+  (fn snapshot (c)
     (let (mut stats) (type (array u64 6)))
     (set! (at stats 0) c.count)
     (set! (at stats 1) c.size)
@@ -59,14 +84,16 @@
     (when c.effects
       (let _ (write 1 (view-as u8 (window c.flow 0 c.count))))))
 
-  (fn scenario ((p (ref Predictor)) (status u64) (source (slice u8)) (other (slice u8)))
-    unit
-    (uses linux (read p source other))
-    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
+  (contract scenario
+    (params (p (ref Predictor)) (status u64) (source (slice u8)) (other (slice u8)))
+    (returns unit)
+    (uses (trust Session.linux-io) linux (read p source other))
+    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615)))
 
+  (fn scenario (p status source other)
     (when (child status)
       (let (mut driver) (type Driver))
-      (let c (ref driver))
+      (let c (mut-ref driver))
       (setup c)
       (let tokens (view-as Token (mmap 3145728)))
       (input c p tokens source)
@@ -86,43 +113,68 @@
       (snapshot c)
       (let _ (exit-group 0))))
 
-  (fn section ((table (slice u8)) (name (slice u8))) (slice u8)
+  (contract section (params (table (slice u8)) (name (slice u8))) (returns (slice u8))
     (uses linux (read table name))
-    (bounds (stack 8192) (heap 8388608) (steps 18446744073709551615))
+    (bounds (stack 8192) (heap 8388608) (steps 18446744073709551615)))
 
+  (fn section (table name)
     (let key (join "::" (join name "\n")))
     (let start (find table key))
     (assert (< start (len table)))
     (let data (rest table (+ start (len key))))
     (window data 0 (find data "::")))
 
-  (fn fragments ((p (ref Predictor)) (file (slice u8))) unit
-    (uses linux (read p file))
-    (bounds (stack 262144) (heap 17179869184) (steps 18446744073709551615))
+  (contract fragments (params (p (ref Predictor)) (file (slice u8))) (returns unit)
+    (uses (trust Session.linux-io) linux (read p file))
+    (bounds (stack 262144) (heap 17179869184) (steps 18446744073709551615)))
 
+  (fn fragments (p file)
     (let (mut rows) (Cursor (load file)))
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
-      (let (mut row) (Cursor (split (ref rows) 10)))
-      (let status (decimal (split (ref row) 124)))
+      (let (mut row) (Cursor (split (mut-ref rows) 10)))
+      (let status (decimal (split (mut-ref row) 124)))
       (scenario p status
         (join "(module Probe (export) (import) " (join row.data ")")) "")))
 
-  (fn capacity
-    ((p (ref Predictor)) (status u64) (source (slice u8)) (extra u64) (fixed bool)) unit
-    (uses linux (read p source))
-    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
+  (contract capacity
+    (params
+      (p (ref Predictor))
+      (status u64)
+      (source (slice u8))
+      (extra u64)
+      (fixed bool)) (returns unit)
+    (uses (trust Session.linux-io) linux (read p source))
+    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615)))
 
+  (fn capacity (p status source extra fixed)
     (when (child status)
       (let (mut state) (type Driver))
-      (let c (ref state))
+      (let c (mut-ref state))
       (setup c)
       (let tokens (view-as Token (mmap 3145728)))
       (input c p tokens source)
-      (set! c.nodes (window c.nodes 0 (+ c.count extra)))
+      (trim-nodes (+ c.count extra) c)
       (when fixed
-        (set! c.source (window c.source 0 c.size))
-        (set! c.decl (window c.decl 0 c.globals)))
+        (let capacity-2 (u64 c.size))
+        (assert (<= capacity-2 (len c.source)))
+        (let preserved-2 (mmap capacity-2))
+        (for i 0 capacity-2
+          (set! (at preserved-2 i) (at c.source i)))
+
+        (set! c.source (mmap capacity-2))
+        (for i 0 capacity-2
+          (set! (at c.source i) (at preserved-2 i)))
+
+        (let capacity-3 (u64 c.globals))
+        (assert (<= capacity-3 (len c.decl)))
+        (let preserved-3 (view-as u32 (mmap (* capacity-3 4))))
+        (for i 0 capacity-3
+          (set! (at preserved-3 i) (at c.decl i)))
+
+        (set! c.decl (view-as u32 (mmap (* capacity-3 4))))
+        (for i 0 capacity-3
+          (set! (at c.decl i) (at preserved-3 i))))
       (instantiate c)
       (snapshot c)
       (let _ (exit-group 0)))))

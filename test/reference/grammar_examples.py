@@ -408,9 +408,10 @@ def vectors(name):
             yield f'(assert (== (duplicate (render {pair})) {17 * selected}))'
     elif name == 'samples':
         edges = (0, 1, 8, 9, 10, 11, 2**32, 2**63, 2**64 - 1)
-        for a, b in product(edges, repeat=2):
+        for i, (a, b) in enumerate(product(edges, repeat=2)):
             bucket = 1 if a == b else 2 if abs(a - b) < 10 else 3
-            yield f'(assert (== (bucket (Reading.Ready (Range {a} {b}))) {bucket}))'
+            yield f'(let r{i} (type Reading (Reading.Ready (Range {a} {b}))))'
+            yield f'(assert (== (bucket r{i}) {bucket}))'
     elif name == 'words':
         for used in range(5):
             yield f'(let (mut c{used}) (type Cursor (Cursor {used})))'
@@ -451,10 +452,11 @@ def check_examples(cli):
         assert original.strip().endswith('))')
         steps = list(vectors(name))
         # A batch holds the entire words test or 16 complete stream probes.
-        size = 48
+        size = 96 if name == 'samples' else 48
         for start in range(0, len(steps), size):
             body = ' '.join(steps[start:start + size])
-            probe = prefix + '(fn main () u64 (bounds (stack 65536) (steps 1048576)) '
+            probe = (prefix + '(contract main (params) (returns u64) (uses) '
+                     '(bounds (stack 65536) (steps 1048576))) (fn main () ')
             cli.input.write_text(probe + body + ' 0))')
             image.unlink(missing_ok=True)
             checked(cli.exe, 'build', '--nonfunc', cli.input, '-o', image)

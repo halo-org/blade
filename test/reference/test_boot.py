@@ -101,7 +101,8 @@ def guards(vm, directory):
     for expr in ('(at a 2)', '(at a (- 0 1))', '(len (window a 1 2))',
                  '(/ 1 0)', '(<< 1 64)', '(% (i64 0x8000000000000000) (- 0 1))', '(len (argv 1))'):
         source.write_text(f'''(module Guard (export main) (import)
-            (fn main () u64 (uses) (bounds (stack 256) (heap 0) (steps 100))
+            (contract main (params) (returns u64) (uses) (bounds (stack 256) (heap 0) (steps 100)))
+            (fn main ()
               (let (mut a) (type (array u8 2))) (return {expr})))''')
         compile_program(vm, [source], image)
         run(image, status=255)
@@ -113,7 +114,8 @@ def shared_guards(vm, directory):
 
     def compile_checks(body):
         source.write_text(f"""(module Guard (export main) (import)
-            (fn main () u64 (uses argv) (bounds (stack 256) (heap 0) (steps 1024))
+            (contract main (params) (returns u64) (uses linux) (bounds (stack 256) (heap 0) (steps 1024)))
+            (fn main ()
               (let (mut a) (type (array u8 2)))
               {body}
               (return 42)))""")
@@ -161,13 +163,15 @@ def shared_guards(vm, directory):
 def frame_tests(vm, directory):
     source, image = directory / 'frame-tests.blade', directory / 'frame-tests'
     source.write_text("""(module FrameTest (export main) (import)
-        (fn choose ((b bool)) u64 (uses) (bounds (stack 512) (steps 1024))
+        (contract choose (params (b bool)) (returns u64) (uses) (bounds (stack 512) (steps 1024)))
+        (fn choose (b)
           (let (mut gap) (type (array u64 20)))
           (let wide (not b))
           (when b (when (not wide) (return 15)))
           (when wide (return 27))
           (return 99))
-        (fn main () u64 (uses) (bounds (stack 1024) (steps 2048))
+        (contract main (params) (returns u64) (uses) (bounds (stack 1024) (steps 2048)))
+        (fn main ()
           (let word (u64 256))
           (when word (return (+ (choose true) (choose false))))
           (return 1)))""")
@@ -206,7 +210,8 @@ def frame_arithmetic(vm, directory):
     checks = '\n'.join(f'(when (!= ({op} 18 {name}) {expected}) (return 1))'
                        for name in ('x', 'y') for op, _, expected in ops)
     source.write_text(f"""(module Arithmetic (export main) (import)
-        (fn calc ((x i64)) u64 (uses) (bounds (stack 512) (steps 1024))
+        (contract calc (params (x i64)) (returns u64) (uses) (bounds (stack 512) (steps 1024)))
+        (fn calc (x)
           (let (mut gap) (type (array u64 20)))
           (let y (u64 7))
           {checks}
@@ -214,7 +219,8 @@ def frame_arithmetic(vm, directory):
           (let narrow (i8 255))
           (when (!= (+ 11 narrow) 10) (return 3))
           (return (+ 10 (* 2 (+ x y)))))
-        (fn main () u64 (uses) (bounds (stack 1024) (steps 2048))
+        (contract main (params) (returns u64) (uses) (bounds (stack 1024) (steps 2048)))
+        (fn main ()
           (return (calc 7))))""")
     compile_program(vm, [source], image)
     run(image, status=38)
@@ -236,11 +242,14 @@ def frame_arithmetic(vm, directory):
 def scalar_slots(vm, directory):
     source, image = directory / 'slots.blade', directory / 'slots'
     source.write_text("""(module Slots (export main) (import)
-        (fn extend ((n u64) (m u64) (v i8)) i64 (bounds (stack 128) (steps 128))
+        (contract extend (params (n u64) (m u64) (v i8)) (returns i64) (bounds (stack 128) (steps 128)))
+        (fn extend (n m v)
           (return (+ (i64 v) (+ n m))))
-        (fn normalized ((b bool)) u64 (bounds (stack 128) (steps 128))
+        (contract normalized (params (b bool)) (returns u64) (bounds (stack 128) (steps 128)))
+        (fn normalized (b)
           (return (u64 b)))
-        (fn main () u64 (uses) (bounds (stack 1024) (steps 2048))
+        (contract main (params) (returns u64) (uses) (bounds (stack 1024) (steps 2048)))
+        (fn main ()
           (let (mut count) (type u64 0))
           (for i 127 127 (return 1))
           (for i 127 128 (set! count (+ count 1)))
@@ -275,9 +284,11 @@ def slice_slots(vm, directory):
     program = """(module Slices (export main) (import)
         (struct Box (layout 24 8) (tag u64 0) (data (slice u8) 8))
         (struct Trio (layout 3 1) (first u8 0))
-        (fn count ((b Box)) u64 (uses (read b)) (bounds (stack 128) (steps 128))
+        (contract count (params (b Box)) (returns u64) (uses (read b)) (bounds (stack 128) (steps 128)))
+        (fn count (b)
           (return (len b.data)))
-        (fn main () u64 (uses) (bounds (stack 2048) (steps 2048))
+        (contract main (params) (returns u64) (uses) (bounds (stack 2048) (steps 2048)))
+        (fn main ()
           (let (mut words) (type (array u32 4)))
           (let bytes (view-as u8 words))
           (when (!= (len bytes) 16) (return 1))
@@ -311,9 +322,11 @@ def shared_returns(vm, directory):
 
     def check(body, status, suffix):
         source.write_text(f"""(module Returns (export main) (import)
-            (fn choose ((x u64)) u64 (uses) (bounds (stack 256) (steps 1024))
+            (contract choose (params (x u64)) (returns u64) (uses) (bounds (stack 256) (steps 1024)))
+            (fn choose (x)
               {body})
-            (fn main () u64 (uses) (bounds (stack 512) (steps 8192))
+            (contract main (params) (returns u64) (uses) (bounds (stack 512) (steps 8192)))
+            (fn main ()
               (return (+ (choose 0) (choose 1) (choose 2)))))""")
         compile_program(vm, [source], image)
         assert image.read_bytes().endswith(bytes.fromhex(suffix))
@@ -337,9 +350,11 @@ def crossing_branches(vm, directory):
 
     def check(body, fallback, status):
         source.write_text(f"""(module Cross (export main) (import)
-            (fn choose ((x u64)) u64 (uses) (bounds (stack 256) (steps 8192))
+            (contract choose (params (x u64)) (returns u64) (uses) (bounds (stack 256) (steps 8192)))
+            (fn choose (x)
               {body} (return {fallback}))
-            (fn main () u64 (uses) (bounds (stack 512) (steps 32768))
+            (contract main (params) (returns u64) (uses) (bounds (stack 512) (steps 32768)))
+            (fn main ()
               (return (+ (choose 0) (choose 1) (choose 2)))))""")
         compile_program(vm, [source], image)
         assert run(image, status=status) == b''
@@ -394,7 +409,8 @@ def string_buckets(vm, directory):
             text = strings[i].replace('\\', r'\\').replace('"', r'\"').replace('\n', r'\n')
             writes.append(f'(let _ (write 1 "{text}"))')
         source.write_text(f"""(module Strings (export main) (import)
-            (fn main () u64 (uses stdout) (bounds (stack 512) (steps 4096))
+            (contract main (params) (returns u64) (uses linux) (bounds (stack 512) (steps 4096)))
+            (fn main ()
               {' '.join(writes)} (return 0)))""")
         compile_program(vm, [source], image)
         assert run(image) == ''.join(strings[i] for i in order).encode(), n
@@ -417,7 +433,8 @@ def escaped_literals(vm, directory):
                 assert len(text) > 127
                 writes.append(f'(let _ (write 1 "{text}"))')
             source.write_text(f"""(module Escaped (export main) (import)
-                (fn main () u64 (uses stdout) (bounds (stack 512) (steps 4096))
+                (contract main (params) (returns u64) (uses linux) (bounds (stack 512) (steps 4096)))
+                (fn main ()
                   {' '.join(writes)} (return 0)))""")
             compile_program(vm, [source], image)
             code = image.read_bytes()
@@ -441,7 +458,8 @@ def literal_boundaries(vm, directory):
     def check(n):
         text = ('0123456789abcdef' * (1 + n // 16))[:n]
         source.write_text(f"""(module Pages (export main) (import)
-            (fn main () u64 (uses stdout) (bounds (stack 512) (steps 4096))
+            (contract main (params) (returns u64) (uses linux) (bounds (stack 512) (steps 4096)))
+            (fn main ()
               (let _ (write 1 "{text}")) (return 0)))""")
         compile_program(vm, [source], image)
         code = image.read_bytes()
@@ -481,7 +499,8 @@ def descriptor_splits(vm, directory):
         def check(n):
             prefix = 'q' * n
             source.write_text(f"""(module Split (export main) (import)
-                (fn main () u64 (uses stdout) (bounds (stack 512) (steps 4096))
+                (contract main (params) (returns u64) (uses linux) (bounds (stack 512) (steps 4096)))
+                (fn main ()
                   (let _ (write 1 "{prefix}")) (let _ (write 1 "{suffix}"))
                   (return 0)))""")
             compile_program(vm, [source], image)
@@ -513,12 +532,14 @@ def primitive_names(vm, directory):
     def compile_with(labels):
         functions, checks = [], []
         for i, name in enumerate(labels, 1):
-            functions.append(f'(fn {name} ((x u64)) u64 (bounds (stack 64) (steps 64)) '
+            functions.append(f'(contract {name} (params (x u64)) (returns u64) '
+                             f'(bounds (stack 64) (steps 64))) (fn {name} (x) '
                              f'(return (+ x {i})))')
             checks.append(f'(when (!= ({name} {i}) {2*i}) (return {i}))')
         source.write_text(f"""(module Names (export main) (import)
             {' '.join(functions)}
-            (fn main () u64 (bounds (stack 512) (steps 4096))
+            (contract main (params) (returns u64) (uses) (bounds (stack 512) (steps 4096)))
+            (fn main ()
               {' '.join(checks)} (return 42)))""")
         compile_program(vm, [source], image)
         assert run(image, status=42) == b''
@@ -532,7 +553,8 @@ def wide_literals(vm, directory):
     # independently when the decimal and hex spellings cross that edge.
     source, image = directory / 'wide.blade', directory / 'wide'
     header = """(module Wide (export main) (import)
-        (fn main () u64 (uses) (bounds (stack 512) (steps 8192))"""
+        (contract main (params) (returns u64) (uses) (bounds (stack 512) (steps 8192)))
+        (fn main ()"""
     for n in (2**32 + 1, 10**15 - 1, 10**15, 2**52 - 1, 2**52,
               2**63 - 1, 2**63 + 1, 2**64 - 1):
         tests = ''.join(f'(when (!= (& (>> v {i}) 255) {(n >> i) & 255}) (return 1))'

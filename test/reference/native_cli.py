@@ -118,7 +118,14 @@ class Blade:
             data = checked(self.reader, stdin=src, timeout=12).stdout
         (_, _, _, _, *decls), = forms(path.read_bytes())
         expected = []
+        contracts = {d[1] for d in decls if d[0] == 'contract'}
         for d in decls:
+            if d[0] == 'contract':
+                expected.append(d)
+                continue
+            if d[0] == 'fn' and d[1] in contracts:
+                expected.append(d[:3])
+                continue
             if d[0] == 'fn':
                 # Function bodies are sequences, not necessarily a (body ...)
                 # slot. Retain formals, result type and header clauses only.
@@ -178,7 +185,7 @@ def edit_orders(exe, paths, expected):
             assert (path, op) not in seen
             seen.add((path, op))
             data = path.read_bytes()
-            keyword = b'return' if op == 'return' else b'+'
+            keyword = b'return ' if op == 'return' else b'+'
             prefix = data[:data.index(keyword)]
             line = prefix.count(b'\n') + 1
             column = len(prefix.rsplit(b'\n', 1)[-1]) + 1
@@ -225,7 +232,7 @@ def check_diagnostics(compilers, work):
             errors.add(p.stderr)
         assert len(errors) == 1
 
-    head = b'(module Bad (export main) (import)\r\n  (fn main () u64'
+    head = b'(module Bad (export main) (import)\r\n  (contract main (params) (returns u64) (uses))\r\n  (fn main ()'
     tail = b'    (return '
     for case in cases:
         check(head + b'\r\n' + tail, *case)
@@ -254,10 +261,12 @@ def check_arity_spans(compilers, work):
     for n in (1, 7, 8, 9, 15, 16, 17, 31, 32, 33):
         name = 'f' + 'x' * (n - 1)
         lib_line, call_line = n + 1, 40 - n
-        library.write_text(f'(module Ops (export {name}) (import)' + '\r\n' * (lib_line - 1) +
-                           f'  (fn {name} ((x u64)) u64 (return x)))')
+        library.write_text(f'(module Ops (export {name}) (import) '
+                           f'(contract {name} (params (x u64)) (returns u64) (uses))' +
+                           '\r\n' * (lib_line - 1) + f'  (fn {name} (x) (return x)))')
         for count in (0, 2, 5):
-            client.write_text('(module Cli (export main) (import Ops) (fn main () u64 (return (' +
+            client.write_text('(module Cli (export main) (import Ops) (contract main (params) (returns u64) (uses)) '
+                              '(fn main () (return (' +
                               '\r\n' * (call_line - 1) + '    ' + name + ' 1' * count + '))))')
             errors = set()
             for exe in compilers:
@@ -286,11 +295,13 @@ def check_chain(compilers, library):
     work = library.parent
     adapter, root = work / 'lift ops.blade', work / 'root cli.blade'
     prefix = (b'(module Lift (export bump) (import Ops)\r\n'
-              b' (fn bump ((x u64)) u64 (bounds (stack 192) (steps 128))\r\n'
+              b' (contract bump (params (x u64)) (returns u64) (uses) (bounds (stack 192) (steps 128))) '
+              b'(fn bump (x)\r\n'
               b'    (return ')
     adapter.write_bytes(prefix + b'(+ (plus x) 11))))\r\n')
     root.write_bytes(b'(module Cli (export main) (import Lift)\n\n'
-                     b'  (fn main () u64 (bounds (stack 512) (steps 512)) (return (bump 30))))\n')
+                     b'  (contract main (params) (returns u64) (uses) (bounds (stack 512) (steps 512))) '
+                     b'(fn main () (return (bump 30))))\n')
     names = {library: ('module', 'Ops', ('export', 'plus')),
              adapter: ('module', 'Lift', ('export', 'bump')),
              root: ('module', 'Cli', ('export', 'main'))}
@@ -349,10 +360,12 @@ def check_diamond(cli, compilers, library):
     for path, n in [(left, 5), (right, 11)]:
         module, fn = exports[path]
         path.write_bytes(f'(module {module} (export {fn}) (import Ops)\r\n'
-                         f' (fn {fn} ((x u64)) u64 (bounds (stack 192) (steps 128))\r\n'
+                         f' (contract {fn} (params (x u64)) (returns u64) (uses) (bounds (stack 192) (steps 128))) '
+                         f'(fn {fn} (x)\r\n'
                          f'    (return (+ (plus x) {n}))))\r\n'.encode())
     root.write_bytes(b'(module Top (export main) (import Left Right)\r\n'
-                     b'  (fn main () u64 (bounds (stack 512) (steps 512))\r\n'
+                     b'  (contract main (params) (returns u64) (uses) (bounds (stack 512) (steps 512))) '
+                     b'(fn main ()\r\n'
                      b'    (return (+ (raisea 40) (raiseb 20)))))\r\n')
     incoming = {library: {left, right}, left: {root}, right: {root}, root: set()}
     names = {p: ('module', m, ('export', f)) for p, (m, f) in exports.items()}
@@ -451,8 +464,8 @@ def check_graphs(compilers, work):
             expr = f'(+ {i + 1} {calls})' if deps else str(i + 1)
             paths[i].write_text(
                 f'(module {mods[i]} (export {functions[i]}) (import {imports})\r\n'
-                f'  (fn {functions[i]} () u64 (bounds (stack {128 << i}) '
-                f'(steps {64 << (2 * i)})) (return {expr})))\r\n')
+                f'  (contract {functions[i]} (params) (returns u64) (uses) (bounds (stack {128 << i}) '
+                f'(steps {64 << (2 * i)}))) (fn {functions[i]} () (return {expr})))\r\n')
         for direction in (1, -1):
             for start in range(6):
                 order = [(start + direction * i) % 6 for i in range(6)]
@@ -496,8 +509,8 @@ def check_contract_graph(compilers, work):
         source = f"(module {module} (export {' '.join(names)}) (import {imports[module]})"
         lines = []
         for fn, stack, steps, expr, answer in functions:
-            source += (f'\r\n (fn {fn} () u64 (bounds (stack {stack}) (steps {steps})) '
-                       f'(spec (ensures (== result {answer}))) {expr})')
+            source += (f'\r\n (contract {fn} (params) (returns u64) (uses) (bounds (stack {stack}) (steps {steps})) '
+                       f'(ensures (== result {answer}))) (fn {fn} () {expr})')
             visibility = 'export' if fn in names else 'private'
             lines += [f'{visibility} fn {module}.{fn}', f'  bounds [proved] (stack {stack})',
                       f'  bounds [proved] (steps {steps})', f'  ensures [proved] (== result {answer})']
@@ -576,10 +589,12 @@ def check_headers(cli):
       (struct Plain (x u64))
       (struct Pair (open-record) (layout 16 8) (inv (<= self.a self.b))
         (a u64 0) (b u64 8))
-      (fn id (generic T) ((arg T)) T arg)
-      (fn answer () u64 (bounds (stack 64) (steps 32))
-        (spec (ensures (<= result 10))) (proof (show true))
-        (let x 5) (return (+ x 1))))"""
+      (contract id (generic T) (params (arg T)) (returns T))
+      (fn id (arg) arg)
+      (contract answer (params) (returns u64) (bounds (stack 64) (steps 32))
+        (ensures (<= result 10)))
+      (fn answer () (let x 5) (return (+ x 1)))
+      (proof answer (show true)))"""
     cli.input.write_bytes(source)
     baseline = cli.headers(cli.input)
     assert b'Pair' in baseline and b'Plain' not in baseline
@@ -593,9 +608,11 @@ def check_cli(cli):
     work = cli.exe.parent
     library, client = work / 'math ops.blade', work / 'use ops.blade'
     library.write_bytes(b'(module Ops (export plus) (import)\r\n'
-                        b'  (fn plus ((x u64)) u64 (bounds (stack 80) (steps 20)) (return (+ x 7))))\r\n')
+                        b'  (contract plus (params (x u64)) (returns u64) (uses) (bounds (stack 80) (steps 20))) '
+                        b'(fn plus (x) (return (+ x 7))))\r\n')
     client.write_bytes(b'(module Cli (export main) (import Ops)\r\n'
-                       b'  (fn main () u64 (bounds (stack 256) (steps 256)) (return (plus 30))))\r\n')
+                       b'  (contract main (params) (returns u64) (uses) (bounds (stack 256) (steps 256))) '
+                       b'(fn main () (return (plus 30))))\r\n')
     compilers = (work / 'blade1', cli.exe)
     for exe in compilers:
         for path in (library, client):

@@ -156,24 +156,23 @@ def replay(blade, tmp):
              'optimization/mir', 'syntax/lex', 'syntax/parse', 'analysis/check']
     dependencies = [ROOT / f'compiler/{f}.blade' for f in files]
 
-    # The compiler still has legacy callers of ProofCache and ProofKernel.
-    # Exercise the checked-in modules and require byte-identical native code
-    # from the fully canonical replay boundary. Only main's header changes
-    # in the driver: both builds use the same body and resource limits.
+    # Canonicalize both replay providers, then check that formatting the
+    # driver and providers preserves their native code byte for byte.
     driver = REPLAY.read_text()
     contract, body = parse(driver)[-2:]
     assert contract.head == 'contract' and contract[1].atom == body[1].atom == 'main'
     assert body.head == 'fn' and not body[2] and len(contract[2]) == 1
-    attributes = driver[contract[4].start:contract[-1].end]
-    source.write_text(driver[:contract.start] + f'(fn main () {contract[3][1].atom} '
-                      + attributes + ' ' + driver[body[3].start:])
-    native(blade, source, tmp / 'replay', *dependencies)
-
-    source.write_text(driver)
     for i, original in enumerate(dependencies[:2]):
         canonical = tmp / original.name
         canonical.write_text(migrate(original.read_text()))
         dependencies[i] = canonical
+    source.write_text(driver)
+    native(blade, source, tmp / 'replay', *dependencies)
+
+    for path in (source, *dependencies[:2]):
+        formatted = checked(blade, 'fmt', path).stdout
+        path.write_bytes(formatted)
+        assert checked(blade, 'fmt', path).stdout == formatted
     native(blade, source, tmp / 'canonical', *dependencies)
     assert (tmp / 'canonical').read_bytes() == (tmp / 'replay').read_bytes()
 
