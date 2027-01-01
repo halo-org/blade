@@ -33,7 +33,8 @@ with matching names and add the new rules. Replace the entire `"(fn"`
 alternative of `decl` by `function | contract | ghost`. Add `| quantifier` to
 `value`. Remove the now unused `attribute` production. Keep the other rules,
 including `formals`, `binding`, `params`, `method` and the local `fn` alternative
-of `value`. Core omits the `vec` alternative of `type` as before.
+of `value`. Use the base `type` and `extent` rules for secret types and
+named array sizes. Core omits the `vec` alternative of `plain`.
 
 ```ebnf
 module      ::= "(module" name pure? "(export" exported* ")" "(import" name* ")" items ")"
@@ -61,10 +62,6 @@ operation   ::= "(contract" name signature ")"
 need        ::= "(needs" name target ")"
 target      ::= head type* ")" | "(contract" signature ")"
 
-type        ::= name | "(ref" name ")" | "(mut-ref" name ")"
-              | "(array" type integer ")"
-              | "(slice" type ")" | "(mut-slice" type ")" | "(vec" type integer ")"
-              | "(Seq" type ")" | "(Map" type type ")"
 ghost       ::= "(ghost-enum" name ghostcase+ ")"
               | "(spec-fn" name formals? inputs returns requires? decreases? expr ")"
               | "(ghost-fn" name formals? inputs requires? ensures decreases? tactic+ ")"
