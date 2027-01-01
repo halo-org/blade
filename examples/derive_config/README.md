@@ -28,8 +28,9 @@ name,workers,trace
 "pool,west",8,true
 ```
 
-[The CLI](main.blade) wraps up to eight arguments as slices of the original
-argument bytes. `cli-parse-Flags` updates defaults for the supplied options.
+[The CLI](main.blade) packs up to eight arguments into a 32,768-byte buffer.
+Each argument has a starting offset and a byte count.
+`cli-parse-Flags` updates defaults for the supplied options.
 The `dispatch` macro matches the case-sensitive labels of `Format` using
 `show-Format`. The renderer uses `eq-Format` to select a writer.
 
