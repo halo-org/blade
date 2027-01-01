@@ -3,15 +3,19 @@
   (import Process NativeTest BootFiles)
 
   (struct Symbol
-    (key (slice u8))
+    (start u32)
+    (size u32)
     (position u64))
 
   (struct Table
-    (items (mut-slice Symbol))
+    (items (array Symbol 1024))
+    (names (mut-slice u8))
+    (used u64)
     (size u64))
 
   (struct Reference
-    (name (slice u8))
+    (start u64)
+    (size u64)
     (after u64)
     (width u64)
     (decoded u64))
@@ -20,7 +24,9 @@
     (pc u64)
     (body-bytes (mut-slice u8))
     (labels Table)
-    (targets (mut-slice Reference))
+    (targets (array Reference 512))
+    (names (mut-slice u8))
+    (used u64)
     (pending u64)
     (words Table)
     (width u64)
@@ -28,10 +34,11 @@
     (branches u64)
     (registers Cursor))
 
-  (fn hex-value ((text (slice u8))) u64
+  (contract hex-value (params (text (slice u8))) (returns u64)
     (uses linux (read text))
-    (bounds (stack 2048) (steps 9007199254740992))
+    (bounds (stack 2048) (steps 9007199254740992)))
 
+  (fn hex-value (text)
     (need (and (> (len text) 0) (<= (len text) 16)) "hexadecimal value")
     (let (mut value) (type u64 0))
     (for i 0 (len text)
@@ -45,10 +52,11 @@
 
     (return value))
 
-  (fn token ((c (ref Cursor))) (slice u8)
-    (uses (write c))
-    (bounds (stack 1024) (steps 9007199254740992))
+  (contract token (params (c (mut-ref Cursor))) (returns (slice u8))
+    (uses linux (write c))
+    (bounds (stack 1024) (steps 9007199254740992)))
 
+  (fn token (c)
     (while (> (len c.data) 0)
       (decreases (len c.data))
       (let t (next-item c))
@@ -56,40 +64,47 @@
 
     (return ""))
 
-  (fn position ((table (ref Table)) (name (slice u8))) u64
+  (contract position (params (table (ref Table)) (name (slice u8))) (returns u64)
     (uses (read table name))
-    (bounds (stack 1024) (steps 9007199254740992))
+    (bounds (stack 1024) (steps 9007199254740992)))
 
+  (fn position (table name)
     (for i 0 table.size
       (let item (at table.items i))
-      (when (same item.key name) (return item.position)))
+      (when (same (window table.names item.start item.size) name)
+        (return item.position)))
 
     (return 0xffffffffffffffff))
 
-  (fn symbol ((table (ref Table)) (name (slice u8)) (value u64)) unit
+  (contract symbol (params (table (mut-ref Table)) (name (slice u8)) (value u64))
+    (returns unit)
     (uses linux (write table) (read name))
-    (bounds (stack 4096) (steps 36028797018963968))
+    (bounds (stack 4096) (steps 36028797018963968)))
 
+  (fn symbol (table name value)
     (need (and (> (len name) 0) (< table.size (len table.items))) "symbol capacity")
     (need (== (position table name) 0xffffffffffffffff) name)
-    (set! (at table.items table.size) (Symbol name value))
+    (set! (at table.items table.size) (Symbol (u32 table.used) (u32 (len name)) value))
+    (set! table.used (append table.names table.used name))
     (set! table.size (+ table.size 1))
     (return unit))
 
-  (fn little ((code (slice u8))) u64
+  (contract little (params (code (slice u8))) (returns u64)
     (uses (read code))
-    (bounds (stack 256) (steps 1099511627776))
+    (bounds (stack 256) (steps 1099511627776)))
 
+  (fn little (code)
     (let (mut v) (type u64 0))
     (for i 0 (len code)
       (set! v (| v (<< (u64 (at code i)) (* 8 i)))))
 
     (return v))
 
-  (fn packed ((name (slice u8))) u64
+  (contract packed (params (name (slice u8))) (returns u64)
     (uses (read name))
-    (bounds (stack 256) (steps 1099511627776))
+    (bounds (stack 256) (steps 1099511627776)))
 
+  (fn packed (name)
     (let (mut key) (type u64 0))
     (for i 0 (len name)
       (let b (at name i))
@@ -98,11 +113,13 @@
 
     (return key))
 
-  (fn mnemonic ((n (ref Notes)) (text (slice u8)) (op (slice u8)) (code (slice u8)))
-    unit
+  (contract mnemonic
+    (params (n (mut-ref Notes)) (text (slice u8)) (op (slice u8)) (code (slice u8)))
+    (returns unit)
     (uses linux (write n) (read text op code))
-    (bounds (stack 8192) (steps 144115188075855872))
+    (bounds (stack 8192) (steps 144115188075855872)))
 
+  (fn mnemonic (n text op code)
     (need
       (and (> (len text) 2) (< (len text) 10) (== (at text (- (len text) 1)) 34)) text)
     (let word (window text 1 (- (len text) 2)))
@@ -111,7 +128,7 @@
       (need (and (>= b 97) (<= b 122)) text))
 
     (let key (packed word))
-    (symbol (ref n.words) word key)
+    (symbol (mut-ref n.words) word key)
     (need
       (and
         (== (len code) (+ n.width 1))
@@ -121,10 +138,13 @@
     (need (and (== (find op "0x") 0) (== (at code n.width) opcode)) text)
     (return unit))
 
-  (fn target ((n (ref Notes)) (name (slice u8)) (code (slice u8)) (width u64)) unit
+  (contract target
+    (params (n (mut-ref Notes)) (name (slice u8)) (code (slice u8)) (width u64))
+    (returns unit)
     (uses linux (write n) (read name code))
-    (bounds (stack 8192) (steps 144115188075855872))
+    (bounds (stack 8192) (steps 144115188075855872)))
 
+  (fn target (n name code width)
     (need (>= (len code) width) name)
     (let offset (little (rest code (- (len code) width))))
     (let limit (<< (u64 1) (* width 8)))
@@ -133,36 +153,41 @@
       (need (>= pc limit) name)
       (set! pc (- pc limit)))
     (need (and (> (len name) 0) (< n.pending (len n.targets))) "reference capacity")
-    (set! (at n.targets n.pending) (Reference name n.pc width pc))
+    (set! (at n.targets n.pending) (Reference n.used (len name) n.pc width pc))
+    (set! n.used (append n.names n.used name))
     (set! n.pending (+ n.pending 1))
     unit)
 
-  (fn reaches ((r Reference) (value u64) (label u64)) bool
-    (bounds (stack 256) (steps 128))
+  (contract reaches (params (r Reference) (value u64) (label u64)) (returns bool)
+    (bounds (stack 256) (steps 128)))
 
+  (fn reaches (r value label)
     (let displacement (if (== r.width 1) (i64 (i8 value)) (i64 (i32 value))))
     (== displacement (- (i64 label) (i64 r.after))))
 
-  (fn check-targets ((n (ref Notes))) unit
+  (contract check-targets (params (n (ref Notes))) (returns unit)
     (uses linux (read n))
-    (bounds (stack 8192) (steps 576460752303423488))
+    (bounds (stack 8192) (steps 576460752303423488)))
 
+  (fn check-targets (n)
     (for i 0 n.pending
       (let r (at n.targets i))
-      (let label (position (ref n.labels) r.name))
-      (need (and (< label n.pc) (== label r.decoded)) r.name)
+      (let target-name (window n.names r.start r.size))
+      (let label (position (ref n.labels) target-name))
+      (need (and (< label n.pc) (== label r.decoded)) target-name)
       (let field (window n.body-bytes (- r.after r.width) r.width))
       (let value (little field))
-      (need (reaches r value label) r.name)
+      (need (reaches r value label) target-name)
       (for bit 0 (* 8 r.width)
-        (need (not (reaches r (^ value (<< (u64 1) bit)) label)) r.name)))
+        (need (not (reaches r (^ value (<< (u64 1) bit)) label)) target-name)))
 
     unit)
 
-  (fn branch ((op (slice u8)) (opcode u8) (size u64)) bool
+  (contract branch (params (op (slice u8)) (opcode u8) (size u64)) (returns bool)
     (uses (read op))
-    (bounds (stack 1024) (steps 9007199254740992))
+    (bounds (stack 1024) (steps 9007199254740992)))
 
+  (fn branch (op opcode size)
     (when (== size 5)
       (return
         (or
@@ -186,29 +211,31 @@
       (body
         (return false))))
 
-  (fn note ((n (ref Notes)) (line (slice u8))) unit
+  (contract note (params (n (mut-ref Notes)) (line (slice u8))) (returns unit)
     (uses linux (write n) (read line))
-    (bounds (stack 32768) (heap 2097152) (steps 576460752303423488))
+    (bounds (stack 32768) (heap 2097152) (steps 576460752303423488)))
 
+  (fn note (n line)
     (let (mut parts) (type Cursor (Cursor line)))
-    (let code (binary (split (ref parts) 35)))
+    (let code (binary (split (mut-ref parts) 35)))
     (when (== (len code) 0) (return unit))
-    (need (== (hex-value (token (ref parts))) n.pc) line)
-    (let (mut op) (type (slice u8) (token (ref parts))))
-    (let size (len op))
-    (when (and (> size 0) (== (at op (- size 1)) 58))
-      (symbol (ref n.labels) (window op 0 (- size 1)) n.pc)
-      (set! op (token (ref parts))))
-    (need (> (len op) 0) line)
+    (need (== (hex-value (token (mut-ref parts))) n.pc) line)
+    (let (mut op) (Cursor (token (mut-ref parts))))
+    (let size (len op.data))
+    (when (and (> size 0) (== (at op.data (- size 1)) 58))
+      (symbol (mut-ref n.labels) (window op.data 0 (- size 1)) n.pc)
+      (let value-99 (token (mut-ref parts)))
+      (set-text (mut-ref op) value-99))
+    (need (> (len op.data) 0) line)
     (set! n.pc (append n.body-bytes n.pc code))
-    (let arg (token (ref parts)))
+    (let arg (token (mut-ref parts)))
     (cond
-      (on (or (== (at op 0) 106) (same op "call") (same op "loop"))
+      (on (or (== (at op.data 0) 106) (same op.data "call") (same op.data "loop"))
         (body
           (let (mut registers) (type Cursor (Cursor "r8 r9 r10 r11 r13")))
           (for i 0 5
-            (let reg (next-item (ref registers)))
-            (when (and (same op "call") (same arg reg))
+            (let reg (next-item (mut-ref registers)))
+            (when (and (same op.data "call") (same arg reg))
               (let step (select (== i 4) (u64 5) i))
               (need
                 (and (== (len code) 3) (== (little code) (+ 0xd0ff41 (<< step 16))))
@@ -217,22 +244,22 @@
               (return unit)))
 
           (let opcode (at code 0))
-          (need (branch op opcode (len code)) line)
-          (need (not (branch op (u8 (^ opcode 1)) (len code))) line)
+          (need (branch op.data opcode (len code)) line)
+          (need (not (branch op.data (u8 (^ opcode 1)) (len code))) line)
           (set! n.branches (+ n.branches 1))
           (target n arg code (select (== (len code) 2) (u64 1) (u64 4)))))
-      (on (== (at op 0) 34) (body (mnemonic n op arg code)))
-      (on (same op ".short")
+      (on (== (at op.data 0) 34) (body (mnemonic n op.data arg code)))
+      (on (same op.data ".short")
         (body
           (when (!= (position (ref n.labels) "registers") 0xffffffffffffffff)
-            (let name (next-item (ref n.registers)))
+            (let name (next-item (mut-ref n.registers)))
             (need
               (and (> (len name) 0) (== (len code) 2) (== (little code) (packed name)))
               line)
             (need (== (decimal arg) (little code)) line)
-            (need (same (token (ref parts)) "#") line)
-            (need (same (token (ref parts)) name) line))))
-      (on (same op ".byte")
+            (need (same (token (mut-ref parts)) "#") line)
+            (need (same (token (mut-ref parts)) name) line))))
+      (on (same op.data ".byte")
         (body
           (when (> n.words.size 0)
             (need (== (len code) 1) line)
@@ -250,29 +277,32 @@
         (let at-rip (find line "[rip+"))
         (when (< at-rip (len line))
           (let (mut tail) (type Cursor (Cursor (rest line (+ at-rip 5)))))
-          (target n (split (ref tail) 93) code 4))))
+          (target n (split (mut-ref tail) 93) code 4))))
     (return unit))
 
-  (fn instruction ((text (slice u8)) (name (slice u8)) (code (slice u8))) unit
+  (contract instruction (params (text (slice u8)) (name (slice u8)) (code (slice u8)))
+    (returns unit)
     (uses linux (read text name code))
-    (bounds (stack 8192) (heap 2097152) (steps 144115188075855872))
+    (bounds (stack 8192) (heap 2097152) (steps 144115188075855872)))
 
+  (fn instruction (text name code)
     (let (mut input) (type Cursor (Cursor text)))
     (let (mut found) (type u64 0))
     (while (> (len input.data) 0)
       (decreases (len input.data))
-      (let (mut line) (type Cursor (Cursor (split (ref input) 10))))
+      (let (mut line) (type Cursor (Cursor (split (mut-ref input) 10))))
       (when (has line.data name)
-        (need (same (binary (next-item (ref line))) code) name)
+        (need (same (binary (next-item (mut-ref line))) code) name)
         (set! found (+ found 1))))
 
     (need (== found 1) name)
     (return unit))
 
-  (fn labels ((n (ref Notes)) (text (slice u8))) unit
+  (contract labels (params (n (ref Notes)) (text (slice u8))) (returns unit)
     (uses linux (read n text))
-    (bounds (stack 32768) (heap 67108864) (steps 1152921504606846976))
+    (bounds (stack 32768) (heap 67108864) (steps 1152921504606846976)))
 
+  (fn labels (n text)
     (let table (ref n.labels))
     (let start (position table "token"))
     (let (mut addr) (type (array u8 6)))
@@ -288,11 +318,11 @@
     (let (mut edits) (type Cursor (Cursor (load "test/runner/parity/labels.cases"))))
     (while (> (len edits.data) 0)
       (decreases (len edits.data))
-      (let (mut spec) (type Cursor (Cursor (split (ref edits) 10))))
-      (let left (position table (split (ref spec) 124)))
-      (let right (position table (split (ref spec) 124)))
+      (let (mut spec) (type Cursor (Cursor (split (mut-ref edits) 10))))
+      (let left (position table (split (mut-ref spec) 124)))
+      (let right (position table (split (mut-ref spec) 124)))
       (need (and (< left n.pc) (< right n.pc)) spec.data)
-      (let prefix (binary (split (ref spec) 124)))
+      (let prefix (binary (split (mut-ref spec) 124)))
       (let (mut delta) (type u64 0))
       (if (< left right)
         (body
@@ -309,27 +339,28 @@
 
     (return unit))
 
-  (fn annotations ((s (ref Launch)) (name (slice u8))) u64
-    (uses linux (write s) (read name))
-    (bounds (stack 65536) (heap 268435456) (steps 4611686018427387904))
+  (contract annotations (params (s (mut-ref Launch)) (name (slice u8))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read name))
+    (bounds (stack 131072) (heap 268435456) (steps 4611686018427387904)))
 
+  (fn annotations (s name)
     (let text
       (load
-        (select
+        (choose-text
           (same name "hex0") "bootstrap/hex/hex0.hex" "bootstrap/assembler/asm0.hex")))
     (let (mut notes) (type Notes))
-    (let n (ref notes))
+    (let n (mut-ref notes))
     (set! n.body-bytes (mmap 65536))
-    (set! n.labels.items (view-as Symbol (mmap 24576)))
-    (set! n.words.items (view-as Symbol (mmap 24576)))
-    (set! n.targets (view-as Reference (mmap 20480)))
+    (set! n.labels.names (mmap 65536))
+    (set! n.words.names (mmap 65536))
+    (set! n.names (mmap 65536))
     (set! n.width 1)
     (set! n.registers
       (Cursor "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15"))
     (let (mut input) (type Cursor (Cursor text)))
     (while (> (len input.data) 0)
       (decreases (len input.data))
-      (note n (split (ref input) 10)))
+      (note n (split (mut-ref input) 10)))
 
     (check-targets n)
     (execute s (args "@/../oracle h" (number n.pc)) 0)
@@ -347,10 +378,11 @@
             (== (at n.body-bytes (- n.pc 1)) 1)) name)
         (let (mut verbs) (Cursor (load (path s "@/verbs"))))
         (for i 0 n.words.size
-          (let (mut row) (Cursor (split (ref verbs) 10)))
-          (let (mut source) (Cursor (split (ref row) 124)))
-          (let word (next-item (ref source)))
-          (need (same word (at n.words.items i key)) word))
+          (let (mut row) (Cursor (split (mut-ref verbs) 10)))
+          (let (mut source) (Cursor (split (mut-ref row) 124)))
+          (let word (next-item (mut-ref source)))
+          (let entry (at n.words.items i))
+          (need (same word (window n.words.names entry.start entry.size)) word))
 
         (end-fields verbs.data)
         (labels n text)))
