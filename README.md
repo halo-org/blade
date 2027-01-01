@@ -79,19 +79,20 @@ client sends an empty message, exactly 32 bytes or 33 bytes.
 
 Blade puts the operation first. `(len message)` gives the number of bytes
 and `(> n 32)` tests whether `n` exceeds 32. These parenthesized forms are
-called S-expressions. A function starts with `fn`, a name, a list of
-`(name Type)` parameters and a result type. Here `message` is a slice of
-bytes (`u8`), `now` is an unsigned 64-bit timestamp (`u64`) and the result
-is a boolean (`bool`).
+called S-expressions. A top-level `contract` gives the parameter types
+and result type. Its `fn` supplies the body, repeating the parameter names
+without their types. Here `message` is a slice of bytes (`u8`), `now` is
+an unsigned 64-bit timestamp (`u64`) and the result is a boolean (`bool`).
 
 ```lisp
-(fn save-card ((book (mut-ref Board)) (message (slice u8)) (now u64)) bool
+(contract save-card (params (book (mut-ref Board)) (message (slice u8)) (now u64))
+  (returns bool)
   (bounds (stack 56) (heap 0) (steps 520))
-  (spec
-    (ensures
-      (implies result (!= (len message) 0))
-      (implies result (<= (len message) 32))))
+  (ensures
+    (implies result (!= (len message) 0))
+    (implies result (<= (len message) 32))))
 
+(fn save-card (book message now)
   (let n (len message))
   (when (== n 0) (return false))
   (when (> n 32) (return false))
@@ -216,10 +217,13 @@ and an enum that can hold a pair or indicate that it's missing.
   (Missing 0)
   (Present 1 Pair))
 
-(fn sum (((a b) Pair)) u64
-  (+ a b))
+(contract sum (params (p Pair)) (returns u64))
 
-(fn total ((option MaybePair)) u64
+(fn sum ((a b)) (+ a b))
+
+(contract total (params (option MaybePair)) (returns u64))
+
+(fn total (option)
   (let (x y) (Pair 20 22))
   (match option
     (case (Present (a b)) (+ a b))
@@ -308,7 +312,9 @@ with a numeric code and a state.
   (code u16)
   (state Phase))
 
-(fn make-slot ((i u64)) Slot
+(contract make-slot (params (i u64)) (returns Slot))
+
+(fn make-slot (i)
   (let (mut r) (Slot 0 Phase.Idle))
   (when (> i 0)
     (set! r.code (u16 (* i 42)))
@@ -387,30 +393,36 @@ original seed using bitwise exclusive-or (`^`).
   (import)
 
   (effect Bus
-    (op ask ((x u64)) u64))
+    (contract ask (params (x u64)) (returns u64)))
 
-  (fn fetch ((seed u64)) u64
-    (uses Bus)
-    (let response (Bus.ask (+ seed 7)))
-    (^ response seed))
+  (contract fetch (params (seed u64)) (returns u64) (uses Bus))
 
-  (fn sync ((seed u64)) u64
-    (handle (fetch seed)
+  (fn fetch (seed) (let response (Bus.ask (+ seed 7))) (^ response seed))
+
+  (contract sync (params (seed u64)) (returns u64))
+
+  (fn sync (seed) (handle (fetch seed)
       (with Bus
-        (op ask ((x u64)) u64 (+ (* x 3) 7)))))
+        (op ask ((x u64)) u64
+          (+ (* x 3) 7)))))
 
   (struct Frame
     (pc u64)
     (live u64))
 
-  (fn step ((f (mut-ref Frame)) (reply u64)) u64
-    (uses (write f))
+  (contract step (params (f (mut-ref Frame)) (reply u64)) (returns u64)
+    (uses (write f)))
+
+  (fn step (f reply)
     (resume f reply
       (handle (fetch reply)
         (with Bus
-          (op ask ((x u64)) u64 (escape x))))))
+          (op ask ((x u64)) u64
+            (escape x))))))
 
-  (fn main () u64
+  (contract main (params) (returns u64) (uses))
+
+  (fn main ()
     (let (mut frame) (type Frame))
     (let request (step (mut-ref frame) 6))
     (assert (== request 13))
@@ -489,10 +501,10 @@ checksum work.
 
 ### Ask what was proved
 
-A specification (`spec`) states what a caller must supply (`requires`)
-and what the function promises in return (`ensures`). Use `--status` to
-see which clauses Blade proved. Add `--nonfunc` on a complete native
-program to check resource budgets too.
+A contract states what a caller must supply (`requires`) and what the
+function promises in return (`ensures`). Use `--status` to see which clauses
+Blade proved. Add `--nonfunc` on a complete native program to check resource
+budgets too.
 
 ```sh
 blade audit --status --nonfunc examples/meter/meter.blade examples/meter/main.blade

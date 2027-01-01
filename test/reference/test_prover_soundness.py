@@ -17,7 +17,7 @@ import subprocess
 
 from native_cli import ROOT, checked, workspace
 from test_grammar import tokens
-from test_migrate_contracts import Canonical
+from test_migrate_contracts import Canonical, migrate, parse
 
 CASES = ROOT / 'test/blade/prover/soundness_cases'
 PHASE_MINIMUM = {'contracts': 8, 'ghost': 8, 'prove': 10, 'cache': 5, 'bounds': 4}
@@ -148,11 +148,32 @@ def replay(blade, tmp):
     # A corrupt cache hit is a miss, not necessarily a CLI error: a fresh
     # proof could still succeed. Check rejection at the replay boundary.
     source = tmp / 'replay.blade'
-    source.write_bytes(REPLAY.read_bytes())
     files = ['verification/proof_cache', 'verification/proof_kernel', 'verification/cache',
              'verification/kernel', 'verification/solver', 'verification/vcgen',
              'optimization/mir', 'syntax/lex', 'syntax/parse', 'analysis/check']
-    native(blade, source, tmp / 'replay', *(ROOT / f'compiler/{f}.blade' for f in files))
+    dependencies = [ROOT / f'compiler/{f}.blade' for f in files]
+
+    # The compiler still has legacy callers of ProofCache and ProofKernel.
+    # Exercise the checked-in modules and require byte-identical native code
+    # from the fully canonical replay boundary. Only main's header changes
+    # in the driver: both builds use the same body and resource limits.
+    driver = REPLAY.read_text()
+    contract, body = parse(driver)[-2:]
+    assert contract.head == 'contract' and contract[1].atom == body[1].atom == 'main'
+    assert body.head == 'fn' and not body[2] and len(contract[2]) == 1
+    attributes = driver[contract[4].start:contract[-1].end]
+    source.write_text(driver[:contract.start] + f'(fn main () {contract[3][1].atom} '
+                      + attributes + ' ' + driver[body[3].start:])
+    native(blade, source, tmp / 'replay', *dependencies)
+
+    source.write_text(driver)
+    for i, original in enumerate(dependencies[:2]):
+        canonical = tmp / original.name
+        canonical.write_text(migrate(original.read_text()))
+        dependencies[i] = canonical
+    native(blade, source, tmp / 'canonical', *dependencies)
+    assert (tmp / 'canonical').read_bytes() == (tmp / 'replay').read_bytes()
+
     for extension, args in (('.bpc2', ()), ('.bproof', ('table',))):
         path = tmp / ('proof' + extension)
         for label, data, status in replay_samples(bool(args)):
