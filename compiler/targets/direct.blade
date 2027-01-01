@@ -3387,6 +3387,29 @@
     (when (== r ChoiceCondition) (le16 c.out 0xd285))
     (return slot.ty))
 
+  (const StackedChoice u64 16)
+
+  (fn pure-arms ((c (ref Driver)) (first u64) (end u64)) bool
+    (uses (write c))
+    (bounds (stack 1296) (steps 562969415021841))
+
+    (when (> (- end first) 64) (return false))
+    (for i 0 64
+      (let id (+ first i))
+      (when (>= id end) (return true))
+      (let k (kind c id))
+      (when
+        (and
+          (not (in-triple k Tok.Add Tok.Sub Tok.Mul))
+          (not (in-triple k Tok.Band Tok.Bor Tok.Xor))
+          (not (in-triple k Tok.True Tok.False Tok.Not))
+          (or (!= k Tok.Head) (outside (primitive (word c id)) 1 9))
+          (not (comparison k))
+          (zero-word (choice-arm c id ChoiceTypeOnly)))
+        (return false)))
+
+    true)
+
   (fn choice-tree ((c (ref Driver)) (a u64) (b u64)) u64
     (uses (write c))
     (bounds (stack 1304) (steps 44023929491157))
@@ -3472,6 +3495,16 @@
         (return t))
       (return (cast-value c.out t)))
     (let target (find-decl c id))
+    (when (and (zero-word target) (equal s "declassify"))
+      (arity c id 1)
+      (reject-if c id 8
+        (or
+          (zero-word (& (node-flags c c.current) SecretType))
+          (!= (>> (node-flags c id) 24) 4)))
+      (set! t (expression c (next-index id)))
+      (reject-if c id 8 (or (outside t 1 9) (!= t (& (node-flags c id) 0xffffff))))
+      (le24 c.out 0xc08948)
+      (return t))
     (let (mut mask) (type u64))
     (when
       (and
@@ -3741,7 +3774,7 @@
     (when (equal s "select")
       (arity c id 3)
       (let (mut start) o.used)
-      (when c.tuned
+      (when (or c.tuned (nonzero-word (& (node-flags c c.current) SecretType)))
         (let choice (choice-tree c a b))
         (when (nonzero-word choice) (return choice))
         (set! o.used start))
@@ -3752,28 +3785,45 @@
           (condition c a)
           (trace-point c id)
           (set! cc (fallthrough-cc c a))
-          (when c.tuned
+          (when (or c.tuned (nonzero-word (& (node-flags c c.current) SecretType)))
             (set! start o.used)
             (let arm (choice-arm c b 1))
             (when (and (nonzero-word arm) (== arm (choice-arm c (next c b) 0)))
               (le32 o (| 0xc1400f48 (<< cc 16)))
               (return arm))
-            (set! o.used start)))
+            (set! o.used start)
+            (when
+              (and
+                (nonzero-word (& (node-flags c c.current) SecretType))
+                (pure-arms c b end))
+              (let _ (flag o (+ 0x90 cc)))
+              (push-value c)
+              (set! cc StackedChoice))))
         (body
           (test-tag c (- (expression c (next-index a)) 256) v)))
-      (let no (jump c (| 0x800f (<< (^ cc 1) 8))))
+      (let (mut no) (type u64))
+      (when (!= cc StackedChoice) (set! no (jump c (| 0x800f (<< (^ cc 1) 8)))))
       (let (mut ty) (type u64))
       (if (zero-word v)
         (body
           (set! ty (expression c b)))
         (body
           (set! ty (payload-load c (- (expression c (next-index b)) 256) v))))
-      (let done (jump c 0xe9))
-      (bind o no)
+      (let (mut done) (type u64))
+      (if (== cc StackedChoice)
+        (body
+          (push-value c))
+        (body
+          (set! done (jump c 0xe9))
+          (bind o no)))
       (let other-ty (expression c (next c b)))
       (when (== ty 14) (set! ty other-ty))
       (when (neither other-ty ty 14)
         (die-type c (next c b) 21 "'select' branch type mismatch" ty other-ty))
+      (when (== cc StackedChoice)
+        (set! c.prefix prefix)
+        (fixed o "59 5a 85d2 480f45c1")
+        (return ty))
       (bind o done)
       (when (and (shape-is ty 1) (or (shared-source c b) (shared-source c (next c b))))
         (mark-shared c id))
@@ -4125,7 +4175,12 @@
         (reg-literal c FreeAccumulator (>> t 24))
         (return 5))
       (when (not (descriptor t)) (die-slice c a t))
-      (le32 c.out 0x08408b48)
+      (if (nonzero-word (& (node-flags c c.current) SecretType))
+        (body
+          (let _ (unpack c a t false))
+          (le24 c.out 0xd08948))
+        (body
+          (le32 c.out 0x08408b48)))
       (return 5))
     (when (== k Tok.On) (return (flag c.out (match-cc c id))))
     (die c id 39)
@@ -4240,6 +4295,15 @@
             "this descriptor is borrowed from the caller"
             "copy the slice into a local 'var' with (let (mut copy) original) before reassigning"))
         (let r (>> slot.pos 32))
+        (when
+          (and
+            (between slot.ty 1 9)
+            (nonzero-word (& (node-flags c c.current) SecretType))
+            (nonzero-word (& (node-flags c a) SecretType)))
+          (converted-value c v slot.ty (not c.tuned))
+          (le16 c.out 0x9066)
+          (when (zero-word r) (return (store c slot.ty slot.pos v)))
+          (return (mov c.out r 0)))
         (when
           (and
             (in-triple slot.ty 4 5 9)
@@ -5201,6 +5265,14 @@
                 (die-type c init 21 "initializer literal out of range" t 11))
               (converted-value c init t (not c.tuned))))
           (when c.matches (set! nominal (nominal-type c b)))))
+      (when
+        (and
+          (== k Tok.Var)
+          (between t 1 9)
+          (nonzero-word init)
+          (nonzero-word (& (node-flags c c.current) SecretType))
+          (nonzero-word (& (node-flags c b) SecretType)))
+        (le16 c.out 0x9066))
       (initialize c a t init)
       (when c.matches (set! (at c.locals (previous-index c.top) nominal) nominal))
       (return unit))
@@ -5783,6 +5855,26 @@
       (return unit))
     (return (die c m 38)))
 
+  (fn restrict-frame ((c (ref Driver)) (d u64) (ret u64) (base u64)) unit
+    (uses (write c))
+    (bounds (stack 144) (steps 352627))
+
+    (when (zero-word (& (node-flags c d) SecretType)) (return unit))
+    (let (mut mask) (type u64 0))
+    (when (nonzero-word (& (node-flags c ret) SecretType)) (set! mask 0x80000000))
+    (let (mut param) (third-index d))
+    (let count (u64 c.top))
+    (assert (<= count 4096))
+    (for i 0 count
+      (invariant (<= i count) (<= count 4096))
+      (let arg (+ (- count (next-index i)) (u64 (== base 24))))
+      (when
+        (and (< arg 31) (nonzero-word (& (node-flags c (next-index param)) SecretType)))
+        (set! mask (| mask (<< 1 arg))))
+      (set! param (next c param)))
+
+    (when (nonzero-word mask) (le c.out (| 0x00841f0f (<< mask 32)) 8)))
+
   (fn function ((c (ref Driver)) (d u64) (small bool)) unit
     (uses (write c))
     (bounds (stack 173288) (steps 576460752303423488))
@@ -5828,6 +5920,7 @@
     (le o (select-word small 0xec8348e5894855 0xec8148e5894855) 7)
     (let (mut hole) o.used)
     (le o 0 (select-word small 1 4))
+    (restrict-frame c d ret base)
     (set! c.traced (trace-function c d))
     (set! c.frame-ops (and (not c.tuned) (!= (machine-policy c d) 8)))
     (when c.traced
