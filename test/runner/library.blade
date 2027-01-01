@@ -1,8 +1,8 @@
 (module LibraryCases
   (export proving library Source source spelling filename compile-mode trace-io
-    check-sources build-image reject lower lower-stack edit-source no-capabilities
-    empty-heap metric calls function-id header-id verify-both compact-cut
-    replace-function-body verify-witness audit-pair Boundary BoundaryTiers
+    check-sources build-image reject lower lower-steps lower-stack edit-source
+    no-capabilities empty-heap metric calls function-id header-id verify-both
+    compact-cut replace-function-body verify-witness audit-pair Boundary BoundaryTiers
     exercise-boundary exercise-client exercise-import AuditTotals AuditKeys
     UnprovedExports check-view add-summary symbolic-steps)
   (import Process NativeTest Lex Parse Io Fixtures RunnerTree Workspace BootFiles)
@@ -308,9 +308,17 @@
     (uses (trust Process.scoped-address) linux (write session) (read image))
     (bounds (stack 65536) (heap 65536) (steps 36028797018963968)))
 
-  (fn verify-both (session image status)
-    (execute session (args "build/blade1 verify" image) status)
-    (return (execute session (args "build/blade_rel verify" image) status)))
+  (fn verify-both (session image status) (verify-in session "build" image status))
+
+  (contract verify-in
+    (params (session (mut-ref Launch)) (bin (slice u8)) (image (slice u8)) (status u64))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write session) (read bin image))
+    (bounds (stack 65536) (heap 65536) (steps 36028797018963968)))
+
+  (fn verify-in (session bin image status)
+    (execute session (args (join bin "/blade1 verify") image) status)
+    (return (execute session (args (join bin "/blade_rel verify") image) status)))
 
   (contract prefer-instance (params (src (ref Source)) (first u64) (chosen u64))
     (returns (slice u8))
@@ -459,7 +467,7 @@
     (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976)))
 
   (fn compact-cut (session rows src id command)
-    (cut-at-charge session rows src id command false))
+    (cut-at-charge session rows src id command false "build"))
 
   (contract cut-at-charge
     (params
@@ -468,11 +476,15 @@
       (src (ref Source))
       (id u64)
       (command (slice u8))
-      (step-cut bool)) (returns unit)
-    (uses (trust Process.scoped-address) linux (write session) (read rows src command))
+      (step-cut bool)
+      (bin (slice u8))) (returns unit)
+    (uses
+      (trust Process.scoped-address) linux
+      (write session)
+      (read rows src command bin))
     (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976)))
 
-  (fn cut-at-charge (session rows src id command step-cut)
+  (fn cut-at-charge (session rows src id command step-cut bin)
     (let name (join (spelling src 1) (join "." (spelling src (+ id 1)))))
     (let offset (find rows (args "(cost" (args name "(frame"))))
     (need (< offset (len rows)) name)
@@ -484,18 +496,46 @@
     (let start (find line header))
     (need (< start (len line)) name)
     (let (mut entry) (type Cursor (Cursor (rest line (+ start (len header))))))
-    (when (and step-cut (== (at entry.data 0) 40)) (return unit))
-    (let declared (decimal (split (mut-ref entry) 41)))
-    (need (== (find entry.data next-field) 0) name)
-    (skip-text (mut-ref entry) (len next-field))
-    (let charge (decimal (split (mut-ref entry) 41)))
-    (need (and (> charge 1) (<= charge declared)) name)
-    (when (< charge declared)
+    (let symbolic (and step-cut (== (find entry.data "(+ ") 0)))
+    (let delimiter (select symbolic (u8 32) (u8 41)))
+    (when symbolic (skip-text (mut-ref entry) 3))
+    (let declared (parse-u64-dec (split (mut-ref entry) delimiter)))
+    (let gap (find entry.data next-field))
+    (need (and (< gap (len entry.data)) (or symbolic (== gap 0))) name)
+    (skip-text (mut-ref entry) (+ gap (len next-field)))
+    (when symbolic
+      (need (== (find entry.data "(+ ") 0) name)
+      (skip-text (mut-ref entry) 3))
+    (let paid (parse-u64-dec (split (mut-ref entry) delimiter)))
+    (need (and declared.ok paid.ok) name)
+    (let charge paid.value)
+    (need (and (> charge 1) (<= charge declared.value)) name)
+    (when (< charge declared.value)
       (edit-budget session src id field charge)
       (build-image session command "@/at-peak")
-      (verify-both session "@/at-peak" 0)
+      (verify-in session bin "@/at-peak" 0)
       (edit-budget session src id field (- charge 1)))
     (return unit))
+
+  (contract lower-steps
+    (params
+      (s (mut-ref Launch))
+      (src (ref Source))
+      (id u64)
+      (files (slice u8))
+      (bin (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read src files bin))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615)))
+
+  (fn lower-steps (s src id files bin)
+    (save (path s "@/short.blade") src.data)
+    (let options "--invariants ")
+    (let inputs (rest files (select (== (find files options) 0) (len options) (u64 0))))
+    (execute s (args (join bin "/blade_rel cost") inputs) 0)
+    (let rows (join s.output ""))
+    (lower s src id "steps")
+    (let command (args (join bin "/blade_rel build --nonfunc") files))
+    (cut-at-charge s rows src id command true bin))
 
   (contract compact-miss
     (params (s (mut-ref Launch)) (src (ref Source)) (id u64) (files (slice u8)))
@@ -566,7 +606,7 @@
       (let compiler (compile-mode (next-item (mut-ref tiers))))
       (let command (args (args compiler flags) files))
       (when (!= (len plan.peaks) 0)
-        (cut-at-charge session plan.peaks src id command true))
+        (cut-at-charge session plan.peaks src id command true "build"))
       (reject session command 53 (args "steps budget:" name))
       (set! plan.step-cuts (+ plan.step-cuts 1)))
 
