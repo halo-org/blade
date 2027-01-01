@@ -5,7 +5,8 @@ interpreter and the generated executable print `-10` followed by a newline.
 
 ```sh
 ./bootstrap.sh build
-build/blade build --nonfunc examples/exprc/*.blade -o build/exprc
+build/blade prove examples/exprc/*.blade
+build/blade build --nonfunc examples/exprc/*.blade examples/exprc/linux/*.blade -o build/exprc
 build/blade verify build/exprc
 build/exprc --interpret '2 3 + 4 6 - *'
 build/exprc -o build/answer '2 3 + 4 6 - *'
@@ -49,7 +50,47 @@ fills a 32-byte stack buffer backwards. It writes the digits and newline
 to stdout and calls `exit_group` with status 0 on a complete write or 1 on
 failure.
 
-Run `examples/exprc/check.sh` to check the inline tests, build and verify
-`exprc`, and compare output bytes and exit status across the interpreter,
-expected results and generated programs. `blade verify` checks the compiler
-executable, not the standalone ELF programs it generates.
+## What the proof covers
+
+Run `build/blade prove examples/exprc/*.blade` to check the pure machine
+in `machine.blade`. To replay certificates, create an empty directory and
+add `--cache=DIR` after `prove`. The module contains the executable ALU,
+byte writers and decimal primitives used by the Linux application, followed
+by the specifications and proofs. The proof kernel checks both the runtime
+contracts and the ghost lemmas.
+
+- `GhostExpr` has separate unary and binary operators so a well-formed
+  expression cannot request the wrong arity. `eval` specifies the value.
+  The arithmetic uses explicit wrapping `u64` operations. The bitwise cases
+  use the same primitives as the interpreter, whose contracts check the
+  corresponding bitwise operations.
+- `compile` constructs a typed postfix `Program`. `ThenBinary l r op` means
+  emit `l`, then `r`, then the packet for `op`. The machine pops the right
+  operand first. `agree` proves the result by induction on tree depth.
+  `state` proves that running the compiled program on any stack leaves
+  `Push (eval e) s`. The three `emit-` lemmas show that this stack effect
+  composes in emission order, including when the right child runs above
+  the left child's result.
+- `compiler-correct` proves `output (compile e) seed = interpret e seed`
+  after the final pop. Both sides use the signed decimal specification.
+  Its one-byte `Seq u8` seed supplies storage for a singleton sequence.
+  Each character overwrites that byte, including the sign and newline.
+  The unsigned magnitude of a signed word takes at most 19 decimal digits.
+- Each nonliteral operator tag stores the complete instruction packet in
+  display order, including the pops and push. `write-byte` proves the low
+  byte and the shifted remainder. `put-little` and `put-opcode` check the
+  write bounds and preserve the slice length.
+
+The theorem is about the typed machine, not arbitrary x86 instructions or
+ELF files. It does not verify the correspondence between a packet's bytes
+and processor semantics. The Linux adapter in `linux/` handles parsing,
+validation, array indexing, packet placement, the decimal buffer, ELF layout
+and system calls. The adapter is built with resource checks and tested,
+not proved equivalent to the ghost model. `blade verify` checks the native
+compiler executable, not the standalone programs it generates.
+
+Run `examples/exprc/check.sh` to exercise both layers. It checks that changing
+an operation, operand order, induction step or output invalidates a proof
+even with a warm cache. It compares the entire compiler ELF with and without
+the ghost definitions, checks exact instruction bytes for every operator
+and runs 150 generated programs against the interpreter and expected output.

@@ -11,10 +11,51 @@ case $bin in -*) bin=./$bin ;; esac
 check_workspace build/exprc.XXXXXXXX
 umask 077
 src=examples/exprc
-set -- "$src/expr.blade" "$src/emit.blade" "$src/main.blade"
-"$bin/blade" test --nonfunc "$@"
+machine=$src/machine.blade
+set -- "$machine" "$src/linux/expr.blade" "$src/linux/emit.blade" "$src/linux/main.blade"
+"$bin/blade" prove --cache="$d" "$machine"
+"$bin/blade" test --nonfunc "$@" test/blade/prover/test_prove_exprc.blade
 "$bin/blade" build --nonfunc "$@" -o "$d/exprc"
 "$bin/blade" verify "$d/exprc"
+
+# The runtime definitions precede the first ghost declaration. Removing the
+# entire proof section must leave an identical verified compiler ELF.
+{
+    while IFS= read -r line; do
+        case $line in '  (ghost-enum '*) break ;; esac
+        printf '%s\n' "$line"
+    done <"$machine"
+    printf ')\n'
+} >"$d/erased.blade"
+shift
+"$bin/blade" build --nonfunc "$d/erased.blade" "$@" -o "$d/erased"
+cmp "$d/exprc" "$d/erased"
+
+# A previously cached certificate must not mask a changed operation or proof.
+unproved() {
+    changed=no
+    while IFS= read -r line; do
+        case $line in
+            *"$1"*) line=${line%%"$1"*}$2${line#*"$1"}; changed=yes ;;
+        esac
+        printf '%s\n' "$line"
+    done <"$machine" >"$d/mutant.blade"
+    [ "$changed" = yes ] || { echo "missing mutation site: $1" >&2; exit 1; }
+    status=0
+    "$bin/blade" prove --cache="$d" "$d/mutant.blade" 2>"$d/log" || status=$?
+    [ "$status" -eq 6 ] || { echo "expected proof failure: $3" >&2; exit 1; }
+    IFS= read -r diagnostic <"$d/log"
+    case $diagnostic in
+        *'error[E006]'*"$3"*) ;;
+        *) echo "wrong proof failure: $diagnostic" >&2; exit 1 ;;
+    esac
+}
+unproved '(fn multiply (x y) (u64 (* x y)))' '(fn multiply (x y) (u64 (- x y)))' multiply
+unproved '(u8 (& x 255))' '(u8 (& x 254))' write-byte
+unproved '(binary-value op x right)' '(binary-value op right x)' binary-step
+unproved '(ThenBinary (compile l) (compile r) op)' '(ThenBinary (compile r) (compile l) op)' run-binary
+unproved '(by agree (payload e Binary 2))' '' agree
+unproved '(decimal (top (run p (Empty))) seed)' '(decimal (u64 0) seed)' compiler-correct
 
 cases=0
 check() {
