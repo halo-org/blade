@@ -1,0 +1,208 @@
+(module TestBorrowedMoves
+  (export main)
+  (import Process)
+
+  (const Header
+    (slice u8)
+    "(module Probe (export main) (import) (struct Inner (data (slice u8))) (struct Outer (inner Inner)) (struct Third (outer Outer)) (struct Writer (data (mut-slice u8))) (struct Owner (inner Writer))")
+
+  (const Entry
+    (slice u8) "(contract main (params) (returns u64) (uses linux)) (fn main ()")
+
+  (const Data (slice u8) "(let (mut buf) (type (array u8 8))) (set! (at buf 0) 42)")
+
+  (const Read (slice u8) "(let i (Inner buf))")
+
+  (const Move (slice u8) "(let o (Outer i))")
+
+  (const Slots
+    (slice u8)
+    "(struct Slots (a u64) (b u64)) (contract use-slots (params (a (mut-ref u64)) (b (ref u64))) (returns u64)) (fn use-slots (a b) (at (window b) 0))")
+
+  (const Fields
+    (slice u8)
+    "(struct Fields (a (mut-slice u8)) (b (mut-slice u8))) (contract use-fields (params (a (mut-slice u8)) (b (slice u8))) (returns u64)) (fn use-fields (a b) (set! (at a 0) 19) (at b 0))")
+
+  (const Two
+    (slice u8) "(let (mut p) (type Fields (Fields (window buf 4 4) (window buf 0 4))))")
+
+  (const Consumer
+    (slice u8)
+    "(contract consume (params (p Inner)) (returns u64)) (fn consume (p) (at p.data 0))")
+
+  (const RefTypes (slice u8) "(struct Link (ptr (ref u8))) (struct Holder (cell Link))")
+
+  (const RefMove (slice u8) "(let i (Link (ref (at buf 0)))) (let o (Holder i))")
+
+  (const Enum (slice u8) "(enum State u8 (Idle 0) (Ready 1))")
+
+  (fn trial
+    ((s (ref Launch))
+      (cc (slice u8))
+      (label (slice u8))
+      (decl (slice u8))
+      (program (slice u8))
+      (status u64)
+      (answer u64)) unit
+    (uses linux (write s) (read cc label decl program))
+    (bounds (stack 98304) (heap 1048576) (steps 180143985094819840))
+
+    (let image (path s "@/probe"))
+    (save
+      (path s "@/probe.blade")
+      (args (args Header decl) (args (args Entry Data) (args program "))"))))
+    (require s (== (invoke s (args cc "check @/probe.blade") false) status) label)
+    (when (!= status 0) (require s (has s.errors "error[E024]") label))
+    (for i 0 2
+      (let mode (select (== i 0) "--internal-dev" "build --nonfunc"))
+      (remove image)
+      (require s
+        (== (invoke s (args (args cc mode) "@/probe.blade -o @/probe") false) status)
+        label)
+      (if (== status 0)
+        (body
+          (require s (== (invoke s (args cc "verify @/probe") false) 0) label)
+          (require s (== (invoke s "@/probe" false) answer) label))
+        (body
+          (require s (has s.errors "error[E024]") label)
+          (no-output s image)))))
+
+  (fn moves ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 33554432) (steps 4503599627370496000))
+
+    (trial s cc "two levels" "" (args (args Read Move) "(at o.inner.data 0)") 0 42)
+    (trial s cc "three levels" ""
+      (args (args Read Move) "(let t (Third o)) (at t.outer.inner.data 0)") 0 42)
+    (trial s cc "let transfer" "" (args Read "(let k i) (at k.data 0)") 0 42)
+    (trial s cc "mutable transfer" ""
+      "(let w (Writer buf)) (let (mut y) (type Owner (Owner w))) (set! (at y.inner.data 0) 37) (at buf 0)"
+      0 37)
+    (trial s cc "slice guard release" ""
+      (args
+        (args Read Move)
+        "(let k (at o.inner.data 0)) (set! (at buf 0) 11) (+ k (at buf 0))") 0 53)
+    (trial s cc "call transfer" Consumer (args Read "(consume i)") 0 42)
+    (trial s cc "shared ref transfer" RefTypes
+      (args RefMove "(at (window o.cell.ptr) 0)") 0 42)
+    (trial s cc "returned parameter"
+      "(contract wrap (params (s (slice u8))) (returns Outer)) (fn wrap (s) (let i (Inner s)) (Outer i))"
+      "(let o (wrap buf)) (at o.inner.data 0)" 0 42)
+    (trial s cc "use after constructor" "" (args (args Read Move) "(at i.data 0)") 24 0)
+    (trial s cc "borrow after move" ""
+      (args (args Read Move) "(let p (ref i)) (at p.data 0)") 24 0)
+    (trial s cc "reuse after let" "" (args Read "(let k i) (at i.data 0)") 24 0)
+    (trial s cc "reuse after call" Consumer
+      (args Read "(let v (consume i)) (at i.data 0)") 24 0)
+    (trial s cc "duplicate constructor fields" "(struct Twice (a Inner) (b Inner))"
+      (args Read "(let t (Twice i i)) (at t.a.data 0)") 24 0)
+    (trial s cc "retained alias" ""
+      (args Read "(let alias i.data) (let o (Outer i)) (at alias 0)") 24 0)
+    (trial s cc "nested backing guard" ""
+      (args
+        (args Read Move)
+        "(let t (Third o)) (set! (at buf 0) 1) (at t.outer.inner.data 0)") 24 0)
+    (trial s cc "transitive field guard" ""
+      (args Read
+        "(let j (Inner i.data)) (let o (Outer j)) (let p o.inner.data) (set! (at buf 0) 1) (at p 0)")
+      24 0)
+    (trial s cc "ref backing guard" RefTypes
+      (args RefMove "(set! (at buf 0) 9) (at (window o.cell.ptr) 0)") 24 0)
+    (trial s cc "move through loop" ""
+      (args Read "(for j 0 2 (let o (Outer i)) (let _ (at o.inner.data 0))) 0") 24 0)
+    (trial s cc "stack escape"
+      "(contract bad (params) (returns Outer)) (fn bad () (let (mut a) (type (array u8 8))) (let i (Inner a)) (Outer i))"
+      "0" 24 0)
+    (trial s cc "nested stack escape"
+      "(contract bad (params) (returns Third)) (fn bad () (let (mut a) (type (array u8 8))) (let i (Inner a)) (let o (Outer i)) (let t (Third o)) t)"
+      "0" 24 0))
+
+  (fn fields ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 33554432) (steps 4503599627370496000))
+
+    (trial s cc "split scalar fields" Slots
+      "(let (mut p) (type Slots (Slots 1 42))) (use-slots (mut-ref p.a) (ref p.b))" 0
+      42)
+    (trial s cc "same scalar field" Slots
+      "(let (mut p) (type Slots)) (use-slots (mut-ref p.a) (ref p.a))" 24 0)
+    (trial s cc "whole and field"
+      (args Slots
+        "(contract both (params (x (mut-ref Slots)) (y (ref u64))) (returns u64)) (fn both (x y) 0)")
+      "(let (mut p) (type Slots)) (both (mut-ref p) (ref p.a))" 24 0)
+    (trial s cc "separate scalar argument"
+      (args Slots
+        "(contract use-num (params (x (mut-ref u64)) (y u64)) (returns u64)) (fn use-num (x y) y)")
+      "(let (mut p) (type Slots (Slots 1 42))) (use-num (mut-ref p.a) p.b)" 0 42)
+    (trial s cc "split array and slice fields"
+      (args Fields "(struct Mixed (first (array u8 8)) (other (mut-slice u8)))")
+      "(let (mut tmp) (type (array u8 8))) (let (mut p) (type Mixed (Mixed tmp buf))) (use-fields p.first p.other)"
+      0 42)
+    (trial s cc "split payload fields" Fields (args Two "(use-fields p.a p.b)") 0 42)
+    (trial s cc "split payload parameter"
+      (args Fields
+        "(contract use-pair (params (p (mut-ref Fields))) (returns u64)) (fn use-pair (p) (use-fields p.a p.b))")
+      (args Two "(use-pair (mut-ref p))") 0 42)
+    (trial s cc "window across sibling write" Fields
+      (args Two "(let b (window p.b 0 2)) (set! (at p.a 0) 17) (at b 0)") 0 42)
+    (trial s cc "same payload" Fields (args Two "(use-fields p.a p.a)") 24 0)
+    (trial s cc "same payload write" Fields
+      (args Two "(let b (window p.b 0 2)) (set! (at p.b 0) 17) (at b 0)") 24 0)
+    (trial s cc "overlapping fields at construction" Fields
+      "(let f (Fields (window buf 0 5) (window buf 4 4))) (at f.a 0)" 24 0)
+    (trial s cc "reinstall sibling"
+      "(struct Both (a (mut-slice u8)) (b (slice u8))) (contract bad (params (p (mut-ref Both))) (returns u64)) (fn bad (p) (let a (window p.a 0 1)) (set! p.b a) (set! (at p.a 0) 17) (at p.b 0))"
+      "0" 24 0))
+
+  (fn views ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 33554432) (steps 4503599627370496000))
+
+    (trial s cc "array window" "" "(let s (window buf)) (at (window s) 0)" 0 42)
+    (trial s cc "ref window" "" "(let p (ref (at buf 0))) (at (window p 0 1) 0)" 0 42)
+    (trial s cc "inline ref window" "" "(at (window (ref (at buf 0))) 0)" 0 42)
+    (trial s cc "mut ref window" ""
+      "(let v (window (mut-ref (at buf 0)))) (set! (at v 0) 17) (at buf 0)" 0 17)
+    (trial s cc "legacy spelling" "" "(let p (ref (at buf 0))) (at (ref-window p) 0)" 0
+      42)
+    (trial s cc "ref write forbidden"
+      "(contract bad (params (p (ref u8))) (returns unit)) (fn bad (p) (set! (at (window p) 0) 9))"
+      "0" 24 0)
+    (trial s cc "integer view" "" "(let v (view-as u32 buf)) (at v 0)" 0 42)
+    (trial s cc "packed record view"
+      "(struct Word (lo u16) (hi u16)) (struct Block (parts (array Word 2)))"
+      "(let v (view-as Block buf)) (at (at v 0 parts) 0 lo)" 0 42)
+    (trial s cc "bool target" "" "(len (view-as bool buf))" 24 0)
+    (trial s cc "float target" "" "(len (view-as f32 buf))" 24 0)
+    (trial s cc "enum target" Enum "(len (view-as State buf))" 24 0)
+    (trial s cc "enum source" Enum
+      "(let (mut a) (type (array State 4))) (let b (window a)) (len (view-as u8 b))" 24
+      0)
+    (trial s cc "enum field"
+      (args Enum "(struct Tagged (tag State))") "(len (view-as Tagged buf))" 24 0)
+    (trial s cc "slice field" "" "(len (view-as Inner buf))" 24 0)
+    (trial s cc "ref field" RefTypes "(len (view-as Link buf))" 24 0)
+    (trial s cc "nested bool"
+      "(struct Flag (bits (array bool 2))) (struct Packet (f Flag))"
+      "(len (view-as Packet buf))" 24 0)
+    (trial s cc "trailing padding" "(struct TailPad (a u32) (b u8))"
+      "(len (view-as TailPad buf))" 24 0)
+    (trial s cc "padding" "(struct Padded (a u8) (b u32))" "(len (view-as Padded buf))"
+      24 0)
+    (trial s cc "invalid source" "(struct Bad (ok bool))"
+      "(let (mut xs) (type (array Bad 2))) (len (view-as u8 xs))" 24 0))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 524288) (heap 134217728) (steps 18446744073709551615))
+
+    (need (and (>= (argc) 2) (<= (argc) 3)) "pass a fresh workspace path [compiler]")
+    (let (mut session) (type Launch))
+    (let s (ref session))
+    (start s (argv 1))
+    (let (mut cc) (type (slice u8) release))
+    (when (== (argc) 3) (set! cc (argv 2)))
+    (moves s cc)
+    (fields s cc)
+    (views s cc)
+    (return 0)))
