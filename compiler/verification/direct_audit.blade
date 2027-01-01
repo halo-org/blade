@@ -1021,6 +1021,120 @@
 
     (return (or (not head) opaque)))
 
+  (const ReleaseSite u32 0x04000000)
+
+  (fn released-type ((c (ref Driver)) (ty u64)) unit
+    (uses (write c))
+    (bounds (stack 176) (steps 536870912))
+
+    (when (== ty ValueType.Bool) (return (text c.out "bool")))
+    (when (not (numeric (u32 ty)))
+      (set! c.out.error true)
+      (return unit))
+    (if (< ty ValueType.I8)
+      (body
+        (byte c.out 117))
+      (body
+        (byte c.out 105)))
+    (show-count c.out "" (width (u32 ty))))
+
+  (struct ReleaseCursor
+    (base u64)
+    (position u64)
+    (line u64)
+    (line-start u64))
+
+  (fn release-at ((c (ref Driver)) (i u64) (point (ref ReleaseCursor))) unit
+    (uses (write c point))
+    (bounds (stack 216) (steps 536870912))
+
+    (let stop (u64 (at c.nodes i start)))
+    (let file (diag-find-file c.files c.file-count stop))
+    (when (== file c.file-count)
+      (set! c.out.error true)
+      (return unit))
+    (let base (at c.files file start))
+    (when (or (zero-word point.line) (!= point.base base) (> point.position stop))
+      (set! point.base base)
+      (set! point.position base)
+      (set! point.line 1)
+      (set! point.line-start base))
+    (assert (<= stop 8388608))
+    (for j point.position stop
+      (invariant (<= j stop))
+      (when (== (at c.source j) Punctuation.Newline)
+        (set! point.line (+ point.line 1))
+        (set! point.line-start (+ j 1))))
+
+    (set! point.position stop)
+    (show-count c.out " (at " point.line)
+    (show-count c.out " " (+ (- stop point.line-start) 1)))
+
+  (fn release-sites ((c (ref Driver)) (d u64) (signature bool)) unit
+    (uses (write c))
+    (bounds (stack 336) (steps 70368744177664))
+
+    (when (== (& (at c.nodes d flat) SecretType) 0) (return unit))
+    (let (mut point) (type ReleaseCursor))
+    (let end (u64 (next c d)))
+    (assert (<= end 1048576))
+    (for i d end
+      (invariant (>= i d))
+      (let node (ref (at c.nodes i)))
+      (when
+        (and
+          (== node.kind Tok.Head)
+          (!= (& node.flat ReleaseSite) 0)
+          (== node.size 10)
+          (matches-word (word c i) "declassify"))
+        (if signature
+          (body
+            (text c.out " (declassify"))
+          (body
+            (text c.out "(declassify ")
+            (owned-name c d)))
+        (release-at c i (ref point))
+        (text c.out ") (returns ")
+        (released-type c (& node.flat 0xffffff))
+        (text c.out "))")
+        (when (not signature) (byte c.out Punctuation.Newline))))
+
+    unit)
+
+  (fn secret-type ((k u32) (flags u32)) bool
+    (bounds (stack 24) (steps 64))
+
+    (when (!= (& flags 0xfff00000) SecretType) (return false))
+    (return
+      (or
+        (== k Tok.Name)
+        (== k Tok.Array)
+        (== k Tok.Vec)
+        (== k Tok.Slice)
+        (== k Tok.MutSlice)
+        (== k Tok.Ref)
+        (== k Tok.MutRef))))
+
+  (fn summary-labels ((c (ref Driver)) (d u64)) unit
+    (uses (write c))
+    (bounds (stack 168) (steps 1073741824))
+
+    (when (zero-word c.globals) (return unit))
+    (let k (kind c d))
+    (let tag (at c.nodes d flat))
+    (when
+      (not (or (declaration-kind k tag Tok.Struct) (declaration-kind k tag Tok.Enum)))
+      (return unit))
+    (let bits (type-labels c d))
+    (when (!= (& bits SealedBit) 0) (text c.out " (sealed)"))
+    (if (!= (& bits MustConsume) 0)
+      (body
+        (text c.out " (linear)"))
+      (body
+        (when (!= (& bits NoCopy) 0) (text c.out " (no-copy)"))))
+    (when (!= (& bits SecretBit) 0) (text c.out " (secret)"))
+    (when (!= (& bits LocalBit) 0) (text c.out " (local)")))
+
   (fn compact ((c (ref Driver)) (d u64)) unit
     (uses (write c))
     (bounds (stack 5512) (steps 140737488355328))
@@ -1032,6 +1146,7 @@
     (when (and record (nonzero-word (record-authority c d)))
       (text o "(type ")
       (text o (word c (following (public-record c d))))
+      (summary-labels c d)
       (return (text o ")\n")))
     (let (mut i) d)
     (let (mut depth) (type u64))
@@ -1044,6 +1159,14 @@
       (invariant (>= cursor d))
       (when (at-node cursor i)
         (let node (ref (at c.nodes i)))
+        (when
+          (or
+            (and (== i (second-index d)) (!= node.kind Tok.Generic))
+            (and
+              (> i (second-index d))
+              (kind-is c (second-index d) Tok.Generic)
+              (== i (after-second c d))))
+          (summary-labels c d))
         (if (and (!= i d) (hidden c i))
           (body
             (if (fold-wrapper node.kind node.flat)
@@ -1063,6 +1186,14 @@
               (and (== node.kind Tok.Field) (kind-is c (following i) Tok.At)))
             (when (and (is-head node.kind) (== (& node.flat 0xff000000) StepsLiteral))
               (text o "(steps ")
+              (set! (at closes depth) node.end)
+              (set! (at dots depth) 0)
+              (set! depth (following depth)))
+            (when (secret-type node.kind node.flat)
+              (when (>= depth 255)
+                (set! o.error true)
+                (return unit))
+              (text o "(secret ")
               (set! (at closes depth) node.end)
               (set! (at dots depth) 0)
               (set! depth (following depth)))
@@ -1132,6 +1263,8 @@
           (invariant (<= level pending))
           (when (== i (at closes (previous-index depth)))
             (set! depth (previous-index depth))
+            (when (and (zero-word depth) (not c.signature) (kind-is c d Tok.Fn))
+              (release-sites c d true))
             (when (zero-word (at dots depth)) (byte o Punctuation.Close))
             (set! space true)))))
 
@@ -1350,6 +1483,24 @@
 
     (return (and effects (== k Tok.Fn))))
 
+  (fn other-releases ((c (ref Driver)) (m u64) (end u64)) unit
+    (uses (write c))
+    (bounds (stack 408) (steps 140737488355328))
+
+    (when (not (secret-input c)) (return unit))
+    (let globals (u64 c.globals))
+    (assert (<= globals 4096))
+    (for j 0 globals
+      (invariant (<= j globals))
+      (let d (global-at c j))
+      (when
+        (and
+          (kind-is c d Tok.Fn)
+          (== (owner c d) m)
+          (!= (& (at c.nodes d flat) SecretType) 0)
+          (or (>= d end) (not (published c d))))
+        (release-sites c d false))))
+
   (fn public-view ((c (ref Driver)) (m u64)) bool
     (uses (write c))
     (bounds (stack 5696) (steps 4503599627370496))
@@ -1420,6 +1571,7 @@
             (compact c d)))
         (set! d (next c d))))
 
+    (other-releases c m end)
     (return (trust-view c m)))
 
   (struct ClauseCounts
@@ -1695,6 +1847,17 @@
           (show-count c.out " align=" (& (at c.pc d) 255)))
         (byte c.out Punctuation.Space)
         (compact c d))
+      (when
+        (and
+          (instance-kind tag)
+          (not (kind-is c (at c.symbol d) Tok.Instance))
+          (quality-input c)
+          (nonzero-word
+            (& (type-labels c d) (| NoCopy MustConsume SecretBit LocalBit SealedBit))))
+        (text c.out "quality ")
+        (owned-name c d)
+        (byte c.out Punctuation.Space)
+        (compact c d))
       (when (== tag Tok.Effect) (op-report c d (ref counts)))
       (when (== tag Tok.Generic)
         (text c.out "template ")
@@ -1716,6 +1879,13 @@
         (byte c.out Punctuation.Space)
         (qualified-name c (owner c d) (public-record c d))
         (byte c.out Punctuation.Newline)
+        (when (== tag Tok.Fn)
+          (when (and (nonzero-word (& (at c.nodes d flat) SecretType)) (secret-input c))
+            (text c.out "  params ")
+            (compact c (second-index d))
+            (text c.out "  returns ")
+            (compact c (after-second c d)))
+          (release-sites c d false))
         (let first-end (u64 (after-second c d)))
         (let end (u64 (next c d)))
         (assert (<= end 1048576))
