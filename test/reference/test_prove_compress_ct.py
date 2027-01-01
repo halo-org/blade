@@ -5,6 +5,8 @@ Check that its canonical projection is a header migration and symbol rename, not
 second implementation. CompressProof verifies the tag-length theorem and
 pointwise byte operations, not the native hash table or packet parser.
 """
+import re
+
 from native_cli import ROOT, checked, workspace
 from test_migrate_contracts import migrate
 
@@ -41,7 +43,7 @@ def executable(blade, tier, tmp, source, driver):
 def exercise(blade, tmp):
     canonical = tmp / 'projection.blade'
     projected = migrate(CT.read_text()).replace('(module Ct', '(module CtProof', 1)
-    canonical.write_text(projected.replace('ct_', 'proof_ct_'))
+    canonical.write_text(re.sub(r'\bct_', 'proof_ct_', projected))
     assert checked(blade, 'fmt', canonical).stdout == PROJECTION.read_bytes()
     mutations(blade, tmp, PROJECTION, 15, [
         ('(sub64 0 bit)', '(sub64 0 0)'),
