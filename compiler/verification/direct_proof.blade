@@ -1,6 +1,6 @@
 (module DirectProof
   (export prove-arithmetic certify-index index-witness prove-loop prove-prefix
-    method-spec preflight inv-decl inv-pass)
+    method-spec preflight inv-decl inv-pass proved-carry)
   (import DirectProofPost DirectProofOrder DirectContext DirectEffects DirectLoans Cache
     Check Diag Kernel Lex Mir Parse Vcgen Session)
 
@@ -582,9 +582,19 @@
 
     (return true))
 
+  (fn bit-guard ((c (ref Driver)) (test u64)) bool
+    (uses (read c))
+    (bounds (stack 1136) (steps 17592186044416))
+
+    (and
+      (one-of (kind c test) Tok.Le Tok.Lt)
+      (exact-size c test 3)
+      (tag-pair c (next-index test) Tok.Name Tok.Integer)
+      (<= (number c (second-index test)) (+ 1 (u64 (tagged c test Tok.Lt))))))
+
   (fn strict-spec ((c (ref Driver)) (d u64) (spec-id u64)) bool
     (uses (read c))
-    (bounds (stack 224) (steps 1125899906842624))
+    (bounds (stack 1224) (steps 1125899906842624))
 
     (when (zero-word spec-id) (return false))
     (let pre (next-index spec-id))
@@ -593,7 +603,14 @@
     (when
       (or
         (not (integral-clauses c pre))
-        (and (!= pre post) (not (integral-clauses c post))))
+        (and
+          (!= pre post)
+          (not
+            (and
+              (== post (next c spec-id))
+              (exact-size c pre 4)
+              (bit-guard c (next-index pre))))
+          (not (integral-clauses c post))))
       (return false))
     (let (mut j) (next-index pre))
     (while (< j post)
@@ -2522,8 +2539,12 @@
       (when (tagged c d Tok.Struct) (return (| PreservesLengths ReadsOnly)))
       (return 0))
     (let w (word c id))
+    (when (wipe-name w) (return (| PreservesLengths MayWrite)))
     (when
       (or
+        (equal w "mul-wide")
+        (equal w "adc")
+        (equal w "sbb")
         (nonzero-word (primitive w))
         (equal w "select")
         (equal w "window")
@@ -2635,6 +2656,101 @@
       (set! i (next c i)))
 
     false)
+
+  (fn bit-expression ((c (ref Driver)) (id u64)) bool
+    (uses (read c))
+    (bounds (stack 1224) (steps 17592186044416))
+
+    (let k (kind c id))
+    (when (== k Tok.Integer) (return (<= (number c id) 1)))
+    (when
+      (and (== k Tok.Head) (equal (word c id) "u64") (< (next-index id) (next c id)))
+      (let arg (kind c (next-index id)))
+      (when (== arg Tok.Integer) (return (<= (number c (next-index id)) 1)))
+      (when (== arg Tok.Name)
+        (let index (find-slot c (next-index id)))
+        (when (zero-word index) (return false))
+        (let binding (at c.locals (preceding index)))
+        (return (and (< binding.binding id) (== binding.ty 1))))
+      (return (or (comparison arg) (among arg Tok.True Tok.False Tok.Not))))
+    (when (not (among k Tok.Band Tok.Rem Tok.Shr)) (return false))
+    (let last (last-child c id))
+    (when (or (<= last (next-index id)) (wrong-tag c last Tok.Integer)) (return false))
+    (let n (number c last))
+    (when (== k Tok.Band) (return (<= n 1)))
+    (when (== k Tok.Rem) (return (== n 2)))
+    (== n 63))
+
+  (fn bit-parameter ((c (ref Driver)) (id u64) (binding u64)) bool
+    (uses (read c))
+    (bounds (stack 1296) (steps 4503599627370496))
+
+    (let d c.current)
+    (when (or (< binding (third-index d)) (>= binding (after-second c d)))
+      (return false))
+    (let spec-id (slot c d Tok.Spec))
+    (when (or (not (has-pre c spec-id)) (not (strict-spec c d spec-id))) (return false))
+    (let (mut test) (second-index spec-id))
+    (let end (next c (next-index spec-id)))
+    (while (< test end)
+      (decreases (- end test))
+      (when (and (bit-guard c test) (same c (next-index test) id)) (return true))
+      (set! test (next-conjunct c test)))
+
+    false)
+
+  (fn carry-source ((c (ref Driver)) (init u64)) bool
+    (uses (read c))
+    (bounds (stack 960) (steps 140737488355328))
+
+    (when (wrong-tag c init Tok.Head) (return false))
+    (let d (find-decl c init))
+    (when (nonzero-word d)
+      (when (wrong-tag c d Tok.Fn) (return false))
+      (let r (next-index (last-child c d)))
+      (when (or (>= r (next c d)) (wrong-tag c r Tok.Return) (!= (next c r) (next c d)))
+        (return false))
+      (set! init (next-index r))
+      (when (or (wrong-tag c init Tok.Head) (nonzero-word (find-decl c init)))
+        (return false)))
+    (let op (word c init))
+    (or (equal op "adc") (equal op "sbb")))
+
+  (fn proved-carry ((c (ref Driver)) (id u64) (ty u64)) bool
+    (uses (write c))
+    (bounds (stack 1416) (steps 9007199254740992))
+    (spec
+      (ensures
+        (implies result
+          (or
+            (bit-expression c id)
+            (and (!= c.top 0) (one-of (kind c id) Tok.Name Tok.Field))))))
+
+    (when (bit-expression c id) (return true))
+    (let (mut name) id)
+    (let (mut field) (type u64))
+    (if (tagged c id Tok.Field)
+      (body
+        (set! name (next-index id))
+        (set! field (next c name)))
+      (body
+        (when (wrong-tag c id Tok.Name) (return false))
+        (let split (dotted-parts c id false))
+        (when (nonzero-word split)
+          (set! name (u32 split))
+          (set! field (>> split 32)))))
+    (let index (find-slot c name))
+    (when (zero-word index) (return false))
+    (let local-id (ref (at c.locals (preceding index))))
+    (let binder local-id.binding)
+    (when (zero-word binder) (return false))
+    (when (and (zero-word field) (bit-parameter c id binder)) (return true))
+    (let def (preceding binder))
+    (when (or (wrong-tag c def Tok.Let) (!= (at c.nodes def flat) ImmutableBinding))
+      (return false))
+    (let init (next-index binder))
+    (when (zero-word field) (return (bit-expression c init)))
+    (and (== local-id.ty ty) (equal (word c field) "carry") (carry-source c init)))
 
   (fn prove-table-index ((c (ref Driver)) (id u64) (idx u64) (extent u64)) bool
     (uses linux (write c))
@@ -2996,7 +3112,7 @@
 
   (fn prepare-method ((c (ref Driver)) (d u64)) unit
     (uses linux (write c))
-    (bounds (stack 720) (steps 2251799813685248))
+    (bounds (stack 1320) (steps 2251799813685248))
 
     (let (mut p) 0)
     (let (mut end) 0)

@@ -12,7 +12,8 @@
     instance-size text equivalent prefixed show-count parameter-access discard-binding
     find-parameter primitive-scalar finish-form register-instance previous-index
     next-index second-index third-index kind-is in-pair in-triple zero-word nonzero-word
-    global-at block-start then-block)
+    global-at block-start then-block install-word-records word-record wide-record
+    wipe-name)
   (import Cache Check Diag Lex Mir Parse Vcgen X64 Session)
 
   (const FoldedTable u32 0x20000000)
@@ -1051,9 +1052,165 @@
 
     (return (at c.module-id id)))
 
+  (fn wipe-name ((s (slice u8))) bool
+    (uses (read s))
+    (bounds (stack 72) (steps 121634879))
+    (spec
+      (ensures (== result (or (equal s "zeroize") (equal s "wipe-bytes")))))
+
+    (or (equal s "zeroize") (equal s "wipe-bytes")))
+
+  (fn word-record ((c (ref Driver)) (d u64)) bool
+    (uses (read c))
+    (bounds (stack 32) (steps 37))
+    (spec
+      (ensures
+        (implies result
+          (and
+            (== (at c.nodes d kind) Tok.Struct)
+            (== (at c.nodes d size) 0)
+            (== (at c.nodes (+ d 1) flat) OpenRecordName)))))
+
+    (and
+      (== (at c.nodes d kind) Tok.Struct)
+      (== (at c.nodes (+ d 2) flat) 0x576f7264)
+      (== (at c.nodes d size) 0)
+      (== (at c.nodes (+ d 1) flat) OpenRecordName)))
+
+  (fn known-word ((c (ref Driver)) (name (slice u8))) u64
+    (uses (read c name))
+    (bounds (stack 280) (steps 3985742561506))
+
+    (let n (len name))
+    (let (mut key) (type u64))
+    (if (long-name n)
+      (body
+        (set! key (long-key name 0 n)))
+      (body
+        (assert (<= n 8))
+        (for i 0 n
+          (set! key (| key (<< (u64 (at name i)) (* i 8)))))))
+    (let hash (* key 0x9e3779b97f4a7c15))
+    (let (mut slot) (name-slot hash))
+    (let stride (name-stride hash))
+    (for i 0 65536
+      (invariant (< slot 65536))
+      (let row (ref (at c.names slot)))
+      (when (== row.id 0) (return 0))
+      (when (and (== key row.key) (== n row.size) (equal name (word c row.id)))
+        (return row.id))
+      (set! slot (& (+ slot stride) 65535)))
+
+    0)
+
+  (fn wide-record ((c (ref Driver)) (id u64) (wide bool)) u64
+    (uses (read c))
+    (bounds (stack 1032) (steps 8756766615863))
+    (spec
+      (ensures
+        (and
+          (>= result 256)
+          (word-record c (- result 256))
+          (== (number c (- result 253)) 16))))
+
+    (let (mut key) (type u64))
+    (if wide
+      (body
+        (set! key (known-word c "WideProduct")))
+      (body
+        (set! key (known-word c "CarryResult"))))
+    (let d (& (at c.binding key) 0xfffff))
+    (when (or (zero-word d) (not (word-record c d))) (die c id 21))
+    (+ 256 d))
+
+  (fn word-node
+    ((c (ref Driver)) (d u64) (k u32) (name (slice u8)) (end u64) (flat u64)) unit
+    (uses (write c) (read name))
+    (bounds (stack 1288) (steps 5556414402506))
+
+    (let pos c.size)
+    (let size (len name))
+    (set! (at c.nodes d) (Node k (u32 pos) (u32 size) (u32 end) (u32 flat)))
+    (set! (at c.symbol d) 0)
+    (when (!= size 0)
+      (let (mut out) (Buffer c.source pos false))
+      (text (ref out) name)
+      (when out.error (die c 1 9))
+      (set! c.size out.used)
+      (set! (at c.symbol d) (intern c d pos size))))
+
+  (fn add-word-record
+    ((c (ref Driver))
+      (site u64)
+      (name (slice u8))
+      (first (slice u8))
+      (second (slice u8))) unit
+    (uses (write c) (read name first second))
+    (bounds (stack 1376) (steps 61120558427919))
+
+    (let d c.count)
+    (word-node c d Tok.Struct "" (+ d 11) 0)
+    (word-node c (+ d 1) Tok.Name name (+ d 2) OpenRecordName)
+    (word-node c (+ d 2) Tok.Layout "" (+ d 5) 0x576f7264)
+    (word-node c (+ d 3) Tok.Integer "" (+ d 4) 16)
+    (word-node c (+ d 4) Tok.Integer "" (+ d 5) 8)
+    (word-node c (+ d 5) Tok.Head first (+ d 8) (len first))
+    (word-node c (+ d 6) Tok.Name "u64" (+ d 7) 3)
+    (word-node c (+ d 7) Tok.Integer "" (+ d 8) 0)
+    (word-node c (+ d 8) Tok.Head second (+ d 11) (len second))
+    (word-node c (+ d 9) Tok.Name "u64" (+ d 10) 3)
+    (word-node c (+ d 10) Tok.Integer "" (+ d 11) 8)
+    (for i 0 11
+      (set! (at c.module-id (+ d i)) (owner c site)))
+
+    (set! (at c.decl c.globals) d)
+    (set! c.globals (+ c.globals 1))
+    (set! c.count (+ d 11)))
+
+  (fn install-word-records ((c (ref Driver))) unit
+    (uses (write c))
+    (bounds (stack 1496) (steps 143573809744406))
+    (spec
+      (ensures
+        (or
+          (and (== c.count (old c.count)) (== c.globals (old c.globals)))
+          (and
+            (== c.count (+ (old c.count) 22))
+            (== c.globals (+ (old c.globals) 2))
+            (word-record c (old c.count))
+            (word-record c (+ (old c.count) 11))))))
+
+    (let (mut site) (known-word c "mul-wide"))
+    (when (== site 0) (set! site (known-word c "adc")))
+    (when (== site 0) (set! site (known-word c "sbb")))
+    (let product (known-word c "WideProduct"))
+    (let carry (known-word c "CarryResult"))
+    (when (== site 0) (set! site product))
+    (when (== site 0) (set! site carry))
+    (when (== site 0) (return unit))
+    (let size (u64 c.globals))
+    (assert (<= size 4096))
+    (for i 0 size
+      (let d (at c.decl i))
+      (when (word-record c d) (return unit))
+      (let key (at c.symbol (+ d 1)))
+      (when (and (nonzero-word key) (or (== key product) (== key carry)))
+        (die-msg c
+          (+ d 1) 4 "reserved arithmetic record" "compiler-provided type"
+          "remove this declaration or choose a different name")))
+
+    (when
+      (or
+        (> (+ size 2) (len c.decl))
+        (> (+ c.count 22) (len c.nodes))
+        (> (+ c.count 22) 1048320))
+      (die c site 9))
+    (add-word-record c site "WideProduct" "lo" "hi")
+    (add-word-record c site "CarryResult" "val" "carry"))
+
   (fn resolve-key ((c (ref Driver)) (id u64) (key u64)) u64
     (uses (read c))
-    (bounds (stack 840) (steps 172252646320))
+    (bounds (stack 840) (steps 172252814256))
     (spec
       (ensures
         (implies
@@ -1066,6 +1223,7 @@
               (== (at c.symbol (+ result 1)) key)
               (or
                 (== (owner c result) (owner c id))
+                (word-record c result)
                 (and
                   (published c result)
                   (contains c
@@ -1086,7 +1244,7 @@
       (when (== second 0)
         (when (== d 0) (return match))
         (let m (at c.module-id d))
-        (when (== mod m) (return d))
+        (when (or (== mod m) (word-record c d)) (return d))
         (when
           (or
             (and
@@ -1116,7 +1274,7 @@
 
   (fn find-decl ((c (ref Driver)) (id u64)) u64
     (uses (read c))
-    (bounds (stack 880) (steps 172252646328))
+    (bounds (stack 880) (steps 172252814264))
     (spec
       (ensures (== result (resolve-key c id (at c.symbol id)))))
 
@@ -1124,7 +1282,7 @@
 
   (fn resolve ((c (ref Driver)) (id u64)) u64
     (uses (read c))
-    (bounds (stack 1024) (steps 957534139111))
+    (bounds (stack 1024) (steps 957534307047))
     (spec
       (ensures (and (!= result 0) (== result (find-decl c id)))))
 
@@ -1575,7 +1733,7 @@
 
   (fn type-name ((c (ref Driver)) (id u64)) u64
     (uses (read c))
-    (bounds (stack 1104) (steps 1743456312581))
+    (bounds (stack 1104) (steps 1743456480517))
 
     (let t (primitive (word c id)))
     (when (nonzero-word t) (return t))
@@ -1606,7 +1764,7 @@
 
   (fn resolve-type ((c (ref Driver)) (id u64)) u64
     (uses (read c))
-    (bounds (stack 1208) (steps 9597123733104))
+    (bounds (stack 1208) (steps 9597123901040))
     (spec
       (ensures (and (<= (shape result) 5) (< (elem result) (+ 256 (len c.nodes))))))
 
@@ -1772,7 +1930,7 @@
 
   (fn nominal-type ((c (ref Driver)) (id u64)) u64
     (uses (read c))
-    (bounds (stack 944) (steps 172556733747))
+    (bounds (stack 944) (steps 172556901683))
     (spec
       (ensures (implies (!= result 0) (== (kind c result) Tok.Enum))))
 
@@ -1975,7 +2133,7 @@
 
   (fn constant-rhs ((c (ref Driver)) (id u64) (left u64)) u64
     (uses (write c))
-    (bounds (stack 1312) (steps 58845578673550))
+    (bounds (stack 1312) (steps 58845579009422))
     (spec
       (requires (numeric (u32 left)))
       (ensures
