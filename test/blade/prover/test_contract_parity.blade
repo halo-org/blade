@@ -1,0 +1,119 @@
+(module ContractParity
+  (export main)
+  (import NativeTest Process)
+
+  (const Begin
+    (slice u8)
+    "(module App (export main) (import) (contract id (params (x u64)) (returns u64) (uses) (ensures (== result x))) (fn id (x) x) (contract main (params) (returns u64) (uses)")
+
+  (const End (slice u8) ") (fn main () (id 0)))")
+
+  (fn same-failure ((s (ref Launch)) (cmd (slice u8)) (expected (slice u8))) unit
+    (uses linux (write s) (read cmd expected))
+    (bounds (stack 65536) (heap 65536) (steps 144115188075855872))
+
+    (execute s cmd 4)
+    (require s (same s.errors expected) "contract diagnostics differ"))
+
+  (fn reject
+    ((s (ref Launch))
+      (cc (slice u8))
+      (src (slice u8))
+      (kind (slice u8))
+      (files (slice u8))) unit
+    (uses linux (write s) (read cc src kind files))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+
+    (save (path s "@/app.blade") src)
+    (execute s (args cc (args "check" files)) 4)
+    (require s (has s.errors (join "error[E004]: " kind)) src)
+    (let expected (join s.errors ""))
+    (same-failure s
+      (args cc (args "build --nonfunc" (args files "-o @/invalid"))) expected)
+    (no-output s (path s "@/invalid"))
+    (same-failure s (args cc (args "audit" files)) expected)
+    (same-failure s (args cc (args "test" files)) expected)
+    (same-failure s (args cc (args "prove" files)) expected))
+
+  (fn invalid ((s (ref Launch)) (cc (slice u8)) (clause (slice u8)) (kind (slice u8)))
+    unit
+    (uses linux (write s) (read cc clause kind))
+    (bounds (stack 262144) (heap 33554432) (steps 1200000000000000000))
+
+    (reject s cc (args Begin (args clause End)) kind "@/app.blade"))
+
+  (fn positive ((s (ref Launch)) (cc (slice u8)) (src (slice u8)) (files (slice u8)))
+    unit
+    (uses linux (write s) (read cc src files))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+
+    (save (path s "@/app.blade") src)
+    (execute s (args cc (args "check" files)) 0)
+    (execute s (args cc (args "audit" files)) 0)
+    (execute s (args cc (args "test" files)) 0)
+    (execute s (args cc (args "prove" files)) 0)
+    (execute s (args cc (args "build --nonfunc" (args files "-o @/valid"))) 0)
+    (execute s (args cc "verify @/valid") 0)
+    (execute s "@/valid" 0))
+
+  (fn cases-for ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let unbound "unbound name in ghost expression")
+    (let mismatch "ghost expression type mismatch")
+    (let arity "wrong number of ghost arguments")
+    (positive s cc (args Begin (args "(ensures (== result 0))" End)) "@/app.blade")
+    (invalid s cc "(requires missing)" unbound)
+    (invalid s cc "(ensures (== result (undefined 0)))" unbound)
+    (invalid s cc "(ensures (and true (External.predicate 0)))" unbound)
+    (invalid s cc "(requires (== (id) 0))" arity)
+    (invalid s cc "(ensures (== (id result 0) 0))" arity)
+    (invalid s cc "(requires (== (id false) 0))" mismatch)
+    (invalid s cc "(ensures (+ result 1))" mismatch)
+    (invalid s cc "(ensures (== result (+ result (i64 0))))" mismatch)
+    (invalid s cc "(requires (== result 0))" unbound)
+    (invalid s cc "(ensures (exists i 0 3 (unknown i)))" unbound)
+    (reject s cc
+      "(module App (export main) (import) (effect Ops (contract get (params (x u64)) (returns u64) (uses) (ensures (== result true)))) (contract main (params) (returns u64) (uses)) (fn main () 0))"
+      mismatch "@/app.blade")
+    (reject s cc
+      "(module App (export main) (import) (contract ident (generic T (needs get (contract (params (x T)) (returns T) (uses) (ensures (missing x))))) (params (v T)) (returns T) (uses) (ensures (== result v))) (fn ident (v) v) (contract main (params) (returns u64) (uses)) (fn main () 0))"
+      unbound "@/app.blade")
+    (invalid s cc "(ensures (== result (len true)))" mismatch)
+    (let loop
+      "(module App (export main) (import) (contract main (params) (returns u64) (uses)) (fn main () (for i 0 1")
+    (reject s cc
+      (args loop "(invariant (unknown i)) (assert true)) 0))") unbound "@/app.blade")
+    (reject s cc
+      (args loop "(decreases false) (assert true)) 0))")
+      "recursion requires a nonnegative Int measure" "@/app.blade")
+    (save
+      (path s "@/provider.blade")
+      "(module Provider (export id) (import) (contract id (params (x u64)) (returns u64) (uses) (ensures (== result x))) (fn id (x) x))")
+    (let linked "@/app.blade @/provider.blade")
+    (let client
+      "(module App (export main) (import Provider) (contract main (params) (returns u64) (uses) (ensures (== result")
+    (let tail "))) (fn main () 0))")
+    (positive s cc
+      "(module App (export main) (import Provider) (contract main (params) (returns u64) (uses) (ensures (== result 0))) (fn main () (id 0)))"
+      linked)
+    (reject s cc (args client (args "(Provider.id 0 1)" tail)) arity linked)
+    (reject s cc (args client (args "(Provider.id true)" tail)) mismatch linked)
+    (reject s cc
+      (args client (args "(Provider.no-such-operation 0)" tail)) unbound linked)
+    (return unit))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 1048576) (heap 2147483648) (steps 18446744073709551615))
+
+    (need (== (argc) 2) "pass a fresh workspace path")
+    (let (mut workspace) (type Launch))
+    (start (ref workspace) (argv 1))
+    (for i 0 2
+      (let (mut s) (type Launch))
+      (start (ref s) (path (ref workspace) (select (== i 0) "@/dev" "@/release")))
+      (cases-for (ref s) (select (== i 0) dev release)))
+
+    (return 0)))
