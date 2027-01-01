@@ -566,7 +566,7 @@ def check_contract_graph(compilers, work):
                 p = checked(compiler, *cmd, status=6, error=None)
                 assert not p.stdout and not image.exists()
                 assert p.stderr.decode().splitlines()[:2] == [
-                    'Unproved VC: ensures spare: ==', f'  --> {path}:3:{column}'], p.stderr
+                    'error[E006]: Unproved VC: ensures spare: ==', f'  --> {path}:3:{column}'], p.stderr
                 rejected += 1
         path.write_bytes(original)
     assert (queries, audits, verified, rejected) == (432, 96, 96, 144)

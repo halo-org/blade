@@ -867,7 +867,7 @@ def session_cases(work, compiler, files):
             app.write_text(APP.replace('known-score result', '== result 0'))
             rejected = checked(compiler, 'build', *files, '-o', fresh, cwd=work,
                                status=6, error=None)
-            assert not rejected.stdout and rejected.stderr.startswith(b'Unproved VC: ensures main: ==\n')
+            assert not rejected.stdout and rejected.stderr.startswith(b'error[E006]: Unproved VC: ensures main: ==\n')
             assert peer.communicate(b'(build)\n', timeout=10) == (b'', rejected.stderr)
             assert peer.returncode == 6 and read_exe(out) == second
             assert set(work.iterdir()) == {*files, out}
