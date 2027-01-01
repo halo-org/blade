@@ -4,10 +4,15 @@
 
   (const BorrowError u64 24)
 
+  (const PureError u64 56)
+
   (contract compiler-path (params (tier u64)) (returns (slice u8))
     (bounds (stack 64) (steps 32)))
 
-  (fn compiler-path (tier) (when (== tier 0) (return dev)) release)
+  (fn compiler-path (tier)
+    (when (== tier 0) (return dev))
+    (when (== tier 1) (return release))
+    "build/blade0")
 
   (contract trial
     (params
@@ -28,9 +33,10 @@
     (let source
       (args (args signature ") (fn probe") (args names (join statement "))"))))
     (save (path s "@/trial.blade") source)
-    (for tier 0 2
+    (for tier 0 3
       (let compiler (compiler-path tier))
       (execute s (args compiler "check @/trial.blade") expected)
+      (when (== expected PureError) (require s (has s.errors "error[E056]") source))
       (when (== expected BorrowError)
         (require s (has s.errors "error[E024]") source)
         (require s
@@ -38,6 +44,84 @@
             (has s.errors "cannot prove these arguments disjoint")
             (has s.errors "overlaps a live loan")
             (has s.errors "overlaps an exclusive loan")) source))))
+
+  (contract pure-windows (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615)))
+
+  (fn pure-windows (s)
+    (let parts
+      "(module M (pure) (export) (import) (contract parts (params (x (mut-slice u8)) (y (mut-slice u8))) (returns unit) (uses (write x y))) (fn parts (x y) unit)")
+    (let copy
+      "(contract copy (params (x (mut-slice u8)) (y (slice u8))) (returns unit) (uses (write x) (read y))) (fn copy (x y) unit)")
+    (let triple
+      "(contract three (params (x (mut-slice u8)) (y (mut-slice u8)) (z (mut-slice u8))) (returns unit) (uses (write x y z))) (fn three (x y z) unit)")
+    (let probe
+      "(contract probe (params (s (mut-slice u8)) (i u64) (j u64) (n u64)) (returns unit) (uses (write s))")
+    (let header (args (args parts copy) (args triple probe)))
+    (let names "(s i j n)")
+    (trial s header names "" "(parts (window s 0 16) (window s 16 8))" 0)
+    (trial s header names "" "(parts (window s 0 i) (window s i (- (len s) i)))" 0)
+    (trial s header names "" "(copy (window s i (- (len s) i)) (window s 0 i))" 0)
+    (trial s header names ""
+      "(let a (window s 0 i)) (let b (window s i (- n i))) (parts a b)" 0)
+    (trial s header names ""
+      "(let a (window s 0 i)) (let b (window s i (- j i))) (let c (window s j (- n j))) (three a b c)"
+      0)
+    (trial s header names ""
+      "(when (<= (+ i n) j) (parts (window s j n) (window s i n)))" 0)
+    (trial s header names "" "(parts (window s 0 16) (window s 8 16))" BorrowError)
+    (trial s header names "" "(copy (window s 0 (+ i 1)) (window s i n))" BorrowError)
+    (trial s header names "" "(parts (window s i n) (window s j n))" BorrowError)
+    (trial s header names "" "(let a (window s 0 i)) (let b (window s j n)) (parts a b)"
+      BorrowError)
+    (trial s header names "" "(let a (window s 0 i)) (parts a a)" BorrowError)
+    (trial s header names ""
+      "(let (mut cut) (type u64 i)) (let a (window s 0 cut)) (set! cut j) (parts a (window s cut n))"
+      BorrowError)
+    (trial s header names "" "(parts s (window s i n))" PureError)
+    (trial s header names "" "(let a (window s 0 i)) (copy a s)" PureError)
+    (trial s header names "" "(parts (window s 0 i) (window s i (at s 0)))" PureError)
+    (trial s header names "" "(let _ (view-as u32 s))" PureError)
+    (let ambient
+      "(module P (pure) (export) (import) (contract probe (params) (returns unit)")
+    (trial s ambient "()" "(uses linux)" "(let _ (mmap 1)) unit" PureError)
+    (trial s ambient "()" "(uses linux)" "(let _ (write 1 \"x\")) unit" PureError)
+    (trial s ambient "()" "(bounds (stack 128) (heap 1) (steps 64))" "unit" PureError)
+    (let fields
+      (args parts
+        "(struct Pair (a (array u8 8)) (b (array u8 8))) (contract probe (params (p (mut-ref Pair))) (returns unit) (uses (write p))"))
+    (trial s fields "(p)" "" "(parts p.a p.b)" 0)
+    (trial s fields "(p)" "" "(parts p.a p.a)" BorrowError))
+
+  (contract host-windows (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615)))
+
+  (fn host-windows (s)
+    (save
+      (path s "@/kernel.blade")
+      "(module Kernel (pure) (export fill) (import) (contract fill (params (x (mut-slice u32)) (y (mut-slice u16))) (returns unit) (uses (write x y))) (fn fill (x y) (set! (at x 0) 11) (set! (at y 0) 12)))")
+    (let host
+      "(module Host (export main) (import Kernel) (contract main (params) (returns u64) (uses linux) (bounds (stack 2048) (heap 4096) (steps 4096))) (fn main () (let mem (mmap 4096)) (let a (view-as u32 (window mem 0 8)))")
+    (let end "(fill a b) (assert (== (at mem 0) 11)) (assert (== (at mem 8) 12)) 0))")
+    (for tier 0 3
+      (let compiler (compiler-path tier))
+      (let build
+        (args compiler "build --nonfunc @/kernel.blade @/host.blade -o @/typed"))
+      (save
+        (path s "@/host.blade")
+        (args host (args "(let b (view-as u16 (window mem 8 4)))" end)))
+      (execute s build 0)
+      (execute s (args compiler "verify @/typed") 0)
+      (execute s "@/typed" 0)
+      (remove (path s "@/typed"))
+      (save
+        (path s "@/host.blade")
+        (args host (args "(let b (view-as u16 (window mem 6 4)))" end)))
+      (execute s build BorrowError)
+      (require s (has s.errors "error[E024]") "overlapping host projections")
+      (no-output s (path s "@/typed"))))
 
   (contract check-elements (params (s (mut-ref Launch))) (returns unit)
     (uses (trust Process.scoped-address) linux (write s))
@@ -497,6 +581,8 @@
     (need (== (argc) 2) "pass a fresh workspace path")
     (let (mut session) (type Launch))
     (start (mut-ref session) (argv 1))
+    (pure-windows (mut-ref session))
+    (host-windows (mut-ref session))
     (exercise (mut-ref session))
     (check-elements (mut-ref session))
     (check-threeway (mut-ref session))

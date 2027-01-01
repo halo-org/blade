@@ -1,7 +1,7 @@
 (module DirectEffects
   (export check-pure fx-error fx-reserved fx-row fx-spelling fx-entry link-space
     prepare-modules fx-append fx-copy)
-  (import DirectContext Diag Lex X64)
+  (import DirectContext Diag Lex Parse X64)
 
   (contract at-node (params (cursor u64) (node u64)) (returns bool)
     (bounds (stack 16) (steps 9)))
@@ -83,7 +83,9 @@
     (when (equal op "trust")
       (return (diag-help "remove trust, assume and admit from the pure closure")))
     (when (equal op "alias")
-      (return (diag-help "pass disjoint local or parameter roots to mutating calls")))
+      (return
+        (diag-help
+          "pass separate storage or provably disjoint windows to mutating calls")))
     (when (equal op "cycle")
       (return (diag-help "break the call cycle inside the pure closure")))
     (when (equal op "trace")
@@ -308,13 +310,20 @@
   (fn borrowed-type (k)
     (return (or (== k Tok.MutSlice) (== k Tok.Ref) (== k Tok.Slice))))
 
-  (contract borrow-root (params (c (ref Driver)) (d u64) (id u64) (writing bool))
-    (returns u64)
-    (uses linux (read c))
-    (bounds (stack 1224) (steps 281474976710656)))
+  (struct BorrowPlace
+    (root u64)
+    (base u64)
+    (projected bool))
 
-  (fn borrow-root (c d id writing)
+  (contract borrow-place (params (c (ref Driver)) (d u64) (id u64) (writing bool))
+    (returns BorrowPlace)
+    (uses linux (read c))
+    (bounds (stack 1480) (steps 281474976710656)))
+
+  (fn borrow-place (c d id writing)
     (let (mut x) id)
+    (let (mut base) id)
+    (let (mut projected) false)
     (let external (zero-word (at c.values d lo)))
     (assert (<= id 1048576))
     (for hop 0 id
@@ -326,7 +335,8 @@
         (when (== node x)
           (let k (kind c x))
           (when (!= k Tok.Name)
-            (when (and (not writing) (== k Tok.Bytes)) (return x))
+            (when (and (not writing) (== k Tok.Bytes))
+              (return (BorrowPlace x base false)))
             (let op (word c x))
             (let builtin (and (== k Tok.Head) (zero-word (find-decl c x))))
             (when (and (not writing) (== k Tok.If))
@@ -338,7 +348,7 @@
                   (== (next c x) (second-index no))
                   (kind-is c (next-index yes) Tok.Bytes)
                   (kind-is c (next-index no) Tok.Bytes))
-                (return x)))
+                (return (BorrowPlace x base false))))
             (when
               (and builtin (not writing) (equal op "select") (< (next-index x) stop))
               (let arm (next c (next-index x)))
@@ -347,7 +357,7 @@
                   (== (second-index arm) (next c x))
                   (kind-is c arm Tok.Bytes)
                   (kind-is c (next-index arm) Tok.Bytes))
-                (return x)))
+                (return (BorrowPlace x base false))))
             (let view (and builtin external (equal op "view-as")))
             (when
               (not
@@ -357,51 +367,103 @@
                   (== k Tok.Ref)
                   (and builtin (equal op "window"))))
               (effect-error c d x op))
+            (when
+              (or
+                (in-pair k Tok.At Tok.Field)
+                (and
+                  (== k Tok.Head)
+                  (not view)
+                  (< (next-index x) (next c x))
+                  (< (next c (next-index x)) (next c x))))
+              (set! projected true))
             (set! x (+ (next-index x) (u64 view)))
             (when (>= x stop) (effect-error c d id "place")))))
 
+      (when (zero-word hop) (set! base x))
       (let (mut root) (local-root c d x))
       (when (zero-word root)
         (when (not writing)
           (set! root (find-decl c x))
           (when
             (and (kind-is c root Tok.Const) (kind-is c (second-index root) Tok.Array))
-            (return root)))
+            (return (BorrowPlace root base projected))))
         (effect-error c d x (word c x)))
+      (when (not (same c x root)) (set! projected true))
       (when (kind-is c root Tok.Head)
         (when (and writing (not external) (< (capability c d root) 2))
           (effect-error c d x (word c root)))
-        (return root))
+        (return (BorrowPlace root base projected)))
       (let binding (kind c (previous-index root)))
       (when (== binding Tok.Var)
         (when (borrowed-type (kind c (next-index root))) (effect-error c d x "alias"))
-        (return root))
+        (return (BorrowPlace root base projected)))
+      (when (!= binding Tok.Let) (effect-error c d x "alias"))
+      (set! x (next-index root))
+      (let builtin
+        (and
+          (!= c.boundary 128)
+          (nonzero-word (& (at c.nodes d flat) ContractRole.Mask))
+          (== (at c.nodes (previous-index root) flat) ImmutableBinding)
+          (kind-is c x Tok.Head)
+          (zero-word (find-decl c x))))
+      (when (and external builtin (equal (word c x) "mmap"))
+        (return (BorrowPlace root base projected)))
       (when
-        (or
-          (!= binding Tok.Let)
-          (and writing (not external) (not (exclusive-ref c (next-index root)))))
-        (effect-error c d x "alias"))
-      (set! x (next-index root)))
+        (and writing
+          (not external)
+          (not (exclusive-ref c x))
+          (not (and builtin (equal (word c x) "window"))))
+        (effect-error c d x "alias")))
 
     (effect-error c d id "alias")
-    (return 0))
+    (return (BorrowPlace 0 0 false)))
 
-  (contract check-reference (params (c (ref Driver)) (d u64) (root u64) (other u64))
-    (returns unit)
+  (contract borrow-root (params (c (ref Driver)) (d u64) (id u64) (writing bool))
+    (returns u64)
+    (uses linux (read c))
+    (bounds (stack 1584) (steps 562949953421312)))
+
+  (fn borrow-root (c d id writing)
+    (let place (borrow-place c d id writing))
+    (return place.root))
+
+  (contract loan-checks-pair (params (c (ref Driver)) (d u64) (target u64) (param u64))
+    (returns bool)
+    (uses (read c))
+    (bounds (stack 232) (steps 4294967296)))
+
+  (fn loan-checks-pair (c d target param)
+    (and
+      (!= c.boundary 128)
+      (nonzero-word (& (at c.nodes d flat) ContractRole.Mask))
+      (nonzero-word (& (at c.nodes target flat) ContractRole.Mask))
+      (== (parameter-access c param) 2)))
+
+  (contract check-reference
+    (params (c (ref Driver)) (d u64) (root u64) (other u64) (base u64)) (returns unit)
     (uses linux (read c))
     (bounds (stack 912) (steps 70368744177664)))
 
-  (fn check-reference (c d root other)
+  (fn check-reference (c d root other base)
     (let stop (u64 (next c other)))
     (assert (<= stop 1048576))
     (for i other stop
       (invariant (>= i other))
-      (when (fx-refers c i root) (effect-error c d i "alias"))))
+      (when
+        (and
+          (!= i base)
+          (fx-refers c i root)
+          (not
+            (and
+              (nonzero-word base)
+              (kind-is c (previous-index i) Tok.Len)
+              (same c i root))))
+        (effect-error c d i "alias"))))
 
   (contract call-access
     (params (c (ref Driver)) (d u64) (target u64) (first u64) (stop u64)) (returns unit)
     (uses linux (read c))
-    (bounds (stack 1376) (steps 1125899906842624)))
+    (bounds (stack 1824) (steps 1125899906842624)))
 
   (fn call-access (c d target first stop)
     (let end (u64 (after-second c target)))
@@ -414,7 +476,7 @@
         (when (< x stop)
           (if (>= (capability c target p) 2)
             (body
-              (let root (borrow-root c d x true))
+              (let place (borrow-place c d x true))
               (let (mut other) first)
               (let (mut formal) (+ target 3))
               (assert (<= stop 1048576))
@@ -423,11 +485,18 @@
                 (when (== scan other)
                   (when (< formal end)
                     (when (!= other x)
-                      (check-reference c d root other)
+                      (let (mut base) (type u64))
                       (let t (kind c (next-index formal)))
                       (when (or (== t Tok.Array) (borrowed-type t))
-                        (when (== root (borrow-root c d other false))
-                          (effect-error c d other "alias"))))
+                        (let peer (borrow-place c d other false))
+                        (when (== place.root peer.root)
+                          (when
+                            (not
+                              (and place.projected peer.projected
+                                (loan-checks-pair c d target p)))
+                            (effect-error c d other "alias"))
+                          (set! base peer.base)))
+                      (check-reference c d place.root other base))
                     (set! formal (next c formal))
                     (set! other (next c other))))))
             (body
@@ -442,7 +511,7 @@
 
   (contract pure-call (params (c (ref Driver)) (d u64) (node u64)) (returns u64)
     (uses linux (read c))
-    (bounds (stack 1480) (steps 4503599627370496)))
+    (bounds (stack 1928) (steps 4503599627370496)))
 
   (fn pure-call (c d node)
     (let s (word c node))
@@ -509,7 +578,7 @@
 
   (contract check-closure (params (c (mut-ref Driver)) (root u64)) (returns unit)
     (uses linux (write c))
-    (bounds (stack 1592) (steps 18014398509481984)))
+    (bounds (stack 2040) (steps 18014398509481984)))
 
   (fn check-closure (c root)
     (let (mut d) root)
@@ -550,7 +619,7 @@
 
   (contract incoming-access (params (c (ref Driver)) (d u64)) (returns unit)
     (uses linux (read c))
-    (bounds (stack 1496) (steps 18014398509481984)))
+    (bounds (stack 1944) (steps 18014398509481984)))
 
   (fn incoming-access (c d)
     (let first (u64 (last-child c d)))
@@ -622,7 +691,7 @@
   (contract check-pure (params (c (mut-ref Driver)) (checked (mut-slice u64)))
     (returns unit)
     (uses linux (write c checked))
-    (bounds (stack 1832) (steps 72057594037927936))
+    (bounds (stack 2280) (steps 72057594037927936))
     (ensures
       (== c.pure-roots (old c.pure-roots))
       (== c.pure-upper (old c.pure-upper))
@@ -2141,7 +2210,7 @@
 
   (contract fx-borrows (params (c (mut-ref Driver)) (d u64)) (returns unit)
     (uses linux (write c))
-    (bounds (stack 1512) (steps 2251799813685248)))
+    (bounds (stack 1960) (steps 2251799813685248)))
 
   (fn fx-borrows (c d)
     (let method (== (mark-state c d) 2))
@@ -2298,7 +2367,7 @@
   (contract fx-graph (params (c (mut-ref Driver)) (plan (mut-ref Elaboration)))
     (returns unit)
     (uses linux (write c plan))
-    (bounds (stack 1864) (steps 36028797018963968)))
+    (bounds (stack 2312) (steps 36028797018963968)))
 
   (fn fx-graph (c plan)
     (let jobs (u64 plan.count))
@@ -3029,7 +3098,7 @@
     (params (c (mut-ref Driver)) (tokens (mut-slice Token)) (checking bool))
     (returns bool)
     (uses linux (write c tokens))
-    (bounds (stack 2624) (steps 144115188075855872))
+    (bounds (stack 2768) (steps 144115188075855872))
     (ensures
       (implies result
         (and
