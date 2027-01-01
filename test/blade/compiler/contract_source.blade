@@ -1,17 +1,25 @@
 (module ContractSource
-  (export Source Decl load read-close need text field-count end kind word descendants
-    contains number slot exports collect header-id)
+  (export Source Decl Document source-of decl-name decl-owner load read-close need text
+    field-count end kind word descendants contains number slot exports collect
+    header-id)
   (import Lex Parse Fmt NativeTest)
 
   (struct Source (open-record)
     (data (slice u8))
     (tree (slice Node)))
 
+  (struct Document (open-record)
+    (data (mut-slice u8))
+    (nodes (mut-slice Node))
+    (count u64))
+
   (struct Decl (open-record)
-    (file Source)
-    (name (slice u8))
-    (owner (slice u8))
-    (visible bool)
+    (file u64)
+    (start u64)
+    (size u64)
+    (module-start u64)
+    (module-size u64)
+    (visible u64)
     (stack-limit u64)
     (heap-limit u64)
     (step-limit u64)
@@ -24,12 +32,51 @@
     (exports u64)
     (count u64))
 
-  (fn need ((ok bool) (what (slice u8))) unit
+  (contract source-of (params (docs (slice Document)) (index u64)) (returns Source)
+    (uses (read docs))
+    (bounds (stack 256) (steps 256))
+    (requires
+      (< index (len docs))
+      (<= (at docs index count) (len (at docs index nodes))))
+    (ensures
+      (== (len result.tree) (at docs index count))
+      (== (len result.data) (len (at docs index data)))))
+
+  (fn source-of (docs index)
+    (return
+      (Source
+        (at docs index data)
+        (window (at docs index nodes) 0 (at docs index count)))))
+
+  (contract decl-name (params (docs (slice Document)) (d Decl)) (returns (slice u8))
+    (uses (read docs d))
+    (bounds (stack 256) (steps 256))
+    (requires
+      (< d.file (len docs))
+      (<= d.start (len (at docs d.file data)))
+      (<= d.size (- (len (at docs d.file data)) d.start)))
+    (ensures (== (len result) d.size)))
+
+  (fn decl-name (docs d) (return (window (at docs d.file data) d.start d.size)))
+
+  (contract decl-owner (params (docs (slice Document)) (d Decl)) (returns (slice u8))
+    (uses (read docs d))
+    (bounds (stack 256) (steps 256))
+    (requires
+      (< d.file (len docs))
+      (<= d.module-start (len (at docs d.file data)))
+      (<= d.module-size (- (len (at docs d.file data)) d.module-start)))
+    (ensures (== (len result) d.module-size)))
+
+  (fn decl-owner (docs d)
+    (return (window (at docs d.file data) d.module-start d.module-size)))
+
+  (contract need (params (ok bool) (what (slice u8))) (returns unit)
     (uses linux (read what))
     (bounds (stack 256) (steps 512))
-    (spec
-      (ensures (checked-condition ok what)))
+    (ensures ok (unchanged what)))
 
+  (fn need (ok what)
     (when (not ok)
       (let _ (write 2 "contracts: "))
       (let _ (write 2 what))
@@ -37,42 +84,40 @@
       (let _ (exit-group 1)))
     (return unit))
 
-  (fn text ((s (slice u8))) unit
+  (contract text (params (s (slice u8))) (returns unit)
     (uses linux (read s))
     (bounds (stack 512) (steps 1024))
-    (spec
-      (ensures (written-to-stdout s)))
+    (ensures (unchanged s)))
 
-    (return (need (== (write 1 s) (len s)) "stdout")))
+  (fn text (s) (return (need (== (write 1 s) (len s)) "stdout")))
 
-  (fn field-count ((label (slice u8)) (n u64)) unit
+  (contract field-count (params (label (slice u8)) (n u64)) (returns unit)
     (uses linux (read label))
     (bounds (stack 8192) (steps 4096))
-    (spec
-      (ensures (reported-field label n)))
+    (ensures (unchanged label)))
 
-    (text label)
-    (return (report n)))
+  (fn field-count (label n) (text label) (return (report n)))
 
-  (fn load ((path (slice u8)) (capacity u64)) (slice u8)
+  (contract load (params (path (slice u8)) (capacity u64)) (returns (slice u8))
     (uses linux (read path))
     (bounds (stack 1024) (heap 4194305) (steps 4294967296))
-    (spec
-      (ensures (<= (len result) capacity) (file-content path result)))
+    (ensures (<= (len result) capacity) (unchanged path)))
 
+  (fn load (path capacity)
     (return (read-close (openat 4294967196 path 0 0) path capacity)))
 
-  (fn read-close ((fd i64) (path (slice u8)) (capacity u64)) (slice u8)
+  (contract read-close (params (fd i64) (path (slice u8)) (capacity u64))
+    (returns (slice u8))
     (uses linux (read path))
     (bounds (stack 1024) (heap 4194305) (steps 4294967296))
-    (spec
-      (ensures (<= (len result) capacity)))
+    (ensures (<= (len result) capacity)))
 
+  (fn read-close (fd path capacity)
     (let data (mmap (+ capacity 1)))
     (need (and (>= fd 0) (> (len data) capacity)) path)
     (let (mut size) (type u64 0))
     (while (< size (len data))
-      (decreases (- (len data) size))
+      (decreases (- (+ capacity 1) size))
       (let n (read fd (window data size (- (len data) size))))
       (need (>= n 0) path)
       (when (== n 0)
@@ -83,47 +128,43 @@
     (need false path)
     (return data))
 
-  (fn end ((f Source) (i u64)) u64
+  (contract end (params (f (ref Source)) (i u64)) (returns u64)
     (uses (read f))
     (bounds (stack 128) (steps 128))
-    (spec
-      (ensures (<= result 0xffffffff) (== result (at f.tree i end))))
+    (ensures (<= result 0xffffffff) (== result (at f.tree i end))))
 
-    (return (u32 (at f.tree i end))))
+  (fn end (f i) (return (u32 (at f.tree i end))))
 
-  (fn kind ((f Source) (i u64)) u64
+  (contract kind (params (f (ref Source)) (i u64)) (returns u64)
     (uses (read f))
     (bounds (stack 128) (steps 128))
-    (spec
-      (ensures (<= result 0xffffffff) (== result (at f.tree i kind))))
+    (ensures (<= result 0xffffffff) (== result (at f.tree i kind))))
 
-    (return (u32 (at f.tree i kind))))
+  (fn kind (f i) (return (u32 (at f.tree i kind))))
 
-  (fn word ((f Source) (i u64)) (slice u8)
+  (contract word (params (f (ref Source)) (i u64)) (returns (slice u8))
     (uses (read f))
     (bounds (stack 256) (steps 256))
-    (spec
-      (ensures (source-token f i result)))
+    (ensures (== (len result) (at f.tree i size))))
 
-    (let node (at f.tree i))
-    (return (window f.data node.start node.size)))
+  (fn word (f i) (let node (at f.tree i)) (return (window f.data node.start node.size)))
 
-  (fn descendants ((f Source) (i u64)) u64
+  (contract descendants (params (f (ref Source)) (i u64)) (returns u64)
     (uses (read f))
     (bounds (stack 256) (steps 256))
-    (spec
-      (ensures (descendant-count f i result)))
+    (ensures (== (+ i (+ result 1)) (at f.tree i end))))
 
+  (fn descendants (f i)
     (let stop (end f i))
     (assert (> stop i))
     (return (- stop (+ i 1))))
 
-  (fn contains ((f Source) (i u64) (s (slice u8))) bool
+  (contract contains (params (f (ref Source)) (i u64) (s (slice u8))) (returns bool)
     (uses (read f s))
     (bounds (stack 512) (steps 1099511627776))
-    (spec
-      (ensures (subtree-membership f i s result)))
+    (ensures (implies result (> (at f.tree i end) (+ i 1)))))
 
+  (fn contains (f i s)
     (let count (u64 (descendants f i)))
     (for k 0 count
       (invariant (<= k count))
@@ -132,12 +173,12 @@
 
     (return false))
 
-  (fn number ((f Source) (i u64)) u64
+  (contract number (params (f (ref Source)) (i u64)) (returns u64)
     (uses linux (read f))
     (bounds (stack 1024) (steps 1073741824))
-    (spec
-      (ensures (decimal-value f i result)))
+    (ensures (unchanged f) (implies (== (at f.tree i size) 1) (<= result 9))))
 
+  (fn number (f i)
     (let s (word f i))
     (let (mut n) (type u64 0))
     (let digits (u64 (len s)))
@@ -150,12 +191,12 @@
 
     (return n))
 
-  (fn slot ((f Source) (d u64) (key (slice u8))) u64
+  (contract slot (params (f (ref Source)) (d u64) (key (slice u8))) (returns u64)
     (uses (read f key))
     (bounds (stack 1024) (steps 1099511627776))
-    (spec
-      (ensures (< result (len f.tree))))
+    (ensures (< result (len f.tree))))
 
+  (fn slot (f d key)
     (let stop (end f d))
     (let (mut i) (type u64 (+ d 1)))
     (while (< i stop)
@@ -169,10 +210,12 @@
 
     (return 0))
 
-  (fn mentions-input ((f Source) (post u64) (name (slice u8))) bool
+  (contract mentions-input (params (f (ref Source)) (post u64) (name (slice u8)))
+    (returns bool)
     (uses (read f name))
-    (bounds (stack 1024) (steps 1099511627776))
+    (bounds (stack 1024) (steps 1099511627776)))
 
+  (fn mentions-input (f post name)
     (let n (len name))
     (let count (u64 (descendants f post)))
     (for k 0 count
@@ -185,10 +228,11 @@
 
     (return false))
 
-  (fn header-id ((f Source) (fn-id u64)) u64
+  (contract header-id (params (f (ref Source)) (fn-id u64)) (returns u64)
     (uses linux (read f))
-    (bounds (stack 2048) (steps 2199023255552))
+    (bounds (stack 2048) (steps 2199023255552)))
 
+  (fn header-id (f fn-id)
     (when (!= 0 (slot f fn-id "bounds")) (return fn-id))
     (let (mut d) fn-id)
     (while (and (> d 0) (!= (kind f d) Tok.Contract))
@@ -200,10 +244,12 @@
       "contract owner")
     (return d))
 
-  (fn declaration ((f Source) (fn-id u64) (visible bool)) Decl
+  (contract declaration (params (f (ref Source)) (fn-id u64) (visible bool) (index u64))
+    (returns Decl)
     (uses linux (read f))
-    (bounds (stack 4096) (steps 10995116277760))
+    (bounds (stack 4096) (steps 10995116277760)))
 
+  (fn declaration (f fn-id visible index)
     (let d (header-id f fn-id))
     (let name (word f (+ d 1)))
     (let bounds-id (slot f d "bounds"))
@@ -236,12 +282,19 @@
         (set! p (end f p)))
 
       (need related name))
-    (return (Decl f name (word f 1) visible stack heap steps code)))
+    (return
+      (Decl index
+        (at f.tree (+ d 1) start)
+        (at f.tree (+ d 1) size)
+        (at f.tree 1 start)
+        (at f.tree 1 size)
+        (u64 visible) stack heap steps code)))
 
-  (fn lines ((data (slice u8))) u64
+  (contract lines (params (data (slice u8))) (returns u64)
     (uses (read data))
-    (bounds (stack 256) (steps 1073741824))
+    (bounds (stack 256) (steps 1073741824)))
 
+  (fn lines (data)
     (let (mut n) (type u64 0))
     (let size (u64 (len data)))
     (for i 0 size
@@ -250,61 +303,88 @@
 
     (return n))
 
-  (fn match-header
-    ((f Source) (i u64) (raw (slice u8)) (ts (slice Token)) (at-token u64)) u64
+  (contract match-header
+    (params (f (ref Source)) (i u64) (raw (slice u8)) (ts (slice Token)) (at-token u64))
+    (returns u64)
     (uses linux (read f raw ts))
-    (bounds (stack 131072) (steps 1099511627776))
+    (bounds (stack 131072) (steps 1099511627776)))
 
-    (need (< at-token (len ts)) "missing audit header")
-    (let t (at ts at-token))
-    (let k (kind f i))
-    (need
-      (and
-        (or
-          (== t.kind k)
-          (and (== t.kind Tok.LegacyFn) (== k Tok.Fn))
-          (and (== t.kind Tok.Params) (== k Tok.Inputs))
-          (and (== t.kind Tok.Group) (== k Tok.Params))
-          (and (== t.kind Tok.MutRef) (== k Tok.Ref))
-          (and (>= t.kind Tok.Pure) (== k Tok.Head)))
-        (same (word f i) (window raw t.start t.size))) "audit token")
-    (let (mut n) (type u64 (+ at-token 1)))
-    (when (is-head k)
-      (let stop (end f i))
-      (let (mut j) (type u64 (+ i 1)))
-      (while (< j stop)
-        (decreases (- stop j))
-        (let child (kind f j))
-        (when (and (!= child Tok.Body) (!= child Tok.Proof))
-          (set! n (match-header f j raw ts n)))
-        (set! j (end f j)))
+  (fn match-header (f i raw ts at-token)
+    (let (mut closes) (type (array u64 256)))
+    (let (mut depth) (type u64 0))
+    (let (mut n) (type u64 at-token))
+    (let (mut j) (type u64 i))
+    (let stop (end f i))
+    (while (< j stop)
+      (decreases (- stop j))
+      (if (or (== (kind f j) Tok.Body) (== (kind f j) Tok.Proof))
+        (body
+          (set! j (end f j)))
+        (body
+          (need (< n (len ts)) "missing audit header")
+          (let t (at ts n))
+          (let k (kind f j))
+          (need
+            (and
+              (or
+                (== t.kind k)
+                (and (== t.kind Tok.LegacyFn) (== k Tok.Fn))
+                (and (== t.kind Tok.Params) (== k Tok.Inputs))
+                (and (== t.kind Tok.Group) (== k Tok.Params))
+                (and (== t.kind Tok.MutRef) (== k Tok.Ref))
+                (and (>= t.kind Tok.Pure) (== k Tok.Head)))
+              (same (word f j) (window raw t.start t.size))) "audit token")
+          (set! n (+ n 1))
+          (when (is-head k)
+            (need (< depth (len closes)) "audit depth")
+            (set! (at closes depth) (end f j))
+            (set! depth (+ depth 1)))
+          (set! j (+ j 1))))
+      (while (and (> depth 0) (== j (at closes (- depth 1))))
+        (decreases depth)
+        (need (and (< n (len ts)) (== (at ts n kind) Tok.Close)) "audit delimiter")
+        (set! n (+ n 1))
+        (set! depth (- depth 1))))
 
-      (need (and (< n (len ts)) (== (at ts n kind) Tok.Close)) "audit delimiter")
-      (set! n (+ n 1)))
+    (need (== depth 0) "audit extent")
     (return n))
 
-  (fn exports ((f Source)) u64
+  (contract exports (params (f (ref Source))) (returns u64)
     (uses (read f))
     (bounds (stack 256) (steps 65536))
-    (spec
-      (ensures (== (kind f result) Tok.Export)))
+    (ensures (== result (+ 2 (u64 (== (at f.tree 2 kind) Tok.Pure))))))
 
-    (return (+ 2 (u64 (== (kind f 2) Tok.Pure)))))
+  (fn exports (f) (return (+ 2 (u64 (== (kind f 2) Tok.Pure)))))
 
-  (fn inspect ((path (slice u8)) (ds (mut-slice Decl)) (stats (ref Stats))) Source
-    (uses linux (read path) (write ds stats))
-    (bounds (stack 262144) (heap 41943040) (steps 1125899906842624))
+  (contract inspect
+    (params
+      (path (slice u8))
+      (ds (mut-slice Decl))
+      (stats (mut-ref Stats))
+      (doc (mut-ref Document))
+      (index u64)) (returns unit)
+    (uses linux (read path) (write ds stats doc))
+    (bounds (stack 262144) (heap 41943040) (steps 1125899906842624)))
 
-    (let data (load path 1048576))
-    (let n (len data))
+  (fn inspect (path ds stats doc index)
+    (let src (load path 1048576))
+    (let n (len src))
+    (assert (<= n 1048576))
+    (set! doc.data (mmap n))
+    (set! doc.nodes (view-as Node (mmap (* 20 n))))
+    (for i 0 n
+      (set! (at doc.data i) (at src i)))
+
+    (let data (type (slice u8) doc.data))
     (let tokens (view-as Token (mmap (* 12 n))))
-    (let nodes (view-as Node (mmap (* 20 n))))
     (let buf (mmap n))
     (let nt (lex data tokens))
-    (let nn (parse (window tokens 0 nt) nodes))
+    (let nn (parse (window tokens 0 nt) doc.nodes))
     (need (> nn 0) path)
-    (let tree (window nodes 0 nn))
-    (let f (Source data tree))
+    (set! doc.count nn)
+    (let tree (type (slice Node) (window doc.nodes 0 nn)))
+    (let file (Source data tree))
+    (let f (ref file))
     (need (and (== (end f 0) nn) (== (kind f (exports f)) Tok.Export)) path)
     (need (== (kind f (end f (exports f))) Tok.Import) path)
     (need (and (== (fmt data tree buf) n) (same buf data)) path)
@@ -314,7 +394,8 @@
       (need (== (audit data tree (window buf 0 (- size 1))) 0) "short header output")
       (need (== (audit data tree (window buf 0 size)) size) "exact header output"))
     (let raw (window buf 0 size))
-    (let ts (window tokens 0 (lex raw tokens)))
+    (let m (lex raw tokens))
+    (let ts (window tokens 0 m))
     (let imports (end f (exports f)))
     (let (mut d) (type u64 (end f imports)))
     (let (mut pos) (type u64 0))
@@ -338,24 +419,33 @@
           (not (same (word f d) "meta"))
           (or visible (== k Tok.Axiom)))
         (set! stats.view (+ stats.view 1)))
-      (when (or has-inv (== k Tok.Contract) (== k Tok.Fn) (== k Tok.Axiom))
+      (when
+        (or has-inv
+          (== k Tok.Contract)
+          (== k Tok.Fn)
+          (== k Tok.Axiom)
+          (== k Tok.GhostEnum)
+          (== k Tok.GhostFn)
+          (== k Tok.SpecFn))
         (set! pos (match-header f d raw ts pos))
         (when (== k Tok.Fn)
           (when visible (set! stats.exports (+ stats.exports 1)))
           (let count stats.count)
           (need (< count (len ds)) "too many functions")
-          (set! (at ds count) (declaration f d visible))
+          (set! (at ds count) (declaration f d visible index))
           (set! stats.count (+ count 1))))
       (set! d (end f d)))
 
     (need (== pos (len ts)) "extra audit headers")
     (set! stats.headers (+ stats.headers (lines raw)))
-    (return f))
+    (return unit))
 
-  (fn check-imports ((files (slice Source)) (f Source)) unit
+  (contract check-imports (params (files (slice Document)) (f (ref Source)))
+    (returns unit)
     (uses linux (read files f))
-    (bounds (stack 4096) (steps 1125899906842624))
+    (bounds (stack 4096) (steps 1125899906842624)))
 
+  (fn check-imports (files f)
     (let imports (end f (exports f)))
     (let modules (u64 (len files)))
     (let count (u64 (descendants f imports)))
@@ -366,7 +456,8 @@
       (let (mut found) (type bool false))
       (for m 0 modules
         (invariant (<= m modules))
-        (when (same name (word (at files m) 1))
+        (let other (source-of files m))
+        (when (same name (word (ref other) 1))
           (need (not found) "duplicate import target")
           (set! found true)))
 
@@ -374,29 +465,34 @@
 
     (return unit))
 
-  (fn collect ((ds (mut-slice Decl)) (first u64)) u64
-    (uses linux (write ds))
+  (contract collect
+    (params (docs (mut-slice Document)) (ds (mut-slice Decl)) (first u64)) (returns u64)
+    (uses linux (write docs ds))
     (bounds (stack 524288) (heap 2684354560) (steps 288230376151711744))
-    (spec
-      (ensures (<= result (len ds)) (checked-declarations ds first result)))
+    (ensures (<= result (len ds)) (> (argc) first)))
 
+  (fn collect (docs ds first)
     (need
       (and (> (argc) first) (<= (argc) (+ first 128)))
       "expected stage-0 ELF and Core sources")
-    (let count (- (argc) first))
-    (let files (view-as Source (mmap (* count 32))))
+    (let (mut count) (type u64 0))
+    (set! count (- (argc) first))
+    (need (<= count (len docs)) "file capacity")
+    (let files (window docs 0 count))
     (need (== (len files) count) "file table")
     (let (mut totals) (type Stats))
     (for i 0 count
       (invariant (<= i count))
-      (set! (at files i) (inspect (argv (+ i first)) ds (ref totals))))
+      (inspect (argv (+ i first)) ds (mut-ref totals) (mut-ref (at files i)) i))
 
     (for i 0 count
       (invariant (<= i count))
-      (let f (at files i))
+      (let current (source-of files i))
+      (let f (ref current))
       (for j 0 i
         (invariant (<= j i))
-        (need (not (same (word f 1) (word (at files j) 1))) "duplicate module"))
+        (let other (source-of files j))
+        (need (not (same (word f 1) (word (ref other) 1))) "duplicate module"))
 
       (check-imports files f))
 

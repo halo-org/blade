@@ -36,41 +36,53 @@
 
   (const Enum (slice u8) "(enum State u8 (Idle 0) (Ready 1))")
 
-  (fn trial
-    ((s (ref Launch))
+  (contract build-command (params (tier u64)) (returns (slice u8))
+    (bounds (stack 64) (steps 32)))
+
+  (fn build-command (tier)
+    (when (== tier 0) (return "--internal-dev"))
+    "build --nonfunc")
+
+  (contract trial
+    (params
+      (s (mut-ref Launch))
       (cc (slice u8))
       (label (slice u8))
       (decl (slice u8))
       (program (slice u8))
       (status u64)
-      (answer u64)) unit
-    (uses linux (write s) (read cc label decl program))
-    (bounds (stack 98304) (heap 1048576) (steps 180143985094819840))
+      (answer u64)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read cc label decl program))
+    (bounds (stack 98304) (heap 1048576) (steps 180143985094819840)))
 
+  (fn trial (s cc label decl program status answer)
     (let image (path s "@/probe"))
     (save
       (path s "@/probe.blade")
       (args (args Header decl) (args (args Entry Data) (args program "))"))))
-    (require s (== (invoke s (args cc "check @/probe.blade") false) status) label)
+    (let code1 (invoke s (args cc "check @/probe.blade") false))
+    (require s (== code1 status) label)
     (when (!= status 0) (require s (has s.errors "error[E024]") label))
     (for i 0 2
-      (let mode (select (== i 0) "--internal-dev" "build --nonfunc"))
+      (let mode (build-command i))
       (remove image)
-      (require s
-        (== (invoke s (args (args cc mode) "@/probe.blade -o @/probe") false) status)
-        label)
+      (let code2 (invoke s (args (args cc mode) "@/probe.blade -o @/probe") false))
+      (require s (== code2 status) label)
       (if (== status 0)
         (body
-          (require s (== (invoke s (args cc "verify @/probe") false) 0) label)
-          (require s (== (invoke s "@/probe" false) answer) label))
+          (let code3 (invoke s (args cc "verify @/probe") false))
+          (require s (== code3 0) label)
+          (let code4 (invoke s "@/probe" false))
+          (require s (== code4 answer) label))
         (body
           (require s (has s.errors "error[E024]") label)
           (no-output s image)))))
 
-  (fn moves ((s (ref Launch)) (cc (slice u8))) unit
-    (uses linux (write s) (read cc))
-    (bounds (stack 131072) (heap 33554432) (steps 4503599627370496000))
+  (contract moves (params (s (mut-ref Launch)) (cc (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read cc))
+    (bounds (stack 131072) (heap 33554432) (steps 4503599627370496000)))
 
+  (fn moves (s cc)
     (trial s cc "two levels" "" (args (args Read Move) "(at o.inner.data 0)") 0 42)
     (trial s cc "three levels" ""
       (args (args Read Move) "(let t (Third o)) (at t.outer.inner.data 0)") 0 42)
@@ -117,10 +129,11 @@
       "(contract bad (params) (returns Third)) (fn bad () (let (mut a) (type (array u8 8))) (let i (Inner a)) (let o (Outer i)) (let t (Third o)) t)"
       "0" 24 0))
 
-  (fn fields ((s (ref Launch)) (cc (slice u8))) unit
-    (uses linux (write s) (read cc))
-    (bounds (stack 131072) (heap 33554432) (steps 4503599627370496000))
+  (contract fields (params (s (mut-ref Launch)) (cc (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read cc))
+    (bounds (stack 131072) (heap 33554432) (steps 4503599627370496000)))
 
+  (fn fields (s cc)
     (trial s cc "split scalar fields" Slots
       "(let (mut p) (type Slots (Slots 1 42))) (use-slots (mut-ref p.a) (ref p.b))" 0
       42)
@@ -154,17 +167,17 @@
       "(struct Both (a (mut-slice u8)) (b (slice u8))) (contract bad (params (p (mut-ref Both))) (returns u64)) (fn bad (p) (let a (window p.a 0 1)) (set! p.b a) (set! (at p.a 0) 17) (at p.b 0))"
       "0" 24 0))
 
-  (fn views ((s (ref Launch)) (cc (slice u8))) unit
-    (uses linux (write s) (read cc))
-    (bounds (stack 131072) (heap 33554432) (steps 4503599627370496000))
+  (contract views (params (s (mut-ref Launch)) (cc (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read cc))
+    (bounds (stack 131072) (heap 33554432) (steps 4503599627370496000)))
 
+  (fn views (s cc)
     (trial s cc "array window" "" "(let s (window buf)) (at (window s) 0)" 0 42)
     (trial s cc "ref window" "" "(let p (ref (at buf 0))) (at (window p 0 1) 0)" 0 42)
     (trial s cc "inline ref window" "" "(at (window (ref (at buf 0))) 0)" 0 42)
     (trial s cc "mut ref window" ""
       "(let v (window (mut-ref (at buf 0)))) (set! (at v 0) 17) (at buf 0)" 0 17)
-    (trial s cc "legacy spelling" "" "(let p (ref (at buf 0))) (at (ref-window p) 0)" 0
-      42)
+    (trial s cc "reference window" "" "(let p (ref (at buf 0))) (at (window p) 0)" 0 42)
     (trial s cc "ref write forbidden"
       "(contract bad (params (p (ref u8))) (returns unit)) (fn bad (p) (set! (at (window p) 0) 9))"
       "0" 24 0)
@@ -192,17 +205,20 @@
     (trial s cc "invalid source" "(struct Bad (ok bool))"
       "(let (mut xs) (type (array Bad 2))) (len (view-as u8 xs))" 24 0))
 
-  (fn main () u64
-    (uses linux)
-    (bounds (stack 524288) (heap 134217728) (steps 18446744073709551615))
+  (contract run-cases (params (s (mut-ref Launch)) (cc (slice u8))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read cc))
+    (bounds (stack 262144) (heap 134217728) (steps 18000000000000000000)))
 
+  (fn run-cases (s cc) (moves s cc) (fields s cc) (views s cc) (return 0))
+
+  (contract main (params) (returns u64)
+    (uses (trust Process.scoped-address) linux)
+    (bounds (stack 524288) (heap 134217728) (steps 18446744073709551615)))
+
+  (fn main ()
     (need (and (>= (argc) 2) (<= (argc) 3)) "pass a fresh workspace path [compiler]")
     (let (mut session) (type Launch))
-    (let s (ref session))
+    (let s (mut-ref session))
     (start s (argv 1))
-    (let (mut cc) (type (slice u8) release))
-    (when (== (argc) 3) (set! cc (argv 2)))
-    (moves s cc)
-    (fields s cc)
-    (views s cc)
-    (return 0)))
+    (when (== (argc) 3) (return (run-cases s (argv 2))))
+    (run-cases s release)))
