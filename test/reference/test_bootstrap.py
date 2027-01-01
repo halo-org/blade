@@ -908,19 +908,19 @@ def query_cases(compiler, files):
         assert inspect(flag, target) == f'({query})\n', query
     # Code size and stack optimizations may change, but not which frames
     # own the call and the bounded loop or how they compose.
-    pos = files[2].read_bytes().index(b'(for i 0 65536') + 1
-    frames = [('Gauge.score', 4, ' (via Seq.count-if)', ''),
-              ('Seq.count-if', 5, '', f' (loop (at {pos}) (trips 65536))')]
+    pos = files[2].read_bytes().index(b'(for i 0 (len xs)') + 1
+    frames = [('Gauge.score', 4, 16, ' (via Seq.count-if)', ''),
+              ('Seq.count-if', 5, 24, '', f' (loop (at {pos}) (trips dynamic))')]
     peaks = []
-    for name, frame, via, loop in frames:
+    for name, frame, local, via, loop in frames:
         text = inspect('why-slow', name)
         match = re.search(r'\(code-bytes ([1-9][0-9]*)\).*\(peak ([1-9][0-9]*)\)', text)
         assert match, text
         size, peak = match.groups()
         assert text == (f'(why-slow {name} (profile wide) (blocked inferred-bounds) '
                         f'(frame {frame} (code-bytes {size}) (simd) (stack (bound inferred) '
-                        f'(peak {peak}){via}) (frame-bytes 16) (register-spills 0) '
-                        f'(bounds-checks {int(bool(loop))}) (loop-depth {int(bool(loop))}){loop}))\n')
+                        f'(peak {peak}){via}) (frame-bytes {local}) (register-spills 0) '
+                        f'(bounds-checks 0) (loop-depth {int(bool(loop))}){loop}))\n')
         peaks.append(int(peak))
     assert peaks[0] > peaks[1]
     for flag in ('describe', 'callers', 'effects', 'affected', 'why-slow', 'why-unproved'):
@@ -935,9 +935,10 @@ def query_cases(compiler, files):
                 'private fn Gauge.bump', 'private fn Gauge.total', 'export fn Gauge.score',
                 '  ensures [proved] (<= result 255)',
                 *(f'template Seq.{name} (not verified)' for name in templates),
-                'private fn Gauge.count-if', '  requires [unproved] (<= (len xs) 65536)',
-                '  ensures [proved] (<= result (len xs))', '  invariant [proved] (<= i 65536)',
-                'proved_clauses=3 unproved_clauses=2 unproved_export_clauses=1 unproved_bounds=0']
+                'private fn Gauge.count-if', '  ensures [proved] (<= result (len xs))',
+                '  ensures [proved] (== (len xs) (len (old xs)))',
+                '  invariant [proved] (<= i (len xs))',
+                'proved_clauses=4 unproved_clauses=1 unproved_export_clauses=1 unproved_bounds=0']
     status = checked(compiler, 'audit', '--status', *files).stdout
     assert status == ('\n'.join(expected) + '\n').encode(), status
     strict = checked(compiler, 'audit', '--strict', *files, status=6, error=None)
