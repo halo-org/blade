@@ -107,9 +107,13 @@
 ; undo read-s1's @ marker so boot.lisp reads real S1, including u64 literals.
 (define removed 0)
 (define only #f)
+(define in-ghost #f)
 (define ghost (lambda (x)
-  (if only (= x only)
-    (assq x '((spec) (proof) (open-record) (inv) (invariant) (decreases) (assert) (by))))))
+  (if only
+    (if (= x only) #t
+      (if (= only 'spec) (if in-ghost #f (= x 'ensures))
+        (if (= only 'inv) (if (= x 'requires) #t (if in-ghost #f (= x 'ensures))) #f)))
+    (assq x '((spec) (ensures) (requires) (ghost-fn) (proof) (open-record) (inv) (invariant) (decreases) (assert) (by))))))
 (define quoted (lambda (s i)
   (if (= i (length s)) (emit-byte 34)
     (let ((c (bytes-ref s i)))
@@ -119,7 +123,10 @@
 (define project (lambda (x)
   (if (pair? x)
     (if (ghost (car x)) (set! removed (+ removed 1))
-      (begin (emit-byte 40) (project-list x) (emit-byte 41)))
+      (let ((was-ghost in-ghost))
+        (if (= (car x) 'ghost-fn) (set! in-ghost #t) nil)
+        (emit-byte 40) (project-list x) (emit-byte 41)
+        (set! in-ghost was-ghost)))
     (if (bytes? x) (begin (emit-byte 34) (quoted x 0))
       (if (symbol? x)
         (let ((s (symbol->bytes x)))
