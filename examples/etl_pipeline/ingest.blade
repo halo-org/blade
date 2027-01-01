@@ -1,5 +1,5 @@
 (module Ingest
-  (export Snapshot etl-run etl-restore)
+  (export etl-run etl-checkpoint etl-restore)
   (import Etl IntMap Metrics RecordStore StreamScan Csv Json Text FmtBuf Checksum)
 
   (contract number (params (field-bytes (slice u8))) (returns u64)
@@ -80,24 +80,24 @@
     (when (== (at line 0) 91) (return (json-row line totals hist)))
     (return (csv-row line totals hist)))
 
-  (struct Snapshot (open-record)
-    (bytes (array u8 516)))
+  (contract etl-checkpoint
+    (params
+      (totals (ref IntMap))
+      (target (mut-ref Store))
+      (keys (mut-slice u64))
+      (out (mut-slice u8))) (returns u64)
+    (uses (read totals) (write target keys out))
+    (bounds (stack 520) (heap 0) (steps 93384820463))
+    (ensures (implies (!= result 0) (>= (len out) 4))))
 
-  (contract checkpoint (params (totals (ref IntMap)) (out (mut-ref Snapshot)))
-    (returns u64)
-    (uses (read totals) (write out))
-    (bounds (stack 1536) (heap 0) (steps 86013669187)))
-
-  (fn checkpoint (totals out)
-    (let (mut rows) (type (array RecordSlot 8)))
-    (let (mut pool) (type (array u8 8)))
-    (let (mut undo) (type (array u8 512)))
-    (let (mut store) (type Store (store-init rows pool undo)))
-    (let size (etl-encode totals (mut-ref store) (window out.bytes 4 512)))
-    (when (== size 0) (return 0))
-    (let check (u64 (crc32 (window out.bytes 4 size))))
+  (fn etl-checkpoint (totals target keys out)
+    (when (< (len out) 4) (return 0))
+    (let payload (window out 4 (- (len out) 4)))
+    (let size (etl-encode totals target keys payload))
+    (when (or (== size 0) (> size (len payload))) (return 0))
+    (let check (u64 (crc32 (window payload 0 size))))
     (for i 0 4
-      (set! (at out.bytes i) (u8 (>> check (* (- 3 i) 8)))))
+      (set! (at out i) (u8 (>> check (* (- 3 i) 8)))))
 
     (return (+ size 4)))
 
@@ -110,46 +110,60 @@
   (contract etl-restore (params (store (mut-ref Store)) (frame (slice u8)))
     (returns bool)
     (uses (write store) (read frame))
-    (bounds (stack 480) (heap 0) (steps 82697126324))
+    (bounds (stack 480) (heap 0) (steps 82697126329))
     (ensures (implies result (>= (len frame) 4))))
 
   (fn etl-restore (store frame)
-    (when (or (< (len frame) 4) (> (len frame) 516)) (return false))
+    (when (< (len frame) 4) (return false))
+    (when (> (- (len frame) 4) RecordFrameLimit) (return false))
     (let payload (window frame 4 (- (len frame) 4)))
     (when (!= (checksum frame) (crc32 payload)) (return false))
     (return (store-decode store payload)))
+
+  (contract feed
+    (params
+      (m (mut-ref IntMap))
+      (hist (mut-ref Histogram))
+      (scanner (mut-ref ChunkFramer))
+      (input (slice u8))
+      (width u64)) (returns bool)
+    (uses (read input) (write m hist scanner))
+    (bounds (stack 760) (heap 0) (steps (+ 16 (* 1201147585 (len input))))))
+
+  (fn feed (m hist scanner input width)
+    (let limit (len input))
+    (let (mut pos) (type u64 0))
+    (for i 0 limit
+      (let left (- limit pos))
+      (let span (- width (% pos width)))
+      (let chunk (window input pos (select (< left span) left span)))
+      (let n (scan-feed-line scanner chunk))
+      (when (== n 0) (return false))
+      (set! pos (+ pos n))
+      (let event (scan-event scanner))
+      (when (!= event.kind ScanKind.NeedMore)
+        (when (not (consume m hist event.kind event.data)) (return false)))
+      (when (== pos limit) (return true)))
+
+    (return false))
 
   (contract etl-run
     (params
       (m (mut-ref IntMap))
       (input (slice u8))
       (width u64)
-      (printer (mut-ref Formatter))
-      (out (mut-ref Snapshot))) (returns u64)
-    (uses (read input) (write m printer out))
-    (bounds (stack 2448) (heap 0) (steps 6207090136262))
+      (printer (mut-ref Formatter))) (returns u64)
+    (uses (read input) (write m printer))
+    (bounds (stack 1896) (heap 0) (steps (+ 1207079368038 (* 1201147585 (len input)))))
     (ensures (implies (!= result 0) (!= (old width) 0))))
 
-  (fn etl-run (m input width printer out)
-    (when (or (== width 0) (== (len input) 0) (> (len input) 4096)) (return 0))
+  (fn etl-run (m input width printer)
+    (when (== width 0) (return 0))
     (let (mut hist) (type Histogram (hist-init 1)))
     (let (mut buffer) (type (array u8 96)))
     (let (mut scanner) (type ChunkFramer (scan-init buffer)))
-    (let (mut pos) (type u64 0))
-    (for i 0 4096
-      (when (< pos (len input))
-        (let left (- (len input) pos))
-        (let span (- width (% pos width)))
-        (let chunk (window input pos (select (< left span) left span)))
-        (let n (scan-feed-line (mut-ref scanner) chunk))
-        (when (== n 0) (return 0))
-        (set! pos (+ pos n))
-        (let event (scan-event (ref scanner)))
-        (when (!= event.kind ScanKind.NeedMore)
-          (when (not (consume m (mut-ref hist) event.kind event.data)) (return 0)))))
-
+    (when (not (feed m (mut-ref hist) (mut-ref scanner) input width)) (return 0))
     (when (scan-flush-eof (mut-ref scanner))
       (let last (scan-event (ref scanner)))
       (when (not (consume m (mut-ref hist) last.kind last.data)) (return 0)))
-    (when (== (etl-report m (ref hist) printer 256) 0) (return 0))
-    (return (checkpoint m out))))
+    (return (etl-report m (ref hist) printer 256))))

@@ -1,6 +1,6 @@
 (module LinuxEtl
   (export main)
-  (import Ingest IntMap FmtBuf Fs LinuxFiles Bytes)
+  (import Ingest IntMap FmtBuf Fs LinuxFiles Bytes RecordStore)
 
   (contract load-batch
     (params (fs (mut-ref LinuxFs)) (path (slice u8)) (out (mut-slice u8))) (returns u64)
@@ -32,16 +32,38 @@
     (let _ (linux-fs-remove temp))
     (return false))
 
+  (contract snapshot (params (m (ref IntMap)) (frame (mut-slice u8))) (returns u64)
+    (uses (read m) (write frame))
+    (bounds (stack 1624) (heap 0) (steps 93384820577)))
+
+  (fn snapshot (m frame)
+    (let (mut keys) (type (array u64 8)))
+    (let (mut rows) (type (array RecordSlot 8)))
+    (let (mut pool) (type (array u8 8)))
+    (let (mut undo) (type (array u8 512)))
+    (let (mut store) (type Store (store-init rows pool undo)))
+    (return (etl-checkpoint m (mut-ref store) keys frame)))
+
+  (contract separate-path (params (path (slice u8)) (dst (slice u8))) (returns bool)
+    (uses (read path dst))
+    (bounds (stack 136) (heap 0) (steps 352584)))
+
+  (fn separate-path (path dst)
+    (let n (u64 (len path)))
+    (when (> n 4095) (return false))
+    (return (not (equal-bytes dst (window path 0 n)))))
+
   (contract run (params (input (slice u8)) (temp (slice u8)) (dst (slice u8)))
     (returns u64)
     (uses linux (read input temp dst))
-    (bounds (stack 13848) (heap 0) (steps 6207091457657)))
+    (bounds (stack 13864) (heap 0) (steps 6220366018220)))
 
   (fn run (input temp dst)
-    (when (or (equal-bytes input dst) (equal-bytes temp dst)) (return 1))
+    (when (not (and (separate-path input dst) (separate-path temp dst))) (return 1))
     (let (mut fs) (type LinuxFs (linux-fs-init)))
     (let (mut batch) (type (array u8 4096)))
-    (let n (load-batch (mut-ref fs) input batch))
+    (let n (u64 (load-batch (mut-ref fs) input batch)))
+    (when (> n 4096) (return 1))
     (when (== n 0) (return 1))
     (let (mut data) (type (array IntEntry 8)))
     (let (mut index) (type (array u32 8)))
@@ -50,16 +72,17 @@
     (assert (imap-init m data index))
     (let (mut out) (type (array u8 256)))
     (let (mut text) (type Formatter (fb-init out)))
-    (let (mut frame) (type Snapshot))
-    (let size (etl-run m (window batch 0 n) 17 (mut-ref text) (mut-ref frame)))
+    (let used (etl-run m (window batch 0 n) 17 (mut-ref text)))
+    (when (== used 0) (return 1))
+    (let (mut frame) (type (array u8 516)))
+    (let size (snapshot m frame))
     (when (== size 0) (return 1))
-    (when (not (publish (mut-ref fs) temp dst (window frame.bytes 0 size))) (return 1))
-    (let used (fb-len (ref text)))
+    (when (not (publish (mut-ref fs) temp dst (window frame 0 size))) (return 1))
     (return (u64 (!= (write 1 (window out 0 used)) (i64 used)))))
 
   (contract main (params) (returns u64)
     (uses linux)
-    (bounds (stack 13936) (heap 0) (steps 6207091457680))
+    (bounds (stack 13952) (heap 0) (steps 6220366018243))
     (ensures (<= result 2)))
 
   (fn main ()
