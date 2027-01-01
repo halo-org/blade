@@ -266,6 +266,12 @@ literal stride 8 cannot wrap, so the request fits in 4096 bytes. Change
 `(heap 4096)` to `(heap 4095)` in `reserve` to see E052. Checking the
 product alone cannot tell you whether the multiplication wrapped.
 
+You can replace both guards with
+`(when (or (== n 0) (> n Cap)) (return WorkspaceStatus.Invalid))`
+and declare `(const Cap u64 512)`. Reaching the call means both tests were
+false. Using `and` instead does not establish the cap. Keep the size and
+the cap free of assignments, aliases and shadowing.
+
 Blade can reduce the charge at a call like this when the helper's only
 allocation is one guarded `mmap` of a parameter. A literal or proved
 argument ceiling can lower the charge. An unknown or larger ceiling
@@ -347,6 +353,12 @@ substitutes this length for `(len xs)`. The charge is 68 plus 16 steps per
 element, including the call. Change 16 to 15 in `total-batch` alone and
 `blade cost scan.blade` rejects it with E053, even though the loop in
 `total` currently costs less than its published bound.
+
+E053 shows both the declared and required expressions when a step
+coefficient is too small. To charge a fixed amount for a scan, pass a
+fixed array field or bind `(let n (len xs))`, guard `n` as above and pass
+`(window xs 0 n)` to the scan. If the budget names `(len xs)`, Blade can
+keep that entry length in the charge instead of using the cap.
 
 Use a direct slice or mutable slice field of a struct parameter, including
 one passed by `ref` or `mut-ref`. If a helper names `(len m.entries)` and
