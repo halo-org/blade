@@ -1,7 +1,8 @@
 (module Fs
   (export FileSystem FsMode FsError fs-read-all fs-write-all fs-write-atomic MemFs
-    mem-fs-init mem-fs-open mem-fs-read mem-fs-write mem-fs-close mem-fs-stat-size
-    mem-fs-rename mem-fs-remove mem-fs-cursor mem-fs-copy fs-copy)
+    mem-fs-init mem-fs-init-in mem-fs-storage MemFsWords mem-fs-open mem-fs-read
+    mem-fs-write mem-fs-close mem-fs-stat-size mem-fs-rename mem-fs-remove mem-fs-cursor
+    mem-fs-copy fs-copy)
   (import)
 
   (effect FileSystem
@@ -73,12 +74,11 @@
   (const FileBytes u64 3072)
 
   (struct Inode
-    (size u64)
-    (refs u64))
+    (size u64))
 
   (struct Descriptor
     (file u64)
-    (mode u8)
+    (mode u64)
     (position u64))
 
   (struct MemFs
@@ -92,10 +92,39 @@
 
   (contract mem-fs-init (params) (returns MemFs)
     (uses)
-    (bounds (stack 54056) (heap 0) (steps 6))
+    (bounds (stack 53928) (heap 0) (steps 6))
     (ensures (== result.linked 0) (== result.opened 0)))
 
   (fn mem-fs-init () (let (mut m) (type MemFs)) (return m))
+
+  (contract mem-fs-init-in (params (fs (mut-ref MemFs))) (returns unit)
+    (uses (write fs))
+    (bounds (stack 16) (heap 0) (steps 9))
+    (ensures (== fs.linked 0) (== fs.opened 0)))
+
+  (fn mem-fs-init-in (fs) (set! fs.linked 0) (set! fs.opened 0) (return unit))
+
+  (const MemFsWords u64 6738)
+
+  (contract project-mem-fs (params (buf (mut-slice u64))) (returns (mut-slice MemFs))
+    (uses (write buf))
+    (bounds (stack 56) (heap 0) (steps 28)))
+
+  (fn project-mem-fs (buf)
+    (let storage (view-as MemFs buf))
+    (assert (== (len storage) 1))
+    (mem-fs-init-in (mut-ref (at storage 0)))
+    (return storage))
+
+  (contract mem-fs-storage (params (buf (mut-slice u64))) (returns (mut-slice MemFs))
+    (uses (write buf))
+    (bounds (stack 168) (heap 0) (steps 51))
+    (ensures (<= (len result) 1)))
+
+  (fn mem-fs-storage (buf)
+    (when (!= (len buf) MemFsWords)
+      (return (window (view-as MemFs (window buf 0 0)) 0 0)))
+    (return (window (project-mem-fs buf) 0 1)))
 
   (contract same-name (params (path (slice u8)) (name (slice u8))) (returns bool)
     (uses (read path name))
@@ -130,33 +159,37 @@
 
     (return 16))
 
-  (contract free-node (params (m (ref MemFs))) (returns u64)
+  (contract occupied-files (params (m (ref MemFs))) (returns u64)
     (uses (read m))
-    (bounds (stack 40) (heap 0) (steps 392))
-    (ensures (unchanged m) (<= result 16)))
+    (bounds (stack 64) (heap 0) (steps 412)))
 
-  (fn free-node (m)
+  (fn occupied-files (m)
+    (let (mut used) (type u64 m.linked))
     (for i 0 16
-      (when (and (== (& m.linked (<< 1 i)) 0) (== (at m.nodes i refs) 0)) (return i)))
+      (when (!= (& m.opened (<< 1 i)) 0)
+        (set! used (| used (<< 1 (at m.handles i file))))))
 
-    (return 16))
+    (return used))
 
   (contract link (params (m (mut-ref MemFs)) (file u64) (path (slice u8)))
     (returns unit)
     (uses (write m) (read path))
-    (bounds (stack 88) (heap 0) (steps 188476)))
+    (bounds (stack 64) (heap 0) (steps 3358)))
 
   (fn link (m file path)
     (let n (len path))
     (assert (<= n 256))
-    (let _ (transfer path (window m.paths (* file 256) n)))
+    (let start (* file 256))
+    (for i 0 n
+      (set! (at m.paths (+ start i)) (at path i)))
+
     (set! (at m.widths file) n)
     (set! m.linked (| m.linked (<< 1 file))))
 
   (contract set-size (params (node (mut-ref Inode)) (size u64)) (returns unit)
     (uses (write node))
     (bounds (stack 24) (heap 0) (steps 6))
-    (ensures (== node.size (old size)) (== node.refs (old node.refs))))
+    (ensures (== node.size (old size))))
 
   (fn set-size (node size) (set! node.size size) (return unit))
 
@@ -171,7 +204,7 @@
     (params (m (mut-ref MemFs)) (path (slice u8)) (mode u8) (file u64) (fd u64))
     (returns bool)
     (uses (write m) (read path))
-    (bounds (stack 168) (heap 0) (steps 188599))
+    (bounds (stack 144) (heap 0) (steps 3468))
     (ensures
       (implies (not result) (unchanged m))
       (implies result
@@ -189,7 +222,6 @@
     (when (not exists) (link m file path))
     (when (or (not exists) (== mode FsMode.WriteTruncate))
       (set-size (mut-ref (at m.nodes file)) 0))
-    (set! (at m.nodes file refs) (+ (at m.nodes file refs) 1))
     (let position (select (== mode FsMode.Append) (at m.nodes file size) (u64 0)))
     (set! (at m.handles fd) (Descriptor file mode position))
     (set! m.opened (| m.opened (<< 1 fd)))
@@ -198,7 +230,7 @@
   (contract mem-fs-open (params (m (mut-ref MemFs)) (path (slice u8)) (mode u8))
     (returns u64)
     (uses (write m) (read path))
-    (bounds (stack 248) (heap 0) (steps 378741))
+    (bounds (stack 224) (heap 0) (steps 193893))
     (ensures
       (implies
         (!= result FsError)
@@ -209,21 +241,19 @@
     (when (not (valid-name path)) (return FsError))
     (let fd (find-free m.opened))
     (let slot (lookup m path))
-    (let file (if (== slot 16) (free-node m) slot))
+    (let file (if (== slot 16) (find-free (occupied-files m)) slot))
     (when (not (install m path mode file fd)) (return FsError))
     (return fd))
 
   (contract mem-fs-close (params (m (mut-ref MemFs)) (fd u64)) (returns bool)
     (uses (write m))
-    (bounds (stack 56) (heap 0) (steps 49))
+    (bounds (stack 32) (heap 0) (steps 29))
     (ensures (implies result (< fd 16)) (implies (not result) (unchanged m))))
 
   (fn mem-fs-close (m fd)
     (when (>= fd 16) (return false))
     (let bit (<< 1 fd))
     (when (== (& m.opened bit) 0) (return false))
-    (let file (at m.handles fd file))
-    (set! (at m.nodes file refs) (- (at m.nodes file refs) 1))
     (set! m.opened (^ m.opened bit))
     (return true))
 
@@ -335,7 +365,7 @@
   (contract mem-fs-rename (params (m (mut-ref MemFs)) (src (slice u8)) (dst (slice u8)))
     (returns bool)
     (uses (write m) (read src dst))
-    (bounds (stack 152) (heap 0) (steps 477282))
+    (bounds (stack 152) (heap 0) (steps 292164))
     (ensures
       (implies result
         (and (!= (len src) 0) (<= (len src) 256) (!= (len dst) 0) (<= (len dst) 256)))))
