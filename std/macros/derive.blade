@@ -4,13 +4,14 @@
     derive-eq derive-equality derive-test derive-compare derive-byte-test
     derive-compare-bytes derive-equal-data derive-show derive-json derive-csv
     derive-writer derive-header derive-output derive-value derive-byte derive-copy
-    derive-number derive-string derive-quoted derive-csv-cell derive-signature
-    derive-items derive-json-decode derive-unquote derive-decode-string derive-unicode
-    derive-decoder derive-object derive-next derive-read derive-integer derive-cli
-    derive-cli-parser derive-options derive-option derive-argument derive-decimal
-    derive-cli-help derive-usage derive-enum-eq derive-enum-compare derive-enum-body
-    derive-same-tag derive-scalar-case derive-enum-show derive-enum-writer
-    derive-enum-raw derive-checked-render derive-render derive-payload derive-enum-text)
+    derive-number derive-string derive-quoted derive-csv-cell derive-input-params
+    derive-enum-params derive-assign derive-commit derive-json-decode derive-unquote
+    derive-decode-string derive-unicode derive-decoder derive-object derive-next
+    derive-read derive-integer derive-cli derive-cli-parser derive-options derive-option
+    derive-argument derive-decimal derive-cli-help derive-usage derive-enum-eq
+    derive-enum-compare derive-enum-body derive-same-tag derive-scalar-case
+    derive-enum-show derive-enum-writer derive-enum-raw derive-enum-raw-checked
+    derive-checked-render derive-render derive-payload derive-enum-text)
   (import)
 
   (macro derive-unary-params (Params Arg Shape Type)
@@ -35,30 +36,23 @@
       (Ensures Claim))
     (Fn Name Args Code))
 
-  (macro derive-signature (Result Claim Space Steps Body (rest access))
-    (derive-items uses bounds stack heap steps spec ensures Result Claim Space Steps
-      Body
-      (splice access)))
+  (macro derive-input-params (Params Src Out Pool Slice A MutRef T View)
+    (Params (Src (Slice A)) (Out (MutRef T)) (Pool (View u8))))
 
-  (macro derive-items
-    (Uses Bounds Stack Heap Steps Spec Ensures Result Claim Space Cost Code
-      (rest access))
-    Result
-    (Uses (splice access))
-    (Bounds (Stack Space) (Heap 0) (Steps Cost))
-    (Spec (Ensures Claim))
-    Code)
+  (macro derive-enum-params (Params A T B)
+    (Params (A T) (B T)))
 
   (macro derive-eq (T)
     (for-fields T (key ty) (derive-byte-test T key ty slice))
     (derive-equality (concat "eq-" T) T))
 
   (macro derive-equality (Name T)
-    (fn Name ((a (ref T)) (b (ref T)))
-      (derive-signature bool
-        (== result (derive-test T slice)) 512 8796093022208
-        (derive-test T slice)
-        (read a b))))
+    (derive-function Name
+      (derive-binary-params params a ref T b ref T)
+      (a b) bool
+      (== result (derive-test T slice)) 512 8796093022208
+      (derive-test T slice)
+      (read a b)))
 
   (macro derive-test (T Slice)
     (and true
@@ -82,11 +76,12 @@
     (when-type ty (Slice u8) (derive-compare-bytes (concat "eq-bytes-" T "-" key))))
 
   (macro derive-compare-bytes (Name)
-    (fn Name ((a (slice u8)) (b (slice u8)))
-      (derive-signature bool
-        (implies result (== (len a) (len b))) 48 85899345931
-        (derive-equal-data a b)
-        (read a b))))
+    (derive-function Name
+      (derive-binary-params params a slice u8 b slice u8)
+      (a b) bool
+      (implies result (== (len a) (len b))) 48 85899345931
+      (derive-equal-data a b)
+      (read a b)))
 
   (macro derive-equal-data (x y)
     (let n (len x))
@@ -291,17 +286,45 @@
 
     (when quote (derive-byte 34 dst cursor)))
 
+  (macro derive-assign (ty dst src)
+    (when-type ty bool (body
+        (set! dst src)))
+    (when-type ty u8 (body
+        (set! dst src)))
+    (when-type ty u16 (body
+        (set! dst src)))
+    (when-type ty u32 (body
+        (set! dst src)))
+    (when-type ty u64 (body
+        (set! dst src)))
+    (when-type ty i64 (body
+        (set! dst src))))
+
+  (macro derive-commit (T dst src pool starts sizes seen Slice)
+    (mut cursor (type u64 0))
+    (for-fields T
+      (key ty)
+      (body
+        (derive-assign ty dst.key src.key)
+        (when-type ty
+          (Slice u8)
+          (body
+            (when (and (< cursor 64) (!= (& seen (<< (u64 1) cursor)) 0))
+              (set! dst.key (window pool (at starts cursor) (at sizes cursor))))))
+        (set! cursor (+ cursor 1)))))
+
   (macro derive-json-decode (T)
     (derive-unquote (concat "json-text-" T))
     (derive-decoder (concat "json-decode-" T) T (concat "json-text-" T)))
 
   (macro derive-unquote (Name)
-    (fn Name ((raw (slice u8)) (dst (mut-slice u8)))
-      (derive-signature u64
-        (<= result (len raw)) 1024 536870912
-        (derive-decode-string raw dst)
-        (read raw)
-        (write dst))))
+    (derive-function Name
+      (derive-binary-params params raw slice u8 dst mut-slice u8)
+      (raw dst) u64
+      (<= result (len raw)) 1024 536870912
+      (derive-decode-string raw dst)
+      (read raw)
+      (write dst)))
 
   (macro derive-decode-string (token buf)
     (let size (len token))
@@ -371,22 +394,25 @@
         (derive-byte (| 128 (& 63 code)) buf cursor))))
 
   (macro derive-decoder (Name T Unquote)
-    (fn Name ((src (slice u8)) (out (ref T)) (pool (mut-slice u8)))
-      (derive-signature u64
-        (<= result (len src)) 16384 1099511627776
-        (derive-object T Unquote src out pool)
-        (read src)
-        (write out pool))))
+    (derive-function Name
+      (derive-input-params params src out pool slice u8 mut-ref T mut-slice)
+      (src out pool) u64
+      (<= result (len src)) 16384 1099511627776
+      (derive-object T Unquote src out pool)
+      (read src)
+      (write out pool)))
 
   (macro derive-object (T Unquote data dst buf)
     (when (< (len data) 2) (return 0))
     (mut r (type JsonReader (json-reader)))
     (mut e (type JsonEvent))
     (mut row (type T))
+    (mut starts (type (array u64 64)))
+    (mut sizes (type (array u64 64)))
     (mut name (type (array u8 4096)))
     (mut seen (type u64 0))
     (mut used (type u64 0))
-    (when (!= (json-next (ref r) data true (ref e)) JsonKind.Object) (return 0))
+    (when (!= (json-next (mut-ref r) data true (mut-ref e)) JsonKind.Object) (return 0))
     (for f 0 (field-count T)
       (invariant (<= f (field-count T)))
       (let start e.end)
@@ -400,6 +426,7 @@
       (let token (window data e.begin (- e.end e.begin)))
       (mut found (type bool false))
       (mut bit (type u64 1))
+      (mut cursor (type u64 0))
       (for-fields T
         (key ty)
         (body
@@ -415,7 +442,9 @@
             (when (or (== bit 0) (!= (& seen bit) 0)) (return 0))
             (set! seen (| seen bit))
             (set! found true)
-            (derive-read ty slice kind token row.key Unquote buf used))
+            (derive-read ty slice kind token row.key Unquote buf used starts sizes
+              cursor))
+          (set! cursor (+ cursor 1))
           (set! bit (<< bit 1))))
       (when (not found) (return 0)))
 
@@ -423,16 +452,18 @@
     (when (!= (derive-next r data last e) JsonKind.EndObject) (return 0))
     (let end e.end)
     (when (!= (derive-next r data end e) JsonKind.Done) (return 0))
-    (for-fields T (key ty) (body
-        (set! dst.key row.key)))
+    (derive-commit T dst row buf starts sizes seen slice)
     (let consumed (len data))
     (assert (<= consumed (len data)))
     consumed)
 
   (macro derive-next (reader data pos event)
-    (json-next (ref reader) (window data pos (- (len data) pos)) true (ref event)))
+    (json-next
+      (mut-ref reader)
+      (window data pos (- (len data) pos)) true
+      (mut-ref event)))
 
-  (macro derive-read (ty Slice kind token field Unquote buf used)
+  (macro derive-read (ty Slice kind token field Unquote buf used starts sizes cursor)
     (when true
       (when-type ty u64
         (derive-integer kind token field parse-u64-dec 18446744073709551615))
@@ -451,7 +482,8 @@
           (when (!= kind JsonKind.String) (return 0))
           (let size (Unquote token (window buf used (- (len buf) used))))
           (when (== size 0) (return 0))
-          (set! field (window buf used (- size 1)))
+          (set! (at starts cursor) used)
+          (set! (at sizes cursor) (- size 1))
           (set! used (+ used (- size 1)))))))
 
   (macro derive-integer (kind token field parser limit)
@@ -463,33 +495,40 @@
   (macro derive-cli (T)
     (derive-cli-parser T
       (concat "CliArg-" T)
-      (concat "cli-parse-" T) struct open-record slice)
+      (concat "cli-parse-" T) struct open-record)
     (derive-cli-help T (concat "cli-help-" T)))
 
-  (macro derive-cli-parser (T Arg Parse Struct Open Slice)
-    (Struct Arg (Open) (text (Slice u8)))
-    (fn Parse ((args (slice Arg)) (out (ref T)))
-      (derive-signature bool
-        (implies result (<= (len args) 128)) 16384 4294967296
-        (derive-options T args out)
-        (read args)
-        (write out))))
+  (macro derive-cli-parser (T Arg Parse Struct Open)
+    (Struct Arg (Open) (begin u64) (size u64))
+    (derive-function Parse
+      (derive-input-params params args out text slice Arg mut-ref T slice)
+      (args out text) bool
+      (implies result (<= (len args) 128)) 16384 4294967296
+      (derive-options T args out text)
+      (read args text)
+      (write out)))
 
-  (macro derive-options (T words dst)
+  (macro derive-options (T words dst text)
     (let n (len words))
     (when (> n 128) (return false))
     (mut row (type T))
+    (mut starts (type (array u64 64)))
+    (mut sizes (type (array u64 64)))
     (for-fields T (key ty) (body
-        (set! row.key dst.key)))
+        (derive-assign ty row.key dst.key)))
     (mut seen (type u64 0))
     (mut skip (type u64 0))
     (for i 0 n
       (invariant (<= i n))
       (when (>= i skip)
-        (let word (at words i text))
+        (let start (at words i begin))
+        (let bytes (at words i size))
+        (when (or (> start (len text)) (> bytes (- (len text) start))) (return false))
+        (let word (window text start bytes))
         (let size (len word))
         (when (or (< size 3) (!= (at word 0) '-') (!= (at word 1) '-')) (return false))
         (mut bit (type u64 1))
+        (mut cursor (type u64 0))
         (mut found (type bool false))
         (for-fields T
           (key ty)
@@ -508,40 +547,55 @@
                 (when (or (== bit 0) (!= (& seen bit) 0)) (return false))
                 (set! seen (| seen bit))
                 (set! found true)
-                (derive-option ty slice row.key words i n skip end size)))
+                (derive-option ty slice row.key words i n skip end size text starts
+                  sizes cursor)))
+            (set! cursor (+ cursor 1))
             (set! bit (<< bit 1))))
         (when (not found) (return false))))
 
-    (for-fields T (key ty) (body
-        (set! dst.key row.key)))
+    (derive-commit T dst row text starts sizes seen slice)
     (assert (<= (len words) 128))
     true)
 
-  (macro derive-option (ty Slice slot words i n skip end size)
+  (macro derive-option (ty Slice slot words i n skip end size text starts sizes cursor)
     (when true
       (when-type ty bool (body
           (when (!= end size) (return false))
           (set! slot true)))
-      (when-type ty u64 (derive-argument slot words i n skip end size u64))
-      (when-type ty u32 (derive-argument slot words i n skip end size u32))
-      (when-type ty u16 (derive-argument slot words i n skip end size u16))
-      (when-type ty u8 (derive-argument slot words i n skip end size u8))
-      (when-type ty i64 (derive-argument slot words i n skip end size i64))
-      (when-type ty (Slice u8) (derive-argument slot words i n skip end size string))))
+      (when-type ty u64
+        (derive-argument slot words i n skip end size text starts sizes cursor u64))
+      (when-type ty u32
+        (derive-argument slot words i n skip end size text starts sizes cursor u32))
+      (when-type ty u16
+        (derive-argument slot words i n skip end size text starts sizes cursor u16))
+      (when-type ty u8
+        (derive-argument slot words i n skip end size text starts sizes cursor u8))
+      (when-type ty i64
+        (derive-argument slot words i n skip end size text starts sizes cursor i64))
+      (when-type ty
+        (Slice u8)
+        (derive-argument slot words i n skip end size text starts sizes cursor
+          string))))
 
-  (macro derive-argument (slot words i n skip end size kind)
-    (let separate (== end size))
+  (macro derive-argument
+    (slot words i n skip end word-size text starts sizes cursor kind)
+    (let separate (== end word-size))
     (let target (+ i (u64 separate)))
     (when (>= target n) (return false))
     (set! skip (+ target 1))
-    (let raw (at words target text))
+    (let offset (at words target begin))
+    (let bytes (at words target size))
+    (when (or (> offset (len text)) (> bytes (- (len text) offset))) (return false))
+    (let raw (window text offset bytes))
     (let begin (select separate (u64 0) (+ end 1)))
     (when (>= begin (len raw)) (return false))
     (when (and separate (> (len raw) 1) (== (at raw 0) '-') (== (at raw 1) '-'))
       (return false))
     (let value (window raw begin (- (len raw) begin)))
-    (when-type kind string (body
-        (set! slot value)))
+    (when-type kind string
+      (body
+        (set! (at starts cursor) (+ offset begin))
+        (set! (at sizes cursor) (len value))))
     (when-type kind u64 (derive-decimal slot value u64 18446744073709551615))
     (when-type kind u32 (derive-decimal slot value u32 4294967295))
     (when-type kind u16 (derive-decimal slot value u16 65535))
@@ -603,16 +657,16 @@
   (macro derive-enum-eq (T)
     (for-variants T (label tag ty) (derive-byte-test T label ty slice))
     (derive-enum-compare T
-      (concat "eq-" T) uses bounds stack heap steps match case slice))
+      (concat "eq-" T) contract params returns bounds stack heap steps fn))
 
-  (macro derive-enum-compare (T Name Uses Bounds Stack Heap Steps Match Case Slice)
-    (fn Name ((a T) (b T))
-      (derive-enum-body T Uses Bounds Stack Heap Steps Match Case Slice)))
+  (macro derive-enum-compare (T Name Contract Params Returns Bounds Stack Heap Steps Fn)
+    (Contract Name
+      (derive-enum-params Params a T b)
+      (Returns bool)
+      (Bounds (Stack 4096) (Heap 0) (Steps 8796093022208)))
+    (Fn Name (a b) (derive-enum-body T match case slice)))
 
-  (macro derive-enum-body (T Uses Bounds Stack Heap Steps Match Case Slice)
-    bool
-    (Uses (read a b))
-    (Bounds (Stack 4096) (Heap 0) (Steps 8796093022208))
+  (macro derive-enum-body (T Match Case Slice)
     (Match a
       (for-variants T
         (label tag ty)
@@ -651,26 +705,29 @@
   (macro derive-scalar-case (Case label)
     (Case (label x) (and (is b label) (== x (payload b label)))))
 
-  (macro derive-enum-show (T)
-    (derive-enum-writer T
-      (concat "show-" T)
-      (concat "render-" T) uses bounds stack heap steps))
+  (macro derive-enum-show (T (rest access))
+    (derive-enum-writer T (concat "show-" T) (concat "render-" T) (splice access)))
 
-  (macro derive-enum-writer (T Name Raw Uses Bounds Stack Heap Steps)
-    (fn Raw ((v T) (out (mut-slice u8)))
-      (derive-enum-raw T Uses Bounds Stack Heap Steps))
-    (fn Name ((v T) (out (mut-slice u8)))
-      (derive-signature u64
-        (<= result (len out)) 16384 8796093022208
-        (derive-checked-render Raw v out)
-        (read v)
-        (write out))))
+  (macro derive-enum-writer (T Name Raw (rest access))
+    (derive-enum-raw T Raw contract params returns bounds stack heap steps fn mut-slice)
+    (derive-enum-raw-checked T Name Raw params mut-slice (splice access)))
 
-  (macro derive-enum-raw (T Uses Bounds Stack Heap Steps)
-    u64
-    (Uses (read v) (write out))
-    (Bounds (Stack 8192) (Heap 0) (Steps 4398046511104))
-    (derive-render T v out match case when slice))
+  (macro derive-enum-raw
+    (T Raw Contract Params Returns Bounds Stack Heap Steps Fn MutSlice)
+    (Contract Raw
+      (Params (v T) (out (MutSlice u8)))
+      (Returns u64)
+      (Bounds (Stack 8192) (Heap 0) (Steps 4398046511104)))
+    (Fn Raw (v out) (derive-render T v out match case when slice)))
+
+  (macro derive-enum-raw-checked (T Name Raw Params MutSlice (rest access))
+    (derive-function Name
+      (Params (v T) (out (MutSlice u8)))
+      (v out) u64
+      (<= result (len out)) 16384 8796093022208
+      (derive-checked-render Raw v out)
+      (splice access)
+      (write out)))
 
   (macro derive-checked-render (Raw value dst)
     (let size (Raw value dst))
