@@ -15,10 +15,11 @@
 
   (const kdf (slice u8) "std/crypto/hkdf.blade")
 
-  (fn storage ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+  (contract storage (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn storage (s)
     (save (path s "@/ring.blade") (opened (load ring) "Ring" "RingState"))
     (save (path s "@/slab.blade") (opened (load slab) "Slab" "SlabState"))
     (let _
@@ -39,63 +40,68 @@
     (for i 0 3
       (save
         (path s "@/unsafe.blade")
-        (replacement (load ring) (split (ref guards) 124) ""))
+        (replacement (load ring) (split (mut-ref guards) 124) ""))
       (let reason
-        (select
+        (choose-text
           (== i 0) "Unproved VC: struct invariant push:"
           "Unproved VC: struct invariant pop:"))
       (reject s (args "build/blade_rel build --invariants" files) 6 reason)
       (reject s (args "build/blade_rel build --nonfunc" files) 6 reason))
 
     (let prefix
-      "(module Borrow (export main) (import Ring Slab Timers) (fn main () u64 (bounds (stack 8192) (steps 16384)) (let (mut r) (ring_init)) (let (mut s) (slab_init)) (let (mut q) (timer-init)) (let (mut c) (clock-init)) (let _ ")
+      "(module Borrow (export main) (import Ring Slab Timers) (contract main (params) (returns u64) (uses) (bounds (stack 8192) (steps 16384))) (fn main () (let (mut r) (type Ring (ring_init))) (let (mut s) (type Slab (slab_init))) (let (mut q) (type TimerQueue (timer-init))) (let (mut c) (type VirtualClock (clock-init))) (let _ ")
     (let (mut writes)
       (Cursor
         "(push (ref r) 1)|(pop (ref r))|(slab_alloc (ref s))|(slab_free (ref s) 0)|(schedule (ref q) 10 1)|(cancel (ref q) 0)|(pop-expired (ref q) 10)|(clock-advance (ref c) 1)|(advance-to (ref c) 1)"))
     (for i 0 9
-      (let probe (join prefix (join (split (ref writes) 124) ") 0))")))
+      (let probe (join prefix (join (split (mut-ref writes) 124) ") 0))")))
       (save (path s "@/shared.blade") probe)
       (reject s "build/blade_rel build --std @/shared.blade" 24
         "write requires a known exclusive loan"))
 
     (return unit))
 
-  (fn declaration ((file (slice u8)) (name (slice u8))) (slice u8)
+  (contract declaration (params (file (slice u8)) (name (slice u8)))
+    (returns (slice u8))
     (uses linux (read file name))
-    (bounds (stack 19368) (heap 4194304) (steps 1152921504606846976))
+    (bounds (stack 19368) (heap 4194304) (steps 1152921504606846976)))
 
+  (fn declaration (file name)
     (let src (source file))
-    (let id (function-id src name))
-    (let start (- (at src.nodes id start) 1))
+    (let id (function-id (ref src) name))
+    (let start (- (at src.nodes (header-id (ref src) id) start) 1))
     (let part (rest src.data start))
-    (let stop (find part "\n  (fn "))
+    (let stop (find part "\n  (contract "))
     (need (< stop (len part)) name)
-    (return (window part 0 stop)))
+    (return (join (window part 0 stop) "")))
 
-  (fn scalar
-    ((s (ref Launch))
+  (contract scalar
+    (params
+      (s (mut-ref Launch))
       (file (slice u8))
       (name (slice u8))
       (call-text (slice u8))
-      (result u64)) unit
-    (uses linux (write s) (read file name call-text))
-    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+      (arg0 u64)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read file name call-text))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976)))
 
+  (fn scalar (s file name call-text arg0)
     (let header (join "(module Scalar (export " (join name ") (import)\n")))
     (save (path s "@/word.blade") (join header (join (declaration file name) ")\n")))
     (execute s "build/blade_rel audit @/word.blade" 0)
     (require s (has s.output "(ct)") name)
     (let prefix
-      "(module Probe (export main) (import Scalar) (fn main () u64 (bounds (stack 512) (steps 1024)) (return ")
+      "(module Probe (export main) (import Scalar) (contract main (params) (returns u64) (uses) (bounds (stack 512) (steps 1024))) (fn main () (return ")
     (save (path s "@/run.blade") (join prefix (join call-text ")))")))
     (build-image s "build/blade_rel build @/word.blade @/run.blade" "@/scalar")
     (execute s "build/blade_rel verify @/scalar" 0)
-    (return (execute s "@/scalar" result)))
+    (return (execute s "@/scalar" arg0)))
 
-  (fn certified ((s (ref Launch)) (files (slice u8))) u64
-    (uses linux (write s) (read files))
-    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+  (contract certified (params (s (mut-ref Launch)) (files (slice u8))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read files))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976)))
 
+  (fn certified (s files)
     (let cmd
       (args "build/blade_rel --internal-dev --nonfunc"
         (args files "test/blade/ct/ct_verify_entry.blade")))
@@ -103,13 +109,15 @@
     (let code (invoke s "build/blade_rel verify @/full" false))
     (require s (or (== code 0) (== code 8)) files)
     (when (== code 8)
-      (let _ (write-line 2 (args "native CT audit: verify exit 8 for" files))))
+      (let message (args "native CT audit: verify exit 8 for" files))
+      (let _ (report-output 2 message true)))
     (return (u64 (== code 0))))
 
-  (fn headers ((s (ref Launch)) (libs (slice u8))) unit
-    (uses linux (write s) (read libs))
-    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+  (contract headers (params (s (mut-ref Launch)) (libs (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read libs))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976)))
 
+  (fn headers (s libs)
     (let (mut files)
       (type Cursor
         (Cursor
@@ -117,54 +125,60 @@
             "test/blade/stdlib/std_hmac.blade test/blade/stdlib/std_hkdf.blade"))))
     (while (> (len files.data) 0)
       (decreases (len files.data))
-      (canonical s (next-item (ref files))))
+      (canonical s (next-item (mut-ref files))))
 
     (execute s (args "build/blade_rel audit" libs) 0)
     (let (mut rows) (type Cursor (Cursor s.output)))
     (need (> (len rows.data) 0) "empty CT audit")
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
-      (let row (split (ref rows) 10))
+      (let row (split (mut-ref rows) 10))
       (when (> (len row) 0)
         (when (== (find row "(fn ") 0) (need (has row "(ct)") row))
         (need (and (!= (find row "(axiom ") 0) (not (has row "(external "))) row)))
 
     (return unit))
 
-  (fn repeat ((n u64) (value u8)) (slice u8)
+  (contract repeat (params (n u64) (value u8)) (returns (slice u8))
     (uses linux)
-    (bounds (stack 512) (heap 4096) (steps 8192))
+    (bounds (stack 512) (heap 4096) (steps 8192)))
 
+  (fn repeat (n value)
     (let out (mmap n))
     (for i 0 n
       (set! (at out i) value))
 
     (return out))
 
-  (fn compare-trace ((s (ref Launch)) (cmd (slice u8)) (base (slice u8)) (equal bool))
-    unit
-    (uses linux (write s) (read cmd base))
-    (bounds (stack 131072) (heap 4194304) (steps 1152921504606846976))
+  (contract compare-trace
+    (params (s (mut-ref Launch)) (cmd (slice u8)) (base (slice u8)) (equal bool))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read cmd base))
+    (bounds (stack 131072) (heap 4194304) (steps 1152921504606846976)))
 
+  (fn compare-trace (s cmd base equal)
     (execute s cmd 0)
     (return (require s (== (same base s.errors) equal) "unexpected event trace")))
 
-  (fn traces ((s (ref Launch)) (suite (slice u8)) (lengths (slice u8))) u64
-    (uses linux (write s) (read suite lengths))
-    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+  (contract traces (params (s (mut-ref Launch)) (suite (slice u8)) (lengths (slice u8)))
+    (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read suite lengths))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn traces (s suite lengths)
     (let (mut sizes) (type Cursor (Cursor lengths)))
     (let digest (same suite "@/trace"))
     (let extract (same suite "@/hkdf"))
-    (let (mut prior) (type (slice u8) ""))
+    (let (mut prior) (type Cursor))
+    (set-text (mut-ref prior) "")
     (let (mut pairs) (type u64 0))
     (while (> (len sizes.data) 0)
       (decreases (len sizes.data))
-      (let n (decimal (next-item (ref sizes))))
+      (let n (decimal (next-item (mut-ref sizes))))
       (let a (repeat n 97))
       (let b (repeat n (select digest 63 98)))
-      (let last (select extract (args a a) "0"))
-      (let tail (select digest "test" (args a last)))
+      (let last (choose-text extract (args a a) "0"))
+      (let tail (choose-text digest "test" (args a last)))
       (execute s (args suite (args a tail)) 0)
       (let events (join s.errors ""))
       (need (and (> (len events) 0) (== (% (len events) 16) 0)) suite)
@@ -172,13 +186,13 @@
       (set! pairs (+ pairs 1))
       (if digest
         (body
-          (need (not (same prior events)) "public lengths")
-          (set! prior events))
+          (need (not (same prior.data events)) "public lengths")
+          (set-text (mut-ref prior) events))
         (body
           (let first (args suite a))
           (compare-trace s (args first (args b last)) events true)
           (compare-trace s
-            (args first (args a (select extract (args b a) "1"))) events true)
+            (args first (args a (choose-text extract (args b a) "1"))) events true)
           (when (and extract (== n 65))
             (compare-trace s
               (args first (args a (args a (repeat 64 97)))) events false))
@@ -186,20 +200,21 @@
 
     (return pairs))
 
-  (fn controls ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 131072) (heap 33554432) (steps 1152921504606846976))
+  (contract controls (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 131072) (heap 33554432) (steps 1152921504606846976)))
 
+  (fn controls (s)
     (let prefix
-      "(module Control (export main) (import Ring) (fn not32 ((x u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 16)) (return x)) (fn main () u64 (uses) (bounds (stack 2048) (heap 0) (steps 1024)) (let (mut q) (type Ring (ring_init))) (let r (mut-ref q)) (return ")
+      "(module Control (export main) (import Ring) (contract not32 (params (x u32)) (returns u32) (uses) (bounds (stack 128) (heap 0) (steps 16))) (fn not32 (x) (return x)) (contract main (params) (returns u64) (uses linux) (bounds (stack 2048) (heap 0) (steps 1024))) (fn main () (let (mut q) (type Ring (ring_init))) (let r (mut-ref q)) (return ")
     (let (mut inputs)
       (type Cursor
         (Cursor
           "46 (syscall1 3 0)|36 (payload (pop r) Empty)|34 (Value)|255 (payload (pop r) Value)|255 (be32 \"abcd\" 1)|255 (ror32 1 32)|17 (not32 17)")))
     (let cmd (args "build/blade_rel --internal-release" (args ring "@/control.blade")))
     (for i 0 7
-      (let (mut row) (type Cursor (Cursor (split (ref inputs) 124))))
-      (let code (decimal (next-item (ref row))))
+      (let (mut row) (type Cursor (Cursor (split (mut-ref inputs) 124))))
+      (let code (decimal (next-item (mut-ref row))))
       (save (path s "@/control.blade") (join prefix (join row.data ")))")))
       (if (< i 3)
         (body
@@ -211,30 +226,40 @@
 
     (return unit))
 
-  (fn paired-import
-    ((s (ref Launch))
+  (contract paired-import
+    (params
+      (s (mut-ref Launch))
       (explicit (slice u8))
       (discovered (slice u8))
       (status u64)
-      (label (slice u8))) unit
-    (uses linux (write s) (read explicit discovered label))
-    (bounds (stack 98304) (heap 33554432) (steps 18446744073709551615))
+      (label (slice u8))) (returns unit)
+    (uses
+      (trust Process.scoped-address) linux
+      (write s)
+      (read explicit discovered label))
+    (bounds (stack 98304) (heap 33554432) (steps 18446744073709551615)))
 
+  (fn paired-import (s explicit discovered status label)
     (build-image s explicit "@/explicit")
     (build-image s discovered "@/discovered")
     (need (same (load (path s "@/explicit")) (load (path s "@/discovered"))) label)
     (return (verify-both s "@/discovered" status)))
 
-  (fn discovery-controls
-    ((s (ref Launch))
+  (contract discovery-controls
+    (params
+      (s (mut-ref Launch))
       (file (slice u8))
       (explicit (slice u8))
       (discovered (slice u8))
       (client (slice u8))
-      (raw bool)) u64
-    (uses linux (write s) (read file explicit discovered client))
-    (bounds (stack 131072) (heap 33554432) (steps 18446744073709551615))
+      (raw bool)) (returns u64)
+    (uses
+      (trust Process.scoped-address) linux
+      (write s)
+      (read file explicit discovered client))
+    (bounds (stack 131072) (heap 33554432) (steps 18446744073709551615)))
 
+  (fn discovery-controls (s file explicit discovered client raw)
     (let wrong
       (replacement
         (replacement client "(assert " "(assert (not ") " (return 0)" ") (return 0)"))
@@ -254,34 +279,38 @@
         (require s (same diagnostic s.errors) "short stack diagnostics")))
     (return 2))
 
-  (fn transitive ((s (ref Launch)) (clients (slice u8))) u64
-    (uses linux (write s) (read clients))
-    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+  (contract transitive (params (s (mut-ref Launch)) (clients (slice u8))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read clients))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn transitive (s clients)
     (let (mut cases) (Cursor clients))
     (let file "@/import.blade")
     (let (mut checks) (type u64 0))
     (while (> (len cases.data) 0)
       (decreases (len cases.data))
-      (let (mut row) (Cursor (split (ref cases) 10)))
-      (let name (next-item (ref row)))
-      (let absent (next-item (ref row)))
-      (let (mut paths) (Cursor (split (ref row) 58)))
-      (let root (filename (next-item (ref paths))))
-      (let (mut files) (type (slice u8) root))
+      (let (mut row) (Cursor (split (mut-ref cases) 10)))
+      (let name (next-item (mut-ref row)))
+      (let absent (next-item (mut-ref row)))
+      (let (mut paths) (Cursor (split (mut-ref row) 58)))
+      (let root (filename (next-item (mut-ref paths))))
+      (let (mut files) (type Cursor))
+      (set-text (mut-ref files) root)
       (while (> (len paths.data) 0)
         (decreases (len paths.data))
-        (set! files (args files (filename (next-item (ref paths))))))
+        (let next-files (args files.data (filename (next-item (mut-ref paths)))))
+        (set-text (mut-ref files) next-files))
 
       (let header (join "(module Consumer (export main) (import " (join name ")")))
-      (let signature "(fn main () u64 (bounds (stack 8192) (steps 12000000000000000))")
+      (let signature
+        "(contract main (params) (returns u64) (uses) (bounds (stack 8192) (steps 12000000000000000))) (fn main ()")
       (let client (args (args header signature) (args row.data "(return 0)))")))
       (let (mut commands)
         (Cursor
           "build/blade1 --internal-dev|build/blade_rel --internal-release|build/blade1 build|build/blade_rel build"))
       (for tier 0 4
-        (let cc (args (split (ref commands) 124) "--nonfunc"))
-        (let explicit (args cc (args file files)))
+        (let cc (args (split (mut-ref commands) 124) "--nonfunc"))
+        (let explicit (args cc (args file files.data)))
         (let discovered (args cc (args "--std" file)))
         (save (path s file) client)
         (reject s
@@ -289,7 +318,9 @@
           (join "imported module '" (join name "' was not provided")))
         (reject s
           (args cc (args file root)) 4
-          (join "imported module '" (join absent "' was not provided")))
+          (choose-text
+            (same absent "CompressProof") "unbound name in ghost expression"
+            (join "imported module '" (join absent "' was not provided"))))
         (paired-import s explicit discovered 0 name)
         (quiet s "@/explicit" 0)
         (quiet s "@/discovered" 0)
@@ -306,35 +337,36 @@
           (+ checks 5
             (discovery-controls s file explicit discovered client (< tier 2))))))
 
-    (need (== checks (* 8 4 7)) "transitive import coverage")
+    (need (== checks (* 9 4 7)) "transitive import coverage")
     (return checks))
 
-  (fn discovery ((s (ref Launch))) u64
-    (uses linux (write s))
-    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+  (contract discovery (params (s (mut-ref Launch))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn discovery (s)
     (let (mut data) (Cursor (load "test/blade/stdlib/imports.cases")))
-    (need (same (split (ref data) 10) "::direct") "direct imports")
-    (let (mut cases) (Cursor (section (ref data))))
+    (need (same (split (mut-ref data) 10) "::direct") "direct imports")
+    (let (mut cases) (Cursor (section (mut-ref data))))
     (let file "@/import.blade")
     (let (mut controls) (type u64 0))
     (while (> (len cases.data) 0)
       (decreases (len cases.data))
-      (let (mut row) (Cursor (split (ref cases) 10)))
-      (let name (next-item (ref row)))
-      (let lib (filename (next-item (ref row))))
+      (let (mut row) (Cursor (split (mut-ref cases) 10)))
+      (let name (next-item (mut-ref row)))
+      (let lib (filename (next-item (mut-ref row))))
       (let header (join "(module Consumer (export main) (import " (join name ")")))
       (let signature
-        "(fn main () u64 (bounds (stack 8192) (steps 1200000000000)) (spec (ensures (== result 0)))")
+        "(contract main (params) (returns u64) (uses) (bounds (stack 8192) (steps 1200000000000)) (ensures (== result 0))) (fn main ()")
       (let client (args (args header signature) (args row.data "(return 0)))")))
       (let missing
         (join "error[E004]: imported module '" (join name "' was not provided")))
       (for tier 0 3
         (let cc
-          (select
+          (choose-text
             (== tier 0)
             (compile-mode "dev")
-            (select (== tier 1) "build/blade1 build" (compile-mode "build"))))
+            (choose-text (== tier 1) "build/blade1 build" (compile-mode "build"))))
         (let explicit (args cc (args "--nonfunc" (args file lib))))
         (let discovered (args cc (args "--nonfunc --std" file)))
         (save (path s file) client)
@@ -346,9 +378,9 @@
           (let proof (== edit 0))
           (let code (select proof (u64 6) (u64 53)))
           (let reason
-            (select proof "Unproved VC: ensures main: ==" "steps budget: main"))
+            (choose-text proof "Unproved VC: ensures main: ==" "steps budget: main"))
           (let changed
-            (select proof
+            (choose-text proof
               (replacement client "(== result 0)" "(== result 1)")
               (replacement client "(steps 1200000000000)" "(steps 1)")))
           (save (path s file) changed)
@@ -362,13 +394,14 @@
             (discovery-controls s file explicit discovered client (== tier 0))))))
 
     (need (== controls (* 23 3 5)) "stdlib import coverage")
-    (need (same (split (ref data) 10) "::transitive") "transitive imports")
+    (need (same (split (mut-ref data) 10) "::transitive") "transitive imports")
     (return (+ controls (transitive s data.data))))
 
-  (fn format-controls ((s (ref Launch))) u64
-    (uses linux (write s))
-    (bounds (stack 327680) (heap 134217728) (steps 18446744073709551615))
+  (contract format-controls (params (s (mut-ref Launch))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 327680) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn format-controls (s)
     (let (mut rows) (Cursor (load "test/blade/stdlib/boundaries.cases")))
     (let (mut names)
       (Cursor
@@ -377,15 +410,15 @@
     (let (mut rejected) (u64 0))
     (while (> (len names.data) 0)
       (decreases (len names.data))
-      (let name (next-item (ref names)))
-      (let (mut header) (Cursor (split (ref rows) 10)))
-      (need (same name (next-item (ref header))) name)
-      (let count (decimal (next-item (ref header))))
-      (let (mut first) (Cursor (split (ref rows) 10)))
-      (let (mut second) (Cursor (split (ref rows) 10)))
-      (let a (split (ref first) 124))
-      (let b (split (ref second) 124))
-      (let client (section (ref rows)))
+      (let name (next-item (mut-ref names)))
+      (let (mut header) (Cursor (split (mut-ref rows) 10)))
+      (need (same name (next-item (mut-ref header))) name)
+      (let count (decimal (next-item (mut-ref header))))
+      (let (mut first) (Cursor (split (mut-ref rows) 10)))
+      (let (mut second) (Cursor (split (mut-ref rows) 10)))
+      (let a (split (mut-ref first) 124))
+      (let b (split (mut-ref second) 124))
+      (let client (section (mut-ref rows)))
       (need (or (== count 0) (has client (number count))) name)
       (let trial (Boundary "main" client a first.data b second.data))
       (set! checks (+ checks (exercise-import s header.data trial)))
@@ -394,10 +427,11 @@
     (need (and (== (len rows.data) 0) (== rejected 52116)) "boundary coverage")
     (return (+ checks rejected)))
 
-  (fn standard ((s (ref Launch)) (strict bool)) unit
-    (uses linux (write s))
-    (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
+  (contract standard (params (s (mut-ref Launch)) (strict bool)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615)))
 
+  (fn standard (s strict)
     (storage s)
     (let rejected (+ (discovery s) (format-controls s) (protocol-controls s)))
     (let libs (args ct (args sha mac)))
@@ -406,9 +440,9 @@
     (headers s (args libs kdf))
     (let (mut modes) (type Cursor (Cursor "dev release trace")))
     (for i 0 3
-      (let mode (next-item (ref modes)))
+      (let mode (next-item (mut-ref modes)))
       (let cc
-        (select
+        (choose-text
           (same mode "trace") "build/blade_rel trace"
           (join "build/blade_rel --internal-" mode)))
       (let checked (args cc (args "--nonfunc" libs)))
@@ -426,7 +460,7 @@
         (execute s "@/hmac" 0)
         (execute s "@/hkdf" 0)))
 
-    (set! s.memory (mmap 8388608))
+    (set! s.capture-limit 8388608)
     (count-field "trace_pairs=" (traces s "@/trace" "1 3 55 56 63 64 65 112 128"))
     (count-field "hmac_trace_pairs=" (traces s "@/hmac" "1 20 55 56 63 64 65 131"))
     (count-field "hkdf_trace_pairs=" (traces s "@/hkdf" "1 32 33 65"))

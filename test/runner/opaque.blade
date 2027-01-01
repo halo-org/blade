@@ -2,10 +2,12 @@
   (export opaque opened private-record compare-images)
   (import Process NativeTest BootFiles LibraryCases Workspace)
 
-  (fn opened ((data (slice u8)) (name (slice u8)) (hidden (slice u8))) (slice u8)
+  (contract opened (params (data (slice u8)) (name (slice u8)) (hidden (slice u8)))
+    (returns (slice u8))
     (uses linux (read data name hidden))
-    (bounds (stack 32768) (heap 16777216) (steps 1152921504606846976))
+    (bounds (stack 32768) (heap 16777216) (steps 1152921504606846976)))
 
+  (fn opened (data name hidden)
     (when (== (len hidden) 0)
       (let decl (join "  (struct " (join name "\n")))
       (return
@@ -13,23 +15,30 @@
     (let alias (join "  (type " (join (args name hidden) ")\n")))
     (let decl (join "  (struct " hidden))
     (let exposed (join "  (struct " (args name "(open-record)")))
-    (let (mut bytes)
-      (type (slice u8) (replacement (replacement data alias "") decl exposed)))
+    (let (mut bytes) (type Cursor))
+    (set-text (mut-ref bytes) (replacement (replacement data alias "") decl exposed))
     (when (same name "TraceRing")
-      (set! bytes
-        (replacement bytes "(TraceState buf 0 0 seq seq overwrite)"
-          "(TraceRing buf 0 0 seq seq overwrite)")))
-    (when (has bytes hidden) (set! bytes (replacement bytes hidden name)))
+      (let next-bytes
+        (replacement bytes.data "(TraceState buf 0 0 seq seq overwrite)"
+          "(TraceRing buf 0 0 seq seq overwrite)"))
+      (set-text (mut-ref bytes) next-bytes))
+    (when (has bytes.data hidden)
+      (let next-bytes-2 (replacement bytes.data hidden name))
+      (set-text (mut-ref bytes) next-bytes-2))
     (when (same name "CborState")
-      (set! bytes
-        (replacement bytes "  (struct Frame\n" "  (struct Frame (open-record)\n")))
+      (let next-bytes-3
+        (replacement bytes.data "  (struct Frame\n" "  (struct Frame (open-record)\n"))
+      (set-text (mut-ref bytes) next-bytes-3))
     (when (same name "Ws")
-      (set! bytes
-        (replacement bytes "  (struct Stream\n" "  (struct Stream (open-record)\n")))
-    (return bytes))
+      (let next-bytes-4
+        (replacement bytes.data "  (struct Stream\n"
+          "  (struct Stream (open-record)\n"))
+      (set-text (mut-ref bytes) next-bytes-4))
+    (return (join bytes.data "")))
 
-  (fn private-record
-    ((s (ref Launch))
+  (contract private-record
+    (params
+      (s (mut-ref Launch))
       (sealed (slice u8))
       (plain (slice u8))
       (owner (slice u8))
@@ -37,68 +46,88 @@
       (setup (slice u8))
       (member (slice u8))
       (ctor (slice u8))
-      (view (slice u8))) u64
-    (uses linux (write s) (read sealed plain owner name setup member ctor view))
-    (bounds (stack 131072) (heap 33554432) (steps 1152921504606846976))
+      (view (slice u8))) (returns u64)
+    (uses
+      (trust Process.scoped-address) linux
+      (write s)
+      (read sealed plain owner name setup member ctor view))
+    (bounds (stack 131072) (heap 33554432) (steps 1152921504606846976)))
 
+  (fn private-record (s sealed plain owner name setup member ctor view)
     (execute s (args "build/blade_rel audit" sealed) 0)
     (require s (exact-line s.output (join "(type " (join name ")"))) name)
     (let header
       (join "(module Forgery (export main) (import "
-        (join owner ") (fn main () u64 (bounds (stack 131072) (steps 1024)) ")))
+        (join owner
+          ") (contract main (params) (returns u64) (uses) (bounds (stack 131072) (steps 1024))) (fn main () ")))
     (let prefix (join header setup))
     (let total (+ 5 (u64 (> (len view) 0))))
     (for i 0 total
-      (let (mut probe)
-        (type
-          (slice u8) "(let loan (ref obj)) (let raw (view-as u8 (ref-window loan)))"))
+      (let (mut probe) (type Cursor))
+      (set-text
+        (mut-ref probe)
+        (join "(let loan (ref obj)) (let raw (window loan)) (let leak (at raw 0 "
+          (join member "))")))
       (cond
         (on (== i 0)
           (body
-            (set! probe (join "(let (mut forged) (type " (join name "))")))))
-        (on (== i 1) (body (set! probe (join "(let forged " (join ctor ")")))))
-        (on (== i 2) (body (set! probe (join "(let leak obj." (join member ")")))))
+            (set-text
+              (mut-ref probe)
+              (join "(let (mut forged) (type " (join name "))")))))
+        (on (== i 1)
+          (body
+            (set-text (mut-ref probe) (join "(let forged " (join ctor ")")))))
+        (on (== i 2)
+          (body
+            (set-text (mut-ref probe) (join "(let leak obj." (join member ")")))))
         (on (and (== i 3) (same name "Predictor"))
           (body
-            (set! probe "(set! (at obj.columns 0) 1)")))
-        (on (== i 3) (body (set! probe (join "(set! obj." (join member " 1)")))))
-        (on (== i 5) (body (set! probe (join "(set! (at " (join view " 0) 1)")))))
+            (set-text (mut-ref probe) "(set! (at obj.columns 0) 1)")))
+        (on (== i 3)
+          (body
+            (set-text (mut-ref probe) (join "(set! obj." (join member " 1)")))))
+        (on (== i 5)
+          (body
+            (set-text (mut-ref probe) (join "(set! (at " (join view " 0) 1)")))))
         (body))
-      (save (path s "@/forgery.blade") (args prefix (args probe "(return 0)))")))
+      (save (path s "@/forgery.blade") (args prefix (args probe.data "(return 0)))")))
       (let (mut modes) (Cursor "dev release build"))
       (for tier 0 3
-        (let cc (compile-mode (next-item (ref modes))))
+        (let cc (compile-mode (next-item (mut-ref modes))))
         (let cmd (args cc (args sealed "@/forgery.blade")))
         (if (== i 5)
           (body
-            (reject s cmd 43 "cannot write through immutable"))
+            (reject s cmd 24 "write requires a known exclusive loan"))
           (body
             (build-image s (args cc (args plain "@/forgery.blade")) "@/allowed")
             (reject s cmd 23 "private record representation")))))
 
     (* total 3))
 
-  (fn predictor-boundary ((s (ref Launch))) u64
-    (uses linux (write s))
-    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+  (contract predictor-boundary (params (s (mut-ref Launch))) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615)))
 
+  (fn predictor-boundary (s)
     (let bytes
       (opened (load "compiler/syntax/parse.blade") "Predictor" "PredictionTable"))
     (save (path s "@/open.blade") bytes)
     (private-record s "compiler/syntax/lex.blade compiler/syntax/parse.blade"
       "compiler/syntax/lex.blade @/open.blade" "Parse" "Predictor"
       "(let (mut obj) (type Predictor (make-predictor)))" "columns"
-      "(Predictor obj.actions obj.columns)" ""))
+      "(Predictor obj.actions obj.columns obj.bases)" ""))
 
-  (fn compare-images
-    ((s (ref Launch))
+  (contract compare-images
+    (params
+      (s (mut-ref Launch))
       (cc (slice u8))
       (sealed (slice u8))
       (plain (slice u8))
-      (client (slice u8))) unit
-    (uses linux (write s) (read cc sealed plain client))
-    (bounds (stack 131072) (heap 8388608) (steps 1152921504606846976))
+      (client (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read cc sealed plain client))
+    (bounds (stack 131072) (heap 8388608) (steps 1152921504606846976)))
 
+  (fn compare-images (s cc sealed plain client)
     (build-image s (args cc (args sealed client)) "@/sealed")
     (build-image s (args cc (args plain client)) "@/plain")
     (return (same-file s "@/sealed" "@/plain")))
@@ -107,29 +136,32 @@
     (programs u64)
     (rejections u64))
 
-  (fn authority-command ((tier u64)) (slice u8)
+  (contract authority-command (params (tier u64)) (returns (slice u8))
     (uses linux)
-    (bounds (stack 4096) (heap 65536) (steps 1099511627776))
+    (bounds (stack 4096) (heap 65536) (steps 1099511627776)))
 
+  (fn authority-command (tier)
     (return
       (args
-        (compile-mode (select (== tier 0) "dev" "build"))
+        (compile-mode (choose-text (== tier 0) "dev" "build"))
         "--invariants @/provider @/client")))
 
-  (fn legal
-    ((s (ref Launch))
+  (contract legal
+    (params
+      (s (mut-ref Launch))
       (provider (slice u8))
       (client (slice u8))
       (compare bool)
-      (counts (ref AuthorityCounts))) unit
-    (uses linux (write s counts) (read provider client))
-    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+      (counts (mut-ref AuthorityCounts))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s counts) (read provider client))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976)))
 
+  (fn legal (s provider client compare counts)
     (save (path s "@/provider") provider)
     (save (path s "@/client") client)
     (for tier 0 2
-      (let baseline (select (== tier 0) "@/legal-dev" "@/legal-build"))
-      (let image (select compare "@/compare" baseline))
+      (let baseline (choose-text (== tier 0) "@/legal-dev" "@/legal-build"))
+      (let image (choose-text compare "@/compare" baseline))
       (build-image s (authority-command tier) image)
       (verify-both s image 0)
       (execute s image 0)
@@ -140,26 +172,32 @@
     (set! counts.programs (+ counts.programs 1))
     (return unit))
 
-  (fn denied
-    ((s (ref Launch))
+  (contract denied
+    (params
+      (s (mut-ref Launch))
       (provider (slice u8))
       (client (slice u8))
       (label (slice u8))
       (site (slice u8))
-      (counts (ref AuthorityCounts))) unit
-    (uses linux (write s counts) (read provider client label site))
-    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+      (counts (mut-ref AuthorityCounts))) (returns unit)
+    (uses
+      (trust Process.scoped-address) linux
+      (write s counts)
+      (read provider client label site))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976)))
 
+  (fn denied (s provider client label site counts)
     (let (mut oracle) (Cursor (lookup (path s "@/errors") label)))
-    (let status (decimal (split (ref oracle) 124)))
-    (let header (split (ref oracle) 124))
+    (let status (decimal (split (mut-ref oracle) 124)))
+    (let header (split (mut-ref oracle) 124))
     (need (and (!= status 0) (> (len oracle.data) 0)) label)
     (let location (join "--> " (join (path s (join "@/" site)) "\n")))
     (save (path s "@/provider") provider)
     (save (path s "@/client") client)
     (let image (path s "@/denied"))
     (remove image)
-    (let (mut first) (type (slice u8) ""))
+    (let (mut first) (type Cursor))
+    (set-text (mut-ref first) "")
     (for tier 0 2
       (execute s (args (authority-command tier) "-o @/denied") status)
       (no-output s image)
@@ -171,61 +209,97 @@
           (has s.errors oracle.data)) label)
       (if (== tier 0)
         (body
-          (set! first (join s.errors "")))
+          (set-text (mut-ref first) (join s.errors "")))
         (body
-          (require s (same s.errors first) "diagnostic tiers differ"))))
+          (require s (same s.errors first.data) "diagnostic tiers differ"))))
 
     (set! counts.rejections (+ counts.rejections 1))
     (return unit))
 
-  (fn authority ((s (ref Launch))) AuthorityCounts
-    (uses linux (write s))
-    (bounds (stack 196608) (heap 268435456) (steps 18446744073709551615))
+  (contract authority (params (s (mut-ref Launch))) (returns AuthorityCounts)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 196608) (heap 268435456) (steps 18446744073709551615)))
 
+  (fn authority (s)
     (fixtures s "test/runner/fixtures/authority.cases")
     (let hidden (load (path s "@/alias")))
     (let plain (opened hidden "Ticket" "Hidden"))
     (let (mut counts) (type AuthorityCounts))
-    (let (mut provider) (type (slice u8) ""))
-    (let (mut client) (type (slice u8) ""))
+    (let (mut provider) (type Cursor))
+    (set-text (mut-ref provider) "")
+    (let (mut client) (type Cursor))
+    (set-text (mut-ref client) "")
     (let (mut rows) (Cursor (load (path s "@/controls"))))
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
-      (let (mut row) (Cursor (split (ref rows) 10)))
-      (let kind (next-item (ref row)))
-      (let name (next-item (ref row)))
+      (let (mut row) (Cursor (split (mut-ref rows) 10)))
+      (let kind (next-item (mut-ref row)))
+      (let name (next-item (mut-ref row)))
       (if (same kind "program")
         (body
-          (set! provider (load (path s (join "@/" name))))
-          (set! client (load (path s (join "@/" row.data))))
-          (legal s provider client false (ref counts))
+          (set-text (mut-ref provider) (load (path s (join "@/" name))))
+          (set-text (mut-ref client) (load (path s (join "@/" row.data))))
+          (legal s provider.data client.data false (mut-ref counts))
           (when (same name "vault")
-            (legal s hidden client true (ref counts))
-            (legal s plain client true (ref counts))))
+            (legal s hidden client.data true (mut-ref counts))
+            (legal s plain client.data true (mut-ref counts))))
         (body
           (let boundary (same kind "boundary"))
-          (let (mut alternate) (type (slice u8) ""))
-          (when boundary (set! alternate (next-item (ref row))))
-          (let site (split (ref row) 124))
-          (let old (split (ref row) 124))
+          (let (mut alternate) (type Cursor))
+          (set-text (mut-ref alternate) "")
+          (when boundary (set-text (mut-ref alternate) (next-item (mut-ref row))))
+          (let site (split (mut-ref row) 124))
+          (let old (split (mut-ref row) 124))
           (if (same kind "provider")
             (body
               (denied s
-                (replacement provider old row.data) client name site
-                (ref counts)))
+                (replacement provider.data old row.data) client.data name site
+                (mut-ref counts)))
             (body
               (need (or boundary (same kind "client")) kind)
-              (let edited (replacement client old row.data))
-              (denied s provider edited name site (ref counts))
+              (let edited (replacement client.data old row.data))
+              (denied s provider.data edited name site (mut-ref counts))
               (when boundary
-                (denied s hidden edited alternate site (ref counts))
-                (legal s plain edited false (ref counts))))))))
+                (denied s hidden edited alternate.data site (mut-ref counts))
+                (legal s plain edited false (mut-ref counts))))))))
 
     (need (and (== counts.programs 55) (== counts.rejections 122)) "authority coverage")
     (return counts))
 
-  (fn field-aliases
-    ((s (ref Launch))
+  (contract fresh-setup (params (text (slice u8)) (suffix (slice u8)))
+    (returns (slice u8))
+    (uses linux (read text suffix))
+    (bounds (stack 8192) (heap 1048576) (steps 1152921504606846976)))
+
+  (fn fresh-setup (text suffix)
+    (let buf (mmap (* (len text) 4)))
+    (let (mut n) (type u64 0))
+    (let (mut i) (type u64 0))
+    (while (< i (len text))
+      (decreases (- (len text) i))
+      (let (mut end) i)
+      (while (and (< end (len text)) (>= (at text end) 97) (<= (at text end) 122))
+        (decreases (- (len text) end))
+        (set! end (+ end 1)))
+
+      (when (== end i) (set! end (+ end 1)))
+      (let word (window text i (- end i)))
+      (set! n (append buf n word))
+      (when
+        (and
+          (>= (at word 0) 97)
+          (<= (at word 0) 122)
+          (or
+            (has text (join "(mut " (join word ")")))
+            (and (same word "line") (> i 0) (== (at text (- i 1)) 32))))
+        (set! n (append buf n suffix)))
+      (set! i end))
+
+    (return (window buf 0 n)))
+
+  (contract field-aliases
+    (params
+      (s (mut-ref Launch))
       (sealed (slice u8))
       (plain (slice u8))
       (owner (slice u8))
@@ -234,25 +308,34 @@
       (member (slice u8))
       (boxed bool)
       (guarded bool)
-      (counts (ref AuthorityCounts))) unit
-    (uses linux (write s counts) (read sealed plain owner name setup member))
-    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+      (counts (mut-ref AuthorityCounts))) (returns unit)
+    (uses
+      (trust Process.scoped-address) linux
+      (write s counts)
+      (read sealed plain owner name setup member))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn field-aliases (s sealed plain owner name setup member boxed guarded counts)
     (let source
       (load
-        (select boxed "test/runner/fixtures/boxed_alias.in"
+        (choose-text boxed "test/runner/fixtures/boxed_alias.in"
           "test/runner/fixtures/field_alias.in")))
     (let imported (replacement source "$owner" owner))
     (let typed (replacement imported "$type" name))
-    (let client (replacement typed "$setup" setup))
+    (let fresh
+      (replacement (replacement typed "$setup" setup) "$fresh" (fresh-setup setup "2")))
+    (let (mut text) (Cursor fresh))
+    (when boxed
+      (set-text (mut-ref text) (replacement fresh "$last" (fresh-setup setup "3"))))
+    (let client text.data)
     (let file "@/loan.blade")
     (let positive
       (replacement client "$access"
-        (select boxed "(set! parcel.slot obj)" "(set! copy snapshot)")))
+        (choose-text boxed "(let received (Box obj3))" "(let received snapshot)")))
     (save (path s file) positive)
     (for i 0 3
-      (let mode (select (== i 0) "dev" "build"))
-      (let cc (select (== i 2) "build/blade1 build" (compile-mode mode)))
+      (let mode (choose-text (== i 0) "dev" "build"))
+      (let cc (choose-text (== i 2) "build/blade1 build" (compile-mode mode)))
       (let strict (args cc "--nonfunc --invariants"))
       (if (and boxed guarded)
         (body
@@ -272,40 +355,64 @@
     (let fields
       "(let leaked loan.$field)|(let leaked snapshot.$field)|(let alias (ref copy)) (let leaked alias.$field)|(set! copy.$field 1)")
     (let nested (load "test/runner/fixtures/boxed_alias.cases"))
-    (let (mut probes) (Cursor (select boxed nested fields)))
+    (let (mut probes) (Cursor (choose-text boxed nested fields)))
     (for i 0 (select boxed 13 4)
-      (let (mut row) (Cursor (split (ref probes) (select boxed 10 124))))
+      (let (mut row) (Cursor (split (mut-ref probes) (select boxed 10 124))))
       (let (mut storage) false)
       (when boxed
-        (let kind (split (ref row) 124))
+        (let kind (split (mut-ref row) 124))
         (set! storage (same kind "storage"))
         (need (or storage (same kind "field")) kind))
       (let reason
-        (select storage "error[E023]: private record storage"
+        (choose-text storage "error[E023]: private record storage"
           "error[E023]: private record representation"))
-      (let (mut leak) (type (slice u8) row.data))
-      (when (not storage) (set! leak (replacement row.data "$field" member)))
-      (save (path s file) (replacement client "$access" leak))
+      (let (mut leak) (type Cursor))
+      (set-text (mut-ref leak) (join row.data ""))
+      (when (not storage)
+        (set-text (mut-ref leak) (replacement row.data "$field" member)))
+      (save (path s file) (replacement client "$access" leak.data))
       (let (mut modes) (Cursor "dev build release"))
-      (let (mut first) (type (slice u8) ""))
+      (let (mut first) (type Cursor))
+      (set-text (mut-ref first) "")
       (for j 0 3
-        (let cc (compile-mode (next-item (ref modes))))
+        (let cc (compile-mode (next-item (mut-ref modes))))
         (build-image s (args cc (args plain file)) "@/allowed")
         (reject s (args cc (args sealed file)) 23 reason)
         (require s (and (has s.errors (path s file)) (exact-line s.errors reason)) name)
         (if (== j 0)
           (body
-            (set! first (join s.errors "")))
+            (set-text (mut-ref first) (join s.errors "")))
           (body
-            (require s (same first s.errors) "private field diagnostic parity")))
+            (require s (same first.data s.errors) "private field diagnostic parity")))
         (set! counts.rejections (+ counts.rejections 1))))
 
     (need (== (len probes.data) 0) "private field probes"))
 
-  (fn opaque ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+  (contract map-constructor-name (params (text (slice u8))) (returns (slice u8))
+    (uses linux (read text))
+    (bounds (stack 32768) (heap 4194304) (steps 1152921504606846976)))
 
+  (fn map-constructor-name (text)
+    (let out (mmap (* 3 (len text))))
+    (let (mut offset) (type u64 0))
+    (let (mut n) (type u64 0))
+    (while (< offset (len text))
+      (decreases (- (len text) offset))
+      (let tail (rest text offset))
+      (let count (find tail "Map"))
+      (set! n (append out n (window tail 0 count)))
+      (set! offset (+ offset count))
+      (when (< offset (len text))
+        (set! n (append out n "PublicMap"))
+        (set! offset (+ offset 3))))
+
+    (return (window out 0 n)))
+
+  (contract opaque (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615)))
+
+  (fn opaque (s)
     (let (mut rows) (type Cursor (Cursor (load "test/runner/fixtures/opaque.cases"))))
     (let (mut images) (type u64 0))
     (let (mut rejected) (predictor-boundary s))
@@ -313,18 +420,18 @@
     (let (mut boxes) (type AuthorityCounts))
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
-      (let (mut row) (type Cursor (Cursor (split (ref rows) 10))))
-      (let stem (split (ref row) 124))
-      (let owner (split (ref row) 124))
-      (let name (split (ref row) 124))
-      (let hidden (split (ref row) 124))
-      (let policy (split (ref row) 124))
+      (let (mut row) (type Cursor (Cursor (split (mut-ref rows) 10))))
+      (let stem (split (mut-ref row) 124))
+      (let owner (split (mut-ref row) 124))
+      (let name (split (mut-ref row) 124))
+      (let hidden (split (mut-ref row) 124))
+      (let policy (split (mut-ref row) 124))
       (let guarded (same policy "inv"))
       (need (or guarded (same policy "none")) policy)
-      (let setup (split (ref row) 124))
-      (let member (split (ref row) 124))
-      (let ctor (split (ref row) 124))
-      (let view (split (ref row) 124))
+      (let setup (split (mut-ref row) 124))
+      (let member (split (mut-ref row) 124))
+      (let ctor (split (mut-ref row) 124))
+      (let view (split (mut-ref row) 124))
       (let lib (join "std/" (join stem ".blade")))
       (let client
         (join "test/blade/stdlib/std_"
@@ -332,13 +439,29 @@
       (let sealed (args row.data lib))
       (let plain (args row.data "@/open.blade"))
       (save (path s "@/open.blade") (opened (load lib) name hidden))
-      (field-aliases s sealed plain owner name setup member false guarded (ref loans))
-      (field-aliases s sealed plain owner name setup member true guarded (ref boxes))
-      (set! rejected
-        (+ rejected (private-record s sealed plain owner name setup member ctor view)))
+      (field-aliases s sealed plain owner name setup member false guarded
+        (mut-ref loans))
+      (field-aliases s sealed plain owner name setup member true guarded
+        (mut-ref boxes))
+      (if (same name "Map")
+        (body
+          (save (path s "@/sealed-map") (map-constructor-name (load lib)))
+          (save
+            (path s "@/open-map")
+            (map-constructor-name (load (path s "@/open.blade"))))
+          (set! rejected
+            (+ rejected
+              (private-record s "@/sealed-map" "@/open-map" owner "PublicMap"
+                (map-constructor-name setup) member
+                (map-constructor-name ctor) view))))
+        (body
+          (set! rejected
+            (+ rejected
+              (private-record s sealed plain owner name setup member ctor view)))))
       (let (mut modes) (type Cursor (Cursor "dev build release")))
       (for i 0 3
-        (let cc (args (compile-mode (next-item (ref modes))) "--nonfunc --invariants"))
+        (let cc
+          (args (compile-mode (next-item (mut-ref modes))) "--nonfunc --invariants"))
         (compare-images s cc sealed plain client)
         (when (< i 2) (verify-both s "@/sealed" 0))
         (set! images (+ images 1))))

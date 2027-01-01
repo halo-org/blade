@@ -7,101 +7,137 @@
 
   (axiom target-info (nr 4) (args name info))
 
-  (struct PathName
-    (name (slice u8)))
+  (struct Span
+    (start u64)
+    (size u64))
 
   (struct Member
-    (file (slice u8))
-    (name (slice u8))
-    (imports (slice u8))
+    (file Span)
+    (name Span)
+    (imports Span)
     (component u64))
 
-  (fn connect-module ((members (mut-slice Member)) (i u64) (file (slice u8)) (sep u8))
-    unit
-    (uses linux (write members) (read file))
-    (bounds (stack 16384) (heap 33554432) (steps 18446744073709551615))
+  (contract part (params (bytes (slice u8)) (range Span)) (returns (slice u8))
+    (uses (read bytes range))
+    (bounds (stack 96) (steps 128)))
 
+  (fn part (bytes range) (window bytes range.start range.size))
+
+  (contract connect-module
+    (params
+      (members (mut-slice Member))
+      (i u64)
+      (file (slice u8))
+      (sep u8)
+      (begin u64)
+      (metadata (mut-slice u8))
+      (used u64)) (returns u64)
+    (uses linux (write members metadata) (read file))
+    (bounds (stack 16384) (heap 33554432) (steps 18446744073709551615)))
+
+  (fn connect-module (members i file sep begin metadata used)
     (let path-name (mmap (len file)))
     (for j 0 (len file)
       (let b (at file j))
       (set! (at path-name j) (select (and (== sep 32) (== b 9)) (u8 32) b)))
 
     (let (mut input) (Cursor (load path-name)))
-    (let header (split (ref input) 10))
+    (let header (split (mut-ref input) 10))
     (need (and (> (len header) 8) (== (find header "(module ") 0)) file)
     (let name (rest header 8))
     (let offset (find input.data "(import"))
     (need (< offset (len input.data)) file)
     (let (mut tail) (Cursor (rest input.data (+ offset 7))))
-    (let list (split (ref tail) 41))
+    (let list (split (mut-ref tail) 41))
     (let imports (mmap (+ (len list) 1)))
     (for j 0 (len list)
       (let b (at list j))
-      (set! (at imports j) (select (<= b 32) (u8 10) b)))
+      (set! (at imports j) b)
+      (when (<= b 32) (set! (at imports j) 10)))
 
     (set! (at imports (len list)) 10)
-    (set! (at members i) (Member file name imports i))
+    (let boundary (append metadata used name))
+    (let end (append metadata boundary imports))
+    (set!
+      (at members i)
+      (Member
+        (Span begin (len file))
+        (Span used (len name))
+        (Span boundary (len imports)) i))
     (for j 0 i
       (let other (at members j))
       (when
         (and
           (!= other.component i)
-          (or (exact-line other.imports name) (exact-line imports other.name)))
+          (or
+            (exact-line (part metadata other.imports) name)
+            (exact-line imports (part metadata other.name))))
         (for k 0 i
           (when (== (at members k component) other.component)
             (set! (at members k component) i)))))
 
-    (return unit))
+    (return end))
 
-  (fn source-shards ((files (slice u8)) (sep u8) (limit u64)) (slice Cursor)
+  (contract source-shards (params (files (slice u8)) (sep u8) (limit u64))
+    (returns (slice u8))
     (uses linux (read files))
-    (bounds (stack 65536) (heap 536870912) (steps 18446744073709551615))
+    (bounds (stack 65536) (heap 536870912) (steps 18446744073709551615)))
 
+  (fn source-shards (files sep limit)
     (let (mut members) (type (array Member 256)))
+    (let metadata (mmap 33554432))
+    (let (mut used) (type u64 0))
     (let (mut rows) (Cursor files))
     (let (mut count) (type u64 0))
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
       (need (< count (len members)) "too many standard sources")
-      (connect-module members count (split (ref rows) sep) sep)
+      (let begin (- (len files) (len rows.data)))
+      (let file (split (mut-ref rows) sep))
+      (set! used (connect-module members count file sep begin metadata used))
       (set! count (+ count 1)))
 
     (need (> count 0) "empty standard group")
-    (let shards (view-as Cursor (mmap (* count 16))))
-    (let (mut group) (type u64 0))
+    (let shards (mmap (+ (len files) count 1)))
+    (let (mut end) (type u64 0))
     (let (mut size) (type u64 0))
+    (let (mut previous-isolated) false)
     (for i 0 count
       (when (== i (at members i component))
-        (let (mut part) (type (slice u8) ""))
         (let (mut total) (type u64 0))
+        (let (mut isolate) false)
         (for j 0 count
           (when (== i (at members j component))
-            (let file (at members j file))
-            (if (== sep 10)
-              (body
-                (set! part (join part (join file "\n"))))
-              (body
-                (set! part (args part file))))
+            (when (same (part metadata (at members j name)) "IoUring")
+              (set! isolate true))
             (set! total (+ total 1))))
 
         (need (<= total limit) "standard import component too large")
-        (when (> (+ size total) limit)
-          (set! group (+ group 1))
+        (when (and (> size 0) (or previous-isolated isolate (> (+ size total) limit)))
+          (set! (at shards end) 0)
+          (set! end (+ end 1))
           (set! size 0))
-        (let prior (at shards group data))
-        (if (== sep 10)
-          (body
-            (set! (at shards group data) (join prior part)))
-          (body
-            (set! (at shards group data) (args prior part))))
-        (set! size (+ size total))))
+        (set! previous-isolated isolate)
+        (for j 0 count
+          (when (== i (at members j component))
+            (when (and (!= sep 10) (> size 0))
+              (set! (at shards end) 32)
+              (set! end (+ end 1)))
+            (let file (part files (at members j file)))
+            (set! end (append shards end file))
+            (when (== sep 10)
+              (set! (at shards end) 10)
+              (set! end (+ end 1)))
+            (set! size (+ size 1))))))
 
-    (return (window shards 0 (+ group 1))))
+    (set! (at shards end) 0)
+    (window shards 0 (+ end 1)))
 
-  (fn module-files ((dir (slice u8))) (slice u8)
+  (contract module-files (params (dir (slice u8))) (returns (slice u8))
     (uses linux (read dir))
-    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615)))
 
+  (fn module-files (dir)
     (let list (ordered-sources dir true ""))
     (when (== (len list) 0) (return ""))
     (let trimmed (window list 0 (- (len list) 1)))
@@ -112,42 +148,46 @@
 
     (return out))
 
-  (fn file-type ((file (slice u8))) u64
+  (contract file-type (params (file (slice u8))) (returns u64)
     (uses linux (syscall link-info) (read file))
-    (bounds (stack 8192) (steps 1099511627776))
+    (bounds (stack 8192) (steps 1099511627776)))
 
+  (fn file-type (file)
     (let (mut name) (type (array u8 4096)))
     (let (mut info) (type (array u64 32)))
     (set! (at name (append name 0 file)) 0)
     (need (== (syscall2 6 (ptr name) (ptr (view-as u8 info))) 0) file)
     (return (& (>> (at info 3) 12) 15)))
 
-  (fn target-type ((file (slice u8))) u64
+  (contract target-type (params (file (slice u8))) (returns u64)
     (uses linux (syscall target-info) (read file))
-    (bounds (stack 8192) (steps 1099511627776))
+    (bounds (stack 8192) (steps 1099511627776)))
 
+  (fn target-type (file)
     (let (mut name) (type (array u8 4096)))
     (let (mut info) (type (array u64 32)))
     (set! (at name (append name 0 file)) 0)
     (when (!= (syscall2 4 (ptr name) (ptr (view-as u8 info))) 0) (return 0))
     (& (>> (at info 3) 12) 15))
 
-  (fn source-catalog () (slice u8)
+  (contract source-catalog (params) (returns (slice u8))
     (uses linux)
-    (bounds (stack 131072) (heap 268435456) (steps 18446744073709551615))
+    (bounds (stack 131072) (heap 268435456) (steps 18446744073709551615)))
 
+  (fn source-catalog ()
     (return (catalog "compiler std examples bench grammar test" false)))
 
-  (fn catalog ((paths (slice u8)) (links bool)) (slice u8)
+  (contract catalog (params (paths (slice u8)) (links bool)) (returns (slice u8))
     (uses linux (read paths))
-    (bounds (stack 65536) (heap 268435456) (steps 18446744073709551615))
+    (bounds (stack 65536) (heap 268435456) (steps 18446744073709551615)))
 
-    (collect paths 32 links true))
+  (fn catalog (paths links) (collect paths 32 links true))
 
-  (fn earlier-path ((a (slice u8)) (b (slice u8))) bool
+  (contract earlier-path (params (a (slice u8)) (b (slice u8))) (returns bool)
     (uses (read a b))
-    (bounds (stack 1024) (steps 1099511627776))
+    (bounds (stack 1024) (steps 1099511627776)))
 
+  (fn earlier-path (a b)
     (for i 0 (len a)
       (when (>= i (len b)) (return false))
       (let x (at a i))
@@ -156,49 +196,60 @@
 
     (< (len a) (len b)))
 
-  (fn ordered-sources ((root (slice u8)) (recursive bool) (exclude (slice u8)))
-    (slice u8)
+  (contract ordered-sources
+    (params (root (slice u8)) (recursive bool) (exclude (slice u8)))
+    (returns (slice u8))
     (uses linux (read root exclude))
-    (bounds (stack 196608) (heap 536870912) (steps 18446744073709551615))
+    (bounds (stack 196608) (heap 536870912) (steps 18446744073709551615)))
 
-    (let (mut files) (type Cursor (Cursor (collect root 10 true recursive))))
-    (let (mut rows) (type (array PathName 2048)))
+  (fn ordered-sources (root recursive exclude)
+    (let names (collect root 10 true recursive))
+    (let (mut files) (Cursor names))
+    (let (mut rows) (type (array Span 2048)))
     (let (mut n) (type u64 0))
     (let out (mmap (+ (len files.data) 1)))
     (while (> (len files.data) 0)
       (decreases (len files.data))
-      (let file (split (ref files) 10))
+      (let start (- (len names) (len files.data)))
+      (let file (split (mut-ref files) 10))
       (when
         (and
           (>= (len file) 6)
           (same (rest file (- (len file) 6)) ".blade")
           (or (== (len exclude) 0) (!= (find file exclude) 0)))
         (let (mut i) (type u64 n))
-        (while (and (> i 0) (earlier-path file (at rows (- i 1) name)))
+        (while (and (> i 0) (earlier-path file (part names (at rows (- i 1)))))
           (decreases i)
           (set! (at rows i) (at rows (- i 1)))
           (set! i (- i 1)))
 
-        (set! (at rows i) (PathName file))
+        (set! (at rows i) (Span start (len file)))
         (set! n (+ n 1))))
 
     (let (mut end) (type u64 0))
     (for i 0 n
-      (set! end (append out (append out end (at rows i name)) "\n")))
+      (set! end (append out end (part names (at rows i))))
+      (set! end (append out end "\n")))
 
     (return (window out 0 end)))
 
-  (fn collect ((paths (slice u8)) (separator u8) (links bool) (recursive bool))
-    (slice u8)
+  (contract collect
+    (params (paths (slice u8)) (separator u8) (links bool) (recursive bool))
+    (returns (slice u8))
     (uses linux (read paths))
-    (bounds (stack 49152) (heap 268435456) (steps 18446744073709551615))
+    (bounds (stack 49152) (heap 268435456) (steps 18446744073709551615)))
 
-    (let (mut pending) (type (array PathName 1024)))
+  (fn collect (paths separator links recursive)
+    (let (mut pending) (type (array Span 1024)))
+    (let names (mmap 4194304))
+    (let (mut used) (type u64 0))
     (let (mut roots) (type Cursor (Cursor paths)))
     (let (mut end) (type u64 0))
     (while (> (len roots.data) 0)
       (decreases (len roots.data))
-      (set! (at pending end) (PathName (split (ref roots) separator)))
+      (let root (split (mut-ref roots) separator))
+      (set! (at pending end) (Span used (len root)))
+      (set! used (append names used root))
       (set! end (+ end 1)))
 
     (let buf (mmap 262144))
@@ -206,7 +257,7 @@
     (let (mut i) (type u64 0))
     (while (< i end)
       (decreases (- (len pending) i))
-      (let dir (at pending i name))
+      (let dir (join (part names (at pending i)) ""))
       (let prefix (join dir "/"))
       (let data (directory-data dir))
       (let (mut pos) (type u64 0))
@@ -216,14 +267,15 @@
         (let width (+ (u64 (at row 16)) (<< (u64 (at row 17)) 8)))
         (need (and (> width 19) (<= width (len row))) dir)
         (let (mut file) (type Cursor (Cursor (window row 19 (- width 19)))))
-        (let leaf (split (ref file) 0))
+        (let leaf (split (mut-ref file) 0))
         (when (!= (at leaf 0) 46)
           (let path-name (join prefix leaf))
           (let (mut kind) (type u64 (at row 18)))
           (when (== kind 0) (set! kind (file-type path-name)))
           (when (and recursive (== kind 4))
             (need (< end (len pending)) "runner directory limit")
-            (set! (at pending end) (PathName path-name))
+            (set! (at pending end) (Span used (len path-name)))
+            (set! used (append names used path-name))
             (set! end (+ end 1)))
           (let blade
             (and (>= (len leaf) 6) (same (rest leaf (- (len leaf) 6)) ".blade")))

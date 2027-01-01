@@ -2,11 +2,16 @@
   (export target-image wasm-suite)
   (import Process NativeTest Fixtures LibraryCases)
 
-  (fn target-image
-    ((s (ref Launch)) (target (slice u8)) (file (slice u8)) (image (slice u8))) unit
-    (uses linux (write s) (read target file image))
-    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+  (contract target-image
+    (params
+      (s (mut-ref Launch))
+      (target (slice u8))
+      (file (slice u8))
+      (image (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read target file image))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976)))
 
+  (fn target-image (s target file image)
     (let options (args (join "build --target=" target) file))
     (build-image s (args "build/blade0" options) "@/reference")
     (let expected (load (path s "@/reference")))
@@ -17,18 +22,20 @@
     (when (same target "arm64") (executable s (path s image)))
     (return unit))
 
-  (fn signed-constants
-    ((s (ref Launch)) (good (slice u8)) (cases (slice u8)) (status u64)) u64
-    (uses linux (write s) (read good cases))
-    (bounds (stack 131072) (heap 33554432) (steps 4611686018427387904))
+  (contract signed-constants
+    (params (s (mut-ref Launch)) (good (slice u8)) (cases (slice u8)) (status u64))
+    (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read good cases))
+    (bounds (stack 131072) (heap 33554432) (steps 4611686018427387904)))
 
+  (fn signed-constants (s good cases status)
     (let (mut code) (type (array u8 39)))
     (let start (append code 0 (window good 0 32)))
     (let (mut values) (Cursor cases))
     (let (mut count) (type u64 0))
     (while (> (len values.data) 0)
       (decreases (len values.data))
-      (let bytes (hex-bytes (next-item (ref values))))
+      (let bytes (hex-bytes (next-item (mut-ref values))))
       (let n (len bytes))
       (need (and (> n 0) (<= n 6)) "i32.const width")
       (let end (append code start bytes))
@@ -41,17 +48,19 @@
 
     count)
 
-  (fn validator-case
-    ((s (ref Launch))
+  (contract validator-case
+    (params
+      (s (mut-ref Launch))
       (good (slice u8))
       (body-bytes (slice u8))
       (memory bool)
-      (accepted bool)) unit
-    (uses linux (write s) (read good body-bytes))
-    (bounds (stack 131072) (heap 33554432) (steps 4611686018427387904))
+      (accepted bool)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read good body-bytes))
+    (bounds (stack 131072) (heap 33554432) (steps 4611686018427387904)))
 
+  (fn validator-case (s good body-bytes memory accepted)
     (let exports (hex-bytes "0503010002070e0201660000066d656d6f72790200"))
-    (let head (select memory (join (window good 0 19) exports) (window good 0 26)))
+    (let head (choose-text memory (join (window good 0 19) exports) (window good 0 26)))
     (let n (len body-bytes))
     (need (< n 125) "single-byte code section size")
     (let (mut sizes) (type (array u8 4)))
@@ -62,16 +71,18 @@
     (let code (join body-bytes (hex-bytes "0b")))
     (save (path s "@/module") (join head (join sizes code)))
     (for i 0 2
-      (let validator (select (== i 0) "@/validate" "@/validate-dev"))
+      (let validator (choose-text (== i 0) "@/validate" "@/validate-dev"))
       (execute s (args validator "@/module") (u64 (not accepted)))
       (require s (and (== (len s.output) 0) (== (len s.errors) 0)) validator))
 
     (return unit))
 
-  (fn validate-limits ((s (ref Launch)) (good (slice u8)) (accepted bool)) u64
-    (uses linux (write s) (read good))
-    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+  (contract validate-limits
+    (params (s (mut-ref Launch)) (good (slice u8)) (accepted bool)) (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read good))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615)))
 
+  (fn validate-limits (s good accepted)
     (let (mut count) (type u64 0))
     (for n 1 128
       (let (mut group) (type (array u8 3)))
@@ -83,22 +94,22 @@
         (set! (at access 0) (u8 op))
         (set! (at access 1) (u8 (- n (u64 accepted))))
         (let value (hex-bytes "4101"))
-        (let before (select (== op 32) "" value))
-        (let after (select (== op 33) value ""))
+        (let before (choose-text (== op 32) "" value))
+        (let after (choose-text (== op 33) value ""))
         (validator-case s good
           (join group (join before (join access after))) false accepted)
         (set! count (+ count 1))))
 
     (let (mut offsets) (Cursor "00 7f 8001 ff7f 808001 ffffffff0f"))
     (for i 0 6
-      (let offset (hex-bytes (next-item (ref offsets))))
+      (let offset (hex-bytes (next-item (mut-ref offsets))))
       (let (mut ops) (Cursor "40 45 54 58"))
       (for j 0 4
-        (let op (decimal (next-item (ref ops))))
+        (let op (decimal (next-item (mut-ref ops))))
         (let store (>= op 54))
         (let natural (select (or (== op 40) (== op 54)) (u64 2) (u64 0)))
-        (let prefix (hex-bytes (select store "0041004101" "004100")))
-        (let suffix (select store (hex-bytes "4100") ""))
+        (let prefix (hex-bytes (choose-text store "0041004101" "004100")))
+        (let suffix (choose-text store (hex-bytes "4100") ""))
         (for align 0 4
           (let (mut access) (type (array u8 2)))
           (set! (at access 0) (u8 op))
@@ -111,10 +122,11 @@
     (need (== count (select accepted 429 477)) "Wasm local and memory limits")
     (return count))
 
-  (fn wasm-suite ((s (ref Launch))) unit
-    (uses linux (write s))
-    (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
+  (contract wasm-suite (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615)))
 
+  (fn wasm-suite (s)
     (let validator "test/wasm32_native/validate_wasm.blade")
     (canonical s validator)
     (build-image s (args "build/blade_rel --internal-release" validator) "@/validate")
@@ -127,24 +139,24 @@
     (let (mut checks) (type u64 0))
     (while (> (len files.data) 0)
       (decreases (len files.data))
-      (let file (next-item (ref files)))
+      (let file (next-item (mut-ref files)))
       (when (not (same validator file))
         (target-image s "wasm32" file "@/module")
         (execute s "@/validate @/reference" 0)
         (set! checks (+ checks 3))))
 
     (let (mut rows) (type Cursor (Cursor (load "test/runner/wasm.cases"))))
-    (let good (hex-bytes (split (ref rows) 10)))
+    (let good (hex-bytes (split (mut-ref rows) 10)))
     (let file (path s "@/module"))
     (save file good)
     (execute s "@/validate @/module" 0)
     (let (mut controls) (type u64 0))
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
-      (let (mut row) (type Cursor (Cursor (split (ref rows) 10))))
-      (let name (next-item (ref row)))
-      (let offset (decimal (next-item (ref row))))
-      (let drop (decimal (next-item (ref row))))
+      (let (mut row) (type Cursor (Cursor (split (mut-ref rows) 10))))
+      (let name (next-item (mut-ref row)))
+      (let offset (decimal (next-item (mut-ref row))))
+      (let drop (decimal (next-item (mut-ref row))))
       (let bad (replace-bytes good offset drop (hex-bytes row.data)))
       (need (not (same good bad)) name)
       (let mutant (join "@/" name))
