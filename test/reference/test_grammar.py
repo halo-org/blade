@@ -163,7 +163,7 @@ def negatives():
                  '(spec (ensures true) (requires true))', '(proof (return n))', '(proof (by))',
                  '(body)', '(requires true)', '(invariant true)', '(uses)']:
         yield function(slots=slot)
-    for bad in ['(stack x)', '(bounds (steps 1))', '(bounds (heap 0) (stack 1) (steps 10))',
+    for bad in ['(stack x)', '(bounds (steps))', '(bounds (heap 0) (stack 1) (steps 10))',
                 '(bounds (stack 0) (heap 0))', '(bounds (stack -1) (heap 0) (steps 1))']:
         yield function(bounds=bad)
     for stmt in ['(let x)', '(var x)', '(set! x 1 n) (return n)', '(set! 3 n)', '(set! (old n) n)',
@@ -273,7 +273,7 @@ def positives():
 
 
 def grammar_controls(grammar):
-    assert grammar.count == 71
+    assert grammar.count == 85
     # None of the old heads may have an action, even in unreachable contexts.
     rows = grammar.machine()
     for word in ('call', 'put', 'var', 'field', 'meta', 'input-node'):
@@ -345,7 +345,10 @@ def canonical_tokens(stream):
 def check_machine(exe, full, core):
     valid, invalid = predict.check_predictions(full)
     core_valid, core_invalid = predict.check_predictions(core)
-    assert core_valid <= valid
+    # A shared continuation can be reached through a vec alternative in
+    # Full but through a different prefix in Core. Exercise both witnesses.
+    assert all(full.accepts(stream) for stream in core_valid)
+    valid |= core_valid
     assert not (valid & core_invalid)
     # A few synthetic expansions spelling '(' followed by a name re-lex
     # as a fused head. Compare the actual scanner stream to native output.
@@ -1652,13 +1655,19 @@ def recovery_boundaries(cli, grammars):
         elif child.startswith('(proof '):
             note = ("  = note: expected '(assert ...)', '(by ...)', '(decreases ...)', "
                     "'(show ...)' or ')'")
+        # Inferred fields share entry with a list of quality names. An
+        # identifier can now continue the entry. Use an integer instead.
+        bad, other = 'illegal', '99'
+        if left.rstrip().endswith(('(header T)', '(size u32)')):
+            bad, other = other, bad
+            note += " or 'identifier'"
         # A second illegal sibling makes it observable if error recovery
         # reports a later token instead of the first bad continuation.
         # The invalid head fuses with '(' across a CRLF. Highlight the
         # head on the next line, not the opening delimiter on this one.
         variants = ((suffix, None, line, 6, 0),
                     ('', 'unexpected end of file', line, 6, 1),
-                    ('illegal 99' + suffix, "syntax error: unexpected 'illegal'", line, 6, 7),
+                    (f'{bad} {other}' + suffix, f"syntax error: unexpected '{bad}'", line, 6, len(bad)),
                     ('( \r\n  import bad)' + suffix, "syntax error: unexpected 'import'", line + 1, 3, 6))
         for tail, reason, row, col, width in variants:
             text = prefix + tail

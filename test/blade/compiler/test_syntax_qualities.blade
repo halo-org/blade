@@ -1,0 +1,248 @@
+(module SyntaxQualities
+  (export main)
+  (import Lex Parse Fmt Check Diag Normalize)
+
+  (const Quality u32 1)
+
+  (const Secret u32 2)
+
+  (const Invariant u32 4)
+
+  (const Extent u32 8)
+
+  (const Cost u32 16)
+
+  (const SyntaxError u32 32)
+
+  (const ContextError u32 64)
+
+  (fn features ((src (slice u8)) (tree (slice Node))) u32
+    (uses (read src tree))
+    (bounds (stack 4096) (steps 549755813888))
+
+    (let (mut sites) (type (array u32 5)))
+    (when (!= (syntax-features src tree sites) 0) (return ContextError))
+    (let (mut mask) (type u32))
+    (for kind 0 5
+      (when (!= (at sites kind) 0) (set! mask (| mask (<< (u32 1) (u32 kind))))))
+
+    mask)
+
+  (fn accepts ((src (slice u8)) (want u32)) bool
+    (uses (read src))
+    (bounds (stack 65536) (steps 9007199254740992))
+
+    (let (mut tokens) (type (array Token 512)))
+    (let (mut tree) (type (array Node 512)))
+    (let (mut info) (type (array u32 128)))
+    (let (mut formatted) (type (array u8 4096)))
+    (let (mut again) (type (array u8 4096)))
+    (let count (lex src tokens))
+    (when (== count 0) (return false))
+    (let ts (window tokens 0 count))
+    (let size (parse ts tree))
+    (let expected (!= want SyntaxError))
+    (when (!= expected (!= size 0)) (return false))
+    (when (!= expected (== (parse-diagnose ts info) 0)) (return false))
+    (when (not expected) (return true))
+    (when (!= want (features src (window tree 0 size))) (return false))
+    (let n (fmt src (window tree 0 size) formatted))
+    (when (== n 0) (return false))
+    (let canon (window formatted 0 n))
+    (let n2 (lex canon tokens))
+    (when (!= n2 count) (return false))
+    (when (!= size (parse (window tokens 0 n2) tree)) (return false))
+    (when (!= want (features canon (window tree 0 size))) (return false))
+    (when (!= n (fmt canon (window tree 0 size) again)) (return false))
+    (return (equal-bytes canon (window again 0 n))))
+
+  (fn expect ((code u64) (want u32) (src (slice u8))) unit
+    (uses linux (read src))
+    (bounds (stack 131072) (steps 18014398509481984))
+
+    (when (not (accepts src want))
+      (let _ (exit-group code))))
+
+  (fn compact ((src (slice u8)) (present bool) (kind u32)) bool
+    (uses linux (read src))
+    (bounds (stack 65536) (steps 9007199254740992))
+
+    (let (mut tokens) (type (array Token 128)))
+    (let (mut tree) (type (array Node 128)))
+    (let (mut scratch) (type (array u32 512)))
+    (let n (parse (window tokens 0 (lex src tokens)) tree))
+    (when (== n 0) (return false))
+    (set! (at tree 0 flat) Destination.Compact)
+    (when (== (normalize "bounds" src tree n scratch) 0) (return false))
+    (let count (u64 (at tree 0 end)))
+    (assert (<= count 128))
+    (for i 0 count
+      (when (== (at tree i kind) Tok.Bounds)
+        (when (!= present (!= (at tree i size) 0)) (return false))
+        (let (mut root) (+ i 1))
+        (when (== (at tree root kind) Tok.Heap) (set! root (at tree root end)))
+        (return
+          (and
+            (== (at tree root kind) kind)
+            (== (& (at tree root flat) 0xff000000) StepsLiteral)
+            (== (at tree root end) (at tree i end))))))
+
+    false)
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 262144) (steps 18446744073709551615))
+
+    (expect 1 Quality
+      "(module M (export) (import) (struct Ticket (no-copy) (serial u64)))")
+    (expect 2
+      (| Quality Secret)
+      "(module M (export) (import) (struct Key (sealed linear secret) (bytes (array u8 32))))")
+    (expect 3
+      (| Quality Secret)
+      "(module M (export) (import) (struct Key (sealed) (linear) (secret) (local) (bytes (array u8 32))))")
+    (expect 4 Quality
+      "(module M (export) (import) (struct Token (generic T) (owns T) (id u64)))")
+    (expect 5
+      (| Quality Secret)
+      "(module M (export) (import) (enum Option (generic (T (allow linear secret local))) (sealed) (secret) u8 (None 0) (Some 1 T)))")
+    (expect 6 Quality
+      "(module M (export) (import) (enum Reply (no-copy) u32 (Error 0) (Done 1 u64)))")
+    (expect 7
+      (| Quality Invariant)
+      "(module M (export) (import) (struct Replica (sealed) (invariant (<= self.term self.commit) (> self.commit 0)) (term u64) (commit u64)))")
+    (expect 8
+      (| Quality Invariant)
+      "(module M (export) (import) (struct Pair (sealed) (invariant true) (layout 16 8) (lo u64 0) (hi u64 8)))")
+    (expect 9 Invariant
+      "(module M (export) (import) (type Port (u16 (where (and (> it 0) (<= it 65535))))))")
+    (expect 10 Secret
+      "(module M (export) (import) (type Key (secret u64)) (type Buffer (array (secret u8) 16)))")
+    (expect 11 Secret
+      "(module M (export) (import) (contract release (params (secret (secret u64))) (returns u64)) (fn release (secret) (declassify secret)))")
+    (expect 12 Secret
+      "(module M (export) (import) (fn id ((x (secret u32))) (secret u32) x))")
+    (expect 13 Secret
+      "(module M (export) (import) (const C (secret u32) 0) (fn use () u64 (let x (type (secret u32) 1)) 0))")
+    (expect 14 Secret "(module M (export) (import) (ghost-enum G (Wrap (secret u64))))")
+    (expect 15 Secret
+      "(module M (export) (import) (struct S (x (secret u32))) (enum E u8 (V 0 (secret u8))))")
+    (expect 16 Extent
+      "(module M (export) (import) (const Width u64 8) (type Bytes (array u8 Width)))")
+    (expect 17 Extent
+      "(module M (export) (import) (struct B (generic (N u64)) (buf (array u8 (+ 1 (* N 2))))) (instance B32 B 32))")
+    (expect 18
+      (| Quality Extent)
+      "(module M (export) (import) (struct B (generic (T (allow no-copy linear secret local)) (N u64)) (owns T) (items (array T N))) (instance Byte B u8 (- 32 4)))")
+    (expect 19 Cost
+      "(module M (export) (import) (fn halt () never (bounds (steps 1)) (panic)))")
+    (expect 20 Cost
+      "(module M (export) (import) (contract f (params (xs (slice u8))) (returns u64) (bounds (steps (+ 64 (* 16 (len xs)))))) (fn f (xs) (len xs)))")
+    (expect 21 Cost
+      "(module M (export) (import) (contract f (params (x u64)) (returns never) (uses) (bounds (stack 128) (heap 8) (steps (* 2 x x)))))")
+    (expect 22
+      (| Quality Extent Cost)
+      "(module M (export) (import) (contract fold (generic (N u64) (T (allow local))) (params (x (array T N))) (returns T) (bounds (heap 0) (steps N))))")
+    (expect 23 0
+      "(module M (export) (import) (struct S (sealed bool) (local u64) (linear bool) (secret (slice u8))))")
+    (expect 24 0
+      "(module M (export) (import) (struct S (open-record) (inv true) (x u64)) (struct V (generic T) (inv true) (x T)))")
+    (expect 25 0
+      "(module M (export) (import) (struct S (layout 8 8) (inv true) (sealed u64 0)))")
+    (expect 26 0 "(module M (export) (import) (enum E u8 (local 0) (secret 1 u64)))")
+    (expect 27 0
+      "(module M (export) (import) (spec-fn keep (params (x (Seq u8))) (returns (Seq u8)) x))")
+    (expect 28 0
+      "(module M (export) (import) (contract f (params (local u8)) (returns never)) (fn f (local) (secret local)))")
+    (expect 29 0
+      "(module M (export) (import) (fn f ((x u64)) u64 (bounds (stack 16) (steps 12)) (while false (invariant true) (return x)) x))")
+    (expect 30 0
+      "(module M (export) (import) (struct S (declassify u64)) (contract f (params (declassify u8)) (returns u8)) (fn f (declassify) declassify))")
+    (expect 31 0
+      "(module M (export) (import) (contract f (params (x Pair)) (returns u64)) (fn f ((Pair (Inner a) b)) a))")
+    (expect 32 Secret
+      "(module M (export) (import) (fn f () u64 (fn ((x (secret u64))) x)))")
+    (expect 33 Secret
+      "(module M (export) (import) (fn f () u64 (fn named ((x (secret u64))) x)))")
+    (expect 34 Secret
+      "(module M (export) (import) (contract f (params) (returns bool) (ensures (forall ((x (secret u64))) (== x x)))))")
+    (expect 35 SyntaxError
+      "(module M (export) (import) (struct S (generic (N)) (x u8)))")
+    (expect 36 SyntaxError
+      "(module M (export) (import) (struct S (generic (T (allow))) (x T)))")
+    (expect 37 SyntaxError
+      "(module M (export) (import) (struct S (sealed) (invariant) (x u64)))")
+    (expect 38 SyntaxError "(module M (export) (import) (type Port (u16 (where))))")
+    (expect 39 SyntaxError
+      "(module M (export) (import) (type Port (u16 (where true false))))")
+    (expect 40 SyntaxError "(module M (export) (import) (type X (array u8 (- 32))))")
+    (expect 41 SyntaxError "(module M (export) (import) (type X (array u8 (/ 32 2))))")
+    (expect 42 SyntaxError "(module M (export) (import) (type X (secret)))")
+    (expect 43 SyntaxError
+      "(module M (export) (import) (contract f (params (x)) (returns u64)))")
+    (expect 44 SyntaxError
+      "(module M (export) (import) (contract f (params) (returns u8) (bounds (steps))))")
+    (expect 45 SyntaxError
+      "(module M (export) (import) (contract f (params) (returns u8) (bounds (steps (- x y)))))")
+    (expect 46 SyntaxError
+      "(module M (export) (import) (contract f (params) (returns u8) (bounds (steps (+ x)))))")
+    (expect 47 SyntaxError
+      "(module M (export) (import) (contract f (params) (returns u8) (bounds (steps (len (f))))))")
+    (expect 48 SyntaxError
+      "(module M (export) (import) (contract f (params) (returns u8) (bounds (heap 0) (stack 16) (steps 1))))")
+    (expect 49 ContextError
+      "(module M (export) (import) (struct S (sealed) (sealed) (x u64)))")
+    (expect 50 ContextError
+      "(module M (export) (import) (struct S (sealed local) (local) (x u64)))")
+    (expect 51 ContextError
+      "(module M (export) (import) (struct S (sealed linear linear) (x u64)))")
+    (expect 52 ContextError
+      "(module M (export) (import) (struct S (open-record) (sealed) (x u64)))")
+    (expect 53 ContextError "(module M (export) (import) (struct S (x u64) (linear)))")
+    (expect 54 ContextError
+      "(module M (export) (import) (struct S (invariant true) (x u64)))")
+    (expect 55 ContextError
+      "(module M (export) (import) (struct S (sealed) (invariant true) (invariant false) (x u64)))")
+    (expect 56 ContextError
+      "(module M (export) (import) (struct S (sealed) (invariant true) (layout 8 8) (inv true) (x u64 0)))")
+    (expect 57 ContextError "(module M (export) (import) (struct S (unknown) (x u64)))")
+    (expect 58 ContextError "(module M (export) (import) (struct S (linear)))")
+    (expect 59 ContextError
+      "(module M (export) (import) (struct S (generic (N u32)) (x u64)))")
+    (expect 60 ContextError
+      "(module M (export) (import) (struct S (generic (T (allow linear linear))) (x T)))")
+    (expect 61 ContextError
+      "(module M (export) (import) (enum E (generic (T (allow other))) u8 (V 0 T)))")
+    (expect 62 ContextError "(module M (export) (import) (type T (unknown u64)))")
+    (expect 63 ContextError
+      "(module M (export) (import) (type T (u64 (if-valid true))))")
+    (expect 64 ContextError "(module M (export) (import) (type T (bool (where true))))")
+    (expect 65 ContextError
+      "(module M (export) (import) (fn f ((x (secret (secret u64)))) u64 0))")
+    (expect 66 ContextError
+      "(module M (export) (import) (fn f () u64 (declassify 1 2)))")
+    (when
+      (not
+        (compact
+          "(module M (export) (import) (fn f ((n u64) (xs (slice u8))) u64 (bounds (stack 8) (steps 5)) n))"
+          true Tok.Integer))
+      (return 67))
+    (when
+      (not
+        (compact
+          "(module M (export) (import) (fn f ((n u64) (xs (slice u8))) u64 (bounds  (steps n)) n))"
+          false Tok.Name))
+      (return 68))
+    (when
+      (not
+        (compact
+          "(module M (export) (import) (fn f ((n u64) (xs (slice u8))) u64 (bounds (stack 8) (heap 0) (steps (+ 1 n (* 2 n)))) n))"
+          true Tok.Add))
+      (return 69))
+    (when
+      (not
+        (compact
+          "(module M (export) (import) (fn f ((n u64) (xs (slice u8))) u64 (bounds (heap 8) (steps (len xs))) n))"
+          false Tok.Len))
+      (return 70))
+    0))

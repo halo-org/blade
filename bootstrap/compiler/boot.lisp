@@ -234,11 +234,21 @@
       (if (symbol? (car xs))
         (if (assq (car xs) '((linux) (stdin) (stdout) (argv))) nil (no-effects (car xs))) nil)
       (capabilities (cdr xs))))))
+; The seed erases literal resource clauses only. read-s1 represents
+; integer literals outside the Lisp0 range as symbols starting with @.
+(define literal-bounds (lambda (b)
+  (let ((steps (assq 'steps (cdr b))))
+    (if (if steps (= (head (second b)) 'stack) #f) nil
+      (fail "inferred bounds require Direct" b))
+    (let ((n (second steps)))
+      (if (if (number? n) #t (if (symbol? n) (= (bytes-ref (symbol->bytes n) 0) 64) #f))
+        nil (fail "symbolic bounds require Direct" b))))))
 ; Carry the clause head in a spare slot while walking to the body.
 (define implementation (lambda (xs k)
   (if (null? xs) (error "missing implementation")
     (begin
       (set! k (if (pair? (car xs)) (car (car xs)) (car xs)))
+      (if (= k 'bounds) (literal-bounds (car xs)) nil)
       (if (assq k '((bounds) (ct) (intrinsic) (stack-fuel) (spec) (proof)))
         (implementation (cdr xs) #f)
         (if (= k 'uses)
@@ -287,6 +297,7 @@
         (let ((n (count (car xs))))
           (if (if (= k 'ct) (= n 1) (if (= k 'extern) (if (= n 3) #t (= n 2)) (= n 2)))
             nil (fail "invalid attribute arity" k))) nil)
+      (if (= k 'bounds) (literal-bounds (car xs)) nil)
       (if (assq k '((requires) (ensures))) (set-cdr! (car xs) nil) nil)
       (signature-options (cdr xs) allowed)) nil)))
 (define check-signature (lambda (sig native)
@@ -487,9 +498,23 @@
       (set! d (cdr (cdr d))) (set-cdr! d (implementation (cdr d) #f)))
     (prepare-other d (car d)))
   (if (pair? xs) (prepare-decls (car xs) (cdr xs)) nil)))
+; A field named secret, local or sealed is still a field unless its
+; complete shape is a marker. A valid marker precedes all fields.
+(define quality-names '((no-copy) (linear) (secret) (local)))
+(define checked-header (lambda (entry)
+  (if (pair? entry)
+    (if (if (= (car entry) 'sealed)
+          (if (null? (cdr entry)) #t (assq (second entry) quality-names))
+          (if (assq (car entry) quality-names) (null? (cdr entry)) (= (car entry) 'invariant)))
+      (fail "checked records require Direct" entry) nil) nil)))
 (define prepare-other (lambda (d k)
   (if (if (= k 'struct) (= (head (third d)) 'open-record) #f)
     (set-cdr! (cdr d) (cdr (rest2 d))) nil)
+  (if (assq k '((struct) (enum))) (checked-header (third d)) nil)
+  (if (if (= k 'type) (pair? (third d)) #f)
+    (let ((ty (third d)))
+      (if (if (= (car ty) 'secret) #t (= (head (second ty)) 'where))
+        (fail "checked types require Direct" ty) nil)) nil)
   (if (= k 'meta) (error "unexpected meta") nil)
   (if (= k 'effect) (prepare-effect d) nil)
   (if (assq k '((ghost-enum) (spec-fn) (ghost-fn) (proof))) (set-cdr! d nil) nil)
@@ -596,12 +621,25 @@
     (fail "unknown declaration" key))))
 (define expand-type (lambda (item)
   (in-module (car item) (lambda () (canonical (third (cdr item)))))))
+; Resolve in the current module, as for a named type. Do not evaluate a
+; constant initializer as code or accept an unchecked dynamic length.
+(define array-extent (lambda (key)
+  (if (number? key) key
+    (let ((item (if (symbol? key) (find-name key (symbol-slot key)) #f)))
+      (if item (set! item (cdr item)) (fail "expected array length constant" key))
+      (if (if (= (car item) 'const) (= (third item) 'u64) #f) nil
+        (fail "array length must be a const u64" key))
+      (let ((n (fourth item)))
+        (if (if (number? n) (if (> n 0) (<= n 65536) #f) #f) n
+          (fail "expected literal array length in 1..65536" key)))))))
 (define canonical (lambda (t)
   (if (= t 'u64) t
     (if (pair? t)
       (if (assq (car t) '((struct) (enum))) t
         (if (= (car t) '$actual) (in-module (second t) (lambda () (canonical (rest2 t))))
-          (cons (car t) (cons (canonical (car (cdr t))) (cdr (cdr t))))))
+          (if (= (car t) 'array) (cons 'array (pair (canonical (second t)) (array-extent (third t))))
+            (if (= (car t) 'secret) (fail "checked types require Direct" t)
+              (cons (car t) (cons (canonical (car (cdr t))) (cdr (cdr t))))))))
       (if (= t 'bytes) '(slice u8)
         (if (assq t widths) t (named-type t (find-name t (symbol-slot t)))))))))
 (define member-type (lambda (t ft)

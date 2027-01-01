@@ -273,7 +273,16 @@ def check_tables(grammar):
         assert data.hex() == constants[key], key
     # Pack denser rows first. The high half of each occupied cell identifies
     # its owner, so every missing transition still decodes to zero.
-    cells = [[i for i, value in enumerate(row) if value] for row in zip(*unique, strict=True)]
+    # Keep the grammar's logical IDs in Column and Edges. Put sparse
+    # columns first in the physical table so dense rows pack closely.
+    columns = list(unique)
+    order = sorted(range(len(unique)), key=lambda i: sum(map(bool, columns[i])))
+    physical = bytes(order.index(i) for i in range(len(unique)))
+    assert constants['Physical'] == physical.hex()
+    # The decoder expands the token map backwards over this permutation.
+    assert all(label <= k for k, label in enumerate(labels))
+    cells = [[physical[i] for i, value in enumerate(row) if value]
+             for row in zip(*unique, strict=True)]
     offsets, taken = [0] * len(rows), set()
     for state in sorted(range(1, len(rows)), key=lambda i: -len(cells[i])):
         start = 0
@@ -282,7 +291,8 @@ def check_tables(grammar):
         offsets[state] = start
         taken.update(start + j for j in cells[state])
     assert constants['Placement'] == ''.join(f'{start:04x}' for start in offsets)
-    assert max(offsets) + len(unique) <= 3959
+    assert all(cells[1:])  # Every decoded row has at least one edge.
+    assert max(offsets) + len(unique) <= 3949
     return b''.join(action.to_bytes(2,'little') for row in rows for action in row)
 
 def witness_words(grammar):
