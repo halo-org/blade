@@ -49,18 +49,21 @@ def validate():
             assert invalid not in seen, bad
             seen.add(invalid)
         pairs[phase] = files
-    assert len(seen) >= 52, 'missing soundness control'
+    assert len(seen) >= 56, 'missing soundness control'
     print(f'Canonical LL(1): {len(seen)} negative programs, {len(seen)} controls, replay driver')
     return pairs
 
 
-def reject(*cmd):
+def reject(blade, action, *args):
     # A timeout, signal, native trap, missing input or command-line error is
     # not a successful semantic rejection. The positive control runs first.
+    cmd = blade, action, *args
     p = subprocess.run(cmd, capture_output=True, timeout=15)
     diagnostic = (p.stdout + p.stderr).lower()
     parse_error = b'error[e003]' in diagnostic or b'syntax error' in diagnostic
-    if (not 0 < p.returncode < 126 or not diagnostic.strip() or parse_error
+    wrong_failure = action == 'prove' and (
+        p.returncode != 6 or b'error[e006]' not in diagnostic)
+    if (wrong_failure or not 0 < p.returncode < 126 or not diagnostic.strip() or parse_error
             or any(msg in diagnostic for msg in (
                 b'usage:', b'could not open', b'parser capacity',
                 b'unknown option', b'internal error'))):
