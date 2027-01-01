@@ -1,6 +1,6 @@
 (module DirectEffects
   (export check-pure fx-error fx-reserved fx-row fx-spelling fx-entry link-space
-    prepare-modules fx-append fx-copy)
+    prepare-modules fx-append fx-copy owned-answer)
   (import DirectContext Diag Lex Parse X64)
 
   (contract at-node (params (cursor u64) (node u64)) (returns bool)
@@ -264,40 +264,45 @@
 
   (fn binding-form (k) (return (or (== k Tok.Let) (== k Tok.Var) (== k Tok.For))))
 
-  (contract closing-scope (params (k u64)) (returns bool)
-    (bounds (stack 16) (steps 32)))
-
-  (fn closing-scope (k) (or (== k Tok.Body) (== k Tok.When)))
-
-  (contract local-root (params (c (ref Driver)) (d u64) (x u64)) (returns u64)
+  (contract local-root
+    (params (c (ref Driver)) (d u64) (x u64) (limit u64) (state bool)) (returns u64)
     (uses linux (read c))
     (bounds (stack 976) (steps 70368744177664)))
 
-  (fn local-root (c d x)
+  (fn local-root (c d x limit state)
     (let (mut root) (type u64))
     (let (mut p) (third-index d))
     (let end (u64 (after-second c d)))
     (assert (<= end 1048576))
     (for arg p end
       (when (at-node arg p)
-        (when (fx-refers c x p)
-          (when (nonzero-word root) (effect-error c d x "alias"))
+        (when (or (and state (same c x p)) (and (not state) (fx-refers c x p)))
+          (when (and (not state) (nonzero-word root)) (effect-error c d x "alias"))
           (set! root p))
         (set! p (next c p))))
 
     (let (mut i) (last-child c d))
-    (assert (<= x 1048576))
-    (for visit i x
+    (assert (<= limit 1048576))
+    (for visit i limit
       (when (at-node visit i)
         (let k (kind c i))
-        (let complete (< (next c i) (next c x)))
-        (if (and (closing-scope k) complete)
+        (let complete (<= (next c i) limit))
+        (if (and (in-pair k Tok.Body Tok.When) complete)
           (body
             (set! i (next c i)))
           (body
             (when (and (binding-form k) complete)
               (let name (next-index i))
-              (when (fx-refers c x name)
+              (when
+                (or
+                  (and state (!= k Tok.For) (same c x name))
+                  (and (not state) (fx-refers c x name)))
+                (when
+                  (and state
+                    (or
+                      (nonzero-word root)
+                      (and (== k Tok.Let) (!= (at c.nodes i flat) MutableBinding))))
+                  (fx-error c x i "handler state must be an unshadowed writable root"))
                 (when (nonzero-word root) (effect-error c d x "alias"))
                 (set! root name)))
             (set! i (next-index i))))))
@@ -313,6 +318,60 @@
   (fn borrowed-type (k)
     (return (or (== k Tok.MutSlice) (== k Tok.Ref) (== k Tok.Slice))))
 
+  (contract owned-answer (params (c (ref Driver)) (ty u64)) (returns bool)
+    (uses linux (read c))
+    (bounds (stack 3392) (steps 562949953421312))
+    (ensures (implies result (and (>= (old ty) 256) (== (shape (old ty)) 0)))))
+
+  (fn owned-answer (c ty)
+    (when (or (< ty 256) (!= (shape ty) 0)) (return false))
+    (let (mut pending) (type (array u64 256)))
+    (let (mut depth) (type u64))
+    (let (mut record) (- ty 256))
+    (let (mut cursor) (type u64))
+    (for visit 0 1048576
+      (invariant (<= depth 256))
+      (let variant (kind-is c record Tok.Enum))
+      (when (zero-word cursor)
+        (when (not (or variant (kind-is c record Tok.Struct))) (return false))
+        (set! cursor (members c record)))
+      (if (== cursor (next c record))
+        (body
+          (when (zero-word depth) (return true))
+          (set! depth (previous-index depth))
+          (let saved (at pending depth))
+          (set! record (>> saved 32))
+          (set! cursor (u32 saved)))
+        (body
+          (let item (+ (next-index cursor) (u64 variant)))
+          (set! cursor (next c cursor))
+          (when (< item cursor)
+            (let field (resolve-type c item))
+            (when (or (== (shape field) 1) (descriptor field)) (return false))
+            (when (>= (elem field) 256)
+              (when (>= depth 256) (return false))
+              (set! (at pending depth) (| (<< record 32) cursor))
+              (set! depth (next-index depth))
+              (set! record (- (elem field) 256))
+              (set! cursor 0))))))
+
+    false)
+
+  (contract fresh-record (params (c (ref Driver)) (root u64)) (returns u64)
+    (uses linux (read c))
+    (bounds (stack 3448) (steps 598134325510144)))
+
+  (fn fresh-record (c root)
+    (let init (next-index root))
+    (when (not (kind-is c init Tok.Head)) (return 0))
+    (let (mut d) (find-decl c init))
+    (when (kind-is c d Tok.Fn)
+      (let t (after-second c d))
+      (when (not (kind-is c t Tok.Name)) (return 0))
+      (set! d (find-decl c t)))
+    (when (not (and (kind-is c d Tok.Struct) (owned-answer c (+ 256 d)))) (return 0))
+    (next-index d))
+
   (struct BorrowPlace
     (root u64)
     (base u64)
@@ -321,7 +380,7 @@
   (contract borrow-place (params (c (ref Driver)) (d u64) (id u64) (writing bool))
     (returns BorrowPlace)
     (uses linux (read c))
-    (bounds (stack 1480) (steps 281474976710656)))
+    (bounds (stack 3944) (steps 985162418487296)))
 
   (fn borrow-place (c d id writing)
     (let (mut x) id)
@@ -383,7 +442,7 @@
             (when (>= x stop) (effect-error c d id "place")))))
 
       (when (zero-word hop) (set! base x))
-      (let (mut root) (local-root c d x))
+      (let (mut root) (local-root c d x x false))
       (when (zero-word root)
         (when (not writing)
           (set! root (find-decl c x))
@@ -401,6 +460,13 @@
         (when (borrowed-type (kind c (next-index root))) (effect-error c d x "alias"))
         (return (BorrowPlace root base projected)))
       (when (!= binding Tok.Let) (effect-error c d x "alias"))
+      (when
+        (and
+          (== (at c.nodes (previous-index root) flat) MutableBinding)
+          (or
+            (and (not projected) (== id x) (kind-is c (previous-index id) Tok.Set))
+            (nonzero-word (fresh-record c root))))
+        (return (BorrowPlace root base projected)))
       (set! x (next-index root))
       (let builtin
         (and
@@ -424,7 +490,7 @@
   (contract borrow-root (params (c (ref Driver)) (d u64) (id u64) (writing bool))
     (returns u64)
     (uses linux (read c))
-    (bounds (stack 1584) (steps 562949953421312)))
+    (bounds (stack 4048) (steps 1055531162664960)))
 
   (fn borrow-root (c d id writing)
     (let place (borrow-place c d id writing))
@@ -466,7 +532,7 @@
   (contract call-access
     (params (c (ref Driver)) (d u64) (target u64) (first u64) (stop u64)) (returns unit)
     (uses linux (read c))
-    (bounds (stack 1824) (steps 1125899906842624)))
+    (bounds (stack 4288) (steps 1125899906842624)))
 
   (fn call-access (c d target first stop)
     (let end (u64 (after-second c target)))
@@ -514,7 +580,7 @@
 
   (contract pure-call (params (c (ref Driver)) (d u64) (node u64)) (returns u64)
     (uses linux (read c))
-    (bounds (stack 1928) (steps 4503599627370496)))
+    (bounds (stack 4392) (steps 4503599627370496)))
 
   (fn pure-call (c d node)
     (let s (word c node))
@@ -581,7 +647,7 @@
 
   (contract check-closure (params (c (mut-ref Driver)) (root u64)) (returns unit)
     (uses linux (write c))
-    (bounds (stack 2040) (steps 18014398509481984)))
+    (bounds (stack 4504) (steps 18014398509481984)))
 
   (fn check-closure (c root)
     (let (mut d) root)
@@ -622,7 +688,7 @@
 
   (contract incoming-access (params (c (ref Driver)) (d u64)) (returns unit)
     (uses linux (read c))
-    (bounds (stack 1944) (steps 18014398509481984)))
+    (bounds (stack 4408) (steps 18014398509481984)))
 
   (fn incoming-access (c d)
     (let first (u64 (last-child c d)))
@@ -694,7 +760,7 @@
   (contract check-pure (params (c (mut-ref Driver)) (checked (mut-slice u64)))
     (returns unit)
     (uses linux (write c checked))
-    (bounds (stack 2280) (steps 72057594037927936))
+    (bounds (stack 4744) (steps 72057594037927936))
     (ensures
       (== c.pure-roots (old c.pure-roots))
       (== c.pure-upper (old c.pure-upper))
@@ -1233,42 +1299,6 @@
     (set! plan.count (next-index j))
     (return j))
 
-  (contract state-binding (params (c (ref Driver)) (d u64) (name u64) (h u64))
-    (returns u64)
-    (uses linux (read c))
-    (bounds (stack 824) (steps 35184372088832)))
-
-  (fn state-binding (c d name h)
-    (let (mut binding) (type u64))
-    (let (mut p) (third-index d))
-    (let end (u64 (after-second c d)))
-    (assert (<= end 1048576))
-    (for arg p end
-      (when (at-node arg p)
-        (when (same c name p) (set! binding p))
-        (set! p (next c p))))
-
-    (let (mut i) (last-child c d))
-    (assert (<= h 1048576))
-    (for visit i h
-      (when (at-node visit i)
-        (let k (kind c i))
-        (if (and (closing-scope k) (<= (next c i) h))
-          (body
-            (set! i (next c i)))
-          (body
-            (when
-              (and
-                (in-pair k Tok.Var Tok.Let)
-                (<= (next c i) h)
-                (same c name (next-index i)))
-              (when (or (nonzero-word binding) (!= k 60))
-                (fx-error c name i "handler state must be an unshadowed writable root"))
-              (set! binding (next-index i)))
-            (set! i (next-index i))))))
-
-    binding)
-
   (contract set-flags (params (c (mut-ref Driver)) (id u64) (flags u64)) (returns unit)
     (uses (write c))
     (bounds (stack 24) (steps 8)))
@@ -1279,12 +1309,12 @@
     (params (c (mut-ref Driver)) (plan (mut-ref Elaboration)) (link u64) (h u64))
     (returns unit)
     (uses linux (write c plan))
-    (bounds (stack 1176) (steps 281474976710656)))
+    (bounds (stack 3616) (steps 1125899906842624)))
 
   (fn fx-state (c plan link h)
     (let name (third-index (at plan.links link clause)))
     (let job (ref (at plan.jobs plan.current)))
-    (let binding (state-binding c job.original name h))
+    (let binding (local-root c job.original name h true))
     (let parameter (kind-is c binding Tok.Head))
     (when (zero-word binding) (fx-error c name h "unknown handler state"))
     (let (mut ty) (next-index binding))
@@ -1294,7 +1324,13 @@
         (fx-error c name binding "state requires a writable reference parameter"))
       (set! c.boundary 0)
       (set! ty (next-index ty)))
-    (when (or (!= (kind c ty) Tok.Name) (!= (kind c (find-decl c ty)) Tok.Struct))
+    (when (and (not parameter) (kind-is c (previous-index binding) Tok.Let))
+      (set! ty (fresh-record c binding)))
+    (when
+      (or
+        (zero-word ty)
+        (!= (kind c ty) Tok.Name)
+        (!= (kind c (find-decl c ty)) Tok.Struct))
       (fx-error c name binding "handler state must be a nominal struct"))
     (let expr (next-index h))
     (let stop (u64 (next c expr)))
@@ -1377,10 +1413,6 @@
           (window c.source start n)
           (window c.source (at c.nodes binding start) n)))))
 
-  (contract fx-scope (params (k u64)) (returns bool) (bounds (stack 40) (steps 48)))
-
-  (fn fx-scope (k) (or (closing-scope k) (== k Tok.With)))
-
   (contract fx-local (params (c (ref Driver)) (d u64) (limit u64) (id u64))
     (returns u64)
     (uses (read c))
@@ -1400,7 +1432,7 @@
     (for visit i limit
       (when (at-node visit i)
         (let k (kind c i))
-        (if (and (fx-scope k) (<= (next c i) limit))
+        (if (and (in-triple k Tok.Body Tok.When Tok.With) (<= (next c i) limit))
           (body
             (set! i (next c i)))
           (body
@@ -1843,7 +1875,7 @@
     (params (c (mut-ref Driver)) (plan (mut-ref Elaboration)) (h u64) (outer u64))
     (returns u64)
     (uses linux (write c plan))
-    (bounds (stack 1624) (steps 18014398509481984)))
+    (bounds (stack 3784) (steps 18014398509481984)))
 
   (fn fx-group (c plan h outer)
     (let (mut scope) outer)
@@ -2050,7 +2082,7 @@
   (contract fx-lower (params (c (mut-ref Driver)) (plan (mut-ref Elaboration)))
     (returns unit)
     (uses linux (write c plan))
-    (bounds (stack 1968) (steps 72057594037927936)))
+    (bounds (stack 4072) (steps 72057594037927936)))
 
   (fn fx-lower (c plan)
     (let job (at plan.jobs plan.current))
@@ -2213,7 +2245,7 @@
 
   (contract fx-borrows (params (c (mut-ref Driver)) (d u64)) (returns unit)
     (uses linux (write c))
-    (bounds (stack 1960) (steps 2251799813685248)))
+    (bounds (stack 4424) (steps 2251799813685248)))
 
   (fn fx-borrows (c d)
     (let method (== (mark-state c d) 2))
@@ -2370,7 +2402,7 @@
   (contract fx-graph (params (c (mut-ref Driver)) (plan (mut-ref Elaboration)))
     (returns unit)
     (uses linux (write c plan))
-    (bounds (stack 2312) (steps 36028797018963968)))
+    (bounds (stack 4776) (steps 36028797018963968)))
 
   (fn fx-graph (c plan)
     (let jobs (u64 plan.count))
@@ -3102,7 +3134,7 @@
     (params (c (mut-ref Driver)) (tokens (mut-slice Token)) (checking bool))
     (returns bool)
     (uses linux (write c tokens))
-    (bounds (stack 2832) (steps 144115188075855872))
+    (bounds (stack 5296) (steps 144115188075855872))
     (ensures
       (implies result
         (and

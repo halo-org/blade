@@ -1,7 +1,7 @@
 (module DirectLoans
-  (export LoanMode check-loans declared-mode separate-parameters owned-answer
-    scoped-address ring-page)
-  (import Check Diag DirectContext Kernel Lex Mir Parse Vcgen)
+  (export LoanMode check-loans declared-mode separate-parameters scoped-address
+    ring-page)
+  (import Check Diag DirectContext DirectEffects Kernel Lex Mir Parse Vcgen)
 
   (enum LoanMode u64
     (None 0)
@@ -1001,13 +1001,11 @@
     (count u64)
     (fn-id u64))
 
-  (const Literal u64 1)
-
-  (const Symbol u64 2)
-
-  (const Sum u64 3)
-
-  (const Difference u64 4)
+  (enum EndpointKind u64
+    (Literal 1)
+    (Symbol 2)
+    (Sum 3)
+    (Difference 4))
 
   (contract edge (params (g (mut-ref RangeOrder)) (a u64) (b u64) (strict bool))
     (returns unit)
@@ -1041,11 +1039,11 @@
     (set! (at g.kind id) tag)
     (set! (at g.value id) value)
     (edge g id id false)
-    (when (== tag Literal)
+    (when (== tag EndpointKind.Literal)
       (for j 0 n
         (invariant (<= j n))
         (let i (+ j 1))
-        (when (== (at g.kind i) Literal)
+        (when (== (at g.kind i) EndpointKind.Literal)
           (if (< value (at g.value i))
             (body
               (edge g id i true))
@@ -1060,14 +1058,16 @@
   (fn sum-endpoint (g a b)
     (when (or (!= (at g.terms a ty) ValueType.U64) (!= (at g.terms b ty) ValueType.U64))
       (return 0))
-    (when (and (== (at g.kind a) Literal) (zero-word (at g.value a))) (return b))
-    (when (and (== (at g.kind b) Literal) (zero-word (at g.value b))) (return a))
-    (when (and (== (at g.kind b) Difference) (== (u32 (at g.value b)) a))
+    (when (and (== (at g.kind a) EndpointKind.Literal) (zero-word (at g.value a)))
+      (return b))
+    (when (and (== (at g.kind b) EndpointKind.Literal) (zero-word (at g.value b)))
+      (return a))
+    (when (and (== (at g.kind b) EndpointKind.Difference) (== (u32 (at g.value b)) a))
       (return (>> (at g.value b) 32)))
-    (when (and (== (at g.kind a) Difference) (== (u32 (at g.value a)) b))
+    (when (and (== (at g.kind a) EndpointKind.Difference) (== (u32 (at g.value a)) b))
       (return (>> (at g.value a) 32)))
-    (when (< a b) (return (endpoint g Sum (| (<< a 32) b) ValueType.U64)))
-    (return (endpoint g Sum (| (<< b 32) a) ValueType.U64)))
+    (when (< a b) (return (endpoint g EndpointKind.Sum (| (<< a 32) b) ValueType.U64)))
+    (return (endpoint g EndpointKind.Sum (| (<< b 32) a) ValueType.U64)))
 
   (contract range-atom (params (c (ref Driver)) (g (mut-ref RangeOrder)) (i u64))
     (returns u64)
@@ -1078,16 +1078,16 @@
     (when (zero-word g.fuel) (return 0))
     (set! g.fuel (previous-index g.fuel))
     (when (tagged c i Tok.Integer)
-      (return (endpoint g Literal (number c i) ValueType.U64)))
+      (return (endpoint g EndpointKind.Literal (number c i) ValueType.U64)))
     (when (not (value-name c i)) (return 0))
     (let p (find-parameter c (second-index g.fn-id) i))
     (when (nonzero-word p)
       (let ty (primitive-scalar c (following p) ValueType.U64))
       (when (and (>= ty ValueType.U8) (stable-index c g.fn-id i i false))
-        (return (endpoint g Symbol (at c.symbol i) (u8 ty))))
+        (return (endpoint g EndpointKind.Symbol (at c.symbol i) (u8 ty))))
       (return 0))
     (when (stable-index c g.fn-id i i true)
-      (return (endpoint g Symbol (at c.symbol i) ValueType.U64)))
+      (return (endpoint g EndpointKind.Symbol (at c.symbol i) ValueType.U64)))
     (return 0))
 
   (contract range-term (params (c (ref Driver)) (g (mut-ref RangeOrder)) (i u64))
@@ -1120,7 +1120,8 @@
             (body
               (set! value (sum-endpoint g a b)))
             (body
-              (set! value (endpoint g Difference (| (<< a 32) b) ValueType.U64)))))
+              (set! value
+                (endpoint g EndpointKind.Difference (| (<< a 32) b) ValueType.U64)))))
         (body
           (set! value (range-atom c g j))))
       (when (!= (at g.terms value ty) ValueType.U64) (return 0))
@@ -1240,7 +1241,7 @@
     (let element (element-access (kind c split)))
     (if element
       (body
-        (set! count (endpoint g Literal 1 ValueType.U64)))
+        (set! count (endpoint g EndpointKind.Literal 1 ValueType.U64)))
       (body
         (set! count (range-term c g (next c (next c (following split)))))))
     (let hi (sum-endpoint g lo count))
@@ -1582,45 +1583,6 @@
   (fn value-branch (k)
     (return (or (== k Tok.If) (== k Tok.Body) (== k Tok.Match) (== k Tok.Cond))))
 
-  (contract owned-answer (params (c (ref Driver)) (ty u64)) (returns bool)
-    (uses linux (read c))
-    (bounds (stack 3392) (steps 562949953421312))
-    (ensures (implies result (and (>= (old ty) 256) (== (shape (old ty)) 0)))))
-
-  (fn owned-answer (c ty)
-    (when (or (< ty 256) (!= (shape ty) 0)) (return false))
-    (let (mut pending) (type (array u64 256)))
-    (let (mut depth) (type u64))
-    (let (mut record) (- ty 256))
-    (let (mut cursor) (type u64))
-    (for visit 0 1048576
-      (invariant (<= depth 256))
-      (let variant (tagged c record Tok.Enum))
-      (when (zero-word cursor)
-        (when (not (or variant (tagged c record Tok.Struct))) (return false))
-        (set! cursor (members c record)))
-      (if (== cursor (next c record))
-        (body
-          (when (zero-word depth) (return true))
-          (set! depth (previous-index depth))
-          (let saved (at pending depth))
-          (set! record (>> saved 32))
-          (set! cursor (u32 saved)))
-        (body
-          (let item (+ (next-index cursor) (u64 variant)))
-          (set! cursor (next c cursor))
-          (when (< item cursor)
-            (let field (resolve-type c item))
-            (when (alias-type field) (return false))
-            (when (not (scalar-code (elem field)))
-              (when (>= depth 256) (return false))
-              (set! (at pending depth) (| (<< record 32) cursor))
-              (set! depth (next-index depth))
-              (set! record (- (elem field) 256))
-              (set! cursor 0))))))
-
-    false)
-
   (contract borrowed-fields (params (c (mut-ref Driver)) (ty u64) (shared bool))
     (returns bool)
     (uses linux (write c))
@@ -1915,10 +1877,49 @@
 
     true)
 
+  (contract branch-type (params (c (mut-ref Driver)) (s (ref Loans)) (init u64))
+    (returns u64)
+    (uses linux (write c) (read s))
+    (bounds (stack 3896) (steps 18014398509481984)))
+
+  (fn branch-type (c s init)
+    (let paired (canonical c s.fn-id))
+    (let end (u64 (next c init)))
+    (when s.strict
+      (let (mut after) init)
+      (assert (<= end 1048576))
+      (for j init end
+        (invariant (>= j init))
+        (when (and (>= j after) (not (tagged c (previous-index j) Tok.Len)))
+          (let d (target c j))
+          (let (mut ty) (type u64))
+          (if (and paired (nonzero-word d))
+            (body
+              (set! ty (resolve-type c (after-second c d))))
+            (body
+              (when (or (tagged c j Tok.Name) (and paired (component c j)))
+                (let y (path c s j))
+                (set! ty y.ty))))
+          (when (nonzero-word ty)
+            (when (alias-type ty)
+              (reject c j "unknown loan provenance across a value branch"))
+            (when (or (scalar-code ty) (owned-answer c ty)) (set! after (next c j)))))))
+    (when (not (and paired (tagged c init Tok.If))) (return 0))
+    (let yes (then-block c init))
+    (let no (next c yes))
+    (when (or (>= no end) (>= (following yes) no) (>= (following no) end)) (return 0))
+    (let left (last-child c yes))
+    (let a (path c s left))
+    (when (not (owned-answer c a.ty)) (return 0))
+    (let right (last-child c no))
+    (let b (path c s right))
+    (when (== a.ty b.ty) (return a.ty))
+    0)
+
   (contract binding (params (c (mut-ref Driver)) (s (mut-ref Loans)) (i u64))
     (returns unit)
     (uses linux (write c s))
-    (bounds (stack 5232) (steps 36028797018963968)))
+    (bounds (stack 5064) (steps 36028797018963968)))
 
   (fn binding (c s i)
     (let name (following i))
@@ -1934,39 +1935,8 @@
     (when (or (not var-form) (alias-type ty))
       (when (>= init (next c i)) (reject c t "a loan needs a backing place"))
       (let (mut x) (path c s init))
-      (when
-        (and s.strict (not var-form) (== x.bytes.root 0) (value-branch (kind c init)))
-        (let end (u64 (next c init)))
-        (let (mut after) init)
-        (assert (<= end 1048576))
-        (for j init end
-          (invariant (>= j init))
-          (when (and (canonical c s.fn-id) (>= j after))
-            (let (mut output) (target c j))
-            (when (nonzero-word output)
-              (set! output (resolve-type c (after-second c output)))
-              (when
-                (or
-                  (scalar-code output)
-                  (and
-                    (== (shape output) LoanShape.Plain)
-                    (tagged c (- output 256) Tok.Enum)
-                    (not (borrowed-fields c output true))))
-                (set! after (next c j)))))
-          (when
-            (and
-              (>= j after)
-              (or
-                (tagged c j Tok.Name)
-                (and
-                  (canonical c s.fn-id)
-                  (or
-                    (and (tagged c j Tok.Head) (component c j))
-                    (nonzero-word (target c j)))))
-              (not (tagged c (- j 1) Tok.Len)))
-            (let y (path c s j))
-            (when (alias-type y.ty)
-              (reject c j "unknown loan provenance across a value branch")))))
+      (when (and (not var-form) (zero-word x.bytes.root) (value-branch (kind c init)))
+        (set! x.ty (branch-type c s init)))
       (when (or var-form (alias-type x.ty))
         (when (== x.bytes.storage Storage.Unknown)
           (reject c init "unknown loan origin"))
@@ -2157,7 +2127,7 @@
   (contract lasting-argument
     (params (c (ref Driver)) (caller u64) (p u64) (x (ref Path))) (returns bool)
     (uses linux (read c x))
-    (bounds (stack 1304) (steps 1125899906842624)))
+    (bounds (stack 3464) (steps 1125899906842624)))
 
   (fn lasting-argument (c caller p x)
     (when (tagged c (following p) Tok.Ref)
@@ -2175,7 +2145,8 @@
       (invariant (>= q first))
       (when (tagged c q Tok.Ref) (return false)))
 
-    (scalar-code (resolve-type c result)))
+    (let ty (resolve-type c result))
+    (or (scalar-code ty) (owned-answer c ty)))
 
   (contract hold-input
     (params
@@ -3005,7 +2976,7 @@
   (contract visit (params (c (mut-ref Driver)) (s (mut-ref Loans)) (i u64))
     (returns unit)
     (uses linux (write c s))
-    (bounds (stack 6688) (steps 144115188075855872)))
+    (bounds (stack 6520) (steps 144115188075855872)))
 
   (fn visit (c s i)
     (let k (kind c i))
@@ -3272,7 +3243,7 @@
   (contract check-body (params (c (mut-ref Driver)) (d u64) (s (mut-ref Loans)))
     (returns unit)
     (uses linux (write c s))
-    (bounds (stack 6976) (steps 288230376151711744)))
+    (bounds (stack 6808) (steps 288230376151711744)))
 
   (fn check-body (c d s)
     (let result-type (u64 (after-second c d)))
@@ -3464,7 +3435,7 @@
   (contract check-results (params (c (mut-ref Driver)) (s (mut-ref Loans)) (n u64))
     (returns unit)
     (uses linux (write c s))
-    (bounds (stack 7072) (steps 360287970189639680)))
+    (bounds (stack 6904) (steps 360287970189639680)))
 
   (fn check-results (c s n)
     (assert (<= n 4096))

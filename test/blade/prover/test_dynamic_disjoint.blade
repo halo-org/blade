@@ -6,6 +6,8 @@
 
   (const PureError u64 56)
 
+  (const HandlerError u64 4)
+
   (contract compiler-path (params (tier u64)) (returns (slice u8))
     (bounds (stack 64) (steps 32)))
 
@@ -36,6 +38,8 @@
     (for tier 0 3
       (let compiler (compiler-path tier))
       (execute s (args compiler "check @/trial.blade") expected)
+      (when (== expected HandlerError)
+        (require s (has s.errors "error[E004]: handler state must be") source))
       (when (== expected PureError) (require s (has s.errors "error[E056]") source))
       (when (== expected BorrowError)
         (require s (has s.errors "error[E024]") source)
@@ -79,6 +83,14 @@
     (trial s header names ""
       "(let (mut cut) (type u64 i)) (let a (window s 0 cut)) (set! cut j) (parts a (window s cut n))"
       BorrowError)
+    (trial s header names ""
+      "(mut cut i) (let a (window s 0 cut)) (set! cut j) (parts a (window s cut n))"
+      BorrowError)
+    (trial s header names "" "(mut alias s) (set! (at alias i) 1)" PureError)
+    (trial s header names ""
+      "(mut alias s) (set! alias (window s i n)) (set! (at alias 0) 1)" PureError)
+    (trial s header names "" "(mut alias (window s i n)) (set! (at alias 0) 1)"
+      PureError)
     (trial s header names "" "(parts s (window s i n))" PureError)
     (trial s header names "" "(let a (window s 0 i)) (copy a s)" PureError)
     (trial s header names "" "(parts (window s 0 i) (window s i (at s 0)))" PureError)
@@ -93,6 +105,46 @@
         "(struct Pair (a (array u8 8)) (b (array u8 8))) (contract probe (params (p (mut-ref Pair))) (returns unit) (uses (write p))"))
     (trial s fields "(p)" "" "(parts p.a p.b)" 0)
     (trial s fields "(p)" "" "(parts p.a p.a)" BorrowError))
+
+  (contract pure-locals (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615)))
+
+  (fn pure-locals (s)
+    (let prelude
+      "(module Owned (pure) (export probe) (import) (struct Row (x u64)) (contract make (params (x u64)) (returns Row)) (fn make (x) (Row x))")
+    (let touch
+      "(contract touch (params (r (mut-ref Row)) (s (ref Row))) (returns unit) (uses (write r) (read s))) (fn touch (r s) (set! r.x s.x))")
+    (let probe "(contract probe (params (x u64)) (returns u64) (uses)")
+    (let header (args (args prelude touch) probe))
+    (trial s header "(x)" ""
+      "(mut count 1) (mut i x) (set! i (+ i count)) (set! count 2) i" 0)
+    (trial s header "(x)" ""
+      "(mut a (Row x)) (mut b (make x)) (touch (mut-ref a) (ref b)) (set! b.x a.x) b.x"
+      0)
+    (trial s header "(x)" "" "(mut a (Row x)) (touch (mut-ref a) (ref a)) a.x"
+      PureError)
+    (trial s header "(x)" "" "(let a (Row x)) (set! a.x 2) a.x" PureError)
+    (trial s
+      "(module Owned (pure) (export probe) (import) (struct Row (x u64) (s (slice u8))) (contract probe (params (s (slice u8))) (returns u64) (uses (read s))"
+      "(s)" "" "(mut a (Row 1 s)) (set! a.x 2) a.x" PureError)
+    (let effect "(effect Clock (contract now (params) (returns u64)))")
+    (let clock (args (args prelude effect) probe))
+    (let handle
+      "(handle (Clock.now) (with Clock (state a) (op now () u64 (set! a.x 1) a.x)))")
+    (trial s clock "(x)" "" (args "(let (mut a) (Row x))" handle) 0)
+    (trial s clock "(x)" "" (args "(mut a (make x))" handle) 0)
+    (trial s clock "(x)" "" (args "(let a (Row x))" handle) HandlerError)
+    (trial s clock "(x)" ""
+      (args "(mut b (Row x)) (mut a (mut-ref b))" handle) HandlerError)
+    (trial s
+      (args
+        (args
+          "(module Owned (pure) (export probe) (import) (struct Row (x u64) (s (slice u8)))"
+          effect)
+        "(contract probe (params (s (slice u8))) (returns u64) (uses (read s))") "(s)"
+      ""
+      (args "(mut a (Row 0 s))" handle) HandlerError))
 
   (contract host-windows (params (s (mut-ref Launch))) (returns unit)
     (uses (trust Process.scoped-address) linux (write s))
@@ -582,6 +634,7 @@
     (let (mut session) (type Launch))
     (start (mut-ref session) (argv 1))
     (pure-windows (mut-ref session))
+    (pure-locals (mut-ref session))
     (host-windows (mut-ref session))
     (exercise (mut-ref session))
     (check-elements (mut-ref session))
