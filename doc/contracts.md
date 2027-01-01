@@ -75,9 +75,11 @@ to the contract of `limit` to make the needed fact public.
 
 - **Access and effects.** An exported function needs an explicit `uses`
   clause. For a private implementation Blade can infer access and effects
-  from its inputs, operations and calls. A function exposed through a
-  public contract also needs an explicit interface. State trust
-  dependencies on external adapters explicitly.
+  from its inputs, operations and calls. For `blade prove`, declare the
+  write permissions explicitly even on private helpers. The prover checks
+  writes against the declared frame. A function exposed through a public
+  contract also needs an explicit interface. State trust dependencies on
+  external adapters explicitly.
 - **Resources.** An export without `bounds` derives its stack and step
   limits and promises zero heap bytes. A private body without `bounds`
   can also infer heap use. In a written budget, give `steps` and optionally
@@ -116,6 +118,18 @@ For `E024`, check both the region and the last use. Move a call inside the
 guard, end the earlier borrow or pass longer-lived storage from the caller.
 See the [disjointness cases](../test/blade/prover/test_dynamic_disjoint.blade)
 and [slice lifetime cases](../test/blade/compiler/test_loan_migrate.blade).
+
+A record holding only a byte read from a slice does not keep the slice
+borrowed. A record holding the slice itself does, even through a nested
+field or an enum payload. A pure function can update a fresh,
+loan-free mutable record or use it as handler state. A handler can also
+use a `mut-ref` parameter with explicit `write` permission, as in the
+[first project](first-project.md#save-the-line-in-memory).
+
+A value branch can select a byte or a record without loans. Do not rely
+on it to merge loans. For example, `(let x (if p s (window s 0 1)))` can
+fail with `E024` even when `s` is nonempty. Perform the read in each branch
+and select the value instead.
 
 ### Pass disjoint windows to a pure function
 

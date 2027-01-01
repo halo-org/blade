@@ -56,6 +56,12 @@ The benchmark prints the code size and the median and minimum elapsed
 times in milliseconds. For a program this small, much of the time goes
 into starting the process.
 
+Next, [build a first project and choose verification checks](doc/first-project.md).
+Prove a length bound for a pure scanner. Save a line with a stateful
+handler and run it with two different memory budgets. When a program has
+[inline tests](doc/ergonomics.md),
+`blade test` runs them **instead of** `main`.
+
 ## Contracts and proofs
 
 Put parameter types, permissions and conditions in a `contract` and the
@@ -538,8 +544,8 @@ checksum work.
 
 A contract states what a caller must supply (`requires`) and what the
 function promises in return (`ensures`). Use `--status` to see which clauses
-Blade proved. Add `--nonfunc` on a complete native program to check resource
-budgets too.
+the audit can establish. It does not read the results of `blade prove`.
+Add `--nonfunc` on a complete native program to check resource budgets too.
 
 ```sh
 blade audit --status --nonfunc examples/meter/meter.blade examples/meter/main.blade
@@ -688,13 +694,13 @@ files and the output. Keep inputs and outputs separate.
 | Command | Use it to |
 | --- | --- |
 | `blade fmt` | Print canonical source to standard output. Don't redirect over the input. |
-| `blade check` | Check syntax and purity without producing an executable. |
+| `blade check` | Check source, including purity, loans and contract conditions, without a full proof. |
 | `blade prove` | Check obligations from separate contracts and ghost code. Exit 6 for an unproved goal. |
 | `blade audit` | List contracts and assumptions. Use `--status` or `--strict` for clause reports or `--prove` to require proofs. |
 | `blade build` | Write a checked native executable to the path following `-o`. |
 | `blade verify` | Repeat the machine-code checks on an existing native executable. |
 | `blade cost` | Check resource limits and report where each function spends its budget. |
-| `blade test` | Build, verify and run a program. Return its exit status. |
+| `blade test` | Build, verify and run inline tests or, if none, `main`. Return the exit status. |
 | `blade bench` | Build and verify once, then time repeated runs with program output suppressed. |
 | `blade mutate` | List changes to try with `test --mutant`. |
 | `blade inspect` | Read a module or query a declaration. |

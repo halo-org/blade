@@ -20,7 +20,12 @@ of a protocol line ending.
 
 `(mut x expr)` is shorthand for `(let (mut x) expr)`. The initializer runs
 once. Use `(type u64 0)` to give the binding an explicit type and `set!` to
-change it. Mutability does not grant an exclusive loan to another function.
+change it. Rebinding `x` changes the local, not its initializer. In a pure
+function you can update `(mut row (Row n))` when `Row` contains only a
+count. You can also use `row` as handler state with `(state row)`. A
+constructor or factory that returns a record without loans gives you a
+separate value. Binding a slice to a mutable name does not give you
+exclusive access to its bytes. See [borrowing storage](contracts.md#borrow-storage).
 
 ## Test private code in its module
 
@@ -64,12 +69,17 @@ and runs a generated entry point instead of calling the application's
 declaration order within each input. The first failed assertion stops the
 run. Without inline tests, `blade test` runs the ordinary entry point.
 
+If an `assert` written in the test body fails, the program prints
+`FAIL test "name" at file:line:column` to standard error and exits with
+status 255. Change the expected count above to 3 to try it. An assertion
+inside a helper does not get this test label.
+
 Tests are private to the declaring module. They obey the same type, loan,
 effect and purity checks as its functions. Use `--tests` with `check`,
 `audit` or `build` to include them explicitly. Ordinary builds strip the
-test declarations before checking their bodies. They contribute no code,
-data or runner bytes to the application. A production build alone does
-not establish that the tests type-check.
+test declarations before checking their bodies. Adding or removing these
+tests leaves the production ELF byte-for-byte identical. A production
+build alone does not establish that the tests type-check.
 
 ## Propagate a failure or choose a fallback
 
