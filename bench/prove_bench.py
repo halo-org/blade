@@ -34,6 +34,15 @@ MODULES = {
              '(< (at a left) (at a scan))', '(> (at a scan) (at a left))'),
     'Consensus': ('std/system/consensus.blade', '(>= index r.used)', '(<= r.used index)'),
 }
+PROOF_MODULES = {
+    **MODULES,
+    'Order': ('std/collections/order.blade',
+              '(fn before-u64 (x y) (< x y))', '(fn before-u64 (x y) (> y x))'),
+    'SortProof': ('std/collections/sort_proof.blade', '(>> (+ lo hi) 1)', '(>> (+ hi lo) 1)'),
+    'ConsensusProof': ('std/system/consensus_proof.blade',
+                       '(or (!= a.term b.term) (== a.vote 0) (== a.vote b.vote))',
+                       '(or (!= b.term a.term) (== a.vote 0) (== a.vote b.vote))'),
+}
 SUITES = {
     'Compress': ('crypto_encode', ['lz77-pack', 'lz77-unpack']),
     'Sort': ('suite', ['sort-u64-keys', 'sort-by-records']),
@@ -123,7 +132,7 @@ def cli(blade, tmp, trials):
 
 def prove(blade, tmp, trials):
     results = {}
-    for name, (path, before, after) in MODULES.items():
+    for name, (path, before, after) in PROOF_MODULES.items():
         src = (ROOT / path).read_text()
         if src.count(before) != 1:
             raise ValueError(f'expected one edit site in {path}')
