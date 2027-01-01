@@ -1,14 +1,12 @@
 """Replay the Ct projection and the tagged block proof core after bootstrap.
 
-Ct's legacy signature is still needed by callers with unconverted loans.
-Check that its canonical projection is a header migration and symbol rename, not a
-second implementation. CompressProof verifies the tag-length theorem and
-pointwise byte operations, not the native hash table or packet parser.
+Check that the Ct projection renames symbols without changing code.
+CompressProof verifies the tag-length theorem and pointwise byte operations,
+not the native hash table or packet parser.
 """
 import re
 
 from native_cli import ROOT, checked, workspace
-from test_migrate_contracts import migrate
 
 CT = ROOT / 'std/core/ct.blade'
 PROJECTION = ROOT / 'std/core/ct_proof.blade'
@@ -32,9 +30,9 @@ def mutations(blade, tmp, path, count, edits):
         assert b'error[E006]: unproved obligation' in p.stderr, (old, p.stderr)
 
 
-def executable(blade, tier, tmp, source, driver):
+def executable(blade, tier, tmp, *sources):
     image = tmp / 'run'
-    checked(blade, tier, '--nonfunc', source, driver, '-o', image)
+    checked(blade, tier, '--nonfunc', *sources, '-o', image)
     checked(blade, 'verify', image)
     checked(image)
     return image.read_bytes()
@@ -42,7 +40,7 @@ def executable(blade, tier, tmp, source, driver):
 
 def exercise(blade, tmp):
     canonical = tmp / 'projection.blade'
-    projected = migrate(CT.read_text()).replace('(module Ct', '(module CtProof', 1)
+    projected = CT.read_text().replace('(module Ct', '(module CtProof', 1)
     canonical.write_text(re.sub(r'\bct_', 'proof_ct_', projected))
     assert checked(blade, 'fmt', canonical).stdout == PROJECTION.read_bytes()
     mutations(blade, tmp, PROJECTION, 15, [
@@ -64,12 +62,10 @@ def exercise(blade, tmp):
       (fn pack (x y) (return (| (<< (u64 x) 7) (u64 y)))))""")
     failure = checked(blade, 'prove', overlap, status=6, error=None)
     assert b'error[E006]: unproved obligation' in failure.stderr, failure.stderr
-    mutations(blade, tmp, CODEC, 6, [
+    mutations(blade, tmp, MODEL, 70, [
         ('(return (| (<< (u64 (at input (+ i 1))) 8)',
          '(return (| (<< (u64 (at input (+ i 1))) 7)'),
         ('(<= result 65535)', '(<= result 65534)'),
-    ])
-    mutations(blade, tmp, MODEL, 64, [
         ('(set! (at dst i) (at src i))', '(set! (at dst i) 0)'),
         ('(set! (at dst i) (at dst (- i gap)))', '(set! (at dst i) (at dst i))'),
         ('(return i)', '(return n)'),
@@ -91,7 +87,7 @@ def exercise(blade, tmp):
         assert actual == executable(blade, tier, tmp, PROJECTION, probe)
         model = executable(blade, tier, tmp, MODEL, runs)
         assert model == executable(blade, tier, tmp, erased, runs)
-        executable(blade, tier, tmp, CODEC, TESTS / 'std_compress.blade')
+        executable(blade, tier, tmp, MODEL, CODEC, TESTS / 'std_compress.blade')
         print(f'{blade.name} {tier}: Ct {len(actual)} B, CompressProof {len(model)} B, 0 B proof overhead')
 
 
