@@ -56,7 +56,9 @@ reply `Stopped` within 64 stop polls. Otherwise an assertion fails.
   (export main)
   (import Tasks Timers)
 
-  (fn main () u64
+  (contract main (params) (returns u64) (uses))
+
+  (fn main ()
     (let (mut s) (type DetScope (scope-hedge (clock-init) 2)))
     (let (mut slots) (type (array TaskSlot 2)))
     (let (mut jobs) (type (array TaskDelay 2)))
@@ -72,7 +74,9 @@ reply `Stopped` within 64 stop polls. Otherwise an assertion fails.
 ```
 
 Run either example from the repository root with
-`blade test --nonfunc --std FILE.blade`.
+`blade test --nonfunc --std FILE.blade`. This checks resources and runs the
+assertions. It does not prove all the code in `Tasks` or `Parallel`. The
+functional prover reports unproved obligations in those dependencies.
 
 ### Share cancellation and backpressure explicitly
 
@@ -96,9 +100,12 @@ Run either example from the repository root with
 Instantiate `par-for-ranges` or `par-map-u8` with a result type and an
 operation taking `(acc u64) (index u64) (byte u8)`. Both take mutable
 data, the requested worker count, a mutable slice of `ParStack` and a
-`u64` initial value. The caller needs `linux`. Each range starts with the
-same initial value. The index is relative to the whole input, not the
-range. The next accumulator is the operation's result converted to `u64`.
+`u64` initial value. The caller needs `linux` and must propagate the
+`Parallel.scoped-address` trust dependency in an explicit `uses` clause.
+Do not pass a `local` value, a loan of one or a closure capturing one to
+a worker. Each range starts with the same initial value. The index is
+relative to the whole input, not the range. The next accumulator is the
+operation's result converted to `u64`.
 `par-map-u8` also stores its low byte in place. `par-for-ranges` leaves the
 bytes unchanged.
 
@@ -107,14 +114,15 @@ bytes unchanged.
   (export main)
   (import Parallel Bytes)
 
-  (fn count-zero ((acc u64) (index u64) (x u8)) u64
-    (return (+ acc (u64 (== x 0)))))
+  (contract count-zero (params (acc u64) (index u64) (x u8)) (returns u64))
+
+  (fn count-zero (acc index x) (return (+ acc (u64 (== x 0)))))
 
   (instance count-ranges par-for-ranges u64 count-zero)
 
-  (fn main () u64
-    (uses linux)
+  (contract main (params) (returns u64) (uses (trust Parallel.scoped-address) linux))
 
+  (fn main ()
     (let (mut data) (type (array u8 4096)))
     (let (mut stacks) (type (array ParStack 1)))
     (set! (at data 2048) 7)

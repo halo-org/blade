@@ -78,10 +78,13 @@ to the contract of `limit` to make the needed fact public.
   from its inputs, operations and calls. A function exposed through a
   public contract also needs an explicit interface. State trust
   dependencies on external adapters explicitly.
-- **Resources.** Omit `bounds` to infer stack, heap and steps. Use `cost`
-  to see the charges, including callees. To promise a fixed budget, give
-  `stack` and `steps` limits in `bounds`. Omitting `heap` *inside* a written
-  budget allows no heap allocation.
+- **Resources.** An export without `bounds` derives its stack and step
+  limits and promises zero heap bytes. A private body without `bounds`
+  can also infer heap use. In a written budget, give `steps` and optionally
+  `stack` and `heap`. Omitted `stack` means derive it. Omitted `heap`
+  means zero. Use `blade cost` to compare the ceiling with the charge,
+  including callees. See [types and resource bounds](types-and-resources.md)
+  for input-dependent step limits.
 - **Constant time.** `(ct)` requests the native constant-time checks.
   The requirement propagates to private helpers called from checked code.
   An exported callee must declare `(ct)` itself. This checks a machine-code
@@ -91,17 +94,19 @@ to the contract of `limit` to make the needed fact public.
 
 A `(slice u8)` shares a view of bytes. A `(mut-slice u8)` borrows a range
 exclusively. List the corresponding inputs under `read` and `write` in an
-explicit `uses` clause. `mut-ref` is exclusive too. A `ref` is shared unless
-the interface explicitly grants write access. Adding `write` cannot make a
-shared slice mutable.
+explicit `uses` clause. A `ref` is a shared read-only loan. Use `mut-ref`
+for an exclusive update. Adding `write` cannot make a `ref` or `slice`
+mutable. Pass `(mut-ref value)` from writable storage at the call site.
 
 Suppose a swap needs exclusive references to elements `i` and `j` of the
 same slice. Test `(!= i j)` and make the call inside that branch. The loan
 checker can prove the elements disjoint there, even for indices known
 only at runtime. `(<= i j)` allows equality and is not enough. For windows
 starting at `i` and `j`, the first of length `n`, establish `(<= (+ i n) j)`
-without overflow. You still need valid indices and ranges. Disjointness
-does not imply bounds safety.
+without overflow. The same `window` form selects ranges from arrays,
+slices and their loans. It preserves the permissions of the source.
+You still need valid indices and ranges. Disjointness does not imply
+bounds safety.
 
 Keep the backing storage alive until the last use of every borrowed
 view. A record containing a slice does not own the bytes. Returning that
@@ -143,7 +148,8 @@ for a scheduler. Only `main` has an implementation here.
   `Keep` refines `Limit`. It inherits the inputs, result type, permissions
   and conditions. A refinement may add postconditions and `ct`, and add
   or tighten resource bounds. It cannot add a precondition or change the
-  signature. Name a direct signature as the base, not another refinement.
+  signature. The base must declare its own signature. It cannot be
+  another refinement.
 - `Pick` takes a type `T` and needs a comparison named `less`. `(Order T)`
   substitutes `T` into the reusable contract. For a one-off requirement,
   put an anonymous `contract` with `params`, `returns` and `uses` in place
@@ -151,7 +157,10 @@ for a scheduler. Only `main` has an implementation here.
   laws.
 - `Load` is an effect. Its operation `available` has a contract inside the
   effect. Call `Load.available` under a handler or declare `Load` in the
-  caller's `uses`. A handler supplies the corresponding `op` body.
+  caller's `uses`. A handler supplies the corresponding typed `op` body.
+  Returning normally resumes the operation. An `escape` instead supplies
+  the result of the enclosing `handle`. See
+  [cleanup across calls](types-and-resources.md#follow-cleanup-across-calls).
 
 `blade prove dispatch.blade` checks the postcondition of `main`. There is
 no scheduling algorithm to prove. Blade can type-check a refinement even

@@ -67,7 +67,8 @@ Use `blade prove` to check the guarantee. The [proof guide](doc/proofs.md)
 starts with a slice read and builds up to induction on a tree. It shows
 how to inspect assumptions with `blade audit --prove`, require proofs before
 tests with `blade test --prove` and reuse checked proofs with `--cache=DIR`.
-A typed `fn` with no separate contract contributes no goals to `prove`.
+Every top-level `fn` needs a matching contract. A local `fn` or a handler
+method supplies its own binders.
 
 ## Language tour
 
@@ -159,14 +160,21 @@ The read ends before `tick` takes the exclusive loan. After the loop, the
 next `tick` returns false and leaves the count at 100. The compiler tracks
 loans through their last use. Shared reads can overlap. For an exclusive
 loan, use separate storage, distinct fields or ranges the compiler can show
-do not overlap. These checks need no runtime locks.
+do not overlap. Use `window` to select a range of an array or slice. A
+window of a shared loan stays read-only. These checks need no runtime locks.
+
+Some data must stay with a single owner. Mark a type `no-copy` to make
+passing a value transfer ownership. Use `linear` when each owner must also
+account for the value on every exit, and `local` when it must not cross a
+thread boundary.
 
 ### Set a resource budget
 
 The declaration on `tick` says `(bounds (stack 24) (steps 15))`. It allows
 24 bytes of stack and 15 steps. Leaving heap out of an explicit budget
-allows no allocation. You can also omit the entire `bounds` clause and let
-Blade infer the limits.
+allows no allocation. An exported function can omit `bounds` for a derived
+stack and step budget with zero heap bytes. A private function without
+`bounds` can also infer its heap use.
 
 - **Stack** covers the peak along a chain of calls, not just local variables.
 - **Heap** counts bytes requested, not the maximum number still in use.
@@ -185,6 +193,12 @@ Find `Meters.tick`. Compare its stack `bound` of 24 bytes with its
 The `via` in its step report points to `Meters.tick` with `(repeat 100)`
 for the loop. `charged` uses a callee's stated limits when available.
 `inferred` uses its body.
+
+When work grows with an input, state a limit such as
+`(bounds (steps (+ 64 (* 16 (len xs)))))`. This allows 64 steps plus 16
+per element and derives the stack limit. See [types and resource
+bounds](doc/types-and-resources.md) for a complete scan and examples of
+checked construction and ownership.
 
 ### Choose and unpack values
 
@@ -455,6 +469,12 @@ here means the task needs only its caller-owned frame between calls,
 not a suspended stack, heap allocation or background scheduler. Saving
 values and processing a reply still take time.
 
+Suspension does not exit a scope. When an escape exits scopes, each runs
+its reached `defer` cleanups in reverse order, including in skipped calls.
+See [cleanup across calls](doc/types-and-resources.md). The assertions
+above test one schedule. The functional prover cannot certify the call to
+`sync` in this program.
+
 Use straight-line scalar operations, named calls and counted loops, with
 at most 15 suspension sites per task. Keep only scalar values across a
 suspension, not borrowed buffers. Give `live` enough slots for the busiest
@@ -527,8 +547,8 @@ blade audit --strict --nonfunc --std=LinuxHost examples/status_app/page.blade ex
 ```
 
 Look for `E006` in [page.blade](examples/status_app/page.blade). Blade
-lacks a proof for `(disjoint out message)`, the requirement that the
-output and message don't overlap. Unlike `--status`, `--strict` also
+lacks a proof for `(<= result (len out))`, the requirement that the
+reported length fit in the output buffer. Unlike `--status`, `--strict` also
 requires all imports and rejects unproved exported struct invariants.
 Private clauses can still be unproved.
 
@@ -836,10 +856,12 @@ processor.
 ### Machine-code checks
 
 A normal x86-64 Linux build checks control flow, call targets and stack use
-against the limits in the executable. For functions marked `(ct)` it also
-checks for secret-dependent branches and addresses in supported instructions.
-It doesn't measure timing. A successful `verify` doesn't prove the executable
-implements the source or that the specification captures your intent.
+against the limits in the executable. It checks supported instructions
+for secret-dependent branches and addresses in functions marked `(ct)`.
+Secret inputs carry dataflow restrictions even without `(ct)`. Use
+`declassify` only for a value the program intends to release. A successful
+`verify` doesn't measure timing, prove the executable implements the source
+or show that the specification captures your intent.
 
 A translation certificate is a separate option for a supported subset of
 single-module programs. It requires explicit bounds and produces a different
@@ -878,7 +900,7 @@ programs with [C implementations](bench/ref_c/).
 | [bootstrap/](bootstrap/) | Machine-code seeds and the first compiler. |
 | [compiler/](compiler/) | The self-hosted compiler, command-line tools and verification code. |
 | [std/](std/) | Standard library modules for collections, I/O, encodings and tests. |
-| [doc/](doc/) | [Function contracts](doc/contracts.md), [proofs](doc/proofs.md) and the [C ABI](doc/c-abi.md). |
+| [doc/](doc/) | [Function contracts](doc/contracts.md), [proofs](doc/proofs.md), [types and resource bounds](doc/types-and-resources.md) and the [C ABI](doc/c-abi.md). |
 | [examples/](examples/) | Meter, the status board, FizzBuzz and the unikernel. |
 | [bench/](bench/) | Performance workloads, size reports and measurement tools. |
 | [test/](test/) | Language tests, property tests, negative cases and the test runner. |
@@ -887,5 +909,6 @@ See the [grammar](grammar/blade.ebnf) for the syntax and [check.sh](check.sh)
 for repository checks. The command `./test.sh --cli` checks the
 [commands](test/runner/readme.commands) and runs the
 [nine language tour snippets](test/runner/readme.template) and the
-standalone `Job` program. The [test script](test.sh) rebuilds from the
+standalone `Job` program. These are execution tests, not proofs of the
+examples or all their dependencies. The [test script](test.sh) rebuilds from the
 seeds. Expect diagnostics from intentional failures and a final `PASS`.

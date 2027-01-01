@@ -1,9 +1,9 @@
 # Checking proofs
 
-`blade prove` checks obligations from functions with a separate `contract`
-and from lemmas. Ghost code states and proves properties without running
-in the executable. A proof relies on the preconditions and trust assumptions.
-It does not replace testing the program or checking the native image.
+`blade prove` checks obligations from function contracts and lemmas. Ghost
+code states and proves properties without running in the executable.
+A proof relies on the preconditions and trust assumptions. It does not
+replace testing the program or checking the native image.
 
 ## Prove a slice access
 
@@ -143,9 +143,49 @@ a machine integer at its maximum gives a larger value.
 
 Other ghost types include `(Seq T)` for finite zero-based sequences and
 `(Map K V)` for maps from keys to values. For sequences, justify each `at`
-index against `len`. A well-typed expression need not have a proof rule.
-In particular, do not rely on automatic reasoning about map lookup. Ghost
-values cannot determine a runtime result, storage layout or branch.
+index against `len`. Ghost values cannot determine a runtime result,
+storage layout or branch.
+
+## Check a bucket update
+
+Suppose a table uses 16 buckets. Which bucket does a key choose, and can
+an update change a different bucket? Save the two independent lemmas below
+as `buckets.blade` and run `blade prove buckets.blade`.
+
+```blade
+(module Buckets
+  (export main)
+  (import)
+
+  (ghost-fn low-bits (params (key u64))
+    (ensures (== (& key 15) (% key 16)))
+    (show (== (& key 15) (% key 16))))
+
+  (ghost-fn keep-other (params (m (Map Int Int)) (i Int) (j Int) (v Int))
+    (requires (!= i j))
+    (ensures (== (map-get (map-put m i v) j) (map-get m j)))
+    (show (== (map-get (map-put m i v) j) (map-get m j))))
+
+  (contract main (params) (returns u64) (uses) (ensures (== result 0)))
+
+  (fn main () 0))
+```
+
+`low-bits` uses the fact that 16 is a power of two. For unsigned operands
+of the same width, `(& x y)` is no greater than either operand and `(| x y)`
+is no smaller. Masking with one less than a representable power of two
+gives the remainder for that divisor. Try replacing both occurrences of
+`16` with `15`. The proof fails. More generally, the unsigned remainder for
+any positive divisor is less than the divisor. This rule applies to the
+actual machine value. It does not prove an earlier addition did not wrap.
+
+`map-put` produces a new immutable map. At `i`, `map-get` now returns `v`
+and `map-contains` is true. At a different key both observations are
+unchanged. Delete the `requires` clause of `keep-other` and try proving it
+again. The update could now target the very key being read. On an empty
+map, `map-contains` is false. Do not assume `map-get` returns zero or any
+other specific value for an absent key. Use `(map-empty)` where the expected
+map type is known.
 
 ## Prove a property of a tree
 

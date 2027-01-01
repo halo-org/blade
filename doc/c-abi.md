@@ -60,11 +60,13 @@ adapter. This excerpt from `StatsApi` passes a Blade function to C.
 ```blade
 (axiom c_stats (extern noescape no-reentry) (c-stack 8192) (c-steps 65536))
 
-(fn accumulate ((src (slice u8)) (dst (mut-ref Totals)) (seed u64)) u64
+(contract accumulate (params (src (slice u8)) (dst (mut-ref Totals)) (seed u64))
+  (returns u64)
+  (extern c_stats mix)
   (uses (read src) (write dst) (trust StatsApi.c_stats))
-  (bounds (stack 9216) (steps 66000))
+  (bounds (stack 9216) (steps 66000)))
 
-  (extern c_stats mix))
+(fn accumulate (src dst seed) (extern c_stats mix))
 ```
 
 The adapter body is one `extern` expression. It forwards its arguments
@@ -77,13 +79,13 @@ The object contains an undefined function symbol (`SHN_UNDEF`) and an
 
 Imports may borrow scalar buffers or references to open records with
 scalar fields and no invariant. They cannot return a loan. For a mutable
-slice adapter, leave a loan mode inferred or include an exclusive
-reference to enable loan checking. See `rewrite` in `stats.blade`.
+slice adapter, use `mut-slice` and name the destination in the `write`
+group. The adapter and its callers must declare the qualified trust
+dependency. See `rewrite` and `transform` in `stats.blade`.
 
-A matching qualified `trust` entry is mandatory. `blade audit` lists the
-axioms and trust dependencies. A pure module cannot contain or reach
-these axioms. The C implementation must match the ABI, honor access
-modes, retain no borrowed addresses, return normally and not reenter
+`blade audit` lists the axioms and trust dependencies. A pure module
+cannot contain or reach these axioms. The C implementation must match the
+ABI, honor access modes, retain no borrowed addresses, return normally and not reenter
 Blade except through the supplied callback.
 
 ## Accept a callback from C
@@ -93,11 +95,12 @@ Use a `callback` axiom instead of a named external symbol.
 ```blade
 (axiom visitor (callback noescape no-reentry) (c-stack 8192) (c-steps 4096))
 
-(fn visit ((hook u64) (src (slice u8)) (seed u64)) u64
+(contract visit (params (hook u64) (src (slice u8)) (seed u64)) (returns u64)
+  (extern visitor)
   (uses (trust StatsApi.visitor) (read src))
-  (bounds (stack 8704) (steps 4200))
+  (bounds (stack 8704) (steps 4200)))
 
-  (extern visitor))
+(fn visit (hook src seed) (extern visitor))
 ```
 
 The exported `call_hook` takes the callback as its first `u64` parameter.

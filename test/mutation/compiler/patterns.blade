@@ -2,19 +2,87 @@
   (export main)
   (import Patterns Lex Parse ChildProbe)
 
+  (contract copy-nodes
+    (params (out (mut-slice Node)) (pos u64) (raw (slice Node)) (start u64) (stop u64))
+    (returns u64)
+    (uses (write out) (read raw))
+    (bounds (stack 128) (steps 1099511627776)))
+
+  (fn copy-nodes (out pos raw start stop)
+    (for i start stop
+      (let at-id (+ pos (- i start)))
+      (set! (at out at-id) (at raw i))
+      (set! (at out at-id end) (+ at-id (- (u64 (at raw i end)) i))))
+
+    (+ pos (- stop start)))
+
+  (contract parameter-tree (params (raw (slice Node)) (out (mut-slice Node)))
+    (returns u64)
+    (uses (read raw) (write out))
+    (bounds (stack 1024) (steps 1152921504606846976)))
+
+  (fn parameter-tree (raw out)
+    (let imports (at raw 2 end))
+    (let declaration (u64 (at raw imports end)))
+    (let inputs (+ declaration 2))
+    (let result-id (u64 (at raw inputs end)))
+    (let impl (u64 (at raw declaration end)))
+    (let binders (+ impl 2))
+    (let body-id (u64 (at raw binders end)))
+    (assert (== (at raw declaration kind) Tok.Contract))
+    (assert (== (at raw inputs kind) Tok.Inputs))
+    (assert (== (at raw result-id kind) Tok.Returns))
+    (assert (== (at raw impl kind) Tok.Fn))
+    (assert (== (at raw body-id kind) Tok.Body))
+    (let _ (copy-nodes out 0 raw 0 declaration))
+    (let params-id (copy-nodes out declaration raw impl binders))
+    (set! (at out params-id) (at raw inputs))
+    (set! (at out params-id kind) Tok.Params)
+    (let (mut n) (+ params-id 1))
+    (let (mut p) (+ inputs 1))
+    (let (mut binder) binders)
+    (when (== (at raw binders kind) Tok.Group) (set! binder (+ binder 1)))
+    (for i p result-id
+      (when (== i p)
+        (let stop (u64 (at raw p end)))
+        (if (or (== binder binders) (== (at raw binder kind) Tok.Name))
+          (body
+            (set! n (copy-nodes out n raw p stop))
+            (set! binder (+ binder 1)))
+          (body
+            (let group n)
+            (set! (at out group) (at raw p))
+            (set! (at out group kind) Tok.Group)
+            (let after (u64 (at raw binder end)))
+            (set! n (copy-nodes out (+ n 1) raw binder after))
+            (set! n (copy-nodes out n raw (+ p 1) stop))
+            (set! (at out group end) n)
+            (set! binder after)))
+        (set! p stop)))
+
+    (assert (== binder body-id))
+    (set! (at out params-id end) n)
+    (set! n (copy-nodes out n raw (+ result-id 1) (at raw result-id end)))
+    (set! n (copy-nodes out n raw body-id (len raw)))
+    (set! (at out declaration end) n)
+    (set! (at out 0 end) n)
+    n)
+
   (contract expand (params (source (slice u8)) (cap u64) (space u64)) (returns unit)
     (uses linux (read source))
     (bounds (stack 524288) (steps 1152921504606846976)))
 
   (fn expand (source cap space)
     (let (mut tokens) (type (array Token 4096)))
+    (let (mut raw) (type (array Node 4096)))
     (let (mut tree) (type (array Node 4096)))
     (let (mut work) (type (array Node 8192)))
     (let n (lex source tokens))
-    (let count (parse (window tokens 0 n) tree))
-    (when (== count 0)
+    (let parsed (parse (window tokens 0 n) raw))
+    (when (== parsed 0)
       (let _ (write 2 source))
       (let _ (exit-group 252)))
+    (let count (parameter-tree (window raw 0 parsed) tree))
     (let nodes (window tree 0 cap))
     (let used (lower-patterns "pattern.blade" source nodes count (window work 0 space)))
     (let _ (write 1 (view-as u8 (window nodes 0 used))))
@@ -33,7 +101,7 @@
 
   (const sample
     (slice u8)
-    "(module P (export f) (import) (fn f ((p Point)) u64 (let (x y) p) (+ x y)))")
+    "(module P (export f) (import) (contract f (params (p Point)) (returns u64) (uses)) (fn f (p) (let (x y) p) (+ x y)))")
 
   (contract edge (params (case-id u64) (n u64) (expected u64)) (returns unit)
     (uses linux)
@@ -214,7 +282,8 @@
         PatternFailure.Ok))
     (let group (mut-ref group-state))
     (assert (group-params group 0))
-    (invalid "(module P (export f) (import) (fn f ((p X) (b Y) ((b c) Pair)) u64 0))")
+    (invalid
+      "(module P (export f) (import) (contract f (params (p X) (b Y) (arg0 Pair)) (returns u64) (uses)) (fn f (p b (b c)) 0))")
     (cursors)
     (edge 5 1 0)
     (edge 6 0 4)
@@ -231,38 +300,43 @@
     (edge 4 2048 0)
     (edge 4 2049 4)
     (when (child 0)
-      (expand "(module P (export f) (import) (fn f ((x u64)) u64 (let a x) a))" 4096
-        8192)
+      (expand
+        "(module P (export f) (import) (contract f (params (x u64)) (returns u64) (uses)) (fn f (x) (let a x) a))"
+        4096 8192)
       (expand sample 4096 8192)
       (expand sample 25 8192)
-      (expand "(module P (export f) (import) (fn f () u64 (let (a b c) b) 0))" 4096
-        8192)
-      (expand "(module P (export f) (import) (fn f ((a X) (b Y) ((Y c) Pair)) u64 0))"
-        4096 8192)
-      (expand "(module P (export f) (import) (fn f () u64 (let (ab xc ac) p) 0))" 4096
-        8192)
       (expand
-        "(module P (export f) (import) (fn f ((Pair u64) ((a b) Pair) ((c _) Pair) ((d _) Pair)) u64 0))"
+        "(module P (export f) (import) (contract f (params) (returns u64) (uses)) (fn f () (let (a b c) b) 0))"
         4096 8192)
       (expand
-        "(module P (export f) (import) (fn f ((p Point)) u64 (let (_ alpha) p) (let (xy x) p) (let (abc abd) p) (+ x y)))"
-        4096 8192)
-      (expand "(module P (export f) (import) (fn f (((a b) Pair) (Pair u64)) u64 0))"
+        "(module P (export f) (import) (contract f (params (a X) (b Y) (arg0 Pair)) (returns u64) (uses)) (fn f (a b (Y c)) 0))"
         4096 8192)
       (expand
-        "(module P (export f) (import) (fn f ((p Point)) u64 (let (x y) p.origin) (let (a b) (pair)) (let (p d) p) (let (_ _) p) (let (z _ _) p) (+ x y)))"
+        "(module P (export f) (import) (contract f (params) (returns u64) (uses)) (fn f () (let (ab xc ac) p) 0))"
         4096 8192)
       (expand
-        "(module P (export f) (import) (fn f ((p Point)) u64 (let ((mut a) (b (c d)) (e _) x) p) (let ((_ _) _ y) p) (+ x y)))"
+        "(module P (export f) (import) (contract f (params (Pair u64) (arg0 Pair) (arg1 Pair) (arg2 Pair)) (returns u64) (uses)) (fn f (Pair (a b) (c _) (d _)) 0))"
         4096 8192)
       (expand
-        "(module P (export f) (import) (fn f ((x u64) ((a b) Pair) ((mut n) u64) (((c d) (e f)) (ref Big)) (v u64)) u64 (+ a b)))"
+        "(module P (export f) (import) (contract f (params (p Point)) (returns u64) (uses)) (fn f (p) (let (_ alpha) p) (let (xy x) p) (let (abc abd) p) (+ x y)))"
         4096 8192)
       (expand
-        "(module P (export f) (import) (fn f ((n u64)) u64 (match n (case (A (a b)) (+ a b)) (case (B ((mut c) d)) (set! c d) c) (case (C (mut x)) x) (case (D y) y) (case (E _) 0) (case F 1))))"
+        "(module P (export f) (import) (contract f (params (arg0 Pair) (Pair u64)) (returns u64) (uses)) (fn f ((a b) Pair) 0))"
         4096 8192)
       (expand
-        "(module P (export f) (import) (fn f () u64 (match x (case (or A B C) 1) (case _ 0))))"
+        "(module P (export f) (import) (contract f (params (p Point)) (returns u64) (uses)) (fn f (p) (let (x y) p.origin) (let (a b) (pair)) (let (p d) p) (let (_ _) p) (let (z _ _) p) (+ x y)))"
+        4096 8192)
+      (expand
+        "(module P (export f) (import) (contract f (params (p Point)) (returns u64) (uses)) (fn f (p) (let ((mut a) (b (c d)) (e _) x) p) (let ((_ _) _ y) p) (+ x y)))"
+        4096 8192)
+      (expand
+        "(module P (export f) (import) (contract f (params (x u64) (arg0 Pair) (n u64) (arg1 (ref Big)) (v u64)) (returns u64) (uses (read arg1))) (fn f (x (a b) (mut n) ((c d) (e f)) v) (+ a b)))"
+        4096 8192)
+      (expand
+        "(module P (export f) (import) (contract f (params (n u64)) (returns u64) (uses)) (fn f (n) (match n (case (A (a b)) (+ a b)) (case (B ((mut c) d)) (set! c d) c) (case (C (mut x)) x) (case (D y) y) (case (E _) 0) (case F 1))))"
+        4096 8192)
+      (expand
+        "(module P (export f) (import) (contract f (params) (returns u64) (uses)) (fn f () (match x (case (or A B C) 1) (case _ 0))))"
         4096 8192)
       (let _ (exit-group 0)))
     (when (child 4)
@@ -271,15 +345,19 @@
     (when (child 4)
       (expand sample 21 8192)
       (let _ (exit-group 0)))
-    (invalid "(module P (export f) (import) (fn f () u64 (match x (case (or A _) 1))))")
+    (invalid
+      "(module P (export f) (import) (contract f (params) (returns u64) (uses)) (fn f () (match x (case (or A _) 1))))")
     (when (child 4)
       (let (mut tokens) (type (array Token 128)))
+      (let (mut raw) (type (array Node 128)))
       (let (mut nodes) (type (array Node 128)))
       (let (mut work) (type (array Node 128)))
       (let source
-        "(module P (export f) (import) (fn f () u64 (match x (case (or A B) n n))))")
+        "(module P (export f) (import) (contract f (params) (returns u64) (uses)) (fn f () (match x (case (or A B) n n))))")
       (let n (lex source tokens))
-      (let count (parse (window tokens 0 n) nodes))
+      (let parsed (parse (window tokens 0 n) raw))
+      (assert (> parsed 0))
+      (let count (parameter-tree (window raw 0 parsed) nodes))
       (for i 0 count
         (when (== (at nodes i kind) Tok.Body)
           (when (== (at nodes (- i 3) kind) Tok.Or)
@@ -288,16 +366,26 @@
 
       (let _ (lower-patterns "pattern.blade" source nodes count work))
       (let _ (exit-group 0)))
-    (invalid "(module P (export f) (import) (fn f () u64 (let (x x) p) 0))")
-    (invalid "(module P (export f) (import) (fn f () u64 (let (many many) p) 0))")
-    (invalid "(module P (export f) (import) (fn f () u64 (let (x a.z) p) 0))")
-    (invalid "(module P (export f) (import) (fn f () u64 (let ((mut _) x) p) 0))")
-    (invalid "(module P (export f) (import) (fn f () u64 (match p (case (A x y) x))))")
     (invalid
-      "(module P (export f) (import) (fn f () u64 (match p (case (A (mut _)) 0))))")
-    (invalid "(module P (export f) (import) (fn f (((mut _) u64)) u64 0))")
-    (invalid "(module P (export f) (import) (fn f (((a b) Pair) (b u64)) u64 0))")
-    (invalid "(module P (export f) (import) (fn f () u64 (let (a long long) p) 0))")
-    (invalid "(module P (export f) (import) (fn f ((b u64) ((a b) Pair)) u64 0))")
-    (invalid "(module P (export f) (import) (fn f ((a u64) ((a b) Pair)) u64 0))")
+      "(module P (export f) (import) (contract f (params) (returns u64) (uses)) (fn f () (let (x x) p) 0))")
+    (invalid
+      "(module P (export f) (import) (contract f (params) (returns u64) (uses)) (fn f () (let (many many) p) 0))")
+    (invalid
+      "(module P (export f) (import) (contract f (params) (returns u64) (uses)) (fn f () (let (x a.z) p) 0))")
+    (invalid
+      "(module P (export f) (import) (contract f (params) (returns u64) (uses)) (fn f () (let ((mut _) x) p) 0))")
+    (invalid
+      "(module P (export f) (import) (contract f (params) (returns u64) (uses)) (fn f () (match p (case (A x y) x))))")
+    (invalid
+      "(module P (export f) (import) (contract f (params) (returns u64) (uses)) (fn f () (match p (case (A (mut _)) 0))))")
+    (invalid
+      "(module P (export f) (import) (contract f (params (arg0 u64)) (returns u64) (uses)) (fn f ((mut _)) 0))")
+    (invalid
+      "(module P (export f) (import) (contract f (params (arg0 Pair) (b u64)) (returns u64) (uses)) (fn f ((a b) b) 0))")
+    (invalid
+      "(module P (export f) (import) (contract f (params) (returns u64) (uses)) (fn f () (let (a long long) p) 0))")
+    (invalid
+      "(module P (export f) (import) (contract f (params (b u64) (arg0 Pair)) (returns u64) (uses)) (fn f (b (a b)) 0))")
+    (invalid
+      "(module P (export f) (import) (contract f (params (a u64) (arg0 Pair)) (returns u64) (uses)) (fn f (a (a b)) 0))")
     0))

@@ -1,21 +1,26 @@
 # Contracts and the functional prover
 
-This is the implementation specification for the contract migration and
-ProofCert v2. It defines the target language, not the set of features in the
-bootstrap compiler. A contract describes a callable interface. A function
-supplies its implementation. A proof explains why that implementation meets
-its contract.
+A contract describes a callable interface. A function supplies its
+implementation. A proof explains why the implementation meets its contract.
+This document specifies the language and ProofCert v2. For a practical
+introduction, see [function contracts](contracts.md) and [checking
+proofs](proofs.md). For example, `blade prove` checks all three conditions
+below without a separate `proof` declaration.
 
 ```blade
 (module Counter
-  (export maximum)
+  (export maximum main)
   (import)
 
   (contract maximum (params (x u64) (y u64)) (returns u64)
     (uses)
     (ensures (>= result x) (>= result y) (or (== result x) (== result y))))
-  (fn maximum (x y) (if (< x y) y x))
-  (proof maximum (cases (< x y) (then (show (>= y x))) (else (show (>= x y))))))
+
+  (fn maximum (x y) (when (< x y) (return y)) x)
+
+  (contract main (params) (returns u64) (uses) (ensures (== result 0)))
+
+  (fn main () 0))
 ```
 
 `blade prove`, `blade audit --prove` and `blade test --prove` use the same
@@ -26,143 +31,43 @@ if any required obligation is not proved. Keep ordinary builds and
 cache I/O for functional proofs. Neither a proof block nor a successful
 functional proof replaces loan, resource, constant-time or native checks.
 
-## Grammar
+## Grammar and prediction
 
-Apply this overlay to [Blade EBNF](../grammar/blade.ebnf). Replace rules
-with matching names and add the new rules. Replace the entire `"(fn"`
-alternative of `decl` by `function | contract | ghost`. Add `| quantifier` to
-`value`. Remove the now unused `attribute` production. Keep the other rules,
-including `formals`, `binding`, `params`, `method` and the local `fn` alternative
-of `value`. Use the base `type` and `extent` rules for secret types and
-named array sizes. Core omits the `vec` alternative of `plain`.
+[Full](../grammar/blade.ebnf) and [Core](../grammar/blade_core.ebnf) are
+the source grammars. Both give each module-level `fn` a single parse.
+Its header contains binders, never parameter types. Two names in a
+nested pair form a pattern. The parser need not look up the contract to
+recognize the pattern. Name resolution matches the binders against the
+contract's parameters.
 
-```ebnf
-module      ::= "(module" name pure? "(export" exported* ")" "(import" name* ")" items ")"
-exported    ::= name | "(contract" name ")"
-soft        ::= head | "(pure" | "(effect" | "(op" | "(with" | "(state" | "(arm64" | "(source"
-              | "(macro" | "(rest" | "(test" | "(contract" | "(extern" | "(returns" | "(cases"
-label       ::= soft | "(escape" | "(handle" | "(ct" | "(intrinsic" | "(stack-fuel"
-              | "(checked-slices" | "(linear-memory" | "(arm64-linux" | "(rows" | "(Map" | "(Seq"
-              | "(exists" | "(forall"
+- A `contract` with a new signature begins with optional generic formals,
+  then `params` and `returns`. A refinement instead starts with its base
+  name. This distinction needs only the next token.
+- A `needs` target is a named contract application or an inline contract.
+  An effect declares operations with `contract`. A handler implements them
+  with typed `op` methods. Local functions use the expression grammar.
+- A module-level `proof` names its function. It can start with a
+  `decreases` measure. A measure alone is valid. Without one, supply at
+  least one proof step.
 
-function    ::= "(fn" name binders item+ ")"
-binders     ::= "(" binding* ")" | label binding* ")"
-contract    ::= "(contract" name contractbody ")"
-contractbody ::= formals? signature | name bounds? ct? ensures?
-signature   ::= inputs returns options? nativeattr* requires? ensures?
-inputs      ::= "(params" member* ")"
-returns     ::= "(returns" type ")"
-options     ::= ct external? uses? bounds? | external uses? bounds? ct?
-              | uses bounds? ct? | bounds ct?
-ct          ::= "(ct" ")"
-external    ::= "(extern" name name? ")"
-nativeattr  ::= "(stack-fuel" integer ")" | "(intrinsic" name ")"
-ensures     ::= "(ensures" expr+ ")"
-operation   ::= "(contract" name signature ")"
-need        ::= "(needs" name target ")"
-target      ::= head type* ")" | "(contract" signature ")"
+Use fused heads for these decisions. The lexer joins an opening
+parenthesis with its head across whitespace. A quoted terminal takes
+precedence over a general head. Distinguish the `params` keyword in a
+signature from a parameter group in the normalized tree. The source
+head becomes `Tok.Inputs`. A group can become `Tok.Params`.
 
-ghost       ::= "(ghost-enum" name ghostcase+ ")"
-              | "(spec-fn" name formals? inputs returns requires? decreases? expr ")"
-              | "(ghost-fn" name formals? inputs requires? ensures decreases? tactic+ ")"
-              | "(proof" name namedproof ")"
-namedproof  ::= decreases tactic* | tactic+
-ghostcase   ::= label type* ")"
-quantifier  ::= "(forall" quantified ")" | "(exists" quantified ")"
-quantified  ::= "(" member+ ")" expr | name expr expr expr?
-tactic      ::= "(show" expr ")" | "(assert" expr ")" | "(by" name expr* ")"
-              | "(unfold" name expr* ")" | "(reveal" name ")" | "(rw" name expr* ")"
-              | "(cases" expr "(then" tactic+ ")" "(else" tactic+ ")" ")"
-              | "(calc" expr link+ ")"
-link        ::= "(==" expr tactic* ")" | "(<=" expr tactic* ")" | "(<" expr tactic* ")"
-```
+The options of a signature can put `ct` first or last. The formatter
+puts it last. It also puts `stack-fuel` before `intrinsic`. Write
+`requires` and `ensures` after the attributes, in that order.
 
-Keep the fused-head lexer. Quoted heads have priority over `head`. In
-particular `(params` is a surface token in `inputs` only. Distinguish that
-source token from the synthetic parameter group in the normalized tree.
-Keep `(contract`, `(extern`, `(returns` and `(cases` available in call position.
-The existing compiler and library use these spellings. A named `target` uses
-an ordinary, possibly qualified head, not a reserved head. `Int` is a `name`.
-The outer parentheses of a typed quantifier always enclose at least one
-pair. Do not accept a naked `(x T)` as its list of binders.
-
-A declaration has at most one `options` block. Accept `ct` first or last in this
-block and print it last. Print `stack-fuel` before `intrinsic`. Reject duplicate
-attributes, unknown clauses, an extra `spec` wrapper, an `abstract` marker or
-a contract in a type position. Keep the existing checks on attribute values.
-
-### Transition and prediction
-
-Train 2 accepts the target language and old modules together. A typed
-parameter and a destructuring pattern can have exactly the same tokens.
-Do **not** put two `"(fn"` alternatives into the declaration table. In a
-bounded pass over balanced top-level forms, collect the names of local
-contracts in each module. Classify a top-level `(fn` whose name has no such
-entry as an internal `(legacy-fn` token. This token has no source spelling.
-Never classify a nested `fn` or an effect operation this way. Pairing uses
-exact names, not declaration order. Apply the same rule to generated module
-forms before checking them. Reject malformed input rather than guessing a
-second parse.
-
-For the migration table only:
-
-1. Keep `attribute`. Append the old `decl` function alternative to `function`
-   with its first token replaced by `"(legacy-fn"`.
-2. Append the old `operation` alternative and add `| params type` to `target`.
-3. Replace `name expr expr expr?` in `quantified` by `name expr+` to preserve
-   legacy predicate forms. Only the canonical arities below have quantifier
-   semantics. Reject unsupported interpretations in proof mode.
-
-Lower legacy signatures with their original defaults. Do not infer new
-permissions in old code. Migrate typed parameters, generic needs, attributes
-and clauses into contracts. Give a destructured parameter a fresh name and
-use field projections in clauses. Move the pattern to the body header. Move
-the runtime recursion measure and proof steps to a named proof. A proof
-with only a `decreases` clause is valid. Expand implicit export access modes
-and write `(uses)` for an empty row. Rewrite operation declarations but keep
-handler methods typed. Migrate the compiler, library, examples, fixtures,
-formatting and diagnostics together. Train 3 drops the classification pass
-and all three migration edits. No fallback to the old grammar remains.
-An apparent type pair that parses as a pattern must actually destructure
-the contract parameter. A result type in expression position is not a value.
-
-The predictor consumes one token after classification. `contractbody` starts
-with `(generic`, `(params` or a bare name. `target` starts with `head` or
-`(contract`, and also a bare group open during migration. `binders` starts
-with a group open or a fused label. Nullable options, attributes and clauses
-have distinct starts from the following clauses and close. The optional last
-expression in `quantified` is followed only by a close. The additional
-`proof` declaration is distinct from the proof slot on a local function.
-
-To check the whole table, apply the edits above to a temporary grammar and
-run this from the repository root with `PYTHONPATH=test/reference`. This
-uses the reference test machinery, not a compiler dependency.
-
-```python
-from pathlib import Path
-import predict
-
-rules, lexical, terms, _ = predict.read(Path("/tmp/blade-overlay.ebnf"))
-table = predict.predict(rules, terms)
-print(len(rules), len(terms), len(table))
-```
-
-`predict` expands postfix operators and checks every FIRST/FIRST and
-FIRST/FOLLOW intersection. Expected counts against the pre-migration
-productions, excluding unused internal tokens:
-
-| Profile | Expanded rules | Terminals | Unique predictions |
-| --- | ---: | ---: | ---: |
-| Full | 114 | 117 | 1860 |
-| Core | 114 | 116 | 1856 |
-| Full migration | 116 | 118 | 2096 |
-| Core migration | 116 | 117 | 2092 |
-
-Regenerate the head lookup, token labels, prediction tables and diagnostic
-sets together. Update the reference token list to admit `(params`. Keep
-existing token ordinals stable where they identify normalized nodes. Check
-the 8-bit continuation limit in [Parse](../compiler/syntax/parse.blade).
-The overlay needs 163 states, or 174 during migration, including state zero.
+Keep the [predictor](../test/reference/predict.py) and
+[parser](../compiler/syntax/parse.blade) synchronized. Make changes to
+both profiles before regenerating tables. Run
+`python3 -B test/reference/predict.py` from the repository root to check
+predictions, continuation stacks and the packed table against the grammar.
+Run `python3 -B test/reference/test_grammar.py` to check actual parser
+behavior on valid and malformed inputs. A conflicting production requires
+a grammar change, not a second parse after an error.
 
 ## Name resolution and contracts
 
@@ -201,7 +106,8 @@ proof. Resolve imported names through their module's export table.
 
 A refinement `(contract f Base ...)` inherits the complete signature, names,
 generic arguments, preconditions, effects, attributes and postconditions.
-Resolve chains from base to leaf. A new bound may fill an absent bound or
+The base must declare its own signature. It cannot be another refinement.
+If the base has no bounds, a refinement may add them. Otherwise it may
 reduce each component. A new `ct` can only add the guarantee. Conjoin new
 postconditions with inherited ones. Do not allow additional preconditions,
 new parameter modes, changed result types or an extern override. Check the
@@ -220,13 +126,26 @@ frame condition.
 ### Operations, generic needs and C calls
 
 ```blade
-(effect Bus (contract ask (params (x u64)) (returns u64) (uses)))
-(contract run
-  (generic T (needs compare (StrictOrder T))
-             (needs pick (contract (params (x T)) (returns T) (uses))))
-  (params (a T) (b T)) (returns T))
-(fn run (a b) (if (compare a b) (pick a) (pick b)))
+(module Policies
+  (export Bus (contract Select))
+  (import)
+
+  (effect Bus
+    (contract ask (params (x u64)) (returns u64) (uses)))
+
+  (contract Before (generic T) (params (x T) (y T)) (returns bool) (uses))
+
+  (contract Select
+    (generic T
+      (needs compare (Before T))
+      (needs pick (contract (params (x T)) (returns T) (uses)))) (params (a T) (b T))
+    (returns T)
+    (uses)))
 ```
+
+This module publishes an effect and an interface, not an implementation
+of `Select`. `compare` uses a named contract. `pick` uses an inline one.
+The signature of `Before` alone does not establish an ordering law.
 
 An operation belongs to its effect, not the module's function table. A call
 requires the corresponding effect unless handled. Each typed `op` method
@@ -248,14 +167,17 @@ extra arguments and circular justifications. Emit a direct specialized call.
 
 ```blade
 (axiom c_stats (extern noescape no-reentry) (c-stack 8192) (c-steps 65536))
-(contract accumulate
-  (params (src (slice u8)) (dst (mut-ref Totals)) (seed u64)) (returns u64)
+
+(contract accumulate (params (src (slice u8)) (dst (mut-ref Totals)) (seed u64))
+  (returns u64)
   (extern c_stats mix)
   (uses (read src) (write dst) (trust StatsApi.c_stats))
   (bounds (stack 9216) (steps 66000)))
+
 (fn accumulate (src dst seed) (extern c_stats mix))
 ```
 
+This excerpt belongs to [StatsApi](../test/integration/c_interop/stats.blade).
 Keep the [C ABI](c-abi.md) trust checks. `extern` names a local external or
 callback axiom and optionally a passed callback. Require explicit trust,
 modes and bounds on the adapter even when private. Its only body expression
@@ -275,7 +197,7 @@ an interface. Merely exporting a contract does not publish its body.
 | --- | --- | --- |
 | Input types, modes or result type | Error | Error |
 | `uses` | Infer the least row | Error, write at least `(uses)` |
-| `bounds` | Infer costs | No public budget, still measure for resource checks |
+| `bounds` | Infer costs | Derive stack and steps, allow zero heap bytes |
 | `ct` | Infer eligibility | No guarantee |
 | `ensures` | Transparent only under the test below | True, always opaque |
 
@@ -285,11 +207,9 @@ promise, even on private functions. Never silently widen a written field.
 
 ### Access and effects
 
-A `slice` is shared. A `mut-slice` or `mut-ref` is exclusive. A `ref` is
-shared unless its parameter has an explicit write permission. Preserve
-`(x (ref T))` with `(uses (write x))` and the corresponding call sites
-during migration. Do not infer write permission from the body or change
-these parameters to `mut-ref`.
+A `slice` or `ref` is shared and read-only. A `mut-slice` or `mut-ref` is
+exclusive. Pass `(mut-ref x)` from writable storage to a parameter of type
+`(mut-ref T)`. A `window` preserves the permissions of its source.
 Keep by-value aggregate reads distinct from permission to mutate storage
 reachable through an aggregate. Check loan aliases and lifetime separately
 from the effect row.
@@ -331,7 +251,10 @@ peak stack by a sequential iteration count. Unroll recursive costs only to
 a validated stack-fuel limit. No bound on a cycle, arithmetic overflow or
 unknown callee cost means unknown cost. Reject unknown or excessive costs
 where a bound is required, including `--nonfunc`. A missing `heap` in a
-written budget means zero. Recheck native peaks after code generation.
+written budget means zero. A missing `stack` requests a derived peak.
+Recheck native peaks after code generation. See
+[resource contracts](design-qualities-bounds.md#resource-contracts) for
+the input-dependent step model.
 
 Infer `ct` conservatively. Start with candidate private functions. Remove a
 candidate on any unsupported instruction, unknown effect, unverified call
@@ -923,204 +846,99 @@ VC, including all admitted equations, and replay the certificate even on an
 exact key match. Never use a cached proof in place of fresh resource, loan
 or native checks.
 
-## Migration examples
+## Check the strength of an interface
 
-These excerpts show source changes, not proof receipts. The referenced
-helpers, data types and predicates belong to the enclosing modules.
+A capacity bound is not a success guarantee. This module models a reply that
+needs `n` bytes. `Size` limits the reported size to both the request and the
+available space. Returning zero unconditionally would meet that contract.
+The refinement on `answer` rules it out. A request that fits must get its
+full size.
+
+```blade
+(module Replies
+  (export main (contract Size) answer)
+  (import)
+
+  (contract Size (params (n u64) (space u64)) (returns u64)
+    (uses)
+    (ensures (<= result space) (<= result n)))
+
+  (contract answer Size (ensures (implies (<= n space) (== result n))))
+
+  (fn answer (n space) (when (> n space) (return 0)) n)
+
+  (contract main (params) (returns u64) (uses) (ensures (== result 0)))
+
+  (fn main () 0)
+
+  (test "fits"
+    (assert (== (answer 3 4) 3)))
+
+  (test "does not fit"
+    (assert (== (answer 5 4) 0))))
+```
+
+Run `blade prove` on this module. Change the body of `answer` to `0` and
+repeat. The added postcondition now fails. The converse matters too. The
+test for insufficient space expects zero, but the contract would also
+allow a partial reply in that case. Require zero on failure before using
+that property in a caller's proof.
 
 ### Compress
 
-Before, [Compress](../std/crypto/compress.blade) leaves exported loan
-access implicit:
-
-```blade
-(fn compress-block ((input (slice u8)) (out (mut-slice u8))) BlockResult
-  (bounds (stack 8608) (heap 0) (steps 258207997))
-  (spec
-    (requires (disjoint input out))
-    (ensures
-      (<= result.size (len out))
-      (implies (== result.status BlockStatus.Ok) (tagged-lz77 out result.size input))
-      (implies (!= result.status BlockStatus.Ok) (== result.size 0))))
-  (let block (encode input out))
-  (assert (<= block.size (len out)))
-  (return block))
-```
-
-After, the contract names the readable and writable roots. The private
-`encode` helper can omit its inferred row and budget.
-
-```blade
-(contract compress-block
-  (params (input (slice u8)) (out (mut-slice u8))) (returns BlockResult)
-  (uses (read input) (write out))
-  (bounds (stack 8608) (heap 0) (steps 258207997))
-  (requires (disjoint input out))
-  (ensures
-    (<= result.size (len out))
-    (implies (== result.status BlockStatus.Ok) (tagged-lz77 out result.size input))
-    (implies (!= result.status BlockStatus.Ok) (== result.size 0))))
-(fn compress-block (input out)
-  (let block (encode input out))
-  (assert (<= block.size (len out)))
-  (return block))
-```
+[Compress](../std/crypto/compress.blade) reads `input` and writes `out`.
+The caller must provide disjoint storage. `compress-block` bounds
+`result.size` by the output length. Success requires at least two header
+bytes and records the input length in little-endian order. Failure implies
+size zero. These clauses do not establish that decoding the written prefix
+reconstructs every input byte. See [CompressProof](../std/crypto/compress_proof.blade)
+for the separate header, copy and token obligations.
 
 ### Sort
 
-Before, [Sort](../std/collections/sort.blade) compares elements directly:
+[Sort](../std/collections/sort.blade) distinguishes checking order from
+changing a slice. `sorted` reads at most 1024 elements and relates its result
+to `nondecreasing`. `sort` takes an exclusive slice. Its two membership
+clauses require every output value to occur in the input and vice versa.
+Equal lengths and equal sets do not imply a permutation. For example,
+`[1, 1, 2]` and `[1, 2, 2]` have the same length and members, but different
+multiplicities. A permutation guarantee needs equality of multiplicities.
 
-```blade
-(fn sorted (generic T) ((a (slice T))) bool
-  (uses (read a))
-  (bounds (stack 40) (heap 0) (steps 33774))
-  (spec
-    (requires (<= (len a) 1024))
-    (ensures (unchanged a) (== result (nondecreasing a))))
-  (for i 1 1024
-    (invariant (<= i 1024) (>= i 1))
-    (when (>= i (len a)) (return true))
-    (when (> (at a (- i 1)) (at a i)) (return false)))
-  (return true))
-```
-
-After, the reusable `StrictOrder` contract specifies a strict total order.
-Inside the laws of a pure, total operation `self` denotes the mathematical
-function implemented by the actual operation. It is not a recursive call
-with the same laws available as assumptions. Prove the laws for each
-actual comparator. Check `before` calls against those proved facts.
-
-```blade
-(contract StrictOrder (generic T) (params (x T) (y T)) (returns bool)
-  (uses)
-  (ensures
-    (== result (self x y))
-    (forall ((a T)) (not (self a a)))
-    (forall ((a T) (b T) (c T))
-      (implies (and (self a b) (self b c)) (self a c)))
-    (forall ((a T) (b T)) (or (== a b) (self a b) (self b a)))))
-(contract sorted (generic T (needs before (StrictOrder T)))
-  (params (a (slice T))) (returns bool)
-  (requires (<= (len a) 1024))
-  (ensures (unchanged a)
-    (== result
-      (forall i 1 (len a) (not (before (at a i) (at a (- i 1))))))))
-(fn sorted (a)
-  (for i 1 1024
-    (invariant (<= i 1024) (>= i 1))
-    (when (>= i (len a)) (return true))
-    (when (before (at a i) (at a (- i 1))) (return false)))
-  (return true))
-```
-
-Pass the same operation through partition, sort and search. For example,
-`(instance quicksort sort u32 before-u32)` supplies a verified comparator.
-Require the sort contract to preserve the input permutation as well as
-establish order. An always-false comparator on distinct elements fails
-the last law.
+For a caller-supplied strict total order, require irreflexivity,
+transitivity and comparability of distinct elements. An always-false
+comparison fails the last law. Establish those laws for each actual
+comparison without assuming them in its own proof. Use that same comparison
+for sorting, checking adjacent pairs and searching.
 
 ### Consensus
 
-Before, [Consensus](../std/system/consensus.blade) grants write access
-through an older reference spelling:
-
-```blade
-(fn raft-restart ((r (ref Replica))) unit
-  (uses (write r))
-  (bounds (stack 32) (steps 54))
-  (spec
-    (ensures (== r.role Follower) (== r.term (old r.term)) (== r.vote (old r.vote))))
-  (set! r.role 0)
-  (for i 0 3
-    (invariant (<= i 3))
-    (set! (at r.matched i) 0))
-  (return unit))
-```
-
-After migration the reference type and write permission stay the same.
-The postcondition still preserves term and vote. Writing the role does
-not imply preservation of either.
-
-```blade
-(contract raft-restart (params (r (ref Replica))) (returns unit)
-  (uses (write r))
-  (bounds (stack 32) (steps 54))
-  (ensures (== r.role Follower) (== r.term (old r.term)) (== r.vote (old r.vote))))
-(fn raft-restart (r)
-  (set! r.role 0)
-  (for i 0 3
-    (invariant (<= i 3))
-    (set! (at r.matched i) 0))
-  (return unit))
-```
+[Consensus](../std/system/consensus.blade) uses `(mut-ref Replica)` and
+`(uses (write r))` for `raft-restart`. The postcondition sets the role to
+`Follower` and compares term, vote and commit with their values at entry.
+The write permission alone would guarantee none of these properties.
 
 ### Raw DEFLATE and INFLATE
 
-These are illustrative wrappers for the RFC 1951 example, not the tagged
-block format in Compress. Before, two implementations would repeat their
-signatures and clauses:
+The [raw codecs](../examples/zlib/README.md) implement RFC 1951 streams,
+not the tagged blocks in Compress. The [proof module](../examples/zlib/codec.blade)
+checks executable helpers and a token model. For a valid plan the model's
+reference decoder reconstructs the source bytes, including overlapping
+back-references. This is not a proof of the entire byte-stream parser.
 
-```blade
-(fn deflate ((src (slice u8)) (dst (mut-slice u8))) BlockResult
-  (uses (read src) (write dst))
-  (spec (requires (disjoint src dst)) (ensures (<= result.size (len dst))))
-  (emit-blocks src dst))
-(fn inflate ((src (slice u8)) (dst (mut-slice u8))) BlockResult
-  (uses (read src) (write dst))
-  (spec (requires (disjoint src dst)) (ensures (<= result.size (len dst))))
-  (read-blocks src dst))
-```
+A complete stream-level round trip would require these additional facts:
 
-After, both decoder implementations refine one interface. Use total pure
-spec functions `valid-stream` and `reference-decode` for a complete raw
-stream, `bytes` for the sequence snapshot and `seq-take` for its prefix.
-Use `encoded-limit` for a proved sufficient output capacity over the
-supported input range. These functions need checked definitions, not
-axioms. The capacity clauses rule out an implementation that always fails.
+1. Within the encoder's input limit, a proved capacity bound suffices for
+   success. The encoder emits a valid stream whose reference decoding is
+   the input. Only the written prefix is the stream.
+2. Within the decoder's input limit, malformed input is rejected. A valid
+   stream succeeds if and only if the decoded bytes fit. The reported size
+   fits the destination and its written prefix equals the reference bytes.
+3. Both implementations report size zero on failure. This does not imply
+   preservation of the output buffer. Such a guarantee requires a separate
+   frame condition.
 
-```blade
-(module Raw
-  (export deflate inflate inflate-fast (contract Deflate) (contract Inflate))
-  (import Compress)
-
-  (contract Deflate
-    (params (src (slice u8)) (dst (mut-slice u8))) (returns BlockResult)
-    (uses (read src) (write dst))
-    (requires (disjoint src dst) (<= (len src) 1048576))
-    (ensures
-      (<= result.size (len dst))
-      (implies (>= (len dst) (encoded-limit (len src)))
-        (== result.status BlockStatus.Ok))
-      (implies (== result.status BlockStatus.Ok)
-        (and (valid-stream (seq-take (bytes dst) result.size))
-          (== (reference-decode (seq-take (bytes dst) result.size)) (bytes src))))
-      (implies (!= result.status BlockStatus.Ok)
-        (and (== result.status BlockStatus.NoSpace) (== result.size 0)))))
-
-  (contract Inflate
-    (params (src (slice u8)) (dst (mut-slice u8))) (returns BlockResult)
-    (uses (read src) (write dst))
-    (requires (disjoint src dst))
-    (ensures
-      (<= result.size (len dst))
-      (== (== result.status BlockStatus.Malformed) (not (valid-stream (bytes src))))
-      (== (== result.status BlockStatus.Ok)
-        (and (valid-stream (bytes src))
-          (<= (len (reference-decode (bytes src))) (len dst))))
-      (implies (== result.status BlockStatus.Ok)
-        (== (seq-take (bytes dst) result.size) (reference-decode (bytes src))))
-      (implies (!= result.status BlockStatus.Ok) (== result.size 0))))
-
-  (contract deflate Deflate)
-  (fn deflate (src dst) (emit-blocks src dst))
-  (contract inflate Inflate)
-  (fn inflate (src dst) (read-blocks src dst))
-  (contract inflate-fast Inflate)
-  (fn inflate-fast (src dst) (read-many src dst)))
-```
-
-For a successful encode, pass exactly the written prefix to either decoder
-and provide room for the original input. Validity and the reference equality
-imply decoder success and equality of the decoded prefix with the input.
-Nothing here promises preservation of unwritten bytes. Add an explicit
-frame clause before relying on one.
+Give the decoder exactly the encoded prefix and enough space for the
+original input. The validity and capacity facts imply success. The two
+reference equalities then imply that the decoded prefix equals the input.
+Use checked definitions for validity and reference decoding. Assuming the
+round trip in either definition would make the argument circular.

@@ -31,9 +31,9 @@ Save this as `lines.blade`. The scanner counts at most eight leading tabs.
   (export main)
   (import)
 
-  (fn skip-tabs ((s (slice u8))) u64
-    (uses (read s))
+  (contract skip-tabs (params (s (slice u8))) (returns u64) (uses (read s)))
 
+  (fn skip-tabs (s)
     (mut n (type u64 0))
     (for i 0 8
       (when (== i (len s)) (return n))
@@ -46,11 +46,9 @@ Save this as `lines.blade`. The scanner counts at most eight leading tabs.
     (assert (== (skip-tabs "\t\t\r\n") 2))
     (assert (== (at "\r\n" 1) '\n')))
 
-  (fn main () u64
-    (spec
-      (ensures (== result 0)))
+  (contract main (params) (returns u64) (uses) (ensures (== result 0)))
 
-    0))
+  (fn main () 0))
 ```
 
 ```sh
@@ -102,7 +100,9 @@ Only reached declarations apply. Evaluate the outgoing value first,
 then run cleanups from inner to outer scope, newest first in each scope.
 Statements within one cleanup run in source order. This applies to normal
 completion, `return`, failed `try` and the scopes exited by `escape`. A
-loop body cleans up on each iteration. This is not trap recovery.
+loop body cleans up on each iteration. An escape unwinds skipped call
+frames up to the receiving handler. A resuming operation or task suspension
+does not exit the caller's scope. This is not trap recovery.
 
 Cleanup uses the bindings visible at the declaration and reads them when
 it runs. Do not refer to later bindings or shadow a binding at a cleanup
@@ -110,7 +110,10 @@ exit. A cleanup must be nonempty. It cannot contain another `defer`,
 `return`, `escape` or `try`.
 
 In this example the first call records `21`. On the second call `try`
-returns before the second `defer`, so the trace contains only `1`.
+returns before the second `defer`, so the trace contains only `1`. Run
+`blade test --nonfunc cleanup.blade` to check both paths. The functional
+prover cannot translate the call to `increment` inside `or-else`. The
+result here comes from executing the assertions.
 
 ```blade
 (module Cleanup
@@ -121,28 +124,32 @@ returns before the second `defer`, so the trace contains only `1`.
     (Ok 0 u64)
     (Err 1 u64))
 
-  (fn note ((trace (mut-slice u8)) (digit u8)) unit
-    (uses (write trace))
+  (contract note (params (trace (mut-slice u8)) (digit u8)) (returns unit)
+    (uses (write trace)))
 
-    (set! (at trace 0) (+ (* (at trace 0) 10) digit)))
+  (fn note (trace digit) (set! (at trace 0) (+ (* (at trace 0) 10) digit)))
 
-  (fn increment ((value Count) (out (mut-slice u8))) Count
-    (uses (read value) (write out))
+  (contract increment (params (value Count) (out (mut-slice u8))) (returns Count)
+    (uses (read value) (write out)))
 
-    (defer (note out 1))
+  (fn increment (value out)
+    (defer
+      (note out 1))
     (let n (try value))
-    (defer (note out 2))
+    (defer
+      (note out 2))
     (Ok (+ n 1)))
 
-  (fn main () u64
-    (spec
-      (ensures (== result 0)))
+  (contract main (params) (returns u64) (uses) (ensures (== result 0)))
 
+  (fn main ()
     (let (mut out) (type (array u8 1)))
-    (assert (== (or-else (increment (Ok 6) out) 0) 7))
+    (let good (type Count (Ok 6)))
+    (let bad (type Count (Err 3)))
+    (assert (== (or-else (increment good out) 0) 7))
     (assert (== (at out 0) 21))
     (set! (at out 0) 0)
-    (assert (== (or-else (increment (Err 3) out) 0) 0))
+    (assert (== (or-else (increment bad out) 0) 0))
     (assert (== (at out 0) 1))
     0))
 ```
@@ -150,11 +157,12 @@ returns before the second `defer`, so the trace contains only `1`.
 ## Check inferred limits
 
 Omitting the whole `bounds` clause enables native resource checks even
-without `--nonfunc`. Blade infers peak stack bytes, allocated heap bytes
-and steps. Omitting `heap` from an explicit budget instead permits zero
-heap bytes. Keep explicit limits when a change in cost must break the
-build. Certificates and the ARM64 and Wasm32 targets require explicit
-bounds.
+without `--nonfunc`. Blade derives peak stack bytes and steps. It also
+infers heap use for a private body, but an export promises zero heap bytes.
+A written budget without `heap` also permits zero heap bytes. See
+[types and resource bounds](types-and-resources.md) for symbolic limits.
+Keep explicit limits when a change in cost must break the build.
+Certificates and the ARM64 and Wasm32 targets require explicit bounds.
 
 Use `blade cost` to inspect stack peaks and compare charged and inferred
 costs. Calls charge declared heap and step limits when available. The

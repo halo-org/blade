@@ -7,50 +7,10 @@ that case it must reject compilation, not discard the form.
 
 ## Syntax and representation
 
-Apply these changes to [Full](../grammar/blade.ebnf) and
-[Core](../grammar/blade_core.ebnf). Keep the other productions, including
-`when`, `for` and `while`. Replace just the `type`, `enum` and `instance`
-alternatives of `decl` with these right-hand sides:
-
-```ebnf
-"(type" name alias ")"
-"(enum" name variables? flag* plain variant+ ")"
-"(instance" name name extent+ ")"
-```
-
-Replace or add these productions. Omit the `vec` alternative in Core.
-
-```ebnf
-record    ::= layout | inv member+ | variables genericbody | entry+ layout?
-layout    ::= "(layout" integer integer ")" inv? field+
-genericbody ::= inv member+ | entry+
-entry     ::= label content? ")" | invariant
-content   ::= type name*
-flag      ::= head name* ")"
-variables ::= "(generic" formal+ ")"
-formal    ::= name | head constraint ")"
-constraint ::= name | head name+ ")"
-formals   ::= "(generic" formal+ need* ")"
-
-alias     ::= plain | head wrapped ")"
-wrapped   ::= plain | head expr ")"
-type      ::= plain | head type ")"
-plain     ::= name | "(ref" name ")" | "(mut-ref" name ")"
-            | "(array" type extent ")"
-            | "(slice" type ")" | "(mut-slice" type ")" | "(vec" type integer ")"
-            | "(Seq" type ")" | "(Map" type type ")"
-
-extent    ::= integer | name | "(+" extent extent+ ")" | "(*" extent extent+ ")"
-            | "(-" extent extent ")"
-poly      ::= integer | name | "(len" name ")" | "(+" poly poly+ ")" | "(*" poly poly+ ")"
-bounds    ::= "(bounds" stack? heap? "(steps" poly ")" ")"
-stack     ::= "(stack" integer ")"
-```
-
-Use the existing fused head tokens. The parser consumes one `label` before
-choosing between a marker and field content. It consumes one `head` before
-choosing `plain` or a nested head in `wrapped`. No choice needs a type lookup.
-Check these contextual restrictions before lowering:
+The [Full](../grammar/blade.ebnf) and [Core](../grammar/blade_core.ebnf)
+grammars give markers and inferred fields a common entry rule. The
+checker distinguishes them by the contents of each entry. It validates
+each declaration before lowering it:
 
 - After `open-record` and `generic`, when present, a struct takes zero or more
   markers, at most one `invariant`, then either nonempty inferred fields or
@@ -61,8 +21,8 @@ Check these contextual restrictions before lowering:
   Give this spelling precedence over a field named `sealed` whose type
   would be a quality name.
   Reject duplicates, unknown markers, misplaced markers and `sealed` with
-  `open-record`. Legacy `inv` keeps its old position and cannot accompany
-  `invariant`.
+  `open-record`. Write `inv` before inferred fields or after the
+  layout header for offset fields. Do not combine it with `invariant`.
 - A struct template may also use `(owns T)` once per type formal in the
   marker prefix. Reserve that shape there. Other inferred fields require
   exactly one type. In particular `(sealed bool)`, `(local u64)` and
@@ -77,13 +37,16 @@ Check these contextual restrictions before lowering:
   map operations use ordinary call syntax. Check their arity and types, not
   just the token spelling.
 
-Keep all token IDs and the five `u32` words of `Parse.Node`. In particular
-`Tok.Head = 69`, `Tok.Name = 71`, `Tok.Inv = 72`, `Tok.Invariant = 35` and
-`BadToken = 124`. Keep `flat` for formatting, binding and lowering flags,
-including `OpenRecordName = 0x08000000`. Store declaration modifiers, owned
-formals, nominal refinements and value qualities in separate bounded tables
-keyed by declaration or expression ID. Remap them when cloning nodes. Do not
-pack them into Direct's element, shape or length bits.
+Keep token ordinals synchronized between [Lex](../compiler/syntax/lex.blade),
+[Parse](../compiler/syntax/parse.blade) and the packed predictor.
+`BadToken = 123` is the first index outside the Full token table.
+`Tok.Head = 69`, `Tok.Name = 71`, `Tok.Inv = 72` and `Tok.Invariant = 35`.
+Keep `Parse.Node` at five `u32` words. Reserve `flat` for formatting,
+binding and lowering flags, including `OpenRecordName = 0x08000000`.
+Store declaration modifiers, owned formals, nominal refinements and value
+qualities in separate bounded tables keyed by declaration or expression ID.
+Remap them when cloning nodes. Do not pack them into Direct's element,
+shape or length bits.
 
 Extract the marker prefix before layout planning. Lower a struct invariant
 to `Tok.Inv` in the existing invariant slot. Keep `Tok.Invariant` on loops.
@@ -133,13 +96,12 @@ still cannot be copied. Ghost types require a ghost context.
   Reject live drops, discards, overwrites, partial moves without tracked
   ownership, incompatible joins and inconsistent loop back edges. Check
   early returns and escaping effects too. There is no implicit destructor.
-- After migration `ref` means shared read only. A write permission cannot
+- `ref` means shared read only. A write permission cannot
   upgrade it. Require `mut-ref` or `mut-slice` for writes. Prove disjointness
   for sibling fields or windows. Overlap with the whole object still conflicts.
   `window` preserves origin, range and permissions on arrays, slices and their
-  loans. `ref-window` is only a migration alias. Reject `local` values, loans
-  and captures at task and parallel thread boundaries. Shared mutation requires
-  explicit synchronization.
+  loans. Reject `local` values, loans and captures at task and parallel
+  thread boundaries. Shared mutation requires explicit synchronization.
 - `view-as` checks both element types, alignment and extent. Only integer
   primitives and gap-free records and arrays of such integers qualify. Set
   bit 4 for all other layouts, padding, bools, enums, loans, descriptors,
@@ -376,21 +338,18 @@ fixed-capacity arena or failing a side condition never proves a goal.
 
 ## Frontend verification
 
-Apply the grammar changes in a scratch copy. Run `predict.Grammar`,
-`machine()` and `check_predictions` from
-[test/reference/predict.py](../test/reference/predict.py) on both profiles.
-The delta above yields 84 productions and 193 states in each, with zero
-LL(1) conflicts. Full has 124 token columns before compression, 99 distinct
-columns and 2530 edges. The continuations `ItemTail` and `Parameters` are
-44 and 102. Regenerate the tables, including placement, and check the Full
-actions with the
-[native table checker](../test/blade/compiler/check_grammar_table.blade).
+Check both profiles using the
+[grammar tests](design-contracts-prover.md#grammar-and-prediction).
+Use the [native table checker](../test/blade/compiler/check_grammar_table.blade)
+to check the Full actions. Keep continuation IDs within the parser's
+8-bit range, including state zero.
 
 For a compact predictor, keep logical column IDs in the grammar tables and
 order physical columns by increasing number of nonzero actions, breaking
 ties by logical ID. Apply that permutation to both edge and token columns
-before dense-row-first placement. This fits 3344 action slots. For lowercase
-hex table digits `c`, `(((c >> 6) * 9) + c) & 15` decodes a nibble within
-the existing predictor budget. Verify both positive and malformed forms in
-Stage 1, Dev and Release and check that old fields named `sealed`, `linear`,
-`local` and `secret` remain fields.
+before dense-row-first placement. The high bits of each occupied cell
+identify its row. A lookup with the wrong row must yield no action, even
+if the cell contains a valid action for another row.
+
+Verify positive and malformed inputs in Stage 1, Dev and Release. Check
+that fields named `sealed`, `linear`, `local` and `secret` remain fields.

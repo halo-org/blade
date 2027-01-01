@@ -7,6 +7,8 @@ repeatable tests. A handler that makes Linux system calls needs `linux`.
 
 The examples are separate programs. Run each with
 `blade test --nonfunc --std example.blade` from the repository root.
+The assertions check a particular sequence of operations. The functional
+prover reports unproved obligations in the `Fs` and `Table` dependencies.
 
 ## Files and environment
 
@@ -21,14 +23,16 @@ rename. This example uses `MemFs`. For a disk file, use `LinuxFs` and
   (export main)
   (import Fs)
 
-  (fn main () u64
+  (contract main (params) (returns u64) (uses))
+
+  (fn main ()
     (let (mut fs) (type MemFs (mem-fs-init)))
     (let (mut buf) (type (array u8 32)))
-    (let fd (mem-fs-open (ref fs) "in" FsMode.WriteTruncate))
+    (let fd (mem-fs-open (mut-ref fs) "in" FsMode.WriteTruncate))
     (assert (!= fd FsError))
-    (assert (== (mem-fs-write (ref fs) fd "ok") 2))
-    (assert (mem-fs-close (ref fs) fd))
-    (assert (mem-fs-copy (ref fs) "in" "out" buf true))
+    (assert (== (mem-fs-write (mut-ref fs) fd "ok") 2))
+    (assert (mem-fs-close (mut-ref fs) fd))
+    (assert (mem-fs-copy (mut-ref fs) "in" "out" buf true))
     (assert (== (mem-fs-stat-size (ref fs) "out") 2))
     (return 0)))
 ```
@@ -123,8 +127,9 @@ array alive for the lifetime of its store. Use separate buffers for
 encoded data. A commit changes in-memory state only.
 
 `Table` holds 128 pairs of `u64` keys and values. Give `btree-init` exactly
-560 words and `table-init` an empty index and exactly 512 words. Use the
-same B-tree with every operation. Do not change the index separately.
+560 words. Pass the size of the empty index, zero, and exactly 512 words
+to `table-init`. Use the same B-tree with every indexed operation. Do not
+change the index separately.
 `table-claim` rejects duplicate keys. `table-put` can update an existing
 key even when full. `table-range` returns keys and values in ascending key
 order within inclusive bounds, up to the shorter output length.
@@ -134,18 +139,18 @@ order within inclusive bounds, up to the shorter output length.
   (export main)
   (import Table BTrees)
 
-  (fn main () u64
+  (contract main (params) (returns u64) (uses))
+
+  (fn main ()
     (let (mut pool) (type (array u64 560)))
     (let (mut rows) (type (array u64 512)))
-    (let (mut tree) (btree-init pool))
-    (let idx (mut-ref tree))
-    (let (mut table) (table-init idx rows))
-    (let t (mut-ref table))
-    (assert (table-claim t idx 7 42))
-    (assert (table-begin t))
-    (assert (table-put t idx 7 99))
-    (assert (table-rollback t idx))
-    (let row (table-get t idx 7))
+    (let (mut tree) (type BTree (btree-init pool)))
+    (let (mut table) (type TableStore (table-init 0 rows)))
+    (assert (table-claim (mut-ref table) (mut-ref tree) 7 42))
+    (assert (table-begin (mut-ref table)))
+    (assert (table-put (mut-ref table) (mut-ref tree) 7 99))
+    (assert (table-rollback (mut-ref table) (mut-ref tree)))
+    (let row (table-get (ref table) (ref tree) 7))
     (assert (and row.found (== row.value 42)))
     (return 0)))
 ```

@@ -15,6 +15,12 @@
 
   (fn setup-bare (c src)
     (fixture c src)
+    (for j 0 c.globals
+      (let d (at c.decl j))
+      (when (== (kind c d) Tok.Fn)
+        (assert (!= (& (at c.nodes d flat) 0x03000000) 0))
+        (set! (at c.nodes d flat) (& (at c.nodes d flat) 0xfcffffff))))
+
     (set! c.current 1)
     (for i c.count (+ c.count 8)
       (set! (at c.nodes i end) c.count))
@@ -187,6 +193,21 @@
       (let _ (exit-group 0)))
     unit)
 
+  (contract check-boundary (params (src (slice u8)) (status u64)) (returns unit)
+    (uses linux (read src))
+    (bounds (stack 262144) (heap 16777216) (steps 18446744073709551615)))
+
+  (fn check-boundary (src status)
+    (when (child status)
+      (let (mut driver) (type Driver))
+      (let c (mut-ref driver))
+      (fixture c src)
+      (set! c.current 1)
+      (set! c.evidence (mmap 2048))
+      (check-loans c)
+      (let _ (exit-group 0)))
+    unit)
+
   (contract lowered-state (params) (returns unit)
     (uses linux)
     (bounds (stack 524288) (heap 16777216) (steps 18446744073709551615)))
@@ -195,7 +216,7 @@
     (let (mut driver) (type Driver))
     (let c (mut-ref driver))
     (setup c
-      "(module P (export) (import) (fn tick ((s (mut-ref u64))) unit (uses (write s)) unit) (fn method ((s (mut-ref u64))) unit (uses (write s)) (tick s)) (fn caller () unit (let (mut a) (type u64 0)) (method (mut-ref a)) unit))")
+      "(module P (export) (import) (contract tick (params (s (mut-ref u64))) (returns unit) (uses (write s))) (fn tick (s) unit) (contract method (params (s (mut-ref u64))) (returns unit) (uses (write s))) (fn method (s) (tick s)) (contract caller (params) (returns unit)) (fn caller () (let (mut a) (type u64 0)) (method (mut-ref a)) unit))")
     (let tick (at c.decl 0))
     (let method (at c.decl 1))
     (let caller (at c.decl 2))
@@ -215,36 +236,44 @@
 
   (fn matrix ()
     (lowered-state)
-    (probe "(module P (export) (import) (fn edit ((p (mut-ref u64))) unit unit))" false)
     (probe
-      "(module P (export) (import) (fn f ((a u8) (s (slice u8)) (p (ref u64)) (t (mut-slice u64))) unit (uses (read s p) (write t)) unit))"
+      "(module P (export) (import) (contract edit (params (p (mut-ref u64))) (returns unit)) (fn edit (p) unit))"
+      false)
+    (probe
+      "(module P (export) (import) (contract f (params (a u8) (s (slice u8)) (p (ref u64)) (t (mut-slice u64))) (returns unit) (uses (read s p) (write t))) (fn f (a s p t) unit))"
       true)
     (probe
-      "(module P (export) (import) (fn f ((s (slice u8)) (p (ref u64)) (t (mut-slice u64))) unit (spec (requires (disjoint p t)) (ensures true)) unit))"
+      "(module P (export) (import) (contract f (params (s (slice u8)) (p (ref u64)) (t (mut-slice u64))) (returns unit) (requires (disjoint p t)) (ensures true)) (fn f (s p t) unit))"
       false)
-    (probe "(module P (export) (import) (fn f ((s (slice u8))) u64 (ptr s)))" true)
+    (let address
+      "(module P (export) (import) (contract f (params (s (slice u8))) (returns u64)) (fn f (s) (ptr s)))")
+    (check-boundary address 24)
+    (check-boundary
+      "(module P (export) (import) (contract f (params (s (slice u8))) (returns u64)) (fn f (s) (len s)))"
+      0)
+    (probe address true)
     (probe
-      "(module P (export) (import) (fn f ((s (slice u8))) u64 (let (mut n) (type u64 2)) (let r (mut-ref n)) 0))"
+      "(module P (export) (import) (contract f (params (s (slice u8))) (returns u64)) (fn f (s) (let (mut n) (type u64 2)) (let r (mut-ref n)) 0))"
       false)
     (probe
-      "(module P (export) (import) (fn move ((t (mut-slice u8)) (a u64) (s (slice u8))) unit unit) (fn user ((s (mut-slice u8))) unit (move (window s 0 2) 5 (window s 2 3)) unit))"
+      "(module P (export) (import) (contract move (params (t (mut-slice u8)) (a u64) (s (slice u8))) (returns unit)) (fn move (t a s) unit) (contract user (params (s (mut-slice u8))) (returns unit)) (fn user (s) (move (window s 0 2) 5 (window s 2 3)) unit))"
       true)
     (probe
-      "(module P (export) (import) (fn leaf ((x (ref u64))) unit (uses (read x)) unit) (fn middle ((p (ref u64))) unit (uses (read p)) (leaf p)) (fn top ((y (ref u64))) unit (middle y)))"
+      "(module P (export) (import) (contract leaf (params (x (ref u64))) (returns unit) (uses (read x))) (fn leaf (x) unit) (contract middle (params (p (ref u64))) (returns unit) (uses (read p))) (fn middle (p) (leaf p)) (contract top (params (y (ref u64))) (returns unit)) (fn top (y) (middle y)))"
       false)
     (probe
-      "(module P (export) (import) (fn write-one ((p (mut-ref u32))) unit unit) (fn client () unit (let (mut n) (type u32 0)) (write-one (mut-ref n)) unit))"
+      "(module P (export) (import) (contract write-one (params (p (mut-ref u32))) (returns unit)) (fn write-one (p) unit) (contract client (params) (returns unit)) (fn client () (let (mut n) (type u32 0)) (write-one (mut-ref n)) unit))"
       true)
     (probe
-      "(module P (export) (import) (fn f ((p (mut-ref u64))) unit (let (mut local) (type (array u8 4))) (let buffer (view-as u8 local)) (set! (at buffer 1) 8) unit))"
+      "(module P (export) (import) (contract f (params (p (mut-ref u64))) (returns unit)) (fn f (p) (let (mut local) (type (array u8 4))) (let buffer (view-as u8 local)) (set! (at buffer 1) 8) unit))"
       false)
     (probe
-      "(module P (export) (import) (fn f ((p (mut-ref u64))) unit (let (mut local) (type (array i64 4))) (let buffer (view-as u8 local)) (let branch (window buffer 0 8)) (let sub (window branch 1 2)) (set! (at sub 1) 3) unit))"
+      "(module P (export) (import) (contract f (params (p (mut-ref u64))) (returns unit)) (fn f (p) (let (mut local) (type (array i64 4))) (let buffer (view-as u8 local)) (let branch (window buffer 0 8)) (let sub (window branch 1 2)) (set! (at sub 1) 3) unit))"
       true)
     (probe
-      "(module P (export) (import) (struct S (layout 16 8) (a u64 0) (b u64 8)) (fn f ((p (mut-ref S))) unit (let q (ref p.a)) (set! p.b 1) (let _ q) unit))"
+      "(module P (export) (import) (struct S (layout 16 8) (a u64 0) (b u64 8)) (contract f (params (p (mut-ref S))) (returns unit)) (fn f (p) (let q (ref p.a)) (set! p.b 1) (let _ q) unit))"
       false)
     (probe
-      "(module P (export) (import) (fn f ((s (mut-slice u8))) unit (let _ (write 1 s)) (let _ (read 0 s)) unit))"
+      "(module P (export) (import) (contract f (params (s (mut-slice u8))) (returns unit)) (fn f (s) (let _ (write 1 s)) (let _ (read 0 s)) unit))"
       false)
     unit))

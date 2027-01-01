@@ -1,17 +1,33 @@
 # Canonical compiler migration map
 
-Migrate the workspace and its callers together. A header conversion alone
-leaves the compiler unable to check itself. At `118a4316`, all 69 compiler
-modules converted together produce a byte-identical Stage 1 image. Both
-`blade check` and `--internal-dev` stop with E024 at `w.data` in
-`Direct.fresh-workspace`. The assignment stores a mapping through an
-alias to a local record. Changing `ref` to `mut-ref` alone does not make
-that store legal.
+The migration is complete. Every module-level function in the compiler,
+standard library and examples has a separate contract. A shared loan is
+read-only. Use `mut-ref` for an exclusive reference and `window` to
+borrow a range. See [function contracts](contracts.md) and
+[types and resource bounds](types-and-resources.md).
 
-This is a Stage 5A work list for that snapshot. Recount after compiler or
-fixture changes. Use the [contract guide](contracts.md) for the current
-syntax. The target here is stricter. A `ref` must be read-only. Reject a `write`
-row for it. An update needs an exclusive input or owned data.
+Check the current checkout for unconverted declarations:
+
+```sh
+python3 -B tools/migrate_contracts.py --check compiler std examples test \
+  bench grammar/examples examples/derive_config/*.derive
+```
+
+The tool checks declarations, not access to borrowed storage or source
+text embedded in strings. Run the compiler and the tests for those checks.
+
+## Completed migration plan
+
+The rest of this document records the work plan for revision `118a4316`.
+Use that snapshot to reproduce the counts, failures and examples below.
+The tables are not counts for the current checkout.
+
+On that snapshot, converting the headers of all 69 compiler modules
+together produces a byte-identical Stage 1 image. Both `blade check` and
+`--internal-dev` then stop with E024 at `w.data` in
+`Direct.fresh-workspace`. The assignment stores a mapping through an alias
+to a local record. Changing `ref` to `mut-ref` alone does not make that
+store legal. The work list below groups the affected data and callers.
 
 ## Inventory
 
@@ -36,10 +52,11 @@ not a count of writes executed at run time.
 Also review 69 inline effect operations, 46 four-item `needs` forms and 135
 module axioms. Keep the trust and ABI conditions on each axiom. A grammar
 pass does not check them. Source strings are separate work. For example,
-1770 string literals in test modules contain `(fn `, and 303 tracked
-non-`.blade` test paths contain at least one literal `(fn `, `(op `,
-`(needs ` or `(ref-window `. These are search hits, not necessarily legacy
-signatures. Include both `examples/derive_config/*.derive` inputs. Preserve
+1770 string literals in test modules contain a function head. Another 303
+tracked test paths without the `.blade` extension mention functions,
+operations, requirements or reference windows. These are search hits, not
+necessarily inline signatures.
+Include both `examples/derive_config/*.derive` inputs. Preserve
 the expected diagnostic of each negative case rather than converting it
 into an earlier parse failure.
 
@@ -138,7 +155,7 @@ not to strict read-only enforcement or a release build.
   argument. For example, bind `second-index d` before `declared c ...` in
   `DirectComptime.input`. Preserve evaluation order for effectful arguments.
   Check again after both signatures are canonical. `DirectLoans.arguments`
-  treats a nested legacy call conservatively.
+  treats a nested call through an inline signature conservatively.
 - **arg**, **origin**, **result** (11, 3, 1). Supply a known backing input
   through the whole chain. Convert the producer with its callers. In
   particular `DirectContext.word` returns a window into `c.source`. Separate
@@ -363,15 +380,15 @@ bytewise filename order. F and W use the inventory definitions above.
    obligations. T1 alone updates `test/blade/compiler/*.local` and
    `stage0.cases` from measured changes. T5 alone updates `project.groups`.
    Coordinate changes to string-built fixtures, generated code and expected
-   source spans. Check the `ref-window` call sites in `std/system/io_uring.blade`
-   and `std/system/parallel.blade` and the test corpus before removing recognition
-   in the seven compiler files that mention it.
+   source spans. Check reference windows in `std/system/io_uring.blade`,
+   `std/system/parallel.blade` and the test corpus before removing their
+   special handling in the seven compiler files that mention them.
 3. Run the [migration grammar check](../test/reference/test_migrate_contracts.py),
    targeted dev and verified release tests, and `blade verify` on both
    binaries. Include the loan migration, alias lifetime and dynamic
    disjointness suites. Check both accepted and rejected examples. Run the
    exact Stage 1 command, cold fixed points, `./check.sh --full` and
-   `./test.sh` before removing any legacy path. The 23 sets do not cover
+   `./test.sh` before removing compatibility paths. The 23 sets do not cover
    `bootstrap`, `bench`, `grammar`, `tools` or documentation. Check those
    consumers separately before deleting the old grammar.
 

@@ -8,6 +8,11 @@ Use `--nonfunc` to check resource bounds.
 There is no runtime macro engine or reflection table. The generated functions,
 loops and buffers still cost code space, steps and memory.
 
+The examples test the expanded programs. The functional prover cannot
+translate every expansion, including the local block in `total` and the
+generated `json-Job` writer. `audit --strict` checks exported clauses.
+It does not request the same proof search as `prove`.
+
 ## Write a template
 
 Save this module as `counts.blade` and run `./build/blade test --nonfunc counts.blade`.
@@ -31,10 +36,12 @@ Save this module as `counts.blade` and run `./build/blade test --nonfunc counts.
     (Idle 1)
     (Busy 2 u64))
 
-  (fn main () u64
+  (contract main (params) (returns u64)
+    (uses)
     (bounds (stack 512) (heap 0) (steps 1024))
-    (spec (ensures (== result 0)))
+    (ensures (== result 0)))
 
+  (fn main ()
     (let tmp 3)
     (let jobs (Jobs 5 2 true))
     (for-fields Jobs (key ty)
@@ -45,8 +52,10 @@ Save this module as `counts.blade` and run `./build/blade test --nonfunc counts.
     (assert (== (variant-count Phase) 2))
     (assert (== (len (type-name Jobs)) 4))
     (assert (== (len (stringify (concat "sum-" Jobs))) 8))
-    (for-variants Phase (label tag payload)
-      (body (assert (== (type-is payload unit) (== tag 1)))))
+    (for-variants Phase
+      (label tag payload)
+      (body
+        (assert (== (type-is payload unit) (== tag 1)))))
     0))
 ```
 
@@ -133,10 +142,14 @@ Save this module as `jobs.derive`. From the repository root run
   (derive-eq Job)
   (derive-json Job)
 
-  (fn main () u64
+  (contract main
+    (params)
+    (returns u64)
+    (uses)
     (bounds (stack 1024) (heap 0) (steps 281474976710656))
-    (spec (ensures (== result 0)))
+    (ensures (== result 0)))
 
+  (fn main ()
     (mut job (type Job (Job 4 true)))
     (mut other (type Job (Job 4 true)))
     (mut out (type (array u8 64)))
@@ -189,7 +202,7 @@ Writers use declaration order, decimal integers and lowercase booleans.
 
 `(derive-json-decode T)` generates `json-decode-T` and the helper `json-text-T`.
 Import `Derive`, `Json` and `Io`. Supply `Utf8` for `Json` or use `--std`.
-Pass the input `(slice u8)`, destination `(ref T)` and byte pool
+Pass the input `(slice u8)`, destination `(mut-ref T)` and byte pool
 `(mut-slice u8)` in that order. The `u64` result is the full input length on
 success or 0 on failure. The proved bound is `(<= result (len src))`.
 
@@ -206,11 +219,13 @@ failure can modify the pool. Use a fresh pool to preserve old string data.
 
 ### Parse options
 
-`(derive-cli T)` generates an open record `CliArg-T` with one field
-`(text (slice u8))`. Pass a `(slice CliArg-T)` without the program name and a
-`(ref T)` initialized with defaults to `cli-parse-T`. Its `bool` result reports
-success. Its postcondition proves that success implies at most 128 argument
-tokens. Only the first 64 fields have presence bits.
+`(derive-cli T)` generates an open record `CliArg-T` with `begin` and
+`size` fields of type `u64`. Each pair selects one argument in a shared
+byte buffer. Pass `cli-parse-T` the `(slice CliArg-T)` without the program
+name, a `(mut-ref T)` initialized with defaults and the buffer as a
+`(slice u8)`, in that order. Its `bool` result reports success. Its
+postcondition says that success implies at most 128 argument tokens.
+Only the first 64 fields have presence bits.
 
 - A boolean takes `--field` without a value and becomes true. Other options
   take `--field value` or `--field=value`. Use the latter for a string starting
