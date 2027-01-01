@@ -1,0 +1,90 @@
+(module FlightReplay
+  (export main)
+  (import FlightRoutes IntMap StrMap Workspaces CliArgs)
+
+  (contract partition
+    (params
+      (mem (mut-slice u8))
+      (entries-end u64)
+      (names-end u64)
+      (slots-end u64)
+      (keys-end u64)) (returns bool)
+    (uses (write mem))
+    (bounds (stack 1024) (heap 0) (steps 1452539980817)))
+
+  (fn partition (mem entries-end names-end slots-end keys-end)
+    (let n (len mem))
+    (when
+      (or
+        (> entries-end names-end)
+        (> names-end slots-end)
+        (> slots-end keys-end)
+        (> keys-end n))
+      (return false))
+    (let numbers (view-as IntEntry (window mem 0 entries-end)))
+    (let names (view-as StrEntry (window mem entries-end (- names-end entries-end))))
+    (let slots (view-as u32 (window mem names-end (- slots-end names-end))))
+    (let keys (window mem slots-end (- keys-end slots-end)))
+    (let temp (window mem keys-end (- n keys-end)))
+    (return (route-totals numbers names slots keys temp)))
+
+  (contract replay (params (n u64)) (returns u64)
+    (uses linux (trust Workspaces.mmap))
+    (bounds (stack 1184) (heap 65536) (steps 1452539981427))
+    (ensures (<= result 4) (implies (!= result 1) (<= (old n) 65536))))
+
+  (fn replay (n)
+    (when (> n 65536) (return 1))
+    (let (mut plan) (type Layout (layout-init n)))
+    (let l (mut-ref plan))
+    (let (mut out) (type Span))
+    (when (!= (layout-reserve l 6 24 8 (mut-ref out)) WorkspaceStatus.Ok) (return 2))
+    (let entries-end (layout-used l))
+    (when (!= (layout-reserve l 6 32 8 (mut-ref out)) WorkspaceStatus.Ok) (return 2))
+    (let names-end (layout-used l))
+    (when (!= (layout-reserve l 6 4 4 (mut-ref out)) WorkspaceStatus.Ok) (return 2))
+    (let slots-end (layout-used l))
+    (when (!= (layout-reserve l 6 3 1 (mut-ref out)) WorkspaceStatus.Ok) (return 2))
+    (let keys-end (layout-used l))
+    (let (mut work) (type Workspace (workspace-empty)))
+    (when (!= (workspace-map 0 (mut-ref work) n) WorkspaceStatus.Ok) (return 3))
+    (let mem (workspace-bytes (mut-ref work)))
+    (when (not (partition mem entries-end names-end slots-end keys-end)) (return 4))
+    (return 0))
+
+  (contract main (params) (returns u64)
+    (uses linux (trust Workspaces.mmap))
+    (bounds (stack 1256) (heap 65536) (steps 1452541783802))
+    (ensures (<= result 4)))
+
+  (fn main ()
+    (when (!= (argc) 2)
+      (let _ (write 2 "usage: flight-replay BYTES\n"))
+      (return 1))
+    (let memory (arg-u64 (argv 1)))
+    (when (not memory.ok) (return 1))
+    (let status (replay memory.value))
+    (when (== status 0) (return 0))
+    (when (== status 1)
+      (let _ (write 2 "memory limit is 65536 bytes\n"))
+      (return 1))
+    (when (== status 2)
+      (let _ (write 2 "workspace too small for tables\n"))
+      (return 2))
+    (when (== status 3)
+      (let _ (write 2 "workspace mapping failed\n"))
+      (return 3))
+    (let _ (write 2 "route replay failed\n"))
+    (return 4))
+
+  (test "the second manifest reuses the first scratch span"
+    (assert (== (replay 383) 0)))
+
+  (test "one byte short on scratch"
+    (assert (== (replay 382) 4)))
+
+  (test "one byte short on table storage"
+    (assert (== (replay 377) 2)))
+
+  (test "the request exceeds the host ceiling"
+    (assert (== (replay 65537) 1))))
