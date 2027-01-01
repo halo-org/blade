@@ -2,6 +2,65 @@
   (export projections projection-lane)
   (import Lex Parse Process NativeTest LibraryCases ContractCases BootFiles)
 
+  (contract projection-text (params (text (slice u8)) (fixed-ring bool))
+    (returns (slice u8))
+    (uses linux (read text))
+    (bounds (stack 8192) (heap 1048576) (steps 1125899906842624)))
+
+  (fn projection-text (text fixed-ring)
+    (when (not fixed-ring) (return text))
+    (let before (window text 0 (find text "  (contract copy-live ")))
+    (return (join (replacement before " ring-grow-into)" ")") ")")))
+
+  (contract check-invariants
+    (params
+      (s (mut-ref Launch))
+      (text (slice u8))
+      (client (slice u8))
+      (scope (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read text client scope))
+    (bounds (stack 131072) (heap 1048576) (steps 288230376151711744)))
+
+  (fn check-invariants (s text client scope)
+    (save (path s "@/subject") text)
+    (for i 0 2
+      (let cmd
+        (args
+          (choose-text (== i 0) dev release)
+          (args "build --invariants --nonfunc @/subject" client)))
+      (if (== (len scope) 0)
+        (body
+          (build-image s cmd "@/invariants"))
+        (body
+          (reject s cmd 6 (args "Unproved VC: struct invariant" (join scope ":"))))))
+
+    unit)
+
+  (contract growth-controls (params (s (mut-ref Launch)) (rows (slice u8)))
+    (returns u64)
+    (uses (trust Process.scoped-address) linux (write s) (read rows))
+    (bounds (stack 196608) (heap 33554432) (steps 4611686018427387904)))
+
+  (fn growth-controls (s rows)
+    (let (mut groups) (Cursor rows))
+    (let (mut count) (type u64 0))
+    (for group 0 3
+      (let (mut edits) (Cursor (split (mut-ref groups) 64)))
+      (let (mut head) (Cursor (split (mut-ref edits) 10)))
+      (let src (source (split (mut-ref head) 35)))
+      (let client head.data)
+      (check-invariants s src.data client "")
+      (while (> (len edits.data) 0)
+        (decreases (len edits.data))
+        (let (mut row) (Cursor (split (mut-ref edits) 10)))
+        (let scope (split (mut-ref row) 35))
+        (let before (split (mut-ref row) 35))
+        (check-invariants s (edit-source (ref src) scope before row.data) client scope)
+        (set! count (+ count 1))))
+
+    (need (and (== count 11) (== (len groups.data) 0)) "growth invariants")
+    count)
+
   (contract audit
     (params
       (s (mut-ref Launch))
@@ -13,7 +72,9 @@
     (bounds (stack 131072) (heap 8388608) (steps 288230376151711744)))
 
   (fn audit (s stem text lost label)
-    (save (path s "@/subject") text)
+    (save
+      (path s "@/subject")
+      (projection-text text (same stem "collections/bytering")))
     (execute s (args release "audit --status @/subject") 0)
     (let status (join s.output ""))
     (let (mut count) (type u64 1))
@@ -241,7 +302,12 @@
             (replacement subject "(invariant (tracks-diff x y i different))"
               "(invariant (tracks-diff x y i different) (<= different 255))")))
         (body
-          (save (path s "@/subject") subject)))
+          (let ring
+            (and
+              (== i 1)
+              (not (or strict boundary))
+              (== (find line "std/collections/bytering.blade#") 0)))
+          (save (path s "@/subject") (projection-text subject ring))))
       (let expected
         (select (== i 0) 0 (select boundary 56 (select strict 6 (select borrow 24 0)))))
       (execute s (args release command) expected)
@@ -390,7 +456,7 @@
           (mut-ref text)
           (edit-source
             (ref src) "ring-capacity" "(return (len r.buf))" "(return r.size)")))
-      (save (path s "@/subject") text.data)
+      (save (path s "@/subject") (projection-text text.data (!= i 0)))
       (execute s (args release "audit --status @/subject") 0)
       (let status (join s.output ""))
       (replayed status "export fn ByteRings.ring-init"
@@ -447,7 +513,7 @@
   (contract paired-clauses (params (s (mut-ref Launch)) (sections (slice u8)))
     (returns u64)
     (uses (trust Process.scoped-address) linux (write s) (read sections))
-    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615)))
+    (bounds (stack 229376) (heap 134217728) (steps 18446744073709551615)))
 
   (fn paired-clauses (s sections)
     (let (mut cases) (Cursor sections))
@@ -469,7 +535,8 @@
           (let before (split (mut-ref edit) 35))
           (set-text (mut-ref text) (edit-source (ref src) name before edit.data))
           (set! count (+ count 1)))
-        (save (path s "@/subject") text.data)
+        (let ring (and (!= i 0) (same stem "collections/bytering")))
+        (save (path s "@/subject") (projection-text text.data ring))
         (execute s (args release "audit --status @/subject") 0)
         (let status (join s.output ""))
         (let marker
@@ -486,8 +553,8 @@
 
       (need (== (len edits.data) 0) owner))
 
-    (need (and (== count 30) (== (len cases.data) 0)) "projection pairs")
-    (return count))
+    (need (== count 30) "projection pairs")
+    (return (+ count (growth-controls s cases.data))))
 
   (contract predicates (params (s (mut-ref Launch))) (returns u64)
     (uses (trust Process.scoped-address) linux (write s))
@@ -636,12 +703,15 @@
         (audit s stem src.data 0 stem)
         (set! checks (+ checks 1))
         (set-text (mut-ref previous) stem))
-      (audit s stem (edit-source (ref src) scope before row.data) lost line)
+      (let mutant (edit-source (ref src) scope before row.data))
+      (when (same stem "collections/bytering")
+        (check-invariants s mutant "test/blade/stdlib/std_bytering.blade" scope))
+      (audit s stem mutant lost line)
       (set! controls (+ controls 1)))
 
     (need (and (== checks 15) (>= controls 97)) "missing proof cases")
     (set! controls (+ controls (paired-clauses s sections.data)))
-    (set! checks (+ checks 6))
+    (set! checks (+ checks 9))
     (let extra (predicates s))
     (let count (guard-total s))
     (let kernel-controls
