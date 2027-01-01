@@ -155,6 +155,7 @@ def access(row):
 # Supply the missing source types explicitly for those compiler contracts.
 WITNESSES = {
     ('DirectComptime', 'fold-constants', 'n'): ('Node',),
+    ('DirectContext', 'marked-input', 'j'): ('u64',),
     ('DirectContext', 'declare-file', 'd'): ('u32',),
     ('DirectContext', 'bind-globals', 'key', 'head', 'link'): ('u32', 'u32', 'u32'),
     ('DirectContext', 'representation', 'd'): ('u64',),
