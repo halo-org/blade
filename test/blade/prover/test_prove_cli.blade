@@ -1,0 +1,199 @@
+(module ProveCliTests
+  (export main)
+  (import NativeTest Process)
+
+  (const Cases (slice u8) "test/blade/prover/soundness_cases/")
+
+  (const File (slice u8) "@/source.blade")
+
+  (fn fixture ((name (slice u8))) (slice u8)
+    (uses linux (read name))
+    (bounds (stack 16384) (heap 33554432) (steps 4398046511104))
+
+    (return (load (join Cases name))))
+
+  (fn edit ((src (slice u8)) (needle (slice u8)) (replacement (slice u8))) (slice u8)
+    (uses linux (read src needle replacement))
+    (bounds (stack 8192) (heap 4194304) (steps 4398046511104))
+
+    (let pos (find src needle))
+    (need (< pos (len src)) needle)
+    (return
+      (join (join (window src 0 pos) replacement) (rest src (+ pos (len needle))))))
+
+  (fn count ((s (ref Launch)) (prefix (slice u8))) u64
+    (uses linux (read s prefix))
+    (bounds (stack 8192) (steps 4398046511104))
+
+    (let pos (find s.output prefix))
+    (require s (< pos (len s.output)) prefix)
+    (let (mut c) (type Cursor (Cursor (rest s.output (+ pos (len prefix))))))
+    (return (decimal (split (ref c) 41))))
+
+  (fn summary ((s (ref Launch)) (hits u64)) u64
+    (uses linux (read s))
+    (bounds (stack 16384) (steps 35184372088832))
+
+    (let n (count s "(proofs (checked "))
+    (require s
+      (and
+        (> n 0)
+        (<= hits n)
+        (== (count s "(hits ") hits)
+        (== (count s "(misses ") (- n hits))) "incorrect proof accounting")
+    (return n))
+
+  (fn unproved ((s (ref Launch)) (command (slice u8)) (name (slice u8))) unit
+    (uses linux (write s) (read command name))
+    (bounds (stack 131072) (heap 1048576) (steps 144115188075855872))
+
+    (execute s command 6)
+    (require s
+      (and (has s.errors "error[E006]: unproved") (has s.errors name))
+      "missing proof diagnostic"))
+
+  (fn commands ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 262144) (heap 268435456) (steps 2305843009213693952))
+
+    (let file (path s File))
+    (let prove (args cc "prove @/source.blade"))
+    (save file (fixture "prove/proof-assert.ok"))
+    (execute s prove 0)
+    (let _ (summary s 0))
+    (save file (fixture "prove/proof-assert.bad"))
+    (execute s (args cc "check @/source.blade") 0)
+    (execute s prove 6)
+    (let test "(test \"client\" (assert (== (caller 7) 7))))")
+    (let good
+      (edit (fixture "cache/callee-contract.ok") "(leaf n)))" (args "(leaf n))" test)))
+    (save file good)
+    (execute s (args cc "audit --prove --std @/source.blade") 0)
+    (require s
+      (and
+        (exact-line s.output "module Soundness")
+        (exact-line s.output "trust Soundness")) "missing audit report")
+    (execute s (args cc "test --std --prove @/source.blade") 0)
+    (execute s (args cc "audit --status --prove @/source.blade") 1)
+    (execute s (args cc "audit --prove --prove @/source.blade") 1)
+    (execute s (args cc "test --prove --prove @/source.blade") 1)
+    (save file (edit good "(caller 7) 7" "(caller 7) 8"))
+    (execute s (args cc "test --prove --std @/source.blade") 255)
+    (save file
+      (edit (fixture "cache/callee-contract.bad") "(leaf n)))" (args "(leaf n))" test)))
+    (execute s (args cc "test @/source.blade") 0)
+    (unproved s prove "caller")
+    (unproved s (args cc "audit --std --prove @/source.blade") "caller")
+    (unproved s (args cc "test --prove @/source.blade") "caller"))
+
+  (fn modules ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 1048576) (steps 144115188075855872))
+
+    (save
+      (path s "@/lib.blade")
+      "(module Lib (export leaf) (import) (contract leaf (params (x u64)) (returns u64) (uses) (ensures (== result x))) (fn leaf (x) x))")
+    (save
+      (path s "@/app.blade")
+      "(module App (export caller) (import Lib) (contract caller (params (n u64)) (returns u64) (uses) (ensures (== result n))) (fn caller (n) (leaf n)))")
+    (execute s (args cc "prove --std @/lib.blade @/app.blade") 0)
+    (require s (>= (summary s 0) 2) "missing imported obligations")
+    (let lib
+      "(module A (pure) (export ident) (import) (contract ident (params (n u64)) (returns u64) (uses) (requires (> n 0)) (ensures (== result n))) (fn ident (n) n))")
+    (let app
+      "(module B (export) (import A) (ghost-fn client (params (x u64)) (requires (> x 0)) (ensures (== (A.ident x) x)) (by A.ident x)))")
+    (save (path s "@/lib.blade") lib)
+    (save (path s "@/app.blade") app)
+    (let prove (args cc "prove --cache=@ @/app.blade @/lib.blade"))
+    (execute s prove 0)
+    (let n (summary s 0))
+    (require s (>= n 2) "missing imported ghost obligations")
+    (execute s prove 0)
+    (require s (== (summary s n) n) "scripted certificates did not replay")
+    (execute s (args cc "audit --prove @/lib.blade @/app.blade") 0)
+    (save
+      (path s "@/app.blade")
+      (edit app "(by A.ident x)))" "(by A.ident x)) (test \"linked\" (assert true)))"))
+    (execute s (args cc "test --prove @/lib.blade @/app.blade") 0)
+    (save (path s "@/app.blade") (edit app "(requires (> x 0))" "(requires true)"))
+    (unproved s prove "client")
+    (save (path s "@/app.blade") app)
+    (save (path s "@/lib.blade") (edit lib "(fn ident (n) n)" "(fn ident (n) 0)"))
+    (execute s prove 6)
+    (require s (has s.errors "ident") "unproved implementation not diagnosed"))
+
+  (fn now () u64
+    (uses linux)
+    (bounds (stack 128) (steps 128))
+
+    (let (mut t) (type (array u64 2)))
+    (assert (== (clock_gettime 1 t) 0))
+    (return (+ (* (at t 0) 1000000000) (at t 1))))
+
+  (fn cache ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 262144) (heap 536870912) (steps 2305843009213693952))
+
+    (let file (path s File))
+    (let prove (args cc "prove --cache=@ @/source.blade"))
+    (let src (fixture "cache/callee-contract.ok"))
+    (save file src)
+    (execute s prove 0)
+    (let n (summary s 0))
+    (require s (>= n 2) "missing caller or callee")
+    (execute s prove 0)
+    (require s (== (summary s n) n) "cold second run")
+    (let (mut times) (type (array u64 7)))
+    (let (mut edited) (type (slice u8) src))
+    (for i 0 7
+      (let name (window "abcdefg" i 1))
+      (let impl (args (args "(fn leaf (x) (let" name) (join "x) " name)))
+      (set! edited (edit src "(fn leaf (x) x" impl))
+      (save file edited)
+      (let before (now))
+      (execute s prove 0)
+      (let elapsed (- (now) before))
+      (require s (== (summary s (- n 1)) n) "callee body invalidated caller")
+      (let (mut pos) (type u64 i))
+      (while (and (> pos 0) (> (at times (- pos 1)) elapsed))
+        (decreases pos)
+        (set! (at times pos) (at times (- pos 1)))
+        (set! pos (- pos 1)))
+
+      (set! (at times pos) elapsed))
+
+    (when (== (argc) 3)
+      (let _ (write 1 cc))
+      (let _ (write 1 " one-function edit median ns="))
+      (report (at times 3))
+      (let _ (write 1 "\n"))
+      (need (< (at times 3) 25000000) "one-function edit took at least 25 ms"))
+    (save file (edit edited "(== result x)" "(== x result)"))
+    (execute s prove 0)
+    (require s (== (summary s 0) n) "callee contract failed to invalidate caller")
+    (save file (fixture "cache/callee-contract.bad"))
+    (unproved s prove "caller")
+    (save file (fixture "cache/spec-definition.ok"))
+    (execute s prove 0)
+    (execute s prove 0)
+    (save file (fixture "cache/spec-definition.bad"))
+    (unproved s prove "grows"))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 1048576) (heap 4294967296) (steps 18446744073709551615))
+
+    (need
+      (or (== (argc) 2) (and (== (argc) 3) (same (argv 2) "--timing")))
+      "pass a fresh workspace path [--timing]")
+    (let (mut workspace) (type Launch))
+    (start (ref workspace) (argv 1))
+    (for i 0 2
+      (let (mut s) (type Launch))
+      (start (ref s) (path (ref workspace) (select (== i 0) "@/dev" "@/release")))
+      (let cc (select (== i 0) dev release))
+      (commands (ref s) cc)
+      (modules (ref s) cc)
+      (cache (ref s) cc))
+
+    (return 0)))

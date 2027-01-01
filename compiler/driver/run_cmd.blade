@@ -1,5 +1,5 @@
 (module RunCmd
-  (export run-command)
+  (export run-command fork-proof)
   (import DirectContext Diag Session X64 TVal Lex Parse Mutate)
 
   (axiom clone-child (nr 56) (args flags stack ptid ctid tls))
@@ -21,6 +21,7 @@
   (const Compiler (slice u8) "/proc/self/exe")
 
   (struct Run
+    (proving bool)
     (inputs (array u64 139))
     (count u64)
     (first u64)
@@ -98,6 +99,10 @@
       (let (mut value) "")
       (when (< i (argc)) (set! value (arg-text i)))
       (cond
+        (on (and (not bench) (matches-word flag "--prove"))
+          (body
+            (when r.proving (return (invalid "duplicate --prove")))
+            (set! r.proving true)))
         (on (matches-word flag "--")
           (body
             (set! r.forward i)
@@ -236,6 +241,19 @@
 
     2)
 
+  (fn fork-proof () u64
+    (uses linux (syscall clone-child))
+    (bounds (stack 368) (steps 262144))
+    (spec
+      (ensures (and (<= result 255) (implies (== result 0) (proof-child)))))
+
+    (let pid (i64 (syscall5 56 17 0 0 0 0)))
+    (when (< pid 0) (return 1))
+    (when (== pid 0) (return 0))
+    (let code (wait-for pid "proof worker"))
+    (when (== code 0) (return 1))
+    (return code))
+
   (fn launch ((path (slice u8)) (pointers (slice u64)) (out i64)) u64
     (uses linux
       (read path pointers)
@@ -257,6 +275,25 @@
       (explain-io 2 "could not execute" path (neg-errno rc))
       (let _ (exit-group 126)))
     (wait-for pid path))
+
+  (fn prove-tests ((r (ref Run))) u64
+    (uses linux (read r))
+    (bounds (stack 1664) (steps 524288))
+
+    (when (nonzero-word r.mutant) (return (invalid "--prove does not accept --mutant")))
+    (let (mut args) (type (array u64 145)))
+    (set! (at args 0) (address Compiler))
+    (set! (at args 1) (address "prove"))
+    (set! (at args 2) (address "--tests"))
+    (let (mut pos) (type u64 3))
+    (for i 0 r.count
+      (let flag (arg-text (at r.inputs i)))
+      (when
+        (not (or (matches-word flag "--nonfunc") (matches-word flag "--invariants")))
+        (set! (at args pos) (address flag))
+        (set! pos (+ pos 1))))
+
+    (return (launch Compiler args 1)))
 
   (fn build-image ((r (ref Run)) (image (slice u8)) (mutant (slice u8))) u64
     (uses linux (read r image mutant))
@@ -504,13 +541,16 @@
 
   (fn run-command ((bench bool)) u64
     (uses linux)
-    (bounds (stack 19128) (heap 117776384) (steps 720857557088534528))
+    (bounds (stack 19144) (heap 117776384) (steps 720857557088534528))
     (spec
       (ensures (<= result 255) (implies (== result 0) (ran-verified-image bench))))
 
     (let (mut run) (type Run))
     (let r (ref run))
     (when (!= (options r bench) 0) (return 1))
+    (when r.proving
+      (let code (prove-tests r))
+      (when (!= code 0) (return (u8 code))))
     (when (and (nonzero-word r.output) (zero-word r.mutant))
       (return (u8 (run-image r (arg-text r.output) "" ""))))
     (let (mut folder) (type (array u8 32)))

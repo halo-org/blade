@@ -1,0 +1,674 @@
+(module ProveCmd
+  (export prove-loaded finish-ghosts)
+  (import Cache Diag DirectContext GhostCheck GhostBundle Lex Parse ProofCache
+    ProofDriver ProofKernel ProveSession RunCmd Session SmtCore VcgenLower VcgenSsa X64)
+
+  (struct Program
+    (src (slice u8))
+    (files (slice SourceFile))
+    (nodes (slice Node))
+    (facts (slice GhostFact))
+    (directory (slice u8)))
+
+  (struct Target
+    (decl u32)
+    (proof-id u32)
+    (site u32))
+
+  (struct Batch
+    (targets (array Target 256))
+    (total u64)
+    (function u32)
+    (proof-id u32)
+    (site u32)
+    (first u32)
+    (count u32)
+    (checked u64)
+    (hits u64))
+
+  (fn problem ((msg (slice u8))) u64
+    (uses linux (read msg))
+    (bounds (stack 136) (heap 0) (steps 156))
+
+    (diag-header 6 msg)
+    (return 6))
+
+  (fn spelling ((p (ref Program)) (i u32)) (slice u8)
+    (uses (read p))
+    (bounds (stack 80) (heap 0) (steps 11))
+
+    (let t (at p.nodes i))
+    (return (window p.src t.start t.size)))
+
+  (fn failure ((p (ref Program)) (d u32) (i u32) (reason (slice u8))) u64
+    (uses linux (read p reason))
+    (bounds (stack 648) (heap 0) (steps 9666964272))
+
+    (diag-header-item 6 "unproved obligation in "
+      (window p.src (at p.nodes (+ d 1) start) (at p.nodes (+ d 1) size)) "")
+    (let (mut site) (type u32 i))
+    (when (or (== site 0) (>= site (len p.nodes))) (set! site d))
+    (let token (at p.nodes site))
+    (let n (len p.files))
+    (assert (<= n 128))
+    (for j 0 n
+      (invariant (<= j n))
+      (let row (at p.files j))
+      (when (and (>= (u64 token.start) row.start) (< (u64 token.start) row.end))
+        (diag-span row.path
+          (window p.src row.start (- row.end row.start))
+          (- (u64 token.start) row.start) token.size reason)
+        (diag-help "try (reveal ...), (by ...) or (cases ...) to prove this clause")
+        (return 6)))
+
+    (return 6))
+
+  (struct Dependency
+    (decl u32)
+    (width u64)
+    (identity (array u8 256))
+    (digest (array u8 32)))
+
+  (struct Scan
+    (rows (array Dependency 64))
+    (size u64))
+
+  (struct Replay
+    (session ProveSession)
+    (proved (slice bool))
+    (buffer (mut-slice u8))
+    (policy (array u8 32))
+    (contract-key (array u8 32))
+    (implementation (array u8 32))
+    (script (array u8 32))
+    (dependencies Scan)
+    (has-script bool))
+
+  (fn identity ((p (ref Program)) (d u32) (out (mut-slice u8))) u64
+    (uses (read p) (write out))
+    (bounds (stack 256) (heap 0) (steps 26843563664))
+
+    (let (mut root) (type u32 0))
+    (for j 0 128
+      (invariant (<= j 128))
+      (let end (at p.nodes root end))
+      (when (< d end)
+        (let (mut b) (type Buffer (Buffer out 0 false)))
+        (text (ref b) (spelling p (+ root 1)))
+        (byte (ref b) 46)
+        (text (ref b) (spelling p (+ d 1)))
+        (when b.error (return 0))
+        (return b.used))
+      (set! root end))
+
+    (return 0))
+
+  (fn dependency ((p (ref Program)) (own u32) (id u32) (s (ref Scan))) bool
+    (uses (read p) (write s))
+    (bounds (stack 72) (heap 0) (steps 1412))
+
+    (when (or (== id 0) (== id own) (!= (at p.facts id parent) 0)) (return true))
+    (let (mut d) (type u32 id))
+    (when (== (at p.nodes d kind) Tok.Fn) (set! d (at p.facts d binding)))
+    (when (or (== d 0) (== d own)) (return true))
+    (let k (at p.nodes d kind))
+    (when
+      (not
+        (or
+          (== k Tok.Contract)
+          (== k Tok.GhostFn)
+          (== k Tok.SpecFn)
+          (== k Tok.Struct)
+          (== k Tok.Enum)
+          (== k Tok.GhostEnum)
+          (== k Tok.Type)
+          (== k Tok.Const)))
+      (return true))
+    (let n (u64 s.size))
+    (assert (<= n 64))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (== (at s.rows i decl) d) (return true)))
+
+    (when (== n 64) (return false))
+    (set! (at s.rows n decl) d)
+    (set! s.size (+ n 1))
+    (return true))
+
+  (fn fingerprint ((p (ref Program)) (own u32) (d u32) (s (ref Scan)) (o (ref Buffer)))
+    bool
+    (uses (read p) (write s o))
+    (bounds (stack 200) (heap 0) (steps 3436048023591))
+
+    (let end (u64 (at p.nodes d end)))
+    (when (> (- end d) 32768) (return false))
+    (let count (u64 (- end d)))
+    (assert (<= count 32768))
+    (for index 0 count
+      (invariant (<= index count))
+      (let j (+ (u64 d) index))
+      (let node (at p.nodes j))
+      (le o node.kind 4)
+      (le o (- (u64 node.end) j) 4)
+      (le o node.size 4)
+      (text o (window p.src node.start node.size))
+      (when o.error (return false))
+      (when (and (!= j d) (not (dependency p own (at p.facts j binding) s)))
+        (return false)))
+
+    (return true))
+
+  (fn before ((a (ref Dependency)) (b (ref Dependency))) bool
+    (uses (read a b))
+    (bounds (stack 96) (heap 0) (steps 7341))
+
+    (for i 0 4
+      (invariant (<= i 4))
+      (let x (& (>> a.width (* i 8)) 255))
+      (let y (& (>> b.width (* i 8)) 255))
+      (when (!= x y) (return (< x y))))
+
+    (let n (u64 a.width))
+    (assert (<= n 256))
+    (for i 0 n
+      (invariant (<= i n))
+      (let x (at a.identity i))
+      (let y (at b.identity i))
+      (when (!= x y) (return (< x y))))
+
+    (return false))
+
+  (fn sort-dependencies ((s (ref Scan))) unit
+    (uses (write s))
+    (bounds (stack 488) (heap 0) (steps 29750578))
+
+    (let n (u64 s.size))
+    (assert (<= n 64))
+    (when (< n 2) (return unit))
+    (for i 1 n
+      (invariant (<= i n))
+      (let row (at s.rows i))
+      (let (mut pos) (type u64 i))
+      (let prior (u64 i))
+      (assert (<= prior 64))
+      (for j 0 prior
+        (invariant (<= j i))
+        (when (and (> pos 0) (before (ref row) (ref (at s.rows (- pos 1)))))
+          (set! (at s.rows pos) (at s.rows (- pos 1)))
+          (set! pos (- pos 1))))
+
+      (set! (at s.rows pos) row)))
+
+  (fn analyze
+    ((p (ref Program)) (b (ref Batch)) (r (ref Replay)) (scratch (mut-slice u8))) bool
+    (uses linux (read p b) (write r scratch))
+    (bounds (stack 5016) (heap 0) (steps 452780187038264))
+
+    (let (mut id) (type (array u8 256)))
+    (let d b.function)
+    (let (mut empty-list) (type (array u8 4)))
+    (let width (identity p d id))
+    (when (== width 0) (return false))
+    (let (mut data) (type Buffer (Buffer scratch 0 false)))
+    (let o (ref data))
+    (let s (ref r.dependencies))
+    (when
+      (not
+        (policy-digest "x86_64-linux" "blade" "checked" empty-list r.buffer r.policy))
+      (return false))
+    (when (not (fingerprint p d d s o)) (return false))
+    (when
+      (not
+        (contract-digest
+          (window id 0 width)
+          (window o.data 0 o.used) empty-list r.buffer r.contract-key))
+      (return false))
+    (let (mut impl) (type u32 d))
+    (when (== (at p.nodes d kind) Tok.Contract) (set! impl (at p.facts d binding)))
+    (set! o.used 0)
+    (when (not (fingerprint p d impl s o)) (return false))
+    (sha256 (window o.data 0 o.used) r.implementation)
+    (when (!= b.proof-id 0)
+      (set! o.used 0)
+      (when (not (fingerprint p d b.proof-id s o)) (return false))
+      (sha256 (window o.data 0 o.used) r.script)
+      (set! r.has-script true))
+    (for i 0 64
+      (invariant (<= i 64))
+      (when (< i s.size)
+        (let dep (at s.rows i decl))
+        (let n (identity p dep (at s.rows i identity)))
+        (when (== n 0) (return false))
+        (set! (at s.rows i width) n)
+        (set! o.used 0)
+        (when (not (fingerprint p d dep s o)) (return false))
+        (when (== (at p.nodes dep kind) Tok.Contract)
+          (let fn-id (at p.facts dep binding))
+          (when
+            (and (!= fn-id 0) (== (at p.facts fn-id visibility) Visibility.Transparent))
+            (when (not (fingerprint p d fn-id s o)) (return false))))
+        (sha256 (window o.data 0 o.used) (at s.rows i digest))))
+
+    (sort-dependencies s)
+    (set! o.used 0)
+    (text o (window id 0 width))
+    (le o b.first 4)
+    (return
+      (and
+        (not o.error)
+        (session-open (ref r.session) p.directory (window o.data 0 o.used)))))
+
+  (fn key-for
+    ((p (ref Program))
+      (r (ref Replay))
+      (vc (ref ProofContext))
+      (ordinal u32)
+      (key (mut-slice u8))) bool
+    (uses (read p vc) (write r key))
+    (bounds (stack 5688) (heap 0) (steps 146292061685099))
+
+    (let (mut deps) (type (array ProofDependency 64)))
+    (let n (u64 r.dependencies.size))
+    (assert (<= n 64))
+    (for i 0 n
+      (invariant (<= i n))
+      (let row (ref (at r.dependencies.rows i)))
+      (let d row.decl)
+      (let (mut tag) (type (slice u8) "body"))
+      (when (== (at p.nodes d kind) Tok.GhostFn) (set! tag "lemma"))
+      (when (== (at p.nodes d kind) Tok.Contract)
+        (when (!= (at p.facts (at p.facts d binding) visibility) Visibility.Transparent)
+          (set! tag "contract")))
+      (set!
+        (at deps i)
+        (ProofDependency (window row.identity 0 row.width) tag row.digest)))
+
+    (let (mut size) (type u64 0))
+    (when r.has-script (set! size 32))
+    (let inputs
+      (ProofInputs ordinal r.policy r.contract-key r.implementation
+        (window r.script 0 size)
+        (window deps 0 n)
+        (view-as u8 vc.digest)))
+    (return (session-key (ref inputs) vc r.buffer key)))
+
+  (fn solve-goal
+    ((p (ref Program))
+      (b (ref Batch))
+      (m (ref LowerMap))
+      (q (ref SmtInput))
+      (proof-id u32)
+      (site u32)
+      (r (ref Replay))
+      (ordinal u32)) u64
+    (uses linux (read p b m) (write q r))
+    (bounds (stack 849392) (heap 0) (steps 552797212389113491))
+
+    (let d b.function)
+    (let (mut plan) (type DriverPlan))
+    (let (mut output) (type (array u32 16384)))
+    (let input
+      (ProofSource p.src p.nodes p.facts d proof-id site
+        (window m.entry 0 m.nargs)
+        (window m.current 0 m.nargs) m.result))
+    (let first (driver-prepare-checked (ref input) q (ref plan) r.proved))
+    (when (not first.ok) (return (failure p d first.node (driver-message first.hint))))
+    (let (mut digest) (type (array u8 32)))
+    (let raw (smt-context q))
+    (when (not (context-digest (ref raw) r.buffer digest))
+      (return (failure p d site "invalid proof context")))
+    (for i 0 8
+      (invariant (<= i 8))
+      (set! (at q.digest i) (at (view-as u32 digest) i)))
+
+    (let vc (smt-context q))
+    (let (mut key) (type (array u8 32)))
+    (let (mut scratch) (type (array u64 1536)))
+    (let keyed (and r.session.opened (key-for p r (ref vc) ordinal key)))
+    (let start r.session.used)
+    (when (and keyed (session-hit (ref r.session) key (ref vc) scratch))
+      (when
+        (and r.session.writable
+          (> r.session.used start)
+          (driver-replay
+            (ref plan) q
+            (window r.session.store start (- r.session.used start))))
+        (return 0))
+      (set! r.session.hits (- r.session.hits 1))
+      (set! r.session.misses (+ r.session.misses 1))
+      (set! r.session.writable false))
+    (let report (driver-run (ref plan) q output))
+    (when (not report.ok)
+      (return (failure p d report.node (driver-message report.hint))))
+    (let cert (window output 0 report.words))
+    (when (not (driver-replay (ref plan) q cert))
+      (return (failure p d site "certificate replay failed")))
+    (when keyed
+      (when (not (session-store (ref r.session) key (ref vc) cert scratch))
+        (return (failure p d site "certificate replay failed"))))
+    (return 0))
+
+  (fn prove-batch
+    ((p (ref Program))
+      (b (ref Batch))
+      (v (ref VcSet))
+      (m (ref LowerMap))
+      (proved (slice u64))) u64
+    (uses linux (read p b v m proved))
+    (bounds (stack 1935344) (heap 0) (steps 1658900735279297577))
+
+    (let (mut buffer) (type (array u64 32768)))
+    (let (mut state) (type Replay))
+    (let r (ref state))
+    (set! r.proved (view-as bool proved))
+    (set! r.buffer (view-as u8 buffer))
+    (let (mut slots) (type (array ProofSlot 3)))
+    (let (mut image) (type (array u32 53248)))
+    (let (mut store) (type (array u32 53248)))
+    (let (mut temp) (type (array u64 32768)))
+    (when (> (len p.directory) 0)
+      (set! r.session.file (view-as u8 image))
+      (set! r.session.store store)
+      (set! r.session.index slots)
+      (let _ (analyze p b r (view-as u8 temp))))
+    (return (solve-page p b v m r)))
+
+  (fn goal-query ((v (ref VcSet)) (index u32)) SmtInput
+    (uses (read v))
+    (bounds (stack 58000) (heap 0) (steps 246176))
+
+    (let (mut q) (type SmtInput))
+    (when (not (ssa-direct v index (mut-ref q))) (set! q.n 0))
+    (return q))
+
+  (fn solve-page
+    ((p (ref Program))
+      (b (ref Batch))
+      (v (ref VcSet))
+      (m (ref LowerMap))
+      (r (ref Replay))) u64
+    (uses linux (read p b v m) (write r))
+    (bounds (stack 964952) (heap 0) (steps 1658447955092259237))
+
+    (let n (u64 b.count))
+    (assert (<= n 3))
+    (let d b.function)
+    (let ghost (== (at p.nodes d kind) Tok.GhostFn))
+    (for j 0 n
+      (invariant (<= j n))
+      (let (mut q) (type SmtInput))
+      (let index (+ b.first (u32 j)))
+      (let (mut proof-id) (type u32 0))
+      (let (mut site) (type u32 b.site))
+      (when (not ghost)
+        (let goal (ssa-goal v index))
+        (when (== goal.kind SsaCheck.Exit) (set! proof-id b.proof-id))
+        (when (< goal.site 512) (set! site (at m.sites goal.site)))
+        (set! q (goal-query v index))
+        (when (== q.n 0)
+          (return (failure p d site "could not construct the verification condition"))))
+      (let status (solve-goal p b m (ref q) proof-id site r index))
+      (when (!= status 0) (return status)))
+
+    (when r.session.opened
+      (let _ (session-close (ref r.session) true)))
+    (return (+ 64 r.session.hits)))
+
+  (fn collect-targets ((p (ref Program)) (b (mut-ref Batch))) bool
+    (uses (read p) (write b))
+    (bounds (stack 136) (heap 0) (steps 7834944965))
+
+    (let n (len p.nodes))
+    (assert (<= n 524288))
+    (for j 1 n
+      (invariant (<= j n))
+      (let k (at p.nodes j kind))
+      (when
+        (and
+          (== (at p.facts j parent) 0)
+          (or
+            (== k Tok.GhostFn)
+            (and (== k Tok.Contract) (!= (at p.facts j binding) 0))))
+        (when (>= b.total 256) (return false))
+        (set! (at b.targets b.total) (Target (u32 j) 0 (u32 j)))
+        (set! b.total (+ b.total 1))))
+
+    (let size (u64 b.total))
+    (assert (<= size 256))
+    (for j 1 n
+      (invariant (<= j n))
+      (let k (at p.nodes j kind))
+      (when (or (== k Tok.Proof) (== k Tok.Ensures))
+        (for i 0 size
+          (invariant (<= i size))
+          (let d (at b.targets i decl))
+          (when (and (== k Tok.Proof) (== (at p.facts j binding) d))
+            (set! (at b.targets i proof-id) (u32 j)))
+          (when (and (== k Tok.Ensures) (== (at p.facts j parent) d))
+            (set! (at b.targets i site) (u32 j))))))
+
+    (return true))
+
+  (fn complete ((proved (slice u64)) (d u32)) bool
+    (uses (read proved))
+    (bounds (stack 40) (heap 0) (steps 18))
+
+    (return (!= (& (at proved (>> d 3)) (<< (u64 1) (* 8 (& d 7)))) 0)))
+
+  (fn ready ((p (ref Program)) (proved (slice u64)) (owner u32) (root u32)) bool
+    (uses (read p proved))
+    (bounds (stack 120) (heap 0) (steps 40894501))
+
+    (when (== root 0) (return true))
+    (let end (u64 (at p.nodes root end)))
+    (assert (<= end 524288))
+    (let start (+ (u64 root) 1))
+    (for j start end
+      (invariant (<= j end))
+      (let (mut d) (type u32 (at p.facts j binding)))
+      (when (== (at p.nodes d kind) Tok.Fn) (set! d (at p.facts d binding)))
+      (let k (at p.nodes d kind))
+      (when
+        (and
+          (!= d owner)
+          (or (== k Tok.Contract) (== k Tok.GhostFn))
+          (not (complete proved d)))
+        (return false)))
+
+    (return true))
+
+  (fn target ((p (ref Program)) (proved (slice u64)) (b (mut-ref Batch))) u32
+    (uses (read p proved) (write b))
+    (bounds (stack 224) (heap 0) (steps 31407000084))
+
+    (let size (u64 b.total))
+    (assert (<= size 256))
+    (for i 0 size
+      (invariant (<= i size))
+      (let row (at b.targets i))
+      (let d row.decl)
+      (when (not (complete proved d))
+        (let (mut impl) (type u32 0))
+        (when (== (at p.nodes d kind) Tok.Contract) (set! impl (at p.facts d binding)))
+        (when
+          (and
+            (ready p proved d d)
+            (ready p proved d impl)
+            (ready p proved d row.proof-id))
+          (set! b.function d)
+          (set! b.proof-id row.proof-id)
+          (set! b.site row.site)
+          (return d))))
+
+    (return 0))
+
+  (fn lower-failure ((p (ref Program)) (d u32) (lowered LowerInfo)) u64
+    (uses linux (read p))
+    (bounds (stack 696) (heap 0) (steps 9666964279))
+
+    (return (failure p d lowered.node "could not lower this function")))
+
+  (fn assign
+    ((p (ref Program))
+      (src (slice u8))
+      (nodes (slice Node))
+      (facts (slice GhostFact))
+      (b (mut-ref Batch))
+      (v (mut-ref VcSet))
+      (m (mut-ref LowerMap))
+      (proved (mut-slice u64))) u64
+    (uses linux (read p src nodes facts) (write b v m proved))
+    (bounds (stack 119848) (heap 0) (steps 3090642667854160510))
+
+    (when (not (collect-targets p b))
+      (return (problem "unproved: too many functions in this proof batch")))
+    (let size (u64 b.total))
+    (assert (<= size 256))
+    (for pass 0 size
+      (invariant (<= pass size))
+      (let d (target p proved b))
+      (when (== d 0)
+        (return (problem "unproved: missing or circular proof dependency")))
+      (let (mut goals) (type u32 1))
+      (set! m.nargs 0)
+      (set! m.result 0xffffffff)
+      (when (== (at p.nodes d kind) Tok.Contract)
+        (let callable (at p.facts d binding))
+        (let lowered (lower-function src nodes facts callable v m))
+        (when (not lowered.ok) (return (lower-failure p d lowered)))
+        (set! goals lowered.count))
+      (when (or (== goals 0) (> goals 112))
+        (return (failure p d d "invalid obligation count")))
+      (for page 0 38
+        (invariant (<= page 38))
+        (let base (u32 (* page 3)))
+        (when (< base goals)
+          (set! b.first base)
+          (set! b.count (- goals base))
+          (when (> b.count 3) (set! b.count 3))
+          (let answer (fork-proof))
+          (when (== answer 0) (return 64))
+          (when (== answer 6) (return 6))
+          (when (or (< answer 64) (> answer (+ 64 b.count)))
+            (return (failure p d b.site "proof worker failed")))
+          (set! b.checked (+ b.checked b.count))
+          (set! b.hits (+ b.hits (& answer 63)))))
+
+      (let slot (>> d 3))
+      (set! (at proved slot) (| (at proved slot) (<< (u64 1) (* 8 (& d 7))))))
+
+    (return 0))
+
+  (fn verify-source
+    ((p (ref Program)) (src (slice u8)) (nodes (slice Node)) (facts (slice GhostFact)))
+    u64
+    (uses linux (read p src nodes facts))
+    (bounds (stack 2596416) (heap 0) (steps 4749543403812939815))
+
+    (let (mut b) (type Batch))
+    (let (mut v) (type VcSet (ssa-empty)))
+    (let (mut m) (type LowerMap))
+    (let (mut proved) (type (array u64 65536)))
+    (let status (assign p src nodes facts (mut-ref b) (mut-ref v) (mut-ref m) proved))
+    (when (== status 64)
+      (let code (prove-batch p (ref b) (ref v) (ref m) proved))
+      (let _ (exit-group code))
+      (return 6))
+    (when (!= status 0) (return status))
+    (return (summary (ref b))))
+
+  (fn summary ((b (ref Batch))) u64
+    (uses linux (read b))
+    (bounds (stack 472) (heap 0) (steps 679481659))
+
+    (let (mut data) (type (array u8 192)))
+    (let (mut buffer) (type Buffer (Buffer data 0 false)))
+    (let out (ref buffer))
+    (show-count out "(proofs (checked " b.checked)
+    (show-count out ") (hits " b.hits)
+    (show-count out ") (misses " (- b.checked b.hits))
+    (text out "))\n")
+    (return (write-all 1 (window out.data 0 out.used))))
+
+  (fn recover ((c (ref Driver)) (tokens (mut-slice Token))) u64
+    (uses (write c tokens))
+    (bounds (stack 16784) (heap 0) (steps 94234380420687000))
+
+    (let n (u64 c.file-count))
+    (assert (<= n 128))
+    (let (mut base) (type u64 0))
+    (for j 0 n
+      (invariant (<= j n))
+      (let file (at c.files j))
+      (let source (window c.source file.start (- file.end file.start)))
+      (let count (lex source tokens))
+      (when (== count 0) (return 0))
+      (let tree (window c.nodes base (- (len c.nodes) base)))
+      (let size (u64 (parse (window tokens 0 count) tree)))
+      (when (or (< size 4) (> (+ base size) 524288)) (return 0))
+      (assert (<= size 524288))
+      (for k 0 size
+        (invariant (<= k size))
+        (set! (at tree k start) (+ (at tree k start) (u32 file.start)))
+        (set! (at tree k end) (+ (at tree k end) (u32 base))))
+
+      (set! base (+ base size)))
+
+    (return base))
+
+  (fn link-ghosts
+    ((src (slice u8))
+      (nodes (slice Node))
+      (facts (mut-slice GhostFact))
+      (scratch (mut-slice Node))
+      (work (mut-slice u32))) GhostDiagnostic
+    (uses (read src nodes) (write facts scratch work))
+    (bounds (stack 12680) (heap 0) (steps 3668995998836370))
+
+    (return (ghost-bundle src nodes facts scratch work)))
+
+  (fn finish-ghosts ((c (ref Driver)) (tokens (mut-slice Token))) unit
+    (uses linux (write c tokens))
+    (bounds (stack 17880) (heap 0) (steps 98000000000000000))
+    (spec
+      (ensures (checked-ghost-inputs c)))
+
+    (let pending c.ghost-link)
+    (set! c.ghost-link 0)
+    (when (!= pending 2) (return unit))
+    (let (mut raw) (type Driver))
+    (set! raw.files c.files)
+    (set! raw.file-count c.file-count)
+    (set! raw.source c.source)
+    (let memory (view-as u8 c.values))
+    (let nbytes 9175040)
+    (set! raw.nodes (view-as Node (window memory 0 nbytes)))
+    (let n (recover (ref raw) tokens))
+    (when (== n 0)
+      (diag-header 4 "could not recover modules for ghost checking")
+      (let _ (exit-group 4)))
+    (let nodes (window raw.nodes 0 n))
+    (let scratch (view-as Node (window memory nbytes nbytes)))
+    (let facts (view-as GhostFact (window memory (* 2 nbytes) (* 32 458752))))
+    (let report
+      (link-ghosts (window c.source 0 c.size) nodes facts scratch (view-as u32 tokens)))
+    (when (!= report.code GhostError.Ok)
+      (diag-header 4 (ghost-message report.code))
+      (let _ (exit-group 4))))
+
+  (fn prove-loaded ((c (ref Driver)) (tokens (mut-slice Token))) u64
+    (uses linux (write c tokens))
+    (bounds (stack 2596824) (heap 0) (steps 4847446780232463672))
+    (spec
+      (requires (checked-inputs c))
+      (ensures (implies (== result 0) (verified-obligations c.source))))
+
+    (let n (recover c tokens))
+    (when (== n 0) (return (problem "unproved: could not recover checked sources")))
+    (let src (window c.source 0 c.size))
+    (let nodes (window c.nodes 0 n))
+    (let facts (window (view-as GhostFact c.values) 0 n))
+    (let report (link-ghosts src nodes facts (window c.nodes n n) (view-as u32 tokens)))
+    (when (!= report.code GhostError.Ok) (return (problem (ghost-message report.code))))
+    (let input (Program src (window c.files 0 c.file-count) nodes facts c.cache-dir))
+    (return (verify-source (ref input) src nodes facts))))

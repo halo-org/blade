@@ -4,7 +4,7 @@
     DirectContext DirectEffects DirectFragments DirectGenerics DirectImage DirectLoans
     DirectPatterns DirectProof DirectProviders DirectQuery DirectRegisters
     DirectResources DirectSources Expand Fmt Lex Manifest Mir Normalize Parse Session
-    TVal Vcgen X64)
+    TVal Vcgen X64 ProveCmd)
 
   (fn check-layout ((c (ref Driver)) (record u64)) bool
     (uses linux (write c))
@@ -125,6 +125,7 @@
     (return n))
 
   (struct Inputs
+    (proving bool)
     (first u64)
     (stop u64)
     (manifest bool)
@@ -140,26 +141,46 @@
     ((c (ref Driver)) (inputs (ref Inputs)) (worker bool) (query bool) (costing bool))
     bool
     (uses linux (write c inputs))
-    (bounds (stack 368) (steps 34359738170))
+    (bounds (stack 440) (steps 34359738170))
 
+    (let audit (equal (argv 1) "audit"))
     (let (mut first) (type u64 inputs.first))
     (let stop inputs.stop)
     (let (mut directory) "")
     (when (not c.syntax-only)
-      (for option 0 3
-        (when (< first stop)
+      (for option 0 7
+        (when (and (< first stop) (long-option (argv first)))
           (let flag (argv first))
-          (if (equal flag "--std-dir")
-            (body
-              (when (nonzero-word (len directory))
-                (explain-cli "duplicate --std-dir")
-                (return false))
-              (set! first (+ first 1))
-              (when (< first stop) (set! directory (argv first)))
-              (when (or (zero-word (len directory)) (long-option directory))
-                (explain-cli "expected a directory after --std-dir")
-                (return false))
-              (set! first (+ first 1)))
+          (cond
+            (on (and audit (equal flag "--prove"))
+              (body
+                (when inputs.proving
+                  (explain-cli "duplicate --prove")
+                  (return false))
+                (set! inputs.proving true)
+                (set! first (+ first 1))))
+            (on
+              (and
+                (or inputs.proving audit)
+                (>= (len flag) 8)
+                (equal (window flag 0 8) "--cache="))
+              (body
+                (when (or (== (len flag) 8) (!= (len c.cache-dir) 0))
+                  (explain-cli "expected one nonempty --cache=DIR")
+                  (return false))
+                (set! c.cache-dir (window flag 8 (- (len flag) 8)))
+                (set! first (+ first 1))))
+            (on (equal flag "--std-dir")
+              (body
+                (when (nonzero-word (len directory))
+                  (explain-cli "duplicate --std-dir")
+                  (return false))
+                (set! first (+ first 1))
+                (when (< first stop) (set! directory (argv first)))
+                (when (or (zero-word (len directory)) (long-option directory))
+                  (explain-cli "expected a directory after --std-dir")
+                  (return false))
+                (set! first (+ first 1))))
             (body
               (when (and (not (or worker query costing c.tests)) (equal flag "--tests"))
                 (set! c.tests true)
@@ -177,7 +198,13 @@
     (when (> (- stop first) 128)
       (explain-cli "too many input files (maximum is 128)")
       (return false))
+    (when (and (not inputs.proving) audit (!= (len c.cache-dir) 0))
+      (explain-cli "--cache requires --prove")
+      (return false))
     (let manifest (equal (argv first) "--manifest"))
+    (when (and inputs.proving manifest)
+      (explain-cli "proof mode requires explicit modules")
+      (return false))
     (when (and manifest (nonzero-word c.std))
       (explain-cli "--std and --manifest are mutually exclusive")
       (return false))
@@ -563,7 +590,7 @@
       (report bool)
       (first u64)) u64
     (uses linux (read table) (write c tokens marks p))
-    (bounds (stack 260496) (steps 2892859075324899162))
+    (bounds (stack 260528) (steps 3614873806294216037))
 
     (let o c.out)
     (set! c.web (equal p.target "wasm32"))
@@ -572,6 +599,13 @@
     (let (mut count) (type u64 p.count))
     (when (== count 0) (set! count (- (argc) first)))
     (when (not (load-program c tokens table p first count)) (return 3))
+    (when c.caching
+      (if c.canonical
+        (body
+          (set! c.caching false)
+          (set! c.memo (window c.memo 0 0)))
+        (body
+          (set! c.memo (window c.memo 0 c.file-count)))))
     (when c.templates (inspect-instances c report))
     (let query (equal (argv 1) "inspect"))
     (let inspection (window (view-as u64 tokens) 196608 (* 3 (len c.decl))))
@@ -581,11 +615,21 @@
         (set! (at original j) (at c.decl j))))
     (when (not (prepare-modules c tokens true)) (return 4))
     (when report (set! c.evidence (window marks (- (len marks) 1048576) 1048576)))
+    (when c.caching
+      (when
+        (not
+          (cache-prepare c.memo c.cache-dir c.nodes c.symbol c.source
+            (u8 (+ 4 (u64 c.has-tests))) c.count c.templates "" c.pure-roots
+            c.pure-upper
+            (u8 (+ (* 4 (u64 c.effects)) (* 8 (u64 c.folding)))) marks))
+        (return 8)))
     (let checked (window inspection 0 (* 2 (len c.decl))))
     (when (not (assemble c checked (window c.relocs 0 0)))
       (when o.error (diag-header 4 "native code generation failed during inspection"))
       (when (!= p.count 0) (diag-write "Manifest check failed\n"))
       (return 4))
+    (when c.caching
+      (when (not (cache-finish c.memo c.cache-dir)) (return 8)))
     (set! o.used 0)
     (when query (return (inspect-query c original (argv 2) (argv 3))))
     (when (> (- p.stop p.start) 1)
@@ -1429,9 +1473,11 @@
       (first u64)
       (count u64)) bool
     (uses linux (write c tokens) (read table plan))
-    (bounds (stack 20088) (steps 378302368699121664))
+    (bounds (stack 20088) (steps 476302368699121680))
 
+    (when (and c.buffered (or (> count 1) (!= c.std 0))) (set! c.ghost-link 1))
     (when (not (load-inputs c tokens table plan first count)) (return false))
+    (when c.buffered (finish-ghosts c tokens))
     (when (not c.has-tests) (return true))
     (let module c.count)
     (let unit-source c.size)
@@ -1494,12 +1540,13 @@
       (o (ref Buffer))
       (view (ref Portable))) u64
     (uses linux (read mode) (write o view) (trust Arena.mmap))
-    (bounds (stack 297344) (heap 237002752) (steps 17236985862236702635))
+    (bounds (stack 2632200) (heap 237002752) (steps 17869222706988109653))
     (spec
       (requires (<= input-count 142) (== o.used 0) (<= (len view.source) 1048576))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
 
     (let (mut inputs) (type Inputs))
+    (set! inputs.proving (equal mode "prove"))
     (set! inputs.first (- (argc) input-count))
     (set! inputs.stop (argc))
     (let query (equal mode "inspect"))
@@ -1529,6 +1576,11 @@
       (set! inputs.first (first-input c input-count))
       (set! inputs.stop input-count))
     (when (not (input-options c (ref inputs) worker query costing)) (return 1))
+    (when inputs.proving
+      (when report
+        (explain-cli "--prove cannot be combined with --status or --strict")
+        (return 1))
+      (set! state.caching (!= (len state.cache-dir) 0)))
     (let first inputs.first)
     (let stop inputs.stop)
     (let manifest inputs.manifest)
@@ -1587,14 +1639,18 @@
       (when (zero-word (expand-sources state tokens table plan-ref first count))
         (return 3))
       (set! state.buffered true))
-    (when inspect
-      (when (or query (nonzero-word state.std) state.strict-audit)
-        (return (inspect-row c plan-ref tokens table (view-as u8 tokens) report first)))
-      (return (inspect-files c tokens table first report)))
     (let (mut memory) (type (mut-slice u8)))
     (when (or worker costing profiling state.caching)
       (set! memory (mmap 134217728))
       (when (< (len memory) 134217728) (return 9)))
+    (when inputs.proving
+      (let status (inspect-row c plan-ref tokens table memory false first))
+      (when (!= status 0) (return status))
+      (return (prove-loaded c tokens)))
+    (when inspect
+      (when (or query (nonzero-word state.std) state.strict-audit)
+        (return (inspect-row c plan-ref tokens table (view-as u8 tokens) report first)))
+      (return (inspect-files c tokens table first report)))
     (when worker (return (serve state tokens table first stop memory)))
     (when (not (load-program c tokens table plan-ref first count)) (return 3))
     (when state.caching (set! state.memo (window state.memo 0 state.file-count)))
@@ -1645,7 +1701,7 @@
       (first u64)
       (report bool)) u64
     (uses linux (read table) (write c tokens))
-    (bounds (stack 260976) (steps 4611686018427387904))
+    (bounds (stack 261008) (steps 4611686018427387904))
 
     (let o c.out)
     (let mode (argv 1))
@@ -1653,6 +1709,7 @@
     (let core (equal mode "core"))
     (let view (equal mode "audit"))
     (let (mut contracts) false)
+    (when (and c.buffered (> (- (argc) first) 1)) (set! c.ghost-link 1))
     (when (and format (!= (argc) 3))
       (explain-cli "'fmt' expects exactly one input file")
       (return 1))
@@ -1681,6 +1738,7 @@
                 (set! c.size 0)
                 (set! c.file-count 0)))))))
 
+    (when c.buffered (finish-ghosts c tokens))
     (when
       (and
         (or
