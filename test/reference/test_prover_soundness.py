@@ -49,7 +49,7 @@ def validate():
             assert invalid not in seen, bad
             seen.add(invalid)
         pairs[phase] = files
-    assert len(seen) >= 61, 'missing soundness control'
+    assert len(seen) >= 65, 'missing soundness control'
     print(f'Canonical LL(1): {len(seen)} negative programs, {len(seen)} controls, replay driver')
     return pairs
 
