@@ -1,7 +1,7 @@
 (module SmtCore
   (export SmtInput SmtFuel SmtStatus SmtHint SmtReport smt-fuel smt-context smt-prepare
     smt-solve)
-  (import ProofKernel Dpll Euf Simplex SeqTheory)
+  (import ProofKernel Dpll Euf Simplex SeqTheory MapTheory)
 
   (enum SmtStatus u32
     (FuelExceeded 0)
@@ -182,7 +182,7 @@
 
   (fn generate ((q (mut-ref SmtInput)) (fuel (ref SmtFuel))) bool
     (uses (write q) (read fuel))
-    (bounds (stack 38528) (heap 0) (steps 207192892001))
+    (bounds (stack 38528) (heap 0) (steps 207205540449))
 
     (let (mut index) (type (array u32 1024)))
     (let (mut terms) (type (array u32 3072)))
@@ -208,6 +208,43 @@
     (copy q.seq-lits 0 lits (len view.lits))
     (return true))
 
+  (fn map-lemmas ((q (mut-ref SmtInput)) (limit u32)) bool
+    (uses (write q))
+    (bounds (stack 38152) (heap 0) (steps 5236242341))
+
+    (let (mut index) (type (array u32 1024)))
+    (let (mut terms) (type (array u32 3072)))
+    (let (mut children) (type (array u32 2048)))
+    (let (mut records) (type (array u32 1536)))
+    (let (mut lits) (type (array u32 1536)))
+    (copy terms 0 q.terms (* q.n 6))
+    (copy children 0 q.children q.nc)
+    (let (mut arena) (type MapArena (map-open terms children q.n index records lits)))
+    (when
+      (or
+        (> q.ns limit)
+        (!= (map-instantiate (mut-ref arena) (- limit q.ns)) MapStatus.Complete))
+      (return false))
+    (let view (map-view (ref arena)))
+    (let n (u64 (/ (len view.proofs) 6)))
+    (when (or (> (+ n q.ns) 256) (> (+ (len view.lits) q.sl) 1536)) (return false))
+    (let step-base (* 6 q.ns))
+    (let lit-base q.sl)
+    (copy q.terms 0 terms (len view.terms))
+    (copy q.children 0 children (len view.children))
+    (copy q.seq-steps step-base records (len view.proofs))
+    (copy q.seq-lits lit-base lits (len view.lits))
+    (assert (<= n 256))
+    (for i 0 n
+      (let pos (+ (* 6 i) step-base 1))
+      (set! (at q.seq-steps pos) (+ (at q.seq-steps pos) lit-base)))
+
+    (set! q.n (u32 (/ (len view.terms) 6)))
+    (set! q.nc (u32 (len view.children)))
+    (set! q.ns (+ q.ns (u32 n)))
+    (set! q.sl (+ q.sl (u32 (len view.lits))))
+    (return true))
+
   (fn atom-id ((q (ref SmtInput)) (op u32) (a u32) (b u32)) u32
     (uses (read q))
     (bounds (stack 72) (heap 0) (steps 29712))
@@ -229,10 +266,16 @@
 
   (fn ensure-atom ((q (mut-ref SmtInput)) (op u32) (a u32) (b u32)) u32
     (uses (write q))
-    (bounds (stack 144) (heap 0) (steps 29810))
+    (bounds (stack 128) (heap 0) (steps 29817))
 
     (let t (atom-id q op a b))
     (when (!= t NoID) (return t))
+    (return (append-atom q op a b)))
+
+  (fn append-atom ((q (mut-ref SmtInput)) (op u32) (a u32) (b u32)) u32
+    (uses (write q))
+    (bounds (stack 48) (heap 0) (steps 84))
+
     (when (or (>= q.n 512) (> q.nc 2046) (>= a q.n) (>= b q.n)) (return NoID))
     (let id q.n)
     (let pos (* id 6))
@@ -247,6 +290,217 @@
     (set! q.nc (+ q.nc 2))
     (set! q.n (+ q.n 1))
     (return id))
+
+  (fn choose ((condition bool) (a u32) (b u32)) u32
+    (bounds (stack 16) (heap 0) (steps 8))
+
+    (when condition (return a))
+    (return b))
+
+  (fn theory-clause ((q (mut-ref SmtInput)) (rule u32) (a u32) (b u32) (c u32)) bool
+    (uses (write q))
+    (bounds (stack 96) (heap 0) (steps 148))
+
+    (let width (choose (!= c NoID) (u32 3) (choose (!= b NoID) (u32 2) (u32 1))))
+    (let ceiling (<< q.n 1))
+    (when
+      (or
+        (>= q.ns 256)
+        (> (+ q.sl width) 1536)
+        (>= a ceiling)
+        (and (> width 1) (>= b ceiling))
+        (and (> width 2) (>= c ceiling)))
+      (return false))
+    (let pos (* q.ns 6))
+    (set! (at q.seq-steps pos) rule)
+    (set! (at q.seq-steps (+ pos 1)) q.sl)
+    (set! (at q.seq-steps (+ pos 2)) width)
+    (set! (at q.seq-steps (+ pos 3)) 0)
+    (set! (at q.seq-steps (+ pos 4)) 0)
+    (set! (at q.seq-steps (+ pos 5)) 0)
+    (set! (at q.seq-lits q.sl) a)
+    (when (> width 1) (set! (at q.seq-lits (+ q.sl 1)) b))
+    (when (> width 2) (set! (at q.seq-lits (+ q.sl 2)) c))
+    (set! q.ns (+ q.ns 1))
+    (set! q.sl (+ q.sl width))
+    (return true))
+
+  (fn unchanged-map ((q (mut-ref SmtInput)) (eq u32) (updated u32) (m u32)) bool
+    (uses (write q))
+    (bounds (stack 192) (heap 0) (steps 119198))
+
+    (let i (arg q updated 1))
+    (let v (arg q updated 2))
+    (let has (atom-id q ProofOp.MapContains m i))
+    (let read (atom-id q ProofOp.MapGet m i))
+    (when (or (== has NoID) (== read NoID)) (return true))
+    (let (mut same) (type u32 (atom-id q ProofOp.Eq read v)))
+    (when (== same NoID) (set! same (atom-id q ProofOp.Eq v read)))
+    (when (== same NoID) (return true))
+    (return
+      (theory-clause q CertRule.MapUnchanged
+        (^ (<< has 1) 1)
+        (^ (<< same 1) 1)
+        (<< eq 1))))
+
+  (fn map-equality ((q (mut-ref SmtInput)) (eq u32) (x u32) (y u32)) bool
+    (uses (write q))
+    (bounds (stack 320) (heap 0) (steps 421841))
+
+    (let lhs (operation q x))
+    (let rhs (operation q y))
+    (let prior (arg q x 0))
+    (when (and (== lhs ProofOp.MapPut) (== prior y)) (return (unchanged-map q eq x y)))
+    (when (and (== rhs ProofOp.MapPut) (== (arg q y 0) x))
+      (return (unchanged-map q eq y x)))
+    (when
+      (and
+        (== lhs ProofOp.MapPut)
+        (== rhs ProofOp.MapPut)
+        (== (operation q prior) ProofOp.MapPut)
+        (== (arg q prior 0) (arg q y 0))
+        (== (arg q x 1) (arg q prior 1))
+        (== (arg q x 1) (arg q y 1))
+        (== (arg q x 2) (arg q y 2)))
+      (return (theory-clause q CertRule.MapOverwrite (<< eq 1) NoID NoID)))
+    (when
+      (and
+        (== lhs ProofOp.MapContains)
+        (== rhs ProofOp.MapContains)
+        (== (operation q prior) ProofOp.MapPut)
+        (== (arg q prior 0) (arg q y 0))
+        (== (arg q x 1) (arg q y 1)))
+      (let key (arg q prior 1))
+      (let index (arg q y 1))
+      (let guard (atom-id q ProofOp.Eq key index))
+      (return (theory-clause q CertRule.MapPresenceEq (<< guard 1) (<< eq 1) NoID)))
+    (when (and (!= lhs ProofOp.MapEmpty) (!= rhs ProofOp.MapEmpty)) (return true))
+    (let other (choose (== lhs ProofOp.MapEmpty) y x))
+    (let n (u64 q.n))
+    (assert (<= n 512))
+    (for i 0 n
+      (when
+        (and
+          (== (operation q (u32 i)) ProofOp.MapContains)
+          (== (arg q (u32 i) 0) other))
+        (when
+          (not
+            (theory-clause q CertRule.MapEmptyEq
+              (^ (<< eq 1) 1)
+              (^ (<< (u32 i) 1) 1) NoID))
+          (return false))))
+
+    (return true))
+
+  (fn int-zero ((q (mut-ref SmtInput))) u32
+    (uses (write q))
+    (bounds (stack 176) (heap 0) (steps 60484))
+
+    (let n (u64 q.n))
+    (assert (<= n 512))
+    (for i 0 n
+      (when (== (constant q (u32 i)) 0) (return (u32 i))))
+
+    (when (== n 512) (return NoID))
+    (let pos (* n 6))
+    (set! (at q.terms pos) ProofKind.Const)
+    (set! (at q.terms (+ pos 1)) 2)
+    (set! (at q.terms (+ pos 2)) 0)
+    (set! (at q.terms (+ pos 3)) q.nc)
+    (set! (at q.terms (+ pos 4)) 0)
+    (set! (at q.terms (+ pos 5)) 0)
+    (set! q.n (+ q.n 1))
+    (return (u32 n)))
+
+  (fn mask-lemma ((q (mut-ref SmtInput)) (t u32) (code u32) (x u32) (b u32) (guard u32))
+    bool
+    (uses (write q))
+    (bounds (stack 248) (heap 0) (steps 15508138))
+
+    (let mask (constant q b))
+    (when (or (< mask 0) (>= mask MaxInt)) (return true))
+    (let d (+ (u64 mask) 1))
+    (let width (<< (u64 8) (- code ProofOp.And8)))
+    (when (or (!= (& d (- d 1)) 0) (and (!= width 64) (>= d (<< (u64 1) width))))
+      (return true))
+    (let n (u64 q.n))
+    (assert (<= n 512))
+    (for i 0 n
+      (let r (u32 i))
+      (let divisor (arg q r 1))
+      (when
+        (and
+          (== (operation q r) (+ code 8))
+          (== (arg q r 0) x)
+          (== (constant q divisor) (i64 d)))
+        (let eq (ensure-atom q ProofOp.Eq t r))
+        (return (theory-clause q CertRule.MaskRemainder guard (<< eq 1) NoID))))
+
+    (return true))
+
+  (fn bit-lemmas ((q (mut-ref SmtInput)) (t u32) (code u32) (a u32) (b u32)) bool
+    (uses (write q))
+    (bounds (stack 448) (heap 0) (steps 15778730))
+
+    (let zero (int-zero q))
+    (when (== zero NoID) (return false))
+    (when (>= code ProofOp.Rem8)
+      (let lo (ensure-atom q ProofOp.Le zero t))
+      (let hi (ensure-atom q ProofOp.Lt t b))
+      (when (> (constant q b) 0)
+        (return
+          (and
+            (theory-clause q CertRule.RemainderLow (<< lo 1) NoID NoID)
+            (theory-clause q CertRule.RemainderHigh (<< hi 1) NoID NoID))))
+      (let pos (ensure-atom q ProofOp.Lt zero b))
+      (let guard (^ (<< pos 1) 1))
+      (return
+        (and
+          (theory-clause q CertRule.RemainderLow guard (<< lo 1) NoID)
+          (theory-clause q CertRule.RemainderHigh guard (<< hi 1) NoID))))
+    (let mask (<= code ProofOp.And64))
+    (let rule (choose mask CertRule.UnsignedAnd CertRule.UnsignedOr))
+    (let x (ensure-atom q ProofOp.Le zero a))
+    (let l (choose mask t a))
+    (let r (choose mask a t))
+    (let first (ensure-atom q ProofOp.Le l r))
+    (let ga (^ (<< x 1) 1))
+    (when (and mask (not (mask-lemma q t code a b ga))) (return false))
+    (when (== a b) (return (theory-clause q rule ga (<< first 1) NoID)))
+    (let y (ensure-atom q ProofOp.Le zero b))
+    (let u (choose mask t b))
+    (let v (choose mask b t))
+    (let second (ensure-atom q ProofOp.Le u v))
+    (let gb (^ (<< y 1) 1))
+    (return
+      (and
+        (theory-clause q rule ga gb (<< first 1))
+        (theory-clause q rule ga gb (<< second 1)))))
+
+  (fn observations ((q (mut-ref SmtInput)) (maps bool)) bool
+    (uses (write q))
+    (bounds (stack 584) (heap 0) (steps 8310183440))
+
+    (let n (u64 q.n))
+    (assert (<= n 512))
+    (for i 0 n
+      (let t (u32 i))
+      (let op (operation q t))
+      (when (and (>= op ProofOp.And8) (<= op ProofOp.Rem64))
+        (let a (arg q t 0))
+        (let b (arg q t 1))
+        (when (not (bit-lemmas q t op a b)) (return false)))
+      (when (== op ProofOp.Eq)
+        (let x (arg q t 0))
+        (let y (arg q t 1))
+        (when (and maps (not (map-equality q t x y))) (return false))
+        (let rev (atom-id q ProofOp.Eq y x))
+        (when (and (!= rev NoID) (!= rev t))
+          (when
+            (not (theory-clause q CertRule.EqualityFlip (^ (<< t 1) 1) (<< rev 1) NoID))
+            (return false)))))
+
+    (return true))
 
   (fn definition ((q (mut-ref SmtInput)) (a u32) (b u32) (c u32)) bool
     (uses (write q))
@@ -280,7 +534,7 @@
 
   (fn bridge ((q (mut-ref SmtInput)) (t u32)) bool
     (uses (write q))
-    (bounds (stack 304) (heap 0) (steps 331987))
+    (bounds (stack 288) (heap 0) (steps 332064))
 
     (when (!= (sort-of q t) 1) (return true))
     (let p (<< t 1))
@@ -320,22 +574,42 @@
 
   (fn interface-pair ((q (mut-ref SmtInput)) (a u32) (b u32)) bool
     (uses (write q))
-    (bounds (stack 192) (heap 0) (steps 59577))
+    (bounds (stack 168) (heap 0) (steps 36493))
 
     (when (or (== a b) (!= (sort-of q a) 2)) (return true))
-    (when (!= (atom-id q ProofOp.Eq b a) NoID) (return true))
-    (return (!= (ensure-atom q ProofOp.Eq a b) NoID)))
+    (let n (u64 q.n))
+    (assert (<= n 512))
+    (for i 0 n
+      (let p (* i 6))
+      (when
+        (and
+          (== (at q.terms p) ProofKind.App)
+          (== (at q.terms (+ p 2)) ProofOp.Eq)
+          (== (at q.terms (+ p 4)) 2))
+        (let off (at q.terms (+ p 3)))
+        (let x (at q.children off))
+        (let y (at q.children (+ off 1)))
+        (when (or (and (== x a) (== y b)) (and (== x b) (== y a))) (return true))))
 
-  (fn interface-atoms ((q (mut-ref SmtInput))) bool
+    (return (!= (append-atom q ProofOp.Eq a b) NoID)))
+
+  (fn interface-atoms ((q (mut-ref SmtInput)) (bits bool)) bool
     (uses (write q))
-    (bounds (stack 344) (heap 0) (steps 140910326800))
+    (bounds (stack 320) (heap 0) (steps 86448345104))
 
     (let n (u64 q.n))
     (assert (<= n 512))
     (for i 0 n
       (let b (u32 i))
       (let op (operation q b))
-      (when (or (>= op 256) (== op ProofOp.Len) (== op ProofOp.At) (== op ProofOp.Diff))
+      (when
+        (or
+          (>= op 256)
+          (and bits (== op ProofOp.Add))
+          (== op ProofOp.Len)
+          (== op ProofOp.At)
+          (== op ProofOp.Diff)
+          (and (>= op ProofOp.MapGet) (<= op ProofOp.MapDiff)))
         (let arity (u64 (field-at q b 4)))
         (when (> arity 8) (return false))
         (let count (u64 i))
@@ -357,13 +631,26 @@
 
   (fn smt-prepare ((q (mut-ref SmtInput)) (fuel (ref SmtFuel))) bool
     (uses (write q) (read fuel))
-    (bounds (stack 38664) (heap 0) (steps 348288978941))
+    (bounds (stack 38720) (heap 0) (steps 307386171362))
     (spec
       (ensures (implies result (and q.ready (<= q.n 512)))))
 
     (when (or q.ready (> fuel.triggers 256) (not (input-valid q))) (return false))
     (when (not (generate q fuel)) (return false))
-    (when (not (interface-atoms q)) (return false))
+    (let terms (u64 q.n))
+    (assert (<= terms 512))
+    (let (mut maps) (type bool false))
+    (let (mut bits) (type bool false))
+    (for i 0 terms
+      (let code (operation q (u32 i)))
+      (when (and (>= code ProofOp.And8) (<= code ProofOp.Rem64)) (set! bits true))
+      (let sort (sort-of q (u32 i)))
+      (when (and (>= sort 0x40000000) (< sort 0x80000000)) (set! maps true)))
+
+    (when (and maps (not (map-lemmas q fuel.triggers))) (return false))
+    (when (and (or bits maps) (or (not (observations q maps)) (> q.ns fuel.triggers)))
+      (return false))
+    (when (not (interface-atoms q bits)) (return false))
     (let n (u64 q.n))
     (assert (<= n 512))
     (for i 0 n
@@ -477,7 +764,7 @@
 
   (fn load-clauses ((q (ref SmtInput)) (w (mut-ref ProofWriter))) bool
     (uses (read q) (write w))
-    (bounds (stack 584) (heap 0) (steps 67437751))
+    (bounds (stack 584) (heap 0) (steps 67439799))
 
     (let count (u64 q.na))
     (assert (<= count 1024))
@@ -504,7 +791,8 @@
       (when
         (or
           (< rule CertRule.ReadSame)
-          (> rule CertRule.EmptyLen)
+          (and (> rule CertRule.EmptyLen) (< rule CertRule.MapReadSame))
+          (> rule CertRule.MapUnchanged)
           (> (+ (u64 start) width) q.sl))
         (return false))
       (let c (window q.seq-lits start width))
@@ -630,7 +918,7 @@
       (report (ref SmtReport))
       (out (mut-slice u32))) SmtStatus
     (uses (read q w) (write report out))
-    (bounds (stack 18144) (heap 0) (steps 7974047621910))
+    (bounds (stack 18144) (heap 0) (steps 7940175143702))
 
     (set! report.hint SmtHint.Capacity)
     (let size (pack-proof q w out))
@@ -679,7 +967,7 @@
 
   (fn build-euf ((q (ref SmtInput)) (g (mut-ref Euf))) bool
     (uses (read q) (write g))
-    (bounds (stack 880) (heap 0) (steps 21586251422872))
+    (bounds (stack 880) (heap 0) (steps 21586243042432))
 
     (let n (u64 q.n))
     (assert (<= n 512))
@@ -1281,7 +1569,7 @@
       (w (mut-ref ProofWriter))
       (report (mut-ref SmtReport))) SmtStatus
     (uses (read q fuel) (write w report))
-    (bounds (stack 296112) (heap 0) (steps 89951971314452074))
+    (bounds (stack 296112) (heap 0) (steps 89951971306073682))
 
     (set! report.hint SmtHint.Capacity)
     (when (not (load-clauses q w)) (return SmtStatus.FuelExceeded))
@@ -1301,7 +1589,7 @@
       (clauses (mut-slice DpllClause))
       (words (mut-slice u32))) SmtStatus
     (uses (read q fuel) (write w report vars clauses words))
-    (bounds (stack 225288) (heap 0) (steps 89951971247014109))
+    (bounds (stack 225288) (heap 0) (steps 89951971238633669))
 
     (let (mut sat) (type DpllState (dpll-empty)))
     (when (not (dpll-init (mut-ref sat) vars clauses words))
@@ -1376,7 +1664,7 @@
       (report (mut-ref SmtReport))
       (writer (mut-ref ProofWriter))) SmtStatus
     (uses (read q fuel) (write report writer))
-    (bounds (stack 296224) (heap 0) (steps 89951971314756082))
+    (bounds (stack 296224) (heap 0) (steps 89951971306377690))
 
     (set! report.words 0)
     (set! report.rounds 0)
@@ -1396,7 +1684,7 @@
 
   (fn derive ((q (ref SmtInput)) (fuel (ref SmtFuel))) Candidate
     (uses (read q fuel))
-    (bounds (stack 356760) (heap 0) (steps 89951971314756100))
+    (bounds (stack 356760) (heap 0) (steps 89951971306377708))
 
     (let (mut candidate) (type Candidate))
     (let status (attempt q fuel (mut-ref candidate.report) (mut-ref candidate.writer)))
@@ -1406,7 +1694,7 @@
   (fn smt-solve ((q (ref SmtInput)) (fuel (ref SmtFuel)) (out (mut-slice u32)))
     SmtReport
     (uses (read q fuel) (write out))
-    (bounds (stack 483912) (heap 0) (steps 89959945362378039))
+    (bounds (stack 483912) (heap 0) (steps 89959911481521439))
     (spec
       (ensures
         (implies

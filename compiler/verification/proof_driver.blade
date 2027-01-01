@@ -1,7 +1,7 @@
 (module ProofDriver
   (export ProofSource DriverReport DriverPlan driver-message driver-prepare driver-run
     driver-replay driver-prepare-checked)
-  (import Lex Parse GhostCheck ProofKernel SmtCore ProofSteps)
+  (import Lex Parse GhostCheck ProofKernel SmtCore ProofSteps MapTheory)
 
   (const Missing u32 0xffffffff)
 
@@ -148,9 +148,25 @@
 
     (return true))
 
+  (fn map-part ((s (ref Work)) (i u32)) u32
+    (uses (read s))
+    (bounds (stack 80) (heap 0) (steps 59))
+
+    (let atom (at s.source.facts i sort))
+    (when
+      (or
+        (== atom GhostSort.Bool)
+        (== atom GhostSort.Int)
+        (and (>= atom GhostSort.U8) (<= atom GhostSort.I64)))
+      (return atom))
+    (when
+      (and (>= atom GhostSort.Node) (== (kind s (- atom GhostSort.Node)) Tok.GhostEnum))
+      (return atom))
+    (return 0))
+
   (fn sort-id ((s (ref Work)) (i u32)) u32
     (uses (read s))
-    (bounds (stack 96) (heap 0) (steps 144))
+    (bounds (stack 168) (heap 0) (steps 381))
 
     (let (mut sort) (at s.source.facts i sort))
     (when (>= sort 256)
@@ -168,6 +184,9 @@
     (when (>= sort 256)
       (let t (- sort 256))
       (let k (kind s t))
+      (when (== k Tok.Map)
+        (let key (+ t 1))
+        (return (map-sort (map-part s key) (map-part s (stop s key)))))
       (when (or (== k Tok.Seq) (== k Tok.Slice) (== k Tok.MutSlice))
         (when (== (at s.source.facts (+ t 1) sort) GhostSort.Bool) (return 0x80000001))
         (return 0x80000002))
@@ -200,7 +219,7 @@
   (fn intern
     ((s (ref Work)) (form u32) (sort u32) (sym u32) (args (slice u32)) (aux u32)) u32
     (uses (write s) (read args))
-    (bounds (stack 208) (heap 0) (steps 125917))
+    (bounds (stack 240) (heap 0) (steps 120797))
 
     (let q s.query)
     (let width (len args))
@@ -222,9 +241,10 @@
           (== (at q.terms (+ p 5)) aux))
         (let base (u64 (at q.terms (+ p 3))))
         (when (> (+ base width) q.nc) (return (fail s StepHint.Context)))
+        (let children (window q.children base width))
         (let (mut same) true)
         (for j 0 width
-          (when (!= (at args j) (at q.children (+ base j))) (set! same false)))
+          (when (!= (at args j) (at children j)) (set! same false)))
 
         (when same (return (u32 i)))))
 
@@ -245,7 +265,7 @@
 
   (fn constant ((s (ref Work)) (sort u32) (value u64)) u32
     (uses (write s))
-    (bounds (stack 288) (heap 0) (steps 125933))
+    (bounds (stack 320) (heap 0) (steps 120813))
 
     (return
       (intern s ProofKind.Const sort
@@ -255,13 +275,13 @@
 
   (fn fresh ((s (ref Work)) (sort u32)) u32
     (uses (write s))
-    (bounds (stack 288) (heap 0) (steps 125929))
+    (bounds (stack 320) (heap 0) (steps 120809))
 
     (return (intern s ProofKind.Var sort s.query.n (window s.query.children 0 0) 0)))
 
   (fn one ((s (ref Work)) (code u32) (sort u32) (x u32)) u32
     (uses (write s))
-    (bounds (stack 296) (heap 0) (steps 125935))
+    (bounds (stack 328) (heap 0) (steps 120815))
 
     (let (mut a) (type (array u32 1)))
     (set! (at a 0) x)
@@ -269,7 +289,7 @@
 
   (fn pair ((s (ref Work)) (code u32) (x u32) (y u32)) u32
     (uses (write s))
-    (bounds (stack 296) (heap 0) (steps 125939))
+    (bounds (stack 328) (heap 0) (steps 120819))
 
     (let (mut a) (type (array u32 2)))
     (set! (at a 0) x)
@@ -310,14 +330,14 @@
 
   (fn guarded ((s (ref Work)) (t u32)) u32
     (uses (write s))
-    (bounds (stack 344) (heap 0) (steps 125953))
+    (bounds (stack 376) (heap 0) (steps 120833))
 
     (when (== s.guard Missing) (return t))
     (return (pair s ProofOp.Imp s.guard t)))
 
   (fn show-term ((s (ref Work)) (t u32)) bool
     (uses (write s))
-    (bounds (stack 400) (heap 0) (steps 126096))
+    (bounds (stack 432) (heap 0) (steps 120976))
 
     (return (emit s ProofTactic.Show (guarded s t) 0 0)))
 
@@ -348,7 +368,7 @@
 
   (fn numeral ((s (ref Work)) (i u32)) u32
     (uses (write s))
-    (bounds (stack 416) (heap 0) (steps 127720))
+    (bounds (stack 448) (heap 0) (steps 122600))
 
     (let start (u64 (at s.source.nodes i start)))
     (let n (u64 (at s.source.nodes i size)))
@@ -373,7 +393,7 @@
 
   (fn operator ((s (ref Work)) (i u32)) u32
     (uses (read s))
-    (bounds (stack 120) (heap 0) (steps 3567))
+    (bounds (stack 144) (heap 0) (steps 5665))
 
     (let k (kind s i))
     (when (or (== k Tok.Eq) (== k Tok.Ne)) (return ProofOp.Eq))
@@ -385,6 +405,18 @@
     (when (== k Tok.And) (return ProofOp.And))
     (when (== k Tok.Or) (return ProofOp.Or))
     (when (== k Tok.Not) (return ProofOp.Not))
+    (when (and (or (== k Tok.At) (== k Tok.Head)) (< (+ i 1) (stop s i)))
+      (let container (at s.source.facts (+ i 1) sort))
+      (when
+        (and
+          (>= container GhostSort.Node)
+          (== (kind s (- container GhostSort.Node)) Tok.Map)
+          (== (bound s i) 0))
+        (when (or (== k Tok.At) (spelling s i "lookup") (spelling s i "map-get"))
+          (return ProofOp.MapGet))
+        (when (or (spelling s i "update") (spelling s i "map-put"))
+          (return ProofOp.MapPut))
+        (when (spelling s i "map-contains") (return ProofOp.MapContains))))
     (when (== k Tok.At) (return ProofOp.At))
     (when (== k Tok.Len) (return ProofOp.Len))
     (when (!= k Tok.Head) (return 0))
@@ -392,6 +424,7 @@
     (when (== (kind s d) Tok.Fn) (return (+ 256 (bound s d))))
     (when (or (== (kind s d) Tok.SpecFn) (== (kind s d) Tok.Contract))
       (return (+ 256 d)))
+    (when (spelling s i "map-empty") (return ProofOp.MapEmpty))
     (when (spelling s i "implies") (return ProofOp.Imp))
     (when (spelling s i "seq-at") (return ProofOp.At))
     (when (or (spelling s i "concat") (spelling s i "seq-concat"))
@@ -415,7 +448,7 @@
 
   (fn projected ((s (ref Work)) (term u32) (tag u32) (index u32) (sort u32)) u32
     (uses (write s))
-    (bounds (stack 328) (heap 0) (steps 126132))
+    (bounds (stack 360) (heap 0) (steps 121012))
 
     (let q s.query)
     (when (or (>= index 8) (== sort 0)) (return (fail s StepHint.Command)))
@@ -443,7 +476,7 @@
 
   (fn struct-field ((s (ref Work)) (base u32) (name (slice u8))) u32
     (uses (write s) (read name))
-    (bounds (stack 472) (heap 0) (steps 1030884))
+    (bounds (stack 504) (heap 0) (steps 993716))
 
     (let t (field-at s.query base 1))
     (when (< t 256) (return (fail s StepHint.Context)))
@@ -464,7 +497,7 @@
 
   (fn identifier ((s (ref Work)) (i u32) (old-value bool)) u32
     (uses (write s))
-    (bounds (stack 704) (heap 0) (steps 8256561))
+    (bounds (stack 736) (heap 0) (steps 7959217))
 
     (let (mut value) (local s (bound s i) old-value))
     (when (== value Missing) (return Missing))
@@ -505,7 +538,7 @@
 
   (fn tag-test ((s (ref Work)) (term u32) (tag u32)) u32
     (uses (write s))
-    (bounds (stack 384) (heap 0) (steps 503923))
+    (bounds (stack 416) (heap 0) (steps 483443))
 
     (let sort (field-at s.query term 1))
     (let d (variant s tag))
@@ -538,7 +571,7 @@
 
   (fn reconstruction ((s (ref Work)) (term u32) (tag u32) (choice u32)) bool
     (uses (write s))
-    (bounds (stack 496) (heap 0) (steps 1388730))
+    (bounds (stack 528) (heap 0) (steps 1334306))
 
     (let (mut i) (first-payload s tag))
     (let end (stop s tag))
@@ -563,7 +596,7 @@
 
   (fn enum-domain ((s (ref Work)) (term u32) (owner u32)) bool
     (uses (write s))
-    (bounds (stack 592) (heap 0) (steps 32298697))
+    (bounds (stack 624) (heap 0) (steps 31018313))
 
     (when (or (>= term s.query.n) (!= (field-at s.query term 1) (+ owner 256)))
       (return false))
@@ -587,7 +620,7 @@
 
   (fn depth-of ((s (ref Work)) (term u32)) u32
     (uses (write s))
-    (bounds (stack 360) (heap 0) (steps 126011))
+    (bounds (stack 392) (heap 0) (steps 120891))
 
     (let sort (field-at s.query term 1))
     (when (or (< sort 256) (!= (kind s (- sort 256)) Tok.GhostEnum))
@@ -596,7 +629,7 @@
 
   (fn enum-expression ((s (ref Work)) (i u32) (args (slice u32))) u32
     (uses (write s) (read args))
-    (bounds (stack 720) (heap 0) (steps 33434519))
+    (bounds (stack 752) (heap 0) (steps 32108292))
 
     (let d (bound s i))
     (let owner (variant s d))
@@ -639,7 +672,7 @@
 
   (fn wrapped ((s (ref Work)) (i u32) (args (slice u32))) u32
     (uses (write s) (read args))
-    (bounds (stack 328) (heap 0) (steps 126104))
+    (bounds (stack 360) (heap 0) (steps 120984))
 
     (let first (+ i 1))
     (let second (stop s first))
@@ -658,9 +691,52 @@
     (let symbol (+ 0x06000000 (* 256 GhostSort.U64) (kind s i)))
     (return (intern s ProofKind.App 2 symbol args 0)))
 
+  (fn unsigned-argument ((s (ref Work)) (arg u32) (ty u32) (term u32)) bool
+    (uses (read s))
+    (bounds (stack 104) (heap 0) (steps 125))
+
+    (when (== (at s.source.facts arg sort) ty) (return true))
+    (when
+      (or (!= (kind s arg) Tok.Integer) (!= (field-at s.query term 0) ProofKind.Const))
+      (return false))
+    (let value
+      (| (u64 (field-at s.query term 2)) (<< (u64 (field-at s.query term 5)) 32)))
+    (let width (<< (u64 8) (- ty GhostSort.U8)))
+    (return (or (== width 64) (< value (<< (u64 1) width)))))
+
+  (fn unsigned-operation ((s (ref Work)) (i u32) (args (slice u32))) u32
+    (uses (write s) (read args))
+    (bounds (stack 544) (heap 0) (steps 483926))
+
+    (let t (at s.source.facts i sort))
+    (when (or (!= (len args) 2) (< t GhostSort.U8) (> t GhostSort.U64))
+      (return (fail s StepHint.Command)))
+    (let first (+ i 1))
+    (let second (stop s first))
+    (when
+      (or
+        (not (unsigned-argument s first t (at args 0)))
+        (not (unsigned-argument s second t (at args 1))))
+      (return (fail s StepHint.Command)))
+    (let k (kind s i))
+    (let (mut tag) (type u32 (+ ProofOp.And8 (- t GhostSort.U8))))
+    (when (== k Tok.Add) (set! tag (+ 0x06000000 (* 256 t) k)))
+    (when (== k Tok.Bor) (set! tag (+ tag 4)))
+    (when (== k Tok.Rem)
+      (set! tag (+ tag 8))
+      (let b (at args 1))
+      (if (== (field-at s.query b 0) ProofKind.Const)
+        (body
+          (when (== (| (field-at s.query b 2) (field-at s.query b 5)) 0)
+            (return (fail s StepHint.Command))))
+        (body
+          (when (not (show-term s (pair s ProofOp.Lt (constant s 2 0) b)))
+            (return Missing)))))
+    (return (intern s ProofKind.App 2 tag args 0)))
+
   (fn application ((s (ref Work)) (i u32) (values (slice u32))) u32
     (uses (write s) (read values))
-    (bounds (stack 1096) (heap 0) (steps 37524814))
+    (bounds (stack 1144) (heap 0) (steps 36528642))
 
     (when (record-at s i)
       (let field (bound s i))
@@ -719,6 +795,13 @@
         (or (== k Tok.Add) (== k Tok.Sub) (== k Tok.Mul) (== k Tok.Band))
         (unsigned-cast s (at s.source.facts i parent)))
       (return (wrapped s i (window args 0 count))))
+    (when
+      (or
+        (== k Tok.Band)
+        (== k Tok.Bor)
+        (== k Tok.Rem)
+        (and (== k Tok.Add) (== (kind s (at s.source.facts i parent)) Tok.Rem)))
+      (return (unsigned-operation s i (window args 0 count))))
     (when (== code 0) (return (enum-expression s i (window args 0 count))))
     (when (or (== k Tok.Ge) (== k Tok.Gt))
       (let a (at args 0))
@@ -749,7 +832,7 @@
 
   (fn quantified ((s (ref Work)) (i u32) (values (slice u32))) u32
     (uses (write s) (read values))
-    (bounds (stack 3376) (heap 0) (steps 83314223))
+    (bounds (stack 3408) (heap 0) (steps 79986223))
 
     (let group-id (+ i 1))
     (when (== (kind s group-id) Tok.Name)
@@ -802,7 +885,7 @@
 
   (fn expression ((s (ref Work)) (root u32)) u32
     (uses (write s))
-    (bounds (stack 4384) (heap 0) (steps 20869209567))
+    (bounds (stack 4416) (heap 0) (steps 20105307359))
 
     (let n (u64 (- (stop s root) root)))
     (when (or (== n 0) (> n 128)) (return (fail s StepHint.Capacity)))
@@ -883,7 +966,7 @@
 
   (fn substitute ((s (ref Work)) (root u32) (from u32) (to u32)) u32
     (uses (write s))
-    (bounds (stack 3096) (heap 0) (steps 65500305))
+    (bounds (stack 3128) (heap 0) (steps 62878865))
 
     (let q s.query)
     (when
@@ -951,7 +1034,7 @@
 
   (fn instance-of ((s (ref Work)) (all u32) (target u32)) u32
     (uses (write s))
-    (bounds (stack 3240) (heap 0) (steps 2096068746))
+    (bounds (stack 3272) (heap 0) (steps 2012182666))
 
     (let q s.query)
     (let binder (child q all 0))
@@ -983,7 +1066,7 @@
 
   (fn claim ((s (ref Work)) (goal u32)) bool
     (uses (write s))
-    (bounds (stack 3576) (heap 0) (steps 402519949391))
+    (bounds (stack 3608) (heap 0) (steps 386410826831))
 
     (let q s.query)
     (let code (op q goal))
@@ -1061,7 +1144,7 @@
 
   (fn params-for ((s (ref Work)) (d u32) (args (slice u32))) bool
     (uses (write s) (read args))
-    (bounds (stack 176) (heap 0) (steps 9491))
+    (bounds (stack 248) (heap 0) (steps 11387))
 
     (let header (find-slot s d Tok.Inputs))
     (when (or (== header 0) (> (len args) 8)) (return false))
@@ -1079,7 +1162,7 @@
 
   (fn actuals ((s (ref Work)) (site u32) (args (mut-slice u32))) u32
     (uses (write s args))
-    (bounds (stack 4464) (heap 0) (steps 166953676981))
+    (bounds (stack 4496) (heap 0) (steps 160842459317))
 
     (let (mut i) (+ site 2))
     (let end (stop s site))
@@ -1095,7 +1178,7 @@
 
   (fn arm-value ((s (ref Work)) (term u32) (tag u32) (pattern u32)) u32
     (uses (write s))
-    (bounds (stack 4496) (heap 0) (steps 20870221434))
+    (bounds (stack 4528) (heap 0) (steps 20106280162))
 
     (let saved s.depth)
     (let body-id (stop s pattern))
@@ -1123,7 +1206,7 @@
 
   (fn match-value ((s (ref Work)) (site u32) (call-id u32) (args (slice u32))) u32
     (uses (write s) (read args))
-    (bounds (stack 4832) (heap 0) (steps 688768886749))
+    (bounds (stack 4864) (heap 0) (steps 663556759133))
 
     (let term (expression s (+ site 1)))
     (let q s.query)
@@ -1182,7 +1265,7 @@
 
   (fn definition-equation ((s (ref Work)) (d u32) (call-id u32)) u32
     (uses (write s))
-    (bounds (stack 5040) (heap 0) (steps 709638240452))
+    (bounds (stack 5072) (heap 0) (steps 683662207641))
 
     (let q s.query)
     (when
@@ -1222,7 +1305,7 @@
 
   (fn bool-equation ((s (ref Work)) (law u32)) bool
     (uses (write s))
-    (bounds (stack 408) (heap 0) (steps 378441))
+    (bounds (stack 440) (heap 0) (steps 363081))
 
     (let x (child s.query law 0))
     (when (!= (field-at s.query x 1) 1) (return true))
@@ -1238,7 +1321,7 @@
 
   (fn expand ((s (ref Work)) (site u32)) bool
     (uses (write s))
-    (bounds (stack 5528) (heap 0) (steps 46293464075548))
+    (bounds (stack 5560) (heap 0) (steps 44598909721886))
 
     (let d (bound s site))
     (let q s.query)
@@ -1276,7 +1359,7 @@
 
   (fn clause-term ((s (ref Work)) (clause u32)) u32
     (uses (write s))
-    (bounds (stack 4480) (heap 0) (steps 333909495536))
+    (bounds (stack 4512) (heap 0) (steps 321686973168))
 
     (when (== clause 0) (return (constant s 1 1)))
     (let end (stop s clause))
@@ -1298,7 +1381,7 @@
 
   (fn rank-step ((s (ref Work)) (x u32)) u32
     (uses (write s))
-    (bounds (stack 360) (heap 0) (steps 503774))
+    (bounds (stack 392) (heap 0) (steps 483294))
 
     (let lower (pair s ProofOp.Le (constant s 2 0) x))
     (let upper (pair s ProofOp.Lt x s.rank))
@@ -1306,7 +1389,7 @@
 
   (fn induction-body ((s (ref Work)) (d u32) (pre u32) (post u32)) bool
     (uses (write s))
-    (bounds (stack 4528) (heap 0) (steps 20936984618))
+    (bounds (stack 4560) (heap 0) (steps 20170368810))
 
     (let dec (find-slot s d Tok.Decreases))
     (when (== dec 0) (return true))
@@ -1347,7 +1430,7 @@
 
   (fn structural-call ((s (ref Work)) (child-id u32)) bool
     (uses (write s))
-    (bounds (stack 3328) (heap 0) (steps 199274455))
+    (bounds (stack 3360) (heap 0) (steps 191297495))
 
     (let q s.query)
     (let root s.root)
@@ -1402,7 +1485,7 @@
 
   (fn recursive-call ((s (ref Work)) (d u32) (args (slice u32))) bool
     (uses (write s) (read args))
-    (bounds (stack 3536) (heap 0) (steps 266700611))
+    (bounds (stack 3568) (heap 0) (steps 256025411))
 
     (let first (find-slot s d Tok.Inputs))
     (let (mut param) (+ first 1))
@@ -1498,7 +1581,7 @@
 
   (fn split ((s (ref Work)) (a (ref Schedule)) (i u32) (goal u32)) bool
     (uses (write s a))
-    (bounds (stack 4608) (heap 0) (steps 20869965589))
+    (bounds (stack 4640) (heap 0) (steps 20106032661))
 
     (let condition (expression s (+ i 1)))
     (let inverse (one s ProofOp.Not 1 condition))
@@ -1523,7 +1606,7 @@
 
   (fn chain ((s (ref Work)) (a (ref Schedule)) (site u32)) bool
     (uses (write s a))
-    (bounds (stack 4776) (heap 0) (steps 688688193473))
+    (bounds (stack 4808) (heap 0) (steps 663479318785))
 
     (let p s.plan)
     (let first (expression s (+ site 1)))
@@ -1568,7 +1651,7 @@
 
   (fn lemma ((s (ref Work)) (a (ref Schedule)) (site u32) (goal u32)) StepHint
     (uses (write s a))
-    (bounds (stack 4832) (heap 0) (steps 835039778400))
+    (bounds (stack 4864) (heap 0) (steps 804472827573))
 
     (let (mut d) (bound s site))
     (when (== (kind s d) Tok.Fn) (set! d (bound s d)))
@@ -1608,7 +1691,7 @@
 
   (fn invoke ((s (ref Work)) (a (ref Schedule)) (f Frame)) StepHint
     (uses (write s a) (read f))
-    (bounds (stack 3888) (heap 0) (steps 402585828450))
+    (bounds (stack 3920) (heap 0) (steps 386474069090))
 
     (set! s.depth f.z)
     (let q s.query)
@@ -1650,7 +1733,7 @@
 
   (fn execute ((s (ref Work)) (a (ref Schedule)) (f Frame)) StepHint
     (uses (write s a) (read f))
-    (bounds (stack 5800) (heap 0) (steps 49469077026008))
+    (bounds (stack 5832) (heap 0) (steps 47652779879535))
 
     (set! s.guard f.guard)
     (set! s.site f.site)
@@ -1696,7 +1779,7 @@
 
   (fn script ((s (ref Work)) (start u32) (end u32)) StepHint
     (uses (write s))
-    (bounds (stack 9544) (heap 0) (steps 12767128825716556))
+    (bounds (stack 9576) (heap 0) (steps 12298032820844108))
 
     (let (mut pending) (type Schedule))
     (let a (ref pending))
@@ -1718,7 +1801,7 @@
 
   (fn arguments ((s (ref Work)) (d u32) (ghost bool)) bool
     (uses (write s))
-    (bounds (stack 376) (heap 0) (steps 8208000))
+    (bounds (stack 448) (heap 0) (steps 23602863))
 
     (let (mut input) (+ d 2))
     (when (== (kind s input) Tok.Generic) (set! input (stop s input)))
@@ -1734,7 +1817,11 @@
       (if ghost
         (body
           (let x (fresh s (sort-id s i)))
-          (when (not (bind s i x x)) (return false)))
+          (when (not (bind s i x x)) (return false))
+          (let t (at src.facts i sort))
+          (when (and (>= t GhostSort.U8) (<= t GhostSort.U64))
+            (when (not (add-assumption s (pair s ProofOp.Le (constant s 2 0) x)))
+              (return false))))
         (body
           (when (or (>= j (len src.entry)) (>= j (len src.current))) (return false))
           (when (not (bind s i (at src.current j) (at src.entry j))) (return false))))
@@ -1744,7 +1831,7 @@
 
   (fn lower ((s (ref Work))) StepHint
     (uses (write s))
-    (bounds (stack 4824) (heap 0) (steps 688772546211))
+    (bounds (stack 4856) (heap 0) (steps 663591656881))
 
     (let src s.source)
     (let q s.query)
@@ -1830,7 +1917,7 @@
       (plan (ref DriverPlan))
       (proved (slice bool))) DriverReport
     (uses (read source proved) (write q plan))
-    (bounds (stack 16024) (heap 0) (steps 12767817598262878))
+    (bounds (stack 16056) (heap 0) (steps 12298696412501100))
 
     (set! plan.sealed false)
     (set! plan.count 0)
@@ -1883,7 +1970,7 @@
 
   (fn prepare-context ((q (ref SmtInput))) SmtInput
     (uses (read q))
-    (bounds (stack 96432) (heap 0) (steps 348288979026))
+    (bounds (stack 96488) (heap 0) (steps 307386171447))
 
     (let (mut local-input) (type SmtInput))
     (copy-input (mut-ref local-input) q)
@@ -1894,7 +1981,7 @@
   (fn driver-prepare
     ((source (ref ProofSource)) (q (ref SmtInput)) (plan (ref DriverPlan))) DriverReport
     (uses (read source) (write q plan))
-    (bounds (stack 212080) (heap 0) (steps 12768165887242021))
+    (bounds (stack 212136) (heap 0) (steps 12299003798672664))
     (spec
       (requires
         (checked-ghost-facts source.src source.nodes source.facts)
@@ -1910,7 +1997,7 @@
       (plan (ref DriverPlan))
       (proved (slice bool))) DriverReport
     (uses (read source proved) (write q plan))
-    (bounds (stack 211968) (heap 0) (steps 12768165887242006))
+    (bounds (stack 212024) (heap 0) (steps 12299003798672649))
     (spec
       (requires
         (checked-ghost-facts source.src source.nodes source.facts)
@@ -1942,7 +2029,7 @@
 
   (fn close-induction ((p (ref DriverPlan)) (q (ref SmtInput))) bool
     (uses (read p q))
-    (bounds (stack 43144) (heap 0) (steps 7974046823166))
+    (bounds (stack 43144) (heap 0) (steps 7940174344958))
 
     (when (== p.premise Missing) (return (== p.theorem Missing)))
     (when
@@ -2008,7 +2095,7 @@
 
   (fn checked-commands ((p (ref DriverPlan)) (cert (slice u32))) bool
     (uses (read p cert))
-    (bounds (stack 4272) (heap 0) (steps 155915))
+    (bounds (stack 4272) (heap 0) (steps 174347))
 
     (let count (u64 p.count))
     (when (== count 0) (return true))
@@ -2025,8 +2112,9 @@
         (let lit (at cert (+ lits (at cert (+ pos 1)))))
         (when (== (& lit 1) 0)
           (let t (>> lit 1))
-          (let rule (at cert pos))
-          (when (or (>= t 512) (>= rule 64)) (return false))
+          (let (mut rule) (type u32 (at cert pos)))
+          (when (or (>= t 512) (> rule CertRule.MapUnchanged)) (return false))
+          (when (>= rule CertRule.MapReadSame) (set! rule 0))
           (set! (at facts t) (| 1 (at facts t) (<< (u64 1) rule))))))
 
     (for j 0 count
@@ -2039,7 +2127,7 @@
   (fn driver-replay ((plan (ref DriverPlan)) (q (ref SmtInput)) (words (slice u32)))
     bool
     (uses (read plan q words))
-    (bounds (stack 55688) (heap 0) (steps 15948093642316))
+    (bounds (stack 55688) (heap 0) (steps 15880348704332))
     (spec
       (requires (prepared-driver plan q))
       (ensures (implies result (and plan.sealed q.ready (> (len words) 0)))))
@@ -2053,7 +2141,7 @@
   (fn driver-run ((plan (ref DriverPlan)) (q (ref SmtInput)) (out (mut-slice u32)))
     DriverReport
     (uses (read plan q) (write out))
-    (bounds (stack 764504) (heap 0) (steps 539834847039606878))
+    (bounds (stack 764504) (heap 0) (steps 539834779286272070))
     (spec
       (requires (disjoint plan q out) (prepared-driver plan q))
       (ensures

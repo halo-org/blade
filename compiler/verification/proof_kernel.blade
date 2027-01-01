@@ -49,7 +49,23 @@
     (WellFoundedInd 53)
     (ForallIntro 54)
     (ForallElim 55)
-    (ExistsIntro 56))
+    (ExistsIntro 56)
+    (MapReadSame 64)
+    (MapReadDiff 65)
+    (MapContainsSame 66)
+    (MapContainsDiff 67)
+    (MapContainsEmpty 68)
+    (MapExtensionality 69)
+    (UnsignedAnd 70)
+    (UnsignedOr 71)
+    (RemainderLow 72)
+    (RemainderHigh 73)
+    (MaskRemainder 74)
+    (EqualityFlip 75)
+    (MapPresenceEq 76)
+    (MapEmptyEq 77)
+    (MapOverwrite 78)
+    (MapUnchanged 79))
 
   (enum ProofKind u32
     (Var 1)
@@ -79,7 +95,24 @@
     (Concat 37)
     (Window 38)
     (Empty 39)
-    (Diff 40))
+    (Diff 40)
+    (MapEmpty 64)
+    (MapGet 65)
+    (MapPut 66)
+    (MapContains 67)
+    (MapDiff 68)
+    (And8 80)
+    (And16 81)
+    (And32 82)
+    (And64 83)
+    (Or8 84)
+    (Or16 85)
+    (Or32 86)
+    (Or64 87)
+    (Rem8 88)
+    (Rem16 89)
+    (Rem32 90)
+    (Rem64 91))
 
   (const NoneId u64 0xffffffff)
 
@@ -169,15 +202,57 @@
 
   (fn base-sort (s) (return (or (== s BoolSort) (== s IntSort) (>= s 256))))
 
+  (const MapBit u64 0x40000000)
+
+  (fn map-component ((tag u64)) u64
+    (bounds (stack 16) (heap 0) (steps 14))
+
+    (when (and (>= tag 5) (<= tag 12)) (return 2))
+    (return tag))
+
+  (fn valid-sort ((s u64)) bool
+    (bounds (stack 48) (heap 0) (steps 95))
+
+    (let t (& s 0x7fffffff))
+    (when (< t MapBit) (return (base-sort t)))
+    (return
+      (and
+        (base-sort (map-component (& (>> t 15) 0x7fff)))
+        (base-sort (map-component (& t 0x7fff))))))
+
+  (fn typed-map ((p (ref Certificate)) (t u64) (op u64) (n u64) (out u64)) bool
+    (uses (read p))
+    (bounds (stack 160) (heap 0) (steps 294))
+
+    (when (== op ProofOp.MapEmpty)
+      (return (and (== n 0) (>= out MapBit) (< out SeqBit))))
+    (let m (sort-id p (left p t)))
+    (when (or (< m MapBit) (>= m SeqBit)) (return false))
+    (let k (map-component (& (>> m 15) 0x7fff)))
+    (let v (map-component (& m 0x7fff)))
+    (let second (sort-id p (right p t)))
+    (when (== op ProofOp.MapDiff) (return (and (== n 2) (== second m) (== out k))))
+    (when (!= second k) (return false))
+    (when (== op ProofOp.MapGet) (return (and (== n 2) (== out v))))
+    (when (== op ProofOp.MapContains) (return (and (== n 2) (== out BoolSort))))
+    (return
+      (and
+        (== op ProofOp.MapPut)
+        (== n 3)
+        (== out m)
+        (== v (sort-id p (child p t 2))))))
+
   (fn typed-app ((p (ref Certificate)) (t u64)) bool
     (uses (read p))
-    (bounds (stack 184) (heap 0) (steps 489))
+    (bounds (stack 272) (heap 0) (steps 820))
 
     (let v (ref (at p.terms t)))
     (let op (u64 v.symbol))
     (let n (u64 v.arity))
     (let out (u64 v.sort))
     (when (>= op 256) (return true))
+    (when (and (>= op ProofOp.MapEmpty) (<= op ProofOp.MapDiff))
+      (return (typed-map p t op n out)))
     (when (== op ProofOp.Empty) (return (and (== n 0) (>= out SeqBit))))
     (let a (sort-id p (left p t)))
     (when (== op ProofOp.Not) (return (and (== n 1) (== a BoolSort) (== out BoolSort))))
@@ -194,6 +269,8 @@
           (== c (choose (== op ProofOp.Window) IntSort (^ a SeqBit))))))
     (when (!= n 2) (return false))
     (when (== op ProofOp.Eq) (return (and (== a b) (== out BoolSort))))
+    (when (and (>= op ProofOp.And8) (<= op ProofOp.Rem64))
+      (return (and (== a IntSort) (== b IntSort) (== out IntSort))))
     (when (and (>= op ProofOp.Le) (<= op ProofOp.Mul))
       (return
         (and
@@ -214,16 +291,16 @@
 
   (fn typed-term ((p (ref Certificate)) (t u64)) bool
     (uses (read p))
-    (bounds (stack 248) (heap 0) (steps 765))
+    (bounds (stack 336) (heap 0) (steps 1176))
 
     (let v (ref (at p.terms t)))
     (let s (u64 v.sort))
-    (when (not (base-sort (& s 0x7fffffff))) (return false))
+    (when (not (valid-sort s)) (return false))
     (when (== v.kind ProofKind.Proj)
       (let a (left p t))
       (let arg (sort-id p a))
       (when
-        (or (!= v.arity 1) (< v.symbol 256) (< arg 256) (>= arg SeqBit) (>= v.aux 8))
+        (or (!= v.arity 1) (< v.symbol 256) (< arg 256) (>= arg MapBit) (>= v.aux 8))
         (return false))
       (when (and (== (kind p a) ProofKind.Ctor) (== v.symbol (at p.terms a symbol)))
         (return (== s (sort-id p (child p a v.aux)))))
@@ -232,12 +309,12 @@
       (return
         (and
           (== v.arity 0)
-          (< s SeqBit)
+          (< s MapBit)
           (or (== s IntSort) (and (== v.aux 0) (or (!= s BoolSort) (<= v.symbol 1)))))))
     (when (!= v.aux 0) (return false))
     (when (== v.kind ProofKind.Var) (return (and (== v.arity 0) (== v.symbol t))))
     (when (== v.kind ProofKind.Ctor)
-      (return (and (>= v.symbol 256) (>= s 256) (< s SeqBit))))
+      (return (and (>= v.symbol 256) (>= s 256) (< s MapBit))))
     (return (and (== v.kind ProofKind.App) (typed-app p t))))
 
   (contract var-bit (params (t u64)) (returns u64)
@@ -247,7 +324,7 @@
 
   (fn check-terms ((p (ref Certificate)) (scratch (mut-slice u64))) bool
     (uses (read p) (write scratch))
-    (bounds (stack 360) (heap 0) (steps 69664794))
+    (bounds (stack 448) (heap 0) (steps 96600090))
 
     (let n (len p.terms))
     (when (> n 65536) (return false))
@@ -326,7 +403,7 @@
       (scratch (mut-slice u64))
       (stamp u64)) bool
     (uses (read p c refs) (write scratch))
-    (bounds (stack 160) (heap 0) (steps 13434403))
+    (bounds (stack 160) (heap 0) (steps 12910115))
 
     (let n (len c))
     (when (> n 256) (return false))
@@ -345,9 +422,9 @@
       (let (mut free) NoneId)
       (for j 0 size
         (let lit (u64 (at p.literals (+ j step.clause))))
-        (let mark (at scratch (+ (len p.terms) (>> lit 1))))
-        (when (== mark (| stamp lit)) (return false))
-        (when (!= mark (| stamp (^ lit 1)))
+        (let match-bits (^ (at scratch (+ (len p.terms) (>> lit 1))) stamp lit))
+        (when (== match-bits 0) (return false))
+        (when (!= match-bits 1)
           (when (!= free NoneId) (return false))
           (set! free lit)))
 
@@ -910,6 +987,213 @@
         (== (left p rhs) (left p a))
         (binary p (right p rhs) ProofOp.Concat (right p a) b))))
 
+  (fn map-extensionality ((p (ref Certificate)) (c (slice u32))) bool
+    (uses (read p c))
+    (bounds (stack 240) (heap 0) (steps 1014))
+
+    (when (!= (len c) 4) (return false))
+    (let maps (signed-atom c 0 false))
+    (let values (signed-atom c 1 true))
+    (when (or (!= (operator p maps) ProofOp.Eq) (!= (operator p values) ProofOp.Eq))
+      (return false))
+    (let a (left p maps))
+    (let b (right p maps))
+    (let negative (!= (& (at c 2) 1) 0))
+    (let x (signed-atom c 2 negative))
+    (let y (signed-atom c 3 negative))
+    (let k (right p x))
+    (return
+      (and
+        (binary p k ProofOp.MapDiff a b)
+        (binary p x ProofOp.MapContains a k)
+        (binary p y ProofOp.MapContains b k)
+        (binary p (left p values) ProofOp.MapGet a k)
+        (binary p (right p values) ProofOp.MapGet b k))))
+
+  (fn map-rule ((p (ref Certificate)) (rule u64) (c (slice u32))) bool
+    (uses (read p c))
+    (bounds (stack 352) (heap 0) (steps 2139))
+
+    (when (== rule CertRule.MapExtensionality) (return (map-extensionality p c)))
+    (when (== rule CertRule.MapContainsEmpty)
+      (let atom (signed-atom c 0 true))
+      (return
+        (and
+          (== (len c) 1)
+          (== (operator p atom) ProofOp.MapContains)
+          (== (operator p (left p atom)) ProofOp.MapEmpty))))
+    (let same (or (== rule CertRule.MapReadSame) (== rule CertRule.MapContainsSame)))
+    (let read (or (== rule CertRule.MapReadSame) (== rule CertRule.MapReadDiff)))
+    (when (!= (len c) (+ 2 (u64 (== rule CertRule.MapContainsDiff)))) (return false))
+    (let guard (signed-atom c 0 same))
+    (let negative (and (== rule CertRule.MapContainsDiff) (!= (& (at c 1) 1) 0)))
+    (let rhs (signed-atom c 1 negative))
+    (let id (choose read (left p rhs) rhs))
+    (let put (left p id))
+    (let j (right p id))
+    (when
+      (or
+        (!= (operator p put) ProofOp.MapPut)
+        (not (binary p guard ProofOp.Eq (right p put) j)))
+      (return false))
+    (let base (left p put))
+    (when read
+      (when (or (!= (operator p id) ProofOp.MapGet) (!= (operator p rhs) ProofOp.Eq))
+        (return false))
+      (when same (return (== (right p rhs) (child p put 2))))
+      (return (binary p (right p rhs) ProofOp.MapGet base j)))
+    (return
+      (and
+        (== (operator p id) ProofOp.MapContains)
+        (or same
+          (binary p (signed-atom c 2 (not negative)) ProofOp.MapContains base j)))))
+
+  (fn observation ((p (ref Certificate)) (rule u64) (c (slice u32))) bool
+    (uses (read p c))
+    (bounds (stack 312) (heap 0) (steps 2631))
+
+    (when (== rule CertRule.MapUnchanged)
+      (when (!= (len c) 3) (return false))
+      (let has (signed-atom c 0 true))
+      (let same (signed-atom c 1 true))
+      (let goal (signed-atom c 2 false))
+      (let m (left p has))
+      (let i (right p has))
+      (let put (choose (== (left p goal) m) (right p goal) (left p goal)))
+      (let v (child p put 2))
+      (return
+        (and
+          (== (operator p has) ProofOp.MapContains)
+          (== (operator p goal) ProofOp.Eq)
+          (== (operator p same) ProofOp.Eq)
+          (or (== (right p goal) m) (== (left p goal) m))
+          (== (operator p put) ProofOp.MapPut)
+          (== (left p put) m)
+          (== (right p put) i)
+          (or
+            (and (== (left p same) v) (binary p (right p same) ProofOp.MapGet m i))
+            (and (== (right p same) v) (binary p (left p same) ProofOp.MapGet m i))))))
+    (when (== rule CertRule.MapOverwrite)
+      (let eq (unit-term c))
+      (let x (left p eq))
+      (let y (right p eq))
+      (let prior (left p x))
+      (return
+        (and
+          (== (operator p eq) ProofOp.Eq)
+          (== (operator p x) ProofOp.MapPut)
+          (== (operator p y) ProofOp.MapPut)
+          (== (operator p prior) ProofOp.MapPut)
+          (== (left p prior) (left p y))
+          (== (right p x) (right p prior))
+          (== (right p x) (right p y))
+          (== (child p x 2) (child p y 2)))))
+    (when (!= (len c) 2) (return false))
+    (let guard (signed-atom c 0 (!= rule CertRule.MapPresenceEq)))
+    (let goal (signed-atom c 1 (== rule CertRule.MapEmptyEq)))
+    (when (!= (operator p guard) ProofOp.Eq) (return false))
+    (let a (left p guard))
+    (let b (right p guard))
+    (when (== rule CertRule.EqualityFlip) (return (binary p goal ProofOp.Eq b a)))
+    (when (== rule CertRule.MapEmptyEq)
+      (return
+        (and
+          (== (operator p goal) ProofOp.MapContains)
+          (or
+            (and (== (left p goal) a) (== (operator p b) ProofOp.MapEmpty))
+            (and (== (left p goal) b) (== (operator p a) ProofOp.MapEmpty))))))
+    (let test (left p goal))
+    (let put (left p test))
+    (return
+      (and
+        (== rule CertRule.MapPresenceEq)
+        (== (operator p goal) ProofOp.Eq)
+        (== (operator p put) ProofOp.MapPut)
+        (== (right p put) a)
+        (binary p test ProofOp.MapContains put b)
+        (binary p (right p goal) ProofOp.MapContains (left p put) b))))
+
+  (fn mask-rule ((p (ref Certificate)) (c (slice u32))) bool
+    (uses (read p c))
+    (bounds (stack 224) (heap 0) (steps 769))
+
+    (when (!= (len c) 2) (return false))
+    (let eq (signed-atom c 1 false))
+    (let masked (left p eq))
+    (let rest (right p eq))
+    (let code (operator p masked))
+    (when
+      (or
+        (!= (operator p eq) ProofOp.Eq)
+        (< code ProofOp.And8)
+        (> code ProofOp.And64)
+        (!= (operator p rest) (+ code 8)))
+      (return false))
+    (let x (left p masked))
+    (let m (integer p (right p rest)))
+    (let width (<< (u64 8) (- code ProofOp.And8)))
+    (return
+      (and
+        (== x (left p rest))
+        (nonnegative p (signed-atom c 0 true) x)
+        (> m 0)
+        (<= m SignedMax)
+        (or (== width 64) (< m (<< (u64 1) width)))
+        (== (& m (- m 1)) 0)
+        (== (integer p (right p masked)) (- m 1)))))
+
+  (fn unsigned-rule ((p (ref Certificate)) (rule u64) (c (slice u32))) bool
+    (uses (read p c))
+    (bounds (stack 384) (heap 0) (steps 2188))
+
+    (when (== rule CertRule.MaskRemainder) (return (mask-rule p c)))
+    (let n (len c))
+    (when (or (== n 0) (> n 3)) (return false))
+    (let goal (signed-atom c (- n 1) false))
+    (let lhs (left p goal))
+    (let rhs (right p goal))
+    (when (or (== rule CertRule.RemainderLow) (== rule CertRule.RemainderHigh))
+      (let low (== rule CertRule.RemainderLow))
+      (let rest (choose low rhs lhs))
+      (let code (operator p rest))
+      (let m (right p rest))
+      (when
+        (or
+          (< code ProofOp.Rem8)
+          (> code ProofOp.Rem64)
+          (and low (not (nonnegative p goal rest)))
+          (and (not low) (or (!= (operator p goal) ProofOp.Lt) (!= rhs m))))
+        (return false))
+      (let d (integer p m))
+      (when (== n 1) (return (and (> d 0) (<= d SignedMax))))
+      (let guard (signed-atom c 0 true))
+      (return
+        (and
+          (== n 2)
+          (== (operator p guard) ProofOp.Lt)
+          (== (integer p (left p guard)) 0)
+          (== (right p guard) m))))
+    (let mask (== rule CertRule.UnsignedAnd))
+    (let t (choose mask lhs rhs))
+    (let bound (choose mask rhs lhs))
+    (let code (operator p t))
+    (let a (left p t))
+    (let b (right p t))
+    (return
+      (and
+        (== (operator p goal) ProofOp.Le)
+        (or
+          (and mask (>= code ProofOp.And8) (<= code ProofOp.And64))
+          (and
+            (== rule CertRule.UnsignedOr)
+            (>= code ProofOp.Or8)
+            (<= code ProofOp.Or64)))
+        (or (== bound a) (== bound b))
+        (nonnegative p (signed-atom c 0 true) a)
+        (or
+          (and (== n 2) (== a b))
+          (and (== n 3) (nonnegative p (signed-atom c 1 true) b))))))
+
   (contract calculation (params (p (ref Certificate)) (goal u64) (refs (slice u32)))
     (returns bool)
     (uses (read p refs))
@@ -1118,7 +1402,7 @@
       (scratch (mut-slice u64))
       (context-vars u64)) bool
     (uses (read vc p) (write scratch))
-    (bounds (stack 4760) (heap 0) (steps 121645405))
+    (bounds (stack 4760) (heap 0) (steps 121128141))
 
     (let step (ref (at p.records index)))
     (let rule (u64 step.rule))
@@ -1140,6 +1424,12 @@
       (return (and (== step.data 0) (tighten p (unit-term c) refs))))
     (when (and (>= rule CertRule.ReadSame) (<= rule CertRule.EmptyLen))
       (return (and (== step.refs 0) (== step.data 0) (sequence-rule p rule c))))
+    (when (and (>= rule CertRule.MapReadSame) (<= rule CertRule.MapExtensionality))
+      (return (and (== step.refs 0) (== step.data 0) (map-rule p rule c))))
+    (when (and (>= rule CertRule.UnsignedAnd) (<= rule CertRule.MaskRemainder))
+      (return (and (== step.refs 0) (== step.data 0) (unsigned-rule p rule c))))
+    (when (and (>= rule CertRule.EqualityFlip) (<= rule CertRule.MapUnchanged))
+      (return (and (== step.refs 0) (== step.data 0) (observation p rule c))))
     (when (== rule CertRule.UnfoldDef)
       (return
         (and
@@ -1155,7 +1445,7 @@
       (scratch (mut-slice u64))
       (context-vars u64)) bool
     (uses (read vc p) (write scratch))
-    (bounds (stack 4928) (heap 0) (steps 7973870895176))
+    (bounds (stack 4928) (heap 0) (steps 7939971481672))
 
     (let count (len p.records))
     (when (> count 65536) (return false))
@@ -1195,7 +1485,7 @@
   (fn check-context
     ((vc (ref ProofContext)) (p (ref Certificate)) (scratch (mut-slice u64))) bool
     (uses (read vc p) (write scratch))
-    (bounds (stack 5088) (heap 0) (steps 7973926666395))
+    (bounds (stack 5088) (heap 0) (steps 7940027252891))
 
     (let size (len vc.literals))
     (when (> size 1048576) (return false))
@@ -1228,7 +1518,7 @@
   (fn check-proof
     ((vc (ref ProofContext)) (words (slice u32)) (scratch (mut-slice u64))) bool
     (uses (read vc words) (write scratch))
-    (bounds (stack 5520) (heap 0) (steps 7974046663120))
+    (bounds (stack 5520) (heap 0) (steps 7940174184912))
     (spec
       (ensures
         (implies result (>= (len words) 16))

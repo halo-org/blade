@@ -189,8 +189,9 @@
       "(module T (export f) (import) (contract f (params (x u8)) (returns u8) (uses) (ensures (== result x))) (fn f (x) (/ x 0)))")
     (reject
       "(module T (export f) (import) (contract f (params (x u8)) (returns u8) (uses) (ensures (== result x))) (fn f (x) (% x 0)))")
-    (reject
-      "(module T (export f) (import) (contract f (params (x u8)) (returns u8) (uses) (ensures (== result x))) (fn f (x) (& x 5)))")
+    (check
+      "(module T (export f) (import) (contract f (params (x u8)) (returns u8) (uses) (ensures (== result x))) (fn f (x) (& x 5)))"
+      SsaCheck.Exit)
     (reject
       "(module T (export f) (import) (contract f (params (x u8)) (returns u8) (uses) (ensures (== result x))) (fn f (x) (>> x (i8 1))))")
     (reject
@@ -295,6 +296,67 @@
 
   (test "Ghost constructors are injective and have pairwise disjoint images"
     (constructors))
+
+  (fn probe-rule ((src (slice u8)) (rule u32)) unit
+    (uses (read src))
+    (bounds (stack 960000) (heap 0) (steps 114000000000000000))
+
+    (let (mut v) (type VcSet (ssa-empty)))
+    (let (mut map) (type LowerMap))
+    (let info (lower src (mut-ref v) (mut-ref map)))
+    (assert (and info.ok (> info.count 0)))
+    (let (mut query) (type SmtInput))
+    (let q (mut-ref query))
+    (let index (- info.count 1))
+    (assert (ssa-query (ref v) index q))
+    (let (mut fuel) (type SmtFuel (smt-fuel)))
+    (set! fuel.triggers 0)
+    (assert (not (smt-prepare q (ref fuel))))
+    (assert (not q.ready))
+    (set! fuel (smt-fuel))
+    (assert (ssa-query (ref v) index q))
+    (assert (smt-prepare q (ref fuel)))
+    (let (mut out) (type (array u32 16384)))
+    (let solved (smt-solve q (ref fuel) out))
+    (assert (== solved.status SmtStatus.Unsat))
+    (assert (replay q (window out 0 solved.words)))
+    (let steps (u64 (at out 4)))
+    (let records (+ 16 (* (u64 q.n) 6) q.nc))
+    (let lits (+ records (* steps 6)))
+    (let (mut seen) (type bool false))
+    (assert (<= steps 768))
+    (for i 0 steps
+      (let pos (+ records (* i 6)))
+      (let current (at out pos))
+      (when (== current rule) (set! seen true))
+      (when (>= current CertRule.MapReadSame)
+        (let start (+ lits (at out (+ pos 1))))
+        (let first (at out start))
+        (set! (at out start) (^ first 1))
+        (assert (not (replay q (window out 0 solved.words))))
+        (set! (at out start) first)))
+
+    (assert seen)
+    (when (== rule CertRule.MaskRemainder)
+      (let n (u64 q.n))
+      (assert (<= n 512))
+      (for i 0 n
+        (let symbol (+ (* i 6) 2))
+        (when (== (at q.terms symbol) ProofOp.Rem8)
+          (set! (at q.terms symbol) ProofOp.Rem64)
+          (set! (at out (+ 16 symbol)) ProofOp.Rem64)
+          (assert (not (replay q (window out 0 solved.words))))
+          (return unit)))
+
+      (assert false)))
+
+  (test "Replay each observation and reject polarity, width and fuel mutations"
+    (probe-rule
+      "(module M (export f) (import) (spec-fn view (params (x u64)) (returns (Map Int Int)) (map-empty)) (contract f (params (x u64)) (returns u64) (uses) (ensures (== (map-get (map-put (view x) 1 42) 1) 42) (== result x))) (fn f (x) x))"
+      CertRule.MapReadSame)
+    (probe-rule
+      "(module M (export f) (import) (contract f (params (x u8) (y u8) (m u8)) (returns u8) (uses) (requires (> m 0)) (ensures (== result (% x 8)) (>= (| x y) x) (< (% (+ x y) m) m))) (fn f (x y m) (& x 7)))"
+      CertRule.MaskRemainder))
 
   (fn main () u64
     (bounds (stack 621448) (heap 0) (steps 1491185716678381262))
