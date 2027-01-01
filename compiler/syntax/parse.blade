@@ -2,8 +2,10 @@
   (export Node OpenRecordName PatternBinder PatternUse PatternField PatternDiscard
     PatternOr ImmutableBinding MutableBinding Predictor make-predictor parse-with parse
     parse-diagnose is-statement SyntaxFeature syntax-features type-head label-set
-    label-bit baseline-syntax)
+    label-bit baseline-syntax ExtentState ExtentStatus extent-step SizeFormal)
   (import Lex)
+
+  (const SizeFormal u32 0x00300000)
 
   (const PatternBinder u32 0x05000000)
 
@@ -614,6 +616,121 @@
   (const StatementKinds
     (slice u8)
     ".................A....BC.......F.I....L........P..RS........V.WW.........C.M..........E..M.............D....................")
+
+  (struct ExtentState (open-record)
+    (site u32)
+    (depth u32)
+    (ready bool)
+    (value u64)
+    (tree (slice Node))
+    (src (slice u8))
+    (frames (mut-slice u64)))
+
+  (enum ExtentStatus u32
+    (More 0)
+    (Name 1)
+    (Done 2)
+    (Overflow 3)
+    (Underflow 4)
+    (Invalid 5)
+    (Depth 6))
+
+  (fn extent-literal ((s (ref ExtentState)) (node Node)) ExtentStatus
+    (uses (write s))
+    (bounds (stack 192) (steps 2048))
+
+    (let src s.src)
+    (set! s.ready true)
+    (set! s.value node.flat)
+    (when (== node.size 0) (return ExtentStatus.More))
+    (when (> node.size 20) (return ExtentStatus.Overflow))
+    (let n (u64 node.size))
+    (assert (<= n 20))
+    (let pos (u64 node.start))
+    (when (> (+ pos n) (len src)) (return ExtentStatus.Invalid))
+    (when (and (> n 2) (== (at src pos) 39))
+      (set! s.value (literal-byte (== n 4) (at src (- (+ pos n) 2))))
+      (return ExtentStatus.More))
+    (let (mut base) (type u64 10))
+    (let (mut first) (type u64))
+    (when (and (> n 2) (== (at src (+ pos 1)) 120))
+      (set! base 16)
+      (set! first 2))
+    (let (mut value) (type u64))
+    (for j first n
+      (let byte (u64 (at src (+ pos j))))
+      (let digit (+ (& byte 15) (* (>> byte 6) 9)))
+      (when (> value (/ (- 0xffffffffffffffff digit) base))
+        (return ExtentStatus.Overflow))
+      (set! value (+ (* value base) digit)))
+
+    (set! s.value value)
+    ExtentStatus.More)
+
+  (fn extent-combine ((s (ref ExtentState)) (k u32) (a u64)) ExtentStatus
+    (uses (write s))
+    (bounds (stack 64) (steps 256))
+
+    (let b s.value)
+    (cond
+      (on (== k Tok.Sub)
+        (body
+          (when (< a b) (return ExtentStatus.Underflow))
+          (set! s.value (- a b))))
+      (on (== k Tok.Add)
+        (body
+          (when (> a (- 0xffffffffffffffff b)) (return ExtentStatus.Overflow))
+          (set! s.value (+ a b))))
+      (body
+        (when (and (!= b 0) (> a (/ 0xffffffffffffffff b)))
+          (return ExtentStatus.Overflow))
+        (set! s.value (* a b))))
+    ExtentStatus.More)
+
+  (fn extent-step ((s (ref ExtentState))) ExtentStatus
+    (uses (write s))
+    (bounds (stack 432) (steps 3072))
+    (spec
+      (requires (<= (* 2 s.depth) (len s.frames)))
+      (ensures
+        (<= (* 2 s.depth) (len s.frames))
+        (implies (== result ExtentStatus.Done) (and (== s.depth 0) s.ready))))
+
+    (let tree s.tree)
+    (when s.ready
+      (when (== s.depth 0) (return ExtentStatus.Done))
+      (let frame (* (u64 2) (- s.depth 1)))
+      (let op (u32 (>> (at s.frames frame) 32)))
+      (let child (u32 (at s.frames frame)))
+      (let parent (at tree op))
+      (when (!= child (+ op 1))
+        (let first (at s.frames (+ frame 1)))
+        (let status (extent-combine s parent.kind first))
+        (when (!= status ExtentStatus.More) (return status)))
+      (let end (at tree child end))
+      (if (== end parent.end)
+        (body
+          (set! s.depth (- s.depth 1)))
+        (body
+          (set! (at s.frames (+ frame 1)) s.value)
+          (set! (at s.frames frame) (| (<< (u64 op) 32) end))
+          (set! s.site end)
+          (set! s.ready false)))
+      (return ExtentStatus.More))
+    (let i s.site)
+    (when (>= i (len tree)) (return ExtentStatus.Invalid))
+    (let node (at tree i))
+    (let k node.kind)
+    (when (== k Tok.Integer) (return (extent-literal s node)))
+    (when (== k Tok.Name) (return ExtentStatus.Name))
+    (when (!= k Tok.Comptime)
+      (when (not (or (== k Tok.Add) (== k Tok.Sub) (== k Tok.Mul)))
+        (return ExtentStatus.Invalid))
+      (when (>= (* 2 s.depth) (len s.frames)) (return ExtentStatus.Depth))
+      (set! (at s.frames (* 2 s.depth)) (| (<< (u64 i) 32) (+ i 1)))
+      (set! s.depth (+ s.depth 1)))
+    (set! s.site (+ i 1))
+    ExtentStatus.More)
 
   (fn is-statement ((kind u32)) bool
     (bounds (stack 16) (steps 11))

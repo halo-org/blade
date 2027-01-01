@@ -1,7 +1,7 @@
 (module DirectGenerics
   (export record-align pending-layout formal infer-layout instantiate
     validate-needed-rows)
-  (import DirectContext DirectStatic Check Diag Lex Parse X64)
+  (import DirectContext DirectStatic Check Diag Lex Normalize Parse X64)
 
   (fn following ((id u64)) u64
     (bounds (stack 16) (steps 6))
@@ -226,7 +226,7 @@
 
   (fn template-header ((c (ref Driver)) (t u64)) unit
     (uses linux (read c))
-    (bounds (stack 1384) (steps 4503599627370496))
+    (bounds (stack 1400) (steps 4503599627370496))
 
     (let params-id (u64 (after-second c t)))
     (when (nonzero-word (primitive (word c (following t))))
@@ -264,15 +264,21 @@
       (set! f (next c (next c params-id))))
     (let stop (u64 f))
     (assert (<= stop 1048576))
+    (let (mut from) (type u64))
+    (let (mut until) (type u64))
     (for i start stop
       (invariant (>= i start))
-      (when (node-tag c i Tok.Name)
+      (when (node-tag c i Tok.Array)
+        (set! from (next c (+ i 1)))
+        (set! until (next c i)))
+      (when (and (node-tag c i Tok.Name) (or (< i from) (>= i until)))
         (set! f (formal c t i))
         (if (zero-word f)
           (body
             (let _ (resolve-type c i)))
           (body
-            (when (node-tag c f Tok.Needs) (generic-error c i))))))
+            (when (or (size-formal c f) (node-tag c f Tok.Needs))
+              (generic-error c i))))))
 
     (when (== (at c.nodes t flat) Tok.Fn)
       (let body-id (u64 (last-child c t)))
@@ -785,6 +791,139 @@
 
     (return (and record (== field-kind Tok.Head))))
 
+  (fn invalid-extent ((c (ref Driver)) (id u64) (why (slice u8))) unit
+    (uses linux (read c why))
+    (bounds (stack 736) (steps 268435456))
+
+    (die-msg c id 4 "invalid array extent" why
+      "use const u64 values or size parameters and checked +, - or *; lengths must be 1..65536"))
+
+  (fn extent-const ((c (ref Driver)) (id u64)) u64
+    (uses linux (read c))
+    (bounds (stack 936) (steps 274877906944))
+
+    (let d (find-decl c id))
+    (when
+      (or
+        (zero-word d)
+        (!= (kind c d) Tok.Const)
+        (!= (kind c (second-index d)) Tok.Name)
+        (not (equal (word c (second-index d)) "u64")))
+      (invalid-extent c id "expected a visible const u64, not a value or a type"))
+    (third-index d))
+
+  (fn extent-value ((c (ref Driver)) (site u64)) u64
+    (uses linux (write c))
+    (bounds (stack 1096) (steps 1125899906842624))
+    (spec
+      (ensures (and (> result 0) (<= result 65536))))
+
+    (let (mut state) (type ExtentState))
+    (set! state.site site)
+    (set! state.tree c.nodes)
+    (set! state.src c.source)
+    (set! state.frames (window c.scratch 0 512))
+    (for step 0 1048576
+      (invariant (<= step 1048576) (<= state.depth 256))
+      (let result-code (extent-step (ref state)))
+      (when (== result-code ExtentStatus.Done)
+        (when (or (== state.value 0) (> state.value 65536))
+          (invalid-extent c site "length outside 1..65536"))
+        (return state.value))
+      (when (== result-code ExtentStatus.Name)
+        (set! state.site (extent-const c state.site)))
+      (when (== result-code ExtentStatus.Overflow)
+        (invalid-extent c site "size overflows u64"))
+      (when (== result-code ExtentStatus.Underflow)
+        (invalid-extent c site "size underflows u64"))
+      (when
+        (or (== result-code ExtentStatus.Invalid) (== result-code ExtentStatus.Depth))
+        (invalid-extent c site "expected a noncyclic size expression")))
+
+    (invalid-extent c site "cyclic or oversized extent")
+    1)
+
+  (fn bind-sizes ((c (ref Driver)) (r u64)) unit
+    (uses linux (write c))
+    (bounds (stack 1216) (steps 2251799813685248))
+
+    (let t (resolve c (second-index r)))
+    (when (!= (kind c t) Tok.Generic) (return unit))
+    (let params (after-second c t))
+    (let (mut f) (third-index t))
+    (let (mut a) (third-index r))
+    (let (mut out) a)
+    (let end (u64 (next c r)))
+    (assert (<= end 1048576))
+    (for i a end
+      (when (== i a)
+        (let follow (next c i))
+        (when (>= f params)
+          (when (== out i) (return unit))
+          (generic-error c i))
+        (if (size-formal c f)
+          (body
+            (write-extent c i (extent-value c i)))
+          (body
+            (when (!= (kind c i) Tok.Name)
+              (invalid-extent c i "only size parameters accept integer expressions"))))
+        (copy-token c out i i (+ out 1))
+        (set! out (+ out 1))
+        (set! a follow)
+        (set! f (next c f))))
+
+    (set! (at c.nodes r end) out))
+
+  (fn deferred-size ((c (ref Driver)) (t u64) (extent u64)) bool
+    (uses linux (read c))
+    (bounds (stack 1008) (steps 35184372088832))
+
+    (let (mut defer) false)
+    (let end (u64 (next c extent)))
+    (assert (<= end 1048576))
+    (for j extent end
+      (invariant (>= j extent))
+      (when (node-tag c j Tok.Name)
+        (let f (formal c t j))
+        (if (zero-word f)
+          (body
+            (let _ (extent-const c j)))
+          (body
+            (when (not (size-formal c f))
+              (invalid-extent c j "a type or operation parameter is not a size"))
+            (set! defer true)))))
+
+    defer)
+
+  (fn resolve-arrays ((c (ref Driver)) (d u64)) unit
+    (uses linux (write c))
+    (bounds (stack 1184) (steps 2251799813685248))
+
+    (let stop (u64 (next c d)))
+    (assert (<= stop 1048576))
+    (for i d stop
+      (invariant (>= i d))
+      (when (== (kind c i) Tok.Array)
+        (let extent (next c (+ i 1)))
+        (when (and (== (kind c extent) Tok.Integer) (node-tag c d Tok.Generic))
+          (let n (number c extent))
+          (when (or (zero-word n) (> n 65536)) (die c i 17)))
+        (when (!= (kind c extent) Tok.Integer)
+          (when (or (not (node-tag c d Tok.Generic)) (not (deferred-size c d extent)))
+            (write-extent c extent (extent-value c extent)))))))
+
+  (fn bind-extents ((c (ref Driver))) unit
+    (uses linux (write c))
+    (bounds (stack 1280) (steps 4503599627370496))
+
+    (let declarations (u64 c.globals))
+    (assert (<= declarations 4096))
+    (for j 0 declarations
+      (invariant (<= j declarations))
+      (let d (global-at c j))
+      (when (node-tag c d Tok.Instance) (bind-sizes c d))
+      (resolve-arrays c d)))
+
   (fn clone-data ((c (ref Driver)) (r u64) (t u64) (k u32)) u64
     (uses linux (write c))
     (bounds (stack 1464) (steps 4503599627370496))
@@ -831,7 +970,9 @@
           (when (substitution-candidate field-kind (kind c i))
             (let key (formal c t i))
             (when (nonzero-word key) (set! id (+ r (- key t)))))
-          (copy-token c (+ i offset) i id (+ offset (next c i))))
+          (copy-token c (+ i offset) i id (+ offset (next c i)))
+          (when (and (!= i id) (node-tag c id Tok.Integer))
+            (set! (at c.nodes (+ i offset) kind) Tok.Integer)))
 
         (when (== field-kind Tok.Head)
           (if record
@@ -846,6 +987,7 @@
 
     (set! c.count j)
     (finish-form c d)
+    (resolve-arrays c d)
     (when (and (not record) (not (has-payload c d))) (generic-error c (following r)))
     (instance-size c r (- j d))
     (return d))
@@ -944,12 +1086,13 @@
           (assert (<= stop 1048576))
           (for i 3 stop
             (invariant (>= i 3) (< check declarations))
-            (let ty (resolve-type c (+ r i)))
-            (when
-              (or
-                (and (not (nominal-code ty)) (zero-word (payload-align c ty)))
-                (and (nominal-code ty) (not (node-tag c (- ty 256) Tok.Struct))))
-              (generic-error c (+ r i))))))))
+            (when (!= (kind c (+ r i)) Tok.Integer)
+              (let ty (resolve-type c (+ r i)))
+              (when
+                (or
+                  (and (not (nominal-code ty)) (zero-word (payload-align c ty)))
+                  (and (nominal-code ty) (not (node-tag c (- ty 256) Tok.Struct))))
+                (generic-error c (+ r i)))))))))
 
   (fn helper-arguments
     ((c (ref Driver)) (t u64) (r u64) (helper u64) (q u64) (emit bool)) u64
@@ -963,14 +1106,16 @@
     (for node f stop
       (when (== node f)
         (let (mut key) (formal c t (formal-name c f)))
-        (when (!= (kind c key) (kind c f)) (generic-error c f))
+        (when
+          (or (!= (kind c key) (kind c f)) (!= (size-formal c key) (size-formal c f)))
+          (generic-error c f))
         (set! key (argument-for c t r key))
         (if emit
           (body
             (when (>= a (len c.nodes)) (generic-error c f))
             (copy-token c a key key (following a)))
           (body
-            (when (not (same c a key)) (return 0))))
+            (when (not (same-actual c a key)) (return 0))))
         (set! f (next c f))
         (set! a (following a))))
 
@@ -1086,6 +1231,9 @@
       (set! type-pos true))
     (let (mut target) (formal c t id))
     (when (nonzero-word target)
+      (when (size-formal c target)
+        (when (!= k Tok.Name) (generic-error c id))
+        (return (argument-for c t r target)))
       (when (and (node-tag c target Tok.Needs) (or type-pos (operation-value k code)))
         (generic-error c id))
       (when (and (node-tag c target Tok.Name) code (not (or type-pos (== k Tok.Head))))
@@ -1134,7 +1282,7 @@
 
   (fn specialize ((c (ref Driver)) (r u64) (first u64)) u64
     (uses linux (write c))
-    (bounds (stack 1792) (steps 72057594037927936))
+    (bounds (stack 1800) (steps 72057594037927936))
 
     (let t (resolve c (second-index r)))
     (when (nonzero-word (primitive (word c (following r))))
@@ -1155,7 +1303,7 @@
           (following r)
           (following t) "too many type or operation arguments in '(instance ...)'"
           "supply one argument for every parameter in '(generic ...)'"))
-      (when (node-tag c f Tok.Name)
+      (when (and (node-tag c f Tok.Name) (not (size-formal c f)))
         (let _ (generic-type c (+ r a) false)))
       (set! f (next c f)))
 
@@ -1183,11 +1331,15 @@
       (when (== i ghost-end) (set! ghost-end 0))
       (let code (zero-word ghost-end))
       (when (and code (node-tag c (- i 2) Tok.Var)) (set! type-end (next c i)))
-      (copy-token c
-        (+ delta i) i
-        (specialized-name c t r i first (< i type-end) code)
-        (+ delta (next c i))))
+      (let value (specialized-name c t r i first (< i type-end) code))
+      (copy-token c (+ delta i) i value (+ delta (next c i)))
+      (when (and (!= value i) (node-tag c value Tok.Integer))
+        (set! (at c.nodes (+ delta i) kind) Tok.Integer)
+        (when (== (& (at c.nodes i flat) 0xff000000) StepsLiteral)
+          (generated c (+ delta i) true (number c value))
+          (set! (at c.nodes (+ delta i) flat) (at c.nodes i flat)))))
 
+    (resolve-arrays c d)
     (when (== c.entry r) (set! c.entry d))
     (instance-size c r (- (+ delta template-end) d))
     (let concrete (inline-operations c d r))
@@ -1347,7 +1499,7 @@
 
   (fn instantiate ((c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 2896) (steps 1152921504606846976))
+    (bounds (stack 2920) (steps 1152921504606846976))
     (spec
       (ensures
         (and
@@ -1357,6 +1509,7 @@
     (bind-globals c)
     (let first (u64 c.globals))
     (assert (<= first 4096))
+    (bind-extents c)
     (data-instances c)
     (let requests (view-as u64 c.values))
     (for j 0 first
