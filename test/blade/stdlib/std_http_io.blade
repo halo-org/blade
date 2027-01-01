@@ -2,22 +2,25 @@
   (export main)
   (import HttpIo HttpExchange Net LinuxNet)
 
-  (fn wire ((out (mut-slice u8)) (text (slice u8))) u64
-    (uses (write out) (read text))
+  (contract wire (params (out (mut-slice u8)) (text (slice u8))) (returns u64)
+    (uses (write out) (read text)))
 
+  (fn wire (out text)
+    (let cr (u8 13))
     (let n (len text))
     (assert (<= n 512))
     (assert (<= n (len out)))
     (for i 0 n
       (invariant (<= i n))
       (let c (at text i))
-      (set! (at out i) (select (== c 94) (u8 13) c)))
+      (set! (at out i) (select (== c 94) cr c)))
 
     (return n))
 
-  (fn same ((data (slice u8)) (text (slice u8))) unit
-    (uses (read data text))
+  (contract same (params (data (slice u8)) (text (slice u8))) (returns unit)
+    (uses (read data text)))
 
+  (fn same (data text)
     (let n (len data))
     (assert (== n (len text)))
     (assert (<= n 512))
@@ -27,44 +30,47 @@
 
     (return unit))
 
-  (fn check-request ((m (ref HttpMessage))) unit
-    (uses (read m))
+  (contract check-request (params (m (ref HttpMessage)) (buf (slice u8))) (returns unit)
+    (uses (read m buf)))
 
+  (fn check-request (m buf)
     (assert (== m.status HttpStatus.Complete))
     (assert (== m.length 13))
-    (same m.method "POST")
-    (same m.path "/items?q=abc")
-    (same m.payload "Hello, Blade!")
-    (same (http-header m.headers "host") "localhost")
-    (same (http-header m.headers "X-Signature") "42a9")
-    (same (http-header m.headers "authorization") "Example token")
-    (same (http-header m.headers "content-length") "13")
+    (same (http-part buf m.method) "POST")
+    (same (http-part buf m.path) "/items?q=abc")
+    (same (http-part buf m.payload) "Hello, Blade!")
+    (same (http-header (http-part buf m.headers) "host") "localhost")
+    (same (http-header (http-part buf m.headers) "X-Signature") "42a9")
+    (same (http-header (http-part buf m.headers) "authorization") "Example token")
+    (same (http-header (http-part buf m.headers) "content-length") "13")
     (return unit))
 
-  (fn check-response ((m (ref HttpMessage))) unit
-    (uses (read m))
+  (contract check-response (params (m (ref HttpMessage)) (buf (slice u8)))
+    (returns unit)
+    (uses (read m buf)))
 
+  (fn check-response (m buf)
     (assert (== m.status HttpStatus.Complete))
     (assert (== m.code 201))
     (assert (== m.length 11))
-    (same m.payload "hello world")
-    (same (http-header m.headers "CONTENT-type") "text/plain")
-    (same (http-header m.headers "retry-after") "19")
+    (same (http-part buf m.payload) "hello world")
+    (same (http-header (http-part buf m.headers) "CONTENT-type") "text/plain")
+    (same (http-header (http-part buf m.headers) "retry-after") "19")
     (return unit))
 
-  (fn round-trip ((listener u64) (port u16)) u64
-    (uses Network)
+  (contract round-trip (params (listener u64) (port u16)) (returns u64) (uses Network))
 
+  (fn round-trip (listener port)
     (let client (Network.net-connect Loopback port))
     (assert (>= client 0))
-    (let (mut req-headers) (type (array u8 128)))
+    (let (mut req-headers) (type (array u8 64)))
     (let req-size
       (wire req-headers "Authorization: Example token^\nx-signature: 42a9^\n"))
     (let (mut request)
       (type HttpRequest
         (HttpRequest "POST" "/items?q=abc" "localhost"
           (window req-headers 0 req-size) "Hello, Blade!")))
-    (let (mut res-headers) (type (array u8 128)))
+    (let (mut res-headers) (type (array u8 64)))
     (let res-size (wire res-headers "Content-Type: text/plain^\nRetry-After: 19"))
     (let (mut response)
       (type HttpResponse
@@ -72,25 +78,24 @@
     (let (mut client-buf) (type (array u8 512)))
     (let (mut server-buf) (type (array u8 512)))
     (let (mut result) (type HttpMessage))
-    (let (mut incoming) (type HttpMessage))
     (let sent (send-http-request client (ref request) client-buf))
     (assert (> sent 13))
     (let server (Network.net-accept listener))
     (assert (>= server 0))
-    (assert (== (recv-http-request server server-buf (ref incoming)) sent))
-    (check-request (ref incoming))
+    (assert (== (recv-http-request server server-buf (mut-ref result)) sent))
+    (check-request (ref result) server-buf)
     (let reply (send-http-response server (ref response) server-buf))
     (assert (> reply 11))
-    (assert (== (recv-http-response client client-buf false (ref result)) reply))
-    (check-response (ref result))
+    (assert (== (recv-http-response client client-buf false (mut-ref result)) reply))
+    (check-response (ref result) client-buf)
     (assert (== (send-http-response server (ref response) server-buf) reply))
-    (assert (== (http-exchange client (ref request) client-buf (ref result)) reply))
-    (check-response (ref result))
+    (assert (== (http-exchange client (ref request) client-buf (mut-ref result)) reply))
+    (check-response (ref result) client-buf)
     (assert (== (send-http-request client (ref request) client-buf) sent))
     (for i 0 2
       (invariant (<= i 2))
-      (assert (== (recv-http-request server server-buf (ref incoming)) sent))
-      (check-request (ref incoming)))
+      (assert (== (recv-http-request server server-buf (mut-ref result)) sent))
+      (check-request (ref result) server-buf))
 
     (let size
       (wire server-buf
@@ -100,16 +105,17 @@
     (set! (at client-buf size) 165)
     (assert
       (==
-        (recv-http-response client (window client-buf 0 size) false (ref result)) size))
+        (recv-http-response client (window client-buf 0 size) false (mut-ref result))
+        size))
     (assert (== (at client-buf size) 165))
     (assert (and result.drain (== result.code 200) (== result.length 10)))
-    (same result.payload "to the end")
+    (same (http-part client-buf result.payload) "to the end")
     (assert (== (Network.net-close client) 0))
     (return 0))
 
-  (fn events ((listener u64) (port u16)) u64
-    (uses Network)
+  (contract events (params (listener u64) (port u16)) (returns u64) (uses Network))
 
+  (fn events (listener port)
     (let source (Network.net-connect Loopback port))
     (assert (>= source 0))
     (let upstream (Network.net-accept listener))
@@ -126,12 +132,12 @@
     (let (mut chunk) (type (array u8 11)))
     (let (mut stream) (type RelayStream))
     (set! stream.cancelled true)
-    (assert (== (relay-stream-step upstream downstream chunk (ref stream)) 0))
+    (assert (== (relay-stream-step upstream downstream chunk (mut-ref stream)) 0))
     (assert (== stream.status HttpStatus.Cancelled))
     (set! stream.cancelled false)
-    (let first (relay-stream-step upstream downstream chunk (ref stream)))
+    (let first (relay-stream-step upstream downstream chunk (mut-ref stream)))
     (assert (and (> first 0) (<= first 11)))
-    (assert (== (relay-to-eof upstream downstream chunk (ref stream)) (- n first)))
+    (assert (== (relay-to-eof upstream downstream chunk (mut-ref stream)) (- n first)))
     (assert (== stream.status HttpStatus.Complete))
     (assert (== stream.remaining 0))
     (assert (== (Network.net-close upstream) 0))
@@ -151,9 +157,11 @@
     (assert (== (Network.net-close sink) 0))
     (return 0))
 
-  (fn bad-message ((listener u64) (port u16) (text (slice u8)) (want HttpStatus)) u64
-    (uses Network (read text))
+  (contract bad-message
+    (params (listener u64) (port u16) (text (slice u8)) (want HttpStatus)) (returns u64)
+    (uses Network (read text)))
 
+  (fn bad-message (listener port text want)
     (let client (Network.net-connect Loopback port))
     (assert (>= client 0))
     (let (mut src) (type (array u8 128)))
@@ -164,15 +172,15 @@
     (assert (>= server 0))
     (let (mut buf) (type (array u8 128)))
     (let (mut out) (type HttpMessage))
-    (assert (== (recv-http-request server buf (ref out)) 0))
+    (assert (== (recv-http-request server buf (mut-ref out)) 0))
     (assert (== out.status want))
-    (assert (== (len out.payload) 0))
+    (assert (== (len (http-part buf out.payload)) 0))
     (assert (== (Network.net-close server) 0))
     (return 0))
 
-  (fn exercise ((listener u64) (port u16)) u64
-    (uses Network)
+  (contract exercise (params (listener u64) (port u16)) (returns u64) (uses Network))
 
+  (fn exercise (listener port)
     (assert (== (round-trip listener port) 0))
     (assert (== (events listener port) 0))
     (assert
@@ -192,9 +200,11 @@
     (assert (== (Network.net-close listener) 0))
     (return 0))
 
-  (fn memory ((net (mut-ref MemNet)) (listener u64) (port u16)) u64
-    (uses (write net))
+  (contract memory (params (net (mut-ref MemNet)) (listener u64) (port u16))
+    (returns u64)
+    (uses (write net)))
 
+  (fn memory (net listener port)
     (return
       (handle (exercise listener port)
         (with Network (state net)
@@ -211,9 +221,11 @@
           (op net-close ((handle u64)) i64
             (return (mem-net-close net handle)))))))
 
-  (fn live ((net (mut-ref LinuxNet)) (listener u64) (port u16)) u64
-    (uses linux (write net))
+  (contract live (params (net (mut-ref LinuxNet)) (listener u64) (port u16))
+    (returns u64)
+    (uses linux (write net)))
 
+  (fn live (net listener port)
     (return
       (handle (exercise listener port)
         (with Network (state net)
@@ -230,7 +242,9 @@
           (op net-close ((handle u64)) i64
             (return (linux-net-close handle)))))))
 
-  (fn schedule ((chunk u64)) unit
+  (contract schedule (params (chunk u64)) (returns unit))
+
+  (fn schedule (chunk)
     (let (mut listeners) (type (array MemListener 1)))
     (let (mut pipes) (type (array MemPipe 2)))
     (let (mut storage) (type (array u8 2048)))
@@ -244,9 +258,9 @@
     (assert (== (mem-net-connections (ref net)) 0))
     (return unit))
 
-  (fn loopback () unit
-    (uses linux)
+  (contract loopback (params) (returns unit) (uses linux))
 
+  (fn loopback ()
     (let (mut net) (type LinuxNet))
     (let listener (linux-net-listen (mut-ref net) 0 2))
     (assert (>= (i64 listener) 0))
@@ -255,9 +269,12 @@
     (assert (== (live (mut-ref net) listener port) 0))
     (return unit))
 
-  (fn reject ((text (slice u8)) (response bool) (capacity u64) (want HttpStatus)) unit
-    (uses (read text))
+  (contract reject
+    (params (text (slice u8)) (response bool) (capacity u64) (want HttpStatus))
+    (returns unit)
+    (uses (read text)))
 
+  (fn reject (text response capacity want)
     (let (mut listeners) (type (array MemListener 1)))
     (let (mut pipes) (type (array MemPipe 1)))
     (let (mut storage) (type (array u8 1024)))
@@ -281,14 +298,16 @@
     (assert (== (mem-http-run (mut-ref net) (mut-ref job) (window buf 1 capacity)) 0))
     (let message job.message)
     (assert (== message.status want))
-    (assert (== (len message.payload) 0))
+    (assert (== (len (http-part (window buf 1 capacity) message.payload)) 0))
     (assert (== (at buf 0) 73))
     (assert (== (at buf (+ capacity 1)) 89))
     (assert (== (mem-net-close (mut-ref net) reader) 0))
     (assert (== (mem-net-close (mut-ref net) listener) 0))
     (return unit))
 
-  (fn invalid-frames () unit
+  (contract invalid-frames (params) (returns unit))
+
+  (fn invalid-frames ()
     (reject "GET / HTTP/1.1^\nHost: a^\n^\n" false 8 HttpStatus.TooLarge)
     (reject "GET / HTTP/1.1^\nHost: a^\n" false 64 HttpStatus.PrematureEof)
     (reject "GET / HTTP/1.1\nHost: a\n\n" false 64 HttpStatus.Invalid)
@@ -304,7 +323,9 @@
       HttpStatus.TooLarge)
     (return unit))
 
-  (fn pressure () unit
+  (contract pressure (params) (returns unit))
+
+  (fn pressure ()
     (let (mut listeners) (type (array MemListener 1)))
     (let (mut pipes) (type (array MemPipe 2)))
     (let (mut storage) (type (array u8 32)))
@@ -361,12 +382,12 @@
     (assert (== (mem-net-connections (ref net)) 0))
     (return unit))
 
-  (fn main () u64
+  (contract main (params) (returns u64)
     (uses linux)
     (bounds (stack 5264) (heap 0) (steps 103033564445036))
-    (spec
-      (ensures (== result 0)))
+    (ensures (== result 0)))
 
+  (fn main ()
     (invalid-frames)
     (pressure)
     (schedule 1)
