@@ -1,7 +1,7 @@
 """Replay the Ct projection and the tagged block proof core after bootstrap.
 
 Ct's legacy signature is still needed by callers with unconverted loans.
-Check that its canonical projection is exactly a header migration, not a
+Check that its canonical projection is a header migration and symbol rename, not a
 second implementation. CompressProof verifies the tag-length theorem and
 pointwise byte operations, not the native hash table or packet parser.
 """
@@ -40,7 +40,8 @@ def executable(blade, tier, tmp, source, driver):
 
 def exercise(blade, tmp):
     canonical = tmp / 'projection.blade'
-    canonical.write_text(migrate(CT.read_text()).replace('(module Ct', '(module CtProof', 1))
+    projected = migrate(CT.read_text()).replace('(module Ct', '(module CtProof', 1)
+    canonical.write_text(projected.replace('ct_', 'proof_ct_'))
     assert checked(blade, 'fmt', canonical).stdout == PROJECTION.read_bytes()
     mutations(blade, tmp, PROJECTION, 15, [
         ('(sub64 0 bit)', '(sub64 0 0)'),
@@ -78,7 +79,8 @@ def exercise(blade, tmp):
     ])
     probe = TESTS / 'std_ct_proof.blade'
     original = tmp / 'client.blade'
-    original.write_text(probe.read_text().replace('(import CtProof)', '(import Ct)'))
+    client = probe.read_text().replace('(import CtProof)', '(import Ct)')
+    original.write_text(client.replace('proof_ct_', 'ct_'))
     erased = tmp / 'erased.blade'
     erased.write_text(MODEL.read_text().split('  (spec-fn literal-tag')[0] + ')')
     runs = TESTS / 'std_compress_proof.blade'
