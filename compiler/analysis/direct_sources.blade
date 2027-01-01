@@ -469,6 +469,7 @@
     (let node (at s.tree (+ i 1)))
     (let pos (u64 node.start))
     (let size (u64 node.size))
+    (when (== size 0) (return node.flat))
     (when (> size 20)
       (reject s (+ i 1) 0 "resource bound exceeds u64")
       (return 0))
@@ -644,6 +645,8 @@
     (when (== k Tok.MutSlice) (return 2))
     (when (== k Tok.Slice) (return 1))
     (when (or (== k Tok.Array) (== k Tok.Vec))
+      (when (and (== k Tok.Array) (!= (source-kind s (+ name 1)) Tok.Integer))
+        (return 3))
       (let size (quantity s name))
       (when
         (or
@@ -1394,7 +1397,7 @@
         (body
           (emit-need s f))
         (body
-          (put-node s f Tok.Name (at s.tree f size))))
+          (put-node s f Tok.Name (at s.tree f flat))))
       (when (failed s) (return unit))
       (set! f (stop s f)))
 
@@ -2115,6 +2118,40 @@
           (or (== row.kind Tok.Struct) (== row.kind Tok.Enum)))
         (add-labels c (+ start i) (u16 bits)))))
 
+  (fn compact-sizes ((tree (mut-slice Node)) (slots (mut-slice u32))) unit
+    (uses (write tree slots))
+    (bounds (stack 152) (steps 1073741824))
+
+    (let n (u64 (at tree 0 end)))
+    (assert (<= n 1048576))
+    (let (mut used) (type u64))
+    (let (mut formal) (type u64))
+    (let (mut stop-id) (type u64))
+    (let (mut skip) (type u64))
+    (for i 0 n
+      (invariant (<= i n))
+      (let node (ref (at tree i)))
+      (set! (at slots i) used)
+      (when (== node.kind Tok.Generic)
+        (set! formal (+ i 1))
+        (set! stop-id node.end))
+      (when (and (== i formal) (< i stop-id))
+        (set! formal node.end)
+        (when (and (== node.kind Tok.Head) (== (at tree (+ i 1) kind) Tok.Name))
+          (set! node.kind Tok.Name)
+          (set! node.flat SizeFormal)
+          (set! skip (+ i 1))))
+      (when (or (== i 0) (!= i skip)) (set! used (+ used 1))))
+
+    (set! (at slots n) used)
+    (for i 0 n
+      (invariant (<= i n))
+      (let out (at slots i))
+      (when (!= out (at slots (+ i 1)))
+        (let node (at tree i))
+        (set! (at tree out) node)
+        (set! (at tree out end) (at slots node.end)))))
+
   (fn supported-syntax
     ((c (ref Driver))
       (path (slice u8))
@@ -2122,7 +2159,7 @@
       (tree (mut-slice Node))
       (count u64)) bool
     (uses linux (read path src) (write c tree))
-    (bounds (stack 1992) (steps 1688849860263936))
+    (bounds (stack 2016) (steps 1688849860263936))
 
     (let (mut sites) (type (array u32 5)))
     (let issue (syntax-features src (window tree 0 count) sites))
@@ -2139,6 +2176,8 @@
         (!= (at sites SyntaxFeature.Invariant) 0)))
     (set! (at sites SyntaxFeature.Quality) 0)
     (set! (at sites SyntaxFeature.Cost) 0)
+    (let sizes (!= (at sites SyntaxFeature.Extent) 0))
+    (set! (at sites SyntaxFeature.Extent) 0)
     (for kind 0 5
       (let site (at sites kind))
       (when (!= site 0)
@@ -2154,6 +2193,9 @@
       (set!
         (at c.pc c.count)
         (| (<< (u64 secret) 32) (+ 1 (extract-markers c path src tree)))))
+    (when sizes
+      (set! c.templates true)
+      (compact-sizes tree (view-as u32 c.values)))
     true)
 
   (fn ingest
@@ -2231,6 +2273,7 @@
     (when (!= n 0) (adjust-locations tree base false))
     (when (and (< start (len c.pc)) (!= (at c.pc start) 0))
       (set! (at tree 0 flat) (| (at tree 0 flat) QualityRoot)))
+    (when c.templates (set! (at tree 0 flat) (| (at tree 0 flat) 0x04000000)))
     (set! c.count (+ start (at tree 0 end)))
     (when (> lowered count) (return lowered))
     count)

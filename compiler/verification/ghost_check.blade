@@ -72,7 +72,8 @@
     (Machine 12)
     (Pattern 13)
     (Member 14)
-    (StrictModule 15))
+    (StrictModule 15)
+    (Extent 16))
 
   (struct Env
     (src (slice u8))
@@ -582,7 +583,7 @@
 
   (fn node-role ((s (ref Env)) (i u32) (p u32)) u32
     (uses (read s))
-    (bounds (stack 192) (heap 0) (steps 1037))
+    (bounds (stack 192) (heap 0) (steps 1057))
 
     (let k (node-kind s i))
     (let pk (node-kind s p))
@@ -623,7 +624,10 @@
         (return Role.Signature))
       (when (clause k) (return Role.Clause))
       (return Role.Runtime))
-    (when (or (== role Role.Type) (== role Role.Machine)) (return role))
+    (when (or (== role Role.Type) (== role Role.Machine))
+      (when (and (== pk Tok.Array) (> i (+ p 1))) (return Role.Extent))
+      (return role))
+    (when (== role Role.Extent) (return role))
     (when (== role Role.Formal)
       (when (== (node-kind s (parent s p)) Tok.Group) (return Role.Type))
       (when (ghost-kind (node-kind s s.root)) (return Role.Type))
@@ -689,7 +693,7 @@
 
   (fn roles ((s (ref Env))) bool
     (uses (write s))
-    (bounds (stack 336) (heap 0) (steps 13037980944))
+    (bounds (stack 336) (heap 0) (steps 13058952444))
 
     (let (mut module-id) (type u32 0))
     (let (mut record-domain) (type bool false))
@@ -819,7 +823,7 @@
 
   (fn compatible ((s (ref Env)) (a u32) (b u32)) bool
     (uses (read s))
-    (bounds (stack 160) (heap 0) (steps 17322))
+    (bounds (stack 168) (heap 0) (steps 17043))
 
     (when (or (== a 0) (== b 0)) (return false))
     (when (== a b) (return true))
@@ -828,6 +832,15 @@
     (when (or (< a GhostSort.Node) (< b GhostSort.Node)) (return false))
     (let x (- a GhostSort.Node))
     (let y (- b GhostSort.Node))
+    (when (and (== (node-kind s x) Tok.Array) (== (node-kind s y) Tok.Array))
+      (when
+        (and
+          (!= (sort-of s (+ x 1)) 0)
+          (!= (& (sort-of s (after s (+ x 1))) 0x80000000) 0))
+        (return
+          (and
+            (== (sort-of s (+ x 1)) (sort-of s (+ y 1)))
+            (== (sort-of s (after s (+ x 1))) (sort-of s (after s (+ y 1))))))))
     (let n (u64 (- (after s x) x)))
     (when (or (> n 128) (!= n (- (after s y) y))) (return false))
     (assert (<= n 128))
@@ -842,41 +855,106 @@
           (!= (at s.info i symbol) (at s.info j symbol))
           (!= (- (after s i) i) (- (after s j) j)))
         (return false))
-      (when (and (== k Tok.Integer) (!= i j)) (return false)))
+      (when (== k Tok.Integer) (return false)))
 
     (return true))
 
   (fn type-parameter ((s (ref Env)) (i u32)) u32
     (uses (read s))
-    (bounds (stack 208) (heap 0) (steps 3407888))
+    (bounds (stack 208) (heap 0) (steps 26436))
 
     (let (mut d) (type u32 i))
+    (let (mut sig) (type u32))
     (for depth 0 256
       (invariant (<= depth 256))
-      (let enclosure (parent s d))
-      (when (== enclosure 0)
-        (let sig (signature-of s d))
-        (let group (+ sig 2))
-        (when (or (== sig 0) (!= (node-kind s group) Tok.Generic)) (return 0))
-        (let (mut param) (type u32 (+ group 1)))
-        (for j 0 64
-          (invariant (<= j 64))
-          (when (>= param (after s group)) (return 0))
-          (when
-            (and
-              (== (node-kind s param) Tok.Name)
-              (== (at s.info i symbol) (at s.info param symbol)))
-            (return param))
-          (set! param (after s param)))
+      (when (== sig 0)
+        (let enclosure (parent s d))
+        (if (== enclosure 0)
+          (body
+            (set! sig d))
+          (body
+            (set! d enclosure)))))
 
-        (return 0))
-      (set! d enclosure))
+    (set! sig (signature-of s sig))
+    (let group (+ sig 2 (u32 (== (node-kind s (+ sig 2)) Tok.OpenRecord))))
+    (when (or (== sig 0) (!= (node-kind s group) Tok.Generic)) (return 0))
+    (let (mut param) (type u32 (+ group 1)))
+    (for j 0 64
+      (invariant (<= j 64))
+      (when (>= param (after s group)) (return 0))
+      (when
+        (and
+          (or (== (node-kind s param) Tok.Name) (== (node-kind s param) Tok.Head))
+          (== (at s.info i symbol) (at s.info param symbol)))
+        (return param))
+      (set! param (after s param)))
 
-    (return 0))
+    0)
+
+  (fn size-parameter ((s (ref Env)) (d u32)) bool
+    (uses (read s))
+    (bounds (stack 112) (heap 0) (steps 667))
+
+    (when (== d 0) (return false))
+    (when (== (node-kind s d) Tok.Name) (return (== (at s.tree d flat) SizeFormal)))
+    (and
+      (== (node-kind s d) Tok.Head)
+      (== (node-kind s (+ d 1)) Tok.Name)
+      (word s (+ d 1) "u64")))
+
+  (fn size-name ((s (ref Env)) (i u32)) bool
+    (uses (write s))
+    (bounds (stack 280) (heap 0) (steps 27855))
+
+    (let param (type-parameter s i))
+    (when (!= param 0)
+      (when (not (size-parameter s param)) (return (reject s GhostError.Type i)))
+      (set! (at s.info i binding) param)
+      (return true))
+    (let d (global s i))
+    (when (or (== d 0) (!= (node-kind s d) Tok.Const))
+      (return (reject s GhostError.Unbound i)))
+    (when (not (word s (+ d 2) "u64")) (return (reject s GhostError.Type i)))
+    (set! (at s.info i binding) d)
+    true)
+
+  (fn checked-size ((s (ref Env)) (root u32) (frames (mut-slice u64))) bool
+    (uses (write s frames))
+    (bounds (stack 616) (heap 0) (steps 2338859))
+
+    (let (mut state) (type ExtentState))
+    (set! state.site root)
+    (set! state.tree s.tree)
+    (set! state.src s.src)
+    (set! state.frames frames)
+    (for step 0 512
+      (invariant (<= step 512))
+      (let status (extent-step (ref state)))
+      (when (== status ExtentStatus.Done)
+        (when (or (== state.value 0) (> state.value 65536))
+          (return (reject s GhostError.Type root)))
+        (set! (at s.info root sort) (| 0x80000000 (u32 state.value)))
+        (return true))
+      (when (== status ExtentStatus.Name)
+        (let site state.site)
+        (let d (global s site))
+        (when
+          (and
+            (>= site root)
+            (< site (after s root))
+            (size-parameter s (resolved s site)))
+          (return true))
+        (when (or (== d 0) (!= (node-kind s d) Tok.Const) (not (word s (+ d 2) "u64")))
+          (return (reject s GhostError.Type site)))
+        (set! state.site (+ d 3)))
+      (when (and (!= status ExtentStatus.More) (!= status ExtentStatus.Name))
+        (return (reject s GhostError.Type root))))
+
+    (reject s GhostError.Capacity root))
 
   (fn declare-type ((s (ref Env)) (i u32) (role u32)) bool
     (uses (write s))
-    (bounds (stack 304) (heap 0) (steps 3415227))
+    (bounds (stack 312) (heap 0) (steps 34465))
 
     (let k (node-kind s i))
     (let (mut ty) (type u32 (+ GhostSort.Node i)))
@@ -885,6 +963,7 @@
         (set! ty (primitive s i))
         (when (== ty 0)
           (let (mut d) (type u32 (type-parameter s i)))
+          (when (size-parameter s d) (return (reject s GhostError.Type i)))
           (when (== d 0) (set! d (global s i)))
           (let target (node-kind s d))
           (when
@@ -931,9 +1010,9 @@
 
     (return 0))
 
-  (fn types ((s (ref Env))) bool
-    (uses (write s))
-    (bounds (stack 512) (heap 0) (steps 3585206899754))
+  (fn types ((s (ref Env)) (graph (ref Graph))) bool
+    (uses (write s graph))
+    (bounds (stack 864) (heap 0) (steps 2521958150425))
 
     (let n (len s.tree))
     (assert (<= n 1048576))
@@ -942,7 +1021,12 @@
       (let i (u32 (- n rev)))
       (let role (at s.info i role))
       (let k (node-kind s i))
+      (when (and (== role Role.Extent) (== k Tok.Name) (not (size-name s i)))
+        (return false))
       (when (or (== role Role.Type) (== role Role.Machine))
+        (when (== k Tok.Array)
+          (let root (after s (+ i 1)))
+          (when (not (checked-size s root graph.edges)) (return false)))
         (when (not (declare-type s i role)) (return false)))
       (when
         (and (== role Role.Signature) (== k Tok.Returns) (!= (parent s (parent s i)) 0))
@@ -986,6 +1070,9 @@
           (== (node-kind s i) Tok.Ref)
           (!= (shape s (unalias s (sort-of s (+ (u32 i) 1)))) Tok.Struct))
         (return (reject s GhostError.Type (u32 i)))))
+
+    (for i 0 1024
+      (set! (at graph.edges i) 0))
 
     (return true))
 
@@ -1053,7 +1140,7 @@
 
   (fn accepts ((s (ref Env)) (ty u32) (i u32)) bool
     (uses (read s))
-    (bounds (stack 232) (heap 0) (steps 26238))
+    (bounds (stack 232) (heap 0) (steps 25959))
 
     (return (and (compatible s ty (sort-of s i)) (literal-fits s i ty))))
 
@@ -1237,7 +1324,7 @@
 
   (fn value-name ((s (ref Env)) (i u32)) u32
     (uses (write s))
-    (bounds (stack 504) (heap 0) (steps 1510882))
+    (bounds (stack 512) (heap 0) (steps 1538004))
 
     (let prefix (resolved s i))
     (set! (at s.info i binding) 0)
@@ -1252,6 +1339,10 @@
     (when (== b 0xffffffff) (return 0))
     (when (== b 0) (set! b (parameter s i)))
     (when (== b 0)
+      (let param (type-parameter s i))
+      (when (size-parameter s param)
+        (set! (at s.info i binding) param)
+        (return GhostSort.U64))
       (let d (global s i))
       (when (== (node-kind s d) Tok.Const) (set! b d))
       (when (and (!= d 0) (== (payload-start s d) (after s d)))
@@ -1290,7 +1381,7 @@
 
   (fn common ((s (ref Env)) (a u32) (b u32)) u32
     (uses (read s))
-    (bounds (stack 216) (heap 0) (steps 17795))
+    (bounds (stack 224) (heap 0) (steps 17516))
 
     (when (and (not s.strict) (machine-int a) (machine-int b))
       (let width-a (& (- a GhostSort.U8) 3))
@@ -1315,7 +1406,7 @@
 
   (fn operation ((s (ref Env)) (i u32) (k u32)) u32
     (uses (read s))
-    (bounds (stack 384) (heap 0) (steps 2347316))
+    (bounds (stack 384) (heap 0) (steps 2311046))
 
     (let first (+ i 1))
     (let end (after s i))
@@ -1450,7 +1541,7 @@
 
   (fn collection ((s (ref Env)) (i u32) (k u32)) u32
     (uses (read s))
-    (bounds (stack 408) (heap 0) (steps 155661))
+    (bounds (stack 408) (heap 0) (steps 154824))
 
     (let a (+ i 1))
     (let end (after s i))
@@ -1503,7 +1594,7 @@
 
   (fn arguments ((s (ref Env)) (args u32) (end u32) (decl u32)) GhostError
     (uses (read s))
-    (bounds (stack 408) (heap 0) (steps 3453964))
+    (bounds (stack 408) (heap 0) (steps 3418252))
 
     (let first (payload-start s decl))
     (let record (== (node-kind s decl) Tok.Struct))
@@ -1547,7 +1638,7 @@
 
   (fn apply-sort ((s (ref Env)) (i u32) (d u32) (strict bool)) u32
     (uses (write s))
-    (bounds (stack 512) (heap 0) (steps 3461541))
+    (bounds (stack 512) (heap 0) (steps 3425829))
 
     (let target (node-kind s d))
     (let owner (parent s d))
@@ -1673,7 +1764,7 @@
 
   (fn match-sort ((s (ref Env)) (i u32)) u32
     (uses (read s))
-    (bounds (stack 352) (heap 0) (steps 1382110))
+    (bounds (stack 352) (heap 0) (steps 1364254))
 
     (let owner (underlying s (sort-of s (+ i 1))))
     (let (mut tag) (type u32 (variant-start s owner)))
@@ -1706,7 +1797,7 @@
 
   (fn contract-primitive ((s (ref Env)) (i u32)) u32
     (uses (read s))
-    (bounds (stack 328) (heap 0) (steps 61831))
+    (bounds (stack 336) (heap 0) (steps 61273))
 
     (let end (after s i))
     (let a (+ i 1))
@@ -1774,7 +1865,7 @@
 
   (fn infer ((s (ref Env)) (i u32) (strict bool)) u32
     (uses (write s))
-    (bounds (stack 704) (heap 0) (steps 12899719))
+    (bounds (stack 704) (heap 0) (steps 12798222))
 
     (let k (node-kind s i))
     (let a (+ i 1))
@@ -1894,7 +1985,7 @@
 
   (fn tactic-call ((s (ref Env)) (i u32) (k u32)) bool
     (uses (write s))
-    (bounds (stack 560) (heap 0) (steps 3462417))
+    (bounds (stack 560) (heap 0) (steps 3426705))
 
     (let name (+ i 1))
     (when (>= name (after s i)) (return (reject s GhostError.Proof i)))
@@ -1936,7 +2027,7 @@
 
   (fn calculation ((s (ref Env)) (i u32)) bool
     (uses (write s))
-    (bounds (stack 344) (heap 0) (steps 2299130))
+    (bounds (stack 352) (heap 0) (steps 2263418))
 
     (let first (+ i 1))
     (let end (after s i))
@@ -1958,7 +2049,7 @@
 
   (fn proof-step ((s (ref Env)) (i u32) (k u32)) bool
     (uses (write s))
-    (bounds (stack 616) (heap 0) (steps 5761665))
+    (bounds (stack 616) (heap 0) (steps 5690241))
 
     (when (or (== k Tok.Then) (== k Tok.Else)) (return true))
     (when (or (== k Tok.Cases) (== k Tok.Show) (== k Tok.Assert))
@@ -2011,7 +2102,7 @@
 
   (fn expression ((s (ref Env)) (i u32) (k u32) (strict bool)) bool
     (uses (write s))
-    (bounds (stack 848) (heap 0) (steps 13675629))
+    (bounds (stack 848) (heap 0) (steps 13573853))
 
     (let p (parent s i))
     (let pk (node-kind s p))
@@ -2075,7 +2166,7 @@
 
   (fn finish-node ((s (ref Env)) (i u32)) bool
     (uses (write s))
-    (bounds (stack 952) (heap 0) (steps 20583854))
+    (bounds (stack 952) (heap 0) (steps 20410654))
 
     (let role (at s.info i role))
     (let k (node-kind s i))
@@ -2108,7 +2199,7 @@
 
   (fn check-terms ((s (ref Env))) bool
     (uses (write s))
-    (bounds (stack 1064) (heap 0) (steps 43615954927675))
+    (bounds (stack 1064) (heap 0) (steps 43252728201275))
 
     (let n (len s.tree))
     (let steps (u64 (* n 2)))
@@ -2942,7 +3033,7 @@
   (fn ghost-check ((src (slice u8)) (nodes (slice Node)) (facts (mut-slice GhostFact)))
     GhostDiagnostic
     (uses (read src nodes) (write facts))
-    (bounds (stack 9872) (heap 0) (steps 94272106279423))
+    (bounds (stack 9872) (heap 0) (steps 92845651775196))
     (spec
       (requires (disjoint src nodes facts))
       (ensures
@@ -2965,7 +3056,7 @@
       (facts (mut-slice GhostFact))
       (symbols (slice u32))) GhostDiagnostic
     (uses (read src nodes symbols) (write facts))
-    (bounds (stack 9784) (heap 0) (steps 94272106279408))
+    (bounds (stack 9784) (heap 0) (steps 92845651775181))
     (spec
       (requires (disjoint src nodes facts symbols) (checked-symbols nodes symbols))
       (ensures (unchanged symbols)))
@@ -3006,10 +3097,10 @@
     (when (not (declarations (ref s))) (return s.error))
     (when (not s.linked) (aliases (ref s)))
     (when (not (roles (ref s))) (return s.error))
-    (when (not (types (ref s))) (return s.error))
+    (let (mut graph) (type Graph))
+    (when (not (types (ref s) (ref graph))) (return s.error))
     (when (not (check-terms (ref s))) (return s.error))
     (when (not (policies (ref s))) (return s.error))
-    (let (mut graph) (type Graph))
     (when (not (dependencies (ref s) (ref graph))) (return s.error))
     (when (not (inhabited (ref s) (ref graph))) (return s.error))
     (when (not (termination (ref s) (ref graph))) (return s.error))
