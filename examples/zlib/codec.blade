@@ -1,0 +1,582 @@
+(module DeflateCore
+  (pure)
+  (export stored-complement write-byte valid-match prefix-size pack-code pair-entry)
+  (import)
+
+  (contract stored-complement (params (n u64)) (returns u64)
+    (uses)
+    (bounds (stack 144) (heap 0) (steps 6))
+    (ensures (== result (^ n 65535))))
+
+  (fn stored-complement (n) (u64 (^ n 65535)))
+
+  (contract write-byte (params (out (mut-slice u8)) (i u64) (x u64)) (returns u64)
+    (uses (write out))
+    (bounds (stack 152) (heap 0) (steps 12))
+    (requires (< i (len out)))
+    (ensures
+      (== (len out) (old (len out)))
+      (== (u64 (at out i)) (& x 255))
+      (== result (>> x 8))))
+
+  (fn write-byte (out i x) (set! (at out i) (u8 (& x 255))) (>> x 8))
+
+  (contract valid-match (params (pos u64) (n u64) (d u64)) (returns bool)
+    (uses)
+    (bounds (stack 160) (heap 0) (steps 21))
+    (ensures
+      (implies result (and (>= n 3) (<= n 258)))
+      (implies result (and (>= d 1) (<= d 32768)))
+      (implies result (<= d pos))
+      (implies
+        (and (and (>= n 3) (<= n 258)) (and (and (>= d 1) (<= d 32768)) (<= d pos)))
+        result)))
+
+  (fn valid-match (pos n d)
+    (return (and (>= n 3) (<= n 258) (>= d 1) (<= d 32768) (<= d pos))))
+
+  (contract prefix-size (params (left (slice u8)) (right (slice u8))) (returns u64)
+    (uses (read left right))
+    (bounds (stack 176) (heap 0) (steps 5180))
+    (requires (== (len left) (len right)) (<= (len left) 258))
+    (ensures
+      (<= result (len left))
+      (implies (< result (len left)) (!= (at left result) (at right result)))))
+
+  (fn prefix-size (left right)
+    (let limit (len left))
+    (assert (<= limit 258))
+    (for i 0 limit
+      (invariant (<= i limit))
+      (when (!= (at left i) (at right i)) (return i)))
+
+    (return limit))
+
+  (contract pack-code (params (base u64) (extra u64)) (returns u32)
+    (uses)
+    (bounds (stack 152) (heap 0) (steps 12))
+    (requires (< base 32768) (<= extra 13))
+    (ensures (== result (u32 (| (<< (u32 base) 17) (<< (u32 extra) 13))))))
+
+  (fn pack-code (base extra) (return (u32 (| (<< (u32 base) 17) (<< (u32 extra) 13)))))
+
+  (contract pair-entry (params (entry u32) (next u32) (total u32)) (returns u32)
+    (uses)
+    (bounds (stack 152) (heap 0) (steps 13))
+    (requires (<= total 10))
+    (ensures (== result (| (| entry (<< (& next 255) 13)) (<< total 21)))))
+
+  (fn pair-entry (entry next total) (| (| entry (<< (& next 255) 13)) (<< total 21)))
+
+  (ghost-enum Octets (Data (Seq u8)))
+
+  (ghost-fn match-safety (params (pos u64) (n u64) (d u64))
+    (requires (valid-match pos n d))
+    (ensures (and (>= d 1) (<= d pos)))
+    (by valid-match pos n d)
+    (show (and (>= d 1) (<= d pos))))
+
+  (spec-fn contents (params (x Octets)) (returns (Seq u8)) (match x
+      (case (Data a) a)))
+
+  (spec-fn append (params (x Octets) (y Octets)) (returns Octets)
+    (Data (seq-concat (contents x) (contents y))))
+
+  (ghost-enum Run (Done) (Next Run Octets))
+
+  (ghost-enum Count (Zero) (More Count))
+
+  (spec-fn count (params (r Run)) (returns Count)
+    (decreases (depth r))
+    (match r
+      (case Done (Zero))
+      (case (Next tail b) (More (count tail)))))
+
+  (spec-fn length (params (c Count)) (returns Int)
+    (decreases (depth c))
+    (match c
+      (case Zero 0)
+      (case (More tail) (+ 1 (length tail)))))
+
+  (spec-fn one-back (params (p Octets) (d Int)) (returns Octets)
+    (match p
+      (case (Data a) (Data (seq-take (seq-drop a (- (len a) d)) 1)))))
+
+  (spec-fn add-run (params (x Octets) (r Run)) (returns Octets)
+    (decreases (depth r))
+    (match r
+      (case Done x)
+      (case (Next tail b) (append (add-run x tail) b))))
+
+  (spec-fn replay (params (x Octets) (d Int) (c Count)) (returns Octets)
+    (decreases (depth c))
+    (match c
+      (case Zero x)
+      (case (More tail) (append (replay x d tail) (one-back (replay x d tail) d)))))
+
+  (spec-fn matches (params (x Octets) (r Run) (d Int)) (returns bool)
+    (decreases (depth r))
+    (match r
+      (case Done true)
+      (case (Next tail b)
+        (and (matches x tail d) (== (one-back (add-run x tail) d) b)))))
+
+  (spec-fn copy-ok (params (x Octets) (r Run) (d Int)) (returns bool)
+    (== (replay x d (count r)) (add-run x r)))
+
+  (ghost-fn same-run (params (r Run) (q Run))
+    (requires (== r q))
+    (ensures (== r q))
+    (show (== r q)))
+
+  (ghost-fn same-count (params (x Octets) (d Int) (c Count) (n Count))
+    (requires (== c n))
+    (ensures (== (replay x d c) (replay x d n)))
+    (show (== (replay x d c) (replay x d n))))
+
+  (ghost-fn done-step (params (x Octets) (r Run) (d Int))
+    (requires (== r (Done)))
+    (ensures (copy-ok x r d))
+    (rw same-run r (Done))
+    (unfold copy-ok x (Done) d)
+    (unfold count (Done))
+    (by same-count x d (count (Done)) (Zero))
+    (unfold replay x d (Zero))
+    (unfold add-run x (Done))
+    (calc (replay x d (count (Done)))
+      (== (replay x d (Zero)))
+      (== x)
+      (== (add-run x (Done))))
+    (show (copy-ok x (Done) d)))
+
+  (ghost-fn same-last (params (x Octets) (a Octets) (b Octets))
+    (requires (== a b))
+    (ensures (== (append x a) (append x b)))
+    (show (== (append x a) (append x b))))
+
+  (ghost-fn same-replay (params (x Octets) (y Octets) (d Int) (c Count))
+    (requires (== x y))
+    (ensures (== (replay x d c) (replay y d c)))
+    (show (== (replay x d c) (replay y d c))))
+
+  (ghost-fn previous-copy (params (x Octets) (r Run) (d Int))
+    (requires (copy-ok x r d))
+    (ensures (== (replay x d (count r)) (add-run x r)))
+    (unfold copy-ok x r d)
+    (show (== (replay x d (count r)) (add-run x r))))
+
+  (ghost-fn same-copy (params (x Octets) (y Octets) (d Int))
+    (requires (== x y))
+    (ensures (== (one-back x d) (one-back y d)))
+    (show (== (one-back x d) (one-back y d))))
+
+  (ghost-fn same-add (params (x Octets) (y Octets) (b Octets))
+    (requires (== x y))
+    (ensures (== (append x b) (append y b)))
+    (show (== (append x b) (append y b))))
+
+  (ghost-fn same-byte (params (x Octets) (y Octets) (d Int) (b Octets))
+    (requires (== x y) (== (one-back y d) b))
+    (ensures (== (append x (one-back x d)) (append y b)))
+    (by same-copy x y d)
+    (by same-add x y (one-back x d))
+    (by same-last y (one-back x d) b)
+    (calc (append x (one-back x d)) (== (append y (one-back x d))) (== (append y b)))
+    (show (== (append x (one-back x d)) (append y b))))
+
+  (ghost-fn next-step (params (x Octets) (r Run) (d Int) (tail Run) (b Octets))
+    (requires
+      (== r (Next tail b))
+      (copy-ok x tail d)
+      (== (one-back (add-run x tail) d) b))
+    (ensures (copy-ok x r d))
+    (rw same-run r (Next tail b))
+    (unfold copy-ok x (Next tail b) d)
+    (unfold count (Next tail b))
+    (by same-count x d (count (Next tail b)) (More (count tail)))
+    (unfold replay x d (More (count tail)))
+    (by previous-copy x tail d)
+    (by same-byte (replay x d (count tail)) (add-run x tail) d b)
+    (unfold add-run x (Next tail b))
+    (calc (replay x d (count (Next tail b)))
+      (== (replay x d (More (count tail))))
+      (== (append (replay x d (count tail)) (one-back (replay x d (count tail)) d)))
+      (== (append (add-run x tail) b))
+      (== (add-run x (Next tail b))))
+    (show (copy-ok x (Next tail b) d)))
+
+  (ghost-fn replay-run (params (x Octets) (r Run) (d Int))
+    (requires (matches x r d))
+    (ensures (copy-ok x r d))
+    (decreases (depth r))
+    (unfold matches x r d)
+    (cases (is r Done)
+      (then (by done-step x r d) (show (copy-ok x r d)))
+      (else
+        (cases (is r Next)
+          (then
+            (by replay-run x (payload r Next 0) d)
+            (by next-step x r d (payload r Next 0) (payload r Next 1))
+            (show (copy-ok x r d)))
+          (else (show false))))))
+
+  (ghost-enum Source
+    (Stored Octets)
+    (Literals Source Octets)
+    (MatchBytes Source Run Int))
+
+  (ghost-enum Tokens (Store Octets) (Emit Tokens Octets) (Back Tokens Int Count))
+
+  (spec-fn bytes-of (params (s Source)) (returns Octets)
+    (decreases (depth s))
+    (match s
+      (case (Stored a) a)
+      (case (Literals p a) (append (bytes-of p) a))
+      (case (MatchBytes p r d) (add-run (bytes-of p) r))))
+
+  (spec-fn encode (params (s Source)) (returns Tokens)
+    (decreases (depth s))
+    (match s
+      (case (Stored a) (Store a))
+      (case (Literals p a) (Emit (encode p) a))
+      (case (MatchBytes p r d) (Back (encode p) d (count r)))))
+
+  (spec-fn ref-decode (params (t Tokens)) (returns Octets)
+    (decreases (depth t))
+    (match t
+      (case (Store a) a)
+      (case (Emit p a) (append (ref-decode p) a))
+      (case (Back p d n) (replay (ref-decode p) d n))))
+
+  (spec-fn word (params (n Int)) (returns u64) (u64 n))
+
+  (spec-fn in-range (params (p Octets) (r Run) (d Int)) (returns bool)
+    (and
+      (and (>= d 0) (<= d 32768))
+      (and
+        (and (<= (len (contents p)) 1048576) (<= (length (count r)) 258))
+        (valid-match (word (len (contents p))) (word (length (count r))) (word d)))))
+
+  (spec-fn accepted (params (p Octets) (r Run) (d Int)) (returns bool)
+    (and (in-range p r d) (matches p r d)))
+
+  (ghost-fn checked-distance (params (p Octets) (r Run) (d Int))
+    (requires (accepted p r d))
+    (ensures (and (>= (word d) 1) (<= (word d) (word (len (contents p))))))
+    (unfold accepted p r d)
+    (unfold in-range p r d)
+    (by match-safety (word (len (contents p))) (word (length (count r))) (word d))
+    (show (and (>= (word d) 1) (<= (word d) (word (len (contents p)))))))
+
+  (spec-fn valid (params (s Source)) (returns bool)
+    (decreases (depth s))
+    (match s
+      (case (Stored a) true)
+      (case (Literals p a) (valid p))
+      (case (MatchBytes p r d) (and (valid p) (accepted (bytes-of p) r d)))))
+
+  (spec-fn correct (params (s Source)) (returns bool)
+    (== (ref-decode (encode s)) (bytes-of s)))
+
+  (ghost-fn identical (params (s Source) (t Source))
+    (requires (== s t))
+    (ensures (== s t))
+    (show (== s t)))
+
+  (ghost-fn same-code (params (a Tokens) (b Tokens))
+    (requires (== a b))
+    (ensures (== (ref-decode a) (ref-decode b)))
+    (show (== (ref-decode a) (ref-decode b))))
+
+  (ghost-fn previous (params (s Source))
+    (requires (correct s))
+    (ensures (== (ref-decode (encode s)) (bytes-of s)))
+    (unfold correct s)
+    (show (== (ref-decode (encode s)) (bytes-of s))))
+
+  (ghost-fn store-step (params (s Source) (a Octets))
+    (requires (== s (Stored a)))
+    (ensures (correct s))
+    (rw identical s (Stored a))
+    (unfold correct (Stored a))
+    (unfold encode (Stored a))
+    (by same-code (encode (Stored a)) (Store a))
+    (unfold bytes-of (Stored a))
+    (unfold ref-decode (Store a))
+    (calc (ref-decode (encode (Stored a)))
+      (== (ref-decode (Store a)))
+      (== a)
+      (== (bytes-of (Stored a))))
+    (show (correct (Stored a))))
+
+  (ghost-fn literals-step (params (s Source) (p Source) (a Octets))
+    (requires (== s (Literals p a)) (correct p))
+    (ensures (correct s))
+    (rw identical s (Literals p a))
+    (unfold correct (Literals p a))
+    (unfold encode (Literals p a))
+    (by same-code (encode (Literals p a)) (Emit (encode p) a))
+    (unfold bytes-of (Literals p a))
+    (unfold ref-decode (Emit (encode p) a))
+    (by previous p)
+    (by same-add (ref-decode (encode p)) (bytes-of p) a)
+    (calc (ref-decode (encode (Literals p a)))
+      (== (ref-decode (Emit (encode p) a)))
+      (== (append (ref-decode (encode p)) a))
+      (== (append (bytes-of p) a))
+      (== (bytes-of (Literals p a))))
+    (show (correct (Literals p a))))
+
+  (ghost-fn legal-copy (params (x Octets) (r Run) (d Int))
+    (requires (accepted x r d))
+    (ensures (== (replay x d (count r)) (add-run x r)))
+    (unfold accepted x r d)
+    (by replay-run x r d)
+    (by previous-copy x r d)
+    (show (== (replay x d (count r)) (add-run x r))))
+
+  (ghost-fn copy-step (params (s Source) (p Source) (r Run) (d Int))
+    (requires (== s (MatchBytes p r d)) (correct p) (accepted (bytes-of p) r d))
+    (ensures (correct s))
+    (rw identical s (MatchBytes p r d))
+    (unfold correct (MatchBytes p r d))
+    (unfold encode (MatchBytes p r d))
+    (by same-code (encode (MatchBytes p r d)) (Back (encode p) d (count r)))
+    (unfold bytes-of (MatchBytes p r d))
+    (unfold ref-decode (Back (encode p) d (count r)))
+    (by previous p)
+    (by same-replay (ref-decode (encode p)) (bytes-of p) d (count r))
+    (by legal-copy (bytes-of p) r d)
+    (calc (ref-decode (encode (MatchBytes p r d)))
+      (== (ref-decode (Back (encode p) d (count r))))
+      (== (replay (ref-decode (encode p)) d (count r)))
+      (== (replay (bytes-of p) d (count r)))
+      (== (add-run (bytes-of p) r))
+      (== (bytes-of (MatchBytes p r d))))
+    (show (correct (MatchBytes p r d))))
+
+  (ghost-fn roundtrip (params (s Source))
+    (requires (valid s))
+    (ensures (correct s))
+    (decreases (depth s))
+    (unfold valid s)
+    (cases (is s Stored)
+      (then (by store-step s (payload s Stored 0)) (show (correct s)))
+      (else
+        (cases (is s Literals)
+          (then
+            (by roundtrip (payload s Literals 0))
+            (by literals-step s (payload s Literals 0) (payload s Literals 1))
+            (show (correct s)))
+          (else
+            (cases (is s MatchBytes)
+              (then
+                (by roundtrip (payload s MatchBytes 0))
+                (by copy-step s
+                  (payload s MatchBytes 0)
+                  (payload s MatchBytes 1)
+                  (payload s MatchBytes 2))
+                (show (correct s)))
+              (else (show false))))))))
+
+  (ghost-fn token-round-trip (params (s Source))
+    (requires (valid s))
+    (ensures (== (ref-decode (encode s)) (bytes-of s)))
+    (by roundtrip s)
+    (by previous s)
+    (show (== (ref-decode (encode s)) (bytes-of s))))
+
+  (ghost-fn stored-round-trip (params (data (Seq u8)))
+    (ensures (== (ref-decode (encode (Stored (Data data)))) (Data data)))
+    (unfold encode (Stored (Data data)))
+    (by same-code (encode (Stored (Data data))) (Store (Data data)))
+    (unfold ref-decode (Store (Data data)))
+    (calc (ref-decode (encode (Stored (Data data))))
+      (== (ref-decode (Store (Data data))))
+      (== (Data data)))
+    (show (== (ref-decode (encode (Stored (Data data)))) (Data data))))
+
+  (ghost-enum Group (Single Octets) (Pair Octets Octets) (Copy Int Count))
+
+  (spec-fn emit-group (params (t Tokens) (e Group)) (returns Tokens)
+    (match e
+      (case (Single a) (Emit t a))
+      (case (Pair a b) (Emit (Emit t a) b))
+      (case (Copy d c) (Back t d c))))
+
+  (spec-fn read-group (params (x Octets) (e Group)) (returns Octets)
+    (match e
+      (case (Single a) (append x a))
+      (case (Pair a b) (append (append x a) b))
+      (case (Copy d c) (replay x d c))))
+
+  (spec-fn agrees-on (params (t Tokens) (x Octets) (e Group)) (returns bool)
+    (== (ref-decode (emit-group t e)) (read-group x e)))
+
+  (ghost-fn same-entry (params (e Group) (f Group))
+    (requires (== e f))
+    (ensures (== e f))
+    (show (== e f)))
+
+  (ghost-fn single-step (params (e Group) (t Tokens) (x Octets) (a Octets))
+    (requires (== e (Single a)) (== (ref-decode t) x))
+    (ensures (agrees-on t x e))
+    (rw same-entry e (Single a))
+    (unfold agrees-on t x (Single a))
+    (unfold emit-group t (Single a))
+    (by same-code (emit-group t (Single a)) (Emit t a))
+    (unfold read-group x (Single a))
+    (unfold ref-decode (Emit t a))
+    (by same-add (ref-decode t) x a)
+    (calc (ref-decode (emit-group t (Single a)))
+      (== (ref-decode (Emit t a)))
+      (== (append (ref-decode t) a))
+      (== (append x a))
+      (== (read-group x (Single a))))
+    (show (agrees-on t x (Single a))))
+
+  (ghost-fn pair-step (params (e Group) (t Tokens) (x Octets) (a Octets) (b Octets))
+    (requires (== e (Pair a b)) (== (ref-decode t) x))
+    (ensures (agrees-on t x e))
+    (rw same-entry e (Pair a b))
+    (unfold agrees-on t x (Pair a b))
+    (unfold emit-group t (Pair a b))
+    (by same-code (emit-group t (Pair a b)) (Emit (Emit t a) b))
+    (unfold read-group x (Pair a b))
+    (unfold ref-decode (Emit (Emit t a) b))
+    (unfold ref-decode (Emit t a))
+    (by same-add (ref-decode t) x a)
+    (calc (ref-decode (Emit t a)) (== (append (ref-decode t) a)) (== (append x a)))
+    (by same-add (ref-decode (Emit t a)) (append x a) b)
+    (calc (ref-decode (emit-group t (Pair a b)))
+      (== (ref-decode (Emit (Emit t a) b)))
+      (== (append (ref-decode (Emit t a)) b))
+      (== (append (append x a) b))
+      (== (read-group x (Pair a b))))
+    (show (agrees-on t x (Pair a b))))
+
+  (ghost-fn back-step (params (e Group) (t Tokens) (x Octets) (d Int) (c Count))
+    (requires (== e (Copy d c)) (== (ref-decode t) x))
+    (ensures (agrees-on t x e))
+    (rw same-entry e (Copy d c))
+    (unfold agrees-on t x (Copy d c))
+    (unfold emit-group t (Copy d c))
+    (by same-code (emit-group t (Copy d c)) (Back t d c))
+    (unfold read-group x (Copy d c))
+    (unfold ref-decode (Back t d c))
+    (by same-replay (ref-decode t) x d c)
+    (calc (ref-decode (emit-group t (Copy d c)))
+      (== (ref-decode (Back t d c)))
+      (== (replay (ref-decode t) d c))
+      (== (replay x d c))
+      (== (read-group x (Copy d c))))
+    (show (agrees-on t x (Copy d c))))
+
+  (ghost-fn read-step (params (t Tokens) (x Octets) (e Group))
+    (requires (== (ref-decode t) x))
+    (ensures (agrees-on t x e))
+    (cases (is e Single)
+      (then (by single-step e t x (payload e Single 0)) (show (agrees-on t x e)))
+      (else
+        (cases (is e Pair)
+          (then
+            (by pair-step e t x (payload e Pair 0) (payload e Pair 1))
+            (show (agrees-on t x e)))
+          (else
+            (cases (is e Copy)
+              (then
+                (by back-step e t x (payload e Copy 0) (payload e Copy 1))
+                (show (agrees-on t x e)))
+              (else (show false))))))))
+
+  (ghost-fn agrees-entry (params (t Tokens) (x Octets) (e Group))
+    (requires (== (ref-decode t) x))
+    (ensures (== (ref-decode (emit-group t e)) (read-group x e)))
+    (by read-step t x e)
+    (unfold agrees-on t x e)
+    (show (== (ref-decode (emit-group t e)) (read-group x e))))
+
+  (ghost-enum Entries (Initial Octets) (Fetch Entries Group))
+
+  (spec-fn flatten (params (e Entries)) (returns Tokens)
+    (decreases (depth e))
+    (match e
+      (case (Initial x) (Store x))
+      (case (Fetch p g) (emit-group (flatten p) g))))
+
+  (spec-fn read-grouped (params (e Entries)) (returns Octets)
+    (decreases (depth e))
+    (match e
+      (case (Initial x) x)
+      (case (Fetch p g) (read-group (read-grouped p) g))))
+
+  (spec-fn agrees (params (e Entries)) (returns bool)
+    (== (ref-decode (flatten e)) (read-grouped e)))
+
+  (ghost-fn same-entries (params (e Entries) (f Entries))
+    (requires (== e f))
+    (ensures (== e f))
+    (show (== e f)))
+
+  (ghost-fn prior-entries (params (e Entries))
+    (requires (agrees e))
+    (ensures (== (ref-decode (flatten e)) (read-grouped e)))
+    (unfold agrees e)
+    (show (== (ref-decode (flatten e)) (read-grouped e))))
+
+  (ghost-fn initial-step (params (e Entries) (a Octets))
+    (requires (== e (Initial a)))
+    (ensures (agrees e))
+    (rw same-entries e (Initial a))
+    (unfold agrees (Initial a))
+    (unfold flatten (Initial a))
+    (by same-code (flatten (Initial a)) (Store a))
+    (unfold read-grouped (Initial a))
+    (unfold ref-decode (Store a))
+    (calc (ref-decode (flatten (Initial a)))
+      (== (ref-decode (Store a)))
+      (== a)
+      (== (read-grouped (Initial a))))
+    (show (agrees (Initial a))))
+
+  (ghost-fn fetch-step (params (e Entries) (p Entries) (g Group))
+    (requires (== e (Fetch p g)) (agrees p))
+    (ensures (agrees e))
+    (rw same-entries e (Fetch p g))
+    (unfold agrees (Fetch p g))
+    (unfold flatten (Fetch p g))
+    (by same-code (flatten (Fetch p g)) (emit-group (flatten p) g))
+    (unfold read-grouped (Fetch p g))
+    (by prior-entries p)
+    (by agrees-entry (flatten p) (read-grouped p) g)
+    (calc (ref-decode (flatten (Fetch p g)))
+      (== (ref-decode (emit-group (flatten p) g)))
+      (== (read-group (read-grouped p) g))
+      (== (read-grouped (Fetch p g))))
+    (show (agrees (Fetch p g))))
+
+  (ghost-fn grouped-decode (params (e Entries))
+    (ensures (agrees e))
+    (decreases (depth e))
+    (cases (is e Initial)
+      (then (by initial-step e (payload e Initial 0)) (show (agrees e)))
+      (else
+        (cases (is e Fetch)
+          (then
+            (by grouped-decode (payload e Fetch 0))
+            (by fetch-step e (payload e Fetch 0) (payload e Fetch 1))
+            (show (agrees e)))
+          (else (show false))))))
+
+  (ghost-fn fast-round-trip (params (s Source) (e Entries))
+    (requires (valid s) (== (flatten e) (encode s)))
+    (ensures (== (read-grouped e) (bytes-of s)))
+    (by grouped-decode e)
+    (by prior-entries e)
+    (by same-code (flatten e) (encode s))
+    (by token-round-trip s)
+    (calc (read-grouped e)
+      (== (ref-decode (flatten e)))
+      (== (ref-decode (encode s)))
+      (== (bytes-of s)))
+    (show (== (read-grouped e) (bytes-of s)))))

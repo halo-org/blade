@@ -10,14 +10,31 @@ case $bin in -*) bin=./$bin ;; esac
 [ -d build ] || mkdir -p build
 check_workspace build/zlib.XXXXXXXX
 umask 077
-set -- examples/zlib/spec_ref.blade examples/zlib/simple_codec.blade \
-    examples/zlib/fast_codec.blade examples/zlib/main.blade
+core=examples/zlib/codec.blade
+src=examples/zlib/adapters
+set -- "$core" "$src/spec_ref.blade" "$src/simple_codec.blade" "$src/fast_codec.blade"
+"$bin/blade" prove --cache="$d" "$core"
+"$bin/blade" test --nonfunc "$@" test/blade/prover/test_prove_zlib.blade
+set -- "$@" "$src/main.blade"
 "$bin/blade" test --nonfunc "$@" -o "$d/raw"
 "$bin/blade" verify "$d/raw"
 "$bin/blade" cost "$@" > "$d/cost"
+
+# The entire specification and proof section must erase from the executable.
+{
+    while IFS= read -r line; do
+        case $line in '  (ghost-enum '*) break ;; esac
+        printf '%s\n' "$line"
+    done <"$core"
+    printf ')\n'
+} >"$d/erased.blade"
+shift
+"$bin/blade" test --nonfunc "$d/erased.blade" "$@" -o "$d/erased"
+cmp "$d/raw" "$d/erased"
+
 "${CC:-cc}" -O3 bench/ref_c/zlib_ref.c -lz -o "$d/zlib_ref"
 "$d/zlib_ref" --dump "$d" > "$d/reference.json"
-python3 examples/zlib/check.py "$d"
+python3 examples/zlib/check.py "$d" "$bin/blade"
 
 # Keep the randomized checks outside the timed runs.
 python3 -B - "$d/raw" <<'PY'

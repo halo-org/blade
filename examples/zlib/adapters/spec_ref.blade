@@ -1,15 +1,15 @@
 (module RawSpec
   (pure)
-  (export RawStatus RawResult Cursor Codes BadCode RawLimit StreamLimit read-field
-    ordered-symbol read-symbol read-block read-length read-distance append-byte
-    copy-match finish-stream inflate-reference)
-  (import)
+  (export
+    (contract Deflate)
+    (contract Inflate) RawLimit StreamLimit RawStatus RawResult encoded-limit Cursor
+    Codes BadCode read-field ordered-symbol read-symbol read-block read-length
+    read-distance append-byte copy-match finish-stream inflate-reference)
+  (import DeflateCore)
 
   (const RawLimit u64 1048576)
 
   (const StreamLimit u64 2097152)
-
-  (const BadCode u64 65536)
 
   (enum RawStatus u32
     (Ok 0)
@@ -20,6 +20,41 @@
   (struct RawResult (open-record)
     (size u64)
     (status RawStatus))
+
+  (contract encoded-limit (params (n u64)) (returns u64)
+    (uses)
+    (bounds (stack 152) (heap 0) (steps 25))
+    (ensures (implies (<= n 1048576) (and (>= result (+ n 5)) (<= result (+ n 85))))))
+
+  (fn encoded-limit (n)
+    (when (> n RawLimit) (return 0))
+    (when (== n 0) (return 5))
+    (return (+ n (* 5 (/ (+ n 65534) 65535)))))
+
+  (contract Deflate (params (src (slice u8)) (dst (mut-slice u8))) (returns RawResult)
+    (uses (read src) (write dst))
+    (requires (disjoint src dst))
+    (ensures
+      (<= result.size (len dst))
+      (implies (!= result.status RawStatus.Ok) (== result.size 0))
+      (implies
+        (== result.status RawStatus.Ok)
+        (<= result.size (encoded-limit (len src))))
+      (implies (> (len src) RawLimit) (== result.status RawStatus.TooLarge))
+      (implies
+        (and (<= (len src) RawLimit) (>= (len dst) (encoded-limit (len src))))
+        (== result.status RawStatus.Ok))))
+
+  (contract Inflate (params (src (slice u8)) (dst (mut-slice u8))) (returns RawResult)
+    (uses (read src) (write dst))
+    (requires (disjoint src dst))
+    (ensures
+      (<= result.size (len dst))
+      (implies (> (len src) StreamLimit) (== result.status RawStatus.TooLarge))
+      (implies (== (len src) 0) (== result.status RawStatus.Malformed))
+      (implies (!= result.status RawStatus.Ok) (== result.size 0))))
+
+  (const BadCode u64 65536)
 
   (struct Cursor (open-record)
     (bit u64)
@@ -35,20 +70,20 @@
     (ordered (array u16 288))
     (longest u64))
 
-  (fn bit-at ((src (slice u8)) (i u64)) u64
+  (contract bit-at (params (src (slice u8)) (i u64)) (returns u64)
     (uses (read src))
-    (bounds (stack 144) (heap 0) (steps 14))
-    (spec
-      (ensures (unchanged src) (<= result 1)))
+    (bounds (stack 160) (heap 0) (steps 14))
+    (ensures (unchanged src) (<= result 1)))
 
-    (return (& (>> (u64 (at src (>> i 3))) (& i 7)) 1)))
+  (fn bit-at (src i) (return (& (>> (u64 (at src (>> i 3))) (& i 7)) 1)))
 
-  (fn read-field ((src (slice u8)) (c (ref Cursor)) (width u64)) u64
+  (contract read-field (params (src (slice u8)) (c (ref Cursor)) (width u64))
+    (returns u64)
     (uses (read src) (write c))
-    (bounds (stack 208) (heap 0) (steps 588))
-    (spec
-      (ensures (implies (!= result BadCode) (<= (old width) 16)) (<= result BadCode)))
+    (bounds (stack 224) (heap 0) (steps 588))
+    (ensures (implies (!= result BadCode) (<= (old width) 16)) (<= result BadCode)))
 
+  (fn read-field (src c width)
     (when (> width 16) (return BadCode))
     (when (or (> c.bit 16777216) (> (+ c.bit width) (* 8 (len src)))) (return BadCode))
     (let (mut value) (type u64 0))
@@ -59,23 +94,24 @@
     (set! c.bit (+ c.bit width))
     (return value))
 
-  (fn ordered-symbol ((book (ref Codes)) (index u64)) u64
+  (contract ordered-symbol (params (book (ref Codes)) (index u64)) (returns u64)
     (uses (read book))
-    (bounds (stack 160) (heap 0) (steps 22))
-    (spec
-      (ensures (implies (!= result BadCode) (< result 288))))
+    (bounds (stack 168) (heap 0) (steps 22))
+    (ensures (implies (!= result BadCode) (< result 288))))
 
+  (fn ordered-symbol (book index)
     (when (>= index 288) (return BadCode))
     (let symbol (at book.ordered index))
     (when (>= symbol 288) (return BadCode))
     (return symbol))
 
-  (fn read-symbol ((src (slice u8)) (c (ref Cursor)) (book (ref Codes))) u64
+  (contract read-symbol (params (src (slice u8)) (c (ref Cursor)) (book (ref Codes)))
+    (returns u64)
     (uses (read src book) (write c))
-    (bounds (stack 208) (heap 0) (steps 1546))
-    (spec
-      (ensures (implies (!= result BadCode) (< result 288))))
+    (bounds (stack 224) (heap 0) (steps 1546))
+    (ensures (implies (!= result BadCode) (< result 288))))
 
+  (fn read-symbol (src c book)
     (let (mut code) (type u64 0))
     (for width 1 16
       (invariant (<= width 16))
@@ -93,12 +129,13 @@
     (Literals 1)
     (Distances 2))
 
-  (fn make-codes ((lengths (slice u8)) (which Alphabet) (book (ref Codes))) bool
+  (contract make-codes (params (lengths (slice u8)) (which Alphabet) (book (ref Codes)))
+    (returns bool)
     (uses (read lengths) (write book))
-    (bounds (stack 288) (heap 0) (steps 24454))
-    (spec
-      (ensures (implies result (and (<= (len lengths) 288) (<= book.longest 15)))))
+    (bounds (stack 296) (heap 0) (steps 24454))
+    (ensures (implies result (and (<= (len lengths) 288) (<= book.longest 15)))))
 
+  (fn make-codes (lengths which book)
     (let n (len lengths))
     (when (> n 288) (return false))
     (set! book.longest 0)
@@ -142,12 +179,12 @@
 
     (return true))
 
-  (fn fixed-codes ((lit (ref Codes)) (dist (ref Codes))) bool
+  (contract fixed-codes (params (lit (ref Codes)) (dist (ref Codes))) (returns bool)
     (uses (write lit dist))
-    (bounds (stack 720) (heap 0) (steps 53135))
-    (spec
-      (ensures (implies result (and (== lit.longest 9) (== dist.longest 5)))))
+    (bounds (stack 728) (heap 0) (steps 53135))
+    (ensures (implies result (and (== lit.longest 9) (== dist.longest 5)))))
 
+  (fn fixed-codes (lit dist)
     (let (mut lengths) (type (array u8 320)))
     (for i 0 144
       (invariant (<= i 144))
@@ -178,14 +215,17 @@
     (array u8 19)
     (items 16 17 18 0 8 7 9 6 10 5 11 4 12 3 13 2 14 1 15))
 
-  (fn read-widths
-    ((src (slice u8)) (c (ref Cursor)) (book (ref Codes)) (lengths (mut-slice u8))) bool
+  (contract read-widths
+    (params
+      (src (slice u8))
+      (c (ref Cursor))
+      (book (ref Codes))
+      (lengths (mut-slice u8))) (returns bool)
     (uses (read src book) (write c lengths))
-    (bounds (stack 336) (heap 0) (steps 1796094))
-    (spec
-      (ensures
-        (implies result (and (<= (len lengths) 318) (<= c.bit (* 8 (len src)))))))
+    (bounds (stack 344) (heap 0) (steps 1796094))
+    (ensures (implies result (and (<= (len lengths) 318) (<= c.bit (* 8 (len src)))))))
 
+  (fn read-widths (src c book lengths)
     (let n (len lengths))
     (when (> n 318) (return false))
     (let (mut pos) (type u64 0))
@@ -217,15 +257,16 @@
 
     (return false))
 
-  (fn dynamic-codes
-    ((src (slice u8)) (c (ref Cursor)) (lit (ref Codes)) (dist (ref Codes))) bool
+  (contract dynamic-codes
+    (params (src (slice u8)) (c (ref Cursor)) (lit (ref Codes)) (dist (ref Codes)))
+    (returns bool)
     (uses (read src) (write c lit dist))
-    (bounds (stack 1520) (heap 0) (steps 1883060))
-    (spec
-      (ensures
-        (implies result
-          (and (> lit.longest 0) (<= lit.longest 15) (<= dist.longest 15)))))
+    (bounds (stack 1528) (heap 0) (steps 1883060))
+    (ensures
+      (implies result
+        (and (> lit.longest 0) (<= lit.longest 15) (<= dist.longest 15)))))
 
+  (fn dynamic-codes (src c lit dist)
     (let nlit (+ 257 (read-field src c 5)))
     (let ndist (+ 1 (read-field src c 5)))
     (let nwidth (u64 (+ 4 (read-field src c 4))))
@@ -249,21 +290,19 @@
         (make-codes (window lengths 0 nlit) Alphabet.Literals lit)
         (make-codes (window lengths nlit ndist) Alphabet.Distances dist))))
 
-  (fn stored-block ((src (slice u8)) (dst (mut-slice u8)) (c (ref Cursor))) bool
+  (contract stored-block (params (src (slice u8)) (dst (mut-slice u8)) (c (ref Cursor)))
+    (returns bool)
     (uses (read src) (write dst c))
-    (bounds (stack 288) (heap 0) (steps 1246430))
-    (spec
-      (ensures
-        (implies result
-          (and
-            (== (& c.bit 7) 0)
-            (<= c.bit (* 8 (len src)))
-            (>= c.size (old c.size))))))
+    (bounds (stack 296) (heap 0) (steps 1246435))
+    (ensures
+      (implies result
+        (and (== (& c.bit 7) 0) (<= c.bit (* 8 (len src))) (>= c.size (old c.size))))))
 
+  (fn stored-block (src dst c)
     (set! c.bit (& (+ c.bit 7) 0xfffffffffffffff8))
     (let n (u64 (read-field src c 16)))
     (when (> n 65535) (return false))
-    (when (!= (^ n (read-field src c 16)) 65535) (return false))
+    (when (!= (read-field src c 16) (stored-complement n)) (return false))
     (when (> c.size (- 0xffffffffffffffff n)) (return false))
     (let start (>> c.bit 3))
     (when (> (+ start n) (len src)) (return false))
@@ -275,18 +314,19 @@
     (set! c.size (+ c.size n))
     (return true))
 
-  (fn read-block
-    ((src (slice u8))
+  (contract read-block
+    (params
+      (src (slice u8))
       (dst (mut-slice u8))
       (c (ref Cursor))
       (lit (ref Codes))
-      (dist (ref Codes))) bool
+      (dist (ref Codes))) (returns bool)
     (uses (read src) (write dst c lit dist))
-    (bounds (stack 1584) (heap 0) (steps 3183269))
-    (spec
-      (requires (disjoint src dst c lit dist))
-      (ensures (implies result (<= c.bit (* 8 (len src))))))
+    (bounds (stack 1592) (heap 0) (steps 3183274))
+    (requires (disjoint src dst c lit dist))
+    (ensures (implies result (<= c.bit (* 8 (len src))))))
 
+  (fn read-block (src dst c lit dist)
     (let header (read-field src c 3))
     (let kind (>> header 1))
     (when (> kind 2) (return false))
@@ -296,12 +336,13 @@
     (when (== kind 1) (return (fixed-codes lit dist)))
     (return (dynamic-codes src c lit dist)))
 
-  (fn read-length ((src (slice u8)) (c (ref Cursor)) (code u64)) u64
+  (contract read-length (params (src (slice u8)) (c (ref Cursor)) (code u64))
+    (returns u64)
     (uses (read src) (write c))
-    (bounds (stack 272) (heap 0) (steps 650))
-    (spec
-      (ensures (implies (!= result BadCode) (and (>= result 3) (<= result 258)))))
+    (bounds (stack 280) (heap 0) (steps 650))
+    (ensures (implies (!= result BadCode) (and (>= result 3) (<= result 258)))))
 
+  (fn read-length (src c code)
     (when (or (< code 257) (> code 285)) (return BadCode))
     (when (== code 285) (return 258))
     (when (< code 265) (return (- code 254)))
@@ -310,12 +351,13 @@
     (when (== low BadCode) (return BadCode))
     (return (+ 3 (<< (+ 4 (& (- code 265) 3)) extra) low)))
 
-  (fn read-distance ((src (slice u8)) (c (ref Cursor)) (code u64)) u64
+  (contract read-distance (params (src (slice u8)) (c (ref Cursor)) (code u64))
+    (returns u64)
     (uses (read src) (write c))
-    (bounds (stack 272) (heap 0) (steps 637))
-    (spec
-      (ensures (implies (!= result BadCode) (and (> result 0) (<= result 32768)))))
+    (bounds (stack 280) (heap 0) (steps 637))
+    (ensures (implies (!= result BadCode) (and (> result 0) (<= result 32768)))))
 
+  (fn read-distance (src c code)
     (when (> code 29) (return BadCode))
     (when (< code 4) (return (+ code 1)))
     (let extra (- (>> code 1) 1))
@@ -323,24 +365,26 @@
     (when (== low BadCode) (return BadCode))
     (return (+ 1 (<< (+ 2 (& code 1)) extra) low)))
 
-  (fn append-byte ((dst (mut-slice u8)) (c (ref Cursor)) (value u8)) unit
+  (contract append-byte (params (dst (mut-slice u8)) (c (ref Cursor)) (value u8))
+    (returns unit)
     (uses (write dst c))
-    (bounds (stack 144) (heap 0) (steps 16))
-    (spec
-      (requires (disjoint dst c) (< c.size 0xffffffffffffffff))
-      (ensures (== c.size (+ (old c.size) 1))))
+    (bounds (stack 160) (heap 0) (steps 16))
+    (requires (disjoint dst c) (< c.size 0xffffffffffffffff))
+    (ensures (== c.size (+ (old c.size) 1))))
 
+  (fn append-byte (dst c value)
     (when (< c.size (len dst)) (set! (at dst c.size) value))
     (set! c.size (+ c.size 1)))
 
-  (fn copy-match ((dst (mut-slice u8)) (c (ref Cursor)) (n u64) (back u64)) bool
+  (contract copy-match (params (dst (mut-slice u8)) (c (ref Cursor)) (n u64) (back u64))
+    (returns bool)
     (uses (write dst c))
-    (bounds (stack 176) (heap 0) (steps 4967))
-    (spec
-      (ensures (implies result (and (>= n 3) (<= n 258) (> back 0) (<= back 32768)))))
+    (bounds (stack 208) (heap 0) (steps 4978))
+    (ensures (implies result (and (>= n 3) (<= n 258) (> back 0) (<= back 32768)))))
 
+  (fn copy-match (dst c n back)
     (when (> n 258) (return false))
-    (when (or (< n 3) (== back 0) (> back 32768) (> back c.size)) (return false))
+    (when (not (valid-match c.size n back)) (return false))
     (when (> c.size (- 0xffffffffffffffff n)) (return false))
     (let start (- c.size back))
     (when (<= (+ c.size n) (len dst))
@@ -350,34 +394,36 @@
     (set! c.size (+ c.size n))
     (return true))
 
-  (fn finish-stream ((src (slice u8)) (dst (slice u8)) (c (ref Cursor))) RawResult
+  (contract finish-stream (params (src (slice u8)) (dst (slice u8)) (c (ref Cursor)))
+    (returns RawResult)
     (uses (read src dst c))
-    (bounds (stack 208) (heap 0) (steps 41))
-    (spec
-      (ensures (unchanged c) (<= result.size (len dst))))
+    (bounds (stack 216) (heap 0) (steps 41))
+    (ensures (unchanged c) (<= result.size (len dst))))
 
+  (fn finish-stream (src dst c)
     (when (> c.bit (* 8 (len src))) (return (RawResult 0 RawStatus.Malformed)))
     (when (!= (>> (+ c.bit 7) 3) (len src)) (return (RawResult 0 RawStatus.Malformed)))
     (when (> c.size (len dst)) (return (RawResult 0 RawStatus.NoSpace)))
     (return (RawResult c.size RawStatus.Ok)))
 
-  (fn reference-token
-    ((src (slice u8))
+  (contract reference-token
+    (params
+      (src (slice u8))
       (dst (mut-slice u8))
       (c (ref Cursor))
       (lit (ref Codes))
-      (dist (ref Codes))) bool
+      (dist (ref Codes))) (returns bool)
     (uses (read src lit dist) (write dst c))
-    (bounds (stack 336) (heap 0) (steps 9423))
-    (spec
-      (ensures
-        (implies result
-          (and
-            (> c.bit (old c.bit))
-            (<= c.bit (* 8 (len src)))
-            (>= c.size (old c.size))
-            (<= (- c.size (old c.size)) 258)))))
+    (bounds (stack 352) (heap 0) (steps 9434))
+    (ensures
+      (implies result
+        (and
+          (> c.bit (old c.bit))
+          (<= c.bit (* 8 (len src)))
+          (>= c.size (old c.size))
+          (<= (- c.size (old c.size)) 258)))))
 
+  (fn reference-token (src dst c lit dist)
     (let code (read-symbol src c lit))
     (when (< code 256)
       (append-byte dst c (u8 code))
@@ -391,15 +437,10 @@
     (let back (read-distance src c index))
     (return (copy-match dst c n back)))
 
-  (fn inflate-reference ((src (slice u8)) (dst (mut-slice u8))) RawResult
-    (uses (read src) (write dst))
-    (bounds (stack 3104) (heap 0) (steps 53566177804324))
-    (spec
-      (requires (disjoint src dst))
-      (ensures
-        (<= result.size (len dst))
-        (implies (!= result.status RawStatus.Ok) (== result.size 0))))
+  (contract inflate-reference Inflate
+    (bounds (stack 3120) (heap 0) (steps 53566446239780)))
 
+  (fn inflate-reference (src dst)
     (when (> (len src) StreamLimit) (return (RawResult 0 RawStatus.TooLarge)))
     (let (mut c) (type Cursor))
     (let (mut lit) (type Codes))

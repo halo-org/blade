@@ -119,10 +119,42 @@ def rate(binary, mode, data):
     return MIB * 1000 / statistics.median(samples)
 
 
+def check_proofs(compiler, tmp):
+    """Reject algorithm and induction mistakes against a populated proof cache."""
+    source = Path("examples/zlib/codec.blade").read_text()
+    edits = (
+        ("stored-complement", "(u64 (^ n 65535))", "(u64 (^ n 65534))"),
+        ("write-byte", "(u8 (& x 255))", "(u8 (& x 254))"),
+        ("valid-match", "(return (and (>= n 3)", "(return (and (>= n 2)"),
+        ("prefix-size", "(when (!= (at left i)", "(when (== (at left i)"),
+        ("pack-code", "(return (u32 (| (<< (u32 base) 17)", "(return (u32 (| (<< (u32 base) 16)"),
+        ("pair-entry", "(fn pair-entry (entry next total) (| (| entry (<< (& next 255) 13))",
+                       "(fn pair-entry (entry next total) (| (| entry (<< (& next 255) 12))"),
+        ("replay-run", "(by replay-run x (payload r Next 0) d)", ""),
+        ("next-step", "(one-back (replay x d tail) d)", "(one-back x d)"),
+        ("copy-step", "(Back (encode p) d (count r))", "(Back (encode p) d (Zero))"),
+        ("roundtrip", "(by roundtrip (payload s MatchBytes 0))", ""),
+        ("pair-step", "(case (Pair a b) (append (append x a) b))",
+                      "(case (Pair a b) (append (append x b) a))"),
+        ("grouped-decode", "(by grouped-decode (payload e Fetch 0))", ""),
+    )
+    mutant = tmp / "mutant.blade"
+    for name, old, new in edits:
+        require(old in source, f"missing mutation site for {name}")
+        mutant.write_text(source.replace(old, new, 1))
+        result = subprocess.run([compiler, "prove", f"--cache={tmp}", mutant],
+                                text=True, capture_output=True)
+        diagnostic = f"error[E006]: unproved obligation in '{name}'"
+        require(result.returncode == 6 and diagnostic in result.stderr,
+                f"expected {diagnostic}, got {result.stdout}{result.stderr}")
+    print(f"Rejected {len(edits)} proof mutations with a warm cache.")
+
+
 def check_costs(path):
     costs = [line for line in path.read_text().splitlines() if line.startswith(
-        ("(cost RawSpec.", "(cost SimpleCodec.", "(cost FastCodec.", "(cost RawApp.self-test "))]
-    require(costs and all("(heap (bound 0) (charged 0) (inferred 0)" in row for row in costs),
+        ("(cost DeflateCore.", "(cost RawSpec.", "(cost SimpleCodec.", "(cost FastCodec.", "(cost RawApp.self-test "))]
+    require(any(line.startswith("(cost DeflateCore.") for line in costs), "missing core costs")
+    require(all("(heap (bound 0) (charged 0) (inferred 0)" in row for row in costs),
             "expected a checked zero heap budget in every codec function and self-test")
     for row in costs:
         name = row.split()[1]
@@ -158,4 +190,5 @@ def main(tmp):
 
 
 if __name__ == "__main__":
+    check_proofs(sys.argv[2], Path(sys.argv[1]))
     main(Path(sys.argv[1]))

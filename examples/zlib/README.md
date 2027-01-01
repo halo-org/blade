@@ -6,7 +6,8 @@ pipe a stream between two implementations:
 
 ```sh
 ./bootstrap.sh build
-build/blade test --nonfunc examples/zlib/*.blade -o build/raw
+build/blade prove examples/zlib/*.blade
+build/blade test --nonfunc examples/zlib/*.blade examples/zlib/adapters/*.blade -o build/raw
 build/blade verify build/raw
 printf 'red green red green\n' | build/raw deflate-fast | build/raw inflate-reference
 ```
@@ -54,14 +55,54 @@ heap.
   codes fall back to the simple decoder. Lookahead can extend past the end
   with zero bits, but consumption cannot.
 
+## What the proof covers
+
+Run `build/blade prove examples/zlib/*.blade` to check `codec.blade`. To
+replay certificates, create an empty directory and add `--cache=DIR` after
+`prove`. The kernel checks six executable helpers and the following model
+of stored data, literals and LZ77 matches:
+
+- `Source` records input bytes and proposed matches. `encode` discards
+  the matched bytes, keeping only a distance and a count. `valid` requires
+  an in-range match and checks each proposed byte against the growing
+  prefix. It does not assume that decoding the stream recovers the input.
+- `ref-decode` reconstructs bytes over `Seq u8`. A back-reference reads
+  at `len(prefix) - distance` **after each append**. For example, with
+  prefix `ABC`, distance 3 and length 6, the result is `ABCABCABC`.
+  `replay-run` proves this forward copy agrees with the proposed bytes
+  by induction on the run, including when the copy overlaps itself.
+- `token-round-trip` proves that for any valid plan `s`,
+  `ref-decode(encode(s)) == bytes-of(s)`. The stored case also has a
+  theorem for arbitrary input bytes, without a match premise.
+- `grouped-decode` proves that processing single literals, literal pairs
+  and back-references in groups gives the same bytes as decoding the
+  flattened token stream. `fast-round-trip` applies this to any grouping
+  of the encoded tokens for a valid plan.
+
+The executable helpers check match ranges, scan candidate matches, write
+stored lengths and pack lookup fields. For instance, the range predicate
+used by the emitter also appears in the model. The prefix scan proof
+bounds its result and checks a mismatch at any early stop; it does not
+prove that all preceding bytes matched.
+
+The byte-stream implementations in `adapters/` use the shared `Deflate`
+and `Inflate` contracts exported by `RawSpec` for capacity and status
+conditions. These are **not** end-to-end kernel proofs of RFC 1951. The
+connection from input bytes to a valid plan and from packed bits to the
+right tokens, including Huffman parsing, table construction, error handling
+and I/O, is tested rather than proved. `--nonfunc` checks resource bounds;
+`verify` checks the executable, not that connection.
+
 ## Differential checks and throughput
 
 Run `examples/zlib/check.sh` from the repository root. The harness needs a
 C compiler, zlib headers and library, and Python 3 with zlib support. The
 Blade executable does not link to libz.
 
-The script checks the native executable and heap budgets. It tests malformed
-streams and compares decoded bytes in both directions on the nine corpora
+The script rejects twelve proof mutations with a populated cache, checks
+heap budgets and compares the executable byte for byte with a build that
+omits all ghost declarations. It tests 512 seeded streams and malformed
+inputs, then compares bytes in both directions on the nine corpora
 from `bench/ref_c/zlib_ref.c --dump`. These are functional tests, not proofs
 of round-trip correctness. The throughput table reports median decimal MB/s
 for five timed batches of 1 MiB of uncompressed data. Both decoders in the
