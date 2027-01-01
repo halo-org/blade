@@ -675,8 +675,7 @@
     (uses (write c))
     (bounds (stack 1104) (steps 8796093022208))
 
-    (when (or (== t from) (and (== from 14) (either (kind c id) Tok.If Tok.Body)))
-      (return unit))
+    (when (or (== t from) (== from 14)) (return unit))
     (when (and (descriptor t) (== (elem t) (elem from)))
       (when (shape-is from 4)
         (reject-if c id 43 (and (shape-is t 3) (shared-source c id)))
@@ -3061,6 +3060,122 @@
     (propagate-escape c (at c.flow (next-index id)))
     (bind c.out (- (u32 (at c.pc id)) 4)))
 
+  (fn answer-bit ((c (ref Driver)) (d u64) (index u64)) bool
+    (uses (read c))
+    (bounds (stack 64) (steps 512))
+
+    (and
+      (nonzero-word (& (u64 (at c.flow d)) (<< (u64 1) index)))
+      (aggregate-value (at c.catches index answer))))
+
+  (fn answer-position ((c (ref Driver)) (first u64)) u64
+    (uses (read c))
+    (bounds (stack 128) (steps 32768))
+
+    (let (mut pos) (select-word (aggregate-value c.result-type) 24 16))
+    (for j first c.tags
+      (when (answer-bit c c.current j) (set! pos (+ pos 8))))
+
+    pos)
+
+  (fn push-answers ((c (ref Driver)) (d u64)) u64
+    (uses (write c))
+    (bounds (stack 208) (steps 2097152))
+
+    (let (mut bytes) (type u64))
+    (for j 0 c.tags
+      (when (answer-bit c d j)
+        (let dest (ref (at c.catches j)))
+        (if (== dest.owner c.current)
+          (body
+            (offset c.out 0x058d48 (at c.flow (>> dest.prefix 32))))
+          (body
+            (offset c.out 0x058b48 (answer-position c (next-index j)))))
+        (byte c.out 0x50)
+        (set! bytes (+ bytes 8))))
+
+    bytes)
+
+  (fn result-nominal ((c (ref Driver)) (id u64) (ty u64)) u64
+    (uses (read c))
+    (bounds (stack 1088) (steps 17592186044416))
+
+    (when (< ty 256)
+      (when (kind-is c id Tok.Handle) (return (at c.flow id)))
+      (when
+        (and (kind-is c id Tok.Head) (== (& (node-flags c id) 0xfffff000) 0x40000000))
+        (let d (find-decl c id))
+        (when (kind-is c d Tok.Fn) (return (nominal-type c (after-second c d))))))
+    (nominal-value c id ty))
+
+  (fn merge-answer ((c (ref Driver)) (index u64) (id u64) (actual u64)) u64
+    (uses (write c))
+    (bounds (stack 1168) (steps 1125899906842624))
+
+    (let expected (at c.catches index answer))
+    (when (== actual 14) (return expected))
+    (let site (>> (at c.catches index prefix) 32))
+    (let source
+      (select-word
+        (or (== id (next-index site)) (and (== actual 11) (nonzero-word expected)))
+        (at c.pc site) id))
+    (when (and c.matches (between actual 2 9))
+      (let nominal (result-nominal c id actual))
+      (when (and (nonzero-word (at c.flow site)) (!= nominal (at c.flow site)))
+        (fx-error c source
+          (previous-index source) "escape type differs from handle result"))
+      (set! (at c.flow site) nominal))
+    (when
+      (and
+        (== actual 11)
+        (between expected 2 9)
+        (kind-is c id Tok.Integer)
+        (> (number c id) (maximum (u32 expected))))
+      (fx-error c id 0 "escape literal out of range"))
+    (when
+      (and
+        (outside actual 1 11)
+        (!= actual 13)
+        (not (and (>= actual 256) (shape-is actual 0))))
+      (fx-error c source
+        (previous-index source) "escape type differs from handle result"))
+    (when (or (zero-word expected) (and (== expected 11) (between actual 2 9)))
+      (when (!= id (next-index site)) (set! (at c.pc site) id))
+      (set! (at c.catches index answer) actual)
+      (return actual))
+    (when (and (!= expected actual) (or (!= actual 11) (outside expected 2 9)))
+      (fx-error c source
+        (previous-index source) "escape type differs from handle result"))
+    expected)
+
+  (fn finish-answer ((c (ref Driver)) (id u64) (normal u64)) u64
+    (uses (write c))
+    (bounds (stack 1288) (steps 2251799813685248))
+
+    (let index (previous-index (node-flags c id)))
+    (let dest (ref (at c.catches index)))
+    (when (zero-word dest.answer)
+      (bind-chain c.out dest.jumps false)
+      (return normal))
+    (let answer (merge-answer c index (next-index id) normal))
+    (when (!= normal 14)
+      (convert c answer normal (next-index id) false)
+      (when (aggregate-value answer) (store c answer (at c.flow id) (next-index id))))
+    (bind-chain c.out dest.jumps false)
+    (when (aggregate-value answer) (result-slot c id (at c.flow id)))
+    answer)
+
+  (fn write-answer ((c (ref Driver)) (tag u64) (answer u64)) unit
+    (uses (write c))
+    (bounds (stack 1224) (steps 4398046511104))
+
+    (let dest (answer-position c tag))
+    (byte c.out 0xff)
+    (offset c.out 0x35 dest)
+    (byte c.out 0x5f)
+    (copy-object c (type-width c answer) true)
+    (offset c.out 0x058b48 dest))
+
   (fn invoke ((c (ref Driver)) (d u64) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
     (bounds (stack 173088) (steps 288230376151711744))
@@ -3082,7 +3197,7 @@
         (let t (resolve-type c (second-index v)))
         (when (not (and c.inline-guards c.frame-ops (zero-scalar c arg t)))
           (let from (expression c arg))
-          (when (and (!= t from) (not (descriptor t)))
+          (when (and (neither from t 14) (not (descriptor t)))
             (when (or (!= from 11) (outside t 2 9))
               (die-type c arg 21 "enum payload type mismatch" t from))
             (when
@@ -3168,6 +3283,7 @@
     (let (mut bytes) (<< (- c.prefix prefix) 3))
     (set! c.prefix prefix)
     (when (!= arg end) (die-arity c id d 32 0 end))
+    (when (nonzero-word c.tags) (set! bytes (+ bytes (push-answers c d))))
     (when (aggregate-value t)
       (let off (reserve c (type-width c t)))
       (if (ends-in-return c (last-child c d))
@@ -3322,7 +3438,8 @@
     (when (nonzero-word t)
       (arity c id 1)
       (let from (expression c (next-index id)))
-      (when (or (>= from 256) (== from 14) (== t 14))
+      (when (and (== from 14) (!= t 14)) (return 14))
+      (when (or (>= from 256) (== t 14))
         (die-type c id 35 "invalid type conversion" t from))
       (when (== t 13)
         (when (== from 13) (return t))
@@ -3645,7 +3762,8 @@
       (let done (jump c 0xe9))
       (bind o no)
       (let other-ty (expression c (next c b)))
-      (when (!= other-ty ty)
+      (when (== ty 14) (set! ty other-ty))
+      (when (neither other-ty ty 14)
         (die-type c (next c b) 21 "'select' branch type mismatch" ty other-ty))
       (bind o done)
       (when (and (shape-is ty 1) (or (shared-source c b) (shared-source c (next c b))))
@@ -3764,7 +3882,10 @@
       (let _ (expression c a))
       (le24 o 0xc78948)
       (syscall o (select-word closing 3 231))
-      (return 9))
+      (when closing (return 9))
+      (reg-literal c FreeAccumulator 0)
+      (trap-test c 0x840fc08548)
+      (return 14))
     (return 0))
 
   (fn normalize-bool ((o (ref Buffer)) (k u64) (left bool)) u64
@@ -3778,6 +3899,21 @@
     (when (nonzero-word cc) (return cc))
     (le o 0xc0950fc08548 6)
     (return 5))
+
+  (fn stops ((c (ref Driver)) (stmt u64)) bool
+    (uses (read c))
+    (bounds (stack 1264) (steps 17592186044416))
+
+    (when (kind-is c stmt Tok.Assert)
+      (return
+        (or
+          (== (node-flags c stmt) 0xffffffff)
+          (kind-is c (next-index stmt) Tok.False))))
+    (when (kind-is c stmt Tok.Let) (set! stmt (second-index stmt)))
+    (when (neither (kind c stmt) Tok.Head Tok.Call) (return false))
+    (let d (find-decl c stmt))
+    (when (zero-word d) (return (equal (word c stmt) "exit-group")))
+    (and (kind-is c d Tok.Fn) (== (resolve-type c (after-second c d)) 14)))
 
   (fn value-block ((c (ref Driver)) (id u64)) u64
     (stack-fuel 1)
@@ -3797,14 +3933,16 @@
         (body
           (set! result-type (expression c i))
           (when c.matches
-            (set! (at c.nodes id flat) (| NominalMark (nominal-value c i result-type))))
+            (set!
+              (at c.nodes id flat)
+              (| NominalMark (result-nominal c i result-type))))
           (when (and (shape-is result-type 1) (shared-source c i)) (mark-shared c id)))
         (body
           (statement c i k)
           (when
             (or
               (either k Tok.Return Tok.Escape)
-              (and (== k Tok.Assert) (== (node-flags c i) 0xffffffff)))
+              (and (in-triple k Tok.Assert Tok.Let Tok.Call) (stops c i)))
             (set! result-type 14))))
       (set! i (next c i)))
 
@@ -3858,7 +3996,7 @@
     (bounds (stack 172768) (steps 288230376151711744))
 
     (let ty (expression c id))
-    (when (!= ty 1) (die-type c id 45 "condition must have type 'bool'" 1 ty)))
+    (when (neither ty 1 14) (die-type c id 45 "condition must have type 'bool'" 1 ty)))
 
   (fn value-if ((c (ref Driver)) (id u64)) u64
     (uses (write c))
@@ -3945,12 +4083,10 @@
     (when (== k Tok.Handle)
       (let dest (ref (at c.catches (previous-index (node-flags c id)))))
       (set! dest.prefix (tagged-word id c.prefix))
+      (when (aggregate-value dest.answer)
+        (set! (at c.flow id) (reserve c (type-width c dest.answer))))
       (let answer (expression c a))
-      (when (outside answer 1 11)
-        (fx-error c id a "escape requires a scalar or unit handle result"))
-      (set! dest.answer answer)
-      (bind-chain c.out dest.jumps false)
-      (return answer))
+      (return (finish-answer c id answer)))
     (when (either k Tok.And Tok.Or)
       (when (and c.release (membership c id)) (return 1))
       (condition c a)
@@ -5024,7 +5160,7 @@
           (set! t (expression c b))
           (when (discard-binding c id) (return unit))
           (when c.matches
-            (set! nominal (nominal-value c b t))
+            (set! nominal (result-nominal c b t))
             (when (>= (node-flags c a) 0x80000000) (check-match c id nominal t))))
         (body
           (set! t (resolve-type c b))
@@ -5094,11 +5230,10 @@
       (return unit))
     (when (== k Tok.Escape)
       (let tag (node-flags c id))
-      (let answer (at c.catches (previous-index tag) answer))
       (let actual (expression c a))
-      (when (and (!= answer actual) (or (!= actual 11) (outside answer 2 9)))
-        (fx-error c a id "escape type differs from handle result"))
+      (let answer (merge-answer c (previous-index tag) a actual))
       (convert c answer actual a false)
+      (when (aggregate-value answer) (write-answer c tag answer))
       (le o (| 0xba (<< (u64 tag) 8)) 5)
       (when (nonzero-word c.prefix) (emit-imm c 0xc48348 (<< c.prefix 3)))
       (return (finish-frame c c.saves)))
@@ -5488,10 +5623,16 @@
     (bounds (stack 173744) (steps 288230376151711744))
 
     (reject-if c id 41 (neither (kind c id) Tok.Body Tok.When))
-    (when (and (== (node-flags c id) Destination.Tail) (neither c.result-type 10 14))
+    (when (and (== (node-flags c id) Destination.Tail) (!= c.result-type 10))
       (let (mut terminal) (type u64 Tok.Body))
       (when (< (next-index id) (next c id)) (set! terminal (kind c (last-child c id))))
-      (when (not (in-triple terminal Tok.Return Tok.If Tok.Escape))
+      (when
+        (and
+          (not (in-triple terminal Tok.Return Tok.If Tok.Escape))
+          (not
+            (and
+              (in-triple terminal Tok.Assert Tok.Let Tok.Call)
+              (stops c (last-child c id)))))
         (die-type c id 21 "missing result in tail block" c.result-type 10)))
     (let saved c.top)
     (let caller c.spills)
@@ -5647,8 +5788,15 @@
     (set! c.frame 0)
     (let ret (after-second c d))
     (set! c.result-type (emission-type c ret))
+    (when
+      (and
+        (nonzero-word (& (node-flags c d) 0x40000000))
+        (>= c.result-type 256)
+        (shape-is c.result-type 0)
+        (not (owned-answer c c.result-type)))
+      (fx-error c ret d "handler state cannot escape through the result"))
     (let (mut p) (third-index d))
-    (let base (select-word (aggregate-value c.result-type) 24 16))
+    (let base (answer-position c 0))
     (while (< p ret)
       (decreases (- ret p))
       (local c p (emission-type c (next-index p)) 0)
@@ -5789,6 +5937,44 @@
 
     (return true))
 
+  (fn infer-answers ((c (ref Driver))) unit
+    (uses (write c))
+    (bounds (stack 173456) (steps 612489549322387456))
+
+    (let tuned c.tuned)
+    (let release c.release)
+    (let start c.out.used)
+    (let cleanup c.cleanup)
+    (let log c.string-log)
+    (set! c.string-log (window log 0 0))
+    (set! c.tuned false)
+    (set! c.release false)
+    (for back 0 c.globals
+      (let d (at c.decl (- c.globals (next-index back))))
+      (when
+        (and
+          (kind-is c d Tok.Fn)
+          (nonzero-word (& (node-flags c d) 0x40000000))
+          (nonzero-word (at c.flow d)))
+        (function c d false)
+        (set! c.out.used start)
+        (set! c.sites 0)
+        (set! c.links 0)
+        (set! c.fresh 0)
+        (set! c.held-word 0)))
+
+    (for j 0 c.tags
+      (let answer (at c.catches j answer))
+      (when (and (aggregate-value answer) (not (owned-answer c answer)))
+        (fx-error c (at c.catches j owner) 0 "cannot escape a loan through a handle"))
+      (set! (at c.catches j jumps) 0))
+
+    (set! c.cleanup cleanup)
+    (set! c.tuned tuned)
+    (set! c.release release)
+    (set! c.string-log log)
+    (set! (at (view-as u64 c.relocs) 0) 0))
+
   (fn emit-core ((c (ref Driver)) (entry u64) (pages (mut-slice u8))) bool
     (uses linux (write c pages))
     (bounds (stack 173952) (steps 648518346341351424))
@@ -5811,6 +5997,7 @@
     (when (not c.tuned)
       (fixed o "483b4808 0f83d4ffffff 0fb6d2 480fafca 480308 4891 c3"))
     (let first o.used)
+    (when (nonzero-word c.tags) (infer-answers c))
     (let types (not (or c.effects c.tuned c.trace)))
     (when (or types (pool-strings c))
       (let pool (window c.values 1 (<< 1 StringPoolBits)))

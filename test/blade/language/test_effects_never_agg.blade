@@ -1,0 +1,201 @@
+(module Answers
+  (export main)
+  (import)
+
+  (struct Pair
+    (a u64)
+    (b u64)
+    (c u64))
+
+  (struct Log
+    (n u64))
+
+  (enum Outcome u8
+    (Ok 0 Pair)
+    (Err 1 u64))
+
+  (enum Maybe u8
+    (None 0)
+    (Some 1 u64))
+
+  (enum Tag u8
+    (Ready 0)
+    (Done 1))
+
+  (effect Fail
+    (op abort ((n u64)) never))
+
+  (effect Stop
+    (op stop () never))
+
+  (effect Audit
+    (op note ((n u64)) unit))
+
+  (effect Values
+    (op read-pair ((n u64)) Pair)
+    (op read-outcome () Outcome))
+
+  (fn leave ((n u64)) never
+    (uses Fail)
+
+    (Fail.abort n))
+
+  (fn no-result () never
+    (uses Stop)
+
+    (let _ (Stop.stop)))
+
+  (fn unreachable () never
+    (assert false))
+
+  (fn early ((stop bool)) never
+    (uses Stop Fail)
+
+    (if stop (no-result) (leave 6)))
+
+  (fn leaf ((n u64)) Pair
+    (uses Stop Fail Audit)
+
+    (defer
+      (Audit.note 2))
+    (let chosen (if (< n 2) (early (== n 0)) n))
+    (Pair chosen 4 5))
+
+  (fn outer ((n u64)) Pair
+    (uses Stop Fail Audit)
+
+    (defer
+      (Audit.note 3))
+    (Audit.note 1)
+    (let result (leaf n))
+    (Audit.note 7)
+    result)
+
+  (fn choose-rows ((log (mut-ref Log)) (n u64)) Outcome
+    (uses (write log))
+
+    (handle
+      (Ok (handle (outer n)
+          (with Stop
+            (op stop () never
+              (escape (Pair 11 12 13))))))
+      (with Fail
+        (op abort ((n u64)) never
+          (let answer (Ok (Pair n 21 22)))
+          (escape answer)))
+      (with Audit (state log)
+        (op note ((n u64)) unit
+          (set! log.n (+ (* log.n 10) n))
+          unit))))
+
+  (fn check-row ((n u64) (a u64) (b u64) (c u64) (events u64)) unit
+    (mut log (type Log))
+    (let result (choose-rows (mut-ref log) n))
+    (assert (== log.n events))
+    (let pair (payload result Ok))
+    (assert (and (== pair.a a) (== pair.b b) (== pair.c c)))
+    unit)
+
+  (fn replace () Pair
+    (uses Stop Fail)
+
+    (defer
+      (leave 62))
+    (Stop.stop))
+
+  (fn replaced () Pair
+    (handle (handle (replace)
+        (with Stop
+          (op stop () never
+            (escape (Pair 1 2 3)))))
+      (with Fail
+        (op abort ((n u64)) never
+          (escape (Pair 60 61 n))))))
+
+  (fn read-values ((n u64)) Outcome
+    (uses Values)
+
+    (let pair (Values.read-pair n))
+    (let extra (try (Values.read-outcome)))
+    (Ok (Pair pair.b extra.c (+ pair.a extra.a))))
+
+  (fn stateful ((log (mut-ref Log)) (n u64)) Outcome
+    (uses (write log))
+
+    (handle (read-values n)
+      (with Values (state log)
+        (op read-pair ((n u64)) Pair
+          (set! log.n (+ log.n 1))
+          (when (== n 0) (escape (Err log.n)))
+          (Pair 31 n log.n))
+        (op read-outcome () Outcome
+          (set! log.n (+ log.n 1))
+          (Ok (Pair 17 32 log.n))))))
+
+  (fn branch ((n u64)) Maybe
+    (uses Fail)
+
+    (let a (cond
+        (on (== n 0) (leave 40))
+        (body
+          n)))
+    (let b (match (Some a)
+        (case None (leave 41))
+        (case (Some v) v)))
+    (let c (or-else (if (== b 1) (None) (Some b)) (leave 42)))
+    (let d (select (== c 4) (leave 44) c))
+    (Some (try (if (== d 2) (leave 43) (Some d)))))
+
+  (fn fallbacks ((n u64)) u64
+    (let result
+      (handle (branch n)
+        (with Fail
+          (op abort ((n u64)) never
+            (escape (Some n))))))
+    (or-else result 0))
+
+  (fn status ((ok bool)) Tag
+    (uses Fail)
+
+    (if ok Tag.Done (leave 1)))
+
+  (fn done ((ok bool)) bool
+    (let tag
+      (handle (status ok)
+        (with Fail
+          (op abort ((n u64)) never
+            (escape Tag.Ready)))))
+    (match tag
+      (case Ready false)
+      (case Done true)))
+
+  (fn main () u64
+    (assert (if (done false) (unreachable) (done true)))
+    (let replacement (replaced))
+    (assert (and (== replacement.a 60) (== replacement.b 61) (== replacement.c 62)))
+    (check-row 0 11 12 13 123)
+    (check-row 1 6 21 22 123)
+    (check-row 2 2 4 5 1273)
+    (mut log (type Log (Log 1)))
+    (let result (stateful (mut-ref log) 23))
+    (let pair (payload result Ok))
+    (assert (and (== pair.a 23) (== pair.b 3) (== pair.c 48)))
+    (let failed (stateful (mut-ref log) 0))
+    (assert (and (== (payload failed Err) 4) (== log.n 4)))
+    (assert (== (fallbacks 0) 40))
+    (assert (== (fallbacks 1) 42))
+    (assert (== (fallbacks 2) 43))
+    (assert (== (fallbacks 3) 3))
+    (assert (== (fallbacks 4) 44))
+    (let x (handle (leave 8)
+        (with Fail
+          (op abort ((n u64)) never
+            (escape (+ n 1))))))
+    (assert (== x 9))
+    (let p
+      (handle (leave 9)
+        (with Fail
+          (op abort ((n u64)) never
+            (escape (Pair n 50 51))))))
+    (assert (and (== p.a 9) (== p.b 50) (== p.c 51)))
+    0))
