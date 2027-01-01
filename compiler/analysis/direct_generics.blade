@@ -1,6 +1,6 @@
 (module DirectGenerics
   (export record-align pending-layout formal infer-layout instantiate
-    validate-needed-rows)
+    validate-needed-rows settle-qualities)
   (import DirectContext DirectStatic Check Diag Lex Parse X64)
 
   (fn following ((id u64)) u64
@@ -831,7 +831,14 @@
           (when (substitution-candidate field-kind (kind c i))
             (let key (formal c t i))
             (when (nonzero-word key) (set! id (+ r (- key t)))))
-          (copy-token c (+ i offset) i id (+ offset (next c i))))
+          (copy-token c (+ i offset) i id (+ offset (next c i)))
+          (when
+            (and
+              (== (kind c i) Tok.Name)
+              (== (& (at c.nodes i flat) 0xfff00000) SecretType))
+            (set!
+              (at c.nodes (+ i offset) flat)
+              (| (at c.nodes (+ i offset) flat) SecretType))))
 
         (when (== field-kind Tok.Head)
           (if record
@@ -846,6 +853,7 @@
 
     (set! c.count j)
     (finish-form c d)
+    (add-labels c d (type-labels c t))
     (when (and (not record) (not (has-payload c d))) (generic-error c (following r)))
     (instance-size c r (- j d))
     (return d))
@@ -1186,7 +1194,15 @@
       (copy-token c
         (+ delta i) i
         (specialized-name c t r i first (< i type-end) code)
-        (+ delta (next c i))))
+        (+ delta (next c i)))
+      (when
+        (and
+          (< i type-end)
+          (== (kind c i) Tok.Name)
+          (== (& (at c.nodes i flat) 0xfff00000) SecretType))
+        (set!
+          (at c.nodes (+ i delta) flat)
+          (| (at c.nodes (+ i delta) flat) SecretType))))
 
     (when (== c.entry r) (set! c.entry d))
     (instance-size c r (- (+ delta template-end) d))
@@ -1345,6 +1361,117 @@
 
     (generic-error c pending))
 
+  (fn member-qualities ((c (ref Driver)) (i u64)) u16
+    (uses (read c))
+    (bounds (stack 1352) (steps 562949953421312))
+
+    (let ty (quality-type c i))
+    (when (and (descriptor ty) (!= (& (type-qualities c (elem ty)) MustConsume) 0))
+      (die-msg c i 24 "invalid ownership" "dynamic slice of a must-consume element"
+        "use a fixed array or a loan to a single value"))
+    (let (mut bits) (type-qualities c ty))
+    (let (mut name) i)
+    (when (!= (kind c name) Tok.Name) (set! name (following name)))
+    (when (and (< (elem ty) 256) (== (primitive (word c name)) 0))
+      (set! bits (| bits NotBytes)))
+    (when (!= (& (| (at c.nodes i flat) (at c.nodes name flat)) SecretType) 0)
+      (set! bits (| bits SecretBit NotBytes)))
+    bits)
+
+  (fn instance-qualities ((c (ref Driver)) (r u64) (validate bool)) u16
+    (uses (read c))
+    (bounds (stack 1464) (steps 1125899906842624))
+
+    (let t (resolve c (second-index r)))
+    (let exported (and validate (published c t)))
+    (let (mut f) (third-index t))
+    (let stop (u64 (after-second c t)))
+    (let (mut a) (third-index r))
+    (let (mut bits) (type u16))
+    (assert (<= stop 1048576))
+    (for i f stop
+      (when (== i f)
+        (let permissions (>> (at c.pc f) 32))
+        (when
+          (and
+            (== (kind c f) Tok.Name)
+            (!= (& (at c.nodes f flat) 0xfff00000) 0x00300000)
+            (or exported (!= (& permissions 512) 0)))
+          (let q (member-qualities c a))
+          (when (and exported (!= (& (u64 q) 15 (^ permissions 15)) 0))
+            (die-msg c a 24 "invalid generic permissions"
+              "type argument exceeds the exported permissions"
+              "grant the required qualities in the formal's allow list"))
+          (when (!= (& permissions 512) 0) (set! bits (| bits q))))
+        (set! a (next c a))
+        (set! f (next c f))))
+
+    bits)
+
+  (fn inherited-qualities ((c (ref Driver)) (d u64)) u16
+    (uses (read c))
+    (bounds (stack 1576) (steps 4503599627370496))
+
+    (let record (== (kind c d) Tok.Struct))
+    (let (mut bits) (type-labels c d))
+    (let (mut f) (members c d))
+    (when (or (not record) (!= f (after-second c d))) (set! bits (| bits NotBytes)))
+    (let request (at c.symbol d))
+    (when (and (!= request 0) (== (kind c request) Tok.Instance))
+      (set! bits (| bits (instance-qualities c request false))))
+    (let end (u64 (next c d)))
+    (assert (<= end 1048576))
+    (for i f end
+      (when (== i f)
+        (let ty (+ f 1 (u64 (not record))))
+        (when (< ty (next c f)) (set! bits (| bits (member-qualities c ty))))
+        (set! f (next c f))))
+
+    (when (!= bits 0) (set! bits (| bits NotBytes)))
+    bits)
+
+  (fn settle-qualities ((c (ref Driver))) unit
+    (uses (write c))
+    (bounds (stack 1672) (steps 18014398509481984))
+    (spec
+      (ensures (all-structural-qualities c.nodes c.symbol c.decl c.globals)))
+
+    (when (not (quality-input c)) (return unit))
+    (let globals (u64 c.globals))
+    (assert (<= globals 4096))
+    (for round 0 globals
+      (invariant (<= round globals))
+      (let (mut changed) false)
+      (for j 0 globals
+        (invariant (<= j globals) (< round globals))
+        (let d (at c.decl j))
+        (when (in-pair (kind c d) Tok.Enum Tok.Struct)
+          (let mask (inherited-qualities c d))
+          (when (!= mask (type-labels c d))
+            (add-labels c d mask)
+            (set! changed true))))
+
+      (when (not changed) (return unit))))
+
+  (fn validate-permissions ((c (ref Driver)) (requests (slice u64))) unit
+    (uses (read c requests))
+    (bounds (stack 1544) (steps 4503599627370496))
+
+    (let globals (u64 c.globals))
+    (assert (<= globals 4096))
+    (for j 0 globals
+      (invariant (<= j globals))
+      (let d (at c.decl j))
+      (let (mut r) (at requests j))
+      (when
+        (and
+          (in-pair (kind c d) Tok.Struct Tok.Enum)
+          (!= (at c.symbol d) 0)
+          (== (kind c (at c.symbol d)) Tok.Instance))
+        (set! r (at c.symbol d)))
+      (when (!= r 0)
+        (let _ (instance-qualities c r true)))))
+
   (fn instantiate ((c (ref Driver))) unit
     (uses linux (write c))
     (bounds (stack 2896) (steps 1152921504606846976))
@@ -1371,6 +1498,8 @@
       (invariant (<= j 4097))
       (when (>= j c.globals)
         (bind-globals c)
+        (settle-qualities c)
+        (validate-permissions c requests)
         (instance-graph c requests)
         (return unit))
       (when (nonzero-word (at requests j))

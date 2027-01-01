@@ -1,0 +1,413 @@
+(module TestTypeQualities
+  (export main)
+  (import Process)
+
+  (const Types
+    (slice u8)
+    "(struct Key (sealed linear) (hi u64) (lo u64)) (struct Ticket (no-copy) (id u64)) (struct Envelope (key Key) (tag u64)) (struct Badge (linear) (id u64))")
+
+  (const Methods
+    (slice u8)
+    "(fn destroy ((key Key)) unit (let (a b) key) unit) (fn eat ((key Key)) u64 (let (a b) key) (+ a b)) (fn read-key ((key (ref Key))) u64 (uses (read key)) key.hi) (fn take ((t Ticket)) u64 t.id)")
+
+  (const Prelude (slice u8) "(module Probe (export main) (import)")
+
+  (const Suffix (slice u8) ") (fn main () u64 (probe true (Key 17 25))))")
+
+  (fn trial
+    ((s (ref Launch))
+      (cc (slice u8))
+      (label (slice u8))
+      (extra (slice u8))
+      (src (slice u8))
+      (status u64)
+      (answer u64)) unit
+    (uses linux (write s) (read cc label extra src))
+    (bounds (stack 98304) (heap 1048576) (steps 180143985094819840))
+
+    (let image (path s "@/probe"))
+    (save (path s "@/probe.blade") src)
+    (let input (args extra "@/probe.blade"))
+    (require s (== (invoke s (args (args cc "check") input) false) status) label)
+    (when (!= status 0) (require s (has s.errors "error[E024]") label))
+    (for i 0 2
+      (let mode (select (== i 0) "--internal-dev" "build --nonfunc"))
+      (remove image)
+      (require s
+        (== (invoke s (args (args cc mode) (args input "-o @/probe")) false) status)
+        label)
+      (if (== status 0)
+        (body
+          (require s (== (invoke s (args cc "verify @/probe") false) 0) label)
+          (require s (== (invoke s "@/probe" false) answer) label))
+        (body
+          (require s (has s.errors "error[E024]") label)
+          (no-output s image)))))
+
+  (fn exercise
+    ((s (ref Launch))
+      (cc (slice u8))
+      (label (slice u8))
+      (code (slice u8))
+      (status u64)
+      (answer u64)) unit
+    (uses linux (write s) (read cc label code))
+    (bounds (stack 114688) (heap 2097152) (steps 360287970189639680))
+
+    (let prefix
+      (args (args Prelude Types) (args Methods "(fn probe ((b bool) (k Key)) u64")))
+    (trial s cc label "" (args prefix (args code Suffix)) status answer))
+
+  (fn ownership ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 67108864) (steps 9007199254740992000))
+
+    (exercise s cc "destructure" "(let (x y) k) (+ x y)" 0 42)
+    (exercise s cc "discard plain field" "(let (_ y) k) y" 0 25)
+    (exercise s cc "move to local" "(let x k) (eat x)" 0 42)
+    (exercise s cc "borrow then move" "(let x (read-key (ref k))) (destroy k) x" 0 17)
+    (exercise s cc "nested product" "(let e (Envelope k 1)) (let ((a b) t) e) (+ a b t)"
+      0 43)
+    (exercise s cc "named singleton"
+      "(destroy k) (let b (Badge 27)) (let (Badge id) b) id" 0 27)
+    (exercise s cc "no-copy transfer"
+      "(destroy k) (let t (Ticket 39)) (let moved t) (take moved)" 0 39)
+    (exercise s cc "no-copy may drop" "(destroy k) (let t (Ticket 39)) t.id" 0 39)
+    (exercise s cc "drop parameter" "0" 24 0)
+    (exercise s cc "discard binding" "(let _ k) 0" 24 0)
+    (exercise s cc "discard temporary" "(destroy k) (let _ (Key 0 0)) 0" 24 0)
+    (exercise s cc "read after move" "(destroy k) k.lo" 24 0)
+    (exercise s cc "borrow does not consume" "(read-key (ref k))" 24 0)
+    (exercise s cc "duplicate call" "(+ (eat k) (eat k))" 24 0)
+    (exercise s cc "copy no-copy" "(destroy k) (let t (Ticket 8)) (+ (take t) (take t))"
+      24 0)
+    (exercise s cc "move with live loan" "(let x (ref k)) (destroy k) (read-key x)" 24
+      0)
+    (exercise s cc "linear field discarded" "(let e (Envelope k 1)) (let (_ t) e) t" 24
+      0)
+    (exercise s cc "linear field dropped" "(let e (Envelope k 1)) (let (a t) e) t" 24 0)
+    (exercise s cc "partial move" "(let e (Envelope k 1)) (eat e.key)" 24 0)
+    (exercise s cc "reuse after destructuring" "(let (x y) k) (eat k)" 24 0))
+
+  (fn edges ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 67108864) (steps 9007199254740992000))
+
+    (exercise s cc "both branches" "(if b (eat k) (eat k))" 0 42)
+    (exercise s cc "early return" "(when b (return (eat k))) (eat k)" 0 42)
+    (exercise s cc "cleanup return" "(defer (destroy k)) (when b (return 33)) 0" 0 33)
+    (exercise s cc "move then assign"
+      "(let (mut x) (type Key k)) (destroy x) (set! x (Key 2 3)) (eat x)" 0 5)
+    (exercise s cc "replacement loop"
+      "(let (mut x) (type Key k)) (for i 0 2 (destroy x) (set! x (Key i 7))) (eat x)" 0
+      8)
+    (exercise s cc "join mismatch" "(when b (destroy k)) 0" 24 0)
+    (exercise s cc "early drop" "(when b (return 1)) (eat k)" 24 0)
+    (exercise s cc "conditional drop" "(if b (eat k) 0)" 24 0)
+    (exercise s cc "value join" "(let x (if b k (Key 1 2))) (eat x)" 24 0)
+    (exercise s cc "short circuit" "(let x (and b (== 42 (eat k)))) 0" 24 0)
+    (exercise s cc "loop back edge" "(for i 0 2 (destroy k)) 0" 24 0)
+    (exercise s cc "loop local drop" "(for i 0 3 (let x (Key i 1))) (eat k)" 24 0)
+    (exercise s cc "overwrite linear"
+      "(let (mut x) (type Key k)) (set! x (Key 2 3)) (eat x)" 24 0)
+    (exercise s cc "defer and consume" "(defer (destroy k)) (eat k)" 24 0)
+    (exercise s cc "slice linear elements" "(let x (window (ref k))) (eat k)" 24 0))
+
+  (const Failure
+    (slice u8)
+    "(effect Fail (op stop ((bad bool)) u64)) (fn risky ((k Key)) u64 (uses Fail)")
+
+  (const FailureMain
+    (slice u8)
+    ") (fn main () u64 (handle (risky (Key 1 2)) (with Fail (op stop ((bad bool)) u64 (escape 9))))))")
+
+  (fn unwinding ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 16777216) (steps 3602879701896396800))
+
+    (let prefix (args (args Prelude Types) (args Methods Failure)))
+    (trial s cc "cleanup on failure" ""
+      (args prefix (args "(defer (destroy k)) (Fail.stop true)" FailureMain)) 0 9)
+    (trial s cc "consume before failure" ""
+      (args prefix (args "(destroy k) (Fail.stop true)" FailureMain)) 0 9)
+    (trial s cc "consume only on success" ""
+      (args prefix (args "(let n (Fail.stop true)) (destroy k) n" FailureMain)) 24 0)
+    (trial s cc "duplicate cleanup" ""
+      (args prefix
+        (args "(defer (destroy k)) (destroy k) (Fail.stop true)" FailureMain)) 24 0))
+
+  (const Abort
+    (slice u8)
+    "(effect Abort (op abort () never)) (fn fail () never (uses Abort) (Abort.abort))")
+
+  (const Handled
+    (slice u8)
+    "(fn main () u64 (let k (handle (fail) (with Abort (op abort () never (let key (Key 15 27)) (escape key)))))")
+
+  (const Fallible (slice u8) "(fn fragile ((k Key)) never (uses Abort)")
+
+  (const Caller
+    (slice u8)
+    "(fail)) (fn main () u64 (handle (fragile (Key 1 2)) (with Abort (op abort () never (escape 19))))))")
+
+  (fn escapes ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 16777216) (steps 3602879701896396800))
+
+    (let prefix (args (args Prelude Types) (args Methods Abort)))
+    (trial s cc "linear answer" "" (args prefix (args Handled "(eat k)))")) 0 42)
+    (trial s cc "lost linear answer" "" (args prefix (args Handled "0))")) 24 0)
+    (trial s cc "escaping cleanup" ""
+      (args prefix (args Fallible (args "(defer (destroy k))" Caller))) 0 19)
+    (trial s cc "duplicate escaping cleanup" ""
+      (args prefix
+        (args Fallible (args "(defer (destroy k)) (defer (destroy k))" Caller))) 24 0)
+    (trial s cc "escape without cleanup" "" (args prefix (args Fallible Caller)) 24 0)
+    (trial s cc "caught cleanup" ""
+      (args prefix
+        "(fn main () u64 (let k (Key 17 25)) (let x (handle (body (defer (destroy k)) (fail)) (with Abort (op abort () never (escape 7))))) x))")
+      0 7)
+    (trial s cc "caught drop" ""
+      (args prefix
+        "(fn main () u64 (let x (handle (body (let k (Key 17 25)) (fail)) (with Abort (op abort () never (escape 7))))) x))")
+      24 0))
+
+  (const Generic (slice u8) "(module Probe (export main Box) (import)")
+
+  (const Phantom
+    (slice u8)
+    "(struct Box (generic (T (allow linear))) (id u64)) (instance Id Box Key)")
+
+  (const Owning
+    (slice u8)
+    "(struct Box (generic (T (allow linear))) (owns T) (id u64)) (instance Id Box Key)")
+
+  (fn generics ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 33554432) (steps 4503599627370496000))
+
+    (let prefix (args Generic Types))
+    (let use "(fn main () u64 (let i (Id 21)) (+ i.id i.id)))")
+    (trial s cc "non-owning argument" "" (args prefix (args Phantom use)) 0 42)
+    (trial s cc "explicit ownership" "" (args prefix (args Owning use)) 24 0)
+    (trial s cc "owned singleton" ""
+      (args prefix (args Owning "(fn main () u64 (let i (Id 21)) (let (Id x) i) x))")) 0
+      21)
+    (trial s cc "default generic permission" ""
+      (args prefix (args "(struct Box (generic T) (id u64)) (instance Id Box Key)" use))
+      24 0)
+    (trial s cc "insufficient permission" ""
+      (args prefix
+        (args
+          "(struct Box (generic (T (allow no-copy))) (id u64)) (instance Id Box Key)"
+          use)) 24 0)
+    (trial s cc "stored parameter" ""
+      (args prefix
+        "(struct Box (generic (T (allow linear))) (v T)) (instance Owned Box Key) (fn main () u64 (let o (Owned (Key 1 2))) 0))")
+      24 0)
+    (let local (args (args Prelude Types) Methods))
+    (trial s cc "private checked specialization" ""
+      (args local
+        "(fn keep (generic T) ((x T)) T x) (instance carry keep Key) (fn main () u64 (eat (carry (Key 11 31)))))")
+      0 42)
+    (trial s cc "copy in private generic" ""
+      (args local
+        "(fn keep (generic T) ((x T)) T (let y x) x) (instance carry keep Key) (fn main () u64 (eat (carry (Key 11 31)))))")
+      24 0)
+    (trial s cc "slice of wrapper" ""
+      (args local "(struct List (items (slice Envelope))) (fn main () u64 0))") 24 0)
+    (trial s cc "array inherits linear" ""
+      (args local "(fn bad ((a (array Key 2))) unit unit) (fn main () u64 0))") 24 0))
+
+  (const Choices (slice u8) "(module Probe (export main) (import Option Result)")
+
+  (const Requests
+    (slice u8) "(instance Maybe Option Key) (instance Outcome Result Key u64)")
+
+  (const Maybe
+    (slice u8)
+    "(fn maybe ((m Maybe)) u64 (match m (case Maybe.None 0) (case (Maybe.Some x) (eat x))))")
+
+  (const Outcome
+    (slice u8)
+    "(fn reply ((r Outcome)) u64 (match r (case (Outcome.Err n) n) (case (Outcome.Ok x) (eat x))))")
+
+  (const ChoiceMain
+    (slice u8)
+    "(fn main () u64 (+ (maybe (Maybe.Some (Key 1 2))) (reply (Outcome.Ok (Key 4 8))))))")
+
+  (fn choices ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 16777216) (steps 3602879701896396800))
+
+    (let prefix (args (args Choices Types) (args Methods Requests)))
+    (trial s cc "standard choices" "--std"
+      (args prefix (args (args Maybe Outcome) ChoiceMain)) 0 15)
+    (trial s cc "wildcard after payload" "--std"
+      (args prefix
+        (args
+          "(fn maybe ((m Maybe)) u64 (match m (case (Maybe.Some x) (eat x)) (case _ 0)))"
+          (args Outcome ChoiceMain))) 0 15)
+    (trial s cc "Option omitted payload" "--std"
+      (args prefix
+        (args "(fn maybe ((m Maybe)) u64 (match m (case Maybe.None 0) (case _ 0)))"
+          (args Outcome ChoiceMain))) 24 0)
+    (trial s cc "Result payload reuse" "--std"
+      (args prefix
+        (args Maybe
+          (args
+            "(fn reply ((r Outcome)) u64 (match r (case (Outcome.Err n) n) (case (Outcome.Ok x) (+ (eat x) (eat x)))))"
+            ChoiceMain))) 24 0)
+    (trial s cc "empty variant still linear" "--std"
+      (args prefix "(fn main () u64 (let empty (Maybe.None)) 0))") 24 0))
+
+  (const Kit
+    (slice u8)
+    "(module Kit (export Key make eat Wrapper wrap unwrap Tag tag) (import) (struct Key (sealed linear) (a u64) (b u64)) (fn make () Key (Key 17 25)) (fn eat ((k Key)) u64 (let (a b) k) (+ a b)) (enum Wrapper (sealed) u8 (Empty 0) (Full 1 Key)) (fn wrap ((k Key)) Wrapper (Full k)) (fn unwrap ((w Wrapper)) u64 (match w (case Empty 0) (case (Full k) (eat k)))) (enum Tag (sealed) u8 (On 1) (Off 0)) (fn tag () Tag Tag.On))")
+
+  (const Client (slice u8) "(module Client (export main) (import Kit) (fn main () u64")
+
+  (const Lib (slice u8) "@/lib.blade")
+
+  (fn modules ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 33554432) (steps 4503599627370496000))
+
+    (save
+      (path s Lib)
+      "(module Tools (export Token issue close) (import) (struct Token (sealed linear) (amount u64) (stamp u64)) (contract issue (params) (returns Token) (uses)) (fn issue () (Token 20 22)) (contract close (params (k Token)) (returns u64) (uses (read k))) (fn close (k) (let (x y) k) (+ x y)))")
+    (trial s cc "canonical payload owner" "--std @/lib.blade"
+      "(module Client (export main) (import Tools Option) (instance Box Option Token) (contract main (params) (returns u64) (uses)) (fn main () (let w (Box.Some (issue))) (match w (case Box.None (return 9)) (case (Box.Some x) (return (close x))))))"
+      0 42)
+    (save (path s Lib) Kit)
+    (trial s cc "owner public methods" Lib
+      (args Client "(unwrap (wrap (make)))))") 0 42)
+    (trial s cc "private constructor" Lib (args Client "(eat (Key 1 2))))") 24 0)
+    (trial s cc "private projection" Lib
+      (args Client "(let k (make)) (let x k.a) (eat k)))") 24 0)
+    (trial s cc "private destructuring" Lib
+      (args Client "(let k (make)) (let (a b) k) (+ a b)))") 24 0)
+    (trial s cc "private assignment" Lib
+      (args Client "(let (mut k) (type Key (make))) (set! k.a 1) (eat k)))") 24 0)
+    (trial s cc "private variant" Lib (args Client "(unwrap (Full (make)))))") 24 0)
+    (trial s cc "private match" Lib
+      (args Client "(match (wrap (make)) (case Empty 0) (case (Full x) (eat x)))))") 24
+      0)
+    (trial s cc "private tag" Lib (args Client "(let x Tag.Off) 0))") 24 0)
+    (trial s cc "tag conversion" Lib (args Client "(u64 (tag))))") 24 0))
+
+  (const Launcher
+    (slice u8)
+    "(export launch) (import) (fn launch (generic T (needs op ((i T)) T)) ((n T)) T (op n)))")
+
+  (const Capture
+    (slice u8)
+    "(struct Box (local) (v u64)) (fn main () u64 (let b (Box 32)) (launch (u64 1) (fn ((i u64)) (+ i b.v)))))")
+
+  (fn local-data ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 33554432) (steps 4503599627370496000))
+
+    (save (path s Lib) (args "(module Serial" Launcher))
+    (trial s cc "same-thread capture" Lib
+      (args "(module App (export main) (import Serial)" Capture) 0 33)
+    (save (path s Lib) (args "(module Parallel" Launcher))
+    (trial s cc "parallel capture" Lib
+      (args "(module App (export main) (import Parallel)" Capture) 24 0)
+    (save (path s Lib) (args "(module Tasks" Launcher))
+    (trial s cc "task capture" Lib
+      (args "(module App (export main) (import Tasks)" Capture) 24 0)
+    (save
+      (path s Lib)
+      "(module Data (export Box fresh) (import) (struct Box (local) (v u64)) (fn fresh () Box (Box 7)))")
+    (let task "(module Tasks (export main) (import Data)")
+    (trial s cc "local by value" Lib
+      (args task
+        "(fn spawn ((x Box)) u64 (uses (read x)) 0) (fn main () u64 (spawn (fresh))))")
+      24 0)
+    (trial s cc "local by reference" Lib
+      (args task
+        "(fn spawn ((x (ref Box))) u64 (uses (read x)) 0) (fn main () u64 (let x (fresh)) (spawn (ref x))))")
+      24 0))
+
+  (const Send
+    (slice u8)
+    "(module Parallel (export send) (import) (fn send ((xs (slice u8))) u64 (uses (read xs)) (len xs)))")
+
+  (const Thread
+    (slice u8)
+    "(module App (export main) (import Parallel) (struct Box (local) (id u64) (data (array u8 2))) (fn main () u64 (let (mut x) (type Box))")
+
+  (const Borrow
+    (slice u8)
+    "(module App (export main) (import Parallel) (struct Box (linear) (id u64) (data (array u8 2))) (fn dispose ((x Box)) unit (let (_ _) x) unit) (fn main () u64 (let (mut x) (type Box)) (let s (window x.data 0 2))")
+
+  (fn windows ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 16777216) (steps 3602879701896396800))
+
+    (save (path s Lib) Send)
+    (trial s cc "implicit local slice" Lib (args Thread "(send x.data)))") 24 0)
+    (trial s cc "window of local field" Lib
+      (args Thread "(let part (window x.data 0 2)) (send part)))") 24 0)
+    (trial s cc "move under window" Lib (args Borrow "(dispose x) (send s)))") 24 0)
+    (trial s cc "move after window" Lib
+      (args Borrow "(let n (send s)) (dispose x) n))") 0 2))
+
+  (const Edited
+    (slice u8)
+    "(module Library (export Key make) (import) (struct Key (linear) (a u64) (b u64)) (fn make () Key (Key 17 25)))")
+
+  (const Original
+    (slice u8)
+    "(module Library (export Key make) (import) (struct Key (a u64) (b u64)) (fn make () Key (Key 17 25)))")
+
+  (const Drop
+    (slice u8)
+    "(module App (export main) (import Library) (fn main () u64 (let k (make)) 0))")
+
+  (const Cleanup
+    (slice u8)
+    "(module Vault (export main) (import) (struct Handle (sealed linear) (bytes (array u8 32))) (contract close (params (k Handle)) (returns unit) (uses (read k))) (fn close (k) (let (Handle (mut bytes)) k) (zeroize (window bytes 0 32)) unit) (contract peek (params (k (ref Handle))) (returns u64) (uses (read k))) (fn peek (k) (u64 (at k.bytes 0))) (contract main (params) (returns u64) (uses)) (fn main () (let (mut k) (type Handle)) (defer (close k)) (peek (ref k))))")
+
+  (fn revisions ((s (ref Launch)) (cc (slice u8))) unit
+    (uses linux (write s) (read cc))
+    (bounds (stack 131072) (heap 16777216) (steps 3602879701896396800))
+
+    (trial s cc "borrow before deferred wipe" "" Cleanup 0 0)
+    (save (path s Lib) Original)
+    (save (path s "@/probe.blade") Drop)
+    (let command (args cc "session @/lib.blade @/probe.blade -o @/session"))
+    (let peer (open-peer s command))
+    (exchange s peer "(build)\n" "(ok rebuilt)\n")
+    (execute s "@/session" 0)
+    (exchange s peer "(build)\n" "(ok unchanged)\n")
+    (remove (path s "@/session"))
+    (save (path s Lib) Edited)
+    (exchange s peer "(build)\n" "")
+    (close-peer s peer 24)
+    (require s
+      (has s.errors "error[E024]") "changed quality must invalidate layout reuse")
+    (no-output s (path s "@/session")))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 524288) (heap 268435456) (steps 18446744073709551615))
+
+    (need (and (>= (argc) 2) (<= (argc) 3)) "pass a fresh workspace path [compiler]")
+    (let (mut session) (type Launch))
+    (let s (ref session))
+    (start s (argv 1))
+    (let (mut cc) (type (slice u8) release))
+    (when (== (argc) 3) (set! cc (argv 2)))
+    (ownership s cc)
+    (edges s cc)
+    (unwinding s cc)
+    (escapes s cc)
+    (generics s cc)
+    (choices s cc)
+    (modules s cc)
+    (local-data s cc)
+    (windows s cc)
+    (revisions s cc)
+    (return 0)))

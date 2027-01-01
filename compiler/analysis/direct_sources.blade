@@ -17,9 +17,35 @@
 
     (SourceFile path start end root marker))
 
-  (fn input-features ((c (ref Driver)) (src (slice u8)) (tree (slice Node))) bool
-    (uses (write c) (read src tree))
-    (bounds (stack 216) (steps 1099511627776))
+  (fn mark-singleton ((src (slice u8)) (tree (mut-slice Node)) (i u64)) unit
+    (uses (read src) (write tree))
+    (bounds (stack 192) (steps 274877906944))
+
+    (when (or (>= i (len tree)) (!= (at tree i kind) Tok.Head)) (return unit))
+    (let child (+ i 1))
+    (when (or (>= child (at tree i end)) (!= (at tree child end) (at tree i end)))
+      (return unit))
+    (let label (marker-name src tree i))
+    (when (or (< (at label 0) 65) (> (at label 0) 90)) (return unit))
+    (let n (u64 (at tree 0 end)))
+    (assert (<= n 1048576))
+    (let (mut d) (type u64 1))
+    (for j 1 n
+      (invariant (>= j 1))
+      (when (== j d)
+        (when
+          (and
+            (in-pair (at tree j kind) Tok.Struct Tok.Instance)
+            (equal (marker-name src tree (+ j 1)) label))
+          (set! (at tree i flat) NamedPattern)
+          (return unit))
+        (set! d (at tree j end))))
+
+    unit)
+
+  (fn input-features ((c (ref Driver)) (src (slice u8)) (tree (mut-slice Node))) bool
+    (uses (write c tree) (read src))
+    (bounds (stack 264) (steps 1099511627776))
 
     (let (mut patterns) false)
     (assert (<= (len tree) 1048576))
@@ -32,7 +58,14 @@
         (when (== kind Tok.Comptime) (set! c.folding true))
         (when (and (>= kind Tok.Effect) (<= kind Tok.Escape)) (set! c.effects true)))
       (when (and (== kind Tok.Let) (== (at tree (+ i 1) kind) Tok.Head))
+        (mark-singleton src tree (+ i 1))
         (set! patterns true))
+      (when
+        (and
+          (== kind Tok.Case)
+          (== (at tree (+ i 1) kind) Tok.Head)
+          (< (+ i 2) (at tree (+ i 1) end)))
+        (mark-singleton src tree (+ i 2)))
       (when (and (== kind Tok.Uses) (effect-row src tree i (at tree i end)))
         (set! c.effects true)))
 
@@ -1839,10 +1872,246 @@
         (view-as u8 tokens) c.files c.size))
     (len c.source))
 
+  (const MarkerDrop u32 0xffffffff)
+
+  (const MarkerAllow u32 256)
+
+  (const MarkerOwns u32 512)
+
+  (const MarkerSecret u32 1024)
+
+  (fn marker-name ((src (slice u8)) (tree (slice Node)) (i u64)) (slice u8)
+    (uses (read src tree))
+    (bounds (stack 64) (steps 128))
+
+    (window src (at tree i start) (at tree i size)))
+
+  (fn marker-bits ((labels u32)) u32
+    (bounds (stack 16) (steps 128))
+
+    (when (!= (& labels 2) 0) (set! labels (| labels 1)))
+    labels)
+
+  (fn mark-owned
+    ((src (slice u8)) (tree (slice Node)) (marks (mut-slice u32)) (g u64) (i u64)) bool
+    (uses (read src tree) (write marks))
+    (bounds (stack 184) (steps 140737488355328))
+
+    (let name (marker-name src tree (+ i 1)))
+    (let end (u64 (at tree g end)))
+    (let (mut formal) (+ g 1))
+    (assert (<= end 1048576))
+    (for j g end
+      (invariant (>= j g))
+      (when (== j formal)
+        (when (equal (marker-name src tree j) name)
+          (when
+            (or
+              (== (at tree j kind) Tok.Needs)
+              (and (== (at tree j kind) Tok.Head) (!= (at tree (+ j 1) kind) Tok.Head))
+              (!= (& (at marks j) MarkerOwns) 0))
+            (return false))
+          (set! (at marks j) (| (at marks j) MarkerOwns))
+          (return true))
+        (set! formal (at tree j end))))
+
+    false)
+
+  (fn mark-header
+    ((src (slice u8)) (tree (mut-slice Node)) (marks (mut-slice u32)) (d u64)) u64
+    (uses (read src) (write tree marks))
+    (bounds (stack 336) (steps 281474976710656))
+
+    (let end (u64 (at tree d end)))
+    (let (mut f) (+ d 2))
+    (when (== (at tree f kind) Tok.OpenRecord) (set! f (+ f 1)))
+    (let (mut g) (type u64))
+    (when (== (at tree f kind) Tok.Generic)
+      (set! g f)
+      (set! f (at tree g end)))
+    (assert (<= end 1048576))
+    (for i f end
+      (when (== i f)
+        (let tag (at tree i kind))
+        (when (== tag Tok.Invariant)
+          (set! (at tree i kind) Tok.Inv)
+          (return 0))
+        (when (!= tag Tok.Head) (return 0))
+        (let word (marker-name src tree i))
+        (let child (+ i 1))
+        (set! f (at tree i end))
+        (cond
+          (on (equal word "sealed")
+            (body
+              (let tail (label-set src tree child f))
+              (when (and (< child f) (== tail 0)) (return 0))
+              (set! (at marks d) (| (at marks d) 80 (marker-bits tail)))))
+          (on (and (!= g 0) (equal word "owns"))
+            (body
+              (when (not (mark-owned src tree marks g i)) (return i))))
+          (on (== f child)
+            (body
+              (set! (at marks d) (| (at marks d) (marker-bits (label-bit word))))))
+          (body
+            (return 0))))
+      (set! (at marks i) MarkerDrop))
+
+    0)
+
+  (fn plan-markers ((src (slice u8)) (tree (mut-slice Node)) (marks (mut-slice u32)))
+    u64
+    (uses (read src) (write tree marks))
+    (bounds (stack 1544) (steps 562949953421312))
+
+    (let n (u64 (at tree 0 end)))
+    (assert (<= n 1048576))
+    (for i 0 n
+      (invariant (<= i n))
+      (set! (at marks i) 0))
+
+    (let (mut parents) (type (array u32 256)))
+    (let (mut depth) (type u64 1))
+    (let (mut id) (type u64 1))
+    (let (mut skip) (type u64))
+    (for step 0 2097152
+      (invariant (<= step 2097152))
+      (when (>= id n) (return 0))
+      (let p (u64 (at parents (- depth 1))))
+      (if (== id (at tree p end))
+        (body
+          (set! depth (- depth 1)))
+        (body
+          (let k (at tree id kind))
+          (let child (+ id 1))
+          (let limit (at tree id end))
+          (when (or (== k Tok.Struct) (== k Tok.Enum))
+            (let issue (mark-header src tree marks id))
+            (when (!= issue 0) (return issue)))
+          (when (== k Tok.Head)
+            (when
+              (and (== (at tree p kind) Tok.Generic) (== (at tree child kind) Tok.Head))
+              (set!
+                (at marks id)
+                (|
+                  (at marks id) MarkerAllow
+                  (marker-bits (label-set src tree (+ child 1) limit))))
+              (set! (at tree id kind) Tok.Name)
+              (set! skip limit))
+            (when
+              (and
+                (type-head tree id parents depth)
+                (equal (marker-name src tree id) "secret"))
+              (set! (at marks id) MarkerDrop)
+              (set! (at marks child) MarkerSecret)))
+          (when (< child skip) (set! (at marks child) MarkerDrop))
+          (when (< child limit)
+            (when (>= depth 256) (return id))
+            (set! (at parents depth) id)
+            (set! depth (+ depth 1)))
+          (set! id child))))
+
+    0)
+
+  (fn extract-markers
+    ((c (ref Driver)) (path (slice u8)) (src (slice u8)) (tree (mut-slice Node))) u64
+    (uses linux (write c tree) (read path src))
+    (bounds (stack 1816) (steps 1125899906842624))
+
+    (let work (view-as u32 c.values))
+    (let events (view-as u64 c.relocs))
+    (let n (u64 (at tree 0 end)))
+    (assert (<= n 1048576))
+    (let marks (window work 0 n))
+    (let slots (window work n (+ n 1)))
+    (let issue (plan-markers src tree marks))
+    (when (!= issue 0)
+      (diag-header 24 "invalid quality marker")
+      (diag-span path src
+        (at tree issue start)
+        (at tree issue size) "expected an owned type parameter")
+      (let _ (exit-group 24)))
+    (let (mut used) (type u64))
+    (let (mut count) (type u64))
+    (for i 0 n
+      (invariant (<= i n))
+      (set! (at slots i) used)
+      (let m (at marks i))
+      (when (!= m MarkerDrop)
+        (when (!= m 0)
+          (when (>= count (len events))
+            (diag-header 24 "quality metadata capacity exceeded")
+            (let _ (exit-group 24)))
+          (set! (at events count) (| (<< (u64 (at tree i start)) 32) m))
+          (set! count (+ count 1)))
+        (set! used (+ used 1))))
+
+    (set! (at slots n) used)
+    (for i 0 n
+      (invariant (<= i n))
+      (when (!= (at marks i) MarkerDrop)
+        (let out (at slots i))
+        (let node (at tree i))
+        (set! (at tree out) node)
+        (set! (at tree out end) (at slots node.end))))
+
+    count)
+
+  (fn marker-at ((events (slice u64)) (offset u64)) u32
+    (uses (read events))
+    (bounds (stack 72) (steps 4096))
+
+    (let (mut lo) (type u64))
+    (let (mut hi) (len events))
+    (for step 0 21
+      (invariant (<= step 21))
+      (when (>= lo hi) (return 0))
+      (let k (>> (+ lo hi) 1))
+      (let item (at events k))
+      (let start (>> item 32))
+      (when (== start offset) (return (u32 item)))
+      (if (< start offset)
+        (body
+          (set! lo (+ k 1)))
+        (body
+          (set! hi k))))
+
+    0)
+
+  (fn attach-markers ((c (ref Driver)) (tree (mut-slice Node)) (start u64) (count u64))
+    unit
+    (uses (write c tree))
+    (bounds (stack 224) (steps 2199023255552))
+
+    (when (!= (>> (at c.pc start) 32) 0)
+      (set! (at tree 0 flat) (| (at tree 0 flat) SecretRoot)))
+    (when (zero-word count) (return unit))
+    (let events (window (view-as u64 c.relocs) 0 count))
+    (let n (u64 (at tree 0 end)))
+    (assert (<= n 1048576))
+    (for i 1 n
+      (invariant (<= i n))
+      (let row (ref (at tree i)))
+      (let bits (marker-at events row.start))
+      (when (== bits MarkerSecret) (set! row.flat (| row.flat SecretType)))
+      (when (and (!= (& bits (| MarkerAllow MarkerOwns)) 0) (== row.kind Tok.Name))
+        (when (!= (& bits SecretBit) 0)
+          (set! (at tree 0 flat) (| (at tree 0 flat) SecretRoot)))
+        (set! (at c.pc (+ start i)) (<< (u64 bits) 32)))
+      (when
+        (and
+          (!= bits 0)
+          (< bits 256)
+          (or (== row.kind Tok.Struct) (== row.kind Tok.Enum)))
+        (add-labels c (+ start i) (u16 bits)))))
+
   (fn supported-syntax
-    ((path (slice u8)) (src (slice u8)) (tree (slice Node)) (count u64)) bool
-    (uses linux (read path src tree))
-    (bounds (stack 1712) (steps 549755813888))
+    ((c (ref Driver))
+      (path (slice u8))
+      (src (slice u8))
+      (tree (mut-slice Node))
+      (count u64)) bool
+    (uses linux (read path src) (write c tree))
+    (bounds (stack 1992) (steps 1688849860263936))
 
     (let (mut sites) (type (array u32 5)))
     (let issue (syntax-features src (window tree 0 count) sites))
@@ -1852,6 +2121,12 @@
         (at tree issue start)
         (at tree issue size) "check the type form, markers and generic constraints")
       (return false))
+    (let secret (!= (at sites SyntaxFeature.Secret) 0))
+    (let marked
+      (or secret
+        (!= (at sites SyntaxFeature.Quality) 0)
+        (!= (at sites SyntaxFeature.Invariant) 0)))
+    (set! (at sites SyntaxFeature.Quality) 0)
     (for kind 0 5
       (let site (at sites kind))
       (when (!= site 0)
@@ -1861,6 +2136,12 @@
           (at tree site size) "this form requires semantic checks before compilation")
         (let _ (exit-group 4))))
 
+    (when (>= c.count (len c.pc)) (return (not marked)))
+    (set! (at c.pc c.count) 0)
+    (when marked
+      (set!
+        (at c.pc c.count)
+        (| (<< (u64 secret) 32) (+ 1 (extract-markers c path src tree)))))
     true)
 
   (fn ingest
@@ -1906,7 +2187,7 @@
     (when (and c.syntax-only (nonzero-word c.std))
       (set! count (- count 1))
       (set! (at tree 0 end) count))
-    (when (and (not c.syntax-only) (not (supported-syntax path slice-src tree count)))
+    (when (and (not c.syntax-only) (not (supported-syntax c path slice-src tree count)))
       (return 0))
     (set! n (source-declarations c path tree slice-src tokens validate table))
     (when (!= n 0) (set! slice-src (window c.source 0 n)))
@@ -1936,6 +2217,8 @@
       (when (!= (normalize path slice-src tree lowered (view-as u32 tokens)) lowered)
         (let _ (exit-group 9))))
     (when (!= n 0) (adjust-locations tree base false))
+    (when (and (< start (len c.pc)) (!= (at c.pc start) 0))
+      (set! (at tree 0 flat) (| (at tree 0 flat) QualityRoot)))
     (set! c.count (+ start (at tree 0 end)))
     (when (> lowered count) (return lowered))
     count)
@@ -1977,6 +2260,18 @@
       (let item (ref (at c.nodes i)))
       (set! item.end (- item.end 1))))
 
+  (fn finish-markers ((c (ref Driver)) (start u64)) unit
+    (uses (write c))
+    (bounds (stack 304) (steps 4398046511104))
+
+    (when (== (& (at c.nodes start flat) QualityRoot) QualityRoot)
+      (attach-markers c
+        (window c.nodes start (- c.count start)) start
+        (- (u32 (at c.pc start)) 1))
+      (set! (at (view-as u64 c.relocs) 0) 0)
+      (set! (at c.pc start) 0))
+    unit)
+
   (fn prepare-module ((c (ref Driver)) (start u64) (lower bool)) bool
     (uses (write c))
     (bounds (stack 1744) (steps 187000000000000))
@@ -2005,14 +2300,14 @@
     (bounds (stack 704) (steps 302095683))
 
     (let id (at c.symbol imported))
-    (let prior (at c.pc id))
+    (let prior (u32 (at c.pc id)))
     (when (!= prior 0)
       (diag-header-item 4 "duplicate import of module " (word c imported) "")
       (diag-node c imported "module imported more than once")
       (diag-node-sec c prior "first imported here")
       (diag-help "remove the duplicate name from '(import ...)'")
       (let _ (exit-group 4)))
-    (set! (at c.pc id) imported))
+    (set! (at c.pc id) (| (& (at c.pc id) 0xffffffff00000000) imported)))
 
   (fn check-deferred ((c (ref Driver)) (start u64) (i u64)) unit
     (uses linux (write c))
@@ -2056,6 +2351,7 @@
         (== (next c start) c.count)
         (== (at c.nodes start start) (+ base (old (at c.nodes start start))))))
 
+    (finish-markers c start)
     (let (mut aliases) false)
     (let (mut exclusive) false)
     (let nodes (u64 c.count))
@@ -2110,7 +2406,9 @@
 
     (for clear first end
       (invariant (>= clear first))
-      (set! (at c.pc (at c.symbol clear)) 0))
+      (set!
+        (at c.pc (at c.symbol clear))
+        (& (at c.pc (at c.symbol clear)) 0xffffffff00000000)))
 
     (when aliases (index-records c (+ start 2) nodes)))
 

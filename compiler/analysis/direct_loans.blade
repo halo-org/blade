@@ -320,6 +320,7 @@
     (uses (write c))
     (bounds (stack 1320) (steps 562949953421312))
 
+    (when (!= (& (type-qualities c ty) NotBytes) 0) (return false))
     (when (scalar-code ty) (return (numeric (u32 ty))))
     (let (mut record) (- ty 256))
     (let (mut field) (after-second c record))
@@ -1818,7 +1819,7 @@
 
   (fn binding ((c (ref Driver)) (s (ref Loans)) (i u64)) unit
     (uses (write c s))
-    (bounds (stack 5104) (steps 36028797018963968))
+    (bounds (stack 5120) (steps 36028797018963968))
 
     (let name (following i))
     (let t (+ i 2))
@@ -1904,6 +1905,12 @@
         (remember c s name (next c i) x true)
         (keep-until c s x.bytes.root (at s.items id last))
         (return unit))
+      (when (and (tagged c init Tok.Case) (quality-input c))
+        (let payload (variant-match c (second-index init) true))
+        (when (nonzero-word payload)
+          (let item (resolve-type c payload))
+          (when (and (value-aggregate item) (not (borrowed-fields c item true)))
+            (set! x.ty item))))
       (when (scalar-code x.ty)
         (when
           (and
@@ -2696,7 +2703,7 @@
 
   (fn visit ((c (ref Driver)) (s (ref Loans)) (i u64)) unit
     (uses (write c s))
-    (bounds (stack 6328) (steps 144115188075855872))
+    (bounds (stack 6344) (steps 144115188075855872))
 
     (let k (kind c i))
     (when (raw-view c i)
@@ -2939,7 +2946,7 @@
 
   (fn check-body ((c (ref Driver)) (d u64) (s (ref Loans))) unit
     (uses (write c s))
-    (bounds (stack 6616) (steps 288230376151711744))
+    (bounds (stack 6632) (steps 288230376151711744))
 
     (let result-type (u64 (after-second c d)))
     (let boundary (loan-boundary (loan-level c d)))
@@ -3124,7 +3131,7 @@
 
   (fn check-results ((c (ref Driver)) (s (ref Loans)) (n u64)) unit
     (uses (write c s))
-    (bounds (stack 6712) (steps 360287970189639680))
+    (bounds (stack 6728) (steps 360287970189639680))
 
     (assert (<= n 4096))
     (for pass 0 n
@@ -3148,12 +3155,902 @@
       (when (zero-word waiting) (return unit))
       (when (not changed) (reject c waiting "cyclic slice lifetime dependency"))))
 
+  (struct Sources
+    (roots (array u64 4)))
+
+  (struct Place
+    (name u32)
+    (local bool)
+    (ty u64)
+    (sources Sources))
+
+  (struct Status
+    (live (array u64 4))
+    (reserved (array u64 4))
+    (dead bool))
+
+  (struct Action
+    (head u32)
+    (cursor u32)
+    (count u32)
+    (callee u32)
+    (formal u32)
+    (place u32)
+    (input u64)
+    (ty u64)
+    (local bool)
+    (partial bool)
+    (held bool)
+    (sources Sources)
+    (before Status)
+    (left Status))
+
+  (struct Moves
+    (names (mut-slice Place))
+    (actions (mut-slice Action))
+    (answers (mut-slice u64))
+    (now Status)
+    (count u64)
+    (depth u64)
+    (result-type u64)
+    (cleanup u64))
+
+  (fn invalid ((c (ref Driver)) (i u64) (reason (slice u8))) unit
+    (uses linux (read c reason))
+    (bounds (stack 736) (steps 4294967296))
+
+    (die-msg c i BorrowError "invalid ownership" reason
+      "move each linear value once or destructure it in its defining module"))
+
+  (fn has-quality ((c (ref Driver)) (ty u64) (bit u16)) bool
+    (uses (read c))
+    (bounds (stack 192) (steps 8192))
+
+    (!= (& (type-qualities c ty) bit) 0))
+
+  (fn check-element ((c (ref Driver)) (site u64) (ty u64)) unit
+    (uses (read c))
+    (bounds (stack 776) (steps 8589934592))
+
+    (when (and (descriptor ty) (has-quality c (elem ty) MustConsume))
+      (invalid c site "dynamic slice of a must-consume element")))
+
+  (fn live ((s (ref Status)) (p u64)) bool
+    (uses (read s))
+    (bounds (stack 32) (steps 256))
+
+    (!= (& (at s.live (>> p 6)) (<< (u64 1) (& p 63))) 0))
+
+  (fn pending ((s (ref Status)) (p u64)) bool
+    (uses (read s))
+    (bounds (stack 32) (steps 256))
+
+    (!= (& (at s.reserved (>> p 6)) (<< (u64 1) (& p 63))) 0))
+
+  (fn mark ((s (ref Status)) (p u64) (usable bool)) unit
+    (uses (write s))
+    (bounds (stack 56) (steps 256))
+
+    (let word (>> p 6))
+    (let bit (<< (u64 1) (& p 63)))
+    (set!
+      (at s.live word)
+      (| (& (at s.live word) (^ bit WordMax)) (* bit (u64 usable))))
+    (set! (at s.reserved word) (& (at s.reserved word) (^ bit WordMax))))
+
+  (fn join-paths ((c (ref Driver)) (id u64) (s (ref Status)) (other (ref Status))) unit
+    (uses (read c other) (write s))
+    (bounds (stack 792) (steps 17592186044416))
+
+    (when other.dead (return unit))
+    (when s.dead
+      (set! s.live other.live)
+      (set! s.reserved other.reserved)
+      (set! s.dead false)
+      (return unit))
+    (for i 0 4
+      (invariant (<= i 4))
+      (when
+        (or
+          (!= (at s.live i) (at other.live i))
+          (!= (at s.reserved i) (at other.reserved i)))
+        (invalid c id "incompatible ownership at control-flow join"))))
+
+  (fn add-place ((c (ref Driver)) (s (ref Moves)) (id u64) (ty u64) (here bool)) unit
+    (uses (read c) (write s))
+    (bounds (stack 904) (steps 17592186044416))
+
+    (let p s.count)
+    (when (>= p 256) (invalid c id "ownership binding capacity exceeded"))
+    (check-element c id ty)
+    (let (mut empty) (type Sources))
+    (set! (at s.names p) (Place id here ty empty))
+    (mark (ref s.now) p (has-quality c ty NoCopy))
+    (set! s.count (+ p 1)))
+
+  (fn leave ((c (ref Driver)) (s (ref Moves)) (start u64) (unwind bool)) unit
+    (uses (read c) (write s))
+    (bounds (stack 800) (steps 17592186044416))
+
+    (let end (u64 s.count))
+    (assert (<= end 256))
+    (for p start end
+      (when
+        (and
+          (not s.now.dead)
+          (live (ref s.now) p)
+          (has-quality c (at s.names p ty) MustConsume))
+        (if unwind
+          (body
+            (when (not (pending (ref s.now) p))
+              (invalid c
+                (at s.names p name) "linear value may escape without cleanup")))
+          (body
+            (invalid c
+              (at s.names p name)
+              "linear value must be consumed before leaving scope"))))
+      (when (not unwind) (mark (ref s.now) p false)))
+
+    (when (not unwind) (set! s.count start)))
+
+  (fn combine ((x (ref Sources)) (y (ref Sources))) unit
+    (uses (write x) (read y))
+    (bounds (stack 48) (steps 256))
+
+    (for i 0 4
+      (invariant (<= i 4))
+      (set! (at x.roots i) (| (at x.roots i) (at y.roots i)))))
+
+  (fn has-root ((x (ref Sources)) (p u64)) bool
+    (uses (read x))
+    (bounds (stack 32) (steps 256))
+
+    (!= (& (at x.roots (>> p 6)) (<< (u64 1) (& p 63))) 0))
+
+  (fn hold-root ((c (ref Driver)) (s (ref Moves)) (a (ref Action)) (slot u64)) unit
+    (uses (read c s) (write a))
+    (bounds (stack 248) (steps 65536))
+
+    (when (== slot 0) (return unit))
+    (let p (- slot 1))
+    (when (not (has-quality c (at s.names p ty) NoCopy)) (return unit))
+    (let k (>> p 6))
+    (set! (at a.sources.roots k) (| (at a.sources.roots k) (<< (u64 1) (& p 63)))))
+
+  (fn unloaned ((c (ref Driver)) (s (ref Moves)) (site u64) (p u64)) unit
+    (uses (read c s))
+    (bounds (stack 840) (steps 1125899906942624))
+
+    (let count (u64 s.count))
+    (assert (<= count 256))
+    (for j 0 count
+      (invariant (<= j count))
+      (let b (ref (at s.names j)))
+      (when
+        (and
+          (has-root (ref b.sources) p)
+          (> (live-to c b.name (following site) (next c c.current)) site))
+        (invalid c site "cannot move while a loan of this place is live")))
+
+    (let depth (u64 s.depth))
+    (assert (<= depth 256))
+    (for j 0 depth
+      (invariant (<= j depth))
+      (let a (ref (at s.actions j)))
+      (when (and (call-form (kind c a.head)) (has-root (ref a.sources) p))
+        (invalid c site "cannot move a place borrowed by an earlier argument"))))
+
+  (fn consume ((c (ref Driver)) (s (ref Moves)) (site u64) (slot u64)) unit
+    (uses (read c) (write s))
+    (bounds (stack 896) (steps 1125899907042624))
+
+    (when (== slot 0) (invalid c site "cannot move from borrowed or shared storage"))
+    (let p (- slot 1))
+    (when (not (live (ref s.now) p)) (invalid c site "use of moved value"))
+    (when (and (pending (ref s.now) p) (== s.cleanup 0))
+      (invalid c site "value is reserved for deferred cleanup"))
+    (unloaned c s site p)
+    (mark (ref s.now) p false))
+
+  (fn permission ((c (ref Driver)) (site u64) (ty u64) (destruct bool)) unit
+    (uses (read c))
+    (bounds (stack 792) (steps 17592186044416))
+
+    (let base (elem ty))
+    (when (< base 256) (return unit))
+    (let d (- base 256))
+    (when (== (owner c (second-index d)) (owner c (second-index c.current)))
+      (return unit))
+    (when (sealed-record c d)
+      (invalid c site "sealed representation outside the defining module"))
+    (when
+      (and destruct
+        (has-quality c ty MustConsume)
+        (!= (owner c d) (owner c (second-index c.current))))
+      (invalid c site "linear destructuring outside the defining module")))
+
+  (fn different-owner ((c (ref Driver)) (site u64) (a u64) (b u64)) unit
+    (uses (read c))
+    (bounds (stack 840) (steps 35184372088832))
+
+    (when (== a b) (return unit))
+    (when (>= (elem a) 256) (permission c site a false))
+    (when (>= (elem b) 256) (permission c site b false))
+    (when (or (has-quality c a NoCopy) (has-quality c b NoCopy))
+      (invalid c site "a no-copy value must be transferred to the same type")))
+
+  (fn member-type ((c (ref Driver)) (site u64) (ty u64) (key u64)) u64
+    (uses (read c))
+    (bounds (stack 1344) (steps 1125899906842624))
+
+    (when (or (< (elem ty) 256) (not (tagged c (- (elem ty) 256) Tok.Struct)))
+      (return 0))
+    (permission c site ty false)
+    (when
+      (and
+        (== (at c.nodes key flat) (| PatternField 4096))
+        (not (equal (word c key) (word c (- (elem ty) 255)))))
+      (invalid c site "named product pattern does not match its type"))
+    (quality-type c (following (project-field c site ty key))))
+
+  (fn named-value ((c (ref Driver)) (s (ref Moves)) (a (ref Action))) unit
+    (uses (write c a) (read s))
+    (bounds (stack 1560) (steps 2251799813685248))
+
+    (let id a.head)
+    (let total (u64 s.count))
+    (assert (<= total 256))
+    (for i 0 total
+      (invariant (<= i total))
+      (let p (- total (+ i 1)))
+      (let item (ref (at s.names p)))
+      (when (mentioned c id item.name)
+        (set! a.place (+ p 1))
+        (set! a.ty item.ty)
+        (set! a.sources item.sources)
+        (set! a.local (or item.local (has-quality c item.ty LocalBit)))
+        (when (same c id item.name) (return unit))
+        (set! a.partial true)
+        (let text (word c id))
+        (let (mut start) (+ 1 (len (word c item.name))))
+        (let stop (u64 (+ 1 (len text))))
+        (assert (<= stop 2097153))
+        (for j start stop
+          (when (or (== j (len text)) (== (at text j) 46))
+            (let key (intern c 0 (+ (u64 (at c.nodes id start)) start) (- j start)))
+            (set! a.ty (member-type c id a.ty key))
+            (set! start (+ j 1))))
+
+        (return unit)))
+
+    (let d (find-decl c id))
+    (when (tagged c d Tok.Const)
+      (set! a.ty (quality-type c (second-index d)))
+      (return unit))
+    (let root (u32 (dotted-parts c id false)))
+    (when (!= root 0)
+      (let parent (resolve-key c id root))
+      (when (tagged c parent Tok.Enum)
+        (set! a.ty (+ 256 parent))
+        (permission c id a.ty false))))
+
+  (fn thread-boundary ((c (ref Driver)) (d u64)) bool
+    (uses (read c))
+    (bounds (stack 168) (steps 4398046511104))
+
+    (when (== d 0) (return false))
+    (let src (word c (following (owner c (second-index d)))))
+    (let name (word c (following d)))
+    (or
+      (equal src "Parallel")
+      (and (equal src "Tasks") (not (equal name "scope-now")))))
+
+  (fn open-call ((c (ref Driver)) (a (ref Action))) unit
+    (uses (read c) (write a))
+    (bounds (stack 1384) (steps 2251799813685248))
+
+    (let id a.head)
+    (let (mut d) (find-decl c id))
+    (when (== d 0)
+      (let text (word c id))
+      (when (equal text "view-as")
+        (let first (following id))
+        (when (< first (next c id))
+          (set! a.ty (+ SliceTag (quality-type c first)))
+          (set! a.cursor (next c first)))
+        (return unit))
+      (when
+        (or
+          (equal text "is")
+          (equal text "payload")
+          (equal text "window")
+          (equal text "ref-window"))
+        (return unit))
+      (set! d (variant-match c id false)))
+    (set! a.callee d)
+    (cond
+      (on (tagged c d Tok.Fn)
+        (body
+          (set! a.ty (quality-type c (after-second c d)))
+          (set! a.formal (third-index d))))
+      (on (tagged c d Tok.Struct)
+        (body
+          (set! a.ty (+ d 256))
+          (permission c id a.ty false)
+          (set! a.formal (members c d))))
+      (on (tagged c d Tok.Enum)
+        (body
+          (set! a.ty (+ d 256))
+          (permission c id a.ty false)
+          (set! a.formal (following (field-id c d id)))))
+      (body
+        (return unit))))
+
+  (fn start-action ((c (ref Driver)) (s (ref Moves)) (id u64)) unit
+    (uses (write c s))
+    (bounds (stack 1656) (steps 4503599627370496))
+
+    (let level s.depth)
+    (when (>= level 256) (invalid c id "ownership nesting limit exceeded"))
+    (let k (kind c id))
+    (let a (ref (at s.actions level)))
+    (set! s.depth (+ level 1))
+    (set! a.head id)
+    (set! a.cursor (following id))
+    (set! a.count s.count)
+    (set! a.callee 0)
+    (set! a.formal 0)
+    (set! a.place 0)
+    (set! a.input 0)
+    (set! a.ty 0)
+    (set! a.local false)
+    (set! a.partial false)
+    (set! a.held false)
+    (let (mut empty) (type Sources))
+    (set! a.sources empty)
+    (set! a.left.dead true)
+    (set! a.before s.now)
+    (cond
+      (on (== k Tok.Name) (body (named-value c s a)))
+      (on (call-form k) (body (open-call c a)))
+      (on (== k Tok.Let) (body (set! a.cursor (second-index id))))
+      (on (== k Tok.Var)
+        (body
+          (set! a.input (quality-type c (second-index id)))
+          (set! a.cursor (after-second c id))
+          (when (== a.cursor (next c id)) (permission c id a.input false))))
+      (on (== k Tok.For)
+        (body
+          (set! a.cursor (second-index id))
+          (add-place c s (following id) 0 false)))
+      (on (and (== k Tok.When) (== (>> (at c.nodes id flat) 24) Tok.Defer))
+        (body
+          (set! s.cleanup (+ s.cleanup 1))))
+      (on (or (proof-annotation k) (== k Tok.Proof)) (body (set! a.cursor (next c id))))
+      (body
+        (return unit))))
+
+  (fn end-pattern ((c (ref Driver)) (site u64)) bool
+    (uses (read c))
+    (bounds (stack 104) (steps 4294967296))
+
+    (let end (u64 (next c site)))
+    (assert (<= end 1048576))
+    (for i site end
+      (invariant (>= i site))
+      (when (tagged c i Tok.Field)
+        (let key (next c (following i)))
+        (let bits (at c.nodes key flat))
+        (when
+          (or
+            (!= (& bits 0xff000000) PatternField)
+            (!= (+ 1 (& bits 4095)) (& (>> bits 12) 4095)))
+          (return false))))
+
+    true)
+
+  (fn take-projection ((c (ref Driver)) (s (ref Moves)) (a (ref Action))) unit
+    (uses (read c a) (write s))
+    (bounds (stack 968) (steps 1125899907242624))
+
+    (let id a.head)
+    (when (tagged c id Tok.Field)
+      (let key (next c (following id)))
+      (when (== (& (at c.nodes key flat) 0xff000000) PatternField)
+        (when (!= a.place 0)
+          (let root (at s.names (- a.place 1) ty))
+          (permission c id root true)
+          (when (has-quality c root NoCopy)
+            (when (end-pattern c id) (consume c s id a.place))
+            (return unit)))))
+    (when (has-quality c a.ty NoCopy)
+      (invalid c id "partial move requires complete destructuring")))
+
+  (fn use-place ((c (ref Driver)) (s (ref Moves)) (a (ref Action)) (parent u64)) unit
+    (uses (read c a) (write s))
+    (bounds (stack 1080) (steps 1125899907442624))
+
+    (let id a.head)
+    (let k (kind c parent))
+    (let receiver (== (following parent) id))
+    (let target (and receiver (== k Tok.Set)))
+    (when (and receiver (== k Tok.Case)) (return unit))
+    (when (and (!= a.place 0) (not (and target (not a.partial))))
+      (let p (- a.place 1))
+      (when (and (has-quality c (at s.names p ty) NoCopy) (not (live (ref s.now) p)))
+        (invalid c id "use of moved value")))
+    (when receiver
+      (when (or target (projection k) (in-triple k Tok.Put Tok.Len Tok.On))
+        (return unit))
+      (when (and (call-form k) (== (find-decl c parent) 0))
+        (let word (word c parent))
+        (when
+          (or
+            (equal word "window")
+            (equal word "ref-window")
+            (equal word "is")
+            (equal word "payload"))
+          (return unit))))
+    (when a.partial (return (take-projection c s a)))
+    (when (and (!= a.place 0) (has-quality c a.ty NoCopy)) (consume c s id a.place)))
+
+  (fn check-payload ((c (ref Driver)) (id u64) (v u64)) unit
+    (uses (read c))
+    (bounds (stack 1328) (steps 1125899906842624))
+
+    (let t (second-index v))
+    (when (and (< t (next c v)) (has-quality c (quality-type c t) MustConsume))
+      (invalid c id "cannot discard a linear payload")))
+
+  (fn covered-payload ((c (ref Driver)) (s (ref Moves)) (test u64) (variant u64)) bool
+    (uses (read c s))
+    (bounds (stack 192) (steps 281474976710656))
+
+    (let depth (u64 s.depth))
+    (assert (<= depth 256))
+    (for j 0 depth
+      (invariant (<= j depth))
+      (let site (at s.actions j head))
+      (let prior (following site))
+      (when
+        (and
+          (tagged c site Tok.If)
+          (< prior test)
+          (tagged c prior Tok.On)
+          (same c (following test) (following prior))
+          (== (case-pattern c.source c.nodes prior) CasePattern.Payload)
+          (same c variant (second-index prior)))
+        (return true)))
+
+    false)
+
+  (fn match-arm ((c (ref Driver)) (s (ref Moves)) (a (ref Action))) unit
+    (uses (read c a) (write s))
+    (bounds (stack 1456) (steps 4503599627370496))
+
+    (let id a.head)
+    (let ty a.input)
+    (permission c id ty true)
+    (when (not (has-quality c ty NoCopy)) (return unit))
+    (consume c s id a.place)
+    (when (not (has-quality c ty MustConsume)) (return unit))
+    (let d (- (elem ty) 256))
+    (let mode (case-pattern c.source c.nodes id))
+    (when (== mode CasePattern.Payload) (return unit))
+    (let wildcard (== mode CasePattern.Wildcard))
+    (let (mut first) (second-index id))
+    (let (mut bound) (u64 (next c id)))
+    (when wildcard
+      (set! first (third-index d))
+      (set! bound (next c d)))
+    (let last (u64 bound))
+    (assert (<= last 1048576))
+    (for i first last
+      (when (== i first)
+        (let (mut v) i)
+        (when (not wildcard) (set! v (field-id c d i)))
+        (when (not (and wildcard (covered-payload c s id v))) (check-payload c id v))
+        (set! first (next c first)))))
+
+  (fn check-edge ((c (ref Driver)) (s (ref Moves)) (a (ref Action))) unit
+    (uses (read c a) (write s))
+    (bounds (stack 992) (steps 1125899906842624))
+
+    (when (or (== c.tags 0) (not (tagged c a.callee Tok.Fn))) (return unit))
+    (let (mut exits) (u64 (at c.flow a.callee)))
+    (when (== exits 0) (return unit))
+    (let levels (u64 s.depth))
+    (assert (<= levels 256))
+    (for i 0 levels
+      (invariant (<= i levels))
+      (let outer (ref (at s.actions (- levels (+ i 1)))))
+      (when outer.held (invalid c a.head "linear temporary may escape before transfer"))
+      (when (tagged c outer.head Tok.Handle)
+        (let bit (<< (u64 1) (- (at c.nodes outer.head flat) 1)))
+        (when (nonzero-word (& exits bit))
+          (leave c s outer.count true)
+          (let (mut target) s.now)
+          (let n (u64 s.count))
+          (assert (<= n 256))
+          (for j 0 n
+            (invariant (<= j n))
+            (when
+              (or
+                (>= j outer.count)
+                (and (pending (ref target) j) (not (pending (ref outer.before) j))))
+              (mark (ref target) j false)))
+
+          (join-paths c a.head (ref outer.left) (ref target))
+          (set! exits (^ exits bit))
+          (when (== exits 0) (return unit)))))
+
+    (leave c s 0 true))
+
+  (fn project-value
+    ((c (ref Driver)) (s (ref Moves)) (a (ref Action)) (arg (ref Action))) unit
+    (uses (read c s arg) (write a))
+    (bounds (stack 1448) (steps 2251799813685248))
+
+    (let id a.head)
+    (let k (kind c id))
+    (let ty arg.ty)
+    (when (and (== arg.place 0) (has-quality c ty MustConsume))
+      (invalid c arg.head "cannot borrow from a temporary linear value"))
+    (set! a.place arg.place)
+    (set! a.input ty)
+    (set! a.local arg.local)
+    (set! a.sources arg.sources)
+    (when (== k Tok.On)
+      (set! a.cursor (next c id))
+      (return unit))
+    (when (== k Tok.Ref)
+      (hold-root c s a arg.place)
+      (set! a.place 0)
+      (set! a.ty (+ BorrowTag ty))
+      (return unit))
+    (when (== k Tok.At)
+      (set! a.ty (elem ty))
+      (set! a.partial true)
+      (return unit))
+    (let key (next c (following id)))
+    (set! a.cursor (next c id))
+    (when (== k Tok.Case)
+      (set! a.place 0)
+      (when (>= (elem ty) 256)
+        (let d (- (elem ty) 256))
+        (when (tagged c d Tok.Enum)
+          (let v (field-id c d key))
+          (when (< (second-index v) (next c v))
+            (set! a.ty (quality-type c (second-index v))))))
+      (return unit))
+    (set! a.partial true)
+    (when (== (& (at c.nodes key flat) 0xff000000) PatternField)
+      (permission c id ty true))
+    (set! a.ty (member-type c id ty key)))
+
+  (fn accept-argument ((c (ref Driver)) (a (ref Action)) (arg (ref Action))) unit
+    (uses (read c arg) (write a))
+    (bounds (stack 1384) (steps 2251799813685248))
+
+    (let id arg.head)
+    (let d a.callee)
+    (let ty arg.ty)
+    (combine (ref a.sources) (ref arg.sources))
+    (when (and (or arg.local (has-quality c ty LocalBit)) (thread-boundary c d))
+      (invalid c id "local value or loan crosses a thread boundary"))
+    (when (has-quality c ty MustConsume) (set! a.held true))
+    (when (and (nonzero-word a.formal) (< a.formal (next c d)))
+      (let p (following a.formal))
+      (when (< p (next c d))
+        (let dst (quality-type c p))
+        (different-owner c id ty dst)
+        (when (and arg.local (alias-type dst) (not (has-quality c dst LocalBit)))
+          (invalid c id "loan would erase a local origin")))
+      (set! a.formal (next c a.formal))
+      (when (tagged c d Tok.Enum) (set! a.formal 0))
+      (return unit))
+    (let name (word c a.head))
+    (when (and (equal name "view-as") arg.local) (set! a.local true))
+    (when (== (following a.head) id)
+      (when (or (equal name "window") (equal name "ref-window"))
+        (set! a.ty (+ SliceTag (elem ty)))
+        (set! a.local arg.local)
+        (return unit))
+      (when (or (equal name "is") (equal name "payload"))
+        (permission c id ty false)
+        (when (and (== arg.place 0) (has-quality c ty MustConsume))
+          (invalid c id "cannot inspect a temporary linear value"))
+        (when (and (equal name "payload") (has-quality c ty NoCopy))
+          (invalid c id "use match to take a no-copy payload"))
+        (return unit)))
+    (when (>= (elem ty) 256) (permission c id ty false))
+    (when (has-quality c ty NoCopy)
+      (invalid c id "no-copy argument requires a checked owner")))
+
+  (fn assign-value
+    ((c (ref Driver)) (s (ref Moves)) (a (ref Action)) (arg (ref Action))) unit
+    (uses (read c arg) (write s a))
+    (bounds (stack 920) (steps 1125899906842624))
+
+    (let id arg.head)
+    (let subscript (tagged c a.head Tok.Put))
+    (when (== id (following a.head))
+      (set! a.input arg.ty)
+      (set! a.place arg.place)
+      (set! a.partial (or arg.partial subscript))
+      (when subscript (set! a.input (elem arg.ty)))
+      (return unit))
+    (when (and subscript (< (next c id) (next c a.head))) (return unit))
+    (different-owner c id arg.ty a.input)
+    (when (!= a.place 0)
+      (let target (ref (at s.names (- a.place 1))))
+      (combine (ref target.sources) (ref arg.sources))
+      (when arg.local (set! target.local true)))
+    (when (not (has-quality c a.input NoCopy)) (return unit))
+    (when (or a.partial (== a.place 0))
+      (invalid c id "cannot overwrite a no-copy subobject"))
+    (let p (- a.place 1))
+    (when (and (live (ref s.now) p) (has-quality c a.input MustConsume))
+      (invalid c id "cannot overwrite a live linear value"))
+    (mark (ref s.now) p true))
+
+  (fn branch-value
+    ((c (ref Driver)) (s (ref Moves)) (a (ref Action)) (arg (ref Action))) unit
+    (uses (read c arg) (write s a))
+    (bounds (stack 1504) (steps 9007199254740992))
+
+    (let id a.head)
+    (when (== arg.head (following id))
+      (set! a.before s.now)
+      (when (tagged c arg.head Tok.On) (match-arm c s arg))
+      (when (tagged c arg.head Tok.False) (set! a.cursor (next c a.cursor)))
+      (return unit))
+    (combine (ref a.sources) (ref arg.sources))
+    (when (< (next c arg.head) (next c id))
+      (set! a.left s.now)
+      (set! a.ty arg.ty)
+      (set! a.local arg.local)
+      (if (tagged c (following id) Tok.True)
+        (body
+          (set! a.cursor (next c id)))
+        (body
+          (set! s.now a.before)))
+      (return unit))
+    (when (and (not s.now.dead) (not a.left.dead)) (different-owner c id a.ty arg.ty))
+    (when (not s.now.dead) (set! a.ty arg.ty))
+    (set! a.local (or arg.local a.local))
+    (join-paths c id (ref s.now) (ref a.left)))
+
+  (fn child-value ((c (ref Driver)) (s (ref Moves)) (a (ref Action)) (arg (ref Action)))
+    unit
+    (uses (read c arg) (write s a))
+    (bounds (stack 1608) (steps 18014398509481984))
+
+    (let parent a.head)
+    (let id arg.head)
+    (let k (kind c parent))
+    (let receiver (== (following parent) id))
+    (when (== k Tok.If) (return (branch-value c s a arg)))
+    (when (in-pair k Tok.And Tok.Or)
+      (if receiver
+        (body
+          (set! a.before s.now))
+        (body
+          (join-paths c id (ref s.now) (ref a.before)))))
+    (when s.now.dead (return unit))
+    (let ty arg.ty)
+    (cond
+      (on (== k Tok.Let)
+        (body
+          (when (discard-binding c parent)
+            (when (has-quality c ty MustConsume)
+              (invalid c id "cannot discard a linear value"))
+            (return unit))
+          (add-place c s (following parent) ty arg.local)
+          (set! (at s.names (- s.count 1) sources) arg.sources)))
+      (on (== k Tok.Var)
+        (body
+          (different-owner c id ty a.input)
+          (set! a.local arg.local)
+          (set! a.sources arg.sources)))
+      (on (in-pair k Tok.Set Tok.Put) (body (assign-value c s a arg)))
+      (on (and receiver (== k Tok.Len) (!= arg.place 0)) (body (return unit)))
+      (on (and receiver (or (projection k) (in-pair k Tok.On Tok.Case)))
+        (body
+          (project-value c s a arg)))
+      (on (or (== k Tok.Handle) (and (== k Tok.Body) (== (next c parent) (next c id))))
+        (body
+          (set! a.ty ty)
+          (set! a.local arg.local)
+          (set! a.sources arg.sources)))
+      (on (and receiver (== k Tok.When))
+        (body
+          (set! a.before s.now)
+          (when
+            (and
+              (tagged c id Tok.False)
+              (!= (>> (at c.nodes parent flat) 24) Tok.Defer))
+            (set! a.cursor (next c parent)))))
+      (on (== k Tok.Return) (body (different-owner c id ty s.result-type)))
+      (on (== k Tok.Escape)
+        (body
+          (let tag (- (at c.nodes parent flat) 1))
+          (let answer (at s.answers tag))
+          (when (!= answer 0) (different-owner c id ty answer))
+          (set! (at s.answers tag) ty)))
+      (on (call-form k) (body (accept-argument c a arg)))
+      (body
+        (when (and (>= (elem ty) 256) (not (in-pair k Tok.At Tok.Len)))
+          (permission c id ty false))
+        (when (has-quality c ty MustConsume)
+          (invalid c id "linear value requires a consuming context")))))
+
+  (fn conditional-exit ((c (ref Driver)) (s (ref Moves)) (a (ref Action))) unit
+    (uses (read c a) (write s))
+    (bounds (stack 888) (steps 1125899906842624))
+
+    (let id a.head)
+    (leave c s a.count false)
+    (when (tagged c id Tok.When)
+      (when (== (>> (at c.nodes id flat) 24) Tok.Defer)
+        (set! s.cleanup (- s.cleanup 1))
+        (when (tagged c (following id) Tok.False)
+          (for i 0 4
+            (invariant (<= i 4))
+            (let active (at a.before.live i))
+            (let taken (& active (^ (at s.now.live i) WordMax)))
+            (when (!= (& taken (at a.before.reserved i)) 0)
+              (invalid c id "a value may have only one pending cleanup"))
+            (set! (at s.now.live i) active)
+            (set! (at s.now.reserved i) (| taken (at a.before.reserved i))))
+
+          (set! s.now.dead a.before.dead))
+        (return unit))
+      (when (tagged c (following id) Tok.True) (return unit))
+      (when (tagged c (following id) Tok.False)
+        (set! s.now a.before)
+        (return unit)))
+    (join-paths c id (ref s.now) (ref a.before)))
+
+  (fn end-action ((c (ref Driver)) (s (ref Moves)) (a (ref Action))) unit
+    (uses (read c) (write s a))
+    (bounds (stack 1760) (steps 36028797018963968))
+
+    (let id a.head)
+    (let k (kind c id))
+    (cond
+      (on (in-pair k Tok.Return Tok.Escape)
+        (body
+          (let depth (u64 s.depth))
+          (assert (<= depth 256))
+          (for i 0 depth
+            (invariant (<= i depth))
+            (when (at s.actions i held)
+              (invalid c id "linear temporary live on early exit")))
+
+          (let saved s.count)
+          (leave c s 0 false)
+          (set! s.count saved)
+          (set! s.now.dead true)))
+      (on (== k Tok.Body) (body (leave c s a.count false)))
+      (on (or (loop-form k) (== k Tok.When)) (body (conditional-exit c s a)))
+      (on (== k Tok.Handle)
+        (body
+          (let answer (at s.answers (- (at c.nodes id flat) 1)))
+          (when (and (not s.now.dead) (not a.left.dead) (!= answer 0))
+            (different-owner c id a.ty answer))
+          (when s.now.dead (set! a.ty answer))
+          (join-paths c id (ref s.now) (ref a.left))))
+      (on (and (== k Tok.Assert) (== (at c.nodes id flat) 0xffffffff))
+        (body
+          (set! s.now.dead true)))
+      (on s.now.dead (body (set! a.ty 0)))
+      (on (== k Tok.Var)
+        (body
+          (add-place c s (following id) a.input a.local)
+          (set! (at s.names (- s.count 1) sources) a.sources)))
+      (on (call-form k)
+        (body
+          (check-edge c s a)
+          (when (== a.ty (primitive "never")) (set! s.now.dead true))))
+      (body
+        (set! a.local (or a.local (has-quality c a.ty LocalBit)))))
+    (when (== s.depth 0) (return unit))
+    (let outer (ref (at s.actions (- s.depth 1))))
+    (let lending (and (== (shape a.ty) 4) (call-form (kind c outer.head))))
+    (when lending (hold-root c s a a.place))
+    (when
+      (and
+        (not lending)
+        (< (elem a.ty) 256)
+        (not (alias-type a.ty))
+        (not (tagged c outer.head Tok.Ref)))
+      (let (mut empty) (type Sources))
+      (set! a.local false)
+      (set! a.sources empty))
+    (check-element c id a.ty)
+    (when (and (not s.now.dead) (or (== k Tok.Name) a.partial))
+      (use-place c s a outer.head))
+    (child-value c s outer a))
+
+  (fn check-moves ((c (ref Driver)) (d u64) (answers (mut-slice u64))) unit
+    (uses (write c answers))
+    (bounds (stack 2080) (steps 72057594037927936))
+
+    (let (mut s) (type Moves))
+    (set! s.answers answers)
+    (set! s.names (view-as Place (window c.relocs 3932160 16384)))
+    (set! s.actions (view-as Action (window c.relocs 3948544 114688)))
+    (let (mut p) (third-index d))
+    (let stop (u64 (after-second c d)))
+    (assert (<= stop 1048576))
+    (for i p stop
+      (when (== i p)
+        (add-place c (ref s) p (quality-type c (following p)) false)
+        (set! p (next c p))))
+
+    (set! s.result-type (quality-type c stop))
+    (check-element c stop s.result-type)
+    (start-action c (ref s) (last-child c d))
+    (for turn 0 2097152
+      (invariant (<= turn 2097152))
+      (when (== s.depth 0)
+        (leave c (ref s) 0 false)
+        (return unit))
+      (let top (ref (at s.actions (- s.depth 1))))
+      (let i top.cursor)
+      (if (and (< i (next c top.head)) (not s.now.dead))
+        (body
+          (set! top.cursor (next c i))
+          (start-action c (ref s) i))
+        (body
+          (set! s.depth (- s.depth 1))
+          (end-action c (ref s) top))))
+
+    (invalid c d "ownership traversal capacity exceeded"))
+
+  (fn check-ownership ((c (ref Driver))) unit
+    (uses (write c))
+    (bounds (stack 2480) (steps 144115188075855872))
+
+    (when (not (quality-input c)) (return unit))
+    (let count (u64 c.globals))
+    (let saved c.current)
+    (assert (<= count 4096))
+    (let (mut required) false)
+    (for j 0 count
+      (invariant (<= j count))
+      (let d (at c.decl j))
+      (when (in-pair (kind c d) Tok.Struct Tok.Enum)
+        (when (!= (& (type-labels c d) (| NoCopy LocalBit SealedBit)) 0)
+          (set! required true))
+        (when (not (byte-element c (+ 256 d))) (add-labels c d NotBytes))))
+
+    (when (not required) (return unit))
+    (let (mut answers) (type (array u64 32)))
+    (for j 0 count
+      (invariant (<= j count))
+      (let (mut ordinal) j)
+      (when (nonzero-word c.tags) (set! ordinal (- count (+ j 1))))
+      (let d (at c.decl ordinal))
+      (when (tagged c d Tok.Const)
+        (let ty (quality-type c (second-index d)))
+        (check-element c d ty)
+        (when (has-quality c ty NoCopy)
+          (invalid c d "constant storage cannot own a no-copy value")))
+      (when (tagged c d Tok.Fn)
+        (set! c.current d)
+        (check-moves c d answers)))
+
+    (set! c.current saved))
+
   (fn check-loans ((c (ref Driver))) unit
     (uses (write c))
-    (bounds (stack 33576) (steps 432345564227567616))
+    (bounds (stack 33592) (steps 432345564227567616))
     (spec
       (ensures (valid-borrow-boundaries c.nodes c.decl c.globals)))
 
+    (check-ownership c)
     (let (mut boundaries) (type u64))
     (let (mut upper) (type u64))
     (let declarations (u64 c.globals))
