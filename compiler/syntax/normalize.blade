@@ -894,7 +894,8 @@
     (depth u32)
     (action u32)
     (name u32)
-    (leaves bool))
+    (leaves bool)
+    (pads bool))
 
   (fn fixed ((x (ref Expansion)) (n Node) (k u32) (width u64) (flat u64)) unit
     (uses (write x))
@@ -934,6 +935,9 @@
         (or (not local) (== (at src s.walk size) (at x.open (- x.depth 1)))))
       (when local (set! s.active (at src s.walk start)))
       (let first (+ s.walk 1))
+      (when s.pads
+        (append-node x (at src first) Tok.When (at src s.walk end) (at src s.walk flat))
+        (fixed x (at src first) Tok.True 1 0))
       (return (+ first (u64 (== (at src first kind) Tok.Body)))))
     (set! s.walk 0)
     (when (!= s.action 0)
@@ -981,8 +985,8 @@
             (== n.kind Tok.Escape)
             (and (== n.kind Tok.Assert) (== n.flat MatchFallback))))
         (when (or (== n.kind Tok.Fn) (== n.kind Tok.Op))
-          (set! s.active n.flat)
-          (set! n.flat 0))
+          (set! s.active (& n.flat 0xfffff))
+          (set! n.flat (& n.flat 0x03c00000)))
         (when (or (!= n.kind Tok.Let) (< n.flat Flow.Try)) (return i))
         (set! action (- n.flat Flow.Try))
         (set! n.flat ImmutableBinding)
@@ -1001,7 +1005,7 @@
   (fn start-flow ((x (ref Expansion)) (src (mut-slice Node)) (s (ref Unwind)) (i u64))
     u64
     (uses (write x src s))
-    (bounds (stack 232) (steps 1152))
+    (bounds (stack 240) (steps 1152))
 
     (let n (ref (at src i)))
     (let k n.kind)
@@ -1013,9 +1017,17 @@
       (when
         (and (!= (at x.out owner kind) Tok.Body) (!= (at x.out owner kind) Tok.When))
         (set! x.error true))
+      (when s.pads
+        (set! n.flat (| (<< (u32 Tok.Defer) 24) (u32 x.count)))
+        (append-node x (at src i) Tok.When n.end n.flat)
+        (fixed x (at src i) Tok.False 1 0)
+        (set! s.walk i)
+        (set! s.action Tok.Defer)
+        (set! s.depth x.depth))
       (set! n.start s.active)
       (set! n.size owner)
       (set! s.active i)
+      (when s.pads (return (+ first (u64 (== (at src first kind) Tok.Body)))))
       (return n.end))
     (when (and (!= s.active 0) (== s.walk 0))
       (let parent (ref (at x.out owner)))
@@ -1046,7 +1058,7 @@
       (return first))
     (let (mut flat) n.flat)
     (when (or (== k Tok.Fn) (== k Tok.Op))
-      (set! flat s.active)
+      (set! flat (| (& flat 0x03c00000) (u32 s.active)))
       (set! s.active 0))
     (when (and (== k Tok.Name) (>= flat SyntheticName))
       (if (== (at src (- i 1) kind) Tok.Let)
@@ -1081,11 +1093,37 @@
 
     false)
 
+  (fn may-unwind ((nodes (slice Node)) (count u64)) bool
+    (uses (read nodes))
+    (bounds (stack 64) (steps 100663296))
+
+    (let (mut capability) (type u64))
+    (let (mut limit) (type u64))
+    (assert (<= count 1048576))
+    (for i 0 count
+      (invariant (<= i count))
+      (let n (ref (at nodes i)))
+      (when
+        (or
+          (== n.kind Tok.Handle)
+          (== n.kind Tok.Effect)
+          (and (== n.kind Tok.Fn) (!= (& n.flat 0x01000000) 0)))
+        (return true))
+      (when (== n.kind Tok.Uses)
+        (set! capability (+ i 1))
+        (set! limit n.end))
+      (when (and (== i capability) (< i limit))
+        (when (== n.kind Tok.Name) (return true))
+        (set! capability n.end)))
+
+    false)
+
   (fn run-exits ((x (ref Expansion)) (count u64) (src (mut-slice Node)) (fuel u64)) u64
     (uses (write x src))
     (bounds (stack 368) (steps 8000000000))
 
     (let (mut s) (type Unwind))
+    (set! s.pads (may-unwind src count))
     (set! x.count 0)
     (let (mut cursor) (u64 0))
     (assert (<= fuel 1310720))
@@ -1095,8 +1133,12 @@
       (cond
         (on (and (!= s.walk 0) (== x.depth s.depth) (== cursor (at src s.walk end)))
           (body
-            (set! s.walk (at src s.walk start))
-            (set! cursor (continue-exit x src (ref s)))))
+            (if (== s.action Tok.Defer)
+              (body
+                (set! s.walk 0))
+              (body
+                (set! s.walk (at src s.walk start))
+                (set! cursor (continue-exit x src (ref s)))))))
         (on (and (!= x.depth 0) (>= cursor (at x.out (at x.open (- x.depth 1)) end)))
           (body
             (set! cursor (end-flow x src (ref s) cursor))))

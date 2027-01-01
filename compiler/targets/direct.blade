@@ -2980,9 +2980,90 @@
 
     (set! (at c.pc (next-index host)) d))
 
+  (fn active-pad ((c (ref Driver))) u64
+    (uses (read c))
+    (bounds (stack 80) (steps 64))
+
+    (at c.flow (after-second c c.current)))
+
+  (fn set-pad ((c (ref Driver)) (pad u64)) unit
+    (uses (write c))
+    (bounds (stack 80) (steps 64))
+
+    (set! (at c.flow (after-second c c.current)) pad))
+
+  (fn pad-exits ((c (ref Driver)) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 80) (steps 4096))
+
+    (let (mut mask) (u64 (at c.flow c.current)))
+    (let tags (u64 c.tags))
+    (assert (<= tags 32))
+    (for j 0 tags
+      (invariant (<= j tags))
+      (let dest (ref (at c.catches j)))
+      (let site (>> dest.prefix 32))
+      (when
+        (and
+          (== dest.owner c.current)
+          (!= site 0)
+          (< site id)
+          (< id (at c.nodes site end)))
+        (set! mask (| mask (<< (u64 1) j)))))
+
+    mask)
+
+  (fn propagate-escape ((c (ref Driver)) (mask u64)) unit
+    (uses (write c))
+    (bounds (stack 312) (steps 1125899906842624))
+
+    (let pad (active-pad c))
+    (for j 0 c.tags
+      (when (nonzero-word (& mask (<< (u64 1) j)))
+        (let dest (ref (at c.catches j)))
+        (let local (== dest.owner c.current))
+        (let unwind (and (!= pad 0) (or (not local) (> pad (>> dest.prefix 32)))))
+        (le32 c.out (| 0xfa8348 (<< (next-index j) 24)))
+        (let skip (jump c 0x850f))
+        (let (mut prefix) (select-word local (u32 dest.prefix) 0))
+        (when unwind (set! prefix (>> (at c.pc pad) 32)))
+        (for i prefix c.prefix
+          (byte c.out 0x59))
+
+        (cond
+          (on unwind (body (back-edge c (u32 (at c.pc pad)) 0xe9)))
+          (on local (body (set! dest.jumps (chain-jump c dest.jumps 0xe9))))
+          (body
+            (finish-frame c c.saves)))
+        (bind c.out skip)))
+
+    (trap-edge c 0x850f))
+
+  (fn open-pad ((c (ref Driver)) (id u64)) bool
+    (uses (write c))
+    (bounds (stack 176) (steps 8192))
+
+    (set! (at c.flow id) (active-pad c))
+    (set! (at c.flow (next-index id)) (pad-exits c id))
+    (when (zero-word (at c.flow (next-index id))) (return false))
+    (let _ (jump c 0xe9))
+    (set! (at c.pc id) (tagged-word c.prefix c.out.used))
+    (le16 c.out 0x5250)
+    (set! c.prefix (second-index c.prefix))
+    true)
+
+  (fn close-pad ((c (ref Driver)) (id u64)) unit
+    (uses (write c))
+    (bounds (stack 344) (steps 2251799813685248))
+
+    (set! c.prefix (- c.prefix 2))
+    (le16 c.out 0x585a)
+    (propagate-escape c (at c.flow (next-index id)))
+    (bind c.out (- (u32 (at c.pc id)) 4)))
+
   (fn invoke ((c (ref Driver)) (d u64) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 173144) (steps 288230376151711744))
+    (bounds (stack 173088) (steps 288230376151711744))
 
     (when (zero-word d)
       (let parent (variant-match c id false))
@@ -3108,23 +3189,7 @@
     (when (and (nonzero-word c.tags) (nonzero-word (at c.flow d)))
       (le32 c.out 0xfa8348)
       (let normal (jump c 0x840f))
-      (for j 0 c.tags
-        (when (nonzero-word (& (at c.flow d) (u32 (<< 1 j))))
-          (let dest (ref (at c.catches j)))
-          (let local (== dest.owner c.current))
-          (le32 c.out (| 0xfa8348 (<< (next-index j) 24)))
-          (let skip (jump c 0x850f))
-          (for i (select-word local dest.prefix 0) c.prefix
-            (byte c.out 0x59))
-
-          (if local
-            (body
-              (set! dest.jumps (chain-jump c dest.jumps 0xe9)))
-            (body
-              (finish-frame c c.saves)))
-          (bind c.out skip)))
-
-      (trap-edge c 0x850f)
+      (propagate-escape c (at c.flow d))
       (bind c.out normal))
     (return t))
 
@@ -3659,6 +3724,7 @@
 
     (let saved c.top)
     (let caller c.spills)
+    (when (nonzero-word c.tags) (set! (at c.flow id) (active-pad c)))
     (let end (next c id))
     (let (mut result-type) 10)
     (let (mut i) (next-index id))
@@ -3680,6 +3746,7 @@
             (set! result-type 14))))
       (set! i (next c i)))
 
+    (when (nonzero-word c.tags) (set-pad c (at c.flow id)))
     (set! c.top saved)
     (set! c.spills caller)
     (set! c.halves 0)
@@ -3815,7 +3882,7 @@
     (when (== k Tok.Body) (return (value-block c id)))
     (when (== k Tok.Handle)
       (let dest (ref (at c.catches (previous-index (node-flags c id)))))
-      (set! dest.prefix c.prefix)
+      (set! dest.prefix (tagged-word id c.prefix))
       (let answer (expression c a))
       (when (outside answer 1 11)
         (fx-error c id a "escape requires a scalar or unit handle result"))
@@ -4971,6 +5038,7 @@
         (fx-error c a id "escape type differs from handle result"))
       (convert c answer actual a false)
       (le o (| 0xba (<< (u64 tag) 8)) 5)
+      (when (nonzero-word c.prefix) (emit-imm c 0xc48348 (<< c.prefix 3)))
       (return (finish-frame c c.saves)))
     (when (== k Tok.Return)
       (let t c.result-type)
@@ -4983,6 +5051,16 @@
         (le16 o 0xd231))
       (when (nonzero-word c.prefix) (emit-imm c 0xc48348 (<< c.prefix 3)))
       (return (finish-frame c c.saves)))
+    (when (and (== k Tok.When) (== (>> (node-flags c id) 24) Tok.Defer))
+      (when (kind-is c a Tok.False)
+        (when (zero-word c.tags) (return unit))
+        (when (open-pad c id)
+          (block c id b 0)
+          (close-pad c id))
+        (return (set-pad c id)))
+      (when (and (nonzero-word c.tags) (nonzero-word (active-pad c)))
+        (set-pad c (at c.flow (active-pad c))))
+      (return (block c id b 0)))
     (when (in-triple k Tok.When Tok.If Tok.While)
       (when (and c.tuned (== k Tok.While))
         (when (or (class-loop c id 0) (radix-loop c id)) (return unit))
@@ -5355,6 +5433,7 @@
         (die-type c id 21 "missing result in tail block" c.result-type 10)))
     (let saved c.top)
     (let caller c.spills)
+    (when (nonzero-word c.tags) (set! (at c.flow id) (active-pad c)))
     (set! c.halves 0)
     (set! c.held-word 0)
     (let (mut target) (type u64))
@@ -5408,6 +5487,7 @@
 
     (set! c.halves 0)
     (set! c.held-word 0)
+    (when (nonzero-word c.tags) (set-pad c (at c.flow id)))
     (set! c.top saved)
     (set! c.spills caller))
 
@@ -5579,6 +5659,7 @@
         (le32 o 0)
         (set! c.saves (^ keep c.saves))
         (preserve o c.saves false)))
+    (when (nonzero-word c.tags) (set-pad c 0))
     (block c body-id 0 0)
     (let (mut peak) c.frame)
     (when (and c.tuned (nonzero-word (at c.pc (second-index d))))
