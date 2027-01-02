@@ -43,7 +43,7 @@ def exercise(blade, tmp):
     projected = CT.read_text().replace('(module Ct', '(module CtProof', 1)
     canonical.write_text(re.sub(r'\bct_', 'proof_ct_', projected))
     assert checked(blade, 'fmt', canonical).stdout == PROJECTION.read_bytes()
-    mutations(blade, tmp, PROJECTION, 15, [
+    mutations(blade, tmp, PROJECTION, 16, [
         ('(sub64 0 bit)', '(sub64 0 0)'),
         ('(^ yes no)', '(^ yes yes)'),
         ('(u64 (< x y)) x y', '(u64 (< x y)) y x'),
