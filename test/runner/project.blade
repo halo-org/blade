@@ -293,10 +293,18 @@
         (same file "grammar/examples/sha256.blade")))
     (when (not (or manifest vector)) (return false))
     (fail-quiet s t 4 (args "build/blade_rel core" file))
-    (fail-quiet s t 4 (args "build/blade_rel check" file))
     (if manifest
       (body
-        (execute s (args (args "build/blade_rel check --manifest" file) "--all-rows") 0)
+        (fail-quiet s t 4 (args "build/blade_rel inspect --contracts" file)))
+      (body
+        (execute s (args "build/blade_rel inspect --syntax" file) 0)
+        (add-checks t 1)))
+    (if manifest
+      (body
+        (execute s
+          (args
+            (args "build/blade_rel inspect --assumptions --manifest" file) "--all-rows")
+          0)
         (set! w.manifests (+ w.manifests 1)))
       (body
         (set! w.vectors (+ w.vectors 1))))
@@ -462,7 +470,8 @@
     (bounds (stack 131072) (heap 8388608) (steps 1152921504606846976)))
 
   (fn audit-group (s w group check)
-    (when check (execute s (args "build/blade_rel check --std" group) 0))
+    (when check
+      (execute s (args "build/blade_rel inspect --assumptions --std" group) 0))
     (execute s (args "build/blade_rel audit" group) 0)
     (let view (join s.output ""))
     (add-view w view)
@@ -483,7 +492,7 @@
       (let name (next-item (mut-ref names)))
       (let group (lookup "test/runner/project.groups" name))
       (need (> (len group) 0) name)
-      (execute s (args "build/blade_rel check" group) 0)
+      (execute s (args "build/blade_rel inspect --contracts" group) 0)
       (let all (args files.data group))
       (set-text (mut-ref files) all))
 
@@ -531,12 +540,27 @@
     (let reason (split (mut-ref parts) 124))
     (need (and (> code 0) (> (len reason) 0) (> (len parts.data) 0)) file)
     (execute s (args "build/blade_rel inspect" file) 0)
-    (fail-quiet s t code (args "build/blade_rel check" parts.data))
+    (fail-quiet s t code
+      (args
+        (choose-text
+          (starts reason "Not Core:") "build/blade_rel core"
+          "build/blade_rel inspect --contracts") parts.data))
     (stderr-has s reason)
     (when (same file "test/arm64/corpus.blade")
-      (build-image s (args "build/blade_rel build" parts.data) "@/corpus")
+      (build-image s (args "build/blade_rel --internal-release" parts.data) "@/corpus")
       (execute s "build/blade_rel verify @/corpus" 0))
     (return unit))
+
+  (contract run-harness (params (s (mut-ref Launch)) (inputs (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read inputs))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615)))
+
+  (fn run-harness (s inputs)
+    (build-image s
+      (args "build/blade_rel --internal-release --tests --nonfunc --std" inputs)
+      "@/harness")
+    (execute s "build/blade_rel verify @/harness" 0)
+    (execute s "@/harness" 0))
 
   (contract scan-projects (params (s (mut-ref Launch)) (t (mut-ref Tally)))
     (returns unit)
@@ -563,14 +587,17 @@
     (fail-quiet s t 2 "@/compare @/head @/head @/tail")
     (fail-quiet s t 3 "@/compare @/head @/head @/head @/head")
     (fail-quiet s t 3 "@/compare @/head @/head @/head @/tail")
+    (build-image s
+      "build/blade_rel --internal-release --std test/blade/support.blade test/runner/process.blade test/blade/cli/test_unified.blade"
+      "@/unified")
+    (execute s "build/blade_rel verify @/unified" 0)
+    (execute s "@/unified @/unified-cli" 0)
+    (add-checks t 1)
     (let growth "test/blade/stdlib/std_collections_grow.blade")
-    (execute s (args "build/blade_rel test --nonfunc --std" growth) 0)
-    (execute s
-      (args "build/blade_rel test --nonfunc --std test/property/bytering_cursors.blade"
-        growth) 0)
-    (execute s
-      "build/blade_rel test --nonfunc --std examples/hardmode_workspace/core.blade examples/hardmode_workspace/main.blade"
-      0)
+    (run-harness s growth)
+    (run-harness s (args "test/property/bytering_cursors.blade" growth))
+    (run-harness s
+      "examples/hardmode_workspace/core.blade examples/hardmode_workspace/main.blade")
     (add-checks t 3)
     (let (mut sweep) (type Sweep))
     (let w (mut-ref sweep))
@@ -636,22 +663,34 @@
                     (and
                       (!= kind compiler)
                       (not (has runner-files (join " " (join arg " ")))))
-                    (execute s (args "build/blade_rel check" arg) 0))))
+                    (execute s (args "build/blade_rel inspect --syntax" arg) 0))))
               (on (starts inputs.data "!") (body (reject-template s t arg inputs.data)))
               (on (same file "examples/c_interop/app.blade")
                 (body
-                  (fail-quiet s t 4 (args "build/blade_rel check" inputs.data))
-                  (execute s
+                  (execute s (args "build/blade_rel inspect --syntax" inputs.data) 0)
+                  (bad-command s t 6
                     (args
-                      (args "build/blade_rel build --emit=obj --nonfunc" inputs.data)
-                      "-o @/capture.o") 0)))
+                      (args "build --emit=obj --nonfunc" inputs.data) "-o @/capture.o"))
+                  (no-output s (path s "@/capture.o"))))
               (on (same file "bench/blade/native/simd_dot.blade")
                 (body
-                  (fail-quiet s t 4 (args "build/blade_rel check" inputs.data))
+                  (execute s (args "build/blade_rel inspect --syntax" inputs.data) 0)
+                  (add-checks t 1)
                   (build-image s
-                    (args "build/blade_rel build" inputs.data) "@/vector-driver")))
+                    (args "build/blade_rel --internal-release" inputs.data)
+                    "@/vector-driver")))
+              (on
+                (or
+                  (== kind application)
+                  (starts inputs.data "--manifest")
+                  (starts inputs.data "--tests"))
+                (body
+                  (execute s
+                    (args "build/blade_rel inspect --assumptions" inputs.data) 0)))
               (body
-                (execute s (args "build/blade_rel check" inputs.data) 0)))))))
+                (when (starts inputs.data "--std ") (skip-text (mut-ref inputs) 6))
+                (execute s
+                  (args "build/blade_rel inspect --syntax" inputs.data) 0)))))))
 
     (batch s (mut-ref core-batch) "build/blade_rel core" "")
     (need (and (>= w.files 58) (>= w.fixtures 41) (== w.vectors 6)) "source coverage")
@@ -664,7 +703,8 @@
             (audit-group s w (split (mut-ref shards) 0) true)))
         (body
           (when (== i compiler)
-            (execute s (args "build/blade_rel check" (at groups i name)) 0))
+            (execute s
+              (args "build/blade_rel inspect --assumptions" (at groups i name)) 0))
           (audit-group s w (at groups i name) false))))
 
     (let count (+ w.files w.fixtures))
