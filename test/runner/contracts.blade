@@ -53,6 +53,24 @@
 
     (return (need false owner)))
 
+  (contract public-refusal
+    (params (s (mut-ref Launch)) (files (slice u8)) (header (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read files header))
+    (bounds (stack 65536) (heap 1048576) (steps 288230376151711744)))
+
+  (fn public-refusal (s files header)
+    (let out (path s "@/refused"))
+    (let cmd (args "build" (args files "-o @/refused")))
+    (no-output s out)
+    (execute s (args dev cmd) 6)
+    (no-output s out)
+    (require s (exact-line s.errors header) files)
+    (let report (join s.errors ""))
+    (let output (join s.output ""))
+    (execute s (args release cmd) 6)
+    (no-output s out)
+    (return (require s (and (same report s.errors) (same output s.output)) files)))
+
   (contract linked-contracts (params (s (mut-ref Launch))) (returns u64)
     (uses (trust Process.scoped-address) linux (write s))
     (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615)))
@@ -99,8 +117,17 @@
       (let expected (decimal (split (mut-ref row) 124)))
       (need (and (> expected 0) (> (len row.data) 0)) line)
       (save (path s "@/changed.blade") (replacement (load file) before after))
+      (let changed (args "@/changed.blade" stripe))
+      (when charged
+        (public-refusal s
+          (args "--nonfunc" changed)
+          (choose-text
+            (== expected 54) "error[E006]: unproved obligation in 'stripe-total'"
+            "error[E006]: proof lowering failed in 'main'")))
       (let (mut cmd)
-        (Cursor (args "build --nonfunc @/changed.blade" (args stripe "-o @/rejected"))))
+        (Cursor
+          (args "--internal-release --invariants --nonfunc"
+            (args changed "-o @/rejected"))))
       (when (not charged)
         (set-text
           (mut-ref cmd)
@@ -252,16 +279,48 @@
         (replayed status "export fn GridChecks.main" "  bounds [proved] (steps 7029)")))
     (execute s (args dev audit) 0)
     (require s (and (same status s.output) (== (len s.errors) 0)) files)
+    (let cells (find files "/cells.blade"))
+    (let rows (find files "/rows.blade"))
+    (let cols (find files "/columns.blade"))
+    (let first-sum
+      (choose-text
+        (and (< cells rows) (< cells cols)) "'diagonal'"
+        (choose-text (< rows cols) "'row-sum'" "'col-sum'")))
+    (public-refusal s
+      (args "--nonfunc" files)
+      (choose-text ranked "error[E006]: proof lowering failed in 'score'"
+        (args "error[E006]: unproved obligation in" first-sum)))
     (for tier 0 2
       (let cc (choose-text (== tier 0) dev release))
       (let image (choose-text (== tier 0) "@/grid-dev" "@/grid-rel"))
-      (execute s (args cc (args "build --nonfunc" (args files (args "-o" image)))) 0)
+      (execute s
+        (args cc
+          (args "--internal-release --invariants --nonfunc"
+            (args files (args "-o" image)))) 0)
       (execute s (args cc (args "verify" image)) 0)
       (execute s image 0)
       (require s (and (== (len s.output) 0) (== (len s.errors) 0)) image))
 
     (return
       (need (same (load (path s "@/grid-dev")) (load (path s "@/grid-rel"))) files)))
+
+  (contract grid-refusal (params (rank bool) (before (slice u8)) (reason (slice u8)))
+    (returns (slice u8))
+    (uses (read before reason))
+    (bounds (stack 4096) (steps 36028797018963968)))
+
+  (fn grid-refusal (rank before reason)
+    (when rank
+      (when (same reason "recursive call cycle: successor")
+        (return "error[E006]: unproved obligation in 'score'"))
+      (when (not (or (same before "(+ n 1)") (same before "(successor n)")))
+        (return "error[E006]: proof lowering failed in 'score'")))
+    (when (has reason "ensures row-start:")
+      (return "error[E006]: unproved obligation in 'row-start'"))
+    (when (has reason " cell:") (return "error[E006]: unproved obligation in 'cell'"))
+    (when (or (same before "(<= changes i)") (same before "(== (len b) 4)"))
+      (return "error[E006]: unproved obligation in 'swap-rows'"))
+    (return "error[E006]: unproved obligation in 'diagonal'"))
 
   (contract grid-contracts (params (s (mut-ref Launch))) (returns u64)
     (uses (trust Process.scoped-address) linux (write s))
@@ -318,12 +377,15 @@
       (let inputs
         (replacement (choose-text rank (args cells ranked) files) file "@/mutant"))
       (let flags (choose-text (== status 24) inputs (args "--nonfunc" inputs)))
+      (when (!= status 4) (public-refusal s flags (grid-refusal rank before edit.data)))
       (for mode 0 2
         (let command
           (choose-text
             (== mode 0)
             (args "audit --strict" flags)
-            (args "build" (args flags "-o @/refused-grid"))))
+            (args
+              (choose-text (== status 4) "build" "--internal-release --invariants")
+              (args flags "-o @/refused-grid"))))
         (execute s (args release command) status)
         (let out (join s.output ""))
         (let err (join s.errors ""))
@@ -436,10 +498,21 @@
       "  ensures [proved] (implies result (and (>= (len code) 17) (>= (len out) 5)))")
     (replayed s.output "export fn Vcgen.vcgen"
       "  ensures [proved] (implies (!= result 0) (!= (len out) 0))")
-    (execute s
-      "build/blade_rel build --nonfunc compiler/syntax/lex.blade compiler/syntax/parse.blade compiler/analysis/comptime.blade test/blade/compiler/comptime.blade -o @/eval"
-      0)
-    (execute s "@/eval" 0)
+    (let eval-files
+      "compiler/syntax/lex.blade compiler/syntax/parse.blade compiler/analysis/comptime.blade test/blade/compiler/comptime.blade")
+    (public-refusal s
+      (args "--nonfunc" eval-files)
+      "error[E006]: proof lowering failed in 'keyword-match'")
+    (for i 0 2
+      (let cc (choose-text (== i 0) dev release))
+      (let local
+        (args cc (args "--internal-release --invariants --nonfunc" eval-files)))
+      (execute s (args local "-o @/eval") 0)
+      (execute s (args cc "verify @/eval") 0)
+      (execute s "@/eval" 0))
+
+    (let linked (linked-contracts s))
+    (let grids (grid-contracts s))
     (execute s (args support "test/blade/compiler/check_contracts.blade -o @/check") 0)
     (let boot (args "build/lisp0 bootstrap/compiler/boot.lisp" files))
     (execute s (args boot "-o @/blade0") 0)
@@ -494,6 +567,4 @@
       (probe s "16" (split (mut-ref rejected) 124))
       (execute s "build/blade_rel audit @/probe.blade" 4))
 
-    (return
-      (count-field "contract_negative_controls="
-        (+ 19 (linked-contracts s) (grid-contracts s))))))
+    (return (count-field "contract_negative_controls=" (+ 19 linked grids)))))
