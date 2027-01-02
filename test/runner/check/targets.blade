@@ -26,7 +26,7 @@
     (bounds (stack 131072) (heap 16777216) (steps 18446744073709551615)))
 
   (fn target (s kind file)
-    (let options (args (join "build --target=" kind) file))
+    (let options (args (join "build --unverified-target --target=" kind) file))
     (let out (join "@/" kind))
     (build-image s (args release options) out)
     (for i 0 2
@@ -51,10 +51,11 @@
           (join "proved_clauses="
             (args proved "unproved_clauses=0 unproved_export_clauses=0 "))) 0) name)
     (build-image s (args "build/blade1 --internal-dev --nonfunc" files) "@/dev")
-    (build-image s (args "build/blade_rel build --nonfunc" files) "@/release")
+    (build-image s
+      (args "build/blade_rel --internal-release --nonfunc" files) "@/release")
     (execute s "build/blade_rel verify @/dev" 0)
     (execute s "build/blade_rel verify @/release" 0)
-    (build-image s (args "build/blade_rel --internal-release --nonfunc" files) "@/raw")
+    (build-image s (args "build/blade_rel --internal-release" files) "@/raw")
     (target s "arm64" kernel)
     (target s "wasm32" kernel)
     (remove (path s "@/arm"))
@@ -74,8 +75,11 @@
 
   (fn target-fault (s src before after status reason)
     (save (path s "@/invalid") (replacement src before after))
-    (reject s "build/blade_rel build --target=arm64 @/invalid" status reason)
-    (return (reject s "build/blade_rel build --target=wasm32 @/invalid" status reason)))
+    (reject s "build/blade_rel build --unverified-target --target=arm64 @/invalid"
+      status reason)
+    (return
+      (reject s "build/blade_rel build --unverified-target --target=wasm32 @/invalid"
+        status reason)))
 
   (contract limit-text (params (kind (slice u8)) (value u64)) (returns (slice u8))
     (uses linux (read kind))
@@ -95,10 +99,15 @@
 
   (fn target-stack (s src bound target-name peak)
     (let cmd
-      (args (join "build/blade_rel build --target=" target-name) "@/exact.blade"))
+      (args
+        (join "build/blade_rel build --unverified-target --target=" target-name)
+        "@/exact.blade"))
     (save (path s "@/exact.blade") (replacement src bound (limit-text "stack" peak)))
     (build-image s cmd (join "@/tight-" target-name))
-    (let peer (args dev (args (join "build --target=" target-name) "@/exact.blade")))
+    (let peer
+      (args dev
+        (args
+          (join "build --unverified-target --target=" target-name) "@/exact.blade")))
     (build-image s peer "@/limit-dev")
     (same-file s "@/limit-dev" (join "@/tight-" target-name))
     (when (> peak 0)
@@ -126,7 +135,7 @@
     (save (path s "@/past.blade") (replacement native original invalid))
     (let (mut modes) (Cursor "dev release build"))
     (for i 0 3
-      (let compiler (compile-mode (next-item (mut-ref modes))))
+      (let compiler (runtime-mode (next-item (mut-ref modes))))
       (reject s
         (args compiler "--nonfunc @/past.blade") 6 "Unproved VC: requires main: <"))
 
@@ -152,14 +161,15 @@
       (replacement
         (replacement src "(export run)" "(export main)") "(contract run " test))
     (save (path s "@/native.blade") native)
-    (build-image s "build/blade_rel build --nonfunc @/native.blade" "@/native")
+    (build-image s "build/blade_rel --internal-release --nonfunc @/native.blade"
+      "@/native")
     (verify-both s "@/native" 0)
     (execute s "@/native" 0)
     (save (path s "@/native.blade") (replacement native bound exact))
     (save (path s "@/short.blade") (replacement native bound short))
     (let (mut modes) (Cursor "dev release build"))
     (for i 0 3
-      (let compiler (args (compile-mode (next-item (mut-ref modes))) "--nonfunc"))
+      (let compiler (args (runtime-mode (next-item (mut-ref modes))) "--nonfunc"))
       (build-image s (args compiler "@/native.blade") "@/native")
       (verify-both s "@/native" 0)
       (execute s "@/native" 0)
@@ -260,7 +270,7 @@
     (save (path s "@/trap.blade") (replacement checked "(run a 7)" call))
     (for i 0 2
       (let cc (choose-text (== i 0) dev release))
-      (build-image s (args cc "build @/trap.blade") "@/trap")
+      (build-image s (args cc "--internal-release @/trap.blade") "@/trap")
       (verify-both s "@/trap" 0)
       (execute s "@/trap" 255)
       (require s (== (len s.output) 0) "native checked slice trap"))
@@ -581,7 +591,7 @@
       (path s "@/algorithms.blade")
       (replacement (load file) "(export run)" "(export run Command)"))
     (let options
-      "build --nonfunc --std @/algorithms.blade test/runner/fixtures/targets/library.blade")
+      "--internal-release --nonfunc --std @/algorithms.blade test/runner/fixtures/targets/library.blade")
     (build-image s (args release options) "@/algorithms")
     (build-image s (args dev options) "@/peer")
     (same-file s "@/algorithms" "@/peer")
@@ -734,7 +744,7 @@
 
   (fn fault (s prior new code message)
     (save (path s "@/bad") (replacement (load color) prior new))
-    (execute s "build/blade_rel check @/bad" code)
+    (execute s "build/blade_rel audit @/bad" code)
     (no-output s (path s "@/rejected"))
     (return (require s (or (has s.errors message) (has s.output message)) message)))
 
@@ -759,8 +769,12 @@
         (choose-text
           (== i 0)
           (args "--nonfunc @/linux.blade" host)
-          (join "--target=" kind)))
-      (let cmd (args "build/blade_rel build" (args flags "@/bad")))
+          (join "--unverified-target --target=" kind)))
+      (let cmd
+        (args
+          (choose-text
+            (== i 0) "build/blade_rel --internal-release" "build/blade_rel build")
+          (args flags "@/bad")))
       (save (path s "@/bad") (replacement src "(Letters.upper x)" "(Letters.upper 96)"))
       (reject s cmd 6 "requires normalize")
       (save (path s "@/bad") (replacement src "(return (- x 32))" "(return (- x 31))"))
@@ -812,7 +826,7 @@
               (build-image s cmd "@/short")
               (verify-both s "@/short" 8)
               (require s (has s.errors "declared stack bound exceeded") name)))
-          (on (same tier "build")
+          (on (same tier "--internal-release")
             (body
               (reject s cmd 8 "declared stack bound exceeded")))
           (body
@@ -830,7 +844,7 @@
     (let console (args "@/linux.blade" host))
     (let replay (args (args color app) memory))
     (for i 0 2
-      (let tier (choose-text (== i 0) "--internal-dev" "build"))
+      (let tier (choose-text (== i 0) "--internal-dev" "--internal-release"))
       (for j 0 2
         (let out (join (choose-text (== j 0) "@/cli." "@/replay.") tier))
         (let files (choose-text (== j 0) (args color console) (args replay trial)))
@@ -855,7 +869,10 @@
       (let kind (choose-text (== i 0) "arm64" "wasm32"))
       (let file (join "@/" (join kind ".blade")))
       (target s kind file)
-      (let cmd (args (join "build/blade_rel build --target=" kind) "@/short.blade"))
+      (let cmd
+        (args
+          (join "build/blade_rel build --unverified-target --target=" kind)
+          "@/short.blade"))
       (set! controls (+ controls (limits s file colors cmd kind))))
 
     (build-image s "build/blade_rel --internal-dev test/arm64/sim.blade" "@/sim")
@@ -876,7 +893,9 @@
       (let want (join (split (mut-ref vectors) 124) "\n"))
       (let code (decimal (split (mut-ref vectors) 10)))
       (for j 0 2
-        (feed s (choose-text (== j 0) "@/cli.--internal-dev" "@/cli.build") input code)
+        (feed s
+          (choose-text (== j 0) "@/cli.--internal-dev" "@/cli.--internal-release") input
+          code)
         (require s (same s.output want) "color output"))
 
       (let request (mmap 24))
@@ -892,7 +911,7 @@
       (require s (same s.output (join (window request 0 4) want)) "ARM64 response"))
 
     (end-fields vectors.data)
-    (feed-output s "@/cli.build" "#fff" 1 true)
+    (feed-output s "@/cli.--internal-release" "#fff" 1 true)
     (when (> (len node) 0)
       (execute s (args node "test/integration/effects_demo/parity.mjs @") 0))
     (count-field "effects_demo_checks=" (+ 18 8 6 4 55 1))

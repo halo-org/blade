@@ -40,8 +40,9 @@ run_entry() {
 
 run_integration() {
     check_workspace
-    "$1" build "$root"/std/encoding/io.blade "$root"/std/system/fd_io.blade \
+    "$1" --internal-release "$root"/std/encoding/io.blade "$root"/std/system/fd_io.blade \
         "$root"/test/blade/support.blade "$root"/test/runner/process.blade \
         "$root"/test/runner/integration/*.blade -o "$d/driver"
+    "$1" verify "$d/driver"
     "$d/driver" "$root" "$d" "$@"
 }
