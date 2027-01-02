@@ -1,7 +1,7 @@
 (module NativeChecks
   (export native-checks)
-  (import Process NativeTest BootFiles LibraryCases Fixtures Workspace Trials
-    RunnerTree)
+  (import Process NativeTest BootFiles LibraryCases Fixtures Workspace Trials RunnerTree
+    Io)
 
   (contract expose
     (params (s (mut-ref Launch)) (src (slice u8)) (file (slice u8)) (names (slice u8)))
@@ -173,49 +173,6 @@
 
   (const FrameCounts (slice u8) "1 2 3 7 8 9 15 16 17 31 32 33 63 64 65 127 128 129")
 
-  (contract argument-frame
-    (params (i u64) (n u64) (entry u64) (ceiling (slice u8)) (wide bool))
-    (returns (slice u8))
-    (uses linux (read ceiling))
-    (bounds (stack 16384) (heap 8388608) (steps 288230376151711744)))
-
-  (fn argument-frame (i n entry ceiling wide)
-    (let main (== i entry))
-    (let adjacent (select wide (- (+ i n) 1) (+ i 1)))
-    (let target (select main (% adjacent n) i))
-    (let leaf (join "leaf" (number target)))
-    (let signature (choose-text main "main" leaf))
-    (let slot (% (* 5 target) 8))
-    (let last (+ slot (select wide 8 0)))
-    (let (mut widths)
-      (Cursor "u8 u32 u16 u64 u16 u32 u8 u64 u8 u32 u16 u64 u16 u32 u8 u64"))
-    (let (mut params) (Cursor ""))
-    (let (mut names) (Cursor ""))
-    (let (mut result) (Cursor (join "(" leaf)))
-    (for j 0 (+ last 1)
-      (if main
-        (body
-          (let value-119 (args result.data (number (+ 3 (* 17 j)))))
-          (set-text (mut-ref result) value-119))
-        (body
-          (let name (join "x" (number j)))
-          (let updated (args names.data name))
-          (set-text (mut-ref names) updated)
-          (let field (args (join "(" name) (next-item (mut-ref widths))))
-          (let value-152 (args params.data (join field ")")))
-          (set-text (mut-ref params) value-152))))
-
-    (let end (join "(u64 x" (join (number last) ")")))
-    (let first (join "(u64 x" (join (number slot) ")")))
-    (let both (join "(^ " (join (args first end) ")")))
-    (let value (choose-text main (join result.data ")") (choose-text wide both end)))
-    (let header (args " (contract" (args signature (args "(params" params.data))))
-    (let steps (choose-text main ") (steps 1024)))" ") (steps 512)))"))
-    (let budget (join ") (returns u64) (uses) (bounds (stack " (join ceiling steps)))
-    (let body-head (args "(fn" (args signature (join "(" names.data))))
-    (let implementation (join body-head (join ") (return " (join value "))"))))
-    (return (args (join header budget) implementation)))
-
   (const ArgumentCounts (array u32 8) (u32s 1 6 3 8 5 2 7 4))
 
   (contract argument-result (params (entry u64) (n u64) (wide bool)) (returns u64)
@@ -228,32 +185,82 @@
     (let low (- (* 17 (u64 (at ArgumentCounts (% callee 8)))) 14))
     (return (select wide (& (^ low (+ low 136)) 255) low)))
 
+  (contract frame-number
+    (params (dst (mut-slice u8)) (pos u64) (prefix (slice u8)) (value u64))
+    (returns u64)
+    (uses (write dst) (read prefix))
+    (bounds (stack 512) (steps 1099511627776)))
+
+  (fn frame-number (dst pos prefix value)
+    (let start (append dst pos prefix))
+    (+ start (u64-to-dec (window dst start 20) value)))
+
+  (const Widths (array u32 8) (u32s 8 32 16 64 16 32 8 64))
+
   (contract frame-source (params (n u64) (entry u64) (kind u64)) (returns (slice u8))
     (uses linux)
-    (bounds (stack 32768) (heap 16777216) (steps 18446744073709551615)))
+    (bounds (stack 4096) (heap 66112) (steps 18446744073709551615)))
 
   (fn frame-source (n entry kind)
+    (need (and (< entry n) (<= n 129) (< kind 3)) "frame shape")
     (let arguments (!= kind 0))
-    (let (mut src) (Cursor "(module Frames (export main) (import)"))
+    (let wide (== kind 2))
+    (let base (select arguments 2048 64))
+    (let out (mmap (+ 64 (* 512 n))))
+    (let (mut pos) (append out 0 "(module Frames (export main) (import)"))
     (for i 0 n
-      (let base (select arguments 2048 64))
-      (let stack (number (+ base (* 8 (% (* 29 i) n)))))
-      (if arguments
-        (body
-          (let value-54 (join src.data (argument-frame i n entry stack (== kind 2))))
-          (set-text (mut-ref src) value-54))
-        (body
-          (let name (choose-text (== i entry) "main" (join "leaf" (number i))))
-          (let value (number (+ 2 (* i 3) (select (== (% i 2) 0) 0 4294967296))))
-          (let signature
-            (args " (contract"
-              (args name "(params) (returns u64) (uses) (bounds (stack")))
-          (let head (args (join stack ") (steps 16))) (fn") name))
-          (let body-code (args head (args "() (return" (join value "))"))))
-          (let value-134 (join src.data (args signature body-code)))
-          (set-text (mut-ref src) value-134))))
+      (let main (== i entry))
+      (let adjacent (select wide (- (+ i n) 1) (+ i 1)))
+      (let target (select main (% adjacent n) i))
+      (let (mut label) (type (array u8 24)))
+      (let size (frame-number label 0 "leaf" target))
+      (let leaf (window label 0 size))
+      (let name (choose-text main "main" leaf))
+      (let slot (% (* 5 target) 8))
+      (let last (+ slot (select wide 8 0)))
+      (let arity (select (and arguments (not main)) (+ last 1) (u64 0)))
+      (set! pos (append out pos " (contract "))
+      (set! pos (append out pos name))
+      (set! pos (append out pos " (params"))
+      (for j 0 arity
+        (set! pos (frame-number out pos " (x" j))
+        (set! pos (frame-number out pos " u" (u64 (at Widths (% j 8)))))
+        (set! pos (append out pos ")")))
 
-    (return (join src.data ")")))
+      (let ceiling (+ base (* 8 (% (* 29 i) n))))
+      (set! pos (frame-number out pos ") (returns u64) (uses) (bounds (stack " ceiling))
+      (let steps (select arguments (select main 1024 512) 16))
+      (set! pos (frame-number out pos ") (steps " steps))
+      (set! pos (append out pos "))) (fn "))
+      (set! pos (append out pos name))
+      (set! pos (append out pos " ("))
+      (for j 0 arity
+        (set! pos (frame-number out pos (choose-text (== j 0) "x" " x") j)))
+
+      (set! pos (append out pos ") (return "))
+      (cond
+        (on (not arguments)
+          (body
+            (let value (+ 2 (* i 3) (select (== (% i 2) 0) 0 4294967296)))
+            (set! pos (frame-number out pos "" value))))
+        (on main
+          (body
+            (set! pos (append out pos "("))
+            (set! pos (append out pos leaf))
+            (for j 0 (+ last 1)
+              (set! pos (frame-number out pos " " (+ 3 (* 17 j)))))
+
+            (set! pos (append out pos ")"))))
+        (body
+          (when wide
+            (set! pos (frame-number out pos "(^ (u64 x" slot))
+            (set! pos (append out pos ") ")))
+          (set! pos (frame-number out pos "(u64 x" last))
+          (set! pos (append out pos (choose-text wide "))" ")")))))
+      (set! pos (append out pos "))")))
+
+    (let used (append out pos ")"))
+    (window out 0 used))
 
   (contract frame-directory
     (params (s (mut-ref Launch)) (cc (slice u8)) (n u64) (kind u64) (entry u64))
