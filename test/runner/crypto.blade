@@ -1,5 +1,5 @@
 (module CryptoCases
-  (export crypto check-metadata protocol-controls)
+  (export crypto check-metadata protocol-controls rejected-image)
   (import CryptoTrace Process NativeTest LibraryCases BootFiles)
 
   (struct Campaign
@@ -120,7 +120,9 @@
       (path s "@/padding.blade")
       (edit-source src "*" "(& second-value LowNibble)" "(& second-value 14)"))
     (build-image s
-      (args "build/blade_rel build --nonfunc @/padding.blade" vectors) "@/padding")
+      (args "build/blade_rel --internal-release --nonfunc @/padding.blade" vectors)
+      "@/padding")
+    (verify-both s "@/padding" 0)
     (return (execute s "@/padding" 255)))
 
   (contract evidence (params (s (mut-ref Launch)) (p (ref Campaign)) (src (ref Source)))
@@ -188,7 +190,10 @@
     (bounds (stack 8192) (heap 32768) (steps 1099511627776)))
 
   (fn image-command (p tier)
-    (return (args (args (compile-mode tier) p.flags) (args p.deps p.lib))))
+    (return
+      (args
+        (args (compile-mode (choose-text (same tier "build") "release" tier)) p.flags)
+        (args p.deps p.lib))))
 
   (contract vectors (params (s (mut-ref Launch)) (p (mut-ref Campaign)) (million bool))
     (returns unit)
@@ -202,7 +207,13 @@
       (let tier (next-item (mut-ref modes)))
       (let raw (same tier "release"))
       (let file (join "@/" tier))
-      (build-image s (args (image-command p tier) p.vectors) file)
+      (let command (args (image-command p tier) p.vectors))
+      (if (same p.certify "fail")
+        (body
+          (rejected-image s command file "constant-time"))
+        (body
+          (build-image s command file)))
+      (when (same tier "build") (verify-both s file 0))
       (if (and raw million)
         (body
           (execute s (args file "--million") 0)
@@ -230,6 +241,25 @@
 
     (return unit))
 
+  (contract rejected-image
+    (params
+      (s (mut-ref Launch))
+      (command (slice u8))
+      (image (slice u8))
+      (reason (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read command image reason))
+    (bounds (stack 196608) (heap 4194304) (steps 1152921504606846976)))
+
+  (fn rejected-image (s command image reason)
+    (when (and (has command "--internal-release") (has command "--nonfunc"))
+      (let denied (path s "@/strict-refusal"))
+      (no-output s denied)
+      (execute s (args command "-o @/strict-refusal") 8)
+      (no-output s denied)
+      (require s (has s.errors reason) reason)
+      (return (build-image s (replacement command "--nonfunc " "") image)))
+    (build-image s command image))
+
   (contract probe
     (params
       (s (mut-ref Launch))
@@ -242,7 +272,12 @@
 
   (fn probe (s command data run status)
     (save (path s "@/probe.blade") data)
-    (build-image s (args command "@/probe.blade") "@/probe")
+    (let inputs (args command "@/probe.blade"))
+    (if (== status 8)
+      (body
+        (rejected-image s inputs "@/probe" "constant-time"))
+      (body
+        (build-image s inputs "@/probe")))
     (when run (execute s "@/probe" 0))
     (return (verify-both s "@/probe" status)))
 
@@ -345,7 +380,10 @@
     (while (> (len tiers.data) 0)
       (decreases (len tiers.data))
       (let tier (next-item (mut-ref tiers)))
-      (let command (args (compile-mode tier) (args "--nonfunc" files)))
+      (let command
+        (args
+          (compile-mode (choose-text (same tier "build") "release" tier))
+          (args "--nonfunc" files)))
       (let (mut functions) (type Cursor (Cursor p.cuts)))
       (while (> (len functions.data) 0)
         (decreases (len functions.data))
@@ -372,7 +410,7 @@
           (body
             (reject s command 8 "CFG peak requires"))
           (body
-            (build-image s command "@/short")
+            (rejected-image s command "@/short" "CFG peak requires")
             (for i 0 2
               (let compiler (choose-text (== i 0) dev release))
               (execute s (args compiler "verify @/short") 8)
