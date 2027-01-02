@@ -5,7 +5,7 @@ Run the core tests from the repository root with a bootstrapped compiler:
 ```sh
 set -- compiler/syntax/lex.blade compiler/syntax/parse.blade \
     compiler/gpu/kir.blade compiler/gpu/interp.blade compiler/gpu/analyze.blade \
-    test/blade/gpu/kir.blade test/blade/gpu/numbers.blade \
+    test/blade/gpu/kir.blade \
     test/blade/gpu/source.blade
 ./build/blade test --nonfunc "$@"
 ```
