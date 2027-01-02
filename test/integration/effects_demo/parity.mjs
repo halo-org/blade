@@ -41,7 +41,7 @@ function check(input, all) {
     assert.deepEqual(bytes.subarray(p, p + 10), before);
     v8++;
     if (!all) return;
-    for (const tier of ['--internal-dev', 'build']) {
+    for (const tier of ['--internal-dev', '--internal-release']) {
         const r = spawnSync(dir + '/cli.' + tier, [], {input});
         assert.equal(r.status, code);
         assert.equal(r.stderr.length, 0);
