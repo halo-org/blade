@@ -937,38 +937,38 @@
       (lits (slice u32))
       (index u32)) (returns bool)
     (uses (read q lits) (write w))
-    (bounds (stack 264) (heap 0) (steps 36244)))
+    (bounds (stack 232) (heap 0) (steps 29090)))
 
   (fn include-clause (q w rule lits index)
     (let n (len lits))
     (when (> n 256) (return false))
-    (let (mut seen) (type (array u64 8)))
-    (for i 0 n
-      (let atom (>> (at lits i) 1))
-      (when (!= (sort-of q atom) 1) (return false))
-      (let word (>> atom 6))
-      (let bit (<< (u64 1) (& atom 63)))
-      (when (!= (& (at seen word) bit) 0) (return (!= rule CertRule.Assume)))
-      (set! (at seen word) (| (at seen word) bit)))
-
     (let indexed (or (== rule CertRule.Assume) (== rule CertRule.UnfoldDef)))
-    (when (not (step w rule (u32 n) 0 (u32 indexed))) (return false))
+    (let derived (== rule CertRule.Rup))
+    (when (not (step w rule (u32 n) (u32 derived) (u32 indexed))) (return false))
+    (set! (at w.local-id w.mapped) (- w.count 1))
+    (set! w.mapped (+ w.mapped 1))
+    (let (mut seen) (type (array u64 8)))
     (for j 0 n
       (let lit (at lits j))
       (let t (>> lit 1))
+      (when (or (>= t q.n) (!= (at q.terms (+ (* t 6) 1)) 1)) (return false))
+      (let word (>> t 6))
+      (let bit (<< (u64 1) (& t 63)))
+      (when (!= (& (at seen word) bit) 0) (return false))
+      (set! (at seen word) (| (at seen word) bit))
       (when (== (at w.dense t) 0)
         (set! (at w.ids w.active) t)
         (set! w.active (+ w.active 1))
         (set! (at w.dense t) w.active))
       (literal w lit))
 
-    (when indexed (operand w index))
+    (when (or indexed derived) (operand w index))
     (return true))
 
   (contract prioritize (params (q (ref SmtInput)) (w (mut-ref ProofWriter)))
     (returns unit)
     (uses (read q) (write w))
-    (bounds (stack 368) (heap 0) (steps 250000)))
+    (bounds (stack 312) (heap 0) (steps 250000)))
 
   (fn prioritize (q w)
     (let (mut pending) (type (array u64 8)))
@@ -1005,10 +1005,41 @@
 
     unit)
 
+  (contract factor-clause
+    (params
+      (w (mut-ref ProofWriter))
+      (rule u32)
+      (lits (slice u32))
+      (out (mut-slice u32))) (returns u64)
+    (uses (read lits) (write w out))
+    (bounds (stack 176) (heap 0) (steps 1700)))
+
+  (fn factor-clause (w rule lits out)
+    (let n (len lits))
+    (when (or (> n 6) (> n (len out))) (return 0))
+    (let (mut used) (type u64 0))
+    (for i 0 n
+      (let x (at lits i))
+      (let (mut fresh) true)
+      (for j 0 n
+        (when (< j i)
+          (when (== (at lits j) (^ x 1)) (return (u64 NoID)))
+          (when (== (at lits j) x) (set! fresh false))))
+
+      (when fresh
+        (set! (at out used) x)
+        (set! used (+ used 1))))
+
+    (when (< used n)
+      (when (not (step w rule (u32 n) 0 0)) (return 0))
+      (for i 0 n
+        (literal w (at lits i))))
+    (return used))
+
   (contract load-clauses (params (q (ref SmtInput)) (w (mut-ref ProofWriter)))
     (returns bool)
     (uses (read q) (write w))
-    (bounds (stack 584) (heap 0) (steps 67439799)))
+    (bounds (stack 584) (heap 0) (steps 65000000)))
 
   (fn load-clauses (q w)
     (let count (u64 q.na))
@@ -1017,15 +1048,18 @@
     (for i 0 count
       (let start (at q.assumptions (* i 2)))
       (let width (at q.assumptions (+ (* i 2) 1)))
-      (let c (window q.literals start width))
-      (when (not (include-clause q w CertRule.Assume c (u32 i))) (return false)))
+      (when
+        (not
+          (include-clause q w CertRule.Assume (window q.literals start width) (u32 i)))
+        (return false)))
 
+    (let (mut unique) (type (array u32 6)))
     (let defs (u64 q.nd))
     (assert (<= defs 64))
     (for i 0 defs
-      (let (mut one) (type (array u32 1)))
-      (set! (at one 0) (<< (at q.definitions i) 1))
-      (when (not (include-clause q w CertRule.UnfoldDef one (u32 i))) (return false)))
+      (set! (at unique 0) (<< (at q.definitions i) 1))
+      (when (not (include-clause q w CertRule.UnfoldDef (window unique 0 1) (u32 i)))
+        (return false)))
 
     (let seqs (u64 q.ns))
     (assert (<= seqs 256))
@@ -1041,19 +1075,26 @@
           (> rule CertRule.MapUnchanged)
           (> (+ (u64 start) width) q.sl))
         (return false))
-      (let c (window q.seq-lits start width))
-      (when (not (include-clause q w rule c 0)) (return false)))
+      (let parent w.count)
+      (let used (factor-clause w rule (window q.seq-lits start width) unique))
+      (when (== used 0) (return false))
+      (when (!= used NoID)
+        (when
+          (not
+            (include-clause q w
+              (choose (< used width) CertRule.Rup rule)
+              (window unique 0 used) parent))
+          (return false))))
 
     (let n (u64 q.n))
     (assert (<= n 512))
     (for k 0 n
       (let id (u32 k))
       (when (and (== (operation q id) ProofOp.Eq) (== (arg q id 0) (arg q id 1)))
-        (let (mut one) (type (array u32 1)))
-        (set! (at one 0) (<< id 1))
-        (when (not (include-clause q w CertRule.Refl one 0)) (return false))))
+        (set! (at unique 0) (<< id 1))
+        (when (not (include-clause q w CertRule.Refl (window unique 0 1) 0))
+          (return false))))
 
-    (when (== q.goal NoID) (prioritize q w))
     (return true))
 
   (contract local-lit (params (w (ref ProofWriter)) (lit u32)) (returns u32)
@@ -1074,11 +1115,11 @@
     (bounds (stack 1312) (heap 0) (steps 20431128)))
 
   (fn load-dpll (w sat)
-    (let n (u64 w.count))
+    (let n (u64 w.mapped))
     (assert (<= n 768))
     (let (mut buffer) (type (array u32 256)))
     (for i 0 n
-      (let pos (* i 6))
+      (let pos (* (at w.local-id i) 6))
       (let start (at w.records (+ pos 1)))
       (let width (u64 (at w.records (+ pos 2))))
       (assert (<= width 256))
@@ -1086,10 +1127,8 @@
         (let lit (at w.lits (+ j start)))
         (set! (at buffer j) (local-lit w lit)))
 
-      (when (not (dpll-assume sat (window buffer 0 width))) (return false))
-      (set! (at w.local-id i) (u32 i)))
+      (when (not (dpll-assume sat (window buffer 0 width))) (return false)))
 
-    (set! w.mapped w.count)
     (return true))
 
   (contract sync-proof (params (w (mut-ref ProofWriter)) (sat (ref DpllState)))
@@ -1197,16 +1236,19 @@
     (let n (u64 w.count))
     (assert (<= n 768))
     (for i 0 n
-      (let pos (* i 6))
-      (let width (u64 (at w.records (+ pos 2))))
-      (let base (at w.records (+ pos 1)))
+      (let source (- (- n 1) i))
+      (let width (u64 (at w.records (+ (* source 6) 2))))
+      (let base (at w.records (+ (* source 6) 1)))
       (assert (<= width 256))
       (let (mut is-unit) (type bool true))
       (let (mut found) (type bool false))
       (for j 0 width
         (let x (at w.lits (+ j base)))
-        (when (== x lit) (set! found true))
-        (when (and (!= x lit) (== (at w.unit-id (^ x 1)) 0)) (set! is-unit false)))
+        (if (== x lit)
+          (body
+            (set! found true))
+          (body
+            (when (== (at w.unit-id (^ x 1)) 0) (set! is-unit false)))))
 
       (when (and is-unit found)
         (when (not (step w CertRule.Rup 1 (u32 width) 0)) (return false))
@@ -1217,7 +1259,7 @@
             (let id (- (at w.unit-id (^ x 1)) 1))
             (operand w id)))
 
-        (operand w (u32 i))
+        (operand w (u32 source))
         (return true)))
 
     (return false))
@@ -1930,6 +1972,7 @@
     (set! allowance.left (- allowance.left 67440031))
     (set! report.hint SmtHint.Capacity)
     (when (not (load-clauses q w)) (return SmtStatus.FuelExceeded))
+    (when (== q.goal NoID) (prioritize q w))
     (when (goal-unit w q.goal) (return SmtStatus.Unsat))
     (let (mut vars) (type (array DpllVar 512)))
     (let (mut clauses) (type (array DpllClause 768)))
