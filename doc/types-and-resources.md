@@ -255,12 +255,17 @@ mapping status before using it. The host declares `linux` and trusts
 blade inspect --cost --std words.blade
 blade check --std words.blade
 blade build --std words.blade -o build/words
+```
+
+After a successful build, check and run the image:
+
+```sh
 blade verify build/words
 build/words
 ```
 
 The cost report shows the resource calculation even if a separate proof
-in `Workspaces` fails. Run `build/words` only after a successful build.
+in `Workspaces` fails. An inspection does not produce an image.
 
 Why does `Words.reserve` cost only 4096 heap bytes when `workspace-map`
 declares 1 GiB? The first guard limits `n` to 512. Multiplication by the

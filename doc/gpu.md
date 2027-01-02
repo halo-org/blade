@@ -44,6 +44,12 @@ and print a summary. `build` checks the requested target and publishes the
 verified bytes by renaming a staged file. A failed proof leaves the old
 output in place.
 
+A kernel proof is about this launch and these bindings. It does not
+establish that the output implements the algorithm you intended. For
+example, replacing the scale factor with 3.0 changes the result without
+changing the buffer sizes or index bounds. Compare outputs with an
+independent reference as well as verifying the image.
+
 ## Choose the launch and storage
 
 Use one closed module with one exported function, no imports and no

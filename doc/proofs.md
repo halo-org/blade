@@ -74,6 +74,13 @@ Two `E006` diagnostics distinguish where verification stopped:
   it. Check the assumptions on that path, including bounds on arithmetic
   and the preconditions of nested calls.
 
+A goal that exceeds a solver limit is not a proof that the program is
+wrong. The verifier still refuses the program. Start with the first
+reported operation. A call may need a postcondition, an array index may
+need a bound, or the operation itself may have no proof translation.
+`inspect --status` can show local evidence even when the complete check
+fails. Do not treat that evidence as a successful `check`.
+
 ## Prove a counted loop
 
 For `(for i lo hi ...)` the prover saves the upper limit on entry. The
@@ -222,6 +229,65 @@ again. The update could now target the very key being read. On an empty
 map, `map-contains` is false. Do not assume `map-get` returns zero or any
 other specific value for an absent key. Use `(map-empty)` where the expected
 map type is known.
+
+## Share a law between modules
+
+A law is optional. Declare it with `ghost-fn` and export its name if
+clients need it. Save this module as `sum.blade`:
+
+```blade
+(module Sum
+  (export twice doubled)
+  (import)
+
+  (spec-fn twice (params (x Int)) (returns Int) (+ x x))
+
+  (ghost-fn doubled (params (x Int))
+    (ensures (== (twice x) (+ x x)))
+    (unfold twice x)
+    (show (== (twice x) (+ x x)))))
+```
+
+Import the module and qualify both names. Save this as `client.blade`:
+
+```blade
+(module Client
+  (export)
+  (import Sum)
+
+  (ghost-fn example (params)
+    (ensures (== (Sum.twice 3) 6))
+    (by Sum.doubled 3)
+    (show (== (Sum.twice 3) 6))))
+```
+
+```sh
+blade inspect --proofs sum.blade client.blade
+blade check --format=sexp sum.blade client.blade
+```
+
+Inspection lists `Sum.doubled` as an assumption of `Client.example`.
+The check proves both laws. Change both occurrences of `6` in the client
+to `7`. The check fails even though no function calls `example`. Restore
+`6` before continuing.
+
+## When the kernel can evaluate a goal
+
+A closed expression has no unknown inputs. For supported Boolean and
+integer operations and finite literal sequences, the proof driver can
+ask the kernel to evaluate a closed goal directly. This is called
+reflection. The `EvalClosed` certificate step names a Boolean literal,
+not a result supplied by the prover. The kernel recomputes the value
+and checks the polarity. It checks every reachable operand, even on an
+unused branch of a disjunction.
+
+This rule has limits on integer magnitude, sequence length and the number
+of reductions. It does not execute general Blade code or establish a
+universal claim from a few examples. See the [reflection tests and
+limits](../test/blade/prover/reflection.md). Proofs that use symbolic
+terms can instead require arithmetic reasoning, equalities, sequence
+or map reasoning and explicit lemmas. Neither route guarantees that
+every true statement can be proved.
 
 ## Prove a property of a tree
 

@@ -137,6 +137,11 @@ empty slice. `session` checks that length before borrowing the first slot.
 blade inspect --cost --std=LinuxHost prefix.blade notes.blade app.blade
 blade test --std=LinuxHost prefix.blade notes.blade app.blade
 blade build --std=LinuxHost prefix.blade notes.blade app.blade -o build/notes
+```
+
+After a successful build, check and run the image:
+
+```sh
 blade verify build/notes
 build/notes
 ```
@@ -148,9 +153,9 @@ file adapters. Put `--std` or `--std=LinuxHost` before the sources and
 
 The cost report shows the stack needed by the in-memory file system.
 `test` and `build` also require proofs in the imported modules. An `E006`
-in `Fs` stops verification before the program runs. Only run `build/notes`
-after a successful build. On success the program prints `saved` after
-checking the file size. No file named `note` appears on disk.
+in `Fs` stops verification before the program runs. On success the
+program prints `saved` after checking the file size. No file named
+`note` appears on disk.
 
 ## Move the file system off the stack
 

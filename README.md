@@ -407,7 +407,9 @@ whether the other end is a Linux pipe or an array.
   Its handlers answer `Clock` requests from the supplied timestamps and
   `Store` requests from a local record. It never opens a socket.
 
-Run the replay without a server, network or real clock:
+The replay needs no server, network or real clock. The test command
+checks the driver, effect handlers and imported modules before running
+any scenario:
 
 ```sh
 blade test --std examples/status_app/page.blade examples/status_app/status.blade examples/status_app/driver.blade examples/status_app/replay.blade
@@ -602,7 +604,9 @@ blade build --std test/property/model.blade -o build/bits
 build/bits --seed 2
 ```
 
-Both pass silently. On a mismatch, [check-model](std/testing/property.blade)
+A passing test is silent. If verification fails, the test never starts.
+Do not run an old executable after a failed build. On a test mismatch,
+[check-model](std/testing/property.blade)
 removes actions and simplifies arguments while preserving the failure. This
 is **shrinking**. The reduced example need not be the shortest possible one.
 The diagnostic reports the expected and actual results and a seed to replay.
@@ -628,8 +632,10 @@ which is invalid in UTF-8.
 blade test --std std/encoding/utf8.blade test/property/negative.blade --replay 7
 ```
 
-The next two commands **should fail with exit status 1**. The first searches
-for a counterexample. The second replays the reported seed.
+Continue only after the original passes. A failure to verify the original
+does not distinguish the mutant. The next two commands **should fail with
+exit status 1**. The first searches for a counterexample. The second
+replays the reported seed.
 
 ```sh
 blade test --mutant 33 --std std/encoding/utf8.blade test/property/negative.blade
@@ -683,6 +689,21 @@ Tests should return zero for success and one for failure. The runner
 doesn't compare printed output.
 
 ## Command-line reference
+
+### Know what a check establishes
+
+A successful `check` covers the supplied modules, including imports. A
+`build`, `test` or `bench` must pass those checks too. A separate law is
+optional. If you write one, the verifier checks it even when it is private
+and unused. See [sharing a law](doc/proofs.md)
+for a two-module example.
+
+The verifier cannot yet translate every language operation into a proof.
+`E006` can mean an unsupported operation, a failed proof or an exhausted
+solver budget. It does not always identify a runtime bug. Check the first
+diagnostic, including its source path. A failure in an imported module
+also blocks your program. `inspect` can still help you find the relevant
+contract or budget. It does not waive a failed check.
 
 ### Declare the inputs
 

@@ -57,6 +57,11 @@ mkdir -p build/interop
 blade inspect --assumptions "$src/stats.blade"
 blade build --emit=obj --emit-header=build/interop/stats.h \
   "$src/stats.blade" -o build/interop/stats.o
+```
+
+Only link the host after the build publishes both the object and header:
+
+```sh
 gcc -std=c99 -O2 -pthread -Wl,-z,text -fPIE -pie -Ibuild/interop \
   "$src/threads.c" "$src/stats.c" build/interop/stats.o -o build/interop/host
 build/interop/host

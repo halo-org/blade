@@ -124,8 +124,8 @@ returns before the second `defer`, so the trace contains only `1`. Save it
 as `cleanup.blade` and inspect the two helpers with
 `blade inspect --contracts cleanup.blade`. Neither promises what it writes.
 The caller cannot use the implementation of an opaque helper as evidence
-for its assertions. Expect `blade test cleanup.blade` to report `E006` at
-`increment` before running the program.
+for its assertions. Expect `blade test cleanup.blade` to report `E006`
+before running the program.
 
 ```blade
 (module Cleanup
