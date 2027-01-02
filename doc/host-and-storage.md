@@ -5,10 +5,11 @@ Keep the host at the edge of the program. A function that uses
 A handler supplies the operations and state. Use in-memory state for
 repeatable tests. A handler that makes Linux system calls needs `linux`.
 
-The examples are separate programs. Run each with
-`blade test --nonfunc --std example.blade` from the repository root.
-The assertions check a particular sequence of operations. The functional
-prover reports unproved obligations in the `Fs` and `Table` dependencies.
+The examples are separate programs. Save one as `example.blade` and run
+`blade inspect --contracts --std example.blade` from the repository root.
+`blade test --std example.blade` also requires proofs for the imported
+modules. If verification fails in `Fs` or `Table`, the assertions in the
+example do not run.
 
 ## Files and environment
 

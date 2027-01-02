@@ -73,10 +73,11 @@ reply `Stopped` within 64 stop polls. Otherwise an assertion fails.
     (return 0)))
 ```
 
-Run either example from the repository root with
-`blade test --nonfunc --std FILE.blade`. This checks resources and runs the
-assertions. It does not prove all the code in `Tasks` or `Parallel`. The
-functional prover reports unproved obligations in those dependencies.
+Save each example in its own file. From the repository root, use
+`blade inspect --contracts --std FILE.blade` to read the linked interfaces
+and `blade test --std FILE.blade` to verify and run the program. If a
+proof in `Tasks` or `Parallel` fails, the command stops with `E006` before
+executing any assertions.
 
 ### Share cancellation and backpressure explicitly
 
@@ -134,8 +135,8 @@ bytes unchanged.
 
 `ParResult.values` holds one final accumulator per range in input order.
 Combine only the first `ranges` entries. Summing zero-based counts agrees
-with sequential `Bytes.count-byte` on its supported inputs of up to
-65536 bytes. An arbitrary fold need not give the same answer when split.
+with sequential `Bytes.count-byte` here. An arbitrary fold need not give
+the same answer when split.
 For a pointwise map, ignore the accumulator if the output must be
 independent of range boundaries.
 
