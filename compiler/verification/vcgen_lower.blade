@@ -3446,8 +3446,61 @@
     (emit SsaOp.Assign slot expr 0 0 s)
     (return (root slot s)))
 
+  (contract mutable-prefix-frame
+    (params (id u32) (expr u32) (mask u64) (s (mut-ref State))) (returns u32)
+    (uses (write s))
+    (bounds (stack 432) (heap 0) (steps 17700)))
+
+  (fn mutable-prefix-frame (id expr mask s)
+    (let view (at s.exprs expr))
+    (let source (+ id 1))
+    (let count (+ id 3))
+    (when
+      (or
+        (!= (global s id) 0)
+        (!= view.op ProofOp.Window)
+        (!= view.b Zero)
+        (!= (after s id) (+ count 1))
+        (!= (node-kind s source) Tok.Name)
+        (!= (node-kind s (+ id 2)) Tok.Integer)
+        (!= (dot s source) 0))
+      (return (reject LowerError.Binding id s)))
+    (let src (at s.exprs view.a))
+    (let n (at s.exprs view.c))
+    (let d (resolved s source))
+    (when
+      (or
+        (!= src.op SsaLeaf.Current)
+        (>= src.a s.nargs)
+        (!= (at s.slot src.a) d)
+        (!= (node-kind s (parent s d)) Tok.Inputs)
+        (!= (node-kind s (+ d 1)) Tok.MutSlice)
+        (and (== (node-kind s count) Tok.Integer) (!= n.op SsaLeaf.Number))
+        (!= (node-kind s (declaration s (sort-of s d))) Tok.MutSlice)
+        (== (scalar (element-type s (sort-of s d))) 0))
+      (return (reject LowerError.Binding id s)))
+    (when (!= (node-kind s count) Tok.Integer)
+      (let binder (resolved s count))
+      (when
+        (or
+          (!= (node-kind s count) Tok.Name)
+          (!= (dot s count) 0)
+          (!= n.op SsaLeaf.Current)
+          (>= n.a s.nslots)
+          (!= (at s.slot n.a) binder)
+          (!= (sort-of s binder) GhostSort.U64)
+          (!= (& mask (bit n.a)) 0)
+          (!= (& s.writes (bit n.a)) 0)
+          (and (>= n.a s.nargs) (!= (node-kind s (parent s binder)) Tok.Let)))
+        (return (reject LowerError.Binding id s))))
+    (let prior (unary SsaLeaf.Before src.a s))
+    (let before (unary ProofOp.Len prior s))
+    (let now (unary ProofOp.Len view.a s))
+    (return (binary ProofOp.Eq now before s)))
+
   (struct WriteLoan
     (active bool)
+    (prefix-frame u32)
     (root u32)
     (temp u32)
     (member Member))
@@ -3517,18 +3570,23 @@
         (return (u64 (reject LowerError.Unsupported p s))))
       (when
         (and
-          (or effect (not write))
           (or (== kind Tok.Slice) (== kind Tok.MutSlice))
           (== (node-kind s actual) Tok.Head)
           (== (resolved s actual) 0)
           (word s actual "window"))
-        (let read-only
-          (and
-            (!= modes 0)
-            (< (+ modes 1) (after s modes))
-            (== (after s (+ modes 1)) (after s modes))
-            (word s (+ modes 1) "read")))
-        (when (not (or effect read-only)) (set! expr (snapshot expr sort s)))
+        (if (and write (not effect))
+          (body
+            (when (or loan.active (!= kind Tok.MutSlice) (!= actual arg))
+              (return (u64 (reject LowerError.Binding actual s))))
+            (set! loan.prefix-frame (mutable-prefix-frame actual expr mask s)))
+          (body
+            (let read-only
+              (and
+                (!= modes 0)
+                (< (+ modes 1) (after s modes))
+                (== (after s (+ modes 1)) (after s modes))
+                (word s (+ modes 1) "read")))
+            (when (not (or effect read-only)) (set! expr (snapshot expr sort s)))))
         (set! actual (+ actual 1)))
       (when
         (or
@@ -3586,7 +3644,10 @@
       (if write
         (body
           (let (mut slot) (type u32 (mutable-slot decl actual s)))
-          (when (!= loan.member.owner 0)
+          (when (!= loan.prefix-frame TrueId)
+            (set! loan.active true)
+            (set! mask (| mask (bit slot))))
+          (when (or (!= loan.member.owner 0) (!= loan.prefix-frame TrueId))
             (set! slot (reserve SsaAbsent sort s))
             (set! loan.temp slot)
             (emit SsaOp.Assign slot expr 0 0 s)
@@ -3958,6 +4019,8 @@
     (when (and (>= t GhostSort.U8) (<= t GhostSort.U64))
       (let range (fits t expr false s))
       (set! assumption (conjunction assumption range s)))
+    (when (!= loan.prefix-frame TrueId)
+      (set! assumption (conjunction assumption loan.prefix-frame s)))
     (let (mut length-frame) (type u32 LengthFrame))
     (let n (u64 ctx.n))
     (assert (<= n 64))
@@ -3980,7 +4043,7 @@
     (let predicate (type-predicate s (+ result 1) expr))
     (let guarantee (conjunction assumption predicate s))
     (emit SsaOp.Call pre guarantee length-frame mask s)
-    (when loan.active
+    (when (and loan.active (== loan.prefix-frame TrueId))
       (if (== loan.member.owner 0)
         (body
           (assert (>= fuel.left 144890000))
