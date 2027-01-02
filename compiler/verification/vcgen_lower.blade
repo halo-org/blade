@@ -2390,6 +2390,12 @@
     (let tag (- (& data.op 0x0fffffff) GhostSort.NodeBase))
     (let (mut p) (type u32 (payloads s tag)))
     (let record (== (node-kind s d) Tok.Struct))
+    (when
+      (and
+        (== (node-kind s d) Tok.Enum)
+        (== data.c 0)
+        (== (at s.exprs other op) ProofOp.At))
+      (return eq))
     (if record
       (body
         (set! p (fields s d)))
@@ -4408,6 +4414,18 @@
       (return (reject LowerError.Value extent s)))
     (return (literal extent s)))
 
+  (contract array-data (params (s (ref State)) (elem u32)) (returns bool)
+    (uses (read s))
+    (bounds (stack 448) (heap 0) (steps 83000)))
+
+  (fn array-data (s elem)
+    (when (not (plain-fields s elem)) (return false))
+    (let owner (declaration s elem))
+    (when (== (node-kind s owner) Tok.Enum)
+      (let value (+ owner 4))
+      (return (and (== (node-kind s value) Tok.Integer) (word s value "0"))))
+    (return (not (struct-predicate s (member-start s owner)))))
+
   (contract zero-item (params (syntax u32) (t u32) (s (mut-ref State))) (returns u32)
     (uses (write s))
     (bounds (stack 1152) (heap 0) (steps 9000000)))
@@ -4432,14 +4450,8 @@
         (let elem (type-at s (+ d 1)))
         (when (!= (refined-type s (+ d 1)) 0)
           (return (reject LowerError.Value syntax s)))
-        (when (== (scalar elem) 0)
-          (let owner (declaration s elem))
-          (when
-            (or
-              (!= (node-kind s owner) Tok.Struct)
-              (not (plain-fields s elem))
-              (struct-predicate s (member-start s owner)))
-            (return (reject LowerError.Value syntax s))))
+        (when (and (== (scalar elem) 0) (not (array-data s elem)))
+          (return (reject LowerError.Value syntax s)))
         (set! n (array-extent t s)))
       (let bounded (binary ProofOp.Eq size n s))
       (emit SsaOp.Call TrueId bounded 0 (bit slot) s)
@@ -4657,15 +4669,9 @@
       (let extent (after s (+ site 1)))
       (let native (+ GhostSort.NodeBase site))
       (let elem (type-at s (+ site 1)))
-      (let owner (declaration s elem))
       (when
         (and
-          (or
-            (== (scalar elem) 2)
-            (and
-              (== (node-kind s owner) Tok.Struct)
-              (plain-fields s elem)
-              (not (struct-predicate s (member-start s owner)))))
+          (or (== (scalar elem) 2) (array-data s elem))
           (or
             (== (node-kind s extent) Tok.Integer)
             (!= (& (sort-of s extent) 0x80000000) 0))
@@ -5206,11 +5212,35 @@
       (return (variant s i split d)))
     (return 0))
 
-  (contract exhaustive (params (s (ref State)) (id u32) (t u32)) (returns bool)
+  (contract case-tag (params (s (ref State)) (d u32) (i u32)) (returns u32)
     (uses (read s))
-    (bounds (stack 424) (heap 0) (steps 13499659)))
+    (bounds (stack 392) (heap 0) (steps 422000)))
 
-  (fn exhaustive (s id t)
+  (fn case-tag (s d i)
+    (when (!= (node-kind s (parent s i)) Tok.Or) (return (tag-for s d i)))
+    (when (or (!= (node-kind s i) Tok.Name) (!= (node-kind s d) Tok.Enum)) (return 0))
+    (let (mut p) (type u32 (+ d 3)))
+    (let end (after s d))
+    (for j 0 32
+      (when (or (>= p end) (>= p (len s.tree))) (return 0))
+      (when
+        (and
+          (!= (at s.facts p symbol) 0)
+          (== (at s.facts p symbol) (at s.facts i symbol))
+          (== (payloads s p) (after s p)))
+        (return p))
+      (set! p (after s p)))
+
+    (return 0))
+
+  (contract exhaustive
+    (params (fuel (mut-ref LowerFuel)) (s (ref State)) (id u32) (t u32)) (returns bool)
+    (uses (write fuel) (read s))
+    (bounds (stack 688) (heap 0) (steps 43000)))
+
+  (fn exhaustive (fuel s id t)
+    (assert (>= fuel.left 43000))
+    (set! fuel.left (- fuel.left 43000))
     (let d (declaration s t))
     (let k (node-kind s d))
     (when (and (!= k Tok.Enum) (!= k Tok.GhostEnum)) (return false))
@@ -5218,29 +5248,70 @@
     (let (mut p) (type u32 (+ d 2 (u32 (== k Tok.Enum)))))
     (let end (after s d))
     (let limit (after s id))
-    (let (mut covered) (type u64 0))
+    (let (mut covered) (type (array u32 32)))
+    (let (mut label) (type u32 0))
     (for j 0 32
       (invariant (<= j 32))
       (when (>= p end) (return (== arms limit)))
       (when (or (>= arms limit) (!= (node-kind s arms) Tok.Case)) (return false))
-      (let tag (tag-for s d (+ arms 1)))
-      (let key (bit (- tag d)))
-      (when (or (== tag 0) (== key 0) (!= (& covered key) 0)) (return false))
-      (set! covered (| covered key))
+      (let key (+ arms 1))
+      (let group (== (node-kind s key) Tok.Or))
+      (when (== label 0)
+        (when (and (== (node-kind s key) Tok.Name) (word s key "_"))
+          (return (== (after s arms) limit)))
+        (set! label (+ key (u32 group))))
+      (if (< label (after s key))
+        (body
+          (assert (>= fuel.left 427000))
+          (set! fuel.left (- fuel.left 427000))
+          (let tag (case-tag s d label))
+          (when (== tag 0) (return false))
+          (for prior 0 32
+            (when (== (at covered prior) tag) (return false)))
+
+          (set! (at covered j) tag))
+        (body
+          (return false)))
       (set! p (after s p))
-      (set! arms (after s arms)))
+      (set! label (after s label))
+      (when (== label (after s key))
+        (set! label 0)
+        (set! arms (after s arms))))
 
     (return (and (== p end) (== arms limit))))
 
-  (contract pattern (params (i u32) (obj u32) (s (mut-ref State))) (returns u32)
-    (uses (write s))
+  (contract pattern
+    (params (fuel (mut-ref LowerFuel)) (i u32) (obj u32) (s (mut-ref State)))
+    (returns u32)
+    (uses (write fuel s))
     (bounds (stack 792) (heap 0) (steps 678835)))
 
-  (fn pattern (i obj s)
+  (fn pattern (fuel i obj s)
+    (assert (>= fuel.left 678835))
+    (set! fuel.left (- fuel.left 678835))
     (let arm (parent s i))
     (let match-id (parent s arm))
     (let t (sort-of s (+ match-id 1)))
     (let d (declaration s t))
+    (when (and (== (node-kind s i) Tok.Name) (word s i "_")) (return TrueId))
+    (when (== (node-kind s i) Tok.Or)
+      (let selector (unary SsaData.Tag obj s))
+      (let (mut guard) (type u32 FalseId))
+      (let (mut p) (type u32 (+ i 1)))
+      (let end (after s i))
+      (for j 0 32
+        (when (< p end)
+          (assert (>= fuel.left 430000))
+          (set! fuel.left (- fuel.left 430000))
+          (let tag (case-tag s d p))
+          (when (== tag 0) (return (reject LowerError.Binding p s)))
+          (let symbol (number (+ (u64 tag) GhostSort.NodeBase) s))
+          (let same (binary ProofOp.Eq selector symbol s))
+          (set! guard (binary ProofOp.Or guard same s))
+          (set! p (after s p))))
+
+      (when (!= p end) (return (reject LowerError.Unsupported i s)))
+      (return guard))
     (let tag (tag-for s d i))
     (when (== tag 0) (return (reject LowerError.Binding i s)))
     (let (mut p) (type u32 (payloads s tag)))
@@ -5275,11 +5346,11 @@
       (q (mut-ref Pending))
       (s (mut-ref State))) (returns unit)
     (uses (read e) (write fuel q s))
-    (bounds (stack 10784) (heap 0) (steps 679189)))
+    (bounds (stack 10784) (heap 0) (steps 500)))
 
   (fn arm (fuel e q s)
-    (assert (>= fuel.left 679189))
-    (set! fuel.left (- fuel.left 679189))
+    (assert (>= fuel.left 500))
+    (set! fuel.left (- fuel.left 500))
     (let k (node-kind s e.node))
     (let next (after s e.node))
     (let test (+ e.node 1))
@@ -5291,12 +5362,18 @@
         (body
           (set! guard (value fuel test s)))
         (body
-          (set! guard (pattern test e.data s))))
+          (set! guard (pattern fuel test e.data s))))
       (when (< next e.arg)
         (emit SsaOp.Branch guard 0 0 0 s)
         (push (Event Action.Append e.node SsaOp.Merge 0 false) q)
         (push (Event Action.Arm next e.arg e.data e.tail) q)
-        (push (Event Action.Append e.node SsaOp.Else 0 false) q)))
+        (push (Event Action.Append e.node SsaOp.Else 0 false) q)
+        (when
+          (and e.tail
+            (== k Tok.Case)
+            (== (node-kind s (+ form 1)) Tok.Integer)
+            (== (after s form) (+ form 2)))
+          (push (Event Action.Append e.node SsaOp.Early 0 false) q))))
     (schedule s form e.tail q))
 
   (contract nested-call (params (node u32) (s (ref State))) (returns u32)
@@ -5384,11 +5461,11 @@
       (q (mut-ref Pending))
       (s (mut-ref State))) (returns unit)
     (uses (write fuel q s))
-    (bounds (stack 12032) (heap 0) (steps 14023225)))
+    (bounds (stack 12032) (heap 0) (steps 524000)))
 
   (fn statement (fuel id tail lift q s)
-    (assert (>= fuel.left 14023225))
-    (set! fuel.left (- fuel.left 14023225))
+    (assert (>= fuel.left 524000))
+    (set! fuel.left (- fuel.left 524000))
     (let nested (nested-call id s))
     (when (!= nested 0)
       (push (Event Action.Run id (after s id) (u32 lift) tail) q)
@@ -5418,7 +5495,7 @@
         (when (== k Tok.Assert) (return (emit SsaOp.Assert x 0 0 0 s)))
         (when (== k Tok.Match)
           (let t (sort-of s arg))
-          (when (not (exhaustive s id t))
+          (when (not (exhaustive fuel s id t))
             (let _ (reject LowerError.Binding arg s)))
           (return (push (Event Action.Arm (after s arg) (after s id) x tail) q)))
         (let result-id s.result)
