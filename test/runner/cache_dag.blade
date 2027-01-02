@@ -140,14 +140,41 @@
     (set! run.matches (+ run.matches 1))
     (return unit))
 
+  (contract rejection-site (params (reason (slice u8))) (returns (slice u8))
+    (uses linux (read reason))
+    (bounds (stack 4096) (steps 4398046511104)))
+
+  (fn rejection-site (reason)
+    (when (same reason "requires left") (return "(stripe "))
+    (when (same reason "requires joined") (return "(lookup 4"))
+    (when (same reason "requires west") (return "(small "))
+    (when (same reason "requires east") (return "(medium "))
+    (when (same reason "requires common") (return "(accept "))
+    (when (same reason "requires panel") (return "(accept "))
+    (when (same reason "requires main") (return "(cap "))
+    (need
+      (or
+        (same reason "ensures two")
+        (same reason "ensures right")
+        (same reason "ensures offset")) reason)
+    (return "(ensures "))
+
   (contract invalid
     (params (s (mut-ref Launch)) (run (mut-ref Run)) (reason (slice u8))) (returns unit)
     (uses (trust Process.scoped-address) linux (write s run) (read reason))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
   (fn invalid (s run reason)
+    (let (mut fields) (Cursor reason))
+    (let _ (next-item (mut-ref fields)))
+    (let detail (join "error[E006]: unproved obligation in '" (join fields.data "'")))
+    (let legacy (join "Unproved VC: " (join reason ":")))
+    (let expected (choose-text (== run.profile 3) detail legacy))
     (for i 0 2
-      (reject s (compiler run (== i 1)) 6 (join "Unproved VC: " (join reason ":"))))
+      (reject s (compiler run (== i 1)) 6 expected)
+      (when (== run.profile 3)
+        (require s (exact-line s.errors detail) reason)
+        (require s (has s.errors (rejection-site reason)) reason)))
 
     (set! run.rejected (+ run.rejected 1))
     (return unit))
@@ -324,11 +351,11 @@
   (fn posts (s run)
     (ordered run "Posts")
     (let template
-      "(contract $1 (params) (returns u64) (uses) (bounds (stack 512) (steps 1024)) (ensures (== result $2))) (fn $1 () (let n $3) (return n))")
-    (let one (formatted template "one|1|1"))
-    (let two (formatted template "two|2|(+ (one) 1)"))
-    (let three (formatted template "three|3|(+ (two) 1)"))
-    (let main-fn (formatted template "main|6|(+ (one) (two) (three))"))
+      "(contract $1 (params) (returns u64) (uses) (bounds (stack 512) (steps $4)) (ensures (== result $2))) (fn $1 () (let n $3) (return n))")
+    (let one (formatted template "one|1|1|8"))
+    (let two (formatted template "two|2|(+ (one) 1)|16"))
+    (let three (formatted template "three|3|(+ (two) 1)|24"))
+    (let main-fn (formatted template "main|6|(+ (one) (two) (three))|64"))
     (let header "(module Posts (export main) (import)")
     (let forward (args header (join (args (args one two) (args three main-fn)) ")\n")))
     (let reverse (args header (join (args (args main-fn three) (args two one)) ")\n")))
@@ -340,8 +367,16 @@
       (need (same fixed (fetch s "@/Posts.bproof")) "unstable proof")
       (set! run.matches (+ run.matches 1)))
 
-    (store s "@/Posts" (changed forward two (formatted template "two|2|(three)")))
+    (store s "@/Posts"
+      (changed forward two (formatted template "two|2|(+ (one) 2)|16")))
     (invalid s run "ensures two")
+    (store s "@/Posts" (changed forward two (formatted template "two|2|(three)|16")))
+    (for i 0 2
+      (reject s
+        (compiler run (== i 1)) 6
+        "error[E006]: unproved: missing or circular proof dependency"))
+
+    (set! run.rejected (+ run.rejected 1))
     (store s "@/Posts" reverse)
     (return (image s run 6 "")))
 
@@ -445,7 +480,7 @@
       (and
         (== size run.address-space)
         (== heap-size run.heap-size)
-        (== heap-size (+ 108556 131072 4096))
+        (== heap-size (+ 108296 12 916 131072 4096 4096))
         (< size (+ heap-size 4096))) "resident mappings grew")
     (need (and (> rss 0) (< rss 32768)) "resident working set")
     (when (== slot 4) (set! run.warm-rss rss))
@@ -567,9 +602,12 @@
 
     (let (mut cases)
       (type Cursor (Cursor (load "test/runner/fixtures/session.failures"))))
-    (for i 0 7
-      (broken s run peer (formatted (next-case (mut-ref cases)) (digits-of (+ 113 i))))
-      (let expected (revision s run (+ 114 i) 0))
+    (let (mut last-value) (type u64 113))
+    (for i 0 11
+      (broken s run peer (formatted (next-case (mut-ref cases)) (digits-of last-value)))
+      (set! last-value (+ last-value 1))
+      (when (== (+ last-value 3) 126) (set! last-value (+ last-value 1)))
+      (let expected (revision s run last-value 0))
       (set! peer (open-peer s run.command))
       (published s run peer expected 0))
 
@@ -591,24 +629,26 @@
     (set! run.cold (args (args cc "build") files))
     (let original (fetch s "@/live/Left"))
     (store s "@/live/Left"
-      (changed original "(/ 60 (relay))" "(+ (/ 60 (relay)) (len \"shared\"))"))
+      (changed original "(& 63 (/ 60 n))" "(+ (& 63 (/ 60 n)) (len \"shared\"))"))
     (let total (+ 12 (revision s run 5 0)))
     (let peer (open-peer s (args (args cc "session") (args files "-o @/current"))))
     (let source
-      "(module Side (export side) (import) (contract side (params (n u64)) (returns u64) (uses) (bounds (stack 256) (steps 1024))) (fn side (n) $1 (return (+ n (len \"shared\") $2))))")
-    (for i 0 8
+      "(module Side (export side) (import) (contract side (params (n u64)) (returns u64) (uses) (bounds (stack 256) (steps 1024)) (requires (< n 8)) (ensures (<= result 20))) (fn side (n) $1 (return (+ n (len \"shared\") $2))))")
+    (for slot 0 8
+      (let i (% (+ slot 4) 8))
       (let (mut extra) (type (slice u8) ""))
       (let (mut term) (Cursor (digits-of i)))
       (when (== (% i 2) 1)
         (let next-term (join "(+ 0 " (join term.data ")")))
         (set-text (mut-ref term) next-term))
       (when (== i 3) (set! extra "(for k 0 2 (let _ k))"))
-      (when (== i 4) (set! extra "(when (> n 0) (let _ (cond (on (< n 4) 1) 2)))"))
+      (when (== i 4) (set! extra "(when (> n 0) (let _ (if (< n 4) 1 2)))"))
       (when (== i 5) (set! extra "(when (> n 0) (when (== n 1) (let _ n)) (let _ n))"))
       (store s "@/live/Side" (formatted source (join extra (join "|" term.data))))
-      (published s run peer (+ total i) i))
+      (published s run peer (+ total i) slot))
 
-    (broken s run peer "6|left: /|(const Pick u64 5)|(const Pick u64 0)")
+    (broken s run peer
+      "6|unproved obligation in 'left'|(const Pick u64 5)|(const Pick u64 0)")
     (store s "@/live/Left" original)
     (return unit))
 
@@ -656,7 +696,7 @@
     (move-target s (mut-ref state) release)
     (patch-session s (mut-ref state) dev)
     (patch-session s (mut-ref state) release)
-    (need (and (== state.matches 296) (== state.failures 18)) "session coverage")
+    (need (and (== state.matches 304) (== state.failures 26)) "session coverage")
     (report-counts "session_matches" state.matches false)
     (return (report-counts "session_errors" state.failures false)))
 
@@ -933,7 +973,7 @@
     (posts s (mut-ref state))
     (dense s (mut-ref state))
     (need
-      (and (== state.matches 107) (== state.rejected 25) (== state.flips 308))
+      (and (== state.matches 107) (== state.rejected 26) (== state.flips 308))
       "incomplete cache DAG")
     (overlapping s (mut-ref state))
     (reroute s (mut-ref state))
