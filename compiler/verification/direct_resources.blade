@@ -967,14 +967,37 @@
   (contract begin-choice (params (c (mut-ref Driver)) (acc (mut-ref Account)) (i u64))
     (returns unit)
     (uses linux (write c acc))
-    (bounds (stack 896) (steps 4398046511104)))
+    (bounds (stack 1032) (steps 4398046511104)))
 
   (fn begin-choice (c acc i)
     (let first (next c (next-index i)))
-    (let other (next c first))
-    (let finish (next c i))
-    (when (or (>= acc.forks 256) (>= other finish) (!= (next c other) finish))
-      (capacity c acc.fn-id i))
+    (let (mut other) (type u64))
+    (let (mut finish) (next c i))
+    (when (>= acc.forks 256) (return unit))
+    (if (kind-is c i Tok.When)
+      (body
+        (set! other finish)
+        (set! finish (next c acc.fn-id))
+        (when (or (>= first other) (>= other finish)) (return unit))
+        (let tail (last-child c i))
+        (when (not (kind-is c tail Tok.Return)) (return unit))
+        (let (mut callee) (next-index tail))
+        (when
+          (and
+            (< callee other)
+            (kind-is c callee Tok.Head)
+            (nonzero-word (primitive (word c callee))))
+          (set! callee (next-index callee)))
+        (when
+          (or
+            (>= callee other)
+            (not (kind-is c callee Tok.Head))
+            (not (kind-is c (find-decl c callee) Tok.Fn)))
+          (return unit)))
+      (body
+        (set! other (next c first))
+        (when (or (>= other finish) (!= (next c other) finish))
+          (capacity c acc.fn-id i))))
     (let level (mut-ref (at (view-as Alternative c.calls) acc.forks)))
     (set! level.first first)
     (set! level.other other)
@@ -1748,6 +1771,7 @@
     (Close 3)
     (Mmap 9)
     (Munmap 11)
+    (Dup2 33)
     (Socket 41)
     (Connect 42)
     (SendTo 44)
@@ -1759,7 +1783,9 @@
     (SocketPair 53)
     (SetSockOpt 54)
     (Clone 56)
+    (Execve 59)
     (Exit 60)
+    (Wait4 61)
     (Fcntl 72)
     (Mkdir 83)
     (Rmdir 84)
@@ -1774,10 +1800,11 @@
     (Accept4 288)
     (EpollCreate1 291)
     (Pipe2 293)
+    (IoUringSetup 425)
     (IoUringEnter 426))
 
   (contract zero-heap-syscall (params (arity u64) (nr u64)) (returns bool)
-    (bounds (stack 160) (steps 222)))
+    (bounds (stack 168) (steps 256)))
 
   (fn zero-heap-syscall (arity nr)
     (or
@@ -1790,19 +1817,20 @@
         (== arity 2)
         (or
           (in-triple nr Sys.Munmap Sys.Shutdown Sys.Pipe2)
-          (in-pair nr Sys.Listen Sys.Mkdir)))
+          (in-triple nr Sys.Listen Sys.Mkdir Sys.Dup2)
+          (== nr Sys.IoUringSetup)))
       (and
         (== arity 3)
         (or
           (in-triple nr Sys.Read Sys.Write Sys.Fcntl)
           (in-triple nr Sys.Socket Sys.Connect Sys.Bind)
-          (in-pair nr Sys.GetSockName Sys.UnlinkAt)))
+          (in-triple nr Sys.GetSockName Sys.UnlinkAt Sys.Execve)))
       (and
         (== arity 4)
         (or
           (in-triple nr Sys.SocketPair Sys.EpollWait Sys.EpollCtl)
           (in-triple nr Sys.OpenAt Sys.NewFStatAt Sys.RenameAt)
-          (== nr Sys.Accept4)))
+          (in-pair nr Sys.Accept4 Sys.Wait4)))
       (and (== arity 5) (in-pair nr Sys.SetSockOpt Sys.Clone))
       (and
         (== arity 6)
@@ -2390,10 +2418,10 @@
     (when (not inferred)
       (set! acc.space (budget-heap c budget))
       (when (not declared) (set! acc.work (number c (step-node c budget)))))
-    (let alternatives (or declared (!= (& (at c.nodes d flat) ContractRole) 0)))
     (let (mut repeat) 1)
     (let (mut mapped) (type u64 0))
     (let (mut i) (last-child c d))
+    (let (mut root) (next-index i))
     (let stop (u64 (next c d)))
     (assert (<= stop 1048576))
     (for visit i stop
@@ -2403,7 +2431,9 @@
         (when (!= acc.loop 0) (set! repeat (pop-loops c (mut-ref acc) i repeat)))
         (when (!= acc.forks 0) (join-choices c (mut-ref acc) i))
         (let k (kind c i))
-        (when (and alternatives (== k Tok.If)) (begin-choice c (mut-ref acc) i))
+        (when (or (== k Tok.If) (and (== i root) (== k Tok.When)))
+          (begin-choice c (mut-ref acc) i))
+        (when (== i root) (set! root (next c i)))
         (charge-cost c (mut-ref acc) 0 1 repeat)
         (when (extra-step c d k) (charge-cost c (mut-ref acc) 0 1 repeat))
         (if (in-pair k Tok.While Tok.For)
