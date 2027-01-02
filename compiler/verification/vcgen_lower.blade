@@ -3316,14 +3316,123 @@
     (let slot (reserve binder sort s))
     (emit SsaOp.Assign slot expr 0 0 s))
 
+  (const LengthFrame u32 1)
+
+  (contract buffer-member (params (s (ref State)) (slot u32)) (returns Member)
+    (uses (read s))
+    (bounds (stack 408) (heap 0) (steps 200461)))
+
+  (fn buffer-member (s slot)
+    (let t (sort-of s (at s.slot slot)))
+    (let d (declaration s t))
+    (let empty (Member 0 0 0 0))
+    (when (or (not (reference s t)) (!= (node-kind s d) Tok.Struct)) (return empty))
+    (let end (after s d))
+    (let (mut p) (type u32 (fields s d)))
+    (let (mut found) (type Member))
+    (for i 0 15
+      (invariant (<= i 15))
+      (when (>= p end) (return found))
+      (let syntax (+ p 1))
+      (let native (type-at s syntax))
+      (when (== (scalar native) 0)
+        (let k (node-kind s syntax))
+        (when
+          (or
+            (!= found.owner 0)
+            (not (or (== k Tok.Slice) (== k Tok.MutSlice)))
+            (== (scalar (type-at s (+ syntax 1))) 0))
+          (return empty))
+        (set! found (Member d (u32 i) native p)))
+      (set! p (after s p)))
+
+    (when (!= p end) (return empty))
+    found)
+
+  (contract invalidate-buffer
+    (params (slot u32) (m Member) (site u32) (s (mut-ref State))) (returns unit)
+    (uses (read m) (write s))
+    (bounds (stack 1448) (heap 0) (steps 143618667)))
+
+  (fn invalidate-buffer (slot m site s)
+    (let obj (root slot s))
+    (let prev (project m obj site s))
+    (let before (unary ProofOp.Len prev s))
+    (let sort (logical s m.sort))
+    (let temp (reserve SsaAbsent sort s))
+    (let next (root temp s))
+    (let size (unary ProofOp.Len next s))
+    (let same (binary ProofOp.Eq size before s))
+    (emit SsaOp.Call TrueId same 0 (bit temp) s)
+    (let value (record-value m obj next site s))
+    (emit SsaOp.Assign slot value 0 0 s))
+
+  (contract invalidate-readers
+    (params (slot u32) (member-site u32) (site u32) (s (mut-ref State))) (returns unit)
+    (uses (write s))
+    (bounds (stack 1688) (heap 0) (steps 144889757)))
+
+  (fn invalidate-readers (slot member-site site s)
+    (when (>= slot s.nargs)
+      (let _ (reject LowerError.Binding site s))
+      (return unit))
+    (let direct (== member-site 0))
+    (let (mut record) (type u32 SsaAbsent))
+    (when direct
+      (let syntax (+ (at s.slot slot) 1))
+      (when
+        (or
+          (!= (node-kind s syntax) Tok.MutSlice)
+          (== (scalar (type-at s (+ syntax 1))) 0))
+        (let _ (reject LowerError.Binding site s))
+        (return unit)))
+    (when (not direct) (set! record slot))
+    (let (mut mask) (type u64 0))
+    (let (mut frame) (type u32 TrueId))
+    (let n (u64 s.nargs))
+    (assert (<= n 64))
+    (for j 0 n
+      (invariant (<= j n))
+      (when (and (!= j slot) (> (at s.sorts j) 2))
+        (let source (+ (at s.slot j) 1))
+        (let index (u32 j))
+        (if
+          (and
+            (== (node-kind s source) Tok.Slice)
+            (!= (scalar (type-at s (+ source 1))) 0)
+            (== (& s.writes (bit index)) 0))
+          (body
+            (let prior (unary SsaLeaf.Before index s))
+            (let now (root index s))
+            (let old-size (unary ProofOp.Len prior s))
+            (let size (unary ProofOp.Len now s))
+            (let same (binary ProofOp.Eq size old-size s))
+            (set! frame (conjunction frame same s))
+            (set! mask (| mask (bit index))))
+          (body
+            (when (!= record SsaAbsent)
+              (let _ (reject LowerError.Binding site s))
+              (return unit))
+            (set! record index)))))
+
+    (when (== record SsaAbsent)
+      (let _ (reject LowerError.Binding site s))
+      (return unit))
+    (let m (buffer-member s record))
+    (when (or (== m.owner 0) (and (not direct) (!= m.site member-site)))
+      (let _ (reject LowerError.Binding site s))
+      (return unit))
+    (when direct (invalidate-buffer record m site s))
+    (when (!= mask 0) (emit SsaOp.Call TrueId frame LengthFrame mask s)))
+
   (contract assign (params (fuel (mut-ref LowerFuel)) (id u32) (s (mut-ref State)))
     (returns unit)
     (uses (write fuel s))
-    (bounds (stack 11776) (heap 0) (steps 149299048)))
+    (bounds (stack 11768) (heap 0) (steps 294188791)))
 
   (fn assign (fuel id s)
-    (assert (>= fuel.left 149299048))
-    (set! fuel.left (- fuel.left 149299048))
+    (assert (>= fuel.left 294188791))
+    (set! fuel.left (- fuel.left 294188791))
     (let dest (+ id 1))
     (let rhs (after s dest))
     (let indexed (== (node-kind s dest) Tok.At))
@@ -3358,9 +3467,6 @@
       (when (!= (after s index) rhs)
         (let _ (reject LowerError.Unsupported dest s)))
       (when (or (== m.owner 0) dotted)
-        (when s.overlap
-          (let _ (reject LowerError.Binding dest s))
-          (return unit))
         (when (or (< t GhostSort.NodeBase) (< (logical s t) SsaSequence))
           (let _ (reject LowerError.Value dest s))
           (return unit))
@@ -3383,21 +3489,22 @@
           (let _ (reject LowerError.Binding dest s))
           (return unit))))
     (let x (transfer t rhs term s))
-    (when (!= m.owner 0)
-      (let obj (root slot s))
-      (let (mut item) (type u32 x))
-      (when (!= pos SsaAbsent)
-        (let xs (project m obj dest s))
-        (let guard (domain xs pos true s))
-        (demand guard s)
-        (set! item (intern (SsaExpr ProofOp.Update xs pos x) s)))
-      (let expr (record-value m obj item dest s))
-      (emit SsaOp.Assign slot expr 0 0 s)
-      (return unit))
-    (when (!= pos SsaAbsent)
-      (emit SsaOp.SliceStore slot pos x 0 s)
-      (return unit))
-    (emit SsaOp.Assign slot x 0 0 s))
+    (cond
+      (on (!= m.owner 0)
+        (body
+          (let obj (root slot s))
+          (let (mut item) (type u32 x))
+          (when (!= pos SsaAbsent)
+            (let xs (project m obj dest s))
+            (let guard (domain xs pos true s))
+            (demand guard s)
+            (set! item (intern (SsaExpr ProofOp.Update xs pos x) s)))
+          (let expr (record-value m obj item dest s))
+          (emit SsaOp.Assign slot expr 0 0 s)))
+      (on (!= pos SsaAbsent) (body (emit SsaOp.SliceStore slot pos x 0 s)))
+      (body
+        (emit SsaOp.Assign slot x 0 0 s)))
+    (when (and s.overlap (!= pos SsaAbsent)) (invalidate-readers slot m.site dest s)))
 
   (enum Action u32
     (Run 1)
@@ -3518,7 +3625,7 @@
 
   (contract latch (params (e Event) (s (mut-ref State))) (returns unit)
     (uses (read e) (write s))
-    (bounds (stack 1088) (heap 0) (steps 540907897)))
+    (bounds (stack 1088) (heap 0) (steps 540915065)))
 
   (fn latch (e s)
     (when (!= e.data SsaAbsent)
@@ -3536,6 +3643,8 @@
       (when (or (== command.op SsaOp.Assign) (== command.op SsaOp.SliceStore))
         (set! mask (| mask (bit command.x))))
       (when (== command.op SsaOp.SliceStore) (set! stores (| stores (bit command.x))))
+      (when (and (== command.op SsaOp.Call) (== command.z LengthFrame))
+        (set! stores (| stores command.writes)))
       (set! mask (| mask command.writes)))
 
     (let (mut guard) (type u32 (at s.code e.arg x)))
@@ -3756,7 +3865,7 @@
       (q (mut-ref Pending))
       (s (mut-ref State))) (returns unit)
     (uses (write fuel q s))
-    (bounds (stack 12008) (heap 0) (steps 14023225)))
+    (bounds (stack 12000) (heap 0) (steps 14023225)))
 
   (fn statement (fuel id tail lift q s)
     (assert (>= fuel.left 14023225))
@@ -3802,7 +3911,7 @@
 
   (contract lower-body (params (block u32) (s (mut-ref State))) (returns bool)
     (uses (write s))
-    (bounds (stack 14744) (heap 0) (steps 90829967213551)))
+    (bounds (stack 14736) (heap 0) (steps 90829967213551)))
 
   (fn lower-body (block s)
     (let (mut fuel) (type LowerFuel (LowerFuel 89999000000000)))
