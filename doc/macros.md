@@ -2,20 +2,15 @@
 
 A macro replaces a call with Blade source. The native compiler expands balanced
 token sequences before parsing the full modules. It removes macro declarations
-and macro exports. Type checking, capability checks, loan checks and proof
-replay see the same code as if you had written the expansion by hand.
-Use `--nonfunc` to check resource bounds.
-There is no runtime macro engine or reflection table. The generated functions,
-loops and buffers still cost code space, steps and memory.
-
-The examples test the expanded programs. The functional prover cannot
-translate every expansion, including the local block in `total` and the
-generated `json-Job` writer. `audit --strict` checks exported clauses.
-It does not request the same proof search as `prove`.
+and macro exports. Type, capability, loan and resource checks apply to the
+expanded code. The verifier checks generated functions and their contracts
+just as it checks handwritten code. There is no runtime macro engine or
+reflection table. Generated functions, loops and buffers still cost code
+space, steps and memory.
 
 ## Write a template
 
-Save this module as `counts.blade` and run `./build/blade test --nonfunc counts.blade`.
+Save this module as `counts.blade` and run `blade test counts.blade`.
 
 ```blade
 (module Counts
@@ -24,8 +19,7 @@ Save this module as `counts.blade` and run `./build/blade test --nonfunc counts.
   (import)
 
   (macro total (first (rest more))
-    (let tmp first)
-    (+ tmp 0 (splice more)))
+    (+ first 0 (splice more)))
 
   (struct Jobs
     (ready u8)
@@ -65,11 +59,24 @@ match one form. Parameters must have distinct names. Substitution copies
 syntax, not values. Using an argument twice can evaluate it twice. Bind it
 with `let` to evaluate it once.
 
+Here `(total 2 tmp 7)` expands to `(+ 2 0 tmp 7)`. The zero keeps the sum
+valid even when the argument list ends after `first`.
+
 In a sequence such as a module, function or loop body, a template can emit
 several forms directly. A single `(body ...)` wrapper in that position is
-flattened. In an expression, multiple template forms become a `body` expression.
-Here `(total 2 tmp 7)` expands to a block whose local `tmp` is distinct from
-the caller's `tmp`.
+flattened. In an expression, multiple template forms become a `body`
+expression. For example, this variant binds the first argument locally:
+
+```blade
+(macro total (first (rest more))
+  (let tmp first)
+  (+ tmp 0 (splice more)))
+```
+
+The template's `tmp` is distinct from the caller's `tmp`. The expansion is
+valid, but the verifier may report `E006` for a local binding inside a
+nested expression. Use the single-expression version above when the
+argument is used only once.
 
 The expander gives fresh names to simple local `let`, `mut` and `for` binders
 other than `_`, including `(let (mut name) ...)`. It rewrites uses in the
@@ -116,7 +123,7 @@ An ambiguous name or an inaccessible reflected type fails expansion.
 Pass one file per module. With `--std` or `--std-dir` the compiler first lexes
 the inputs and parses headers through `import` to find missing modules in the
 catalog. Write the imports in the header. Do not depend on expansion to
-discover them. Native `check`, `audit`, `test` and `build` expand the program.
+discover them. `check`, `build` and `test` expand the program.
 Raw `fmt` and `core` do not accept top-level macro calls as declarations.
 The [configuration example](../examples/derive_config/README.md) uses
 `.derive` for these modules. The extension itself has no special meaning.
@@ -126,8 +133,12 @@ Its [dispatch macro](../examples/derive_config/records.derive) combines
 
 ## Derive functions from a record
 
-Save this module as `jobs.derive`. From the repository root run
-`./build/blade test --nonfunc jobs.derive std/macros/derive.blade`.
+Save this module as `jobs.derive`. From the repository root, inspect the
+contracts of `Jobs.eq-Job` and `Jobs.json-Job`:
+
+```sh
+blade inspect --contracts jobs.derive std/macros/derive.blade
+```
 
 ```blade
 (module Jobs
@@ -164,9 +175,11 @@ Use direct field and payload types `bool`, `u8`, `u16`, `u32`, `u64`, `i64` or
 `(slice u8)`. Nested records, aliases and other spellings are unsupported.
 A missing type case can leave an invalid form in the expansion. Avoid
 collisions with generated names, including the private helpers below.
-Generated functions declare zero heap. Use `audit --strict --nonfunc` to check
-the stated contracts and bounds for the whole program. A proof of a byte
-count does not establish a round trip.
+Generated functions declare zero heap. Inspection shows their interfaces,
+not proof results. `blade test jobs.derive std/macros/derive.blade` also
+requires the generated code to pass verification. If the verifier cannot
+translate the body of `json-Job`, it reports `E006` before `main` runs.
+A proof of a byte count does not establish a round trip.
 
 ### Equality and output
 
@@ -177,15 +190,15 @@ count does not establish a round trip.
 | `(derive-json T)` | `json-T` takes `(ref T)` and `(mut-slice u8)` | `u64` |
 | `(derive-csv T)` | `csv-header-T` takes `(mut-slice u8)`. `csv-row-T` takes `(ref T)` and `(mut-slice u8)` | `u64` each |
 
-`eq-T` compares fields. It proves that the result equals the conjunction of
+`eq-T` compares fields. Its contract equates the result to the conjunction of
 field tests. Each slice field `key` generates `eq-bytes-T-key`. The helper checks
-lengths and compares bytes until a mismatch. Its postcondition proves that
+lengths and compares bytes until a mismatch. Its postcondition says that
 success implies equal lengths, not that every byte matches.
 
 All writers take the output buffer last. Supply storage separate from the
 input. The result is the number of bytes written without a terminator, or 0
 on failure. A short buffer or invalid input can leave partial output. The
-proved postcondition is `(<= result (len out))`, not a proof of the encoding.
+postcondition `(<= result (len out))` limits the count, not the encoding.
 Writers limit names to 4,096 bytes and each input string to 4,294,967,295
 bytes. Byte equality also returns false above that string limit.
 
@@ -204,7 +217,7 @@ Writers use declaration order, decimal integers and lowercase booleans.
 Import `Derive`, `Json` and `Io`. Supply `Utf8` for `Json` or use `--std`.
 Pass the input `(slice u8)`, destination `(mut-ref T)` and byte pool
 `(mut-slice u8)` in that order. The `u64` result is the full input length on
-success or 0 on failure. The proved bound is `(<= result (len src))`.
+success or 0 on failure. The postcondition is `(<= result (len src))`.
 
 Supply one flat object of up to 65,536 bytes. Each field must occur once, in
 any order. Unknown keys, missing or duplicate keys, type mismatches and
@@ -246,8 +259,9 @@ writer yourself.
 `(derive-enum-eq T)` generates `eq-T` taking two `T` values by value. It returns
 `bool` by matching the variants and comparing any payloads. Slice payloads use
 `eq-bytes-T-label`. Proof replay cannot establish general equality through
-these matches. The function has resource bounds but no functional contract.
-Keep it private for strict audit. The [enum tests](../test/blade/language/macro_derive_cli_enum.fixture)
+these matches. The function has resource bounds but no postcondition.
+Keep it private if you use `--require-export-evidence`.
+The [enum tests](../test/blade/language/macro_derive_cli_enum.fixture)
 exercise different tags and payloads.
 
 `(derive-enum-show T)` generates `show-T` taking `T` by value and an output
