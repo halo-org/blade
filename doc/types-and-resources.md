@@ -5,10 +5,9 @@ may use it. Use a [contract](contracts.md) to state what a function may
 read, change or consume and how much work it may do.
 
 Save each example in a separate file. Follow the [quick start](../README.md#quick-start)
-to put `blade` on your path. Pass the examples with inline tests to
-`blade check`, `blade prove` and `blade test --nonfunc`. The last command
-verifies a native image and runs its tests. A successful proof of `main`
-does not establish that a test passes. The host example uses the separate
+to put `blade` on your path. Use `blade check` to verify each program and
+`blade test` to include and run its inline tests. A proof of `main` does
+not establish that a test passes. The host example uses the separate
 commands shown with it.
 
 ## Keep a frame within its capacity
@@ -74,7 +73,7 @@ a zero width. Save this module as `frame.blade`.
   is not allowed. Arithmetic yields a base value, not a new `Width`.
 
 Try changing `12` to `33` in the test. Then restore `12` and change
-`(Width 3)` to `(Width 0)`. In each case `blade test --nonfunc frame.blade`
+`(Width 3)` to `(Width 0)`. In each case `blade test frame.blade`
 exits with status 6 before running the test. These are proof obligations,
 not hidden runtime checks. A valid element type does not by itself justify
 an array index.
@@ -190,11 +189,11 @@ control a branch, loop bound, memory address, index or shift count. Do not
 use it as an operand of division or remainder. A branchless `select` can
 choose between values, but a secret condition makes the result secret too.
 
-`(declassify x)` deliberately releases a computed value. Review the release
-sites in `blade audit`. Releasing the result does not justify an earlier
-secret-dependent operation or give the caller a writable public view of
-secret storage. Native checks enforce an instruction policy. They do not
-measure elapsed time.
+`(declassify x)` deliberately releases a computed value. Review release
+sites with `blade inspect --assumptions`. Releasing the result does not
+justify an earlier secret-dependent operation or give the caller a
+writable public view of secret storage. Native checks enforce an
+instruction policy. They do not measure elapsed time.
 
 Use `(zeroize buf)` or `(wipe-bytes buf)` on writable bytes with a public
 length. The compiler preserves the stores. An empty range needs no writes.
@@ -253,12 +252,15 @@ mapping status before using it. The host declares `linux` and trusts
 ```
 
 ```sh
+blade inspect --cost --std words.blade
 blade check --std words.blade
-blade cost --std words.blade
-blade build --nonfunc --std words.blade -o build/words
+blade build --std words.blade -o build/words
 blade verify build/words
 build/words
 ```
+
+The cost report shows the resource calculation even if a separate proof
+in `Workspaces` fails. Run `build/words` only after a successful build.
 
 Why does `Words.reserve` cost only 4096 heap bytes when `workspace-map`
 declares 1 GiB? The first guard limits `n` to 512. Multiplication by the
@@ -294,18 +296,20 @@ A rewind changes the cursor, not the bytes. Discard spans in the released
 suffix. The [memory contracts](design-hardmode-memory.md) give the setup
 and reuse sequence.
 
-Run the workspace tests and check the pure cursor separately:
+Check the pure cursor on its own. Then check the test programs, which
+also need proofs for their helpers. A failure there stops `test` before
+any test case runs:
 
 ```sh
-blade test --nonfunc --std test/blade/stdlib/std_workspace.blade
-blade prove std/core/scratch.blade
-blade test --nonfunc --std test/blade/stdlib/std_scratch.blade
+blade check std/core/scratch.blade
+blade test --std test/blade/stdlib/std_scratch.blade
+blade test --std test/blade/stdlib/std_workspace.blade
 ```
 
 ## Bound a scan by the input length
 
-Save this module as `scan.blade`. Run `blade cost scan.blade` and compare
-`bound` with `charged` for `Scan.total`.
+Save this module as `scan.blade`. Run `blade inspect --cost scan.blade`
+and compare `bound` with `charged` for `Scan.total`.
 
 ```blade
 (module Scan
@@ -351,7 +355,7 @@ Now inspect `Scan.total-batch`. Its bound names `(len m.entries)`, the
 length of the slice **at function entry**. Calling `total` with `m.entries`
 substitutes this length for `(len xs)`. The charge is 68 plus 16 steps per
 element, including the call. Change 16 to 15 in `total-batch` alone and
-`blade cost scan.blade` rejects it with E053, even though the loop in
+`blade check scan.blade` rejects it with E053, even though the loop in
 `total` currently costs less than its published bound.
 
 E053 shows both the declared and required expressions when a step
@@ -383,12 +387,13 @@ slice itself to the scan.
   A `decreases` expression must actually descend without wrap on continuing
   paths. Unknown costs or overflowing bounds do not justify a budget.
   To see a rejection, change the coefficient `16` to `1` and run
-  `blade build --nonfunc scan.blade -o build/scan`.
+  `blade build scan.blade -o build/scan`.
 
-Use `blade audit --status --nonfunc` on the complete program to inspect
-budgets alongside proved and unproved clauses. [Checking proofs](proofs.md)
-explains why a resource check, a proof and native verification answer
-different questions.
+Compare `blade inspect --cost scan.blade` with
+`blade inspect --status scan.blade`. The cost report checks the budget.
+The status report lists written clauses and local evidence. It can mark
+a budget `[unproved]` even when the resource check succeeds. See
+[checking proofs](proofs.md).
 
 Input length can exceed 65,536 even though one fixed array cannot.
 For example, a host can pass a longer slice to `Seq.count-if`,
@@ -409,8 +414,8 @@ pending ranges.
 
 ## Distinguish stack space from copies
 
-`blade cost` reports the peak along a call chain. A small caller can have
-a high peak because it calls a function with a large local frame. Look for
+`blade inspect --cost` reports the peak along a call chain. A small caller
+can have a high peak if a callee needs a large local frame. Look for
 `advisory` on the function responsible:
 
 - `large-frame` means the local frame is at least 4096 bytes. Read
@@ -428,5 +433,5 @@ that copy. The storage must still live somewhere. Inspect `ReplayEtl.main`
 for the cost along the whole call chain.
 
 ```sh
-blade cost --std examples/etl_pipeline/core.blade examples/etl_pipeline/ingest.blade examples/etl_pipeline/replay.blade
+blade inspect --cost --std examples/etl_pipeline/core.blade examples/etl_pipeline/ingest.blade examples/etl_pipeline/replay.blade
 ```

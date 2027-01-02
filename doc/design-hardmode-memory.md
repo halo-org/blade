@@ -104,9 +104,10 @@ and starts at head zero. No operation implicitly frees the old backing.
 
 ## Inspect stack and copy costs
 
-Read the `stack` peak in `blade cost` as a call-chain cost. The local frame
-is only one part of it. A function with a local frame of at least 4096 bytes
-or a by-value aggregate copy of at least 1024 bytes gets an extra field:
+Read the `stack` peak in `blade inspect --cost` as a call-chain cost. The
+peak includes more than the local frame. A function with a local frame of
+at least 4096 bytes or a by-value aggregate copy of at least 1024 bytes
+gets an extra field:
 `(advisory (frame-bytes N) (large-frame) (large-copy (bytes W) (at OFFSET)))`.
 Only applicable flags appear. W is the largest such copy width, not a
 cumulative cost. OFFSET locates the site in the source file. Prefer a
