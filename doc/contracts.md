@@ -37,10 +37,14 @@ on your path.
 
 ```sh
 blade check slots.blade
-blade prove slots.blade
-blade test --prove slots.blade
-blade cost slots.blade
+blade inspect --contracts slots.blade
+blade inspect --cost slots.blade
+blade test slots.blade
 ```
+
+`check` verifies the contracts and resource bounds without writing an
+executable. Use `inspect` to read the signatures and resource charges.
+`test` verifies the program with its tests included and runs both tests.
 
 `params` lists the inputs. `returns` gives the result type. `cap` needs no
 external capabilities, so its `uses` list is empty. A simple binder like
@@ -56,7 +60,7 @@ entry. A write permission alone makes no promise about what changed.
 
 Here `cap` has no precondition. The first return is below eight and the
 second returns eight. Try changing the body of `limit` to `0`. The upper
-limit still holds, so `prove` succeeds. The test for a full allocation
+limit still holds, so `check` succeeds. The test for a full allocation
 fails. A proof covers the stated property, not every intended behavior.
 
 ## Decide what callers can use
@@ -75,16 +79,15 @@ to the contract of `limit` to make the needed fact public.
 
 - **Access and effects.** An exported function needs an explicit `uses`
   clause. For a private implementation Blade can infer access and effects
-  from its inputs, operations and calls. For `blade prove`, declare the
-  write permissions explicitly even on private helpers. The prover checks
-  writes against the declared frame. A function exposed through a public
-  contract also needs an explicit interface. State trust dependencies on
-  external adapters explicitly.
+  from its inputs, operations and calls. Declare write permissions even
+  on private helpers. The prover checks writes against the declared frame.
+  A function exposed through a public contract also needs an explicit
+  interface. State trust dependencies on external adapters explicitly.
 - **Resources.** An export without `bounds` derives its stack and step
   limits and promises zero heap bytes. A private body without `bounds`
   can also infer heap use. In a written budget, give `steps` and optionally
   `stack` and `heap`. Omitted `stack` means derive it. Omitted `heap`
-  means zero. Use `blade cost` to compare the ceiling with the charge,
+  means zero. Use `blade inspect --cost` to compare the limit with the charge,
   including callees. See [types and resource bounds](types-and-resources.md)
   for input-dependent step limits.
 - **Constant time.** `(ct)` requests the native constant-time checks.
@@ -170,7 +173,7 @@ window ends just before index 2. The second begins at index 2.
     (assert (== (main) 0))))
 ```
 
-Run `blade test --prove --nonfunc halves.blade`. The postcondition says a
+Run `blade test halves.blade`. The postcondition says a
 successful copy had room for the input. The test checks the two output
 bytes for one input. Change the second window to `(window data 1 2)`.
 Both windows still fit in the array, but now they overlap. Expect E024.
@@ -248,9 +251,10 @@ for a scheduler. Only `main` has an implementation here.
   the result of the enclosing `handle`. See
   [cleanup across calls](types-and-resources.md#follow-cleanup-across-calls).
 
-`blade prove dispatch.blade` checks the postcondition of `main`. There is
-no scheduling algorithm to prove. Blade can type-check a refinement even
-when `prove` cannot translate its implementation.
+`blade check dispatch.blade` verifies the postcondition of `main`. There
+is no scheduling algorithm to prove. Run
+`blade inspect --contracts dispatch.blade` to see which contracts have
+`(goal-status signature-only)` and how `Keep` refines `Limit`.
 
 ## Call external code
 
@@ -260,6 +264,6 @@ and `c-stack` and `c-steps` limits. For an axiom named `c_stats`, put
 body. If you pass a callback, append its name in both places. Declare
 `bounds` and include the qualified axiom under `trust` in `uses`. Build an
 object with `blade build --emit=obj` and link it with the C implementation.
-The C code must honor the assumptions. `blade audit` lists them. See the
-[C ABI guide](c-abi.md) for the calling convention and the
+The C code must honor the assumptions. `blade inspect --assumptions` lists
+them. See the [C ABI guide](c-abi.md) for the calling convention and the
 [proof guide](proofs.md) for checking obligations.

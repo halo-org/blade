@@ -1,9 +1,13 @@
 # Checking proofs
 
-`blade prove` checks obligations from function contracts and lemmas. Ghost
-code states and proves properties without running in the executable.
-A proof relies on the preconditions and trust assumptions. It does not
-replace testing the program or checking the native image.
+`blade check` verifies contracts, invariants and resource bounds without
+writing an executable. `build`, `test` and `bench` require the same proofs.
+You choose which additional properties to state. Once you state a law,
+Blade must prove it, even if it is private and no caller uses it.
+
+Ghost code describes properties and supplies proof steps without running
+in the executable. A proof relies on the stated preconditions and trust
+assumptions. It does not replace tests or native verification.
 
 ## Prove a slice access
 
@@ -31,9 +35,9 @@ to put `blade` on your path.
 
 ```sh
 blade check header.blade
-blade prove header.blade
-blade audit --prove header.blade
-blade test --prove header.blade
+blade inspect --proofs header.blade
+blade inspect --assumptions header.blade
+blade test header.blade
 ```
 
 `first-byte` may read the slice but may not write it. The length
@@ -42,21 +46,26 @@ postcondition. The named `proof` belongs to the function and contract of
 the same name. Its `show` asks Blade to prove the equality in the return
 context. This simple equality also follows without an explicit proof.
 
-- `check` validates the source. It can reject a failed condition but does
-  not request full proof search.
-- `prove` checks the generated goals. Supply the source files together,
-  including their dependencies. Use `--std` for standard modules.
-- `audit --prove` also displays the public interfaces and trust dependencies.
-  Use it separately from `--status` and `--strict`.
-- `test --prove` requires proofs before running the tests. When there are no
-  inline tests, as here, it runs `main`. Running `main` alone never exercises
-  `first-byte`.
+Supply the module and its dependencies together. Use `--std` to fill in
+missing standard modules. Here `check` succeeds silently. `test` finds no
+inline tests, so it runs `main`. Running `main` alone never exercises
+`first-byte`.
 
-Try deleting `requires`. The source still passes `check`, but `prove` exits
-with status 6 at the unguarded read. Restore the precondition before
-continuing. A failed proof is not necessarily a counterexample.
+`inspect --proofs` lists declarations and proof dependencies. Its
+`(goal-status unchecked)` means this inspection did not run the prover.
+It is not a verdict on the preceding check. `inspect --assumptions` shows
+the module interface and trust dependencies.
 
-Two `E006` messages distinguish where `prove` stopped:
+Try deleting `requires`. Now `check` exits with status 6 at the unguarded
+read. Restore the precondition. Next, remove just the `ensures` clause
+of `main`. The default check succeeds, but
+`blade check --require-export-evidence header.blade` rejects the missing
+postcondition.
+This option requires exported functions to state a guarantee. It does
+not decide whether the guarantee is useful. Restore the clause before
+continuing.
+
+Two `E006` diagnostics distinguish where verification stopped:
 
 - `proof lowering failed` means Blade could not translate the indicated
   code into a proof goal. Check the operation and its types before adding
@@ -85,13 +94,14 @@ Start with an empty directory. Run these commands from the repository root.
 
 ```sh
 mkdir -p build/header-proofs
-blade prove --cache=build/header-proofs header.blade
-blade prove --cache=build/header-proofs header.blade
-blade build --nonfunc header.blade -o build/header
+blade check --cache=build/header-proofs --format=sexp header.blade
+blade check --cache=build/header-proofs --format=sexp header.blade
+blade build header.blade -o build/header
 blade verify build/header
 ```
 
-The first proof run reports `(proofs (checked 4) (hits 0) (misses 4))`.
+`--format=sexp` requests an S-expression after successful verification.
+The first check reports `(proofs (checked 4) (hits 0) (misses 4))`.
 The second reports `(proofs (checked 4) (hits 4) (misses 0))`. These are
 counts of obligations, not functions, files or tests. A zero count does not
 prove a property. Create the directory first. Without a usable cache,
@@ -106,13 +116,13 @@ still has to pass. [ProofKernel v2](../compiler/verification/proof_kernel.blade)
 checks certificates against current obligations. Stale or damaged entries
 cannot stand in for a valid proof.
 
-`--nonfunc` requests resource and invariant checks. `verify` checks the
-native image, not the source theorem. Ghost definitions and proof steps
-add zero bytes to the executable. To check this example, delete just the
-`proof` line, save the result as `plain.blade` and compare the images:
+`verify` repeats the machine-code checks without the source. It does not
+replay the proof of `first-byte`. To see that proof steps add no code,
+delete just the `proof` line, save the result as `plain.blade` and compare
+the images:
 
 ```sh
-blade build --nonfunc plain.blade -o build/plain
+blade build plain.blade -o build/plain
 blade verify build/plain
 cmp build/header build/plain
 ```
@@ -124,7 +134,7 @@ It can generate code and trap.
 
 A `spec-fn` defines a pure expression for specifications and proofs. A
 `ghost-fn` proves a lemma that other proofs can use. Neither is a runtime
-function. Save this example as `offsets.blade` and run `blade prove offsets.blade`.
+function. Save this as `offsets.blade` and run `blade check offsets.blade`.
 
 ```blade
 (module Offset
@@ -146,6 +156,12 @@ function. Save this example as `offsets.blade` and run `blade prove offsets.blad
 
   (fn main () 0))
 ```
+
+Run `blade inspect --proofs offsets.blade`. The entry for `Offset.advances`
+shows both `Offset.next` and `Offset.expand` as dependencies. Only the
+lemma `Offset.expand` appears under `assumptions`. Its proof is checked
+too. Change the conclusion of `advances` to `false` and check again. An
+unused private lemma still has to hold.
 
 `Int` is a mathematical integer. The lemma does not say that incrementing
 a machine integer at its maximum gives a larger value.
@@ -170,7 +186,7 @@ storage layout or branch.
 
 Suppose a table uses 16 buckets. Which bucket does a key choose, and can
 an update change a different bucket? Save the two independent lemmas below
-as `buckets.blade` and run `blade prove buckets.blade`.
+as `buckets.blade` and run `blade check buckets.blade`.
 
 ```blade
 (module Buckets
@@ -211,7 +227,7 @@ map type is known.
 
 A suite is a single test result or a group of two suites. One query checks
 that all tests pass. Another checks whether any test fails. Save this as
-`suite.blade` and run `blade prove suite.blade`.
+`suite.blade` and run `blade check suite.blade`.
 
 ```blade
 (module Suites
