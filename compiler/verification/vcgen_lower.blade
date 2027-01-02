@@ -1606,7 +1606,7 @@
   (contract getter (params (i u32) (d u32) (arg u32) (valid u32) (s (mut-ref State)))
     (returns Term)
     (uses (write s))
-    (bounds (stack 1088) (heap 0) (steps 8703292)))
+    (bounds (stack 1112) (heap 0) (steps 8720000)))
 
   (fn getter (i d arg valid s)
     (let params-id (+ d 2))
@@ -1615,9 +1615,23 @@
     (let actual (sort-of s (+ i 1)))
     (let modes (child s d Tok.Uses))
     (let post (child s d Tok.Ensures))
-    (let eq (+ post 1))
+    (let (mut eq) (type u32 (+ post 1)))
+    (let end (after s post))
+    (for j 0 64
+      (invariant (<= j 64))
+      (when
+        (and
+          (< eq end)
+          (not
+            (and
+              (== (node-kind s eq) Tok.Eq)
+              (== (after s eq) (+ eq 3))
+              (== (resolved s (+ eq 1)) d)
+              (== (resolved s (+ eq 2)) formal))))
+        (set! eq (after s eq))))
+
     (let field (+ eq 2))
-    (when (>= field (len s.tree)) (return (Term (reject LowerError.Opaque i s) valid)))
+    (when (>= field end) (return (Term (reject LowerError.Opaque i s) valid)))
     (let split (dot s field))
     (when
       (or
@@ -2826,12 +2840,13 @@
       (ctx (mut-ref Context))
       (s (mut-ref State))) (returns u64)
     (uses (write fuel ctx s))
-    (bounds (stack 8744) (heap 0) (steps 4950)))
+    (bounds (stack 8768) (heap 0) (steps 4989)))
 
   (fn arguments (fuel id d ctx s)
-    (assert (>= fuel.left 4950))
-    (set! fuel.left (- fuel.left 4950))
+    (assert (>= fuel.left 4989))
+    (set! fuel.left (- fuel.left 4989))
     (let inputs (+ d 2))
+    (let effect (== (node-kind s (parent s d)) Tok.Effect))
     (let modes (child s d Tok.Uses))
     (when (and (!= modes 0) (> (- (after s modes) modes) 128))
       (return (u64 (reject LowerError.Capacity modes s))))
@@ -2844,8 +2859,8 @@
     (let (mut empty) (type Context))
     (for j 0 64
       (invariant (<= j 64))
-      (assert (>= fuel.left 32647446005))
-      (set! fuel.left (- fuel.left 32647446005))
+      (assert (>= fuel.left 32647454910))
+      (set! fuel.left (- fuel.left 32647454910))
       (when (>= p end)
         (when (!= arg limit)
           (let _ (reject LowerError.Binding id s)))
@@ -2861,7 +2876,26 @@
           (return (u64 (reject LowerError.Binding arg s)))))
       (let (mut expr) (type u32 (checked actual (ref empty) s)))
       (set! expr (transfer t actual expr s))
-      (let write (writable s modes p))
+      (let kind (node-kind s (+ p 1)))
+      (let write (or (writable s modes p) (and effect (== kind Tok.MutSlice))))
+      (when
+        (and effect
+          (or
+            (and write (!= kind Tok.MutSlice))
+            (and
+              (or (== kind Tok.Slice) (== kind Tok.MutSlice))
+              (== (scalar (element-type s t)) 0))
+            (and (== (scalar t) 0) (!= kind Tok.MutSlice) (!= kind Tok.Slice))))
+        (return (u64 (reject LowerError.Unsupported p s))))
+      (when
+        (and
+          (or effect (not write))
+          (or (== kind Tok.Slice) (== kind Tok.MutSlice))
+          (== (node-kind s actual) Tok.Head)
+          (== (resolved s actual) 0)
+          (word s actual "window"))
+        (when (not effect) (set! expr (snapshot expr sort s)))
+        (set! actual (+ actual 1)))
       (let embedded (embedded-views s t))
       (when
         (or
@@ -3000,11 +3034,106 @@
 
     (return LowerError.Capacity))
 
+  (contract effect-target (params (s (ref State)) (id u32)) (returns u32)
+    (uses (read s))
+    (bounds (stack 248) (heap 0) (steps 16000000)))
+
+  (fn effect-target (s id)
+    (let split (dot s id))
+    (when (== split 0) (return 0))
+    (let offset (+ split 1))
+    (let size (- (at s.tree id size) offset))
+    (let modes (child s s.owner Tok.Uses))
+    (let (mut key) (type u32 0))
+    (let (mut p) (type u32 (+ modes 1)))
+    (for j 0 64
+      (when (and (!= modes 0) (< p (after s modes)))
+        (when (and (== (node-kind s p) Tok.Name) (segment s id 0 split p))
+          (set! key (at s.facts p symbol)))
+        (set! p (after s p))))
+
+    (when (== key 0) (return 0))
+    (set! p 0)
+    (let (mut target) (type u32 0))
+    (for i 0 4096
+      (invariant (<= i 4096))
+      (when (>= p (len s.tree)) (return target))
+      (let k (node-kind s p))
+      (let next (+ p 1))
+      (when (and (== k Tok.Module) (segment s id 0 split next)) (return 0))
+      (if
+        (or
+          (== k Tok.Module)
+          (and
+            (== k Tok.Effect)
+            (< next (after s p))
+            (== (at s.facts next symbol) key)))
+        (body
+          (set! p next))
+        (body
+          (when
+            (and
+              (== k Tok.Contract)
+              (== (node-kind s (parent s p)) Tok.Effect)
+              (segment s id offset size next))
+            (when (!= target 0) (return 0))
+            (set! target p))
+          (set! p (after s p)))))
+
+    (return 0))
+
+  (contract effect-call
+    (params (fuel (mut-ref LowerFuel)) (id u32) (d u32) (s (mut-ref State)))
+    (returns u32)
+    (uses (write fuel s))
+    (bounds (stack 9760) (heap 0) (steps 800000)))
+
+  (fn effect-call (fuel id d s)
+    (assert (>= fuel.left 800000))
+    (set! fuel.left (- fuel.left 800000))
+    (let inputs (+ d 2))
+    (let result (after s inputs))
+    (let t (primitive s (+ result 1)))
+    (when
+      (or
+        (!= (node-kind s inputs) Tok.Inputs)
+        (!= (node-kind s result) Tok.Returns)
+        (== (scalar t) 0)
+        (== t GhostSort.Int)
+        (!= (child s d Tok.Requires) 0)
+        (!= (child s d Tok.Ensures) 0))
+      (return (reject LowerError.Unsupported id s)))
+    (let (mut ctx) (type Context))
+    (let mask (arguments fuel id d (mut-ref ctx) s))
+    (let (mut frame) (type u32 TrueId))
+    (for j 0 64
+      (invariant (<= j 64))
+      (let index (u32 j))
+      (when (!= (& mask (bit index)) 0)
+        (let old (unary SsaLeaf.Before index s))
+        (let now (root index s))
+        (let before (unary ProofOp.Len old s))
+        (let size (unary ProofOp.Len now s))
+        (let same (binary ProofOp.Eq size before s))
+        (set! frame (conjunction frame same s))))
+
+    (remember id t s)
+    (let slot (reserve id (scalar t) s))
+    (let expr (root slot s))
+    (let (mut range) (type u32 (fits t expr false s)))
+    (when (== t GhostSort.I64)
+      (let max (number 0xffffffffffffffff s))
+      (let bound (binary ProofOp.Le expr max s))
+      (set! range (conjunction range bound s)))
+    (let guarantee (conjunction frame range s))
+    (emit SsaOp.Call TrueId guarantee LengthFrame (| mask (bit slot)) s)
+    (return expr))
+
   (contract invoke
     (params (fuel (mut-ref LowerFuel)) (id u32) (d u32) (s (mut-ref State)))
     (returns u32)
     (uses (write fuel s))
-    (bounds (stack 9768) (heap 0) (steps 98447204647)))
+    (bounds (stack 9792) (heap 0) (steps 98447204647)))
 
   (fn invoke (fuel id d s)
     (assert (>= fuel.left 98447204647))
@@ -3053,14 +3182,17 @@
   (contract value (params (fuel (mut-ref LowerFuel)) (id u32) (s (mut-ref State)))
     (returns u32)
     (uses (write fuel s))
-    (bounds (stack 10600) (heap 0) (steps 32642321691)))
+    (bounds (stack 10632) (heap 0) (steps 32658321741)))
 
   (fn value (fuel id s)
-    (assert (>= fuel.left 32642321691))
-    (set! fuel.left (- fuel.left 32642321691))
+    (assert (>= fuel.left 32658321741))
+    (set! fuel.left (- fuel.left 32658321741))
     (let d (resolved s id))
     (when (and (== (node-kind s id) Tok.Head) (== (node-kind s d) Tok.Contract))
       (return (invoke fuel id d s)))
+    (when (and (== (node-kind s id) Tok.Head) (== d 0))
+      (let target (effect-target s id))
+      (when (!= target 0) (return (effect-call fuel id target s))))
     (let (mut ctx) (type Context))
     (return (checked id (ref ctx) s)))
 
@@ -3236,7 +3368,7 @@
   (contract local (params (fuel (mut-ref LowerFuel)) (id u32) (s (mut-ref State)))
     (returns unit)
     (uses (write fuel s))
-    (bounds (stack 10904) (heap 0) (steps 152279373)))
+    (bounds (stack 10936) (heap 0) (steps 152279373)))
 
   (fn local (fuel id s)
     (assert (>= fuel.left 152279373))
@@ -3436,7 +3568,7 @@
   (contract assign (params (fuel (mut-ref LowerFuel)) (id u32) (s (mut-ref State)))
     (returns unit)
     (uses (write fuel s))
-    (bounds (stack 11768) (heap 0) (steps 294188791)))
+    (bounds (stack 11800) (heap 0) (steps 294188791)))
 
   (fn assign (fuel id s)
     (assert (>= fuel.left 294188791))
@@ -3684,7 +3816,7 @@
       (q (mut-ref Pending))
       (s (mut-ref State))) (returns unit)
     (uses (write fuel q s))
-    (bounds (stack 10720) (heap 0) (steps 383)))
+    (bounds (stack 10752) (heap 0) (steps 383)))
 
   (fn branch (fuel id tail q s)
     (assert (>= fuel.left 383))
@@ -3787,7 +3919,7 @@
       (q (mut-ref Pending))
       (s (mut-ref State))) (returns unit)
     (uses (read e) (write fuel q s))
-    (bounds (stack 10752) (heap 0) (steps 679189)))
+    (bounds (stack 10784) (heap 0) (steps 679189)))
 
   (fn arm (fuel e q s)
     (assert (>= fuel.left 679189))
@@ -3873,7 +4005,7 @@
       (q (mut-ref Pending))
       (s (mut-ref State))) (returns unit)
     (uses (write fuel q s))
-    (bounds (stack 12000) (heap 0) (steps 14023225)))
+    (bounds (stack 12032) (heap 0) (steps 14023225)))
 
   (fn statement (fuel id tail lift q s)
     (assert (>= fuel.left 14023225))
@@ -3919,7 +4051,7 @@
 
   (contract lower-body (params (block u32) (s (mut-ref State))) (returns bool)
     (uses (write s))
-    (bounds (stack 14736) (heap 0) (steps 90829959291631)))
+    (bounds (stack 14768) (heap 0) (steps 90829959291631)))
 
   (fn lower-body (block s)
     (let (mut fuel) (type LowerFuel (LowerFuel 89999000000000)))
@@ -4056,7 +4188,7 @@
     (params (decl u32) (s (mut-ref State)) (v (mut-ref VcSet)) (final (mut-slice u32)))
     (returns LowerInfo)
     (uses (write s v final))
-    (bounds (stack 28536) (heap 0) (steps 98063154248512)))
+    (bounds (stack 28560) (heap 0) (steps 98063154248512)))
 
   (fn build (decl s v final)
     (let d (resolved s decl))
@@ -4147,9 +4279,8 @@
     (let split
       (and
         (> exits 0)
-        (or outputs record)
-        (> size 0)
-        (== (at s.code (- size 1) op) SsaOp.Finish)))
+        (or record
+          (and outputs (> size 0) (== (at s.code (- size 1) op) SsaOp.Finish)))))
     (when split
       (let valid (conjunction base.valid refined.valid s))
       (let guarded (conjunction valid post s))
