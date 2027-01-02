@@ -99,7 +99,7 @@
     (bounds (stack 131072) (heap 134217728) (steps 4611686018427387904)))
 
   (fn selectors (s c)
-    (run s c "check" "--all-rows")
+    (run s c "inspect --assumptions" "--all-rows")
     (run s c "audit" "--all-rows")
     (let all-rows (join s.output ""))
     (confirm (== (prefix-lines all-rows "row ") 5) "five rows" s c)
@@ -168,11 +168,12 @@
     (when (> (len action) 0) (run s c action (args row "-o @/portable~example/plain")))
     (run s c
       (args
-        (choose-text (> (len action) 0) action "build") "--cache=@/portable~example")
-      cached)
+        (choose-text (> (len action) 0) action "--internal-release")
+        "--cache=@/portable~example") cached)
     (confirm (== (prefix-lines s.errors state) 5) state s c)
     (confirm (same (load (file c "plain")) (load (file c "bin"))) "cached binary" s c)
     (when (> (len action) 0)
+      (execute s (args release (args "verify" (quoted bin))) 0)
       (execute s (quoted bin) 0)
       (confirm (same s.output "portable\n") "rendered" s c))
     (return unit))
@@ -184,7 +185,7 @@
   (fn isolation (s c)
     (cached s c "--internal-dev" "local" "cache miss:")
     (cached s c "--internal-release" "fast" "cache miss:")
-    (cached s c "build" "native" "cache miss:")
+    (cached s c "--internal-release" "native" "cache miss:")
     (execute s (args "build/blade_rel verify" (quoted bin)) 0)
     (cached s c "" "native" "cache hit:")
     (confirm (artifact (file c "sys_web.blade.biface") false) "web interface" s c)
@@ -202,13 +203,13 @@
       (confirm (== native (same (load proof) saved-p)) proof s c))
 
     (save proof "broken")
-    (reject s c "build --cache=@/portable~example"
+    (reject s c "--internal-release --cache=@/portable~example"
       (args "--row native -o" bin) "Invalid cache pair")
     (save proof saved-p)
     (let web (file c "sys_web.blade"))
     (remove web)
     (cached s c "" "native" "cache hit:")
-    (reject s c "check" "--all-rows" "sys_web.blade")
+    (reject s c "inspect --assumptions" "--all-rows" "sys_web.blade")
     (save web "(module Bad (")
     (run s c "audit" "--row arm")
     (confirm (has s.output "Sys.arm64_write") "arm audit" s c)
@@ -218,7 +219,7 @@
     (save web
       (join prefix
         "  (contract send (params) (returns u64) (uses Dispatch (trust Sink)) (bounds (stack 32) (steps 32)) (ensures (== result 0))) (fn send () (return 0)))\n"))
-    (reject s c "check" "--all-rows" "Core check failed: send")
+    (reject s c "inspect --assumptions" "--all-rows" "Core check failed: send")
     (return (save web (load "test/conditional/sys_web.blade"))))
 
   (contract plan (params (c (ref Fixture)) (rows (slice u8)) (sources (slice u8)))
@@ -312,12 +313,12 @@
     (save vector (replacement valid "(return 4)" "(return 8)"))
     (run s c "check" "--row debug-both")
     (run s c "check" "--row ship-cpu")
-    (reject s c "check" "--row ship-both" "Unproved VC: ensures flavor: <=")
-    (reject s c "check" "--all-rows" "Unproved VC: ensures flavor: <=")
+    (reject s c "check" "--row ship-both" "unproved obligation in 'flavor'")
+    (reject s c "check" "--all-rows" "unproved obligation in 'flavor'")
     (reject s c "audit --status" "--all-rows" "Unproved VC: ensures flavor: <=")
     (remove (file c "bin"))
     (reject s c "build"
-      (args "--row ship-both -o" bin) "Unproved VC: ensures flavor: <=")
+      (args "--row ship-both -o" bin) "unproved obligation in 'flavor'")
     (confirm (artifact (file c "bin") false) "no image from invalid profile" s c)
     (return (save vector valid)))
 
@@ -370,7 +371,10 @@
           (choose-text (== i 0) "send" "echo")
           (choose-text (== i 1) "u32" "u64")
           (choose-text (== i 2) "<=" "==")))
-      (reject s c "check" "--all-rows" mismatch)
+      (execute s (command "check" "--all-rows") 4)
+      (require s
+        (has s.errors "inconsistent statements") "linked provider statement changed")
+      (reject s c "inspect --assumptions" "--all-rows" mismatch)
       (confirm (has s.errors expected) expected s c)
       (confirm (has s.errors actual) actual s c))
 
@@ -425,7 +429,7 @@
         (body
           (run s c "check" opts)
           (when (same opts "--all-rows")
-            (run s c "trace" "--row h -o @/portable~example/trace")
+            (run s c "trace --unverified-target" "--row h -o @/portable~example/trace")
             (confirm
               (== (invoke s (quoted "@/portable~example/trace") false) 7) "trace row" s
               c)))
@@ -706,7 +710,9 @@
           (no-output s (file c "bin"))
           (set! c.controls (+ c.controls 1)))
         (body
-          (execute s (quoted (args cc (args action files))) 0)
+          (let command
+            (choose-text (same action "trace") "trace --unverified-target" action))
+          (execute s (quoted (args cc (args command files))) 0)
           (confirm (== (invoke s (quoted bin) false) (decimal row.data)) header s c))))
 
     (confirm (same all combined.data) "target row order" s c)
@@ -769,7 +775,8 @@
 
     (return (split (mut-ref options) 124)))
 
-  (const builders (slice u8) "--internal-dev|trace|build|--internal-release")
+  (const builders
+    (slice u8) "--internal-dev|trace --unverified-target|build|--internal-release")
 
   (contract conflicts
     (params
@@ -962,7 +969,8 @@
       (let selection (split (mut-ref row) 124))
       (for j 0 6
         (let action
-          (option "check|audit --status|build|--internal-dev|--internal-release|trace"
+          (option
+            "check|audit --status|build|--internal-dev|--internal-release|trace --unverified-target"
             j))
         (let args-text (args (args action manifest) selection))
         (let cmd (choose-text (< j 2) args-text (args args-text "-o @/failed-plan")))
@@ -1009,7 +1017,11 @@
                   (and (== (len s.errors) 0) (same s.output clean)) provider s c))))
           (when (== i 0)
             (rejected-plan s c
-              (quoted (args "check" (args manifest "--all-rows"))) status reason)))
+              (quoted (args "check" (args manifest "--all-rows")))
+              (select (== status 3) status (u64 6))
+              (choose-text
+                (== status 3) reason
+                "error[E006]: proof lowering failed in 'options'"))))
 
         (save provider source)))
 
@@ -1048,8 +1060,9 @@
   (fn products (s c)
     (canonical s "@/product-runner.blade")
     (execute s
-      "build/blade_rel build compiler/syntax/lex.blade compiler/syntax/parse.blade std/encoding/io.blade std/system/fd_io.blade test/blade/support.blade test/runner/process.blade test/runner/fixtures.blade test/runner/tree.blade test/runner/library.blade test/runner/trials.blade test/runner/workspace.blade test/runner/boot_files.blade test/runner/parity/conditional.blade @/product-runner.blade -o @/product-runner"
+      "build/blade_rel --internal-release compiler/syntax/lex.blade compiler/syntax/parse.blade std/encoding/io.blade std/system/fd_io.blade test/blade/support.blade test/runner/process.blade test/runner/fixtures.blade test/runner/tree.blade test/runner/library.blade test/runner/trials.blade test/runner/workspace.blade test/runner/boot_files.blade test/runner/parity/conditional.blade @/product-runner.blade -o @/product-runner"
       0)
+    (execute s "build/blade_rel verify @/product-runner" 0)
     (let file-name (file c "platforms.blade"))
     (let matrix (file c "matrix"))
     (let original (load file-name))
