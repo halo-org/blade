@@ -97,7 +97,7 @@
       (when (not (same name "fizzbuzz"))
         (let image (join "@/" name))
         (build-image s
-          (args (args (compile-mode mode) "--nonfunc") (args row.data host)) image)
+          (args (args (runtime-mode mode) "--nonfunc") (args row.data host)) image)
         (when (not (same mode "tuned"))
           (execute s (args "build/blade_rel verify" image) 0)
           (set! checks (+ checks 1)))
@@ -192,7 +192,8 @@
     (store s "@/mutant" (join s.output ""))
     (for i 0 2
       (let target (choose-text (== i 0) file "@/mutant"))
-      (assemble s (args "build/blade_rel build --nonfunc" (args target files)))
+      (assemble s
+        (args "build/blade_rel --internal-release --nonfunc" (args target files)))
       (execute s "build/blade_rel verify @/app" 0)
       (expect s "@/app" "x\nxy" (choose-text (== i 0) correct wrong)))
 
@@ -205,7 +206,13 @@
 
   (fn excerpt (file opening indent)
     (let doc (load "README.md"))
-    (let code (load file))
+    (let original (load file))
+    (let (mut text) (Cursor original))
+    (when (same file "examples/meter/main.blade")
+      (set-text
+        (mut-ref text)
+        (swap-all original "meter.ticks" "(value (ref meter))" 2)))
+    (let code text.data)
     (let fence "```lisp\n")
     (let begin (find doc (join fence opening)))
     (let start (find code (join indent opening)))
@@ -236,6 +243,9 @@
     (let client "examples/meter/main.blade")
     (let files (args client owner))
     (let command "build/blade_rel build --nonfunc")
+    (let replay "@/meter-replay.blade")
+    (store s replay (changed (load client) " (<= i meter.ticks) (<= meter.ticks i)" ""))
+    (let raw (args replay owner))
     (assemble s (args command files))
     (execute s "@/app" 0)
     (store s "@/shared"
@@ -248,13 +258,16 @@
       (let args-list (changed files target "@/short.blade"))
       (for j 0 (len data.nodes)
         (when (== (at data.nodes j kind) Tok.Fn)
-          (price s (ref data) j args-list "steps" true)
+          (lower-steps s (ref data) j args-list "build")
+          (reject s
+            (args command args-list) 53
+            (args "steps budget:" (spelling (ref data) (+ j 1))))
           (if (same (spelling (ref data) (+ j 1)) "tick")
             (body
               (build-image s
-                (args "build/blade1 --internal-dev --nonfunc" files) "@/meter")
+                (args "build/blade1 --internal-dev --nonfunc" raw) "@/meter")
               (verify-both s "@/meter" 0)
-              (price s (ref data) j args-list "stack" false)
+              (price s (ref data) j (args replay "@/short.blade") "stack" false)
               (store s "@/short.blade" (changed (load owner) "(stack 24)" "(stack 16)"))
               (assemble s (args command args-list))
               (execute s "@/app" 0)
@@ -262,11 +275,16 @@
               (reject s (args command args-list) 8 "declared stack bound exceeded")
               (set! checks (+ checks 3)))
             (body
-              (price s (ref data) j args-list "stack" true)))
+              (lower s (ref data) j "stack")
+              (reject s (args command args-list) 8 "declared stack bound exceeded")))
           (set! checks (+ checks 2)))))
 
     (store s "@/invalid" (changed (load owner) "(+ meter.ticks 1)" "(+ meter.ticks 2)"))
-    (reject s (args command (args client "@/invalid")) 6 "struct invariant tick")
+    (reject s
+      (args command (args client "@/invalid")) 6 "unproved obligation in 'tick'")
+    (reject s
+      "build/blade_rel --internal-release --nonfunc @/meter-replay.blade @/invalid" 6
+      "struct invariant tick")
     (store s "@/leak"
       (changed (load client) "(value (ref meter)) 100" "meter.ticks 100"))
     (reject s (args command (args "@/leak" owner)) 23 "private record representation")
@@ -274,11 +292,16 @@
     (let (mut modes) (Cursor "dev build tuned"))
     (while (> (len modes.data) 0)
       (decreases (len modes.data))
-      (let cc
-        (args (compile-mode (next-item (mut-ref modes))) "--invariants --nonfunc"))
-      (validated s cc files "@/meter")
+      (let mode (next-item (mut-ref modes)))
+      (let public
+        (args
+          (choose-text (same mode "dev") dev release) "build --invariants --nonfunc"))
+      (let cc (args (runtime-mode mode) "--invariants --nonfunc"))
+      (validated s public files "@/meter")
       (quiet s "@/meter" 0)
-      (replay-fault s cc files owner "tick" "(return false)" "(return true)")
+      (replay-fault s cc raw owner "tick" "(return false)" "(return true)")
+      (reject s
+        (args public (args client "@/fault.blade")) 6 "unproved obligation in 'tick'")
       (set! checks (+ checks 4)))
 
     (return checks))
@@ -406,7 +429,7 @@
     (let (mut probes) 0)
     (for tier 0 2
       (let compiler
-        (args (compile-mode (choose-text (== tier 0) "dev" "build")) "--nonfunc"))
+        (args (runtime-mode (choose-text (== tier 0) "dev" "build")) "--nonfunc"))
       (positive s lesson compiler client)
       (let (mut rows) (Cursor cases))
       (let (mut controls) 0)
@@ -447,8 +470,8 @@
     (let fizz (exercise s (Lesson "fizzbuzz" "examples/fizzbuzz.blade" "app" deps 1 6)))
     (let meter
       (exercise s
-        (Lesson "meter" "examples/meter/meter.blade" "tick" "examples/meter/main.blade"
-          2 5)))
+        (Lesson "meter" "examples/meter/meter.blade" "tick" "@/meter-replay.blade" 2
+          5)))
     (+ wc fizz meter))
 
   (contract tuned-steps
@@ -465,7 +488,7 @@
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
   (fn tuned-steps (s directory entry native memory)
-    (let compiler (args (compile-mode "tuned") "--nonfunc --invariants"))
+    (let compiler (args (runtime-mode "tuned") "--nonfunc --invariants"))
     (let (mut files) (Cursor (sources directory "" ".blade")))
     (let (mut checks) 0)
     (while (> (len files.data) 0)
@@ -570,7 +593,7 @@
     (while (> (len modes.data) 0)
       (decreases (len modes.data))
       (let cc
-        (args (compile-mode (next-item (mut-ref modes))) "--invariants --nonfunc"))
+        (args (runtime-mode (next-item (mut-ref modes))) "--invariants --nonfunc"))
       (validated s cc native "@/board")
       (expect s "@/board" get missing)
       (validated s cc memory "@/board-replay")
@@ -599,7 +622,7 @@
 
     (build-image s
       (args
-        "build/blade_rel build --nonfunc test/mutation/invert.blade compiler/syntax/lex.blade compiler/syntax/parse.blade"
+        "build/blade_rel --internal-release --nonfunc test/mutation/invert.blade compiler/syntax/lex.blade compiler/syntax/parse.blade"
         bytes-file) "@/invert")
     (execute s "build/blade_rel verify @/invert" 0)
     (mutate s "count" "examples/wc.blade" host "1 2 4\n" "3 2 4\n")
