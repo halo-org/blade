@@ -2761,6 +2761,25 @@
     (let low (binary ProofOp.Sub offset One s))
     (return (intern (SsaExpr SsaMath.Choose positive a low) s)))
 
+  (contract suffix-term
+    (params (prior u32) (now u32) (count u32) (valid u32) (s (mut-ref State)))
+    (returns Term)
+    (uses (write s))
+    (bounds (stack 528) (heap 0) (steps 31000)))
+
+  (fn suffix-term (prior now count valid s)
+    (let before (unary ProofOp.Len prior s))
+    (let size (unary ProofOp.Len now s))
+    (let fixed (binary ProofOp.Eq size before s))
+    (let left (binary ProofOp.Drop prior count s))
+    (let right (binary ProofOp.Drop now count s))
+    (let same (binary ProofOp.Eq left right s))
+    (let claim (conjunction fixed same s))
+    (let old-ok (domain prior count false s))
+    (let new-ok (domain now count false s))
+    (let safe (conjunction old-ok new-ok s))
+    (return (Term claim (conjunction valid safe s))))
+
   (contract combine
     (params
       (i u32)
@@ -2995,8 +3014,7 @@
             (return (Term (intern (SsaExpr SsaMath.Choose negative high a) s) valid)))
           (when (== sort GhostSort.I64)
             (when (== (node-kind s (+ i 1)) Tok.Integer)
-              (let signed (transfer sort (+ i 1) a s))
-              (return (Term signed valid)))
+              (return (Term (transfer sort (+ i 1) a s) valid)))
             (when (== source GhostSort.U64)
               (when
                 (and
@@ -3106,6 +3124,14 @@
       (let ok (domain a b true s))
       (let term (intern (SsaExpr op a b c) s))
       (return (Term term (conjunction valid ok s))))
+    (when
+      (and
+        (== n 3)
+        (== k Tok.Head)
+        (== (global s i) 0)
+        (== (resolved s i) 0)
+        (word s i "preserved-suffix"))
+      (return (suffix-term a b c valid s)))
     (when (and (== n 3) (== op ProofOp.Window))
       (let start (binary ProofOp.Le Zero b s))
       (let length (binary ProofOp.Le Zero c s))
@@ -3493,10 +3519,45 @@
           (!= (& s.writes (bit n.a)) 0)
           (and (>= n.a s.nargs) (!= (node-kind s (parent s binder)) Tok.Let)))
         (return (reject LowerError.Binding id s))))
-    (let prior (unary SsaLeaf.Before src.a s))
-    (let before (unary ProofOp.Len prior s))
-    (let now (unary ProofOp.Len view.a s))
-    (return (binary ProofOp.Eq now before s)))
+    (return expr))
+
+  (contract needs-suffix (params (s (ref State))) (returns bool)
+    (uses (read s))
+    (bounds (stack 192) (heap 0) (steps 46000)))
+
+  (fn needs-suffix (s)
+    (let sig (lower-signature s.tree s.facts s.owner))
+    (when (!= sig s.owner) (return true))
+    (let post (child s sig Tok.Ensures))
+    (when (== post 0) (return false))
+    (let end (after s post))
+    (for j 1 65
+      (let i (+ post (u32 j)))
+      (when (>= i end) (return false))
+      (when (and (== (node-kind s i) Tok.Head) (word s i "preserved-suffix"))
+        (return true)))
+
+    true)
+
+  (contract prefix-guarantee (params (id u32) (assumption u32) (s (mut-ref State)))
+    (returns u32)
+    (uses (write s))
+    (bounds (stack 680) (heap 0) (steps 85000)))
+
+  (fn prefix-guarantee (id assumption s)
+    (let view (at s.exprs id))
+    (let slot (at s.exprs view.a a))
+    (let prior (unary SsaLeaf.Before slot s))
+    (if (needs-suffix s)
+      (body
+        (let suffix (suffix-term prior view.a view.c TrueId s))
+        (let frame (conjunction suffix.valid suffix.expr s))
+        (return (conjunction assumption frame s)))
+      (body
+        (let before (unary ProofOp.Len prior s))
+        (let now (unary ProofOp.Len view.a s))
+        (let fixed (binary ProofOp.Eq now before s))
+        (return (conjunction assumption fixed s)))))
 
   (struct WriteLoan
     (active bool)
@@ -4079,7 +4140,7 @@
       (let range (fits t expr false s))
       (set! assumption (conjunction assumption range s)))
     (when (!= loan.prefix-frame TrueId)
-      (set! assumption (conjunction assumption loan.prefix-frame s)))
+      (set! assumption (prefix-guarantee loan.prefix-frame assumption s)))
     (let (mut length-frame) (type u32 LengthFrame))
     (let n (u64 ctx.n))
     (assert (<= n 64))
