@@ -1,10 +1,10 @@
 (module LibraryCases
-  (export proving library Source source spelling filename compile-mode driver-mode
-    trace-io check-sources build-image reject lower lower-steps lower-stack edit-source
-    no-capabilities empty-heap metric calls function-id header-id verify-both
-    compact-cut replace-function-body verify-witness audit-pair Boundary BoundaryTiers
-    exercise-boundary exercise-client exercise-import AuditTotals AuditKeys
-    UnprovedExports check-view add-summary symbolic-steps)
+  (export proving library Source source spelling filename compile-mode runtime-mode
+    driver-mode trace-io check-sources build-image reject lower lower-steps lower-stack
+    edit-source no-capabilities empty-heap metric calls function-id header-id
+    verify-both compact-cut replace-function-body verify-witness audit-pair Boundary
+    BoundaryTiers exercise-boundary exercise-client exercise-import AuditTotals
+    AuditKeys UnprovedExports check-view add-summary symbolic-steps)
   (import Process NativeTest Lex Parse Io Fixtures RunnerTree Workspace BootFiles)
 
   (struct Suite
@@ -103,6 +103,13 @@
     (need (or (same mode "release") (same mode "tuned")) mode)
     (return "build/blade_rel --internal-release"))
 
+  (contract runtime-mode (params (mode (slice u8))) (returns (slice u8))
+    (uses linux (read mode))
+    (bounds (stack 4096) (steps 36028797018963968)))
+
+  (fn runtime-mode (mode)
+    (compile-mode (choose-text (same mode "build") "release" mode)))
+
   (contract audit-pair (params (session (mut-ref Launch)) (command (slice u8)))
     (returns (slice u8))
     (uses (trust Process.scoped-address) linux (write session) (read command))
@@ -191,12 +198,15 @@
     (let decimal
       (replacement leading "(stack 56) (steps 150)" "(stack 64) (steps 150)"))
     (let hex (replacement decimal "(stack 56) (steps 50)" "(stack 64) (steps 50)"))
-    (let digit (replacement hex "(stack 16) (steps 8)" "(stack 24) (steps 8)"))
+    (let put (replacement hex "(stack 56) (steps 579)" "(stack 64) (steps 579)"))
+    (let digit (replacement put "(stack 16) (steps 8)" "(stack 24) (steps 8)"))
     (let unsigned
       (replacement digit "(stack 112) (steps 775)" "(stack 120) (steps 775)"))
     (let signed
       (replacement unsigned "(stack 128) (steps 797)" "(stack 136) (steps 797)"))
-    (save (path s "@/trace-io.blade") signed)
+    (let hex-value
+      (replacement signed "(stack 112) (steps 651)" "(stack 120) (steps 651)"))
+    (save (path s "@/trace-io.blade") hex-value)
     (return unit))
 
   (contract check-sources (params (session (mut-ref Launch)) (files (slice u8)))
@@ -209,7 +219,9 @@
     (need (same (load dev) (load "build/blade2")) "Dev fixed point")
     (need (same checked-release (load "build/blade_rel0")) "Release from Dev")
     (need (same checked-release (load "build/blade_rel2")) "Release fixed point")
-    (execute session (args "build/blade_rel check" files) 0)
+    (build-image session
+      (args "build/blade_rel --internal-release --nonfunc" files) "@/audited")
+    (verify-both session "@/audited" 0)
     (execute session (args "build/blade_rel core" files) 0)
     (let (mut paths) (type Cursor (Cursor files)))
     (while (> (len paths.data) 0)
@@ -260,7 +272,7 @@
     (while (> (len modes.data) 0)
       (decreases (len modes.data))
       (let mode (next-item (mut-ref modes)))
-      (let compiler (compile-mode mode))
+      (let compiler (runtime-mode mode))
       (let (mut inputs) (Cursor files))
       (when (and (same name "uri") (same mode "dev"))
         (set-text (mut-ref inputs) (args plan.driver plan.lib)))
@@ -542,7 +554,7 @@
     (execute s (args (join bin "/blade_rel cost") inputs) 0)
     (let rows (join s.output ""))
     (lower s src id "steps")
-    (let command (args (join bin "/blade_rel build --nonfunc") files))
+    (let command (args (join bin "/blade_rel --internal-release --nonfunc") files))
     (cut-at-charge s rows src id command true bin))
 
   (contract compact-miss
@@ -611,7 +623,7 @@
     (let (mut tiers) (type Cursor (Cursor plan.tiers)))
     (while (> (len tiers.data) 0)
       (decreases (len tiers.data))
-      (let compiler (compile-mode (next-item (mut-ref tiers))))
+      (let compiler (runtime-mode (next-item (mut-ref tiers))))
       (let command (args (args compiler flags) files))
       (when (!= (len plan.peaks) 0)
         (cut-at-charge session plan.peaks src id command true "build"))
@@ -633,7 +645,9 @@
       (let host (same tier "release-host"))
       (let command
         (args
-          (args (compile-mode (choose-text host "release" tier)) flags)
+          (args
+            (runtime-mode (choose-text host "release" tier))
+            (choose-text (or host (same tier "release")) "--invariants" flags))
           (choose-text host (args files "std/system/host.blade") files)))
       (if fallback
         (body
@@ -643,11 +657,19 @@
           (lower-stack session src id command))
         (body
           (lower session src id "stack")))
-      (when
-        (and
-          (not fallback)
-          (!= (len plan.peaks) 0)
-          (or (same tier "build") (same tier "release")))
+      (let (mut compact) (or (same tier "build") (same tier "release")))
+      (when (and checked (same tier "dev"))
+        (remove (path session "@/wide"))
+        (let result (invoke session (args command "-o @/wide") false))
+        (if (== result 0)
+          (body
+            (verify-both session "@/wide" 0)
+            (set! compact true))
+          (body
+            (require session
+              (and (== result 8) (has session.errors "CFG peak requires")) name)
+            (no-output session (path session "@/wide")))))
+      (when (and (not fallback) (!= (len plan.peaks) 0) compact)
         (compact-cut session plan.peaks src id command))
       (if (or checked (same tier "build"))
         (body
@@ -669,7 +691,7 @@
 
     (when (and ct (== plan.stacks before))
       (let inputs (compact-miss session src id files))
-      (let command (args "build/blade_rel build --nonfunc" inputs))
+      (let command (args "build/blade_rel --internal-release --nonfunc" inputs))
       (let rows (audit-pair session (args "cost" inputs)))
       (compact-cut session rows src id command)
       (reject session command 8 "CFG peak requires")
@@ -808,7 +830,7 @@
               (mut-ref flags)
               (choose-text (== pass 0) "--invariants" "--nonfunc")))
           (reject session
-            (args (args (compile-mode mode) flags.data) files) status reason.data)
+            (args (args (runtime-mode mode) flags.data) files) status reason.data)
           (set! plan.controls (+ plan.controls 1)))))
 
     (return unit))
@@ -820,12 +842,14 @@
 
   (fn misuse (session plan)
     (let file (path session "@/caller.blade"))
-    (let compiler "build/blade_rel build --nonfunc")
+    (let compiler "build/blade_rel --internal-release --nonfunc")
     (let files (args plan.lib file))
     (when (same plan.name "collections")
       (save file
         "(module Short (export main) (import Collections) (contract main (params) (returns u64) (uses) (bounds (stack 256) (heap 0) (steps 64)) (ensures (== result 0))) (fn main () (let (mut words) (type (array u64 1))) (assert (== (bit-count words) 0)) (return 0)))")
-      (build-image session (args "build/blade_rel build" files) "@/control")
+      (build-image session
+        (args "build/blade_rel --internal-release" files) "@/control")
+      (verify-both session "@/control" 0)
       (execute session "@/control" 0)
       (reject session (args compiler files) 53 "steps budget: main")
       (set! plan.controls (+ plan.controls 1)))
@@ -838,6 +862,7 @@
           (join prefix
             (join size "))) (let ring (trace-init data true)) (return 0)))")))
         (build-image session (args compiler files) "@/limit")
+        (verify-both session "@/limit" 0)
         (execute session "@/limit" 255)
         (set! plan.controls (+ plan.controls 1))))
     (when (same plan.name "uri")
@@ -848,7 +873,7 @@
       (let (mut modes) (type Cursor (Cursor plan.modes)))
       (while (> (len modes.data) 0)
         (decreases (len modes.data))
-        (let cmd (args (compile-mode (next-item (mut-ref modes))) "--nonfunc"))
+        (let cmd (args (runtime-mode (next-item (mut-ref modes))) "--nonfunc"))
         (reject session
           (args cmd (args file plan.lib)) 6 "Unproved VC: slice index invalid:")
         (set! plan.controls (+ plan.controls 1))))
@@ -1124,7 +1149,7 @@
     (let (mut edges) (type u64 0))
     (let (mut controls) (type u64 0))
     (for tier 0 BoundaryTiers
-      (let cc (compile-mode (choose-text (== tier 0) "dev" "build")))
+      (let cc (runtime-mode (choose-text (== tier 0) "dev" "build")))
       (let command (args (args cc "--nonfunc") files))
       (for i 0 3
         (save file (choose-text (== i 0) src.data (choose-text (== i 1) a b)))
@@ -3782,7 +3807,7 @@
     (let (mut modes) (type Cursor (Cursor "dev build")))
     (while (> (len modes.data) 0)
       (decreases (len modes.data))
-      (let compiler (args (compile-mode (next-item (mut-ref modes))) "--nonfunc --std"))
+      (let compiler (args (runtime-mode (next-item (mut-ref modes))) "--nonfunc --std"))
       (let (mut variants) (type Cursor (Cursor (args file "@/alt.blade @/bad.blade"))))
       (while (> (len variants.data) 0)
         (decreases (len variants.data))
@@ -3881,7 +3906,7 @@
     (let (mut controls) (type u64 0))
     (let (mut deletions) (type u64 0))
     (for mode 0 2
-      (let tool (compile-mode (choose-text (== mode 0) "dev" "build")))
+      (let tool (runtime-mode (choose-text (== mode 0) "dev" "build")))
       (let compiler (args tool "--nonfunc --std"))
       (when (same plan.name "json")
         (lower s (ref changed) (function-id (ref changed) "emit-text") "steps")
@@ -3996,17 +4021,17 @@
     (let first (replace-bytes files (find files lex) (len lex) "@/scanner.blade"))
     (let both (replace-bytes first (find first parse) (len parse) "@/provider.blade"))
     (for mode 0 2
-      (let compiler (compile-mode (choose-text (== mode 0) "dev" "build")))
+      (let compiler (runtime-mode (choose-text (== mode 0) "dev" "build")))
       (build-image s (args compiler both) "@/swapped")
       (verify-both s "@/swapped" 0)
-      (build-image s (args "@/swapped build" files) "@/rebuilt")
+      (build-image s (args "@/swapped --internal-release" files) "@/rebuilt")
       (verify-both s "@/rebuilt" 0)
       (require s
         (same (load release) (load (path s "@/rebuilt")))
         "alternate frontend must rebuild the checked compiler byte for byte"))
 
     (build-image s
-      "build/blade_rel build @/scanner.blade @/provider.blade compiler/syntax/fmt.blade compiler/analysis/check.blade compiler/diagnostics/diag.blade compiler/driver/manifest.blade compiler/syntax/normalize.blade test/blade/support.blade test/blade/compiler/scalar_contracts.blade test/blade/compiler/frontend_fuzz.blade"
+      "build/blade_rel --internal-release @/scanner.blade @/provider.blade compiler/syntax/fmt.blade compiler/analysis/check.blade compiler/diagnostics/diag.blade compiler/driver/manifest.blade compiler/syntax/normalize.blade test/blade/support.blade test/blade/compiler/scalar_contracts.blade test/blade/compiler/frontend_fuzz.blade"
       "@/fuzz")
     (verify-both s "@/fuzz" 0)
     (execute s "@/fuzz --manifest plan.blade --all-rows" 0)
@@ -4033,7 +4058,7 @@
           (args lexer (args parser model)) 1 8)
         (mut-ref bodies)))
     (for mode 0 2
-      (let compiler (compile-mode (choose-text (== mode 0) "dev" "build")))
+      (let compiler (runtime-mode (choose-text (== mode 0) "dev" "build")))
       (checked-provider s
         (args compiler "--nonfunc --std") "@/provider.blade"
         "test/blade/stdlib/std_io.blade" "@/decimal")
@@ -4098,7 +4123,7 @@
       (let original (audit-pair s (args audit files)))
       (let matches (same original (audit-pair s (args audit changed))))
       (require s matches changed)
-      (let compiler (compile-mode (choose-text (== i 0) "dev" "build")))
+      (let compiler (runtime-mode (choose-text (== i 0) "dev" "build")))
       (for variant 0 2
         (let inputs (choose-text (== variant 0) files changed))
         (checked-provider s compiler inputs "" "@/workload")

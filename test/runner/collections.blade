@@ -17,7 +17,7 @@
       (type Cursor (Cursor (load "test/runner/fixtures/collection.edits"))))
     (let (mut checks) (type u64 0))
     (let input (args "@/mutant.blade" client))
-    (let compile (args "build/blade_rel build --nonfunc" input))
+    (let compile (args "build/blade_rel --internal-release --nonfunc" input))
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
       (let (mut row) (type Cursor (Cursor (split (mut-ref rows) 10))))
@@ -32,7 +32,8 @@
           (on (same action "guard")
             (body
               (let reason (join "Unproved VC: struct invariant " (join target ":")))
-              (reject s (args "build/blade_rel build --invariants" input) 6 reason)
+              (reject s
+                (args "build/blade_rel --internal-release --invariants" input) 6 reason)
               (reject s compile 6 reason)
               (set! checks (+ checks 1))))
           (on (same action "stack-wide")
@@ -46,7 +47,7 @@
           (on (same action "stack")
             (body
               (build-image s
-                (args "build/blade_rel --internal-release --nonfunc" input) "@/tuned")
+                (args "build/blade_rel --internal-release" input) "@/tuned")
               (verify-both s "@/tuned" 8)
               (require s (has s.errors "CFG peak requires 304 bytes") target)
               (reject s compile 8 "CFG peak requires 304 bytes")))
@@ -79,7 +80,7 @@
     (let (mut modes) (type Cursor (Cursor "dev build release")))
     (for i 0 3
       (let cc
-        (args (compile-mode (next-item (mut-ref modes))) "--invariants --nonfunc"))
+        (args (runtime-mode (next-item (mut-ref modes))) "--invariants --nonfunc"))
       (compare-images s cc lib "@/open.blade" client)
       (build-image s
         (args cc (args "@/open.blade" (args internal "@/layout.blade"))) "@/internal")
@@ -100,8 +101,8 @@
       (replacement data "  (export " "  (export allocate insert erase lookup "))
     (let files
       "@/btree_ops.blade test/runner/fixtures/erase.blade bench/blade/lib/random64.blade bench/blade/lib/fold.blade")
-    (let build (args "build/blade_rel build" files))
-    (build-image s (args "build/blade_rel --internal-release" files) "@/probe")
+    (let build (args "build/blade_rel --internal-release" files))
+    (build-image s (args "build/blade_rel --internal-dev" files) "@/probe")
     (execute s "@/probe" 0)
     (build-image s build "@/probe")
     (verify-both s "@/probe" 0)
@@ -111,6 +112,7 @@
       (edit-source
         (ref loaded1) "erase" "(at node.key (- node.key-count 1))" "(at node.key 0)"))
     (build-image s build "@/probe")
+    (verify-both s "@/probe" 0)
     (return (execute s "@/probe" 255)))
 
   (const TreeChanges u64 8064)
@@ -1518,7 +1520,7 @@
     (let src (source lib))
     (let id (function-id (ref src) "sift"))
     (let files (args "@/short.blade" client))
-    (let cmd (args "build/blade_rel build --nonfunc" files))
+    (let cmd (args "build/blade_rel --internal-release --nonfunc" files))
     (lower-steps s (ref src) id files "build")
     (reject s cmd 53 "steps budget: sift")
     (lower s (ref src) id "stack")
@@ -1575,7 +1577,7 @@
     (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615)))
 
   (fn check-ring (s mode alternate)
-    (let cc (args (compile-mode mode) "--invariants --nonfunc"))
+    (let cc (args (runtime-mode mode) "--invariants --nonfunc"))
     (let cursors "test/property/bytering_cursors.blade")
     (if alternate
       (body
@@ -1585,9 +1587,14 @@
       (body
         (compare-images s cc original-ring "@/open.blade" ring-suite)))
     (let tracing (same mode "trace"))
-    (when tracing (trace-io s))
+    (when tracing
+      (trace-io s)
+      (let cli (load "std/testing/property_cli.blade"))
+      (save
+        (path s "@/trace-cli.blade")
+        (replacement cli "(stack 200) (steps 678)" "(stack 208) (steps 678)")))
     (let base (args cc (args "--std" (choose-text alternate cursors ""))))
-    (let cmd (args base (choose-text tracing "@/trace-io.blade" "")))
+    (let cmd (args base (choose-text tracing "@/trace-io.blade @/trace-cli.blade" "")))
     (build-image s (args cmd ring-property) "@/property")
     (build-image s (args cmd "@/double.blade") "@/double")
     (let audit (not (same mode "release")))
@@ -1596,6 +1603,7 @@
       (verify-both s "@/property" 0)
       (verify-both s "@/double" 0))
     (execute s "@/sealed" 0)
+    (verify-both s "@/property" 0)
     (execute s "@/property" 0)
     (require s (== (len s.output) 0) "byte-ring property")
     (execute s "@/double" 1)
@@ -1635,9 +1643,15 @@
     (for i 0 4
       (set! audits (+ audits (check-ring s (next-item (mut-ref modes)) false))))
 
-    (execute s
-      "build/blade_rel check --manifest test/property/bytering_variants.blade --all-rows"
-      0)
+    (for i 0 2
+      (let manifest "--manifest test/property/bytering_variants.blade --row")
+      (let row (choose-text (== i 0) "primary" "cursors"))
+      (build-image s
+        (args "build/blade_rel --internal-release --nonfunc" (args manifest row))
+        "@/variant")
+      (verify-both s "@/variant" 0)
+      (execute s "@/variant" 0))
+
     (set! audits (+ audits (check-ring s "build" true)))
     (let controls (mutants s "bytering" original-ring ring-suite))
     (need (and (== controls 10) (== audits 24)) "bytering coverage")
@@ -1648,8 +1662,9 @@
         (path s "@/invalid.blade")
         (join prefix (join (choose-text (== i 0) "0" "65536") "))) (return 0)))")))
       (build-image s
-        (args "build/blade_rel build --nonfunc" (args original-ring "@/invalid.blade"))
-        "@/trap")
+        (args "build/blade_rel --internal-release --nonfunc"
+          (args original-ring "@/invalid.blade")) "@/trap")
+      (verify-both s "@/trap" 0)
       (execute s "@/trap" 255))
 
     (let vectors (source ring-suite))
@@ -1705,8 +1720,8 @@
     (save (path s "@/bad.blade") (args start (join limits body-text)))
     (return
       (reject s
-        (args "build/blade_rel build --nonfunc" (args sort-lib "@/bad.blade")) code
-        reason)))
+        (args "build/blade_rel --internal-release --nonfunc"
+          (args sort-lib "@/bad.blade")) code reason)))
 
   (contract sort-widths (params (s (mut-ref Launch))) (returns unit)
     (uses (trust Process.scoped-address) linux (write s))
@@ -1714,7 +1729,7 @@
 
   (fn sort-widths (s)
     (let full "test/runner/fixtures/sort_capacity.blade")
-    (let cc (args "build/blade_rel build --nonfunc" sort-lib))
+    (let cc (args "build/blade_rel --internal-release --nonfunc" sort-lib))
     (execute s (args "build/blade_rel audit --status" (args sort-lib full)) 0)
     (let bound "  requires [proved] (<= (len a) 1024)")
     (let exported (window s.output 0 (find s.output "private fn ")))
@@ -1725,6 +1740,7 @@
         (== (exact-count s.output "private fn Sort.nondecreasing") 2))
       "sort caller preconditions")
     (build-image s (args cc full) "@/full")
+    (verify-both s "@/full" 0)
     (execute s "@/full" 0)
     (for i 0 2
       (let head (choose-text (== i 0) "(array u32 " "(array u64 "))
@@ -1756,7 +1772,7 @@
     (let _ (check-sources s files))
     (let (mut modes) (type Cursor (Cursor "dev build release")))
     (for i 0 3
-      (let cc (args (compile-mode (next-item (mut-ref modes))) "--nonfunc"))
+      (let cc (args (runtime-mode (next-item (mut-ref modes))) "--nonfunc"))
       (build-image s (args cc files) "@/sort")
       (when (< i 2) (verify-both s "@/sort" 0))
       (execute s "@/sort" 0)
@@ -1782,14 +1798,18 @@
         (module-files "std/testing") "std/encoding/io.blade test/property/sort.blade"))
     (let _ (check-sources s (args sort-lib helper)))
     (build-image s
-      (args "build/blade_rel build --invariants --nonfunc" (args sort-lib helper))
-      "@/property")
+      (args "build/blade_rel --internal-release --invariants --nonfunc"
+        (args sort-lib helper)) "@/property")
+    (verify-both s "@/property" 0)
     (execute s "@/property" 0)
     (save
       (path s "@/narrow.blade")
       (replacement
         (load sort-lib) "(== (at a lo) key)" "(== (u32 (at a lo)) (u32 key))"))
-    (build-image s (args "build/blade_rel build @/narrow.blade" helper) "@/narrow")
+    (build-image s
+      (args "build/blade_rel --internal-release --nonfunc @/narrow.blade" helper)
+      "@/narrow")
+    (verify-both s "@/narrow" 0)
     (execute s "@/narrow" 1)
     (require s
       (same s.output
