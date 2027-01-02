@@ -98,6 +98,27 @@
     (set! counts.checks (+ counts.checks 1))
     (return unit))
 
+  (contract unproved-sum
+    (params
+      (s (mut-ref Launch))
+      (cc (slice u8))
+      (counts (mut-ref Counts))
+      (file (slice u8))
+      (guarded bool)) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s counts) (read cc file))
+    (bounds (stack 131072) (heap 1048576) (steps 1152921504606846976)))
+
+  (fn unproved-sum (s cc counts file guarded)
+    (let subject
+      (choose-text guarded "error[E006]: unproved obligation in 'total'"
+        "error[E006]: unproved obligation in 'main'"))
+    (let detail
+      (choose-text guarded "check the assertion or the operation's input bounds"
+        "establish this assertion on every path reaching it"))
+    (reject s (args cc (args "build --nonfunc" file)) 6 subject)
+    (require s (and (exact-line s.errors subject) (has s.errors detail)) file)
+    (set! counts.controls (+ counts.controls 1)))
+
   (contract ranks
     (params (s (mut-ref Launch)) (cc (slice u8)) (counts (mut-ref Counts)))
     (returns unit)
@@ -107,8 +128,8 @@
   (fn ranks (s cc counts)
     (let source (fetch s "@/ranks"))
     (let cost (args cc "cost @/rank"))
-    (let mode (compile-mode (choose-text (same cc dev) "dev" "build")))
-    (let build (args mode "--nonfunc @/rank"))
+    (let mode (compile-mode (choose-text (same cc dev) "dev" "release")))
+    (let build (args mode "--invariants --nonfunc @/rank"))
     (for i 0 3
       (let (mut code) (Cursor source))
       (when (== i 1) (set-text (mut-ref code) (changed source "(> p 0)" "(!= p 0)")))
@@ -117,6 +138,7 @@
           (mut-ref code)
           (changed source "(for i 1 n" "(for i 1 n (decreases (- n i))")))
       (store s "@/rank" code.data)
+      (unproved-sum s cc counts "@/rank" false)
       (execute s cost 0)
       (let steps "(charged 372) (inferred 372)")
       (require s
@@ -154,6 +176,7 @@
       (let reason (split (mut-ref row) 124))
       (let old (split (mut-ref row) 124))
       (store s "@/rank" (changed source old row.data))
+      (unproved-sum s cc counts "@/rank" false)
       (execute s cost status)
       (require s (== (len s.output) 0) "partial cost report")
       (let error (snapshot s.errors))
@@ -177,7 +200,7 @@
         "rank diagnostic parity")
       (set! counts.controls (+ counts.controls 2)))
 
-    (need (== (- counts.controls start) 48) "rank edit coverage"))
+    (need (== (- counts.controls start) 72) "rank edit coverage"))
 
   (contract grids
     (params (s (mut-ref Launch)) (cc (slice u8)) (counts (mut-ref Counts)))
@@ -189,8 +212,8 @@
     (let template (fetch s "@/grid.template"))
     (let (mut widths) (Cursor "1 2 3 8 15 16 17 32"))
     (let cost (args cc "cost @/grid"))
-    (let mode (compile-mode (choose-text (same cc dev) "dev" "build")))
-    (let build (args mode "--nonfunc @/grid"))
+    (let mode (compile-mode (choose-text (same cc dev) "dev" "release")))
+    (let build (args mode "--invariants --nonfunc @/grid"))
     (let start counts.controls)
     (while (> (len widths.data) 0)
       (decreases (len widths.data))
@@ -206,6 +229,7 @@
         (let b (digits-of (- total (u64 (== edit 2)))))
         (let prices (join a (join "|" b)))
         (store s "@/grid" (formatted template (join limits (join "|" prices))))
+        (unproved-sum s cc counts "@/grid" false)
         (if (== edit 0)
           (body
             (execute s cost 0)
@@ -241,7 +265,7 @@
             (require s (same error s.errors) "grid diagnostic parity")
             (set! counts.controls (+ counts.controls 2))))))
 
-    (need (== (- counts.controls start) 32) "grid budget controls"))
+    (need (== (- counts.controls start) 56) "grid budget controls"))
 
   (contract endpoints (params (base u64) (width u64)) (returns (slice u8))
     (uses linux)
@@ -269,11 +293,12 @@
       (s (mut-ref Launch))
       (cc (slice u8))
       (counts (mut-ref Counts))
-      (source (slice u8))) (returns unit)
-    (uses (trust Process.scoped-address) linux (write s counts) (read cc source))
+      (source (slice u8))
+      (axes (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s counts) (read cc source axes))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615)))
 
-  (fn volume-guards (s cc counts source)
+  (fn volume-guards (s cc counts source axes)
     (execute s (args cc "audit --strict --nonfunc @/volume") 0)
     (require s
       (== (prefix-lines s.output "  invariant [proved] ") 6) "volume invariants")
@@ -282,6 +307,12 @@
         "proved_clauses=7 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=6 unproved_bounds=0")
       "volume summary")
     (set! counts.checks (+ counts.checks 2))
+    (let build-axes (args cc "build --invariants --nonfunc @/axes"))
+    (store s "@/axes" axes)
+    (assemble s build-axes)
+    (verify-both s "@/app" 0)
+    (execute s "@/app" 0)
+    (set! counts.checks (+ counts.checks 1))
     (let (mut vars) (Cursor "i j k k"))
     (for edit 0 4
       (let var (next-item (mut-ref vars)))
@@ -295,9 +326,22 @@
       (execute s (args cc "audit --strict --nonfunc @/broken") 6)
       (let report (snapshot s.errors))
       (require s (exact-line report reason) var)
-      (reject s (args cc "build --invariants --nonfunc @/broken") 6 reason)
+      (reject s
+        (args cc "build --invariants --nonfunc @/broken") 6
+        "error[E006]: unproved obligation in 'total'")
+      (require s
+        (has s.errors
+          (choose-text entry "establish the invariant on loop entry"
+            "check the assertion or the operation's input bounds")) var)
+      (reject s (args cc "--internal-release --invariants --nonfunc @/broken") 6 reason)
       (require s (same report s.errors) "volume guard diagnostics")
-      (set! counts.controls (+ counts.controls 2)))
+      (store s "@/axes" (changed axes before after))
+      (reject s build-axes 6 "error[E006]: unproved obligation in 'main'")
+      (require s
+        (has s.errors
+          (choose-text entry "establish the invariant on loop entry"
+            "preserve the invariant after each iteration")) var)
+      (set! counts.controls (+ counts.controls 4)))
 
     (return unit))
 
@@ -330,7 +374,8 @@
     (let cost (args cc "cost @/volume"))
     (let build
       (args
-        (compile-mode (choose-text (same cc dev) "dev" "build")) "--nonfunc @/volume"))
+        (compile-mode (choose-text (same cc dev) "dev" "release"))
+        "--invariants --nonfunc @/volume"))
     (let start counts.controls)
     (while (> (len cases.data) 0)
       (decreases (len cases.data))
@@ -356,6 +401,7 @@
         (let params (join ranges (join "|" (join bounds (join "|" (digits-of value))))))
         (let source (formatted template.data params))
         (store s "@/volume" source)
+        (unproved-sum s cc counts "@/volume" guarded)
         (if (== edit 0)
           (body
             (execute s cost 0)
@@ -389,7 +435,12 @@
             (when (> cells 0)
               (require s
                 (has s.output (join via (join (digits-of cells) ")"))) dimensions))
-            (when guarded (volume-guards s cc counts source))
+            (when guarded
+              (let axis-test
+                (formatted
+                  "(module VolumeAxes (export main) (import) (contract main (params) (returns u64) (uses) (bounds (stack 512) (steps 1048576))) (fn main () (for i $1 (for j $2 (for k $3 (assert (< k $4))))) (return 0)))"
+                  (join ranges (join "|" (digits-of (+ c z))))))
+              (volume-guards s cc counts source axis-test))
             (assemble s build)
             (verify-both s "@/app" 0)
             (execute s "@/app" 0)
@@ -414,7 +465,7 @@
             (set! counts.controls (+ counts.controls 2))))))
 
     (need
-      (== (- counts.controls start) (select guarded 168 72)) "volume budget controls"))
+      (== (- counts.controls start) (select guarded 312 120)) "volume budget controls"))
 
   (contract lifts
     (params (s (mut-ref Launch)) (cc (slice u8)) (counts (mut-ref Counts)))
@@ -513,7 +564,11 @@
         (execute s image 0)
         (set! counts.checks (+ counts.checks 1))
         (when (not dev-mode)
-          (assemble s "build/blade_rel build @/source")
+          (reject s "build/blade_rel build @/source" 6
+            "error[E006]: proof lowering failed in 'probe'")
+          (set! counts.controls (+ counts.controls 1))
+          (assemble s
+            "build/blade_rel --internal-release --invariants --nonfunc @/source")
           (same-file s image "@/app")
           (set! counts.checks (+ counts.checks 1)))
         (store s "@/source"
