@@ -866,7 +866,7 @@ ignores proofs and purity. The [fixed-point check](bootstrap/compiler/fixed.lisp
 requires each final compiler, Dev and Release, to reproduce itself byte for
 byte. It doesn't require Dev and Release to be identical.
 
-Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 5,049 bytes.
+Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 5,051 bytes.
 
 These are executable sizes, not the size of everything you must trust.
 Reproducibility can catch a compiler that changes its own output. It can't
