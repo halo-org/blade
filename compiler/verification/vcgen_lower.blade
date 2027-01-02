@@ -2568,6 +2568,64 @@
     (when (or (== k Tok.Gt) (== k Tok.Ge)) (return (Term (binary op y x s) valid)))
     (return (Term (binary op x y s) valid)))
 
+  (const ArgcSymbol u32 0x6100001)
+
+  (const ArgvSymbol u32 0x6100002)
+
+  (contract immutable-bytes (params (op u32)) (returns bool)
+    (bounds (stack 160) (heap 0) (steps 128)))
+
+  (fn immutable-bytes (op)
+    (when (< op SsaSequence) (return (== op SsaLeaf.Bytes)))
+    (let argument (ssa-apply ArgvSymbol 1 (| SsaSequence 2) 0 0 0))
+    (== op argument.op))
+
+  (contract process-argument
+    (params (i u32) (n u32) (a u32) (valid u32) (s (mut-ref State))) (returns Term)
+    (uses (write s))
+    (bounds (stack 816) (heap 0) (steps 53000)))
+
+  (fn process-argument (i n a valid s)
+    (let t (sort-of s i))
+    (let word-count (ssa-apply ArgcSymbol 0 2 0 0 0))
+    (let word-value (intern word-count s))
+    (let mask (number 0xffffffff s))
+    (let count (binary ProofOp.And64 word-value mask s))
+    (when (word s i "argc")
+      (when (or (!= n 0) (and (!= t 0) (!= t GhostSort.U64)))
+        (return (Term (reject LowerError.Value i s) valid)))
+      (remember i GhostSort.U64 s)
+      (return (Term count valid)))
+    (when (or (!= n 1) (and (!= t 0) (!= t GhostSort.Bytes)))
+      (return (Term (reject LowerError.Value i s) valid)))
+    (let cast (conversion-guard GhostSort.U64 (+ i 1) a s))
+    (let low (binary ProofOp.Le Zero a s))
+    (let high (binary ProofOp.Lt a count s))
+    (let bound (conjunction low high s))
+    (let ok (conjunction valid cast s))
+    (let app (ssa-apply ArgvSymbol 1 (| SsaSequence 2) a 0 0))
+    (let bytes (intern app s))
+    (remember i GhostSort.Bytes s)
+    (return (Term bytes (conjunction ok bound s))))
+
+  (contract signed-word (params (a u32) (s (mut-ref State))) (returns u32)
+    (uses (write s))
+    (bounds (stack 384) (heap 0) (steps 14500)))
+
+  (fn signed-word (a s)
+    (let raw (at s.exprs a))
+    (when (== raw.op SsaLeaf.Number)
+      (when (!= raw.c 1) (return a))
+      (let bits (| (u64 raw.a) (<< (u64 raw.b) 32)))
+      (let magnitude (number (u64 (- (u64 0) bits)) s))
+      (return (binary ProofOp.Sub Zero magnitude s)))
+    (let threshold (number 0x7fffffffffffffff s))
+    (let positive (binary ProofOp.Le a threshold s))
+    (let max (number 0xffffffffffffffff s))
+    (let offset (binary ProofOp.Sub a max s))
+    (let low (binary ProofOp.Sub offset One s))
+    (return (intern (SsaExpr SsaMath.Choose positive a low) s)))
+
   (contract combine
     (params
       (i u32)
@@ -2685,6 +2743,13 @@
       (when (or (== sort 0) (!= n (+ 2 (u32 (== op SsaData.MapPut)))))
         (return (Term (reject LowerError.Value i s) valid)))
       (return (Term (intern (SsaExpr op a b c) s) valid)))
+    (when
+      (and
+        (== k Tok.Head)
+        (== (global s i) 0)
+        (== (resolved s i) 0)
+        (or (word s i "argc") (word s i "argv")))
+      (return (process-argument i n a valid s)))
     (when (selector s i) (return (selected i a n c valid s)))
     (when
       (and (== k Tok.Head) (== (global s i) 0) (== (resolved s i) 0) (word s i "sub64"))
@@ -2797,13 +2862,7 @@
             (when (== (node-kind s (+ i 1)) Tok.Integer)
               (let signed (transfer sort (+ i 1) a s))
               (return (Term signed valid)))
-            (when (== source GhostSort.U64)
-              (let threshold (number 0x7fffffffffffffff s))
-              (let positive (binary ProofOp.Le a threshold s))
-              (let max (number 0xffffffffffffffff s))
-              (let offset (binary ProofOp.Sub a max s))
-              (let low (binary ProofOp.Sub offset One s))
-              (return (Term (intern (SsaExpr SsaMath.Choose positive a low) s) valid))))
+            (when (== source GhostSort.U64) (return (Term (signed-word a s) valid))))
           (when (== source GhostSort.Bool)
             (return (Term (unary SsaMath.FromBool a s) valid)))
           (let ok (conversion-guard sort (+ i 1) a s))
@@ -3322,10 +3381,12 @@
       (let (mut decl) (type u32 (resolved s actual)))
       (let literal
         (and
-          (== (at s.exprs expr op) SsaLeaf.Bytes)
+          (immutable-bytes (at s.exprs expr op))
           (not write)
           (>= t GhostSort.NodeBase)
           (== (node-kind s (- t GhostSort.NodeBase)) Tok.Slice)))
+      (when (and literal (!= (at s.exprs expr op) SsaLeaf.Bytes))
+        (set! expr (snapshot expr sort s)))
       (when (and (not literal) (or (reference s t) (>= sort SsaSequence)))
         (let split (dot s actual))
         (let projected (!= split 0))
@@ -3779,6 +3840,35 @@
       (emit SsaOp.Merge 0 0 0 0 s))
     (return expr))
 
+  (contract path-guard (params (id u32) (flags u32) (view u32) (s (mut-ref State)))
+    (returns u32)
+    (uses (write s))
+    (bounds (stack 608) (heap 0) (steps 51000)))
+
+  (fn path-guard (id flags view s)
+    (let mode (after s flags))
+    (let end (after s id))
+    (when
+      (or
+        (>= flags end)
+        (>= mode end)
+        (!= (after s mode) end)
+        (!= (node-kind s flags) Tok.Integer)
+        (!= (node-kind s mode) Tok.Integer))
+      (return (reject LowerError.Value id s)))
+    (let f (literal flags s))
+    (let m (literal mode s))
+    (let left (fits GhostSort.U32 f false s))
+    (let right (fits GhostSort.U32 m false s))
+    (let args (conjunction left right s))
+    (let size (unary ProofOp.Len view s))
+    (let present (binary ProofOp.Lt Zero size s))
+    (let last (binary ProofOp.Sub size One s))
+    (let tail (binary ProofOp.At view last s))
+    (let terminated (binary ProofOp.Eq tail Zero s))
+    (let valid (conjunction present terminated s))
+    (return (conjunction args valid s)))
+
   (contract host-io (params (fuel (mut-ref LowerFuel)) (id u32) (s (mut-ref State)))
     (returns u32)
     (uses (write fuel s))
@@ -3792,14 +3882,27 @@
     (let fd (+ id 1))
     (let buf (after s fd))
     (let end (after s id))
-    (when (or (>= fd end) (>= buf end) (!= (after s buf) end))
+    (let opening (word s id "openat"))
+    (let closing (word s id "close"))
+    (when
+      (or
+        (>= fd end)
+        (and closing (!= buf end))
+        (and
+          (not closing)
+          (or (>= buf end) (and (not opening) (!= (after s buf) end)))))
       (return (reject LowerError.Malformed id s)))
-    (let (mut ctx) (type Context))
-    (let descriptor (checked fd (ref ctx) s))
-    (let _ (transfer GhostSort.U64 fd descriptor s))
-    (let view (checked buf (ref ctx) s))
+    (let descriptor (checked-value fd s))
+    (if (== (sort-of s fd) GhostSort.I64)
+      (body
+        (let positive (binary ProofOp.Le Zero descriptor s))
+        (demand positive s))
+      (body
+        (let _ (transfer GhostSort.U64 fd descriptor s))))
+    (let (mut view) (type u32 TrueId))
+    (when (not closing) (set! view (checked-value buf s)))
     (let clock (word s id "clock_gettime"))
-    (let write (word s id "write"))
+    (let readonly (or opening closing (word s id "write")))
     (let window
       (and
         (== (node-kind s buf) Tok.Head)
@@ -3810,9 +3913,12 @@
     (let native (sort-of s target))
     (let kind (node-kind s (declaration s native)))
     (let item (element-type s native))
-    (let literal (and write (== (at s.exprs view op) SsaLeaf.Bytes)))
+    (let literal
+      (and readonly
+        (or (== native GhostSort.Bytes) (immutable-bytes (at s.exprs view op)))))
     (when
       (and
+        (not closing)
         (not literal)
         (or
           (!= (node-kind s target) Tok.Name)
@@ -3821,11 +3927,14 @@
             (or
               (== kind Tok.Array)
               (== kind Tok.MutSlice)
-              (and write (== kind Tok.Slice))))
+              (and readonly (== kind Tok.Slice))))
           (and clock (!= item GhostSort.U64))
           (and (not clock) (!= item GhostSort.U8))))
       (return (reject LowerError.Value buf s)))
     (let (mut pre) (type u32 TrueId))
+    (when opening
+      (let flags (after s buf))
+      (set! pre (path-guard id flags view s)))
     (when clock
       (let need (number 2 s))
       (let size (unary ProofOp.Len view s))
@@ -3835,7 +3944,7 @@
     (let x (root slot s))
     (let (mut post) (type u32 (fits GhostSort.I64 x false s)))
     (let (mut mask) (type u64 (bit slot)))
-    (when (not write)
+    (when (not readonly)
       (when s.overlap (return (reject LowerError.Binding buf s)))
       (let decl (resolved s target))
       (let dst (mutable-slot decl target s))
@@ -3910,7 +4019,12 @@
         (== (node-kind s host) Tok.Head)
         (== callee 0)
         (== (global s host) 0)
-        (or (word s host "read") (word s host "write") (word s host "clock_gettime")))
+        (or
+          (word s host "read")
+          (word s host "write")
+          (word s host "clock_gettime")
+          (word s host "openat")
+          (word s host "close")))
       (let result (host-io fuel host s))
       (when (== host id) (return result)))
     (return (checked-value id s)))
@@ -4239,7 +4353,7 @@
     (when (and fresh (!= views 0)) (set! s.overlap true))
     (when
       (or
-        (and (>= sort SsaSequence) (!= (at s.exprs expr op) SsaLeaf.Bytes))
+        (and (>= sort SsaSequence) (not (immutable-bytes (at s.exprs expr op))))
         (reference s t)
         (and (not fresh) (!= views 0))
         (!= (node-kind s binder) Tok.Name))
