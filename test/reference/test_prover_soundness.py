@@ -72,7 +72,7 @@ def reject(blade, action, *args):
 
 def native(blade, source, output, *dependencies):
     output.unlink(missing_ok=True)
-    checked(blade, 'build', '--nonfunc', source, *dependencies, '-o', output)
+    checked(blade, '--internal-dev', '--nonfunc', source, *dependencies, '-o', output)
     checked(blade, 'verify', output)
 
 
