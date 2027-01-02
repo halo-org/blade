@@ -3129,17 +3129,24 @@
     (emit SsaOp.Assign slot expr 0 0 s)
     (return (root slot s)))
 
+  (struct WriteLoan
+    (active bool)
+    (root u32)
+    (temp u32)
+    (member Member))
+
   (contract arguments
     (params
       (fuel (mut-ref LowerFuel))
       (id u32)
       (d u32)
       (ctx (mut-ref Context))
+      (loan (mut-ref WriteLoan))
       (s (mut-ref State))) (returns u64)
-    (uses (write fuel ctx s))
+    (uses (write fuel ctx loan s))
     (bounds (stack 8768) (heap 0) (steps 4989)))
 
-  (fn arguments (fuel id d ctx s)
+  (fn arguments (fuel id d ctx loan s)
     (assert (>= fuel.left 4989))
     (set! fuel.left (- fuel.left 4989))
     (let inputs (+ d 2))
@@ -3203,7 +3210,8 @@
       (when
         (or
           (and (!= embedded 0) (not (reference s t)))
-          (and write s.overlap (or (>= sort SsaSequence) (!= embedded 0))))
+          (and write loan.active)
+          (and write s.overlap (>= sort SsaSequence)))
         (return (u64 (reject LowerError.Binding actual s))))
       (let (mut decl) (type u32 (resolved s actual)))
       (let literal
@@ -3214,7 +3222,9 @@
           (== (node-kind s (- t GhostSort.NodeBase)) Tok.Slice)))
       (when (and (not literal) (or (reference s t) (>= sort SsaSequence)))
         (let split (dot s actual))
-        (when (and read-ref (!= split 0) (== decl 0))
+        (let projected (!= split 0))
+        (let isolated (and write (or projected (and s.overlap (!= embedded 0)))))
+        (when (and projected (== decl 0))
           (assert (>= fuel.left 145600))
           (set! fuel.left (- fuel.left 145600))
           (set! decl (prefix s (ref empty) actual split)))
@@ -3222,17 +3232,40 @@
         (let overlap (bit root-id))
         (when
           (or
-            (== overlap 0)
-            (and (!= split 0) (not read-ref))
+            (== overlap 0) loan.active
+            (and isolated (or (!= mask 0) (!= borrowed 0)))
+            (and projected
+              (not read-ref)
+              (or (not write) effect (not (reference s t)) (!= embedded 0)))
             (!= (node-kind s actual) Tok.Name)
             (!= (& mask overlap) 0)
             (and write (!= (& borrowed overlap) 0)))
           (return (u64 (reject LowerError.Binding arg s))))
+        (when isolated
+          (set! loan.active true)
+          (set! loan.root root-id)
+          (when projected
+            (assert (>= fuel.left 236000))
+            (set! fuel.left (- fuel.left 236000))
+            (let m (member s (sort-of s decl) actual (+ split 1)))
+            (when
+              (or
+                (== m.owner 0)
+                (reference s m.sort)
+                (!= (node-kind s (declaration s m.sort)) Tok.Struct)
+                (!= (declaration s m.sort) (declaration s t)))
+              (return (u64 (reject LowerError.Binding arg s))))
+            (set! loan.member m)))
         (set! borrowed (| borrowed overlap)))
       (let (mut prior) (type u32 expr))
       (if write
         (body
-          (let slot (mutable-slot decl actual s))
+          (let (mut slot) (type u32 (mutable-slot decl actual s)))
+          (when (!= loan.member.owner 0)
+            (set! slot (reserve SsaAbsent sort s))
+            (set! loan.temp slot)
+            (emit SsaOp.Assign slot expr 0 0 s)
+            (set! expr (root slot s)))
           (set! mask (| mask (bit slot)))
           (set! prior (unary SsaLeaf.Before slot s)))
         (body
@@ -3422,7 +3455,9 @@
         (!= (child s d Tok.Ensures) 0))
       (return (reject LowerError.Unsupported id s)))
     (let (mut ctx) (type Context))
-    (let mask (arguments fuel id d (mut-ref ctx) s))
+    (let (mut loan) (type WriteLoan))
+    (let mask (arguments fuel id d (mut-ref ctx) (mut-ref loan) s))
+    (when loan.active (return (reject LowerError.Binding id s)))
     (let (mut frame) (type u32 TrueId))
     (for j 0 64
       (invariant (<= j 64))
@@ -3563,7 +3598,8 @@
     (let (mut ctx) (type Context))
     (let guard (call-guard fuel id (ref ctx) s))
     (when (!= guard TrueId) (emit SsaOp.Branch guard 0 0 0 s))
-    (let (mut mask) (type u64 (arguments fuel id sig (mut-ref ctx) s)))
+    (let (mut loan) (type WriteLoan))
+    (let (mut mask) (type u64 (arguments fuel id sig (mut-ref ctx) (mut-ref loan) s)))
     (let requires-id (child s sig Tok.Requires))
     (let pre (guard-of requires-id (ref ctx) s))
     (let ensures-id (child s sig Tok.Ensures))
@@ -3619,6 +3655,19 @@
     (let predicate (type-predicate s (+ result 1) expr))
     (let guarantee (conjunction assumption predicate s))
     (emit SsaOp.Call pre guarantee length-frame mask s)
+    (when loan.active
+      (if (== loan.member.owner 0)
+        (body
+          (assert (>= fuel.left 144890000))
+          (set! fuel.left (- fuel.left 144890000))
+          (invalidate-readers loan.root SsaAbsent id s))
+        (body
+          (assert (>= fuel.left 143589000))
+          (set! fuel.left (- fuel.left 143589000))
+          (let obj (root loan.root s))
+          (let next (root loan.temp s))
+          (let updated (record-value loan.member obj next id s))
+          (emit SsaOp.Assign loan.root updated 0 0 s))))
     (when (!= guard TrueId)
       (emit SsaOp.Else 0 0 0 0 s)
       (emit SsaOp.Merge 0 0 0 0 s))
@@ -3692,10 +3741,18 @@
     (emit SsaOp.Call pre post LengthFrame mask s)
     (return x))
 
+  (contract checked-value (params (id u32) (s (mut-ref State))) (returns u32)
+    (uses (write s))
+    (bounds (stack 8496) (heap 0) (steps 32642321610)))
+
+  (fn checked-value (id s)
+    (let (mut ctx) (type Context))
+    (return (checked id (ref ctx) s)))
+
   (contract value (params (fuel (mut-ref LowerFuel)) (id u32) (s (mut-ref State)))
     (returns u32)
     (uses (write fuel s))
-    (bounds (stack 10632) (heap 0) (steps 32658321741)))
+    (bounds (stack 10016) (heap 0) (steps 32658321741)))
 
   (fn value (fuel id s)
     (assert (>= fuel.left 32658321741))
@@ -3750,8 +3807,7 @@
         (or (word s host "read") (word s host "write") (word s host "clock_gettime")))
       (let result (host-io fuel host s))
       (when (== host id) (return result)))
-    (let (mut ctx) (type Context))
-    (return (checked id (ref ctx) s)))
+    (return (checked-value id s)))
 
   (contract array-extent (params (t u32) (s (mut-ref State))) (returns u32)
     (uses (write s))
@@ -4121,11 +4177,12 @@
     (when (== record SsaAbsent)
       (let _ (reject LowerError.Binding site s))
       (return unit))
-    (let m (buffer-member s record))
-    (when (or (== m.owner 0) (and (not direct) (!= m.site member-site)))
-      (let _ (reject LowerError.Binding site s))
-      (return unit))
-    (when direct (invalidate-buffer record m site s))
+    (when (!= member-site SsaAbsent)
+      (let m (buffer-member s record))
+      (when (or (== m.owner 0) (and (not direct) (!= m.site member-site)))
+        (let _ (reject LowerError.Binding site s))
+        (return unit))
+      (when direct (invalidate-buffer record m site s)))
     (when (!= mask 0) (emit SsaOp.Call TrueId frame LengthFrame mask s)))
 
   (contract assign (params (fuel (mut-ref LowerFuel)) (id u32) (s (mut-ref State)))
