@@ -57,7 +57,7 @@ Save this as `lines.blade`. The scanner counts at most eight leading tabs.
 ```
 
 ```sh
-blade test --nonfunc lines.blade
+blade test lines.blade
 blade check --tests lines.blade
 blade build lines.blade -o lines
 ```
@@ -75,9 +75,9 @@ status 255. Change the expected count above to 3 to try it. An assertion
 inside a helper does not get this test label.
 
 Tests are private to the declaring module. They obey the same type, loan,
-effect and purity checks as its functions. Use `--tests` with `check`,
-`audit` or `build` to include them explicitly. Ordinary builds strip the
-test declarations before checking their bodies. Adding or removing these
+effect and purity checks as its functions. Use `--tests` with `check` or
+`build` to include them explicitly. Ordinary builds strip the test
+declarations before checking their bodies. Adding or removing these
 tests leaves the production ELF byte-for-byte identical. A production
 build alone does not establish that the tests type-check.
 
@@ -120,10 +120,12 @@ exit. A cleanup must be nonempty. It cannot contain another `defer`,
 `return`, `escape` or `try`.
 
 In this example the first call records `21`. On the second call `try`
-returns before the second `defer`, so the trace contains only `1`. Run
-`blade test --nonfunc cleanup.blade` to check both paths. The functional
-prover cannot translate the call to `increment` inside `or-else`. The
-result here comes from executing the assertions.
+returns before the second `defer`, so the trace contains only `1`. Save it
+as `cleanup.blade` and inspect the two helpers with
+`blade inspect --contracts cleanup.blade`. Neither promises what it writes.
+The caller cannot use the implementation of an opaque helper as evidence
+for its assertions. Expect `blade test cleanup.blade` to report `E006` at
+`increment` before running the program.
 
 ```blade
 (module Cleanup
@@ -166,22 +168,22 @@ result here comes from executing the assertions.
 
 ## Check inferred limits
 
-Omitting the whole `bounds` clause enables native resource checks even
-without `--nonfunc`. Blade derives peak stack bytes and steps. It also
-infers heap use for a private body, but an export promises zero heap bytes.
-A written budget without `heap` also permits zero heap bytes. See
-[types and resource bounds](types-and-resources.md) for symbolic limits.
-Keep explicit limits when a change in cost must break the build.
-Certificates and the ARM64 and Wasm32 targets require explicit bounds.
+Blade checks resource limits even when you omit `bounds`. It derives peak
+stack bytes and steps. It also infers heap use for a private body, but an
+export promises zero heap bytes. A written budget without `heap` also
+permits zero heap bytes. See [types and resource bounds](types-and-resources.md)
+for symbolic limits. Keep explicit limits when a change in cost must break
+the build. Certificates and the ARM64 and Wasm32 targets require explicit
+bounds.
 
-Use `blade cost` to inspect stack peaks and compare charged and inferred
-costs. Calls charge declared heap and step limits when available. The
+Use `blade inspect --cost` to inspect stack peaks and compare charged and
+inferred costs. Look for `(bound inferred)` where the compiler derived the
+limit. Calls charge declared heap and step limits when available. The
 inferred cost uses the body. Steps measure bounded work, not elapsed time.
-`blade build --nonfunc` and `blade test --nonfunc` reject excessive or
-unbounded costs. A decreasing loop still needs a provable trip bound.
-Unbounded call cycles fail the native stack check. On a complete native
-program, `blade audit --status --nonfunc` marks omitted budgets as
-`bounds [inferred] (stack heap steps)`.
+
+`check`, `build` and `test` reject excessive or unbounded costs. A decreasing
+loop still needs a provable trip bound. Unbounded call cycles fail the
+native stack check.
 
 ## Reuse module checks
 
@@ -199,7 +201,7 @@ blade bench --cache=build/cache --trials 3 examples/meter/meter.blade examples/m
 Blade writes a `.biface` and `.bproof` pair per module. A missing half or
 invalid pair is an error, not a miss. Retry with a fresh directory.
 
-Cache hits and misses go to standard error. A hit does not skip running
+Module cache hits and misses go to standard error. A hit does not skip running
 the tests or benchmark. An inline test build is distinct from the
 application build. For `test` and `bench`, put the cache option before
 `--`. Arguments after `--` go to the program.

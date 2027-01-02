@@ -1,8 +1,8 @@
-# First project and verification channels
+# First project: save one line
 
 Save the first line of a message to an in-memory file. Use a pure scanner
 so you can prove the length bound without reasoning about file handles.
-Then run the same handler with stack storage and with a mapped workspace.
+Then compare two ways to supply storage to the same handler.
 
 Follow the [quick start](../README.md#quick-start) first. Save each module
 in a separate file at the repository root. Blade has no source comments.
@@ -34,28 +34,38 @@ result fits the input.
 ```
 
 ```sh
-blade check prefix.blade
-blade prove prefix.blade
-blade audit --status prefix.blade
-blade audit --strict prefix.blade
+blade check --format=sexp prefix.blade
+blade inspect --status prefix.blade
+blade inspect --why-unproved Lines.width prefix.blade
 ```
 
-Expect six checked obligations from `prove` but only one proved clause
-from `audit --status`. These commands answer different questions.
+`check` reports six checked obligations, including the index checks in
+the loop. `inspect --status` reports just one proved clause, the written
+postcondition. `--why-unproved` lists no gaps for `Lines.width`. The two
+inspections report local evidence. Neither reads a previous proof result
+or runs the full verification. See [checking proofs](proofs.md) for how
+to investigate a failed goal.
 
-| Command | What does success mean? |
-| --- | --- |
-| `check` | The source passed checks including purity, loans and applicable contract conditions. This can reject a condition with `E006` even without a full proof search. |
-| `prove` | Blade discharged the generated proof obligations, including safety checks such as indexing. It checks dependencies too. It does not run the program. |
-| `audit --status` | The public interface passed the audit rules. The report distinguishes established clauses from open ones. Open clauses do not make the report fail. |
-| `audit --strict` | All imports are present and the audit has evidence for exported contracts and struct invariants. Open private clauses can remain. |
-| `inspect --why-unproved Module.name` | The query ran. It explains missing audit evidence for one declaration without trying to prove it. |
+A scanner that always returned zero would meet this contract. Check
+actual widths in a separate file named `prefix-tests.blade`:
 
-Give every exported function explicit `uses` and a meaningful `ensures`.
-Even `--status` can stop with `E004` for a missing postcondition. Neither
-status nor strict audit reads a previous `prove` result or proof cache.
-A successful proof does not guarantee a successful `check` or strict audit,
-or vice versa. Use [the proof guide](proofs.md) to investigate a failed goal.
+```blade
+(module LineTests
+  (export)
+  (import Lines)
+
+  (test "line endings"
+    (assert (== (width "a\nb") 1))
+    (assert (== (width "abc") 3))
+    (assert (== (width "") 0))))
+```
+
+```sh
+blade test prefix.blade prefix-tests.blade
+```
+
+The test is silent on success. Keep the tests separate so you can run
+`main` in the following examples without also selecting a test entry point.
 
 ## Save the line in memory
 
@@ -124,18 +134,23 @@ empty slice. `session` checks that length before borrowing the first slot.
 ```
 
 ```sh
-blade test --nonfunc --std=LinuxHost prefix.blade notes.blade app.blade
-blade build --nonfunc --std=LinuxHost prefix.blade notes.blade app.blade -o build/notes
+blade inspect --cost --std=LinuxHost prefix.blade notes.blade app.blade
+blade test --std=LinuxHost prefix.blade notes.blade app.blade
+blade build --std=LinuxHost prefix.blade notes.blade app.blade -o build/notes
 blade verify build/notes
 build/notes
 ```
 
-Both runs print `saved` after the file size check. No file named `note`
-appears on disk. [LinuxHost](../std/entry/host_linux.blade) supplies `main`
-and handles `Console`, not file operations. See [host I/O](host-and-storage.md)
-for file adapters. Put `--nonfunc` before `--std` or `--std=LinuxHost`,
-the sources next and `-o OUTPUT` last for `build`. See the
-[command reference](../README.md#command-line-reference).
+[LinuxHost](../std/entry/host_linux.blade) supplies `main` and handles
+`Console`, not file operations. See [host I/O](host-and-storage.md) for
+file adapters. Put `--std` or `--std=LinuxHost` before the sources and
+`-o OUTPUT` last for `build`.
+
+The cost report shows the stack needed by the in-memory file system.
+`test` and `build` also require proofs in the imported modules. An `E006`
+in `Fs` stops verification before the program runs. Only run `build/notes`
+after a successful build. On success the program prints `saved` after
+checking the file size. No file named `note` appears on disk.
 
 ## Move the file system off the stack
 
@@ -169,13 +184,13 @@ multiple regions.
 ```
 
 ```sh
-blade test --nonfunc --std prefix.blade notes.blade mapped.blade
-blade audit --status --nonfunc --std prefix.blade notes.blade mapped.blade
+blade inspect --status --std prefix.blade notes.blade mapped.blade
 blade inspect --why-unproved Workspaces.workspace-map --std prefix.blade notes.blade mapped.blade
+blade test --std prefix.blade notes.blade mapped.blade
 ```
 
-The test is silent on success. `--nonfunc` checks resource bounds on the
-complete native program. The audit still reports open clauses in
-`Workspaces`. The query explains, for example, where the audit lacks
-return evidence. Neither the successful run nor the scanner proof covers
-those clauses.
+Look for `resource-check-required` on the mapping budget. It means the
+local report does not establish the bound. `test` checks the budget and
+requires all proof obligations before it runs the program. A successful
+run is silent. The proof of `Lines.width` alone establishes nothing about
+allocation or file storage.
