@@ -3886,6 +3886,46 @@
     (parts u64)
     (controls u64))
 
+  (contract legacy-status (params (original (slice u8)) (shift-add bool))
+    (returns (slice u8))
+    (uses linux (read original))
+    (bounds (stack 65536) (heap 8388608) (steps 1152921504606846976)))
+
+  (fn legacy-status (original shift-add)
+    (when (not shift-add) (return original))
+    (let clause "(== result (u64 (* (^ checksum word) FnvPrime)))")
+    (let proved (args "  ensures [proved]" clause))
+    (let unproved (args "  ensures [unproved]" clause))
+    (need (has-post original "fold" proved) "fold was not proved")
+    (let (mut totals) (type AuditTotals))
+    (add-summary (mut-ref totals) original)
+    (need (> (at totals.counts 0) 0) "missing proved fold clause")
+    (set! (at totals.counts 0) (- (at totals.counts 0) 1))
+    (set! (at totals.counts 1) (+ (at totals.counts 1) 1))
+    (set! (at totals.counts UnprovedExports) (+ (at totals.counts UnprovedExports) 1))
+    (let (mut keys) (Cursor AuditKeys))
+    (let (mut summary) (Cursor ""))
+    (for i 0 (len totals.counts)
+      (let key (next-item (mut-ref keys)))
+      (let field (join key (join "=" (number (at totals.counts i)))))
+      (let updated (args summary.data field))
+      (set-text (mut-ref summary) updated))
+
+    (let head (window original 0 (find original "proved_clauses=")))
+    (join (replacement head proved unproved) (join summary.data "\n")))
+
+  (contract same-status
+    (params (s (mut-ref Launch)) (files (slice u8)) (changed (slice u8)))
+    (returns (slice u8))
+    (uses (trust Process.scoped-address) linux (write s) (read files changed))
+    (bounds (stack 131072) (heap 8388608) (steps 144115188075855872)))
+
+  (fn same-status (s files changed)
+    (let report (audit-pair s (args "inspect --status" files)))
+    (let other (audit-pair s (args "inspect --status" changed)))
+    (require s (same report other) changed)
+    report)
+
   (contract exercise-swap
     (params (s (mut-ref Launch)) (plan SwapPlan) (bodies (mut-ref Cursor)))
     (returns u64)
@@ -3906,7 +3946,10 @@
           (ref loaded1) name
           (window replacement 0 (- (len replacement) 1)))))
 
-    (let surface (audit-pair s (args plan.audit file)))
+    (let benchmark (same plan.suite "benchmark"))
+    (when benchmark
+      (let _ (same-status s file "@/provider.blade")))
+    (let surface (legacy-status (audit-pair s (args plan.audit file)) benchmark))
     (let matches (same surface (audit-pair s (args plan.audit "@/provider.blade"))))
     (require s matches file)
     (let changed (source provider))
@@ -4124,15 +4167,18 @@
       (s (mut-ref Launch))
       (files (slice u8))
       (changed (slice u8))
-      (checksum (slice u8))) (returns unit)
+      (checksum (slice u8))
+      (shift-add bool)) (returns unit)
     (uses (trust Process.scoped-address) linux (write s) (read files changed checksum))
     (bounds (stack 196608) (heap 33554432) (steps 18446744073709551615)))
 
-  (fn benchmark-check (s files changed checksum)
+  (fn benchmark-check (s files changed checksum shift-add)
+    (let _ (same-status s files changed))
     (for i 0 2
       (let audit (choose-text (== i 0) "audit" "audit --status"))
       (let original (audit-pair s (args audit files)))
-      (let matches (same original (audit-pair s (args audit changed))))
+      (let expected (legacy-status original (and shift-add (== i 1))))
+      (let matches (same expected (audit-pair s (args audit changed))))
       (require s matches changed)
       (let compiler (runtime-mode (choose-text (== i 0) "dev" "build")))
       (for variant 0 2
@@ -4175,7 +4221,23 @@
       (let offset (find files original))
       (need (< offset (len files)) original)
       (let changed (replace-bytes files offset (len original) "@/alternate.blade"))
-      (benchmark-check s files changed row.data)
+      (let fold (same bench "quicksort"))
+      (benchmark-check s files changed row.data fold)
+      (let (mut failed) (Cursor ""))
+      (when fold
+        (need (same name "fold") bench)
+        (for tier 0 2
+          (let cmd (args (choose-text (== tier 0) dev release) "check"))
+          (quiet s (args cmd original) 0)
+          (quiet s (args cmd "@/alternate.blade") 0))
+
+        (let report (same-status s original "@/alternate.blade"))
+        (let no-post (replacement report "ensures [proved]" "ensures [unproved]"))
+        (let changed-counts
+          (replacement no-post
+            "proved_clauses=1 unproved_clauses=1 unproved_export_clauses=1"
+            "proved_clauses=0 unproved_clauses=2 unproved_export_clauses=2"))
+        (set-text (mut-ref failed) changed-counts))
       (while (> (len plan.data) 0)
         (decreases (len plan.data))
         (let next-leaves
@@ -4196,6 +4258,18 @@
             (same name (split (mut-ref edit) 124))) bench)
         (let old (split (mut-ref edit) 124))
         (need (and (has body-text old) (not (same prior.data old))) name)
+        (when fold
+          (let edit-text (split (mut-ref edit) 124))
+          (let wrong (replacement (load (path s "@/alternate.blade")) old edit-text))
+          (save (path s "@/wrong-fold.blade") wrong)
+          (for tier 0 2
+            (let cc (choose-text (== tier 0) dev release))
+            (reject-source s
+              (args cc "check @/wrong-fold.blade") 6
+              "error[E006]: unproved obligation in 'fold'"))
+
+          (let status (audit-pair s "inspect --status @/wrong-fold.blade"))
+          (require s (same status failed.data) "mutant fold status"))
         (set-text (mut-ref prior) old)))
 
     (need
