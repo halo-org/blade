@@ -89,6 +89,11 @@ For a map, every global access must use the linear global ID. Requiring
 scalar or vector element.
 Uniform reads have a constant in-range index. Global outputs are write-only.
 This proof needs no scratch and does not enumerate a potentially large grid.
+To count transactions, start with the 128-byte segments touched by a whole
+group. Add one for each boundary between warps that falls inside a segment,
+since each warp issues its own access. With two-byte elements, warp offsets
+alternate by 64 bytes. With wider elements every warp has the same offset.
+The starting offset repeats after at most 64 groups.
 
 For workgroups, a forward pass propagates the strongest uniformity class
 and its origin along each SSA edge. The only loop-defined value is the

@@ -78,20 +78,6 @@
       (return "floating-point data cannot control a branch, loop or address"))
     "invalid kernel declaration or annotation")
 
-  (contract valid-path (params (s (ref GpuStats)) (n u32)) (returns bool)
-    (uses (read s))
-    (bounds (stack 24) (steps 128))
-    (ensures (implies result (and (<= s.cause 256) (<= s.guard 256) (<= s.pc 256)))))
-
-  (fn valid-path (s n)
-    (and
-      (== s.error GpuFault.Divergent)
-      (!= s.cause 0)
-      (< s.cause s.guard)
-      (< s.guard s.pc)
-      (<= s.pc n)
-      (<= n 256)))
-
   (contract source-link (params (i KInst) (id u64) (parent (slice u16))) (returns u32)
     (uses (read i parent))
     (bounds (stack 40) (steps 256))
@@ -99,8 +85,12 @@
     (ensures (< result id)))
 
   (fn source-link (i id parent)
-    (let mem (and (>= i.op KOp.Load) (<= i.op KOp.Store4)))
-    (when (and (not mem) (!= i.op KOp.Merge) (< i.a id) (!= (at parent i.a) 0))
+    (when
+      (and
+        (not (kir-memory i.op))
+        (!= i.op KOp.Merge)
+        (< i.a id)
+        (!= (at parent i.a) 0))
       (return i.a))
     (when (and (< i.b id) (!= (at parent i.b) 0)) (return i.b))
     (when (and (< i.c id) (!= (at parent i.c) 0)) (return i.c))
@@ -125,18 +115,11 @@
 
     unit)
 
-  (contract next-link (params (parent (slice u16)) (id u32)) (returns u32)
-    (uses (read parent))
-    (bounds (stack 24) (steps 48))
-    (ensures (implies (>= id (len parent)) (== result 0))))
-
-  (fn next-link (parent id) (when (>= id (len parent)) (return 0)) (u32 (at parent id)))
-
   (contract follow-links
     (params (parent (slice u16)) (guard u32) (cause u32) (path (mut-slice u32)))
     (returns u32)
     (uses (read parent) (write path))
-    (bounds (stack 80) (steps 32000))
+    (bounds (stack 48) (steps 16384))
     (ensures (<= result (len path)) (== (len path) (old (len path)))))
 
   (fn follow-links (parent guard cause path)
@@ -146,44 +129,33 @@
       (when (== id 0) (return 0))
       (set! (at path j) id)
       (when (== id cause) (return (u32 (+ j 1))))
-      (set! id (next-link parent id)))
+      (when (>= id (len parent)) (return 0))
+      (set! id (u32 (at parent id))))
 
     0)
-
-  (contract trace-valid
-    (params (k (ref Kernel)) (pc u32) (guard u32) (cause u32) (path (mut-slice u32)))
-    (returns u32)
-    (uses (read k) (write path))
-    (bounds (stack 720) (steps 126000))
-    (requires (> (len path) 0) (<= guard 256) (<= cause 256))
-    (ensures
-      (<= result (len path))
-      (implies (!= result 0) (> (len path) 0))
-      (implies (!= result 0) (== (at path 0) pc))))
-
-  (fn trace-valid (k pc guard cause path)
-    (let (mut parent) (type (array u16 257)))
-    (build-links k parent cause (u64 guard))
-    (let n (follow-links parent guard cause path))
-    (set! (at path 0) pc)
-    n)
 
   (contract gpu-taint-path
     (params (k (ref Kernel)) (s (ref GpuStats)) (path (mut-slice u32))) (returns u32)
     (uses (read k s) (write path))
-    (bounds (stack 776) (steps 131072))
+    (bounds (stack 720) (steps 98304))
     (ensures (<= result (len path)) (implies (!= result 0) (== (at path 0) s.pc))))
 
   (fn gpu-taint-path (k s path)
-    (when (not (valid-path s k.count)) (return 0))
-    (when (== (len path) 0) (return 0))
-    (trace-valid k s.pc s.guard s.cause path))
-
-  (contract fail (params (s (mut-ref GpuStats)) (code u32)) (returns bool)
-    (uses (write s))
-    (bounds (stack 24) (steps 64)))
-
-  (fn fail (s code) (set! s.error code) false)
+    (when
+      (or
+        (!= s.error GpuFault.Divergent)
+        (== s.cause 0)
+        (>= s.cause s.guard)
+        (>= s.guard s.pc)
+        (> s.pc k.count)
+        (> k.count 256)
+        (== (len path) 0))
+      (return 0))
+    (let (mut parent) (type (array u16 257)))
+    (build-links k parent s.cause (u64 s.guard))
+    (let n (follow-links parent s.guard s.cause path))
+    (set! (at path 0) s.pc)
+    n)
 
   (contract token (params (t (ref Tree)) (i u64)) (returns u32)
     (uses (read t))
@@ -343,10 +315,10 @@
           (!= (end t i) (+ i 3))
           (== ty 0)
           (!= (token t (+ i 2)) Tok.Name))
-        (return (fail s GpuFault.Effect)))
+        (return (kir-fail s GpuFault.Effect)))
       (when
         (or (reserved (word t i)) (!= (binding t l i) 16) (> (at t.nodes i size) 128))
-        (return (fail s GpuFault.Binding)))
+        (return (kir-fail s GpuFault.Binding)))
       (let bytes (kir-bytes ty))
       (when
         (not
@@ -354,11 +326,11 @@
             (KBuffer KSpace.Global ty 0 bytes bytes
               (u32 (+ j 1))
               (== wrapper Tok.MutSlice))))
-        (return (fail s GpuFault.Capacity)))
+        (return (kir-fail s GpuFault.Capacity)))
       (set! (at l.names j) (u32 i))
       (set! i (+ i 3)))
 
-    (when (!= i stop) (return (fail s GpuFault.Capacity)))
+    (when (!= i stop) (return (kir-fail s GpuFault.Capacity)))
     true)
 
   (contract permissions
@@ -470,7 +442,7 @@
       (when (< pos stop)
         (let i (u64 pos))
         (set! s.pc (at t.nodes i start))
-        (when (!= (token t i) Tok.Head) (return (fail s GpuFault.Source)))
+        (when (!= (token t i) Tok.Head) (return (kir-fail s GpuFault.Source)))
         (let head (word t i))
         (let launch (matches-word head "launch"))
         (let workgroup (matches-word head "workgroup"))
@@ -478,7 +450,7 @@
         (let subgroups (matches-word head "subgroup-width"))
         (set! pos (end t i))
         (when (or launch workgroup)
-          (when (!= pos (+ i 4)) (return (fail s GpuFault.Source)))
+          (when (!= pos (+ i 4)) (return (kir-fail s GpuFault.Source)))
           (let x (number t (+ i 1)))
           (let y (number t (+ i 2)))
           (let z (number t (+ i 3)))
@@ -490,37 +462,37 @@
               (> x 0xffffffff)
               (> y 0xffffffff)
               (> z 0xffffffff))
-            (return (fail s GpuFault.Launch)))
+            (return (kir-fail s GpuFault.Launch)))
           (if launch
             (body
-              (when (!= k.groups 0) (return (fail s GpuFault.Source)))
+              (when (!= k.groups 0) (return (kir-fail s GpuFault.Source)))
               (set! k.groups (u32 x))
               (set! k.n (u32 y))
               (set! k.width (u32 z)))
             (body
-              (when (!= k.gx 0) (return (fail s GpuFault.Source)))
+              (when (!= k.gx 0) (return (kir-fail s GpuFault.Source)))
               (set! k.gx (u32 x))
               (set! k.gy (u32 y))
               (set! k.gz (u32 z)))))
         (when (or shared subgroups)
           (let amount (number t (+ i 1)))
           (when (or (!= pos (+ i 2)) (> amount 0xffffffff))
-            (return (fail s GpuFault.Source)))
+            (return (kir-fail s GpuFault.Source)))
           (set! k.tier KTier.Tier2Workgroup)
           (if shared
             (body
-              (when budget (return (fail s GpuFault.Source)))
+              (when budget (return (kir-fail s GpuFault.Source)))
               (set! budget true)
               (set! k.shared (u32 amount)))
             (body
-              (when k.full-subgroup (return (fail s GpuFault.Source)))
+              (when k.full-subgroup (return (kir-fail s GpuFault.Source)))
               (set! k.full-subgroup true)
               (set! k.subgroup-width (u32 amount)))))
         (when (not (or shared subgroups launch workgroup))
-          (when (not (buffer-spec t i l k)) (return (fail s GpuFault.Binding))))))
+          (when (not (buffer-spec t i l k)) (return (kir-fail s GpuFault.Binding))))))
 
-    (when (!= pos stop) (return (fail s GpuFault.Capacity)))
-    (when (or (== k.groups 0) (== k.gx 0)) (return (fail s GpuFault.Launch)))
+    (when (!= pos stop) (return (kir-fail s GpuFault.Capacity)))
+    (when (or (== k.groups 0) (== k.gx 0)) (return (kir-fail s GpuFault.Launch)))
     (let n (u64 l.args))
     (assert (<= n 16))
     (for j 0 n
@@ -540,7 +512,7 @@
 
   (fn signature (t decl l k s)
     (let params-id (+ decl 2))
-    (when (!= (token t params-id) Tok.Inputs) (return (fail s GpuFault.Source)))
+    (when (!= (token t params-id) Tok.Inputs) (return (kir-fail s GpuFault.Source)))
     (when (not (parameters t params-id l k s)) (return false))
     (set! l.args k.bindings)
     (let result-id (end t params-id))
@@ -549,17 +521,17 @@
         (!= (token t result-id) Tok.Returns)
         (!= (end t result-id) (+ result-id 2))
         (not (matches-word (word t (+ result-id 1)) "unit")))
-      (return (fail s GpuFault.Effect)))
+      (return (kir-fail s GpuFault.Effect)))
     (let uses-id (end t result-id))
     (when (or (!= (token t uses-id) Tok.Uses) (not (permissions t uses-id l k)))
-      (return (fail s GpuFault.Effect)))
+      (return (kir-fail s GpuFault.Effect)))
     (let bounds-id (end t uses-id))
-    (when (!= (token t bounds-id) Tok.Bounds) (return (fail s GpuFault.Effect)))
+    (when (!= (token t bounds-id) Tok.Bounds) (return (kir-fail s GpuFault.Effect)))
     (let (mut steps-id) (+ bounds-id 1))
     (when (== (token t steps-id) Tok.Stack) (set! steps-id (end t steps-id)))
     (when (== (token t steps-id) Tok.Heap)
       (when (or (!= (end t steps-id) (+ steps-id 2)) (!= (number t (+ steps-id 1)) 0))
-        (return (fail s GpuFault.Effect)))
+        (return (kir-fail s GpuFault.Effect)))
       (set! steps-id (end t steps-id)))
     (let limit (number t (+ steps-id 1)))
     (when
@@ -567,11 +539,11 @@
         (!= (token t steps-id) Tok.Steps)
         (!= (end t bounds-id) (+ steps-id 2))
         (> limit 65536))
-      (return (fail s GpuFault.Steps)))
+      (return (kir-fail s GpuFault.Steps)))
     (set! k.step-limit (u32 limit))
     (let pre (end t bounds-id))
     (when (or (!= (token t pre) Tok.Requires) (!= (end t pre) (end t decl)))
-      (return (fail s GpuFault.Effect)))
+      (return (kir-fail s GpuFault.Effect)))
     (annotations t pre l k s))
 
   (contract find-kernel
@@ -593,7 +565,7 @@
         (!= (token t exports) Tok.Export)
         (!= (token t imports) Tok.Import)
         (!= (end t imports) (+ imports 1)))
-      (return (fail s GpuFault.Effect)))
+      (return (kir-fail s GpuFault.Effect)))
     (let (mut decl) (type u64))
     (let (mut body-id) (type u64))
     (let entries (end t imports))
@@ -604,16 +576,16 @@
       (when (== j pos)
         (let kind (token t j))
         (when (and (!= kind Tok.Contract) (!= kind Tok.Fn))
-          (return (fail s GpuFault.Effect)))
+          (return (kir-fail s GpuFault.Effect)))
         (let id (word t (+ j 1)))
-        (when (reserved id) (return (fail s GpuFault.Effect)))
+        (when (reserved id) (return (kir-fail s GpuFault.Effect)))
         (when (or (== (len name) 0) (same id name))
           (if (== kind Tok.Contract)
             (body
-              (when (!= decl 0) (return (fail s GpuFault.Source)))
+              (when (!= decl 0) (return (kir-fail s GpuFault.Source)))
               (set! decl j))
             (body
-              (when (!= body-id 0) (return (fail s GpuFault.Source)))
+              (when (!= body-id 0) (return (kir-fail s GpuFault.Source)))
               (set! body-id j))))
         (set! pos (end t j))))
 
@@ -627,17 +599,17 @@
             (!= imports (+ exports 2))
             (not (same (word t (+ exports 1)) (word t (+ decl 1))))))
         (not (same (word t (+ decl 1)) (word t (+ body-id 1)))))
-      (return (fail s GpuFault.Source)))
+      (return (kir-fail s GpuFault.Source)))
     (when (not (signature t decl l k s)) (return false))
     (let args (+ body-id 2))
     (let start (end t args))
     (when (or (== l.args 0) (!= start (+ args l.args)) (!= (token t start) Tok.Body))
-      (return (fail s GpuFault.Source)))
+      (return (kir-fail s GpuFault.Source)))
     (let count (u64 l.args))
     (assert (<= count 16))
     (for j 0 count
       (when (not (same (word t (+ args j)) (word t (at l.names j))))
-        (return (fail s GpuFault.Source))))
+        (return (kir-fail s GpuFault.Source))))
 
     (set! l.cursor (u32 start))
     true)
@@ -674,8 +646,8 @@
         (> (at t.nodes name size) 128)
         (!= (binding t l name) 16)
         (!= (lookup t l name) 0))
-      (return (fail s GpuFault.Scope)))
-    (when (>= l.used 256) (return (fail s GpuFault.Capacity)))
+      (return (kir-fail s GpuFault.Scope)))
+    (when (>= l.used 256) (return (kir-fail s GpuFault.Capacity)))
     (set! (at l.locals l.used) (Local (u32 name) value))
     (set! l.used (+ l.used 1))
     true)
@@ -825,7 +797,7 @@
     (let (mut name) (+ id 1))
     (let vector (== (token t id) Tok.Head))
     (when (not vector)
-      (when (!= (token t name) Tok.At) (return (fail s GpuFault.Effect)))
+      (when (!= (token t name) Tok.At) (return (kir-fail s GpuFault.Effect)))
       (set! name (+ name 1)))
     (let buf (binding t l name))
     (let index (+ name 1))
@@ -837,7 +809,7 @@
         (and (not vector) (!= (end t (+ id 1)) rhs))
         (>= rhs (end t id))
         (!= (end t rhs) (end t id)))
-      (return (fail s GpuFault.Binding)))
+      (return (kir-fail s GpuFault.Binding)))
     (let addr (expression t l index k s))
     (when (== addr 0) (return false))
     (let value (expression t l rhs k s))
@@ -846,7 +818,7 @@
     (let (mut op) (u32 KOp.Store))
     (when (or vector (>= ty KType.V4F32)) (set! op KOp.Store4))
     (when (== (kir-emit k (KInst op ty buf addr value 0)) 0)
-      (return (fail s GpuFault.Capacity)))
+      (return (kir-fail s GpuFault.Capacity)))
     true)
 
   (contract enter
@@ -860,7 +832,7 @@
     (bounds (stack 976) (steps 17179869184)))
 
   (fn enter (t l id k s)
-    (when (>= l.depth 32) (return (fail s GpuFault.Capacity)))
+    (when (>= l.depth 32) (return (kir-fail s GpuFault.Capacity)))
     (let tag (token t id))
     (let mark l.used)
     (let (mut block) id)
@@ -876,7 +848,7 @@
           (or
             (!= (token t alternative) Tok.Name)
             (not (matches-word (word t alternative) "unit")))
-          (return (fail s GpuFault.Effect))))
+          (return (kir-fail s GpuFault.Effect))))
       (set! open (kir-emit k (KInst KOp.If 0 condition 0 0 0))))
     (when (== tag Tok.For)
       (let start (+ id 2))
@@ -888,8 +860,8 @@
       (set! block (end t stop))
       (set! open (kir-emit k (KInst KOp.CountedFor KType.U32 a b 0 0)))
       (when (not (bind-local t l (+ id 1) open s)) (return false)))
-    (when (== open 0) (return (fail s GpuFault.Capacity)))
-    (when (!= (token t block) Tok.Body) (return (fail s GpuFault.Effect)))
+    (when (== open 0) (return (kir-fail s GpuFault.Capacity)))
+    (when (!= (token t block) Tok.Body) (return (kir-fail s GpuFault.Effect)))
     (set! (at l.scopes l.depth) (Scope open (u32 (end t id)) mark))
     (set! l.depth (+ l.depth 1))
     (set! l.cursor (u32 (+ block 1)))
@@ -912,7 +884,7 @@
     (when (or (== tag Tok.For) (== tag Tok.When) (== tag Tok.If) (== tag Tok.Body))
       (return (enter t l id k s)))
     (when (== tag Tok.Let)
-      (when (!= (token t (+ id 1)) Tok.Name) (return (fail s GpuFault.Effect)))
+      (when (!= (token t (+ id 1)) Tok.Name) (return (kir-fail s GpuFault.Effect)))
       (let value (expression t l (+ id 2) k s))
       (when (== value 0) (return false))
       (return (bind-local t l (+ id 1) value s)))
@@ -925,10 +897,10 @@
         (matches-word (word t id) "barrier")
         (== (end t id) (+ id 1)))
       (when (== (kir-emit k (KInst KOp.Barrier 0 0 0 0 0)) 0)
-        (return (fail s GpuFault.Capacity)))
+        (return (kir-fail s GpuFault.Capacity)))
       (return true))
     (when (and (== tag Tok.Name) (matches-word (word t id) "unit")) (return true))
-    (fail s GpuFault.Effect))
+    (kir-fail s GpuFault.Effect))
 
   (contract lower-body
     (params
@@ -953,11 +925,11 @@
           (let scope (at l.scopes (- l.depth 1)))
           (when (== (+ i 1) scope.end)
             (when (== (kir-emit k (KInst KOp.Merge 0 scope.opener 0 0 0)) 0)
-              (return (fail s GpuFault.Capacity)))
+              (return (kir-fail s GpuFault.Capacity)))
             (set! l.used scope.mark)
             (set! l.depth (- l.depth 1))))))
 
-    (when (!= l.depth 0) (return (fail s GpuFault.Scope)))
+    (when (!= l.depth 0) (return (kir-fail s GpuFault.Scope)))
     (set! s.pc 0)
     true)
 
@@ -988,9 +960,9 @@
     (let (mut tokens) (type (array Token 1024)))
     (let (mut nodes) (type (array Node 1024)))
     (let n (lex src tokens))
-    (when (== n 0) (return (fail s GpuFault.Source)))
+    (when (== n 0) (return (kir-fail s GpuFault.Source)))
     (let count (parse (window tokens 0 n) nodes))
-    (when (== count 0) (return (fail s GpuFault.Source)))
+    (when (== count 0) (return (kir-fail s GpuFault.Source)))
     (let t (Tree src (window nodes 0 count)))
     (let (mut l) (type Lower))
     (when (not (find-kernel (ref t) name (mut-ref l) k s)) (return false))
