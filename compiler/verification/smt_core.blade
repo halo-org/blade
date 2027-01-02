@@ -704,12 +704,20 @@
       (set! j (constant q (arg q y 1))))
     (and (== left right) (!= i Overflow) (!= j Overflow) (!= i j)))
 
-  (contract interface-atoms
-    (params (q (mut-ref SmtInput)) (table (mut-ref Atoms)) (bits bool)) (returns bool)
+  (contract bit-term (params (q (ref SmtInput)) (t u32)) (returns bool)
+    (uses (read q))
+    (bounds (stack 120) (heap 0) (steps 66)))
+
+  (fn bit-term (q t)
+    (let op (operation q t))
+    (return (and (>= op ProofOp.And8) (<= op ProofOp.Rem64))))
+
+  (contract interface-atoms (params (q (mut-ref SmtInput)) (table (mut-ref Atoms)))
+    (returns bool)
     (uses (write q table))
     (bounds (stack 1432) (heap 0) (steps 82000000000)))
 
-  (fn interface-atoms (q table bits)
+  (fn interface-atoms (q table)
     (let (mut ids) (type (array u16 512)))
     (let (mut used) (type u64 0))
     (let n (u64 q.n))
@@ -724,10 +732,13 @@
     (for i 0 n
       (let b (u32 i))
       (let op (operation q b))
+      (let ctor (== (field-at q b 0) ProofKind.Ctor))
       (when
-        (or
+        (or ctor
           (>= op 256)
-          (and bits (== op ProofOp.Add))
+          (and
+            (== op ProofOp.Add)
+            (or (bit-term q (arg q b 0)) (bit-term q (arg q b 1))))
           (and shared (== op ProofOp.Len))
           (== op ProofOp.At)
           (== op ProofOp.Diff)
@@ -743,15 +754,26 @@
           (let pos (* 6 a))
           (when
             (and
-              (== (at q.terms (+ pos 2)) op)
-              (== (at q.terms (+ pos 1)) (at q.terms (+ (* i 6) 1)))
-              (== (at q.terms (+ pos 4)) arity)
-              (not (and (== arity 2) (separate-offsets q a b))))
-            (when (not (interface-pair q table a b)) (return false))
-            (for k 0 arity
-              (let x (arg q a (u32 k)))
-              (let y (arg q b (u32 k)))
-              (when (not (interface-pair q table x y)) (return false)))))))
+              (== (at q.terms pos) (at q.terms (* i 6)))
+              (== (at q.terms (+ pos 1)) (at q.terms (+ (* i 6) 1))))
+            (if ctor
+              (body
+                (when
+                  (and
+                    (!= (at q.terms (+ pos 2)) (at q.terms (+ (* i 6) 2)))
+                    (== (indexed-atom q table ProofOp.Eq a b) NoID))
+                  (return false)))
+              (body
+                (when
+                  (and
+                    (== (at q.terms (+ pos 2)) op)
+                    (== (at q.terms (+ pos 4)) arity)
+                    (not (and (== arity 2) (separate-offsets q a b))))
+                  (when (not (interface-pair q table a b)) (return false))
+                  (for k 0 arity
+                    (let x (arg q a (u32 k)))
+                    (let y (arg q b (u32 k)))
+                    (when (not (interface-pair q table x y)) (return false))))))))))
 
     (return true))
 
@@ -767,21 +789,16 @@
     (let terms (u64 q.n))
     (assert (<= terms 512))
     (let (mut maps) (type bool false))
-    (let (mut bit-op) (type u32 0))
+    (let (mut bits) (type bool false))
     (for i 0 terms
-      (let code (operation q (u32 i)))
-      (when (and (>= code ProofOp.And8) (<= code ProofOp.Rem64))
-        (when (or (== bit-op 0) (< code bit-op)) (set! bit-op code)))
+      (when (bit-term q (u32 i)) (set! bits true))
       (let sort (sort-of q (u32 i)))
       (when (and (>= sort 0x40000000) (< sort 0x80000000)) (set! maps true)))
 
     (when (and maps (not (map-lemmas q fuel.triggers))) (return false))
-    (when
-      (and
-        (or (!= bit-op 0) maps)
-        (or (not (observations q maps)) (> q.ns fuel.triggers)))
+    (when (and (or bits maps) (or (not (observations q maps)) (> q.ns fuel.triggers)))
       (return false))
-    (return (bridge-all q (and (!= bit-op 0) (< bit-op ProofOp.Rem8)))))
+    (return (bridge-all q)))
 
   (contract length-links (params (q (mut-ref SmtInput)) (table (mut-ref Atoms)))
     (returns unit)
@@ -816,15 +833,15 @@
               (== (indexed-atom q table ProofOp.Eq k x) NoID))
             (return unit))))))
 
-  (contract bridge-all (params (q (mut-ref SmtInput)) (bits bool)) (returns bool)
+  (contract bridge-all (params (q (mut-ref SmtInput))) (returns bool)
     (uses (write q))
     (bounds (stack 5680) (heap 0) (steps 82150000000)))
 
-  (fn bridge-all (q bits)
+  (fn bridge-all (q)
     (let (mut atoms) (type Atoms))
     (let table (mut-ref atoms))
     (when (not (index-atoms q table)) (return false))
-    (when (not (interface-atoms q table bits)) (return false))
+    (when (not (interface-atoms q table)) (return false))
     (let n (u64 q.n))
     (assert (<= n 512))
     (for i 0 n
@@ -1575,17 +1592,19 @@
     (for i 0 n
       (let d (at p.divisors i))
       (when (and (!= (at p.weights i) 0) (!= d 1))
-        (when (or (<= d 0) (!= (% (at s.rhs i) d) 0)) (return false))
-        (set! scale (product scale d))
-        (when (== scale Overflow) (return false))))
+        (when (or (<= d 0) (> scale (/ Largest d))) (return false))
+        (set! scale (* scale d))))
 
     (set! lemma.count 0)
+    (let (mut total) (type i64))
     (for j 0 n
       (let weight (at p.weights j))
       (when (!= weight 0)
-        (let d (at p.divisors j))
-        (let raw (product (/ scale d) weight))
-        (when (<= raw 0) (return false))
+        (let factor (/ scale (at p.divisors j)))
+        (when (or (< weight 0) (> factor (/ Largest weight))) (return false))
+        (let raw (* factor weight))
+        (when (> (magnitude (at s.rhs j)) (/ Largest raw)) (return false))
+        (set! total (sum total (* raw (at s.rhs j))))
         (let lit (at map.sources j))
         (let k lemma.count)
         (set! (at lemma.lits k) (local-lit w (^ lit 1)))
@@ -1593,7 +1612,7 @@
         (set! (at lemma.data (+ (* k 2) 1)) (u32 (>> (u64 raw) 32)))
         (set! lemma.count (+ k 1))))
 
-    (return (!= lemma.count 0)))
+    (return (and (!= total Overflow) (< total 0))))
 
   (contract unassigned (params (w (ref ProofWriter)) (sat (ref DpllState)) (t u32))
     (returns bool)
