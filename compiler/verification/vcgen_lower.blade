@@ -697,33 +697,37 @@
       (return (intern (SsaExpr (| SsaData.Project tail) parts sort (- m.ordinal 7)) s)))
     (return (intern (SsaExpr op value sort m.ordinal) s)))
 
-  (contract index-variants (params (s (mut-ref State))) (returns unit)
+  (contract index-declarations (params (s (mut-ref State))) (returns bool)
     (uses (write s))
     (bounds (stack 96) (heap 0) (steps 268301)))
 
-  (fn index-variants (s)
+  (fn index-declarations (s)
     (let (mut p) (type u32 1))
+    (let (mut scripted) (type bool false))
     (for j 0 2048
       (invariant (<= j 2048))
-      (when (>= p (len s.tree)) (return unit))
-      (let k (node-kind s p))
-      (when (== k Tok.Module)
-        (set! s.tags SsaAbsent)
-        (return unit))
-      (if (== k Tok.Enum)
+      (when (>= p (len s.tree)) (return scripted))
+      (let k (at s.tree p kind))
+      (when (and (== k Tok.Proof) (== (at s.facts p binding) s.owner))
+        (set! scripted true))
+      (cond
+        (on (== k Tok.Module)
+          (body
+            (set! s.tags SsaAbsent)
+            (set! p (+ p 1))))
+        (on (and (== k Tok.Enum) (!= s.tags SsaAbsent)) (body (set! p (+ p 3))))
         (body
-          (set! p (+ p 3)))
-        (body
-          (let d (parent s p))
+          (let d (at s.facts p parent))
           (when (== (node-kind s d) Tok.Enum)
             (when (>= s.tags 128)
               (set! s.tags SsaAbsent)
-              (return unit))
+              (return true))
             (set! (at s.variants s.tags) p)
             (set! s.tags (+ s.tags 1)))
-          (set! p (after s p)))))
+          (set! p (at s.tree p end)))))
 
-    (set! s.tags SsaAbsent))
+    (set! s.tags SsaAbsent)
+    (return true))
 
   (contract refined-type (params (s (ref State)) (syntax u32)) (returns u32)
     (uses (read s))
@@ -1108,6 +1112,70 @@
     (let upper (binary ProofOp.Le value hi s))
     (return (conjunction lower upper s)))
 
+  (contract quotient-limit (params (q SsaExpr) (s (mut-ref State))) (returns u64)
+    (uses (read q) (write s))
+    (bounds (stack 104) (heap 0) (steps 128)))
+
+  (fn quotient-limit (q s)
+    (let d (at s.exprs q.b))
+    (let divisor (| (u64 d.a) (<< (u64 d.b) 32)))
+    (when (or (!= d.op SsaLeaf.Number) (== divisor 0))
+      (let site s.site)
+      (return (reject LowerError.Value site s)))
+    (let maximum (upper-bound (+ GhostSort.U8 (- q.op SsaMath.Quot8))))
+    (return (/ maximum divisor)))
+
+  (contract at-most (params (a u32) (limit u64) (s (mut-ref State))) (returns u32)
+    (uses (write s))
+    (bounds (stack 384) (heap 0) (steps 3800)))
+
+  (fn at-most (a limit s)
+    (let q (at s.exprs a))
+    (let (mut x) a)
+    (let (mut k) limit)
+    (let (mut op) (type u32 ProofOp.Le))
+    (when (and (>= q.op SsaMath.Quot8) (<= q.op SsaMath.Quot64))
+      (when (>= limit (quotient-limit q s)) (return TrueId))
+      (let d (at s.exprs q.b))
+      (let divisor (| (u64 d.a) (<< (u64 d.b) 32)))
+      (set! k (* divisor (+ limit 1)))
+      (set! x q.a)
+      (set! op ProofOp.Lt))
+    (let high (number k s))
+    (return (binary op x high s)))
+
+  (contract order (params (op u32) (a u32) (b u32) (s (mut-ref State))) (returns u32)
+    (uses (write s))
+    (bounds (stack 560) (heap 0) (steps 11200)))
+
+  (fn order (op a b s)
+    (let x (at s.exprs a))
+    (when
+      (and
+        (or (== op ProofOp.Le) (== op ProofOp.Lt))
+        (>= x.op SsaMath.Quot8)
+        (<= x.op SsaMath.Quot64))
+      (let y (at s.exprs b))
+      (when (and (== y.op SsaLeaf.Number) (or (== y.c 1) (<= y.b 0x7fffffff)))
+        (let k (| (u64 y.a) (<< (u64 y.b) 32)))
+        (when (and (== k 0) (== op ProofOp.Lt)) (return FalseId))
+        (return (at-most a (- k (u64 (== op ProofOp.Lt))) s)))
+      (when (and (== op ProofOp.Le) (== y.op ProofOp.Mul))
+        (let z (at s.exprs y.a))
+        (let factor (at s.exprs y.b))
+        (when
+          (and
+            (>= z.op SsaMath.Quot8)
+            (<= z.op SsaMath.Quot64)
+            (== factor.op SsaLeaf.Number)
+            (or (== factor.c 1) (<= factor.b 0x7fffffff)))
+          (let k (| (u64 factor.a) (<< (u64 factor.b) 32)))
+          (when (>= k (quotient-limit x s))
+            (let left (binary ProofOp.Le x.b x.a s))
+            (let right (binary ProofOp.Le z.b z.a s))
+            (return (binary ProofOp.Imp left right s))))))
+    (return (binary op a b s)))
+
   (contract arithmetic-check
     (params (t u32) (op u32) (a u32) (b u32) (x u32) (s (mut-ref State))) (returns u32)
     (uses (write s))
@@ -1162,8 +1230,7 @@
             (== (node-kind s (parent s (at s.slot left.a))) Tok.For))
           (let hi (number limit s))
           (return (binary ProofOp.Le x hi s)))
-        (let cap (number bound s))
-        (return (binary ProofOp.Le a cap s))))
+        (return (at-most a bound s))))
     (return (fits t x false s)))
 
   (contract domain (params (xs u32) (pos u32) (strict bool) (s (mut-ref State)))
@@ -2462,13 +2529,13 @@
           (when (== y GhostSort.Literal) (set! ok (conversion-guard x second b s)))
           (when (== x GhostSort.Literal) (set! ok (conversion-guard y first a s)))
           (set! valid (conjunction valid ok s))))
-      (when (or (== k Tok.Gt) (== k Tok.Ge)) (return (Term (binary op b a s) valid)))
+      (when (or (== k Tok.Gt) (== k Tok.Ge)) (return (Term (order op b a s) valid)))
       (when (== op ProofOp.Eq)
         (let eq (equality a b s))
         (when (== k Tok.Ne) (return (Term (unary ProofOp.Not eq s) valid)))
         (return (Term eq valid)))
       (when (or (== op ProofOp.Le) (== op ProofOp.Lt) (== op ProofOp.Concat))
-        (return (Term (binary op a b s) valid)))
+        (return (Term (order op a b s) valid)))
       (when
         (or
           (== k Tok.Bor)
@@ -4204,7 +4271,7 @@
     (when (== sig 0) (return (LowerInfo false LowerError.Malformed d 0 0 0)))
     (set! s.owner d)
     (initialize s)
-    (index-variants s)
+    (let scripted (index-declarations s))
     (parameters sig s)
     (set! s.nargs s.nslots)
     (set! s.site d)
@@ -4252,7 +4319,7 @@
     (let base (evaluate ensures-id (ref ctx) s))
     (when (!= extra 0) (set! s.site extra))
     (let refined (evaluate extra (ref ctx) s))
-    (let (mut post) (type u32 (conjunction base.expr refined.expr s)))
+    (let post (conjunction base.expr refined.expr s))
     (let size (u64 s.size))
     (assert (<= size 512))
     (let (mut exits) (type u32 0))
@@ -4278,8 +4345,9 @@
     (let split
       (and
         (> exits 0)
+        (not scripted)
         (or record
-          (and outputs (> size 0) (== (at s.code (- size 1) op) SsaOp.Finish)))))
+          (and (or outputs (>= exits 2)) (== (at s.code (- size 1) op) SsaOp.Finish)))))
     (when split
       (let valid (conjunction base.valid refined.valid s))
       (let guarded (conjunction valid post s))
@@ -4290,10 +4358,6 @@
     (demand base.valid s)
     (when (!= extra 0) (set! s.site extra))
     (demand refined.valid s)
-    (let clauses (at s.exprs post))
-    (when (and (not split) (>= exits 3) (== clauses.op ProofOp.And))
-      (demand clauses.a s)
-      (set! post clauses.b))
     (emit SsaOp.Return 0 0 0 0 s)
     (when (!= s.error LowerError.Ok) (return (LowerInfo false s.error s.failed 0 0 0)))
     (let info
