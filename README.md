@@ -54,7 +54,7 @@ The benchmark prints the code size and the median and minimum elapsed
 times in milliseconds. For a program this small, much of the time goes
 into starting the process.
 
-Next, [build a first project](doc/first-project.md).
+Next, [print a greeting and build your first project](doc/first-project.md).
 Prove a length bound for a pure scanner, test it and run the executable.
 Then compare two memory budgets for a handler that saves the line. When
 a program has [inline tests](doc/ergonomics.md), `blade test` runs them

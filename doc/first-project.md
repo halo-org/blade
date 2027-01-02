@@ -10,6 +10,61 @@ Use descriptive names and keep design notes alongside the files. Avoid
 syntax names such as `heap`, `stack` and `field` at the head of a list,
 even for record fields. For example, use `(frames u64)`, not `(stack u64)`.
 
+## Print a greeting
+
+Save this as `hello.blade`. The `App` module exports a function named
+`app`, not `run` or `main`. It asks for a console. `--std=LinuxHost`
+supplies `main` and connects the console to standard input and output.
+
+```blade
+(module App
+  (export app)
+  (import Host)
+
+  (contract app (params) (returns u64)
+    (uses Console)
+    (ensures (<= result 1)))
+
+  (fn app ()
+    (let sent (Console.write-out "Hello, world!\n"))
+    (return (u64 (!= sent 14)))))
+```
+
+```sh
+blade check --std=LinuxHost hello.blade
+blade build --std=LinuxHost hello.blade -o build/hello && build/hello
+```
+
+`check` is silent on success. The program prints `Hello, world!` and a
+newline. It returns 0 if the write sent all 14 bytes and 1 otherwise.
+
+To call Linux directly, save this version as `direct.blade`. It provides
+its own `main`, so omit `--std=LinuxHost`. File descriptor 1 is standard
+output.
+
+```blade
+(module Greeting
+  (export main)
+  (import)
+
+  (contract main (params) (returns u64)
+    (uses linux)
+    (ensures (<= result 1)))
+
+  (fn main ()
+    (let sent (write 1 "Hello, world!\n"))
+    (return (u64 (!= sent 14)))))
+```
+
+```sh
+blade test direct.blade
+blade inspect --cost direct.blade
+```
+
+Neither version needs explicit resource bounds. To set limits, insert
+`(bounds (stack 64) (heap 0) (steps 32))` after `uses` and before
+`ensures` in either contract. Run `check` again to verify the limits.
+
 ## Prove the scanner
 
 Save as `prefix.blade`. The result counts bytes before the first newline,
