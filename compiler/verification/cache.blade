@@ -1,6 +1,6 @@
 (module Cache
   (export sha256 same-bytes CacheEntry cache-prepare cache-search cache-finish
-    CurrentDirectory)
+    CurrentDirectory PendingLimits)
   (import Lex Parse Mir Vcgen Solver)
 
   (struct HashState
@@ -394,6 +394,8 @@
     (when (or (!= (close fd) 0) (not save)) (return error))
     used)
 
+  (const PendingLimits u8 2)
+
   (const ProofKeyOffset u64 8)
 
   (const InterfaceDigestOffset u64 40)
@@ -409,16 +411,18 @@
       (workspace (mut-slice u8))
       (cap u64)
       (key (slice u8))
+      (stamp (mut-slice u8))
       (source (slice u8))) (returns bool)
-    (uses linux (read directory key source) (write row workspace))
+    (uses linux (read directory key source) (write row workspace stamp))
     (bounds (stack 4920) (steps 96755399494))
+    (requires (== (len stamp) DigestBytes))
     (ensures
       (implies result (>= (old cap) 104))
       (implies result (<= (old cap) 67108864))
       (implies result (== (len (old key)) 32))
       (implies result (!= (len (old directory)) 0))))
 
-  (fn lookup (row directory workspace cap key source)
+  (fn lookup (row directory workspace cap key stamp source)
     (when (or (< cap 104) (> cap 67108864) (!= (len key) 32) (== (len directory) 0))
       (return false))
     (let split row.iface-size)
@@ -426,7 +430,7 @@
     (let scratch (window workspace split 67108864))
     (let interface-size (transfer row directory ApiSuffix scratch false source))
     (when (== interface-size (+ (len scratch) 1)) (return false))
-    (let (mut prior-digest) (type (array u8 32)))
+    (let (mut candidate) false)
     (let (mut magic) ProofMagic)
     (let (mut alignment) 2)
     (set! row.same-api 0)
@@ -440,12 +444,19 @@
             (> (- (at prior 17) 49) 6)
             (not (sealed prior "BIF1/Core-Kernel-")))
           (return false))
+        (set! candidate
+          (and
+            (== (at prior 17) 55)
+            (>= interface-size 122)
+            (same-bytes
+              (window iface (- split DigestBytes) DigestBytes)
+              (window prior 18 DigestBytes))
+            (same-bytes stamp (window prior 50 DigestBytes))))
         (when (< (at prior 17) 51)
           (set! magic "BPROOF01")
           (set! alignment 8)))
       (let _
-        (copy-in prior-digest 0
-          (window prior (- interface-size DigestBytes) DigestBytes))))
+        (copy-in stamp 0 (window prior (- interface-size DigestBytes) DigestBytes))))
     (let proof-size (transfer row directory ProofSuffix scratch false source))
     (when
       (or
@@ -461,14 +472,19 @@
           (and
             (>= proof-size ProofOverhead)
             (== (% proof-size alignment) 0)
-            (same-bytes prior-digest (window proof InterfaceDigestOffset DigestBytes))
+            (same-bytes stamp (window proof InterfaceDigestOffset DigestBytes))
             (sealed proof magic)))
         (return false))
       (when
         (and
-          (!= row.same-api 0)
+          (or candidate (!= row.same-api 0))
           (same-bytes key (window proof ProofKeyOffset DigestBytes)))
         (when (> proof-size cap) (return false))
+        (when candidate
+          (set! row.same-api PendingLimits)
+          (let _
+            (copy-in scratch InterfaceDigestOffset
+              (window iface (- split DigestBytes) DigestBytes))))
         (set! row.records-size proof-size)
         (set! row.hit 1)
         (return true)))
@@ -743,7 +759,8 @@
     (when (!= (len selection) 0)
       (when (!= (len selection) DigestBytes) (return false))
       (set! mode (| mode 128)))
-    (let (mut cursor) key-bytes)
+    (sha256 (window memory 0 key-bytes) (window memory key-bytes DigestBytes))
+    (let (mut cursor) (+ key-bytes DigestBytes))
     (let (mut ready) (type u64))
     (let (mut done) (type (array u64 2)))
     (let (mut waiting) (type (array u64 256)))
@@ -771,6 +788,8 @@
           (when (> p 1)
             (let (mut start) (copy-in workspace p selection))
             (when policy-key (set! start (copy-in workspace start policy)))
+            (let (mut stamp) (type (array u8 32)))
+            (let _ (copy-in stamp 0 (window prefix-data key-bytes DigestBytes)))
             (let key (window prefix-data (* DigestBytes module-id) DigestBytes))
             (let (mut n) (type u64))
             (if by-source
@@ -788,7 +807,9 @@
             (set! (at rows module-id iface-size) n)
             (set! (at rows module-id records) (+ cursor n))
             (when
-              (not (lookup (mut-ref (at rows module-id)) dir workspace cap key source))
+              (not
+                (lookup
+                  (mut-ref (at rows module-id)) dir workspace cap key stamp source))
               (let _ (write 2 "Invalid cache pair: "))
               (let _
                 (write 2
@@ -797,6 +818,8 @@
                 (write 2
                   "\n  = note: could not read a complete, valid .biface/.bproof pair\n  = help: check file paths and permissions or retry with a fresh cache directory\n"))
               (return false))
+            (when (== (at rows module-id same-api) PendingLimits)
+              (let _ (copy-in prefix-data (* module-id DigestBytes) stamp)))
             (set! cursor (+ cursor n (at rows module-id records-size)))
             (let lane (>> module-id 6))
             (set! (at done lane) (| (at done lane) (<< (u64 1) (& module-id 63))))
@@ -1052,6 +1075,17 @@
     (for i 0 total
       (invariant (<= i total) (<= total 128) (<= i 128))
       (let row (ref (at rows i)))
+      (when (== row.same-api PendingLimits)
+        (when
+          (not
+            (and
+              (!= row.late 0)
+              (<= (* (+ i 1) DigestBytes) (len memory))
+              (same-bytes
+                (window memory (* i DigestBytes) DigestBytes)
+                (window memory (+ row.records InterfaceDigestOffset) DigestBytes))))
+          (let _ (write 2 "Cached limits do not match verified resources.\n"))
+          (return false)))
       (when (and (!= row.hit 0) (!= (+ row.index DigestBytes) row.records-size))
         (return false)))
 
