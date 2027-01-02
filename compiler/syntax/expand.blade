@@ -16,7 +16,10 @@
     (imports (array u64 256))
     (file u64)
     (index u64)
+    (verbatim u32)
     (changed bool)
+    (pending bool)
+    (edited (array u64 2))
     (last-kind u64)
     (call-site u64)
     (definition u64)
@@ -400,7 +403,7 @@
     (when
       (or
         (in-triple context Tok.Module Tok.Fn Tok.Body)
-        (== context Tok.Proof)
+        (in-pair context Tok.Proof Tok.Test)
         (in-pair context Tok.Contract Tok.Effect)
         (in-triple context Tok.Then Tok.Else Tok.GhostFn)
         (in-triple context Tok.For Tok.While Tok.When))
@@ -541,19 +544,59 @@
     (set! s.part (next-index part))
     (when (== s.part s.end) (byte (mut-ref c.out) 32)))
 
+  (contract begin-edit (params (c (mut-ref Driver)) (s (mut-ref Substitution)) (id u64))
+    (returns unit)
+    (uses (write c s))
+    (bounds (stack 216) (steps 211812451)))
+
+  (fn begin-edit (c s id)
+    (let previous (at c.nodes (previous-index id)))
+    (let stop (+ previous.start previous.size))
+    (text (mut-ref c.out) (window c.source s.verbatim (- stop s.verbatim)))
+    (let start (at c.nodes id start))
+    (let gap (window c.source stop (- start stop)))
+    (let length (len gap))
+    (assert (<= length 2097152))
+    (for i 0 length
+      (let ch (at gap i))
+      (if (== ch 40)
+        (body
+          (when (== length 1) (byte (mut-ref c.out) 32)))
+        (body
+          (byte (mut-ref c.out) ch))))
+
+    (set! s.verbatim start)
+    (let slot (>> s.file 6))
+    (set! (at s.edited slot) (| (at s.edited slot) (module-bit s.file)))
+    (set! s.pending true))
+
+  (contract finish-edit (params (c (mut-ref Driver)) (s (mut-ref Substitution)))
+    (returns unit)
+    (uses (write c s))
+    (bounds (stack 136) (steps 90177580)))
+
+  (fn finish-edit (c s)
+    (let last (at c.nodes (previous-index s.index)))
+    (let stop (+ last.start last.size))
+    (let skipped (window c.source s.verbatim (- stop s.verbatim)))
+    (let length (len skipped))
+    (assert (<= length 2097152))
+    (for i 0 length
+      (when (== (at skipped i) 10) (byte (mut-ref c.out) 10)))
+
+    (set! s.verbatim stop)
+    (set! s.pending false))
+
   (contract rewrite
     (params (c (mut-ref Driver)) (s (mut-ref Substitution)) (root u64) (id u64))
     (returns bool)
     (uses linux (write c s))
-    (bounds (stack 720) (steps 6757029211)))
+    (bounds (stack 672) (steps 5580524581)))
 
   (fn rewrite (c s root id)
     (let first (u64 (next-index id)))
     (let end (separator c id))
     (let d (lookup-form c s (word c id) Tok.Macro))
-    (when (nonzero-word d)
-      (template c s id d)
-      (return true))
     (let count
       (or
         (matches-word (word c id) "field-count")
@@ -562,51 +605,63 @@
       (or
         (matches-word (word c id) "for-variants")
         (matches-word (word c id) "variant-count")))
-    (when (or count variants (matches-word (word c id) "for-fields"))
-      (when (and count (!= (next-index first) end)) (return false))
-      (require-form
-        (and (< first end) (or count (< (third-index first) end)))
-        "invalid reflection arguments")
-      (reflect c s root id variants count)
-      (return true))
     (let predicate (matches-word (word c id) "type-is"))
-    (when (or predicate (matches-word (word c id) "when-type"))
-      (let b (next c first))
-      (require-form (< b end) "expected two type operands")
-      (let tail (next c b))
-      (require-form (== (== tail end) predicate) "invalid type dispatch arity")
-      (let same (and (== (- b first) (- tail b)) (same-form c first b)))
-      (if predicate
+    (cond
+      (on (nonzero-word d)
         (body
-          (if same
-            (body
-              (text (mut-ref c.out) "true "))
-            (body
-              (text (mut-ref c.out) "false "))))
+          (begin-edit c s id)
+          (template c s id d)))
+      (on (or count variants (matches-word (word c id) "for-fields"))
         (body
-          (when same
-            (set! s.used 0)
-            (body-items c s tail end))))
-      (return true))
-    (when
-      (or
-        (matches-word (word c id) "stringify")
-        (and (matches-word (word c id) "type-name") (== end (next-index first))))
-      (when (kind-is c first Tok.Head) (return false))
-      (require-form
-        (and (== end (next-index first)) (kind-is c first Tok.Name))
-        "expected a symbol")
-      (byte (mut-ref c.out) 34)
-      (let n (at c.nodes first))
-      (text (mut-ref c.out) (window c.source n.start n.size))
-      (text (mut-ref c.out) "\" ")
-      (return true))
-    (when (matches-word (word c id) "concat")
-      (require-form (< first end) "empty identifier")
-      (set! s.part first)
-      (set! s.end end)
-      (return true))
-    false)
+          (when (and count (!= (next-index first) end)) (return false))
+          (require-form
+            (and (< first end) (or count (< (third-index first) end)))
+            "invalid reflection arguments")
+          (begin-edit c s id)
+          (reflect c s root id variants count)))
+      (on (or predicate (matches-word (word c id) "when-type"))
+        (body
+          (let b (next c first))
+          (require-form (< b end) "expected two type operands")
+          (let tail (next c b))
+          (require-form (== (== tail end) predicate) "invalid type dispatch arity")
+          (begin-edit c s id)
+          (let same (and (== (- b first) (- tail b)) (same-form c first b)))
+          (if predicate
+            (body
+              (if same
+                (body
+                  (text (mut-ref c.out) "true "))
+                (body
+                  (text (mut-ref c.out) "false "))))
+            (body
+              (when same
+                (set! s.used 0)
+                (body-items c s tail end))))))
+      (on
+        (or
+          (matches-word (word c id) "stringify")
+          (and (matches-word (word c id) "type-name") (== end (next-index first))))
+        (body
+          (when (kind-is c first Tok.Head) (return false))
+          (require-form
+            (and (== end (next-index first)) (kind-is c first Tok.Name))
+            "expected a symbol")
+          (begin-edit c s id)
+          (byte (mut-ref c.out) 34)
+          (text
+            (mut-ref c.out)
+            (window c.source (at c.nodes first start) (at c.nodes first size)))
+          (text (mut-ref c.out) "\" ")))
+      (on (matches-word (word c id) "concat")
+        (body
+          (require-form (< first end) "empty identifier")
+          (begin-edit c s id)
+          (set! s.part first)
+          (set! s.end end)))
+      (body
+        (return false)))
+    true)
 
   (contract index-forms
     (params (c (mut-ref Driver)) (tokens (mut-slice Token)) (files u64) (initial bool))
@@ -721,9 +776,14 @@
     (when (== s.index 0)
       (set! s.index root)
       (set! s.last-kind 0)
+      (set! s.verbatim (at c.files f start))
       (set! (at c.files f start) c.out.used))
+    (when s.pending (finish-edit c s))
     (let i s.index)
     (when (>= i end)
+      (text
+        (mut-ref c.out)
+        (window c.source s.verbatim (- (at c.files f end) s.verbatim)))
       (set! (at c.files f end) c.out.used)
       (set! s.file (next-index f))
       (set! s.index 0)
@@ -732,7 +792,14 @@
     (let parent (u64 (at c.nodes i flat)))
     (when (and (== parent root) (!= k Tok.Macro) (is-head (u32 k)))
       (set! s.last-kind k))
-    (when (and strip (== s.last-kind Tok.Import) (== (next-index i) end))
+    (when
+      (and strip
+        (== s.last-kind Tok.Import)
+        (== (next-index i) end)
+        (nonzero-word (& (at s.edited (>> f 6)) (module-bit f))))
+      (let start (at c.nodes i start))
+      (text (mut-ref c.out) (window c.source s.verbatim (- start s.verbatim)))
+      (set! s.verbatim start)
       (text (mut-ref c.out) "(const __blade_macros u64 0) "))
     (cond
       (on (and (== parent root) (== k Tok.Macro))
@@ -742,9 +809,7 @@
               (kind-is c (next-index i) Tok.Name)
               (is-head (u32 (kind c (second-index i))))
               (< (after-second c i) (separator c i))) "invalid macro definition")
-          (when (not strip)
-            (set! s.copy i)
-            (set! s.limit (next c i)))
+          (when strip (begin-edit c s i))
           (set! s.index (next c i))))
       (on
         (and strip
@@ -752,6 +817,7 @@
           (kind-is c parent Tok.Export)
           (!= (lookup-form c s (word c i) Tok.Macro) 0))
         (body
+          (begin-edit c s i)
           (set! s.index (next-index i))))
       (on
         (and
@@ -776,7 +842,6 @@
           (set! s.changed true)
           (set! s.index (next c i))))
       (body
-        (emit-token c i)
         (set! s.index (next-index i)))))
 
   (contract finish-pass (params (c (mut-ref Driver)) (changed bool)) (returns bool)

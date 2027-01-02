@@ -1077,12 +1077,79 @@
     (reject-tiers s c (args "@/bad" library) 3 "expected an expression")
     (return unit))
 
+  (contract macro-locations (params (s (mut-ref Launch)) (c (mut-ref Totals)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976)))
+
+  (fn macro-locations (s c)
+    (let proof
+      "(module A\n  (export main)\n  (import)\n\n  (contract main (params) (returns u64) (uses)\n    (bounds (stack 64) (steps 64))\n    (ensures (== result 0)))\n\n  (fn main ()\n    1))\n")
+    (let block
+      "(module A\n  (export)\n  (import)\n  (macro both (x y)\n    (body (assert x)\n          (assert y)))\n  (test \"positions\" ()\n    (assert true)\n    (both true\n          true)\n    (assert true)))\n")
+    (write-case s "@/unused" "(module B (export id) (import) (macro id (x) x))")
+    (write-case s "@/empty" "(module Empty (export) (import))")
+    (write-case s "@/omitted"
+      "(module Omitted (export) (import)\n  (when-type u64 bool (const Value u64 1)))")
+    (write-case s "@/proof" proof)
+    (write-case s "@/plain"
+      "(module T\n  (export)\n  (import)\n\n  (test \"preserve this\"\n    ()\n    (assert false)))\n")
+    (let imported (change-one proof "(import)" "(import B)"))
+    (write-case s "@/before" (change-one imported "    1)" "    (id 1))"))
+    (write-case s "@/after"
+      (change-one imported "(import B)"
+        "(import B)\n  (const Zero u64 (id\n    (id 0)))"))
+    (write-case s "@/block" block)
+    (write-case s "@/test-before"
+      (change-one block "(assert true)\n    (both" "(assert false)\n    (both"))
+    (write-case s "@/first-statement" (change-one block "(both true" "(both false"))
+    (write-case s "@/second-statement"
+      (change-one block "true)\n    (assert" "false)\n    (assert"))
+    (write-case s "@/test-after"
+      (change-one block "(assert true)))" "(assert false)))"))
+    (for i 0 2
+      (let tool (choose-text (== i 0) "build/blade1" "build/blade_rel"))
+      (execute s (args tool "check @/omitted") 0)
+      (execute s (args tool "check @/empty") 3)
+      (let syntax (join s.errors ""))
+      (execute s (args tool "check @/empty @/unused") 3)
+      (claim s c
+        (same s.errors syntax) "empty module must not gain a synthetic declaration")
+      (execute s (args tool "check @/proof") 6)
+      (let diagnostic (join s.errors ""))
+      (require s (has diagnostic "/proof:7:6") "unexpanded postcondition")
+      (execute s (args tool "check @/proof @/unused") 6)
+      (claim s c (same s.errors diagnostic) "unused macro changed E006")
+      (execute s (args tool "test @/plain") 255)
+      (let failed (join s.errors ""))
+      (require s (has failed "/plain:7:6") "unexpanded test")
+      (execute s (args tool "test @/plain @/unused") 255)
+      (claim s c (same s.errors failed) "unused macro changed failing test")
+      (execute s (args tool "check @/before @/unused") 6)
+      (claim s c (has s.errors "/before:7:6") "E006 before expansion")
+      (execute s (args tool "check test/blade/language/macro_rejected.fixture") 6)
+      (claim s c (has s.errors "macro_rejected.fixture:13:") "E006 at expansion")
+      (execute s (args tool "check @/after @/unused") 6)
+      (claim s c (has s.errors "/after:9:6") "E006 after nested expansion")
+      (execute s (args tool "test @/block") 0)
+      (execute s (args tool "test @/test-before") 255)
+      (claim s c (has s.errors "/test-before:8:6") "test before expansion")
+      (execute s (args tool "test @/first-statement") 255)
+      (claim s c
+        (has s.errors "/first-statement:9:") "first statement of expanded test macro")
+      (execute s (args tool "test @/second-statement") 255)
+      (claim s c
+        (has s.errors "/second-statement:9:") "second statement of expanded test macro")
+      (execute s (args tool "test @/test-after") 255)
+      (claim s c (has s.errors "/test-after:11:6") "test after multiline expansion")))
+
   (contract macro-cases (params (s (mut-ref Launch)) (c (mut-ref Totals)))
     (returns unit)
     (uses (trust Process.scoped-address) linux (write s c))
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976)))
 
   (fn macro-cases (s c)
+    (macro-locations s c)
     (let base "test/blade/language/macro_")
     (let hygiene (join base "hygiene.fixture"))
     (let manual (join base "manual.fixture"))
@@ -1116,7 +1183,10 @@
       (let tool (choose-text (== t 0) "build/blade_rel check" "build/blade_rel test"))
       (execute s (args tool catalog) 6)
       (require s
-        (has s.errors "unproved obligation in 'json-User'") "generated encoder proof")
+        (and
+          (has s.errors "error[E006]: proof lowering failed in 'main'")
+          (has s.errors "macro_user.fixture:22:18")
+          (has s.errors "(show-User name)")) "reflected call source location")
       (execute s (args tool "--std-dir @ @/scalar-macro") 0))
 
     (let (mut modes) (Cursor "dev release build"))
