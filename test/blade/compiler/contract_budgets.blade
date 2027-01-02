@@ -470,16 +470,6 @@
     (let budget-2 (get docs ds name))
     (return budget-2.step-limit))
 
-  (contract local (params (docs (slice Document)) (ds (slice Decl)) (name (slice u8)))
-    (returns u64)
-    (uses linux (read docs ds name))
-    (bounds (stack 4096) (steps 2199023255552)))
-
-  (fn local (docs ds name)
-    (let d (get docs ds name))
-    (let file (source-of docs d.file))
-    (return (descendants (ref file) d.code)))
-
   (contract exact
     (params (docs (slice Document)) (ds (slice Decl)) (name (slice u8)) (expected u64))
     (returns unit)
@@ -560,7 +550,13 @@
     (let root (source-of docs build.file))
     (let core-heap (plus (mapped (ref root) build.code) (plus workspace repeats)))
     (need (== core-heap build.heap-limit) "build-core mmap budget")
-    (let core (plus core-heap (mapped f first)))
+    (let certificate (get docs ds "check-certificate"))
+    (need
+      (and
+        (==
+          (plus (mapped (ref root) certificate.code) workspace) certificate.heap-limit)
+        (== core-heap certificate.heap-limit)) "certificate mmap budget")
+    (let (mut core) core-heap)
     (let (mut single) (type u64 0))
     (let (mut wasm) (type u64 0))
     (let (mut i) (type u64 first))
@@ -569,7 +565,11 @@
     (while (< i stop-i)
       (decreases (- stop-i i))
       (let bytes (mapped f i))
-      (when (!= i first) (set! single (plus single bytes)))
+      (if (and (== (kind f i) Tok.When) (contains f i "build-core") (> bytes 0))
+        (body
+          (set! core (plus core bytes)))
+        (body
+          (set! single (plus single bytes))))
       (let target (+ i 1))
       (let image
         (and
@@ -592,6 +592,9 @@
     (let emitter (get docs ds "portable-parsed"))
     (let portable (plus wasm (plus workspace emitter.heap-limit)))
     (let total (max2 core (max2 query (max2 native (max2 web portable)))))
+    (when (!= total d.heap-limit)
+      (field-count "heap=" total)
+      (text "\n"))
     (need (== total d.heap-limit) "main mmap budget")
     (return total))
 
@@ -682,40 +685,189 @@
     (exact docs ds name work)
     (return work))
 
-  (contract session-request
-    (params (docs (slice Document)) (ds (slice Decl)) (fallback u64)) (returns u64)
-    (uses linux (read docs ds))
-    (bounds (stack 16384) (steps 1125899906842624)))
+  (contract guarded-trips (params (f (ref Source)) (code u64) (loop-id u64))
+    (returns u64)
+    (uses linux (read f))
+    (bounds (stack 2048) (steps 1099511627776)))
 
-  (fn session-request (docs ds fallback)
-    (let files (times 128 (budget docs ds "revision-file")))
-    (let resolve-cost
-      (plus (budget docs ds "instantiate") (budget docs ds "prepare-modules")))
-    (let select-cost
-      (plus (budget docs ds "select-profile") (budget docs ds "index-visibility")))
-    (let tapes (plus (budget docs ds "cache-profile") (budget docs ds "begin-tapes")))
-    (let snapshots (times 2 (budget docs ds "copy-snapshot")))
-    (let prep
-      (plus snapshots (plus (plus files resolve-cost) (plus select-cost tapes))))
-    (let revision (plus prep (budget docs ds "assemble")))
-    (let rebuild
-      (plus
-        (times 258 (local docs ds "rebuild"))
-        (plus revision (plus fallback (budget docs ds "infer-stacks")))))
-    (need (<= rebuild (budget docs ds "rebuild")) "session revision charge")
-    (let refresh
-      (plus (budget docs ds "refresh-inputs") (budget docs ds "reset-workspace")))
-    (let publish (plus (budget docs ds "save") (budget docs ds "write-all")))
-    (let audit (plus (budget docs ds "audit-native") (budget docs ds "reset-driver")))
-    (let fixed (plus audit (plus refresh publish)))
-    (let request
-      (plus fixed (plus (local docs ds "publish-revision") (budget docs ds "rebuild"))))
-    (exact docs ds "publish-revision" request)
-    (let dispatch
-      (plus (times 129 (local docs ds "serve")) (budget docs ds "read-command")))
-    (let total (plus request dispatch))
-    (exact docs ds "serve" total)
-    (return total))
+  (fn guarded-trips (f code loop-id)
+    (let start (+ loop-id 2))
+    (let stop (+ start 1))
+    (let (mut trips) (type u64))
+    (if (== (kind f stop) Tok.Integer)
+      (body
+        (set! trips (number f stop)))
+      (body
+        (need (== (kind f stop) Tok.Name) "unsupported driver trip count")
+        (for i code loop-id
+          (when
+            (and
+              (or
+                (and
+                  (== (kind f i) Tok.Assert)
+                  (== (kind f (+ i 1)) Tok.Le)
+                  (== (end f i) (+ i 4)))
+                (and
+                  (== (kind f i) Tok.When)
+                  (== (kind f (+ i 1)) Tok.Gt)
+                  (== (end f (+ i 1)) (+ i 4))
+                  (== (kind f (+ i 4)) Tok.Body)
+                  (== (kind f (+ i 5)) Tok.Return)))
+              (== (kind f (+ i 2)) Tok.Name)
+              (same (word f (+ i 2)) (word f stop))
+              (== (kind f (+ i 3)) Tok.Integer))
+            (set! trips (number f (+ i 3)))))
+
+        (need (> trips 0) (word f stop))))
+    (when (== (kind f start) Tok.Name) (return trips))
+    (let lo (number f start))
+    (need (<= lo trips) "driver trip range")
+    (return (- trips lo)))
+
+  (contract arm-return
+    (params (docs (slice Document)) (ds (slice Decl)) (d Decl) (block-id u64))
+    (returns bool)
+    (uses linux (read docs ds d))
+    (bounds (stack 4096) (steps 1099511627776)))
+
+  (fn arm-return (docs ds d block-id)
+    (let file (source-of docs d.file))
+    (let f (ref file))
+    (let (mut tail) (+ block-id 1))
+    (let limit (end f block-id))
+    (when (>= tail limit) (return false))
+    (while (< (end f tail) limit)
+      (decreases (- limit tail))
+      (set! tail (end f tail)))
+
+    (return
+      (and
+        (== (kind f tail) Tok.Return)
+        (== (kind f (+ tail 1)) Tok.Head)
+        (< (resolve docs ds d (word f (+ tail 1))) (len ds)))))
+
+  (contract driver-span
+    (params
+      (docs (slice Document))
+      (ds (slice Decl))
+      (d Decl)
+      (first u64)
+      (stop u64)
+      (top bool)
+      (depth u64)) (returns u64)
+    (uses linux (read docs ds d))
+    (bounds (stack 524288) (steps 4611686018427387904)))
+
+  (fn driver-span (docs ds d first stop top depth)
+    (need (< depth 256) "driver branch nesting")
+    (let file (source-of docs d.file))
+    (let f (ref file))
+    (let next (+ depth 1))
+    (let metered (!= (meter-key f d) 0))
+    (let (mut cost) (type u64 1))
+    (let (mut j) first)
+    (let (mut statement) first)
+    (while (< j stop)
+      (decreases (- stop j))
+      (let entry (and top (== statement j)))
+      (when entry (set! statement (end f j)))
+      (let k (kind f j))
+      (when (and entry (== statement stop) (!= k Tok.Head) (not (is-statement k)))
+        (set! cost (plus cost 1)))
+      (need (!= k Tok.While) "unbounded driver loop")
+      (cond
+        (on (== k Tok.For)
+          (body
+            (let trips (guarded-trips f d.code j))
+            (let block-id (slot f j "body"))
+            (need (> block-id j) "missing driver loop body")
+            (let body-cost (driver-span docs ds d block-id (end f j) false next))
+            (set! cost (plus cost (plus 5 (times trips (plus 4 body-cost)))))
+            (set! j (end f j))))
+        (on (and metered (== k Tok.Body) (> (body-charge f j) 0))
+          (body
+            (let (mut arm) false)
+            (for i d.code j
+              (when (and (== (kind f i) Tok.When) (== (end f (+ i 1)) j))
+                (set! arm true)))
+
+            (let body-ticks (driver-span docs ds d (+ j 1) (end f j) false next))
+            (let debit (plus body-ticks (u64 (not arm))))
+            (when (> debit (body-charge f j))
+              (text (decl-name docs d))
+              (field-count " block=" (body-charge f j))
+              (field-count " wanted=" debit)
+              (text "\n")
+              (need false "undercharged driver block"))
+            (let overhead (select (== (kind f (+ j 1)) Tok.When) 12 8))
+            (set! cost (plus cost (+ overhead (u64 arm))))
+            (set! j (end f j))))
+        (on (and (not metered) (== k Tok.If))
+          (body
+            (let left (end f (+ j 1)))
+            (let right (end f left))
+            (let condition (plus 1 (driver-span docs ds d (+ j 1) left false next)))
+            (let yes (driver-span docs ds d left right false next))
+            (let no (driver-span docs ds d right (end f j) false next))
+            (set! cost (plus cost (plus condition (max2 yes no))))
+            (set! j (end f j))))
+        (on
+          (and
+            (not metered) entry
+            (== k Tok.When)
+            (< (end f j) stop)
+            (arm-return docs ds d (end f (+ j 1))))
+          (body
+            (let branch (end f (+ j 1)))
+            (let condition (plus 2 (driver-span docs ds d (+ j 1) branch false next)))
+            (let yes (driver-span docs ds d (+ branch 1) (end f j) false next))
+            (let no (driver-span docs ds d (end f j) stop true next))
+            (return (plus (- cost 1) (plus condition (max2 yes no))))))
+        (body
+          (when (== k Tok.Head)
+            (when entry (set! cost (plus cost 1)))
+            (let target (resolve docs ds d (word f j)))
+            (when (< target (len ds))
+              (let child (at ds target))
+              (let source (source-of docs child.file))
+              (let key (meter-key (ref source) child))
+              (if (== key 0)
+                (body
+                  (set! cost (plus cost child.step-limit)))
+                (body
+                  (let (mut prepaid) (type u64 0))
+                  (when (not metered)
+                    (set! prepaid
+                      (root-charge f d (+ j 1) (word (ref source) (+ key 2))))
+                    (need (>= prepaid child.step-limit) (decl-name docs child)))
+                  (let price
+                    (select (== (kind (ref source) (+ child.code 1)) Tok.When) 12 8))
+                  (set! cost (plus cost (plus prepaid price)))))))
+          (when (== k Tok.Body)
+            (let (mut child) (+ j 1))
+            (let limit (end f j))
+            (while (< child limit)
+              (decreases (- limit child))
+              (when (== (kind f child) Tok.Head) (set! cost (plus cost 1)))
+              (set! child (end f child))))
+          (let delta (normalized-work f j (+ j 1) 2))
+          (set! cost (- (plus cost delta) 1))
+          (set! j (+ j 1)))))
+
+    (return (- cost 1)))
+
+  (contract driver-budget
+    (params (docs (slice Document)) (ds (slice Decl)) (name (slice u8))) (returns u64)
+    (uses linux (read docs ds name))
+    (bounds (stack 589824) (steps 4611686018427387904)))
+
+  (fn driver-budget (docs ds name)
+    (let d (get docs ds name))
+    (let file (source-of docs d.file))
+    (let work
+      (plus 1 (driver-span docs ds d (+ d.code 1) (end (ref file) d.code) true 0)))
+    (exact docs ds name work)
+    (return work))
 
   (contract resources (params (docs (slice Document)) (ds (slice Decl))) (returns unit)
     (uses linux (read docs ds))
@@ -731,134 +883,45 @@
 
     (need (== checked 88) "missing backend step check")
     (let heap (mappings docs ds))
-    (let verify (proof-budget docs ds "verify"))
+    (let _ (proof-budget docs ds "verify"))
     (let _ (proof-budget docs ds "search-clauses"))
-    (let solve (proof-budget docs ds "solve"))
-    (let per (local docs ds "verify-body"))
-    (let body-cost
-      (plus
-        (plus (budget docs ds "vcgen") per)
-        (times 512 (plus (plus solve verify) per))))
-    (let backend
-      (plus
-        (plus (budget docs ds "link") (budget docs ds "prove"))
-        (plus (budget docs ds "replay-image") (local docs ds "backend"))))
-    (let eq (budget docs ds "equal-bytes"))
-    (let save (budget docs ds "save"))
-    (let front
-      (plus
-        (plus (budget docs ds "lex") (budget docs ds "parse"))
-        (plus
-          (budget docs ds "normalize")
-          (plus (budget docs ds "expand-control") (budget docs ds "check")))))
-    (let contracts (budget docs ds "portable-contracts"))
-    (let compile-cost
-      (plus
-        (plus front (plus backend contracts))
-        (plus
-          (times (+ 65536 256) (local docs ds "compile"))
-          (times 64 (plus (plus eq (budget docs ds "lower")) body-cost)))))
-    (let main-local (local docs ds "main"))
-    (let io (plus contracts (plus (times 5 eq) (times 1048578 main-local))))
-    (let native
-      (plus compile-cost
-        (plus (budget docs ds "probe-image") (plus (times 2 save) io))))
-    (let build (local docs ds "build-core"))
-    (let options (plus (budget docs ds "first-input") (budget docs ds "input-options")))
-    (let reset (budget docs ds "reset-driver"))
-    (let plan (local docs ds "read-plan"))
-    (let check-output (local docs ds "verify-output"))
-    (let per-file
-      (plus
-        (plus (budget docs ds "load-module") (local docs ds "load-inputs"))
-        (plus
-          (budget docs ds "missing")
-          (plus (budget docs ds "provider-path") (budget docs ds "provider-index")))))
-    (let load-fixed (plus (local docs ds "load-inputs") (budget docs ds "closed-row")))
-    (let load-inputs (plus (times 128 per-file) load-fixed))
-    (let assembled
-      (plus load-inputs
-        (plus (budget docs ds "assemble") (budget docs ds "finish-ghosts"))))
-    (let fallback (plus (budget docs ds "emit-wide") (budget docs ds "audit-native")))
-    (let view (plus (budget docs ds "public-view") (local docs ds "finish-audit")))
-    (let report (plus (budget docs ds "emit-clauses") (budget docs ds "send-output")))
-    (let finish (plus (times 128 view) report))
-    (let start (plus (budget docs ds "start-report") (budget docs ds "show-row")))
-    (let audit (plus start finish))
-    (let profile
-      (plus
-        (plus
-          (plus assembled check-output)
-          (plus (budget docs ds "select-profile") fallback))
-        (plus
-          (plus (budget docs ds "audit-diagnose") (budget docs ds "infer-stacks"))
-          (plus
-            (budget docs ds "audit-native")
-            (max2 audit
-              (max2
-                (budget docs ds "audit-diagnose")
-                (budget docs ds "profile-report")))))))
-    (let publish
-      (plus
-        (plus
-          (plus assembled check-output)
-          (plus (budget docs ds "select-profile") fallback))
-        (plus
-          (plus (budget docs ds "cache-profile") (budget docs ds "cache-prepare"))
-          (plus (budget docs ds "cache-finish") (budget docs ds "audit-native")))))
-    (let compare
-      (plus (budget docs ds "compatible-exports") (local docs ds "inspect-row")))
-    (let inspect
-      (plus
-        (plus assembled
-          (plus (budget docs ds "cache-prepare") (budget docs ds "cache-finish")))
-        (max2 (budget docs ds "inspect-query") (plus (times 128 compare) audit))))
-    (let select-cost (budget docs ds "select-row"))
-    (let fixed-row
-      (plus
-        (plus (plus load-fixed (budget docs ds "assemble")) (plus start report))
-        (plus (plus (budget docs ds "clear-row") reset) (plus select-cost build))))
-    (let visits (times 512 (plus per-file (plus view compare))))
-    (let all-rows (plus (times 8 fixed-row) visits))
-    (let catalog (plus (budget docs ds "ingest") (budget docs ds "plan-catalog")))
-    (let manifest
-      (plus
-        (budget docs ds "ingest")
-        (plus (budget docs ds "plan-rows") (times 3 (budget docs ds "sha256")))))
-    (let explicit
-      (plus
-        (plus (budget docs ds "expand-sources") reset)
-        (max2
-          (plus inspect (budget docs ds "prove-loaded"))
-          (max2 profile (plus publish select-cost)))))
-    (let batch
-      (plus
-        (plus
-          (plus plan (max2 manifest catalog))
-          (plus (budget docs ds "make-predictor") (plus options build)))
-        (max2 all-rows explicit)))
-    (let session
-      (plus
-        (plus (budget docs ds "make-predictor") options)
-        (plus build (session-request docs ds fallback))))
-    (let core (plus (budget docs ds "fresh-workspace") (max2 batch session)))
-    (let targets
-      (max2
-        (budget docs ds "wasm-build")
-        (plus (budget docs ds "portable-view") (budget docs ds "portable-parsed"))))
-    (let wasm (plus (plus targets save) io))
-    (let query
-      (max2 (budget docs ds "inspect-sources") (budget docs ds "mutate-sources")))
-    (let worst (max2 query (max2 native (max2 wasm (plus core save)))))
-    (let main-cost (plus worst (plus (times 141 eq) (times 142 main-local))))
-    (exact docs ds "load-inputs" load-inputs)
-    (exact docs ds "finish-audit" finish)
-    (exact docs ds "inspect-row" inspect)
-    (exact docs ds "build-core" core)
-    (exact docs ds "verify-body" body-cost)
-    (exact docs ds "backend" backend)
-    (exact docs ds "compile" compile-cost)
-    (exact docs ds "main" main-cost)
+    (let _ (proof-budget docs ds "solve"))
+    (let _ (driver-budget docs ds "verify-body"))
+    (let _ (driver-budget docs ds "backend"))
+    (let _ (driver-budget docs ds "compile"))
+    (let _ (driver-budget docs ds "check-certificate"))
+    (let _ (driver-budget docs ds "build-core"))
+    (let _ (driver-budget docs ds "prove-bundle"))
+    (let _ (driver-budget docs ds "prove-row"))
+    (let _ (driver-budget docs ds "probe-invariants"))
+    (let _ (driver-budget docs ds "load-inputs"))
+    (let _ (driver-budget docs ds "meter-expand-sources"))
+    (let _ (driver-budget docs ds "expand-buffered-work"))
+    (let _ (driver-budget docs ds "compatible-exports"))
+    (let _ (driver-budget docs ds "check-pure"))
+    (let _ (driver-budget docs ds "check-types"))
+    (let _ (driver-budget docs ds "check-limits"))
+    (let _ (driver-budget docs ds "fx-entry"))
+    (let _ (driver-budget docs ds "public-view"))
+    (let _ (driver-budget docs ds "clause-view"))
+    (let _ (driver-budget docs ds "emit-clauses"))
+    (let _ (driver-budget docs ds "inspect-instances"))
+    (let _ (driver-budget docs ds "cost-report"))
+    (let _ (driver-budget docs ds "profile-report"))
+    (let _ (driver-budget docs ds "serve"))
+    (let _ (driver-budget docs ds "publish-revision"))
+    (let _ (driver-budget docs ds "rebuild"))
+    (let _ (driver-budget docs ds "assemble"))
+    (let _ (driver-budget docs ds "compile-row"))
+    (let _ (driver-budget docs ds "inspect-row"))
+    (let _ (driver-budget docs ds "finish-audit"))
+    (let _ (driver-budget docs ds "build-core-work"))
+    (let _ (driver-budget docs ds "load-program"))
+    (let _ (driver-budget docs ds "prove-bundle-work"))
+    (let _ (driver-budget docs ds "verify-batch"))
+    (let _ (driver-budget docs ds "verify-source"))
+    (let _ (driver-budget docs ds "replay-page"))
+    (let main-cost (driver-budget docs ds "main"))
     (field-count "backend_step_checks=" checked)
     (field-count " main_heap=" heap)
     (field-count " main_step_ceiling=" main-cost)
