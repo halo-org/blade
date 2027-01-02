@@ -653,18 +653,17 @@
     (sort u32)
     (site u32))
 
-  (contract locate-member (params (s (ref State)) (t u32) (i u32) (offset u32))
-    (returns Member)
+  (contract locate-member
+    (params (s (ref State)) (t u32) (i u32) (offset u32) (size u32)) (returns Member)
     (uses (read s))
     (bounds (stack 384) (heap 0) (steps 224980)))
 
-  (fn locate-member (s t i offset)
+  (fn locate-member (s t i offset size)
     (let d (declaration s t))
     (when (or (>= i (len s.tree)) (!= (node-kind s d) Tok.Struct))
       (return (Member 0 0 0 0)))
     (let end (after s d))
     (let (mut p) (type u32 (fields s d)))
-    (let size (- (at s.tree i size) offset))
     (for j 0 128
       (invariant (<= j 128))
       (when (>= p end) (return (Member 0 0 0 0)))
@@ -680,9 +679,29 @@
     (bounds (stack 488) (heap 0) (steps 231213)))
 
   (fn member (s t i offset)
-    (let m (locate-member s t i offset))
+    (when (>= i (len s.tree)) (return (Member 0 0 0 0)))
+    (let m (locate-member s t i offset (- (at s.tree i size) offset)))
     (when (== m.owner 0) (return m))
     (Member m.owner m.ordinal (type-at s (+ m.site 1)) m.site))
+
+  (contract first-member (params (s (ref State)) (t u32) (i u32) (offset u32))
+    (returns Member)
+    (uses (read s))
+    (bounds (stack 520) (heap 0) (steps 230000)))
+
+  (fn first-member (s t i offset)
+    (let n (u64 (at s.tree i size)))
+    (when (or (> n 64) (>= offset n)) (return (Member 0 0 0 0)))
+    (let start (at s.tree i start))
+    (let (mut split) (type u32 (u32 n)))
+    (assert (<= n 64))
+    (for j offset n
+      (invariant (<= j n))
+      (when (and (< j split) (== (at s.src (+ j start)) 46)) (set! split (u32 j))))
+
+    (let entry (locate-member s t i offset (- split offset)))
+    (when (== entry.owner 0) (return (Member 0 0 0 0)))
+    (Member entry.owner entry.ordinal (type-at s (+ entry.site 1)) entry.site))
 
   (contract project (params (m Member) (value u32) (i u32) (s (mut-ref State)))
     (returns u32)
@@ -1063,7 +1082,7 @@
   (contract name-value
     (params (i u32) (prior bool) (ctx (ref Context)) (s (mut-ref State))) (returns u32)
     (uses (read ctx) (write s))
-    (bounds (stack 760) (heap 0) (steps 857352)))
+    (bounds (stack 760) (heap 0) (steps 680000)))
 
   (fn name-value (i prior ctx s)
     (let (mut d) (type u32 (resolved s i)))
@@ -1085,19 +1104,28 @@
     (when (and (!= split 0) (!= (node-kind s d) Tok.Const))
       (let (mut head) (type u32 d))
       (when (== head 0) (set! head (prefix s ctx i split)))
-      (when (== head 0)
-        (let tag (variant s i split 0))
-        (when (and (!= tag 0) (== (payloads s tag) (after s tag)))
+      (if (== head 0)
+        (body
+          (let tag (variant s i split 0))
+          (when (or (== tag 0) (!= (payloads s tag) (after s tag)))
+            (return (reject LowerError.Binding i s)))
           (let owner (parent s tag))
           (remember i (+ owner GhostSort.NodeBase) s)
-          (return (construct owner tag 0 0 s))))
-      (when (or (== head 0) (and prior (== (node-kind s head) Tok.Contract)))
-        (return (reject LowerError.Binding i s)))
-      (let base (sort-of s head))
-      (let m (member s base i (+ split 1)))
-      (remember i m.sort s)
-      (let expr (binding-value head i prior ctx s))
-      (return (project m expr i s)))
+          (return (construct owner tag 0 0 s)))
+        (body
+          (when (and prior (== (node-kind s head) Tok.Contract))
+            (return (reject LowerError.Binding i s)))
+          (let offset (+ split 1))
+          (let (mut m) (first-member s (sort-of s head) i offset))
+          (when (== m.owner 0) (return (reject LowerError.Value i s)))
+          (let (mut expr) (type u32 (binding-value head i prior ctx s)))
+          (let next (+ offset (at s.tree m.site size)))
+          (when (< next (at s.tree i size))
+            (when (reference s m.sort) (return (reject LowerError.Binding i s)))
+            (set! expr (project m expr i s))
+            (set! m (member s m.sort i (+ next 1))))
+          (remember i m.sort s)
+          (return (project m expr i s)))))
     (let t (sort-of s d))
     (remember i t s)
     (return (binding-value d i prior ctx s)))
@@ -2898,7 +2926,7 @@
             (== k Tok.Head)
             (or
               (== (node-kind s (resolved s id)) Tok.Contract)
-              (and (== (resolved s id) 0) (== (sort-of s id) GhostSort.I64)))))
+              (!= (scalar (sort-of s id)) 0))))
         (set! slot (find-slot s id)))
       (if (and (not up) (== slot SsaAbsent) (> limit (+ id 1)))
         (body
@@ -3066,7 +3094,7 @@
 
   (contract embedded-views (params (s (ref State)) (t u32)) (returns u64)
     (uses (read s))
-    (bounds (stack 552) (heap 0) (steps 4930549)))
+    (bounds (stack 552) (heap 0) (steps 4810000)))
 
   (fn embedded-views (s t)
     (let d (declaration s t))
@@ -3147,6 +3175,9 @@
       (set! expr (transfer t actual expr s))
       (let kind (node-kind s (+ p 1)))
       (let write (or (writable s modes p) (and effect (== kind Tok.MutSlice))))
+      (let embedded (embedded-views s t))
+      (let read-ref
+        (and (not write) (== embedded 0) (reference s t) (word s (+ p 1) "ref")))
       (when
         (and effect
           (or
@@ -3154,7 +3185,11 @@
             (and
               (or (== kind Tok.Slice) (== kind Tok.MutSlice))
               (== (scalar (element-type s t)) 0))
-            (and (== (scalar t) 0) (!= kind Tok.MutSlice) (!= kind Tok.Slice))))
+            (and
+              (== (scalar t) 0)
+              (!= kind Tok.MutSlice)
+              (!= kind Tok.Slice)
+              (not read-ref))))
         (return (u64 (reject LowerError.Unsupported p s))))
       (when
         (and
@@ -3165,13 +3200,12 @@
           (word s actual "window"))
         (when (not effect) (set! expr (snapshot expr sort s)))
         (set! actual (+ actual 1)))
-      (let embedded (embedded-views s t))
       (when
         (or
           (and (!= embedded 0) (not (reference s t)))
           (and write s.overlap (or (>= sort SsaSequence) (!= embedded 0))))
         (return (u64 (reject LowerError.Binding actual s))))
-      (let decl (resolved s actual))
+      (let (mut decl) (type u32 (resolved s actual)))
       (let literal
         (and
           (== (at s.exprs expr op) SsaLeaf.Bytes)
@@ -3179,12 +3213,17 @@
           (>= t GhostSort.NodeBase)
           (== (node-kind s (- t GhostSort.NodeBase)) Tok.Slice)))
       (when (and (not literal) (or (reference s t) (>= sort SsaSequence)))
+        (let split (dot s actual))
+        (when (and read-ref (!= split 0) (== decl 0))
+          (assert (>= fuel.left 145600))
+          (set! fuel.left (- fuel.left 145600))
+          (set! decl (prefix s (ref empty) actual split)))
         (let root-id (find-slot s decl))
         (let overlap (bit root-id))
         (when
           (or
             (== overlap 0)
-            (!= (dot s actual) 0)
+            (and (!= split 0) (not read-ref))
             (!= (node-kind s actual) Tok.Name)
             (!= (& mask overlap) 0)
             (and write (!= (& borrowed overlap) 0)))
@@ -3664,12 +3703,6 @@
     (let d (resolved s id))
     (when (and (== (node-kind s id) Tok.Head) (== (node-kind s d) Tok.Contract))
       (return (invoke fuel id d s)))
-    (when
-      (and
-        (== (node-kind s id) Tok.Head)
-        (or (== d 0) (== (node-kind s (parent s d)) Tok.Effect)))
-      (let target (effect-target s id))
-      (when (!= target 0) (return (effect-call fuel id target s))))
     (let (mut host) (type u32 id))
     (let first (+ id 1))
     (let end (after s id))
@@ -3688,13 +3721,31 @@
             (>= op ProofOp.Eq)
             (<= op ProofOp.Lt)
             (< right end)
-            (== (node-kind s right) Tok.Integer)
+            (or
+              (== (node-kind s right) Tok.Integer)
+              (and
+                (!= (dot s first) 0)
+                (== (node-kind s right) Tok.Name)
+                (== (dot s right) 0)
+                (!= (scalar (sort-of s (resolved s right))) 0)))
             (== (after s right) end)))
         (set! host first)))
+    (let callee (resolved s host))
     (when
       (and
         (== (node-kind s host) Tok.Head)
-        (== (resolved s host) 0)
+        (or
+          (== callee 0)
+          (== (node-kind s (parent s callee)) Tok.Effect)
+          (and (== (node-kind s (parent s callee)) Tok.Export) (== (global s host) 0))))
+      (let target (effect-target s host))
+      (when (!= target 0)
+        (let result (effect-call fuel host target s))
+        (when (== host id) (return result))))
+    (when
+      (and
+        (== (node-kind s host) Tok.Head)
+        (== callee 0)
         (== (global s host) 0)
         (or (word s host "read") (word s host "write") (word s host "clock_gettime")))
       (let result (host-io fuel host s))
@@ -4080,29 +4131,40 @@
   (contract assign (params (fuel (mut-ref LowerFuel)) (id u32) (s (mut-ref State)))
     (returns unit)
     (uses (write fuel s))
-    (bounds (stack 11800) (heap 0) (steps 294188791)))
+    (bounds (stack 11800) (heap 0) (steps 293820000)))
 
   (fn assign (fuel id s)
-    (assert (>= fuel.left 294188791))
-    (set! fuel.left (- fuel.left 294188791))
+    (assert (>= fuel.left 293820000))
+    (set! fuel.left (- fuel.left 293820000))
     (let dest (+ id 1))
     (let rhs (after s dest))
     (let indexed (== (node-kind s dest) Tok.At))
     (let target (+ dest (u32 indexed)))
     (let index (after s target))
     (let (mut m) (type Member))
+    (let (mut field) (type Member))
     (let (mut d) (type u32 (resolved s target)))
     (let (mut dotted) (type bool false))
     (when (== (node-kind s target) Tok.Name)
       (let (mut ctx) (type Context))
       (let split (dot s target))
       (when (!= split 0)
+        (assert (>= fuel.left 608000))
+        (set! fuel.left (- fuel.left 608000))
         (set! dotted true)
         (when (== d 0) (set! d (prefix s (ref ctx) target split)))
         (let t (sort-of s d))
-        (set! m (member s t target (+ split 1)))
+        (let offset (+ split 1))
+        (set! m (first-member s t target offset))
         (when (== m.owner 0)
-          (let _ (reject LowerError.Binding target s)))))
+          (let _ (reject LowerError.Binding target s))
+          (return unit))
+        (let next (+ offset (at s.tree m.site size)))
+        (when (< next (at s.tree target size))
+          (set! field (member s m.sort target (+ next 1)))
+          (when (or indexed (== field.owner 0))
+            (let _ (reject LowerError.Binding target s))
+            (return unit)))))
     (let slot (mutable-slot d target s))
     (let native (sort-of s d))
     (let (mut t) (type u32 native))
@@ -4127,7 +4189,6 @@
       (or (reference s t) (>= (logical s t) SsaSequence) (!= (embedded-views s t) 0))
       (let _ (reject LowerError.Binding dest s))
       (return unit))
-    (let (mut field) (type Member))
     (when (and indexed (!= (after s index) rhs))
       (assert (>= fuel.left 243000))
       (set! fuel.left (- fuel.left 243000))
@@ -4140,12 +4201,12 @@
         (let _ (reject LowerError.Unsupported dest s))
         (return unit))
       (set! field (member s t label 0))
-      (when
-        (or
-          (== field.owner 0)
-          (reference s field.sort)
-          (>= (logical s field.sort) SsaSequence))
+      (when (== field.owner 0)
         (let _ (reject LowerError.Binding label s))
+        (return unit)))
+    (when (!= field.owner 0)
+      (when (or (reference s field.sort) (>= (logical s field.sort) SsaSequence))
+        (let _ (reject LowerError.Binding dest s))
         (return unit))
       (set! t field.sort))
     (let term (value fuel rhs s))
@@ -4168,10 +4229,15 @@
       (let guard (domain xs pos true s))
       (demand guard s))
     (when (!= field.owner 0)
-      (assert (>= fuel.left 143588000))
-      (set! fuel.left (- fuel.left 143588000))
-      (let row (binary ProofOp.At xs pos s))
-      (set! x (record-value field row x dest s)))
+      (assert (>= fuel.left 143602000))
+      (set! fuel.left (- fuel.left 143602000))
+      (let (mut inner) (type u32 SsaAbsent))
+      (if (== pos SsaAbsent)
+        (body
+          (set! inner (project m obj dest s)))
+        (body
+          (set! inner (binary ProofOp.At xs pos s))))
+      (set! x (record-value field inner x dest s)))
     (cond
       (on (!= m.owner 0)
         (body
