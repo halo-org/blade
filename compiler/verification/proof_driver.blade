@@ -57,7 +57,7 @@
     (when (== hint StepHint.Lemma)
       (return "by requires a checked lemma with matching arguments"))
     (when (== hint StepHint.Precondition)
-      (return "prove preconditions before by; avoid partial terms in requires"))
+      (return "prove call preconditions from earlier facts or guard this application"))
     (when (or (== hint StepHint.Decrease) (== hint StepHint.Induction))
       (return "prove a strictly smaller nonnegative induction measure"))
     (when (== hint StepHint.Quantifier)
@@ -894,7 +894,7 @@
       (query (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns u32)
     (uses (read values source) (write s query plan))
-    (bounds (stack 1200) (heap 0) (steps 36528957)))
+    (bounds (stack 1192) (heap 0) (steps 36528957)))
 
   (fn application (i values s source query plan)
     (when (record-at i source)
@@ -924,12 +924,6 @@
       (return (struct-field elem name s source query)))
     (let code (operator i source))
     (let k (kind i source))
-    (when
-      (and
-        (== k Tok.Head)
-        (== (kind (bound i source) source) Tok.SpecFn)
-        (!= (find-slot (bound i source) Tok.Requires source) 0))
-      (return (fail StepHint.Precondition s)))
     (let sort (sort-id i source))
     (when (== sort 0) (return (fail StepHint.Command s)))
     (let (mut args) (type (array u32 8)))
@@ -943,6 +937,16 @@
         (set! count (+ count 1))))
 
     (when (!= pos end) (return (fail StepHint.Capacity s)))
+    (when
+      (and
+        (== k Tok.Head)
+        (== (bound i source) 0)
+        (spelling i "u8" source)
+        (== count 1)
+        (== (kind (+ i 1) source) Tok.Integer)
+        (== (field-at query (at args 0) 5) 0)
+        (<= (field-at query (at args 0) 2) 255))
+      (return (at args 0)))
     (when (unsigned-cast i source)
       (when
         (or
@@ -1007,7 +1011,7 @@
       (query (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns u32)
     (uses (read values source) (write s query plan))
-    (bounds (stack 3408) (heap 0) (steps 79986936)))
+    (bounds (stack 3696) (heap 0) (steps 72600000)))
 
   (fn quantified (i values s source query plan)
     (let group-id (+ i 1))
@@ -1054,13 +1058,73 @@
     (when (== (kind i source) Tok.Exists) (set! code ProofOp.Exists))
     (let count (u64 (- body-id group-id)))
     (assert (<= count 128))
+    (let (mut names) (type (array u32 64)))
+    (let (mut used) (type u32 0))
     (for j 1 count
       (let name (- body-id (u32 j)))
       (when (== (at source.facts name parent) group-id)
-        (let x (local name false s))
+        (when (>= used 64) (return (fail StepHint.Quantifier s)))
+        (set! (at names used) name)
+        (set! used (+ used 1))))
+
+    (for j 0 64
+      (when (< j used)
+        (let x (local (at names j) false s))
         (set! result-id (pair code x result-id s query))))
 
     (return result-id))
+
+  (contract require-term
+    (params
+      (t u32)
+      (s (mut-ref Work))
+      (source (ref ProofSource))
+      (query (mut-ref SmtInput))
+      (plan (mut-ref DriverPlan))) (returns bool)
+    (uses (read source) (write s query plan))
+    (bounds (stack 544) (heap 0) (steps 850000)))
+
+  (fn require-term (t s source query plan)
+    (when (and (!= s.guard Missing) (== (op query t) ProofOp.Le))
+      (let value (child query t 1))
+      (let zero (child query t 0))
+      (when
+        (and
+          (== (field-at query value 0) ProofKind.Const)
+          (== (field-at query value 5) 0)
+          (== zero (constant 2 0 s query)))
+        (return (emit ProofTactic.Show t 0 0 s source query plan)))
+      (when
+        (and
+          (== (op query value) ProofOp.Sub)
+          (== zero (constant 2 0 s query))
+          (== (child query value 1) (constant 2 1 s query)))
+        (let positive (pair ProofOp.Lt zero (child query value 0) s query))
+        (let below (pair ProofOp.Lt value zero s query))
+        (return
+          (emit ProofTactic.LinearCut
+            (guarded t s query) positive below s source query plan))))
+    (return (show-term t s source query plan)))
+
+  (struct Domain
+    (root u32)
+    (base u32)
+    (site u32)
+    (depth u32))
+
+  (struct Path
+    (guard u32)
+    (header bool)
+    (snapshot bool))
+
+  (contract extend-guard
+    (params (fact u32) (s (mut-ref Work)) (query (mut-ref SmtInput))) (returns unit)
+    (uses (write s query))
+    (bounds (stack 384) (steps 120850)))
+
+  (fn extend-guard (fact s query)
+    (when (!= s.guard Missing) (set! fact (pair ProofOp.And s.guard fact s query)))
+    (set! s.guard fact))
 
   (contract expression
     (params
@@ -1070,91 +1134,183 @@
       (query (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns u32)
     (uses (read source) (write s query plan))
-    (bounds (stack 4440) (heap 0) (steps 20105307359)))
+    (bounds (stack 6184) (heap 0) (steps 19200000000)))
 
   (fn expression (root s source query plan)
-    (let n (u64 (- (stop root source) root)))
-    (when (or (== n 0) (> n 128)) (return (fail StepHint.Capacity s)))
     (let saved s.depth)
+    (let outer s.guard)
     (let (mut values) (type (array u32 128)))
-    (let (mut header) (type (array bool 128)))
-    (let (mut snapshot) (type (array bool 128)))
-    (let (mut old-end) (type u32 0))
-    (let (mut skip) (type u32 0))
-    (assert (<= n 128))
-    (for j 0 n
-      (let i (+ root (u32 j)))
-      (when (== (kind i source) Tok.Group) (set! skip (stop i source)))
-      (set! (at header j) (< i skip))
-      (when (== (kind i source) Tok.Old) (set! old-end (stop i source)))
-      (set! (at snapshot j) (< i old-end))
-      (let p (at source.facts i parent))
-      (when
-        (or
-          (and (== (kind p source) Tok.Group) (== (kind i source) Tok.Head))
-          (and
-            (== (kind i source) Tok.Name)
-            (== i (+ p 1))
-            (or (== (kind p source) Tok.Exists) (== (kind p source) Tok.Forall))))
-        (let domain (at source.facts i sort))
-        (when
-          (and
-            (== (kind p source) Tok.Group)
-            (!= domain GhostSort.Int)
-            (!= domain GhostSort.Bool))
-          (return (fail StepHint.Quantifier s)))
-        (let x (fresh (sort-id i source) s query))
-        (when (not (bind i x x s query)) (return Missing))))
-
-    (for j 0 n
-      (let index (- (- n 1) j))
-      (let i (+ root (u32 index)))
+    (let (mut paths) (type (array Path 128)))
+    (let (mut domains) (type (array Domain 32)))
+    (let (mut count) (type u32 0))
+    (let (mut base) (type u32 0))
+    (let (mut i) root)
+    (let (mut up) false)
+    (let model (== (kind source.function source) Tok.SpecFn))
+    (for step 0 256
+      (let (mut index) (+ base (- i root)))
+      (when (or (>= index 128) (>= i (len source.nodes)) (<= (stop i source) i))
+        (return (fail StepHint.Capacity s)))
       (let k (kind i source))
-      (let p (at source.facts i parent))
-      (let (mut t) (type u32 Missing))
-      (cond
-        (on (at header index) (body (set! t Missing)))
-        (on (and (record-at p source) (== (+ i 1) (stop p source)))
-          (body
-            (set! t Missing)))
-        (on
-          (and
-            (== k Tok.Name)
-            (== i (+ p 1))
-            (or (== (kind p source) Tok.Exists) (== (kind p source) Tok.Forall)))
-          (body
-            (set! t (local i false s))))
-        (on
-          (and
-            (== k Tok.Name)
-            (== (kind p source) Tok.Head)
-            (!= (variant (bound p source) source) 0)
-            (or (spelling p "is" source) (spelling p "payload" source))
-            (== i (stop (+ p 1) source)))
-          (body
-            (set! t Missing)))
-        (on (and (== k Tok.Name) (!= (variant (bound i source) source) 0))
-          (body
-            (set! t (enum-expression i (window values 0 0) s source query plan))))
-        (on (== k Tok.Name)
-          (body
-            (set! t (identifier i (at snapshot index) s source query))))
-        (on (== k Tok.Integer) (body (set! t (numeral i s source query))))
-        (on (== k Tok.True) (body (set! t (constant 1 1 s query))))
-        (on (== k Tok.False) (body (set! t (constant 1 0 s query))))
-        (on (== k Tok.Old) (body (set! t (at values (+ index 1)))))
-        (on (or (== k Tok.Forall) (== k Tok.Exists))
-          (body
-            (set! t
-              (quantified i (window values index (- n index)) s source query plan))))
+      (let (mut p) (at source.facts i parent))
+      (when (not up)
+        (let (mut header) (== k Tok.Group))
+        (let (mut snapshot) (== k Tok.Old))
+        (when (!= i root)
+          (when (or (< p root) (>= p i)) (return (fail StepHint.Context s)))
+          (let path (at paths (+ base (- p root))))
+          (set! header (or header path.header))
+          (set! snapshot (or snapshot path.snapshot)))
+        (set! (at paths index) (Path s.guard header snapshot))
+        (when
+          (or
+            (and (== (kind p source) Tok.Group) (== k Tok.Head))
+            (and
+              (== k Tok.Name)
+              (== i (+ p 1))
+              (or (== (kind p source) Tok.Exists) (== (kind p source) Tok.Forall))))
+          (let domain (at source.facts i sort))
+          (when
+            (and
+              (== (kind p source) Tok.Group)
+              (!= domain GhostSort.Int)
+              (!= domain GhostSort.Bool))
+            (return (fail StepHint.Quantifier s)))
+          (let x (fresh (sort-id i source) s query))
+          (when (not (bind i x x s query)) (return Missing))))
+      (if (and (not up) (< (+ i 1) (stop i source)))
         (body
-          (set! t
-            (application i (window values index (- n index)) s source query plan))))
-      (when (!= s.hint StepHint.None) (return Missing))
-      (set! (at values index) t))
+          (set! i (+ i 1)))
+        (body
+          (set! s.guard (at paths index guard))
+          (let (mut t) (type u32 Missing))
+          (let (mut req) (type u32 0))
+          (if (and (== i root) (!= count 0))
+            (body
+              (set! count (- count 1))
+              (let caller (at domains count))
+              (set! root caller.root)
+              (set! base caller.base)
+              (set! i caller.site)
+              (set! s.depth caller.depth)
+              (set! p (at source.facts i parent))
+              (set! index (+ base (- i root)))
+              (set! t (at values index)))
+            (body
+              (cond
+                (on (at paths index header) (body (set! t Missing)))
+                (on (and (record-at p source) (== (+ i 1) (stop p source)))
+                  (body
+                    (set! t Missing)))
+                (on
+                  (and
+                    (== k Tok.Name)
+                    (== i (+ p 1))
+                    (or
+                      (== (kind p source) Tok.Exists)
+                      (== (kind p source) Tok.Forall)))
+                  (body
+                    (set! t (local i false s))))
+                (on
+                  (and
+                    (== k Tok.Name)
+                    (== (kind p source) Tok.Head)
+                    (!= (variant (bound p source) source) 0)
+                    (or (spelling p "is" source) (spelling p "payload" source))
+                    (== i (stop (+ p 1) source)))
+                  (body
+                    (set! t Missing)))
+                (on (and (== k Tok.Name) (!= (variant (bound i source) source) 0))
+                  (body
+                    (set! t
+                      (enum-expression i (window values 0 0) s source query plan))))
+                (on (== k Tok.Name)
+                  (body
+                    (set! t (identifier i (at paths index snapshot) s source query))))
+                (on (== k Tok.Integer) (body (set! t (numeral i s source query))))
+                (on (== k Tok.True) (body (set! t (constant 1 1 s query))))
+                (on (== k Tok.False) (body (set! t (constant 1 0 s query))))
+                (on (or (== k Tok.Old) (and model (== k Tok.Body)))
+                  (body
+                    (set! t (at values (+ index 1)))))
+                (on (and model (== k Tok.If))
+                  (body
+                    (set! t (fresh (sort-id i source) s query))))
+                (on (or (== k Tok.Forall) (== k Tok.Exists))
+                  (body
+                    (set! t
+                      (quantified i
+                        (window values index (- 128 index)) s source query plan))))
+                (body
+                  (set! t
+                    (application i
+                      (window values index (- 128 index)) s source query plan))))
+              (when (!= s.hint StepHint.None) (return Missing))
+              (set! (at values index) t)
+              (when (== k Tok.Head)
+                (let (mut d) (bound i source))
+                (when (== (kind d source) Tok.Fn) (set! d (bound d source)))
+                (when
+                  (or (== (kind d source) Tok.Contract) (== (kind d source) Tok.SpecFn))
+                  (when (== (kind d source) Tok.Contract)
+                    (set! d (lower-signature source.nodes source.facts d))
+                    (when (== d 0) (return (fail StepHint.Context s))))
+                  (set! req (find-slot d Tok.Requires source))
+                  (when (!= req 0)
+                    (when (== count 32) (return (fail StepHint.Capacity s)))
+                    (set! (at domains count) (Domain root base i s.depth))
+                    (set! count (+ count 1))
+                    (let start (field-at query t 3))
+                    (let width (field-at query t 4))
+                    (when
+                      (or
+                        (> (+ (u64 start) width) query.nc)
+                        (not
+                          (params-for d
+                            (window query.children start width) s source query)))
+                      (return (fail StepHint.Precondition s))))))))
+          (if (!= req 0)
+            (body
+              (set! base (+ index 1))
+              (set! root req)
+              (set! i req)
+              (set! up false))
+            (body
+              (when (== i root)
+                (set! s.depth saved)
+                (set! s.guard outer)
+                (return t))
+              (let parent (kind p source))
+              (when (== parent Tok.Requires)
+                (when (not (require-term t s source query plan)) (return Missing))
+                (set! (at plan.sites (- plan.count 1)) (at domains (- count 1) site))
+                (set! (at plan.hints (- plan.count 1)) StepHint.Precondition))
+              (let end (stop i source))
+              (set! up (== end (stop p source)))
+              (if up
+                (body
+                  (set! i p))
+                (body
+                  (when
+                    (or
+                      (== parent Tok.And)
+                      (== parent Tok.Requires)
+                      (and (== parent Tok.Head) (== (operator p source) ProofOp.Imp)))
+                    (extend-guard t s query))
+                  (when (== parent Tok.Or)
+                    (extend-guard (one ProofOp.Not 1 t s query) s query))
+                  (when (and model (== parent Tok.If))
+                    (let first (+ p 1))
+                    (if (== i first)
+                      (body
+                        (extend-guard t s query))
+                      (body
+                        (let test-id (at values (+ base (- first root))))
+                        (set! s.guard (at paths (+ base (- p root)) guard))
+                        (extend-guard (one ProofOp.Not 1 test-id s query) s query))))
+                  (set! i end))))))))
 
-    (set! s.depth saved)
-    (return (at values 0)))
+    (return (fail StepHint.Capacity s)))
 
   (contract substitute
     (params
@@ -1397,7 +1553,7 @@
       (query (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns u32)
     (uses (read source) (write args s query plan))
-    (bounds (stack 4544) (heap 0) (steps 160842459341)))
+    (bounds (stack 6288) (heap 0) (steps 160842459341)))
 
   (fn actuals (site args s source query plan)
     (let (mut i) (+ site 2))
@@ -1422,7 +1578,7 @@
       (query (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns u32)
     (uses (read source) (write s query plan))
-    (bounds (stack 4576) (heap 0) (steps 20106280181)))
+    (bounds (stack 6320) (heap 0) (steps 20106280181)))
 
   (fn arm-value (term tag pattern s source query plan)
     (let saved s.depth)
@@ -1459,7 +1615,7 @@
       (query (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns u32)
     (uses (read args source) (write s query plan))
-    (bounds (stack 4928) (heap 0) (steps 663556759133)))
+    (bounds (stack 6672) (heap 0) (steps 350000000000)))
 
   (fn match-value (site call-id args s source query plan)
     (let term (expression (+ site 1) s source query plan))
@@ -1531,7 +1687,7 @@
       (query (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns u32)
     (uses (read source) (write s query plan))
-    (bounds (stack 5208) (heap 0) (steps 683662207641)))
+    (bounds (stack 6984) (heap 0) (steps 670000000000)))
 
   (fn definition-equation (d call-id s source query plan)
     (when
@@ -1551,6 +1707,15 @@
     (let ret (find-slot d Tok.Returns source))
     (when (== ret 0) (return (fail StepHint.Context s)))
     (let (mut body-id) (stop ret source))
+    (when (== (kind body-id source) Tok.Requires)
+      (let saved-guard s.guard)
+      (set! s.guard Missing)
+      (let pre (clause-term body-id s source query plan))
+      (when (not (show-term pre s source query plan))
+        (return (fail StepHint.Precondition s)))
+      (set! (at plan.hints (- plan.count 1)) StepHint.Precondition)
+      (set! s.guard saved-guard)
+      (set! body-id (stop body-id source)))
     (when (== (kind body-id source) Tok.Decreases) (set! body-id (stop body-id source)))
     (when (or (>= body-id (stop d source)) (!= (stop body-id source) (stop d source)))
       (return (fail StepHint.Opaque s)))
@@ -1608,7 +1773,7 @@
       (query (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns bool)
     (uses (read source) (write s query plan))
-    (bounds (stack 5712) (heap 0) (steps 44598909723282)))
+    (bounds (stack 7488) (heap 0) (steps 43800000000000)))
 
   (fn expand (site s source query plan)
     (let d (bound site source))
@@ -1658,7 +1823,7 @@
       (query (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns u32)
     (uses (read source) (write s query plan))
-    (bounds (stack 4560) (heap 0) (steps 321686973191)))
+    (bounds (stack 6352) (heap 0) (steps 310000000000)))
 
   (fn clause-term (clause s source query plan)
     (when (== clause 0) (return (constant 1 1 s query)))
@@ -1667,7 +1832,17 @@
     (let (mut t) (type u32 Missing))
     (for j 0 16
       (when (< i end)
+        (let start (u64 plan.count))
         (let x (expression i s source query plan))
+        (let count (u64 plan.count))
+        (assert (<= count 64))
+        (for k start count
+          (when (== (kind clause source) Tok.Requires)
+            (set! (at plan.hints k) StepHint.Precondition))
+          (when (!= t Missing)
+            (let goal (at plan.commands k goal))
+            (set! (at plan.commands k goal) (pair ProofOp.Imp t goal s query))))
+
         (when (!= (field-at query x 1) 1) (return (fail StepHint.Goal s)))
         (if (== t Missing)
           (body
@@ -1699,7 +1874,7 @@
       (query (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns bool)
     (uses (read source) (write s query plan))
-    (bounds (stack 4600) (heap 0) (steps 20170369381)))
+    (bounds (stack 6344) (heap 0) (steps 20170369381)))
 
   (fn induction-body (d pre post s source query plan)
     (let dec (find-slot d Tok.Decreases source))
@@ -1925,7 +2100,7 @@
       (query (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns bool)
     (uses (read source) (write a s query plan))
-    (bounds (stack 4688) (heap 0) (steps 20106032677)))
+    (bounds (stack 6432) (heap 0) (steps 20106032677)))
 
   (fn split (a i goal s source query plan)
     (let condition (expression (+ i 1) s source query plan))
@@ -1959,7 +2134,7 @@
       (query (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns bool)
     (uses (read source) (write a s query plan))
-    (bounds (stack 4848) (heap 0) (steps 663479318947)))
+    (bounds (stack 6592) (heap 0) (steps 663479318947)))
 
   (fn chain (a site s source query plan)
     (let first (expression (+ site 1) s source query plan))
@@ -2012,7 +2187,7 @@
       (query (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns StepHint)
     (uses (read source) (write a s query plan))
-    (bounds (stack 4936) (heap 0) (steps 1130000000000)))
+    (bounds (stack 6752) (heap 0) (steps 1100000000000)))
 
   (fn lemma (a site goal s source query plan)
     (let (mut d) (bound site source))
@@ -2139,7 +2314,7 @@
       (query (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns StepHint)
     (uses (read f source) (write a s query plan))
-    (bounds (stack 6008) (heap 0) (steps 47980000000000)))
+    (bounds (stack 7784) (heap 0) (steps 47500000000000)))
 
   (fn execute (a f s source query plan)
     (set! s.guard f.guard)
@@ -2198,13 +2373,15 @@
       (query (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns StepHint)
     (uses (read source) (write s query plan))
-    (bounds (stack 9776) (heap 0) (steps 12381810000000000)))
+    (bounds (stack 11560) (heap 0) (steps 12295000000000000)))
 
   (fn script (start end s source query plan)
     (let (mut pending) (type Schedule))
     (let a (mut-ref pending))
     (let goal (>> query.goal 1))
-    (when (not (schedule a start end Missing goal)) (return StepHint.Context))
+    (let (mut target) goal)
+    (when (!= s.guard Missing) (set! target (child query goal 1)))
+    (when (not (schedule a start end s.guard target)) (return StepHint.Context))
     (for step 0 256
       (when (== a.count 0)
         (set! s.guard Missing)
@@ -2268,7 +2445,7 @@
       (query (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns StepHint)
     (uses (read source) (write s query plan))
-    (bounds (stack 4904) (heap 0) (steps 663591650548)))
+    (bounds (stack 6672) (heap 0) (steps 665000000000)))
 
   (fn lower (s source query plan)
     (let d source.function)
@@ -2289,7 +2466,8 @@
     (set! s.guard Missing)
     (set! s.rank Missing)
     (set! s.site d)
-    (when (== (kind d source) Tok.GhostFn)
+    (let model (== (kind d source) Tok.SpecFn))
+    (when (or model (== (kind d source) Tok.GhostFn))
       (when
         (or
           (!= proof-id 0)
@@ -2300,15 +2478,37 @@
           (!= query.nc 0)
           (not (arguments d true s source query)))
         (return StepHint.Context))
+      (let req (find-slot d Tok.Requires source))
+      (set! s.site req)
+      (let pre (clause-term req s source query plan))
+      (when (== pre Missing) (return StepHint.Precondition))
+      (if (== plan.count 0)
+        (body
+          (when (not (add-assumption pre query)) (return StepHint.Precondition)))
+        (body
+          (set! s.guard pre)
+          (when (and (not model) (!= (find-slot d Tok.Decreases source) 0))
+            (return StepHint.Precondition))))
+      (when model
+        (let (mut body-id) (stop (find-slot d Tok.Returns source) source))
+        (when (!= req 0) (set! body-id (stop req source)))
+        (when (== (kind body-id source) Tok.Decreases)
+          (set! body-id (stop body-id source)))
+        (set! s.site body-id)
+        (when
+          (or
+            (>= body-id (stop d source))
+            (!= (stop body-id source) (stop d source))
+            (== (expression body-id s source query plan) Missing))
+          (return StepHint.Precondition))
+        (set! query.goal (<< (guarded (constant 1 1 s query) s query) 1))
+        (return StepHint.None))
       (let ens (find-slot d Tok.Ensures source))
       (when (== ens 0) (return StepHint.Context))
       (set! s.site ens)
-      (let pre (clause-term (find-slot d Tok.Requires source) s source query plan))
-      (when (!= plan.count 0) (return StepHint.Precondition))
-      (when (not (add-assumption pre query)) (return StepHint.Precondition))
       (let post (clause-term ens s source query plan))
       (when (== post Missing) (return StepHint.Goal))
-      (set! query.goal (<< post 1))
+      (set! query.goal (<< (guarded post s query) 1))
       (when (not (induction-body d pre post s source query plan))
         (return StepHint.Induction))
       (set! s.first-script (stop ens source))
@@ -2358,7 +2558,7 @@
       (proved (slice bool))
       (flags (slice u8))) (returns DriverReport)
     (uses (read source proved flags) (write q plan))
-    (bounds (stack 218280) (heap 0) (steps 12382790000000000)))
+    (bounds (stack 218280) (heap 0) (steps 12299007734867712)))
 
   (fn compile-script (source q plan proved flags)
     (set! plan.sealed false)
@@ -2438,7 +2638,7 @@
       (q (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns DriverReport)
     (uses (read source) (write q plan))
-    (bounds (stack 218512) (heap 0) (steps 12382810000000000))
+    (bounds (stack 218512) (heap 0) (steps 12299007734867743))
     (requires
       (>= (len source.facts) (len source.nodes))
       (disjoint source q)
@@ -2457,7 +2657,7 @@
       (plan (mut-ref DriverPlan))
       (proved (slice bool))) (returns DriverReport)
     (uses (read source proved) (write q plan))
-    (bounds (stack 218400) (heap 0) (steps 12382800000000000))
+    (bounds (stack 218400) (heap 0) (steps 12299007734867728))
     (requires
       (>= (len source.facts) (len source.nodes))
       (implies (< source.function (len proved)) (not (at proved source.function)))
@@ -2479,7 +2679,7 @@
       (plan (mut-ref DriverPlan))
       (proved (slice u8))) (returns DriverReport)
     (uses (read source proved) (write q plan))
-    (bounds (stack 218400) (heap 0) (steps 12382800000000000))
+    (bounds (stack 218400) (heap 0) (steps 12299007734867728))
     (requires
       (>= (len source.facts) (len source.nodes))
       (implies (< source.function (len proved)) (== (at proved source.function) 0))
