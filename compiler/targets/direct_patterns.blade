@@ -64,38 +64,38 @@
     (params (c (ref Driver)) (binding u64) (initializer u64) (literal-source bool))
     (returns bool)
     (uses (read c))
-    (bounds (stack 72) (steps 67108864))
+    (bounds (stack 96) (steps 71303230))
     (ensures (implies result (< (old binding) (old initializer)))))
 
   (fn direct-elements (c binding initializer literal-source)
     (when (>= binding initializer) (return false))
     (when (!= (at c.nodes (- binding 1) flat) ImmutableBinding) (return false))
-    (let end (next c c.current))
-    (set! initializer (next c initializer))
+    (let end (u64 (next c c.current)))
+    (assert (<= end 1048576))
+    (let start (next c initializer))
     (set! binding (at c.symbol binding))
-    (while (< initializer end)
-      (decreases (- end initializer))
-      (when (== binding (at c.symbol initializer))
+    (for i start end
+      (invariant (>= i start) (<= i end))
+      (when (== binding (at c.symbol i))
         (if literal-source
           (body
-            (when (neither (kind c (- initializer 1)) Tok.At Tok.Len) (return false)))
+            (when (neither (kind c (- i 1)) Tok.At Tok.Len) (return false)))
           (body
-            (when (neither (kind c (- initializer 1)) Tok.At Tok.Put) (return false))
-            (let token (ref (at c.nodes (+ initializer 1))))
+            (when (neither (kind c (- i 1)) Tok.At Tok.Put) (return false))
+            (let token (ref (at c.nodes (+ i 1))))
             (when
               (or
                 (!= token.kind Tok.Integer)
                 (!= token.size 1)
                 (!= (at c.source token.start) 48))
-              (return false)))))
-      (set! initializer (+ initializer 1)))
+              (return false))))))
 
     (return true))
 
   (contract index-first (params (c (mut-ref Driver)) (base u64) (index-node u64))
     (returns bool)
     (uses linux (write c))
-    (bounds (stack 1408) (steps 4503599627370496))
+    (bounds (stack 1424) (steps 4503599627370496))
     (ensures (implies result (< (old base) (old index-node)))))
 
   (fn index-first (c base index-node)
@@ -127,27 +127,42 @@
           (return false))
         (let base-type (local-type c base))
         (when (or (not (descriptor base-type)) (> (elem base-type) 9)) (return false))))
-    (for i index-node (next c index-node)
+    (let fast-index (and c.tuned (zero-word (machine-policy c c.current))))
+    (let end (u64 (next c index-node)))
+    (assert (<= end 1048576))
+    (for i index-node end
       (invariant (<= i (next c index-node)))
       (let tag (kind c i))
       (when
         (and
           (>= tag 15)
           (!= tag Tok.Bor)
-          (not
-            (and c.tuned
-              (either tag Tok.At Tok.Field)
-              (zero-word (machine-policy c c.current))))
+          (not (and c.tuned (either tag Tok.At Tok.Field) fast-index))
           (neither tag Tok.Name Tok.Integer)
           (or c.tuned (!= tag Tok.Head) (outside (primitive (word c i)) 2 9)))
         (return false)))
 
     (return true))
 
+  (contract loop-block (params (c (ref Driver)) (loop-id u64)) (returns u64)
+    (uses (read c))
+    (bounds (stack 96) (steps 134217728)))
+
+  (fn loop-block (c loop-id)
+    (when (<= loop-id c.current) (return 0))
+    (let span (u64 (- loop-id c.current)))
+    (assert (<= span 1048576))
+    (for offset 0 span
+      (let cursor (- loop-id offset))
+      (when (and (either (kind c cursor) Tok.Body Tok.When) (> (next c cursor) loop-id))
+        (return (block-start c cursor))))
+
+    0)
+
   (contract length-source (params (c (ref Driver)) (loop-id u64) (expected u64))
     (returns u64)
     (uses (read c))
-    (bounds (stack 160) (steps 1099511627776)))
+    (bounds (stack 224) (steps 1099511627776)))
 
   (fn length-source (c loop-id expected)
     (let stop (third-index loop-id))
@@ -158,64 +173,58 @@
     (let local (ref (at c.locals (previous-index slot))))
     (when (!= local.ty 5) (return 0))
     (let (mut source) (type u64))
-    (let (mut cursor) loop-id)
-    (while
-      (and
-        (> cursor c.current)
-        (or (neither (kind c cursor) Tok.Body Tok.When) (<= (next c cursor) loop-id)))
-      (decreases cursor)
-      (set! cursor (- cursor 1)))
-
-    (when (<= cursor c.current) (return 0))
-    (set! cursor (block-start c cursor))
-    (while (< cursor loop-id)
-      (decreases (- loop-id cursor))
-      (let tag (kind c cursor))
-      (let end (next c cursor))
-      (let guard
-        (and
-          (== tag Tok.Assert)
-          (either (kind c (next-index cursor)) Tok.Le Tok.Eq)
-          (kind-is c (second-index cursor) Tok.Name)
-          (same c (second-index cursor) stop)))
-      (let limit
-        (and guard
-          (== end (+ cursor 5))
-          (kind-is c (third-index cursor) Tok.Len)
-          (value-name c (+ cursor 4))))
-      (when
-        (and
-          (nonzero-word source)
-          (not limit)
-          (not
-            (and c.inline-guards guard
-              (== end (+ cursor 4))
-              (kind-is c (third-index cursor) Tok.Integer)))
-          (not
-            (and
-              (either tag Tok.Let Tok.Var)
-              (== end (+ (third-index cursor) (u64 (== tag Tok.Var))))
-              (kind-is c (previous-index end) Tok.Integer)
-              (not (same c (next-index cursor) stop))
-              (not (same c (next-index cursor) source)))))
-        (set! source 0))
-      (when
-        (and
-          (either tag Tok.Let Tok.Var)
-          (== end (+ (+ cursor 4) (u64 (== tag Tok.Var))))
-          (== local.binding (next-index cursor))
-          (kind-is c (- end 2) Tok.Len))
-        (set! source (previous-index end)))
-      (when (and limit (or (zero-word expected) (same c expected (+ cursor 4))))
-        (set! source (+ cursor 4)))
-      (set! cursor end))
+    (let (mut cursor) (loop-block c loop-id))
+    (when (zero-word cursor) (return 0))
+    (assert (<= loop-id 1048576))
+    (let first cursor)
+    (for visit first loop-id
+      (when (== visit cursor)
+        (let tag (kind c cursor))
+        (let end (next c cursor))
+        (let guard
+          (and
+            (== tag Tok.Assert)
+            (either (kind c (next-index cursor)) Tok.Le Tok.Eq)
+            (kind-is c (second-index cursor) Tok.Name)
+            (same c (second-index cursor) stop)))
+        (let limit
+          (and guard
+            (== end (+ cursor 5))
+            (kind-is c (third-index cursor) Tok.Len)
+            (value-name c (+ cursor 4))))
+        (when
+          (and
+            (nonzero-word source)
+            (not limit)
+            (not
+              (and c.inline-guards guard
+                (== end (+ cursor 4))
+                (kind-is c (third-index cursor) Tok.Integer)))
+            (not
+              (and
+                (either tag Tok.Let Tok.Var)
+                (== end (+ (third-index cursor) (u64 (== tag Tok.Var))))
+                (kind-is c (previous-index end) Tok.Integer)
+                (not (same c (next-index cursor) stop))
+                (not (same c (next-index cursor) source)))))
+          (set! source 0))
+        (when
+          (and
+            (either tag Tok.Let Tok.Var)
+            (== end (+ (+ cursor 4) (u64 (== tag Tok.Var))))
+            (== local.binding (next-index cursor))
+            (kind-is c (- end 2) Tok.Len))
+          (set! source (previous-index end)))
+        (when (and limit (or (zero-word expected) (same c expected (+ cursor 4))))
+          (set! source (+ cursor 4)))
+        (set! cursor end)))
 
     (return source))
 
   (contract stable-loop (params (c (mut-ref Driver)) (loop-id u64) (expected u64))
     (returns bool)
     (uses linux (write c))
-    (bounds (stack 1280) (steps 17592186044416))
+    (bounds (stack 1296) (steps 331701647386111))
     (ensures (implies result (!= (old loop-id) 0))))
 
   (fn stable-loop (c loop-id expected)
@@ -247,7 +256,10 @@
       (body
         (when (outside (number c stop) 1 65536) (return false))))
     (let (mut found) false)
-    (for i (next-index (last-child c loop-id)) (next c loop-id)
+    (let first (next-index (last-child c loop-id)))
+    (let end (u64 (next c loop-id)))
+    (assert (<= end 1048576))
+    (for i first end
       (invariant (<= i (next c loop-id)))
       (let tag (kind c i))
       (when
@@ -336,16 +348,15 @@
 
   (contract nonnegative (params (c (ref Driver)) (id u64) (name u64)) (returns bool)
     (uses linux (read c))
-    (bounds (stack 1200) (steps 35184372088832))
+    (bounds (stack 1216) (steps 602018507538706))
     (ensures (implies result (> (old id) 1))))
 
   (fn nonnegative (c id name)
     (when (<= id 1) (return false))
-    (let (mut cursor) id)
     (let (mut block-id) (type u64))
-    (while (and (> cursor 1) (< (- id cursor) 128))
-      (decreases cursor)
-      (set! cursor (- cursor 1))
+    (for offset 0 128
+      (when (>= (next-index offset) id) (return false))
+      (let cursor (- id (next-index offset)))
       (let tag (kind c cursor))
       (if (and (zero-word block-id) (!= tag Tok.When))
         (body
@@ -388,6 +399,19 @@
     (when (>= (next-index body-id) (next c body-id)) (return false))
     (return (either (kind c (last-child c body-id)) Tok.Return Tok.Escape)))
 
+  (contract pattern-end (params (pattern (slice u8)) (cursor u64)) (returns u64)
+    (uses (read pattern))
+    (bounds (stack 80) (steps 8192))
+    (requires (<= (len pattern) 192)))
+
+  (fn pattern-end (pattern cursor)
+    (let size (len pattern))
+    (assert (<= size 192))
+    (for i cursor size
+      (when (either (at pattern i) 32 41) (return i)))
+
+    size)
+
   (contract matches-pattern
     (params
       (c (ref Driver))
@@ -396,159 +420,172 @@
       (captures (mut-slice u32))
       (literal-value u64)) (returns bool)
     (uses linux (read c pattern) (write captures))
-    (bounds (stack 1392) (steps 8796093022208))
+    (bounds (stack 1424) (steps 1806046665685129))
     (ensures (implies result (!= (len (old pattern)) 0))))
 
   (fn matches-pattern (c node-id pattern captures literal-value)
-    (when (== (len pattern) 0) (return false))
+    (let size (len pattern))
+    (when (== size 0) (return false))
+    (when (> size 192) (return false))
+    (let slots (len captures))
+    (when (> slots 26) (return false))
     (let end (next c node-id))
     (let (mut ends) (type (array u32 16)))
     (let (mut depth) (type u64))
     (let (mut head) false)
     (let (mut cursor) (type u64))
-    (while (< cursor (len pattern))
-      (decreases (- (len pattern) cursor))
-      (let initial (at pattern cursor))
-      (let start cursor)
-      (set! cursor (+ cursor 1))
-      (when (== initial 40) (set! head true))
-      (when (== initial 41)
-        (when (zero-word depth) (return false))
-        (set! depth (previous-index depth))
-        (when (!= node-id (at ends depth)) (return false)))
-      (when (not (in-triple initial 32 40 41))
-        (when (>= node-id end) (return false))
-        (let tag (kind c node-id))
-        (when (!= head (is-head tag)) (return false))
-        (when head
-          (when (>= depth 16) (return false))
-          (set! (at ends depth) (next c node-id))
-          (set! depth (next-index depth)))
-        (while (and (< cursor (len pattern)) (neither (at pattern cursor) 32 41))
-          (decreases (- (len pattern) cursor))
-          (set! cursor (+ cursor 1)))
+    (for visit 0 size
+      (when (== visit cursor)
+        (let initial (at pattern cursor))
+        (let start cursor)
+        (set! cursor (+ cursor 1))
+        (when (== initial 40) (set! head true))
+        (when (== initial 41)
+          (when (zero-word depth) (return false))
+          (set! depth (previous-index depth))
+          (when (!= node-id (at ends depth)) (return false)))
+        (when (not (in-triple initial 32 40 41))
+          (when (>= node-id end) (return false))
+          (let tag (kind c node-id))
+          (when (!= head (is-head tag)) (return false))
+          (when head
+            (when (>= depth 16) (return false))
+            (set! (at ends depth) (next c node-id))
+            (set! depth (next-index depth)))
+          (set! cursor (pattern-end pattern cursor))
+          (let single (== cursor (next-index start)))
+          (let (mut operand) (type u64 (- initial 65)))
+          (cond
+            (on (and (< operand 26) single)
+              (body
+                (when
+                  (or
+                    (>= operand (len captures))
+                    (neither tag Tok.Name Tok.Head)
+                    (unit-name c node-id))
+                  (return false))
+                (if (zero-word (at captures operand))
+                  (body
+                    (for j 0 slots
+                      (invariant (<= j (len captures)))
+                      (when
+                        (and
+                          (nonzero-word (at captures j))
+                          (same c (at captures j) node-id)
+                          (not
+                            (and
+                              (>= node-id 2)
+                              (kind-is c (- node-id 2) 29)
+                              (== (next c (- node-id 2)) (next-index node-id)))))
+                        (return false)))
 
-        (let single (== cursor (next-index start)))
-        (let (mut operand) (type u64 (- initial 65)))
-        (cond
-          (on (and (< operand 26) single)
-            (body
-              (when
-                (or
-                  (>= operand (len captures))
-                  (neither tag Tok.Name Tok.Head)
-                  (unit-name c node-id))
-                (return false))
-              (if (zero-word (at captures operand))
-                (body
-                  (for j 0 (len captures)
-                    (invariant (<= j (len captures)))
+                    (set! (at captures operand) node-id))
+                  (body
+                    (when (not (same c (at captures operand) node-id))
+                      (return false))))))
+            (on (or (== initial 35) (and (<= (- initial 48) 9) single))
+              (body
+                (when (!= tag Tok.Integer) (return false))
+                (if single
+                  (body
+                    (set! operand literal-value)
+                    (when (!= initial 35) (set! operand (- initial 48)))
+                    (when (!= (number c node-id) operand) (return false)))
+                  (body
+                    (set! operand (- (at pattern (next-index start)) 65))
                     (when
-                      (and
-                        (nonzero-word (at captures j))
-                        (same c (at captures j) node-id)
-                        (not
-                          (and
-                            (>= node-id 2)
-                            (kind-is c (- node-id 2) 29)
-                            (== (next c (- node-id 2)) (next-index node-id)))))
-                      (return false)))
-
-                  (set! (at captures operand) node-id))
-                (body
-                  (when (not (same c (at captures operand) node-id)) (return false))))))
-          (on (or (== initial 35) (and (<= (- initial 48) 9) single))
+                      (or
+                        (!= cursor (second-index start))
+                        (>= operand (len captures))
+                        (and
+                          (nonzero-word (at captures operand))
+                          (!= (number c node-id) (number c (at captures operand)))))
+                      (return false))
+                    (set! (at captures operand) node-id)))))
             (body
-              (when (!= tag Tok.Integer) (return false))
-              (if single
+              (let wanted (window pattern start (- cursor start)))
+              (if (and head (!= tag Tok.Head))
                 (body
-                  (set! operand literal-value)
-                  (when (!= initial 35) (set! operand (- initial 48)))
-                  (when (!= (number c node-id) operand) (return false)))
+                  (when (not (equal (token-label tag) wanted)) (return false)))
                 (body
-                  (set! operand (- (at pattern (next-index start)) 65))
-                  (when
-                    (or
-                      (!= cursor (second-index start))
-                      (>= operand (len captures))
-                      (and
-                        (nonzero-word (at captures operand))
-                        (!= (number c node-id) (number c (at captures operand)))))
-                    (return false))
-                  (set! (at captures operand) node-id)))))
-          (body
-            (let wanted (window pattern start (- cursor start)))
-            (if (and head (!= tag Tok.Head))
-              (body
-                (when (not (equal (token-label tag) wanted)) (return false)))
-              (body
-                (when (not (equal (word c node-id) wanted)) (return false))))))
-        (set! head false)
-        (set! node-id (next-index node-id))))
+                  (when (not (equal (word c node-id) wanted)) (return false))))))
+          (set! head false)
+          (set! node-id (next-index node-id)))))
 
     (return (and (== node-id end) (zero-word depth))))
 
-  (contract byte-result (params (c (ref Driver)) (parameter u64) (base u64) (input u64))
-    (returns u64)
-    (uses linux (read c))
-    (bounds (stack 1576) (steps 35184372088832))
+  (contract byte-result
+    (params
+      (c (ref Driver))
+      (parameter u64)
+      (base u64)
+      (input u64)
+      (literals (slice u8))) (returns u64)
+    (uses linux (read c literals))
+    (bounds (stack 560) (steps 35184372088832))
     (ensures (implies (!= result 256) (<= (old input) 255))))
 
-  (fn byte-result (c parameter base input)
+  (fn byte-result (c parameter base input literals)
     (when (> input 255) (return 256))
     (let (mut values) (type (array u16 128)))
     (let (mut statement-id) (next-index base))
     (let end (next c base))
-    (while (< statement-id end)
-      (decreases (- end statement-id))
-      (let stop (next c statement-id))
-      (let k (kind c statement-id))
-      (when (neither k Tok.Return Tok.Let) (return 256))
-      (let expression-id
-        (type u64 (+ (next-index statement-id) (u64 (== k (u64 Tok.Let))))))
-      (for offset 0 (- stop expression-id)
-        (invariant
-          (<= offset (- stop (+ (next-index statement-id) (u64 (== k (u64 Tok.Let)))))))
-        (let node-id (- stop (next-index offset)))
-        (let tag (kind c node-id))
-        (let (mut encoded) (type u64))
-        (when (== tag Tok.Integer)
-          (let integer-value (number c node-id))
-          (when (> integer-value 255) (return 256))
-          (set! encoded (+ 0xb00 integer-value)))
-        (when (== tag Tok.Name)
-          (when (unit-name c node-id) (return 256))
-          (when (same c parameter node-id) (set! encoded (+ 0x200 input)))
-          (let (mut prior) (next-index base))
-          (while (< prior statement-id)
-            (decreases (- statement-id prior))
-            (when (same c (next-index prior) node-id)
-              (set! encoded (at values (- (second-index prior) base))))
-            (set! prior (next c prior))))
-        (when (and (== tag Tok.Head) (equal (word c node-id) "u8"))
-          (when
-            (or
-              (== (next c node-id) (next-index node-id))
-              (!= (after-first c node-id) (next c node-id)))
-            (return 256))
-          (set! encoded (| 0x200 (& (at values (- (next-index node-id) base)) 255))))
-        (when (or (either tag 10 9) (in-triple tag 64 5 8))
-          (let lhs (at values (- (next-index node-id) base)))
-          (let rhs (at values (- (after-first c node-id) base)))
-          (let x (u8 lhs))
-          (let y (u8 rhs))
-          (when (== tag 10) (set! encoded (+ 0x100 (u64 (== x y)))))
-          (when (== tag 9) (set! encoded (+ 0x100 (u64 (<= x y)))))
-          (when (and (== tag 64) (== (>> lhs 8) (>> rhs 8))) (set! encoded (| lhs rhs)))
-          (when (== (>> lhs 8) 2)
-            (when (== tag 5) (set! encoded (| 0x200 (u64 (u8 (- x y))))))
-            (when (and (== tag 8) (< y 8))
-              (set! encoded (| 0x200 (u64 (u8 (<< x y))))))))
-        (when (zero-word encoded) (return 256))
-        (set! (at values (- node-id base)) encoded))
+    (let size (u64 (- end base)))
+    (when (> size 128) (return 256))
+    (for visit 1 size
+      (when (== (+ base visit) statement-id)
+        (let stop (next c statement-id))
+        (let k (kind c statement-id))
+        (when (neither k Tok.Return Tok.Let) (return 256))
+        (let expression-id
+          (type u64 (+ (next-index statement-id) (u64 (== k (u64 Tok.Let))))))
+        (let width (u64 (- stop expression-id)))
+        (when (> width 128) (return 256))
+        (for offset 0 width
+          (invariant
+            (<= offset
+              (- stop (+ (next-index statement-id) (u64 (== k (u64 Tok.Let)))))))
+          (let node-id (- stop (next-index offset)))
+          (let tag (kind c node-id))
+          (let (mut encoded) (type u64))
+          (when (== tag Tok.Integer)
+            (set! encoded (+ 0xb00 (u64 (at literals (- node-id base))))))
+          (when (== tag Tok.Name)
+            (when (unit-name c node-id) (return 256))
+            (when (same c parameter node-id) (set! encoded (+ 0x200 input)))
+            (let (mut prior) (next-index base))
+            (let preceding (u64 visit))
+            (assert (<= preceding 128))
+            (for p 1 preceding
+              (when (== (+ base p) prior)
+                (when (same c (next-index prior) node-id)
+                  (set! encoded (at values (- (second-index prior) base))))
+                (set! prior (next c prior)))))
+          (when (and (== tag Tok.Head) (equal (word c node-id) "u8"))
+            (when
+              (or
+                (== (next c node-id) (next-index node-id))
+                (!= (after-first c node-id) (next c node-id)))
+              (return 256))
+            (set! encoded (| 0x200 (& (at values (- (next-index node-id) base)) 255))))
+          (when (or (either tag 10 9) (in-triple tag 64 5 8))
+            (let lhs (at values (- (next-index node-id) base)))
+            (let rhs (at values (- (after-first c node-id) base)))
+            (let x (u8 lhs))
+            (let y (u8 rhs))
+            (when (== tag 10) (set! encoded (+ 0x100 (u64 (== x y)))))
+            (when (== tag 9) (set! encoded (+ 0x100 (u64 (<= x y)))))
+            (when (and (== tag 64) (== (>> lhs 8) (>> rhs 8)))
+              (set! encoded (| lhs rhs)))
+            (when (== (>> lhs 8) 2)
+              (when (== tag 5) (set! encoded (| 0x200 (u64 (u8 (- x y))))))
+              (when (and (== tag 8) (< y 8))
+                (set! encoded (| 0x200 (u64 (u8 (<< x y))))))))
+          (when (zero-word encoded) (return 256))
+          (set! (at values (- node-id base)) encoded))
 
-      (when (== k Tok.Return) (return (u8 (at values (- expression-id base)))))
-      (set! statement-id stop))
+        (when (== k Tok.Return) (return (u8 (at values (- expression-id base)))))
+        (set! statement-id stop)))
 
     (return 256))
 
@@ -596,7 +633,7 @@
 
   (contract sign-home (params (c (ref Driver)) (id u64)) (returns u64)
     (uses linux (read c))
-    (bounds (stack 1184) (steps 4398046511104))
+    (bounds (stack 1184) (steps 4703249798242))
     (ensures (implies (!= result 0) (!= (old id) 0))))
 
   (fn sign-home (c id)
@@ -610,7 +647,7 @@
 
   (contract parity-args (params (c (ref Driver)) (id u64)) (returns u64)
     (uses linux (read c))
-    (bounds (stack 1200) (steps 4398046511104))
+    (bounds (stack 1200) (steps 4703249798184))
     (ensures (implies (!= result 0) (!= (old id) 0))))
 
   (fn parity-args (c id)
