@@ -4,14 +4,42 @@ A handler supplies the device. The caller supplies the byte budget, allocates
 buffers and chooses when to transfer or map data. Launch never converts a
 host slice to a device pointer.
 
-## Try the CPU handler
+## Check and build a kernel
 
 From the repository root with a bootstrapped compiler:
 
-	dir=compiler/gpu
-	build/blade test --nonfunc compiler/syntax/lex.blade compiler/syntax/parse.blade \
-	    "$dir"/*.blade std/gpu/gpu.blade examples/gpu/replay.blade \
-	    test/blade/gpu/host.blade test/blade/gpu/artifacts.blade
+	kernel=examples/gpu/tiled_transpose.blade
+	build/blade check "$kernel"
+	build/blade inspect --gpu "$kernel"
+	build/blade build --target=spirv "$kernel" -o build/transpose.spv
+	build/blade build --target=ptx "$kernel" -o build/transpose.ptx
+	build/blade verify build/transpose.spv
+	build/blade verify build/transpose.ptx
+
+Use one closed module with a single exported function. Its contract must
+include both launch and workgroup requirements. The ordinary parser reads
+the module. The kernel checker accepts only the
+[device subset](../../test/blade/gpu/README.md#source-gate). It checks both
+targets in memory, without a GPU. A build publishes only the selected,
+verified image. Both formats use entry point main.
+
+The inspector shows the launch, scalar or vector load widths, shared bytes,
+barrier count and estimated memory traffic. For this transpose, a 32×32
+workgroup uses a tile with a 33-float row stride. The extra column brings
+the allocation to 4,224 bytes and avoids shared bank conflicts. Try
+triad_map.blade for four-wide loads, prefix_scan.blade for a scan across
+subgroups or tiled_sgemm.blade for a matrix product with two tile phases.
+
+Verification recognizes Blade's SPIR-V 1.5 and PTX 7.8 (sm_80) images by
+content. It checks the encoded launch contract against the instructions and
+repeats the kernel safety proofs. It is not a general validator for foreign
+shader modules or a check that a particular device supports the launch.
+
+## Try the CPU handler
+
+Import GpuHost and pass --std to resolve the host API. The
+[GPU tests](../../test/blade/gpu/README.md) exercise dispatch with a CPU
+handler, without a Vulkan or CUDA installation.
 
 The host test shows how to handle all three operations of Gpu. The replay
 handler pins a verified SPIR-V or PTX image with gpu-pin. It checks the

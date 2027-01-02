@@ -1,14 +1,22 @@
 # Kernel analysis and simulation
 
-Run the core tests from the repository root with a bootstrapped compiler:
+Run the compiler tests from the repository root after bootstrapping into
+build. The harness uses the compiler's internal build mode for its own test
+code. Verify the harness before running it in a fresh workspace:
 
 ```sh
-set -- compiler/syntax/lex.blade compiler/syntax/parse.blade \
-    compiler/gpu/kir.blade compiler/gpu/interp.blade compiler/gpu/analyze.blade \
-    test/blade/gpu/kir.blade \
-    test/blade/gpu/source.blade
-./build/blade test --nonfunc "$@"
+d=$(mktemp -d)
+build/blade --internal-release --std test/blade/support.blade \
+    test/runner/process.blade test/blade/gpu/test_cli.blade -o "$d/check-gpu"
+build/blade verify "$d/check-gpu" && "$d/check-gpu" "$d/run"
+rm -rf "$d"
 ```
+
+The harness checks [four example kernels](../../../examples/gpu/README.md)
+with both compiler tiers. It tests rejection of altered images, invalid
+launches and unsafe synchronization, and checks that a failed build leaves
+an existing output untouched. It also builds, verifies and runs the kernel,
+source, artifact and host tests, resolving GpuHost through --std.
 
 The tests use only Blade. No GPU, device driver or floating-point library is
 required. The numeric tests cover rounding boundaries and every 16-bit bit
