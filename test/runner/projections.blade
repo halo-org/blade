@@ -23,14 +23,24 @@
 
   (fn check-invariants (s text client scope)
     (save (path s "@/subject") text)
+    (let (mut header)
+      (type (slice u8) "error[E006]: unproved obligation in 'ring-clear'"))
+    (when (has client "std_str_map.blade")
+      (set! header "error[E006]: unproved obligation in 'str-map-entry-key'"))
+    (when (has text "(type ByteRing Cursors)")
+      (set! header "error[E006]: proof lowering failed in 'advance'"))
+    (when (and (same scope "advance") (has text "(set! r.head n)"))
+      (set! header "error[E006]: unproved obligation in 'advance'"))
+    (let inputs (args "--invariants --nonfunc @/subject" client))
     (for i 0 2
-      (let cmd
-        (args
-          (choose-text (== i 0) dev release)
-          (args "build --invariants --nonfunc @/subject" client)))
+      (let cc (choose-text (== i 0) dev release))
+      (reject s (args cc (args "build" inputs)) 6 header)
+      (require s (exact-line s.errors header) scope)
+      (let cmd (args cc (args "--internal-release" inputs)))
       (if (== (len scope) 0)
         (body
-          (build-image s cmd "@/invariants"))
+          (build-image s cmd "@/invariants")
+          (verify-both s "@/invariants" 0))
         (body
           (reject s cmd 6 (args "Unproved VC: struct invariant" (join scope ":"))))))
 
@@ -239,6 +249,72 @@
     (need (same clause (join "(unchanged " (join root ")"))) clause)
     (return root))
 
+  (contract meter-result (params (s (mut-ref Launch)) (files (slice u8)) (changed bool))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read files))
+    (bounds (stack 65536) (heap 1048576) (steps 288230376151711744)))
+
+  (fn meter-result (s files changed)
+    (let marker
+      (choose-text changed "  ensures [unproved] (== result 0)"
+        "  ensures [proved] (== result 0)"))
+    (for i 0 2
+      (let cc (choose-text (== i 0) dev release))
+      (execute s (args cc (args "check" files)) (select changed 6 0))
+      (when changed
+        (require s
+          (and
+            (exact-line s.errors "error[E006]: unproved obligation in 'main'")
+            (has s.errors "(ensures (== result 0))")
+            (has s.errors "check the postcondition on every return path")) files))
+      (execute s (args cc (args "inspect --status" files)) 0)
+      (let start (find s.output "export fn Count.main"))
+      (require s
+        (and (< start (len s.output)) (has (rest s.output start) marker)) files))
+
+    unit)
+
+  (contract flag-frames (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 131072) (heap 8388608) (steps 1152921504606846976)))
+
+  (fn flag-frames (s)
+    (let prefix
+      "(module Flags (export probe) (import) (struct State (ok bool)) (contract flip (params (x (mut-ref State))) (returns bool) (uses (write x)) (bounds (stack 40) (steps 100))) (fn flip (x) (set! x.ok false) (return true)) (contract probe (params (s (mut-slice u8)) (x (mut-ref State)) (flag bool)) (returns bool) (uses (write s x)) (bounds (stack 144) (steps 240)) (ensures (unchanged x) (unchanged s) (unchanged flag))) (fn probe (s x flag) (let (mut ok) (type bool true)) ")
+    (let (mut edits)
+      (Cursor
+        "(set! ok false)#(set! x.ok false)#(set! ok (flip x))#(when (!= (len s) 0) (set! (at s 0) 1))#(set! flag false)"))
+    (for i 0 5
+      (let edit (split (mut-ref edits) 35))
+      (save (path s "@/flag") (join prefix (join edit " (return ok)))")))
+      (for tier 0 2
+        (let cc (choose-text (== tier 0) dev release))
+        (execute s (args cc "audit --status @/flag") 0)
+        (if (== i 0)
+          (body
+            (replayed s.output "export fn Flags.probe"
+              "  ensures [proved] (unchanged x)")
+            (replayed s.output "export fn Flags.probe"
+              "  ensures [proved] (unchanged s)")
+            (replayed s.output "export fn Flags.probe"
+              "  ensures [proved] (unchanged flag)"))
+          (body
+            (replayed s.output "export fn Flags.probe"
+              (choose-text
+                (== i 3) "  ensures [unproved] (unchanged s)"
+                (choose-text
+                  (== i 4) "  ensures [unproved] (unchanged flag)"
+                  "  ensures [unproved] (unchanged x)")))))
+        (execute s (args cc "check @/flag") (select (== i 0) 0 6))
+        (when (> i 0)
+          (require s
+            (exact-line s.errors
+              (choose-text
+                (== i 4) "error[E006]: proof lowering failed in 'probe'"
+                "error[E006]: unproved obligation in 'probe'")) edit))))
+
+    unit)
+
   (contract check-guard (params (s (mut-ref Launch)) (line (slice u8))) (returns unit)
     (uses (trust Process.scoped-address) linux (write s) (read line))
     (bounds (stack 131072) (heap 16777216) (steps 4611686018427387904)))
@@ -292,6 +368,7 @@
       (set-text (mut-ref baseline) projected))
     (let previous-output-size s.output-size)
     (when (== (find name "Main.") 0) (set! s.output-size 786432))
+    (let meter (and strict (same name "Count.main") (same clause "(== result 0)")))
     (let command (args "audit --status" inputs.data))
     (for i 0 2
       (let subject (choose-text (== i 0) baseline.data mutant))
@@ -310,6 +387,7 @@
           (save (path s "@/subject") (projection-text subject ring))))
       (let expected
         (select (== i 0) 0 (select boundary 56 (select strict 6 (select borrow 24 0)))))
+      (when meter (meter-result s inputs.data (== i 1)))
       (execute s (args release command) expected)
       (let status (join s.output ""))
       (let error (join s.errors ""))
@@ -325,7 +403,16 @@
           (choose-text entry "Unproved VC: invariant entry "
             "Unproved VC: invariant step "))
         (let vc (choose-text loop failure "Unproved VC: ensures "))
-        (require s (has error (join vc (join scope ":"))) line)
+        (if meter
+          (body
+            (require s
+              (and
+                (exact-line error "error[E006]: Unproved VC: invariant entry main: <=")
+                (has error "(<= i meter.ticks)")
+                (has error "loop invariant not established before first iteration"))
+              line))
+          (body
+            (require s (has error (join vc (join scope ":"))) line)))
         (when entry (require s loop line))
         (when loop (require s (has error (choose-text entry clause after)) line)))
       (when (== expected 0)
@@ -680,6 +767,7 @@
     (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615)))
 
   (fn projections (s)
+    (flag-frames s)
     (induction s)
     (constructors s)
     (field-copies s)
@@ -773,8 +861,8 @@
     (let _ (write 1 "guard_controls="))
     (report (+ count kernel-controls extra))
     (let _ (write 1 " projection_checks="))
-    (report checks)
+    (report (+ checks 1))
     (let _ (write 1 " projection_controls="))
-    (report controls)
+    (report (+ controls 4))
     (let _ (write 1 "\n"))
     (return unit)))
