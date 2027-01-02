@@ -1,7 +1,8 @@
 (module ProveCmd
-  (export prove-loaded finish-ghosts)
+  (export prove-loaded finish-ghosts proof-jobs)
   (import Cache Diag DirectContext GhostCheck GhostBundle Lex Parse ProofCache
-    ProofDriver ProofKernel ProveSession RunCmd Session SmtCore VcgenLower VcgenSsa X64)
+    ProofDriver ProofKernel ProveSession ParallelProve Session SmtCore VcgenLower
+    VcgenSsa X64)
 
   (struct Program
     (src (slice u8))
@@ -14,19 +15,70 @@
   (struct Target
     (decl u32)
     (proof-id u32)
-    (site u32))
+    (site u32)
+    (signature u32)
+    (root u32)
+    (cursor u32)
+    (end u32)
+    (next u32)
+    (waiting u32)
+    (tail u32))
 
   (struct Batch
-    (targets (array Target 256))
-    (total u64)
-    (contracts u64)
-    (function u32)
-    (proof-id u32)
-    (site u32)
-    (first u32)
-    (count u32)
+    (targets (mut-slice Target))
+    (index (mut-slice u32))
+    (proved (mut-slice u8))
+    (total u32)
+    (head u32)
+    (tail u32)
+    (finished u32)
+    (empty u32)
     (checked u64)
     (hits u64))
+
+  (struct Pending
+    (query SmtInput)
+    (plan DriverPlan)
+    (key (array u8 32))
+    (report DriverReport)
+    (target u32)
+    (keyed bool)
+    (cached bool))
+
+  (struct DigestSlot
+    (decl u32)
+    (count u32)
+    (deps (array u32 64))
+    (digest (array u8 32)))
+
+  (struct Page
+    (memo (mut-slice DigestSlot))
+    (slots (mut-slice Pending))
+    (words (mut-slice u32))
+    (stacks (mut-slice ProofStack))
+    (scratch (mut-slice u64))
+    (buffer (mut-slice u8))
+    (temp (mut-slice u8))
+    (results (array ProofResult 8))
+    (workers u64)
+    (count u64))
+
+  (const ReplayFuel u64 2048)
+
+  (contract proof-jobs (params (flag (slice u8))) (returns u64)
+    (uses (read flag))
+    (bounds (stack 120) (heap 0) (steps 268435520))
+    (requires (== (len flag) 8))
+    (ensures (<= result 8) (unchanged flag)))
+
+  (fn proof-jobs (flag)
+    (when (not (equal-bytes (window flag 0 7) "--jobs=")) (return 0))
+    (let n (u64 (at flag 7)))
+    (for i 1 9
+      (invariant (<= i 9))
+      (when (== n (+ 48 i)) (return i)))
+
+    (return 0))
 
   (contract problem (params (msg (slice u8))) (returns u64)
     (uses linux (read msg))
@@ -90,22 +142,40 @@
     (rows (array Dependency 64))
     (size u64))
 
-  (struct Page
-    (proved (slice u8))
-    (buffer (mut-slice u8)))
-
   (struct Replay
     (policy (array u8 32))
     (contract-key (array u8 32))
     (implementation (array u8 32))
-    (script (array u8 32))
-    (dependencies Scan)
-    (has-script bool))
+    (deps (array u8 32))
+    (keyed bool))
+
+  (contract append (params (o (mut-ref Buffer)) (src (slice u8))) (returns unit)
+    (uses (write o) (read src))
+    (bounds (stack 160) (heap 0) (steps 9000000)))
+
+  (fn append (o src)
+    (let n (len src))
+    (when (or o.error (> n 2097152) (> (+ o.used n) (len o.data)))
+      (set! o.error true)
+      (return unit))
+    (let full (>> n 3))
+    (assert (<= full 262144))
+    (let dst (window o.data o.used n))
+    (for i 0 full
+      (invariant (<= i full))
+      (set! (at (view-as u64 dst) i) (at (view-as u64 src) i)))
+
+    (for i 0 7
+      (invariant (<= i 7))
+      (let j (+ (* full 8) i))
+      (when (< j n) (set! (at dst j) (at src j))))
+
+    (set! o.used (+ o.used n)))
 
   (contract identity (params (p (ref Program)) (d u32) (out (mut-slice u8)))
     (returns u64)
     (uses (read p) (write out))
-    (bounds (stack 256) (heap 0) (steps 26843563664)))
+    (bounds (stack 320) (heap 0) (steps 26843563664)))
 
   (fn identity (p d out)
     (let (mut root) (type u32 0))
@@ -114,9 +184,9 @@
       (let end (at p.nodes root end))
       (when (< d end)
         (let (mut b) (type Buffer (Buffer out 0 false)))
-        (text (mut-ref b) (spelling p (+ root 1)))
+        (append (mut-ref b) (spelling p (+ root 1)))
         (byte (mut-ref b) 46)
-        (text (mut-ref b) (spelling p (+ d 1)))
+        (append (mut-ref b) (spelling p (+ d 1)))
         (when b.error (return 0))
         (return b.used))
       (set! root end))
@@ -161,7 +231,7 @@
     (params (p (ref Program)) (own u32) (d u32) (s (mut-ref Scan)) (o (mut-ref Buffer)))
     (returns bool)
     (uses (read p) (write s o))
-    (bounds (stack 208) (heap 0) (steps 3436048023591)))
+    (bounds (stack 328) (heap 0) (steps 3436048023591)))
 
   (fn fingerprint (p own d s o)
     (when (== (at p.nodes d kind) Tok.Contract)
@@ -175,10 +245,13 @@
       (invariant (<= index count))
       (let j (+ index d))
       (let node (at p.nodes j))
-      (le o node.kind 4)
-      (le o (- (u64 node.end) j) 4)
-      (le o node.size 4)
-      (text o (window p.src node.start node.size))
+      (when (> (+ o.used 12) (len o.data)) (return false))
+      (let header (view-as u32 (window o.data o.used 12)))
+      (set! (at header 0) node.kind)
+      (set! (at header 1) (- node.end (u32 j)))
+      (set! (at header 2) node.size)
+      (set! o.used (+ o.used 12))
+      (append o (window p.src node.start node.size))
       (when o.error (return false))
       (when (and (!= j d) (not (dependency p own (at p.facts j binding) s)))
         (return false)))
@@ -228,29 +301,52 @@
 
       (set! (at s.rows pos) row)))
 
+  (contract digest-declaration
+    (params (p (ref Program)) (d u32) (slot (mut-ref DigestSlot)) (o (mut-ref Buffer)))
+    (returns bool)
+    (uses (read p) (write slot o))
+    (bounds (stack 20752) (heap 0) (steps 7000000000000)))
+
+  (fn digest-declaration (p d slot o)
+    (let (mut scan) (type Scan))
+    (set! o.used 0)
+    (when (not (fingerprint p d d (mut-ref scan) o)) (return false))
+    (when (== (at p.nodes d kind) Tok.Contract)
+      (let fn-id (at p.facts d binding))
+      (when (and (!= fn-id 0) (== (at p.facts fn-id visibility) Visibility.Transparent))
+        (when (not (fingerprint p d fn-id (mut-ref scan) o)) (return false))))
+    (sha256 (window o.data 0 o.used) slot.digest)
+    (let n (u64 scan.size))
+    (assert (<= n 64))
+    (for i 0 n
+      (invariant (<= i n))
+      (set! (at slot.deps i) (at scan.rows i decl)))
+
+    (set! slot.decl d)
+    (set! slot.count (u32 n))
+    (return true))
+
   (contract analyze
     (params
       (p (ref Program))
-      (b (ref Batch))
+      (b (ref Target))
       (r (mut-ref Replay))
       (buffer (mut-slice u8))
-      (session (mut-ref ProveSession))
-      (scratch (mut-slice u8))) (returns bool)
-    (uses
-      (trust ProveSession.scoped-address) linux
-      (read p b)
-      (write r buffer session scratch))
-    (bounds (stack 5016) (heap 0) (steps 452780187038264)))
+      (scratch (mut-slice u8))
+      (memo (mut-slice DigestSlot))) (returns bool)
+    (uses (read p b) (write r buffer scratch memo))
+    (bounds (stack 41032) (heap 0) (steps 460000000000000)))
 
-  (fn analyze (p b r buffer session scratch)
+  (fn analyze (p b r buffer scratch memo)
     (let (mut id) (type (array u8 256)))
-    (let d b.function)
+    (let d b.decl)
     (let (mut empty-list) (type (array u8 4)))
     (let width (identity p d id))
     (when (== width 0) (return false))
     (let (mut data) (type Buffer (Buffer scratch 0 false)))
     (let o (mut-ref data))
-    (let s (mut-ref r.dependencies))
+    (let (mut scan) (type Scan))
+    (let s (mut-ref scan))
     (when
       (not (policy-digest "x86_64-linux" "blade" "checked" empty-list buffer r.policy))
       (return false))
@@ -265,12 +361,13 @@
       (let impl (at p.facts d binding))
       (set! o.used 0)
       (when (not (fingerprint p d impl s o)) (return false)))
-    (sha256 (window o.data 0 o.used) r.implementation)
+    (let (mut body-hash) (type (array u8 32)))
+    (let (mut script) (type (array u8 32)))
+    (sha256 (window o.data 0 o.used) body-hash)
     (when (!= b.proof-id 0)
       (set! o.used 0)
       (when (not (fingerprint p d b.proof-id s o)) (return false))
-      (sha256 (window o.data 0 o.used) r.script)
-      (set! r.has-script true))
+      (sha256 (window o.data 0 o.used) script))
     (for i 0 64
       (invariant (<= i 64))
       (when (< i s.size)
@@ -278,21 +375,22 @@
         (let n (identity p dep (at s.rows i identity)))
         (when (== n 0) (return false))
         (set! (at s.rows i width) n)
-        (set! o.used 0)
-        (when (not (fingerprint p d dep s o)) (return false))
-        (when (== (at p.nodes dep kind) Tok.Contract)
-          (let fn-id (at p.facts dep binding))
-          (when
-            (and (!= fn-id 0) (== (at p.facts fn-id visibility) Visibility.Transparent))
-            (when (not (fingerprint p d fn-id s o)) (return false))))
-        (sha256 (window o.data 0 o.used) (at s.rows i digest))))
+        (let slot (mut-ref (at memo (& dep 2047))))
+        (when (and (!= slot.decl dep) (not (digest-declaration p dep slot o)))
+          (return false))
+        (set! (at s.rows i digest) slot.digest)
+        (let children (u64 slot.count))
+        (assert (<= children 64))
+        (for j 0 children
+          (invariant (<= j 64))
+          (when (not (dependency p d (at slot.deps j) s)) (return false)))))
 
     (sort-dependencies s)
-    (set! o.used 0)
-    (text o (window id 0 width))
-    (le o b.first 4)
+    (let proof (window script 0 (* (u64 (!= b.proof-id 0)) 32)))
     (return
-      (and (not o.error) (session-open session p.directory (window o.data 0 o.used)))))
+      (and
+        (implementation-digest body-hash proof buffer r.implementation)
+        (scan-digest p s buffer r.deps))))
 
   (contract scan-digest
     (params (p (ref Program)) (s (ref Scan)) (buf (mut-slice u8)) (out (mut-slice u8)))
@@ -330,12 +428,12 @@
       (let start b.used)
       (le b 3 4)
       (le b row.width 4)
-      (text b (window row.identity 0 row.width))
+      (append b (window row.identity 0 row.width))
       (le b (len tag) 4)
       (text b tag)
       (let width (- b.used start))
       (le b 32 4)
-      (text b row.digest)
+      (append b row.digest)
       (when b.error (return false))
       (when (> i 0)
         (let (mut ordered) (< size width))
@@ -364,202 +462,268 @@
     (return true))
 
   (contract key-for
-    (params
-      (p (ref Program))
-      (r (ref Replay))
-      (buffer (mut-slice u8))
-      (vc (ref ProofContext))
-      (ordinal u32)
-      (key (mut-slice u8))) (returns bool)
-    (uses (read p r vc) (write buffer key))
-    (bounds (stack 2352) (heap 0) (steps 146292061685099)))
+    (params (r (ref Replay)) (context (slice u8)) (ordinal u32) (key (mut-slice u8)))
+    (returns bool)
+    (uses (read r context) (write key))
+    (bounds (stack 1920) (heap 0) (steps 14692674784)))
 
-  (fn key-for (p r buffer vc ordinal key)
-    (when (!= (len vc.digest) 8) (return false))
-    (let (mut context) (type (array u8 32)))
-    (when (not (context-digest vc buffer context)) (return false))
-    (when (not (same-bytes context (view-as u8 vc.digest))) (return false))
-    (let (mut size) (type u64 0))
-    (when r.has-script (set! size 32))
-    (let script (window r.script 0 size))
-    (let (mut impl) (type (array u8 32)))
-    (let (mut deps) (type (array u8 32)))
-    (when (not (implementation-digest r.implementation script buffer impl))
-      (return false))
-    (when (not (scan-digest p (ref r.dependencies) buffer deps)) (return false))
+  (fn key-for (r context ordinal key)
     (let empty (type (array ProofDependency 1)))
     (let inputs
-      (ProofInputs ordinal r.policy r.contract-key r.implementation script
-        (window empty 0 0) context))
+      (ProofInputs ordinal r.policy r.contract-key "" "" (window empty 0 0) context))
     (let (mut record) (type (array u8 176)))
-    (return (key-from-digests (ref inputs) impl deps record key)))
+    (return (key-from-digests (ref inputs) r.implementation r.deps record key)))
 
-  (contract solve-goal
+  (contract leaf-message (params (hint SmtHint)) (returns (slice u8))
+    (bounds (stack 24) (heap 0) (steps 128)))
+
+  (fn leaf-message (hint)
+    (when (== hint SmtHint.BadContext) (return "invalid solver context"))
+    (when (== hint SmtHint.Capacity) (return "solver workspace exhausted"))
+    (when (== hint SmtHint.SeqLimit) (return "sequence instantiation fuel exhausted"))
+    (when (== hint SmtHint.BoolLimit) (return "Boolean search fuel exhausted"))
+    (when (== hint SmtHint.TheoryLimit) (return "theory round fuel exhausted"))
+    (when (== hint SmtHint.LiaLimit) (return "linear arithmetic fuel exhausted"))
+    (when (== hint SmtHint.MissingEq) (return "missing equality between terms"))
+    (when (== hint SmtHint.Conditional) (return "conditional reasoning is unsupported"))
+    (when (== hint SmtHint.Model) (return "solver found a counterexample"))
+    (when (== hint SmtHint.Replay) (return "solver certificate did not replay"))
+    (return "solver left an unproved goal"))
+
+  (contract rejected (params (p (ref Program)) (report (ref DriverReport)))
+    (returns u64)
+    (uses linux (read p report))
+    (bounds (stack 768) (heap 0) (steps 9666964900)))
+
+  (fn rejected (p report)
+    (let code
+      (failure false p report.function report.node (driver-message report.hint)))
+    (when (!= report.leaf SmtHint.None)
+      (diag-write "  = note: ")
+      (diag-write (leaf-message report.leaf))
+      (diag-write "\n"))
+    (return code))
+
+  (contract prepare-goal
     (params
       (p (ref Program))
-      (b (ref Batch))
+      (row (ref Target))
+      (v (ref VcSet))
       (m (ref LowerMap))
-      (q (mut-ref SmtInput))
-      (proof-id u32)
-      (site u32)
+      (proved (slice u8))
+      (index u32)
       (r (ref Replay))
-      (page (mut-ref Page))
-      (session (mut-ref ProveSession))
-      (ordinal u32)
-      (replay-only bool)) (returns u64)
-    (uses linux (read p b m r) (write q page session))
-    (bounds (stack 726432) (heap 0) (steps 552797212389113499)))
+      (slot (mut-ref Pending))
+      (buffer (mut-slice u8))) (returns u64)
+    (uses linux (read p row v m proved r) (write slot buffer))
+    (bounds (stack 276840) (heap 0) (steps 12300000000000000)))
 
-  (fn solve-goal (p b m q proof-id site r page session ordinal replay-only)
-    (let d b.function)
-    (let (mut plan) (type DriverPlan))
-    (let (mut output) (type (array u32 16384)))
+  (fn prepare-goal (p row v m proved index r slot buffer)
+    (let d row.decl)
+    (let (mut proof-id) (type u32 0))
+    (let (mut site) (type u32 row.site))
+    (if (== (at p.nodes d kind) Tok.Contract)
+      (body
+        (let goal (ssa-goal v index))
+        (when (== goal.kind SsaCheck.Exit) (set! proof-id row.proof-id))
+        (when (< goal.site 512) (set! site (at m.sites goal.site)))
+        (when (or (not (ssa-direct v index (mut-ref slot.query))) (== slot.query.n 0))
+          (return
+            (failure false p d site "could not construct the verification condition"))))
+      (body
+        (let blank (type SmtInput))
+        (set! slot.query blank)))
     (let input
       (ProofSource p.src p.nodes p.facts d proof-id site
         (window m.entry 0 m.nargs)
         (window m.current 0 m.nargs) m.result))
-    (let first (driver-prepare-flags (ref input) q (mut-ref plan) page.proved))
-    (when (not first.ok)
-      (return (failure false p d first.node (driver-message first.hint))))
+    (let first
+      (driver-prepare-flags
+        (ref input)
+        (mut-ref slot.query)
+        (mut-ref slot.plan) proved))
+    (when (not first.ok) (return (rejected p (ref first))))
     (let (mut digest) (type (array u8 32)))
-    (let raw (smt-context q))
-    (when (not (context-digest (ref raw) page.buffer digest))
+    (let raw (smt-context (ref slot.query)))
+    (when (not (context-digest (ref raw) buffer digest))
       (return (failure false p d site "invalid proof context")))
     (for i 0 8
       (invariant (<= i 8))
-      (set! (at q.digest i) (at (view-as u32 digest) i)))
+      (set! (at slot.query.digest i) (at (view-as u32 digest) i)))
 
-    (let vc (smt-context q))
-    (let (mut key) (type (array u8 32)))
-    (let (mut scratch) (type (array u64 1536)))
-    (let keyed (and session.opened (key-for p r page.buffer (ref vc) ordinal key)))
-    (let start session.used)
-    (when (and keyed (session-hit session key (ref vc) scratch))
-      (when
-        (and session.writable
-          (> session.used start)
-          (driver-replay
-            (ref plan) q
-            (window session.store start (- session.used start))))
-        (return 0))
-      (set! session.hits (- session.hits 1))
-      (set! session.misses (+ session.misses 1))
-      (set! session.writable false))
-    (when replay-only (return 1))
-    (let report (driver-run (ref plan) q output))
-    (when (not report.ok)
-      (return (failure false p d report.node (driver-message report.hint))))
-    (let cert (window output 0 report.words))
-    (when (not (driver-replay (ref plan) q cert))
-      (return (failure false p d site "certificate replay failed")))
-    (when keyed
-      (when (not (session-store session key (ref vc) cert scratch))
-        (return (failure false p d site "certificate replay failed"))))
+    (set! slot.keyed (and r.keyed (key-for r digest index slot.key)))
     (return 0))
 
-  (contract solve-fresh
+  (contract search-goal
+    (params (slot (mut-ref Pending)) (words (mut-slice u32)) (s (ref ProveSession)))
+    (returns u64)
+    (uses (write slot words) (read s))
+    (bounds (stack 641728) (heap 0) (steps 539834779286500000)))
+
+  (fn search-goal (slot words s)
+    (set! slot.cached false)
+    (when (and slot.keyed s.opened)
+      (let cert (session-candidate s slot.key))
+      (let size (len cert))
+      (when (and (>= size 16) (<= size 16384) (<= (at cert 4) ReplayFuel))
+        (for j 0 size
+          (invariant (<= j size))
+          (set! (at words j) (at cert j)))
+
+        (set! slot.cached true)
+        (return size)))
+    (let answer (driver-run (ref slot.plan) (ref slot.query) words))
+    (set! slot.report answer)
+    (return answer.words))
+
+  (contract freeze
+    (params
+      (vc (mut-ref ProofContext))
+      (terms (slice u32))
+      (children (slice u32))
+      (assumptions (slice u32))
+      (literals (slice u32))
+      (definitions (slice u32))
+      (goal u32)
+      (digest (slice u32))) (returns unit)
+    (uses (write vc) (read terms children assumptions literals definitions digest))
+    (bounds (stack 24) (heap 0) (steps 80)))
+
+  (fn freeze (vc terms children assumptions literals definitions goal digest)
+    (set! vc.terms terms)
+    (set! vc.children children)
+    (set! vc.assumptions assumptions)
+    (set! vc.literals literals)
+    (set! vc.definitions definitions)
+    (set! vc.goal goal)
+    (set! vc.digest digest))
+
+  (contract replay-page
+    (params
+      (slots (slice Pending))
+      (pool (slice u32))
+      (workers u64)
+      (stacks (mut-slice ProofStack))
+      (scratch (mut-slice u64))
+      (results (mut-slice ProofResult))) (returns bool)
+    (uses
+      (trust ParallelProve.scoped-address) linux
+      (read slots pool)
+      (write stacks scratch results))
+    (bounds (stack 8008) (heap 0) (steps 555248817276900000)))
+
+  (fn replay-page (slots pool workers stacks scratch results)
+    (let n (len slots))
+    (assert (<= n 8))
+    (let (mut jobs) (type (array ProofJob 8)))
+    (for i 0 n
+      (invariant (<= i n))
+      (let slot (ref (at slots i)))
+      (let vc (smt-context (ref slot.query)))
+      (freeze
+        (mut-ref (at jobs i context)) vc.terms vc.children vc.assumptions vc.literals
+        vc.definitions vc.goal vc.digest)
+      (set! (at jobs i cert-offset) (* i 16384))
+      (set! (at jobs i cert-len) (at results i cert-len))
+      (set! (at jobs i fuel) ReplayFuel))
+
+    (let done
+      (parallel-prove (window jobs 0 n) pool workers stacks scratch 1536 results))
+    (return (== done.processed n)))
+
+  (contract accept-goal
     (params
       (p (ref Program))
-      (b (ref Batch))
-      (v (ref VcSet))
-      (m (ref LowerMap))
-      (proved (slice u64))) (returns u64)
-    (uses linux (read p b v m proved))
-    (bounds (stack 853464) (heap 0) (steps 1658447955093300000)))
+      (slot (ref Pending))
+      (verdict (ref ProofResult))
+      (words (mut-slice u32))
+      (s (mut-ref ProveSession))) (returns u64)
+    (uses linux (read p slot verdict) (write words s))
+    (bounds (stack 641768) (heap 0) (steps 539858800000000000)))
 
-  (fn solve-fresh (p b v m proved)
-    (let (mut data) (type (array u64 6144)))
-    (let (mut session) (type ProveSession))
-    (let (mut state) (type Replay))
-    (let (mut page) (Page (view-as u8 proved) (view-as u8 data)))
-    (let status (solve-page p b v m (ref state) (mut-ref page) (mut-ref session) false))
-    (when (!= status 0) (return status))
-    (return 64))
+  (fn accept-goal (p slot verdict words s)
+    (let plan (ref slot.plan))
+    (let q (ref slot.query))
+    (when (and (not slot.cached) (not slot.report.ok))
+      (return (rejected p (ref slot.report))))
+    (let cert (window words 0 verdict.cert-len))
+    (when
+      (and
+        (== verdict.status ProofStatus.Proved)
+        (checked-commands plan cert)
+        (close-induction plan q))
+      (when (and slot.keyed s.opened) (session-accept s slot.key cert slot.cached))
+      (return 0))
+    (when slot.cached
+      (let solved (driver-run plan q words))
+      (when (not solved.ok) (return (rejected p (ref solved))))
+      (let fresh (window words 0 solved.words))
+      (when
+        (and
+          (>= solved.words 16)
+          (<= (at fresh 4) ReplayFuel)
+          (driver-replay plan q fresh))
+        (session-accept s slot.key fresh false)
+        (return 0)))
+    (when (== verdict.error-code ProofError.NoFuel)
+      (return
+        (failure false p plan.function plan.clause
+          "certificate replay fuel exhausted")))
+    (return (failure false p plan.function plan.clause "certificate replay failed")))
 
-  (contract prove-batch
+  (contract flush
     (params
       (p (ref Program))
-      (b (ref Batch))
-      (v (ref VcSet))
-      (m (ref LowerMap))
-      (proved (slice u64))
-      (replay-only bool)) (returns u64)
-    (uses (trust ProveSession.scoped-address) linux (read p b v m proved))
-    (bounds (stack 1755072) (heap 0) (steps 1658900735279320000)))
-
-  (fn prove-batch (p b v m proved replay-only)
-    (let (mut buffer) (type (array u64 32768)))
-    (let (mut slots) (type (array ProofSlot 3)))
-    (let (mut image) (type (array u32 53248)))
-    (let (mut store) (type (array u32 53248)))
-    (let (mut temp) (type (array u64 32768)))
-    (let (mut state) (type Replay))
-    (let name (type (array u8 79)))
-    (let (mut session)
-      (ProveSession (view-as u8 image) store slots name 0 false false false 0 0 0 0 0))
-    (let _
-      (analyze p b
-        (mut-ref state)
-        (view-as u8 buffer)
-        (mut-ref session)
-        (view-as u8 temp)))
-    (let (mut page) (Page (view-as u8 proved) (view-as u8 buffer)))
-    (let (mut status) (type u64 1))
-    (when (or (not replay-only) (> session.loaded 0))
-      (set! status
-        (solve-page p b v m (ref state) (mut-ref page) (mut-ref session) replay-only)))
-    (when session.opened
-      (let _ (session-close (mut-ref session) (and (not replay-only) (== status 0)))))
-    (when (!= status 0) (return status))
-    (return (+ 64 session.hits)))
-
-  (contract solve-page
-    (params
-      (p (ref Program))
-      (b (ref Batch))
-      (v (ref VcSet))
-      (m (ref LowerMap))
-      (r (ref Replay))
+      (b (mut-ref Batch))
       (page (mut-ref Page))
-      (session (mut-ref ProveSession))
-      (replay-only bool)) (returns u64)
-    (uses linux (read p b v m r) (write page session))
-    (bounds (stack 784344) (heap 0) (steps 1658391666168980000)))
+      (s (mut-ref ProveSession))) (returns u64)
+    (uses (trust ParallelProve.scoped-address) linux (read p) (write b page s))
+    (bounds (stack 641976) (heap 0) (steps 4400000000000000000)))
 
-  (fn solve-page (p b v m r page session replay-only)
-    (let n (u64 b.count))
-    (assert (<= n 3))
-    (let d b.function)
-    (let ghost (== (at p.nodes d kind) Tok.GhostFn))
-    (for j 0 n
-      (invariant (<= j n))
-      (let (mut q) (type SmtInput))
-      (let index (+ b.first (u32 j)))
-      (let (mut proof-id) (type u32 0))
-      (let (mut site) (type u32 b.site))
-      (when (not ghost)
-        (let goal (ssa-goal v index))
-        (when (== goal.kind SsaCheck.Exit) (set! proof-id b.proof-id))
-        (when (< goal.site 512) (set! site (at m.sites goal.site)))
-        (when (or (not (ssa-direct v index (mut-ref q))) (== q.n 0))
-          (return
-            (failure false p d site "could not construct the verification condition"))))
-      (let status
-        (solve-goal p b m (mut-ref q) proof-id site r page session index replay-only))
-      (when (!= status 0) (return status)))
+  (fn flush (p b page s)
+    (let n (u64 page.count))
+    (when (== n 0) (return 0))
+    (assert (<= n 8))
+    (for i 0 n
+      (invariant (<= i n))
+      (let words (window page.words (* i 16384) 16384))
+      (set!
+        (at page.results i cert-len)
+        (search-goal (mut-ref (at page.slots i)) words s)))
 
+    (when
+      (not
+        (replay-page
+          (window page.slots 0 n) page.words page.workers page.stacks page.scratch
+          page.results))
+      (return (problem "unproved: invalid proof replay workspace")))
+    (for i 0 n
+      (invariant (<= i n))
+      (let slot (ref (at page.slots i)))
+      (let words (window page.words (* i 16384) 16384))
+      (let status (accept-goal p slot (ref (at page.results i)) words s))
+      (when (!= status 0) (return status))
+      (set! b.checked (+ b.checked 1))
+      (when (!= slot.target 0) (discharge b slot.target)))
+
+    (set! page.count 0)
+    (when (and s.opened (or (>= s.count 128) (not s.writable)))
+      (set! b.hits (+ b.hits s.hits))
+      (let _ (session-close s true)))
     (return 0))
 
   (contract collect-targets (params (p (ref Program)) (b (mut-ref Batch)))
     (returns bool)
     (uses (read p) (write b))
-    (bounds (stack 144) (heap 0) (steps 7840000000)))
+    (bounds (stack 240) (heap 0) (steps 7840000000)))
 
   (fn collect-targets (p b)
     (let n (len p.nodes))
     (assert (<= n 524288))
-    (for j 1 n
+    (for j 0 n
       (invariant (<= j n))
+      (set! (at b.index j) 0)
+      (set! (at b.proved j) 0)
       (let k (at p.nodes j kind))
       (when
         (and
@@ -567,67 +731,63 @@
           (or
             (== k Tok.GhostFn)
             (and (== k Tok.Contract) (!= (at p.facts j binding) 0))))
-        (when (>= b.total 256) (return false))
-        (set! (at b.targets b.total) (Target (u32 j) 0 (u32 j)))
-        (when (== k Tok.Contract) (set! b.contracts (+ b.contracts 1)))
-        (set! b.total (+ b.total 1))))
+        (when (>= (+ b.total 1) (len b.targets)) (return false))
+        (let d (u32 j))
+        (let slot (+ b.total 1))
+        (set! (at b.index j) slot)
+        (set!
+          (at b.targets slot)
+          (Target d 0 d (lower-signature p.nodes p.facts d) 0 0 0 0 0 0))
+        (set! (at b.targets b.total next) slot)
+        (set! b.total slot)))
 
-    (let size (u64 b.total))
-    (assert (<= size 256))
+    (when (> b.total 0)
+      (set! b.head 1)
+      (set! b.tail b.total))
     (for j 1 n
       (invariant (<= j n))
       (let k (at p.nodes j kind))
       (when (or (== k Tok.Proof) (== k Tok.Ensures))
         (let (mut owner) (type u32 (at p.facts j parent)))
         (when (== k Tok.Proof) (set! owner (at p.facts j binding)))
-        (for i 0 size
-          (invariant (<= i size))
-          (when (== owner (at b.targets i decl))
-            (if (== k Tok.Proof)
-              (body
-                (set! (at b.targets i proof-id) (u32 j)))
-              (body
-                (set! (at b.targets i site) (u32 j))))))))
+        (let i (at b.index owner))
+        (when (!= i 0)
+          (if (== k Tok.Proof)
+            (body
+              (set! (at b.targets i proof-id) (u32 j)))
+            (body
+              (set! (at b.targets i site) (u32 j)))))))
 
     (return true))
 
-  (contract complete (params (proved (slice u64)) (d u32)) (returns bool)
-    (uses (read proved))
-    (bounds (stack 40) (heap 0) (steps 18)))
+  (contract dependency-of
+    (params (p (ref Program)) (proved (slice u8)) (row (mut-ref Target))) (returns u32)
+    (uses (read p proved) (write row))
+    (bounds (stack 104) (heap 0) (steps 90000000)))
 
-  (fn complete (proved d)
-    (return (!= (& (at proved (>> d 3)) (<< (u64 1) (* 8 (& d 7)))) 0)))
-
-  (contract ready (params (p (ref Program)) (proved (slice u64)) (row (ref Target)))
-    (returns bool)
-    (uses (read p proved row))
-    (bounds (stack 200) (heap 0) (steps 90000000)))
-
-  (fn ready (p proved row)
+  (fn dependency-of (p proved row)
     (let owner row.decl)
-    (let sig (lower-signature p.nodes p.facts owner))
-    (let (mut roots) (type (array u32 4)))
-    (set! (at roots 0) owner)
-    (set! (at roots 1) row.proof-id)
-    (when (== (at p.nodes owner kind) Tok.Contract)
-      (set! (at roots 2) (at p.facts owner binding))
-      (when (!= sig owner) (set! (at roots 3) sig)))
-    (let (mut cursor) (type u32 0))
-    (let (mut end) (type u32 0))
-    (let (mut slot) (type u32 0))
-    (let n (u64 (+ (len p.nodes) 4)))
-    (assert (<= n 524292))
+    (let sig row.signature)
+    (let n (+ (len p.nodes) 5))
+    (assert (<= n 524293))
     (for step 0 n
       (invariant (<= step n))
-      (if (>= cursor end)
+      (if (>= row.cursor row.end)
         (body
-          (when (>= slot 4) (return true))
-          (let root (at roots slot))
-          (set! slot (+ slot 1))
+          (when (>= row.root 4) (return 0))
+          (let (mut root) (type u32 0))
+          (when (== row.root 0) (set! root owner))
+          (when (== row.root 1) (set! root row.proof-id))
+          (when (== (at p.nodes owner kind) Tok.Contract)
+            (when (== row.root 2) (set! root (at p.facts owner binding)))
+            (when (and (== row.root 3) (!= sig owner)) (set! root sig)))
+          (set! row.root (+ row.root 1))
           (when (!= root 0)
-            (set! cursor (+ root 1))
-            (set! end (at p.nodes root end))))
+            (set! row.cursor (+ root 1))
+            (set! row.end (at p.nodes root end))))
         (body
+          (let cursor row.cursor)
+          (set! row.cursor (+ cursor 1))
           (let (mut d) (type u32 (at p.facts cursor binding)))
           (when (== (at p.nodes d kind) Tok.Fn) (set! d (at p.facts d binding)))
           (let k (at p.nodes d kind))
@@ -636,31 +796,53 @@
               (!= d owner)
               (not (and (== d sig) (== (at p.nodes cursor kind) Tok.Name)))
               (or (== k Tok.Contract) (== k Tok.GhostFn))
-              (not (complete proved d)))
-            (return false))
-          (set! cursor (+ cursor 1)))))
+              (== (at proved d) 0))
+            (return d)))))
 
-    (return false))
+    (return owner))
 
-  (contract target (params (p (ref Program)) (proved (slice u64)) (b (mut-ref Batch)))
-    (returns u32)
-    (uses (read p proved) (write b))
-    (bounds (stack 288) (heap 0) (steps 31407000084)))
+  (contract target (params (p (ref Program)) (b (mut-ref Batch))) (returns u32)
+    (uses (read p) (write b))
+    (bounds (stack 200) (heap 0) (steps 740000000000)))
 
-  (fn target (p proved b)
+  (fn target (p b)
     (let size (u64 b.total))
-    (assert (<= size 256))
-    (for i 0 size
-      (invariant (<= i size))
-      (let row (at b.targets i))
-      (let d row.decl)
-      (when (and (not (complete proved d)) (ready p proved (ref row)))
-        (set! b.function d)
-        (set! b.proof-id row.proof-id)
-        (set! b.site row.site)
-        (return d)))
+    (assert (<= size 8191))
+    (for turn 0 size
+      (invariant (<= turn size))
+      (let id b.head)
+      (when (== id 0) (return 0))
+      (set! b.head (at b.targets id next))
+      (set! (at b.targets id next) 0)
+      (let d (dependency-of p b.proved (mut-ref (at b.targets id))))
+      (when (== d 0) (return id))
+      (let wait (at b.index d))
+      (when (or (== wait 0) (== wait id)) (return 0))
+      (let tail (at b.targets wait tail))
+      (if (== tail 0)
+        (body
+          (set! (at b.targets wait waiting) id))
+        (body
+          (set! (at b.targets tail next) id)))
+      (set! (at b.targets wait tail) id))
 
     (return 0))
+
+  (contract discharge (params (b (mut-ref Batch)) (id u32)) (returns unit)
+    (uses (write b))
+    (bounds (stack 72) (heap 0) (steps 256)))
+
+  (fn discharge (b id)
+    (let row (at b.targets id))
+    (set! (at b.proved row.decl) 1)
+    (set! b.finished (+ b.finished 1))
+    (when (!= row.waiting 0)
+      (if (== b.head 0)
+        (body
+          (set! b.head row.waiting))
+        (body
+          (set! (at b.targets b.tail next) row.waiting)))
+      (set! b.tail row.tail)))
 
   (contract has-clause (params (p (ref Program)) (d u32) (kind u32)) (returns bool)
     (uses (read p))
@@ -677,14 +859,14 @@
 
     (return true))
 
-  (contract needs-lowering (params (p (ref Program)) (b (ref Batch)) (impl u32))
+  (contract needs-lowering (params (p (ref Program)) (b (ref Target)) (impl u32))
     (returns bool)
     (uses (read p b))
     (bounds (stack 168) (heap 0) (steps 1400000000)))
 
   (fn needs-lowering (p b impl)
-    (let d b.function)
-    (let sig (lower-signature p.nodes p.facts d))
+    (let d b.decl)
+    (let sig b.signature)
     (when
       (or
         (== sig 0)
@@ -711,79 +893,175 @@
 
     (return false))
 
-  (contract verify-source
+  (contract open-table
     (params
       (p (ref Program))
-      (src (slice u8))
-      (nodes (slice Node))
-      (facts (slice GhostFact))) (returns u64)
-    (uses
-      (trust Session.linux-io ProveSession.scoped-address) linux
-      (read p src nodes facts))
-    (bounds (stack 2416344) (heap 0) (steps 4749543403812939815)))
+      (s (mut-ref ProveSession))
+      (checked u64)
+      (temp (mut-slice u8))) (returns unit)
+    (uses (trust ProveSession.scoped-address) linux (read p) (write s temp))
+    (bounds (stack 4432) (heap 0) (steps 35000000000)))
 
-  (fn verify-source (p src nodes facts)
-    (let (mut b) (type Batch))
+  (fn open-table (p s checked temp)
+    (let (mut id) (Buffer temp 0 false))
+    (let (mut root) (type u32 0))
+    (let n (len p.files))
+    (assert (<= n 128))
+    (for i 0 n
+      (invariant (<= i n))
+      (let name (spelling p (+ root 1)))
+      (le (mut-ref id) (len name) 4)
+      (text (mut-ref id) name)
+      (set! root (at p.nodes root end)))
+
+    (le (mut-ref id) checked 8)
+    (when (not id.error)
+      (let _ (session-open s p.directory (window id.data 0 id.used)))))
+
+  (contract check-target
+    (params
+      (p (ref Program))
+      (b (mut-ref Batch))
+      (page (mut-ref Page))
+      (s (mut-ref ProveSession))
+      (id u32)
+      (v (mut-ref VcSet))
+      (m (mut-ref LowerMap))) (returns u64)
+    (uses
+      (trust ParallelProve.scoped-address ProveSession.scoped-address) linux
+      (read p)
+      (write b page s v m))
+    (bounds (stack 642328) (heap 0) (steps 4600000000000000000)))
+
+  (fn check-target (p b page s id v m)
+    (let row (at b.targets id))
+    (let d row.decl)
+    (let (mut goals) (type u64 1))
+    (set! m.nargs 0)
+    (set! m.result 0xffffffff)
+    (when (== (at p.nodes d kind) Tok.Contract)
+      (let callable (at p.facts d binding))
+      (when (not (needs-lowering p (ref row) callable))
+        (set! b.empty (+ b.empty 1))
+        (discharge b id)
+        (return 0))
+      (let lowered (lower-function p.src p.nodes p.facts callable v m))
+      (when (not lowered.ok)
+        (return (failure true p d lowered.node (lower-message lowered.code))))
+      (set! goals lowered.count)
+      (when (== goals 0)
+        (return
+          (failure true p d row.site
+            "no verification conditions for required obligations")))
+      (when (> goals 112)
+        (return
+          (failure true p d row.site
+            "verification workspace exhausted; split the function"))))
+    (let (mut r) (type Replay))
+    (when (> (len p.directory) 0)
+      (set! r.keyed (analyze p (ref row) (mut-ref r) page.buffer page.temp page.memo)))
+    (assert (<= goals 112))
+    (for index 0 goals
+      (invariant (<= index goals))
+      (when (and r.keyed (not s.opened)) (open-table p s b.checked page.temp))
+      (let i page.count)
+      (let status
+        (prepare-goal p
+          (ref row) v m b.proved
+          (u32 index)
+          (ref r)
+          (mut-ref (at page.slots i)) page.buffer))
+      (when (!= status 0) (return status))
+      (set! (at page.slots i target) 0)
+      (when (== (+ index 1) goals) (set! (at page.slots i target) id))
+      (set! page.count (+ i 1))
+      (when (== page.count 8)
+        (let code (flush p b page s))
+        (when (!= code 0) (return code))))
+
+    (return 0))
+
+  (contract verify-batch
+    (params
+      (p (ref Program))
+      (b (mut-ref Batch))
+      (page (mut-ref Page))
+      (s (mut-ref ProveSession))) (returns u64)
+    (uses
+      (trust ParallelProve.scoped-address ProveSession.scoped-address) linux
+      (read p)
+      (write b page s))
+    (bounds (stack 776016) (heap 0) (steps 4700000000000000000)))
+
+  (fn verify-batch (p b page s)
     (let (mut v) (type VcSet (ssa-empty)))
     (let (mut m) (type LowerMap))
-    (let (mut proved) (type (array u64 65536)))
-    (when (not (collect-targets p (mut-ref b)))
-      (return (problem "unproved: too many functions in this proof batch")))
+    (when (not (collect-targets p b))
+      (return (problem "unproved: proof target workspace exhausted")))
     (let size (u64 b.total))
-    (assert (<= size 256))
-    (let (mut replay-budget) (type u64 0))
-    (when (and (> (len p.directory) 0) (< b.contracts 224))
-      (set! replay-budget (- 224 b.contracts)))
+    (assert (<= size 8191))
     (for pass 0 size
       (invariant (<= pass size))
-      (let d (target p proved (mut-ref b)))
-      (when (== d 0)
+      (let (mut id) (type u32 (target p b)))
+      (when (and (== id 0) (> page.count 0))
+        (let code (flush p b page s))
+        (when (!= code 0) (return code))
+        (set! id (target p b)))
+      (when (== id 0)
         (return (problem "unproved: missing or circular proof dependency")))
-      (let (mut goals) (type u32 1))
-      (set! m.nargs 0)
-      (set! m.result 0xffffffff)
-      (when (== (at p.nodes d kind) Tok.Contract)
-        (let callable (at p.facts d binding))
-        (set! goals 0)
-        (when (needs-lowering p (ref b) callable)
-          (let lowered
-            (lower-function src nodes facts callable (mut-ref v) (mut-ref m)))
-          (when (not lowered.ok)
-            (return (failure true p d lowered.node (lower-message lowered.code))))
-          (set! goals lowered.count)
-          (when (or (== goals 0) (> goals 112))
-            (return (failure false p d d "invalid obligation count")))))
-      (for page 0 38
-        (invariant (<= page 38))
-        (let base (u32 (* page 3)))
-        (when (< base goals)
-          (set! b.first base)
-          (set! b.count (- goals base))
-          (when (> b.count 3) (set! b.count 3))
-          (let (mut answer) (type u64 1))
-          (when (>= replay-budget b.count)
-            (set! replay-budget (- replay-budget b.count))
-            (set! answer (prove-batch p (ref b) (ref v) (ref m) proved true)))
-          (when (== answer 1)
-            (set! answer (fork-proof))
-            (when (== answer 0)
-              (let (mut code) (type u64 6))
-              (if (== (len p.directory) 0)
-                (body
-                  (set! code (solve-fresh p (ref b) (ref v) (ref m) proved)))
-                (body
-                  (set! code (prove-batch p (ref b) (ref v) (ref m) proved false))))
-              (let _ (exit-group code))
-              (return 6)))
-          (when (== answer 6) (return 6))
-          (when (or (< answer 64) (> answer (+ 64 b.count)))
-            (return (failure false p d b.site "proof worker failed")))
-          (set! b.checked (+ b.checked b.count))
-          (set! b.hits (+ b.hits (& answer 63)))))
+      (let status (check-target p b page s id (mut-ref v) (mut-ref m)))
+      (when (!= status 0) (return status)))
 
-      (let slot (>> d 3))
-      (set! (at proved slot) (| (at proved slot) (<< (u64 1) (* 8 (& d 7))))))
+    (let status (flush p b page s))
+    (when (!= status 0) (return status))
+    (when (!= b.finished b.total) (return (problem "unproved: incomplete proof batch")))
+    (return 0))
 
+  (contract verify-source (params (p (ref Program)) (work (mut-slice u8)) (jobs u64))
+    (returns u64)
+    (uses
+      (trust Session.linux-io ProveSession.scoped-address ParallelProve.scoped-address)
+      linux
+      (read p)
+      (write work))
+    (bounds (stack 1293864) (heap 0) (steps 4749543403812939815)))
+
+  (fn verify-source (p work jobs)
+    (when (< (len work) 12582912)
+      (return (problem "unproved: proof workspace exhausted")))
+    (let targets (view-as Target (window work 2621440 524288)))
+    (let (mut b)
+      (Batch
+        (window targets 0 8192)
+        (view-as u32 (window work 0 2097152))
+        (window work 2097152 524288) 0 0 0 0 0 0 0))
+    (let (mut slots) (type (array Pending 8)))
+    (let results (type (array ProofResult 8)))
+    (let (mut page)
+      (Page
+        (view-as DigestSlot (window work 3145728 1310720))
+        (window slots 0 8)
+        (view-as u32 (window work 4456448 524288))
+        (view-as ProofStack (window work 5505024 131072))
+        (view-as u64 (window work 5636096 131072))
+        (window work 5767168 262144)
+        (window work 6029312 262144) results jobs 0))
+    (when (> (len p.directory) 0)
+      (for i 0 2048
+        (invariant (<= i 2048))
+        (set! (at page.memo i decl) 0)))
+    (let (mut index) (type (array ProofSlot 136)))
+    (let name (type (array u8 79)))
+    (let (mut session)
+      (ProveSession
+        (window work 6291456 3145728)
+        (view-as u32 (window work 9437184 3145728)) index name 0 false false false 0 0 0
+        0 0))
+    (let status (verify-batch p (mut-ref b) (mut-ref page) (mut-ref session)))
+    (when session.opened
+      (set! b.hits (+ b.hits session.hits))
+      (let _ (session-close (mut-ref session) (== status 0))))
+    (when (!= status 0) (return status))
     (return (summary (ref b))))
 
   (contract summary (params (b (ref Batch))) (returns u64)
@@ -797,6 +1075,7 @@
     (show-count out "(proofs (checked " b.checked)
     (show-count out ") (hits " b.hits)
     (show-count out ") (misses " (- b.checked b.hits))
+    (when (> b.empty 0) (show-count out ") (no-clauses " b.empty))
     (text out "))\n")
     (return (write-all 1 (window out.data 0 out.used))))
 
@@ -842,15 +1121,16 @@
       (scratch (mut-slice Node))
       (work (mut-slice u32))) (returns GhostDiagnostic)
     (uses (read src nodes) (write facts scratch work))
-    (bounds (stack 17968) (heap 0) (steps 3660000000000000)))
+    (bounds (stack 17976) (heap 0) (steps 3660000000000000)))
 
   (fn link-ghosts (src nodes facts scratch work)
+    (when (== (at nodes 0 end) (len nodes)) (return (ghost-check src nodes facts)))
     (return (ghost-bundle src nodes facts scratch work)))
 
   (contract finish-ghosts (params (c (mut-ref Driver)) (tokens (mut-slice Token)))
     (returns unit)
     (uses linux (write c tokens))
-    (bounds (stack 18456) (heap 0) (steps 98000000000000000))
+    (bounds (stack 18464) (heap 0) (steps 98000000000000000))
     (ensures (== c.ghost-link (u8 0))))
 
   (fn finish-ghosts (c tokens)
@@ -869,7 +1149,7 @@
       (memory (mut-slice u8))
       (tokens (mut-slice Token))) (returns unit)
     (uses linux (read files paths src) (write memory tokens))
-    (bounds (stack 18312) (heap 0) (steps 97999999999999900))
+    (bounds (stack 18320) (heap 0) (steps 97999999999999900))
     (requires (>= (len memory) 33554432) (>= (len tokens) 873814)))
 
   (fn link-recovered (files paths src memory tokens)
@@ -891,17 +1171,20 @@
         "invalid ghost term or declaration")
       (let _ (exit-group 4))))
 
-  (contract prove-loaded (params (c (mut-ref Driver)) (tokens (mut-slice Token)))
-    (returns u64)
-    (uses (trust Session.linux-io ProveSession.scoped-address) linux (write c tokens))
-    (bounds (stack 2416888) (heap 0) (steps 4847446780232463672))
+  (contract prove-loaded
+    (params (c (mut-ref Driver)) (tokens (mut-slice Token)) (jobs u64)) (returns u64)
+    (uses
+      (trust Session.linux-io ProveSession.scoped-address ParallelProve.scoped-address)
+      linux
+      (write c tokens))
+    (bounds (stack 1294424) (heap 0) (steps 4847446780232463672))
     (requires
       (<= c.file-count 128)
       (<= c.file-count (len c.files))
       (<= c.size (len c.source)))
     (ensures (implies (== result 0) (> c.file-count 0)) (<= result 4095)))
 
-  (fn prove-loaded (c tokens)
+  (fn prove-loaded (c tokens jobs)
     (let files (window c.files 0 c.file-count))
     (let src (window c.source 0 c.size))
     (let n (recover files src c.nodes tokens))
@@ -909,7 +1192,7 @@
     (let facts (window (view-as GhostFact c.values) 0 n))
     (return
       (prove-recovered files src c.nodes n facts
-        (view-as u32 tokens) c.paths c.cache-dir)))
+        (view-as u32 tokens) c.paths c.cache-dir jobs)))
 
   (contract prove-recovered
     (params
@@ -920,15 +1203,17 @@
       (facts (mut-slice GhostFact))
       (work (mut-slice u32))
       (paths (slice u8))
-      (directory (slice u8))) (returns u64)
+      (directory (slice u8))
+      (jobs u64)) (returns u64)
     (uses
-      (trust Session.linux-io ProveSession.scoped-address) linux
+      (trust Session.linux-io ProveSession.scoped-address ParallelProve.scoped-address)
+      linux
       (read files src paths directory)
       (write raw facts work))
-    (bounds (stack 2416672) (heap 0) (steps 4753205000000000000))
+    (bounds (stack 1294200) (heap 0) (steps 4753205000000000000))
     (requires (<= n 524288) (<= (* n 2) (len raw))))
 
-  (fn prove-recovered (files src raw n facts work paths directory)
+  (fn prove-recovered (files src raw n facts work paths directory jobs)
     (let nodes (type (slice Node) (window raw 0 n)))
     (let report (link-ghosts src nodes facts (window raw n n) work))
     (when (!= report.code GhostError.Ok)
@@ -937,4 +1222,4 @@
         "invalid ghost term or declaration")
       (return status))
     (let input (Program src files paths nodes facts directory))
-    (return (verify-source (ref input) src nodes facts))))
+    (return (verify-source (ref input) (view-as u8 work) jobs))))
