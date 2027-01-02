@@ -101,6 +101,7 @@ an unsigned 64-bit timestamp (`u64`) and the result is a boolean (`bool`).
 ```lisp
 (contract save-card (params (book (mut-ref Board)) (message (slice u8)) (now u64))
   (returns bool)
+  (uses (write book) (read message))
   (bounds (stack 56) (heap 0) (steps 520))
   (ensures
     (implies result (!= (len message) 0))
@@ -109,9 +110,9 @@ an unsigned 64-bit timestamp (`u64`) and the result is a boolean (`bool`).
 (fn save-card (book message now)
   (let n (len message))
   (when (== n 0) (return false))
-  (when (> n 32) (return false))
+  (when (or (> n 32) (> n (len book.text))) (return false))
   (for i 0 n
-    (invariant (<= i n))
+    (invariant (<= i n) (<= n (len book.text)))
     (set! (at book.text i) (at message i)))
 
   (assert (<= n 32))
@@ -125,8 +126,8 @@ an unsigned 64-bit timestamp (`u64`) and the result is a boolean (`bool`).
   status intact and return `false`.
 - `for` includes its lower bound and excludes its upper bound. For 32
   bytes it visits indices 0 through 31. `at` selects an element and
-  `set!` copies a byte into the board. The loop invariant `(<= i n)`
-  also holds when the loop ends.
+  `set!` copies a byte into the board. The invariant keeps `i` at most
+  `n` and `n` within the capacity of `book.text`.
 - After the copy, `save-card` records the length and timestamp. Its last
   expression, `true`, gives the result. Both `ensures` clauses say what
   follows from success: the message contains at least one byte and at
@@ -165,6 +166,7 @@ with `(open-record)`.
 ```lisp
 (let (mut meter) (type Meter (empty-meter)))
 (for i 0 100
+  (invariant (<= i 100) (<= i meter.ticks) (<= meter.ticks i))
   (assert (== (value (ref meter)) i))
   (assert (tick (mut-ref meter))))
 ```
