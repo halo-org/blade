@@ -2440,10 +2440,17 @@
         (set! sort (sort-of s left))
         (when (== sort GhostSort.Literal) (set! sort (sort-of s right)))
         (remember i sort s))
-      (when (or (!= (scalar sort) 2) (!= (sort-of s (+ i 1)) GhostSort.Bool))
+      (when (!= (sort-of s (+ i 1)) GhostSort.Bool)
         (return (Term (reject LowerError.Value i s) valid)))
-      (let l (number-guard sort left b s))
-      (let r (number-guard sort right c s))
+      (let (mut l) (type u32 TrueId))
+      (let (mut r) (type u32 TrueId))
+      (if (== sort GhostSort.Bool)
+        (body
+          (when (or (!= (sort-of s left) sort) (!= (sort-of s right) sort))
+            (return (Term (reject LowerError.Value i s) valid))))
+        (body
+          (set! l (number-guard sort left b s))
+          (set! r (number-guard sort right c s))))
       (let cond-ok (at terms (- (+ i 1) base) valid))
       (let left-ok (conjunction l (at terms (- left base) valid) s))
       (let right-ok (conjunction r (at terms (- right base) valid) s))
@@ -2451,8 +2458,12 @@
       (let yes (binary ProofOp.Imp a left-ok s))
       (let no (binary ProofOp.Imp negated right-ok s))
       (let ok (conjunction yes no s))
-      (let x (intern (SsaExpr SsaMath.Choose a b c) s))
-      (return (Term x (conjunction cond-ok ok s))))
+      (let checked-id (conjunction cond-ok ok s))
+      (when (== sort GhostSort.Bool)
+        (let positive (conjunction a b s))
+        (let negative (conjunction negated c s))
+        (return (Term (binary ProofOp.Or positive negative s) checked-id)))
+      (return (Term (intern (SsaExpr SsaMath.Choose a b c) s) checked-id)))
     (when (and (== k Tok.Head) (== n 1) (word s i "depth") (== (global s i) 0))
       (remember i GhostSort.Int s)
       (return (Term (unary SsaData.Depth a s) valid)))
@@ -3202,15 +3213,80 @@
     (emit SsaOp.Call TrueId guarantee LengthFrame (| mask (bit slot)) s)
     (return expr))
 
+  (contract call-guard
+    (params (fuel (mut-ref LowerFuel)) (id u32) (ctx (ref Context)) (s (mut-ref State)))
+    (returns u32)
+    (uses (read ctx) (write fuel s))
+    (bounds (stack 8480) (heap 0) (steps 130000)))
+
+  (fn call-guard (fuel id ctx s)
+    (assert (>= fuel.left 130000))
+    (set! fuel.left (- fuel.left 130000))
+    (when (!= id s.site) (return TrueId))
+    (let (mut path) (type (array u32 64)))
+    (let (mut depth) (type u64 0))
+    (let (mut child-id) (type u32 id))
+    (for j 0 64
+      (when (!= child-id 0)
+        (let owner (parent s child-id))
+        (let tag (node-kind s owner))
+        (if (or (== tag Tok.Body) (== tag Tok.Handle))
+          (body
+            (set! child-id 0))
+          (body
+            (when
+              (and
+                (!= child-id (+ owner 1))
+                (or
+                  (== tag Tok.And)
+                  (== tag Tok.Or)
+                  (== tag Tok.If)
+                  (and
+                    (== tag Tok.Head)
+                    (== (resolved s owner) 0)
+                    (== (global s owner) 0)
+                    (word s owner "select"))))
+              (set! (at path depth) child-id)
+              (set! depth (+ depth 1)))
+            (set! child-id owner)))))
+
+    (when (!= child-id 0) (return (reject LowerError.Capacity id s)))
+    (let (mut guard) (type u32 TrueId))
+    (let n (u64 depth))
+    (assert (<= n 64))
+    (for k 0 n
+      (let target (at path (- (- n 1) k)))
+      (let owner (parent s target))
+      (let tag (node-kind s owner))
+      (let (mut arg) (type u32 (+ owner 1)))
+      (let choice (or (== tag Tok.If) (== tag Tok.Head)))
+      (let negate (or (== tag Tok.Or) (and choice (!= target (after s arg)))))
+      (for i 0 32
+        (when (< arg target)
+          (assert (>= fuel.left 32642330000))
+          (set! fuel.left (- fuel.left 32642330000))
+          (let term (evaluate arg ctx s))
+          (let valid (binary ProofOp.Imp guard term.valid s))
+          (demand valid s)
+          (let (mut test) term.expr)
+          (when negate (set! test (unary ProofOp.Not test s)))
+          (set! guard (conjunction guard test s))
+          (set! arg (after s arg))
+          (when choice (set! arg target))))
+
+      (when (!= arg target) (return (reject LowerError.Capacity id s))))
+
+    (return guard))
+
   (contract invoke
     (params (fuel (mut-ref LowerFuel)) (id u32) (d u32) (s (mut-ref State)))
     (returns u32)
     (uses (write fuel s))
-    (bounds (stack 9792) (heap 0) (steps 98447204647)))
+    (bounds (stack 9792) (heap 0) (steps 65805000000)))
 
   (fn invoke (fuel id d s)
-    (assert (>= fuel.left 98447204647))
-    (set! fuel.left (- fuel.left 98447204647))
+    (assert (>= fuel.left 65805000000))
+    (set! fuel.left (- fuel.left 65805000000))
     (let cycle (reaches-owner s d))
     (when (!= cycle LowerError.Ok) (return (reject cycle id s)))
     (let sig (lower-signature s.tree s.facts d))
@@ -3218,6 +3294,8 @@
       (return (reject LowerError.Unsupported d s)))
     (let implementation (resolved s d))
     (let (mut ctx) (type Context))
+    (let guard (call-guard fuel id (ref ctx) s))
+    (when (!= guard TrueId) (emit SsaOp.Branch guard 0 0 0 s))
     (let (mut mask) (type u64 (arguments fuel id sig (mut-ref ctx) s)))
     (let requires-id (child s sig Tok.Requires))
     (let pre (guard-of requires-id (ref ctx) s))
@@ -3232,7 +3310,11 @@
         (== (node-kind s implementation) Tok.Fn)
         (== (at s.facts implementation visibility) Visibility.Transparent))
       (demand pre s)
-      (return (transparent fuel implementation sig (mut-ref ctx) s)))
+      (let result (transparent fuel implementation sig (mut-ref ctx) s))
+      (when (!= guard TrueId)
+        (emit SsaOp.Else 0 0 0 0 s)
+        (emit SsaOp.Merge 0 0 0 0 s))
+      (return result))
     (let t (sort-of s sig))
     (let (mut expr) (type u32 TrueId))
     (when (!= t GhostSort.Unit)
@@ -3244,12 +3326,19 @@
       (when (not (bind sig expr expr (mut-ref ctx)))
         (return (reject LowerError.Capacity id s))))
     (let post (evaluate ensures-id (ref ctx) s))
-    (let refined (evaluate extra (ref ctx) s))
-    (let assumption (conjunction post.expr refined.expr s))
+    (let (mut assumption) post.expr)
+    (when (!= extra 0)
+      (assert (>= fuel.left 32642323400))
+      (set! fuel.left (- fuel.left 32642323400))
+      (let refined (evaluate extra (ref ctx) s))
+      (set! assumption (conjunction assumption refined.expr s)))
     (let result (after s (+ sig 2)))
     (let predicate (type-predicate s (+ result 1) expr))
     (let guarantee (conjunction assumption predicate s))
     (emit SsaOp.Call pre guarantee 0 mask s)
+    (when (!= guard TrueId)
+      (emit SsaOp.Else 0 0 0 0 s)
+      (emit SsaOp.Merge 0 0 0 0 s))
     (return expr))
 
   (contract value (params (fuel (mut-ref LowerFuel)) (id u32) (s (mut-ref State)))
@@ -4026,6 +4115,8 @@
   (fn nested-call (node s)
     (let (mut id) (type u32 node))
     (let tag (node-kind s id))
+    (when (or (== tag Tok.For) (== tag Tok.While) (== tag Tok.Cond) (== tag Tok.Handle))
+      (return 0))
     (when
       (or
         (== tag Tok.If)
@@ -4034,42 +4125,63 @@
         (== tag Tok.Return)
         (== tag Tok.Match))
       (set! id (+ id 1)))
-    (when (or (== tag Tok.Mut) (== tag Tok.Let)) (set! id (after s (+ id 1))))
-    (let k (node-kind s id))
+    (when (or (== tag Tok.Mut) (== tag Tok.Let) (== tag Tok.Set))
+      (set! id (after s (+ id 1))))
+    (when (== (node-kind s id) Tok.Type)
+      (let initial (after s (+ id 1)))
+      (when (>= initial (after s id)) (return 0))
+      (set! id initial))
     (when
-      (not
-        (or
-          (< k Tok.And)
-          (== k Tok.Not)
-          (and (== k Tok.Head) (== (node-kind s (resolved s id)) Tok.Contract))))
+      (or
+        (== (node-kind s id) Tok.Handle)
+        (== (node-kind s id) Tok.Cond)
+        (== (node-kind s id) Tok.Old)
+        (== (node-kind s id) Tok.Forall)
+        (== (node-kind s id) Tok.Exists))
       (return 0))
     (let end (after s id))
     (let (mut p) (type u32 (+ id 1)))
-    (for j 0 64
-      (invariant (<= j 64))
-      (when (>= p end) (return 0))
-      (let d (resolved s p))
-      (when
-        (and
-          (== (node-kind s p) Tok.Head)
-          (== (node-kind s d) Tok.Contract)
-          (== (find-slot s p) SsaAbsent))
-        (let sig (lower-signature s.tree s.facts d))
-        (when (or (== sig 0) (== (scalar (sort-of s sig)) 0)) (return 0))
-        (when (and (== tag Tok.Assert) (== k Tok.Not)) (return p))
-        (let modes (child s sig Tok.Uses))
-        (let first (+ modes 1))
-        (when
-          (or
-            (== modes 0)
-            (== (after s modes) first)
-            (and
-              (== (after s first) (after s modes))
-              (== (node-kind s first) Tok.Head)
-              (word s first "read")))
-          (return p)))
-      (set! p (after s p)))
+    (when (>= p end) (return 0))
+    (let (mut call) (type u32 0))
+    (let n (u64 (- end p)))
+    (when (> n 192) (return 0))
+    (for j 0 n
+      (invariant (<= j n))
+      (when (and (== call 0) (< p end))
+        (let kind (node-kind s p))
+        (cond
+          (on (and (== kind Tok.Head) (== (node-kind s (resolved s p)) Tok.Contract))
+            (body
+              (when (== (find-slot s p) SsaAbsent) (set! call p))
+              (set! p (after s p))))
+          (on
+            (or
+              (== kind Tok.Body)
+              (== kind Tok.Handle)
+              (== kind Tok.Cond)
+              (== kind Tok.Old)
+              (== kind Tok.Forall)
+              (== kind Tok.Exists))
+            (body
+              (set! p (after s p))))
+          (body
+            (set! p (+ p 1))))))
 
+    (when (== call 0) (return 0))
+    (let sig (lower-signature s.tree s.facts (resolved s call)))
+    (when (or (== sig 0) (== (scalar (sort-of s sig)) 0)) (return 0))
+    (when (and (!= tag Tok.Set) (== (node-kind s id) Tok.Not) (== call (+ id 1)))
+      (return call))
+    (let modes (child s sig Tok.Uses))
+    (when
+      (or
+        (== modes 0)
+        (== (after s modes) (+ modes 1))
+        (and
+          (== (after s (+ modes 1)) (after s modes))
+          (== (node-kind s (+ modes 1)) Tok.Head)
+          (word s (+ modes 1) "read")))
+      (return call))
     (return 0))
 
   (contract statement
