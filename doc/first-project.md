@@ -65,6 +65,38 @@ Neither version needs explicit resource bounds. To set limits, insert
 `(bounds (stack 64) (heap 0) (steps 32))` after `uses` and before
 `ensures` in either contract. Run `check` again to verify the limits.
 
+## Read a command-line argument
+
+Save this version of `App` as `code.blade`. It expects one two-byte
+code and writes it to standard output. Add `Args` to `uses` alongside
+`Console`. Both effects come from `Host`.
+
+```blade
+(module App
+  (export app)
+  (import Host)
+
+  (contract app (params) (returns u64) (uses Console Args) (ensures (<= result 1)))
+
+  (fn app ()
+    (when (!= (Args.count) 1) (return 1))
+    (mut code (type (array u8 2)))
+    (when (!= (Args.copy 0 code) 2) (return 1))
+    (let sent (Console.write-out code))
+    (if (== sent 2) 0 1)))
+```
+
+```sh
+blade check --std=LinuxHost code.blade
+blade build --std=LinuxHost code.blade -o build/code && build/code en
+```
+
+The program prints `en` without a newline. `Args.count` excludes the
+program name, so `(Args.copy 0 code)` reads the first user argument.
+It returns the byte count, or `-1` without copying if the index is
+missing, the buffer is too small or the argument exceeds 4096 bytes.
+`build/code eng` exits with status 1 and prints nothing.
+
 ## Prove the scanner
 
 Save as `prefix.blade`. The result counts bytes before the first newline,
@@ -210,9 +242,9 @@ blade build --std=LinuxHost prefix.blade notes.blade app.blade -o build/notes &&
 ```
 
 [LinuxHost](../std/entry/host_linux.blade) supplies `main` and handles
-`Console`, not file operations. See [host I/O](host-and-storage.md) for
-file adapters. Put `--std` or `--std=LinuxHost` before the sources and
-`-o OUTPUT` last for `build`.
+`Console` and `Args`, not file operations. See [host I/O](host-and-storage.md)
+for file adapters. Put `--std` or `--std=LinuxHost` before the sources
+and `-o OUTPUT` last for `build`.
 
 The cost report shows the stack needed by the in-memory file system.
 `test` and `build` also require proofs in the imported modules. An `E006`
