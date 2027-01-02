@@ -2,8 +2,8 @@
   (export probe-invariants finish-ghosts proof-jobs recover link-ghosts link-bundle
     prove-bundle ProofSummary emit-summary prove-row recover-work prove-edit)
   (import Cache Diag DirectContext GhostCheck GhostBundle Lex Parse ProofCache
-    ProofDriver ProofKernel ProveSession ParallelProve Session SmtCore VcgenLower
-    VcgenSsa X64)
+    ProofDriver ProofKernel ProofSteps ProveSession ParallelProve Session SmtCore
+    VcgenLower VcgenSsa X64)
 
   (struct Program
     (src (slice u8))
@@ -49,6 +49,7 @@
     (key (array u8 32))
     (report DriverReport)
     (target u32)
+    (goal u8)
     (keyed bool)
     (cached bool))
 
@@ -129,7 +130,7 @@
     (params (lowering bool) (p (ref Program)) (d u32) (site u32) (reason (slice u8)))
     (returns u64)
     (uses linux (read p reason))
-    (bounds (stack 672) (heap 0) (steps 9666964272)))
+    (bounds (stack 672) (heap 0) (steps 75523500)))
 
   (fn failure (lowering p d site reason)
     (when p.quiet (return 6))
@@ -494,27 +495,69 @@
     (bounds (stack 24) (heap 0) (steps 128)))
 
   (fn leaf-message (hint)
-    (when (== hint SmtHint.BadContext) (return "invalid solver context"))
-    (when (== hint SmtHint.Capacity) (return "solver workspace exhausted"))
-    (when (== hint SmtHint.SeqLimit) (return "sequence instantiation fuel exhausted"))
-    (when (== hint SmtHint.BoolLimit) (return "Boolean search fuel exhausted"))
-    (when (== hint SmtHint.TheoryLimit) (return "theory round fuel exhausted"))
-    (when (== hint SmtHint.LiaLimit) (return "linear arithmetic fuel exhausted"))
-    (when (== hint SmtHint.MissingEq) (return "missing equality between terms"))
-    (when (== hint SmtHint.Conditional) (return "conditional reasoning is unsupported"))
-    (when (== hint SmtHint.Model) (return "solver found a counterexample"))
+    (when (== hint SmtHint.BadContext)
+      (return "invalid solver context; check the types and size of the clause"))
+    (when (== hint SmtHint.Capacity)
+      (return "solver workspace exhausted; split the goal into smaller lemmas"))
+    (when (== hint SmtHint.SeqLimit)
+      (return "sequence instantiation fuel exhausted; prove one index at a time"))
+    (when (== hint SmtHint.BoolLimit)
+      (return "Boolean search fuel exhausted; prove the cases separately"))
+    (when (== hint SmtHint.TheoryLimit)
+      (return "theory round fuel exhausted; prove intermediate equalities"))
+    (when (== hint SmtHint.LiaLimit)
+      (return "linear arithmetic fuel exhausted; isolate the needed inequality"))
+    (when (== hint SmtHint.MissingEq)
+      (return "missing equality between terms; prove the equality separately"))
+    (when (== hint SmtHint.Conditional)
+      (return "conditional reasoning is unsupported; split the cases"))
+    (when (== hint SmtHint.Model)
+      (return "solver found a counterexample candidate but could not validate it"))
     (when (== hint SmtHint.Replay) (return "solver certificate did not replay"))
     (return "solver left an unproved goal"))
 
-  (contract rejected (params (p (ref Program)) (report (ref DriverReport)))
+  (contract rejected (params (p (ref Program)) (report (ref DriverReport)) (goal u8))
     (returns u64)
     (uses linux (read p report))
-    (bounds (stack 768) (heap 0) (steps 9666964900)))
+    (bounds (stack 768) (heap 0) (steps 75524000)))
 
-  (fn rejected (p report)
+  (fn rejected (p report goal)
     (when p.quiet (return 6))
-    (let code
-      (failure false p report.function report.node (driver-message report.hint)))
+    (let (mut reason) (driver-message report.hint))
+    (when
+      (and
+        (== report.node report.clause)
+        (or (== report.hint StepHint.Unknown) (== report.hint StepHint.Goal)))
+      (when (== goal SsaCheck.Assertion)
+        (set! reason
+          "unproved goal: check the assertion or the operation's input bounds")
+        (when (< report.node (len p.nodes))
+          (let form (at p.nodes report.node kind))
+          (when (== form Tok.Return)
+            (set! reason
+              "unproved goal: check the return expression and its postcondition"))
+          (when (== form Tok.At)
+            (set! reason "unproved goal: show the index is in bounds on this path"))
+          (when (== form Tok.Assert)
+            (set! reason
+              "unproved goal: establish this assertion on every path reaching it"))))
+      (when (== goal SsaCheck.Callee)
+        (set! reason "unproved goal: establish the precondition before this operation"))
+      (when (== goal SsaCheck.Entry)
+        (set! reason "unproved goal: establish the invariant on loop entry"))
+      (when (== goal SsaCheck.Preserve)
+        (set! reason "unproved goal: preserve the invariant after each iteration"))
+      (when (== goal SsaCheck.Positive)
+        (set! reason "unproved goal: show the loop measure is positive in the body"))
+      (when (== goal SsaCheck.Decrease)
+        (set! reason "unproved goal: show the measure decreases on every iteration"))
+      (when (== goal SsaCheck.Exit)
+        (set! reason "unproved goal: check the postcondition on every return path"))
+      (when (== goal SsaCheck.StoreLower)
+        (set! reason "unproved goal: show the write index is nonnegative"))
+      (when (== goal SsaCheck.StoreUpper)
+        (set! reason "unproved goal: show the write index is below the length")))
+    (let code (failure false p report.function report.node reason))
     (when (!= report.leaf SmtHint.None)
       (diag-write "  = note: ")
       (diag-write (leaf-message report.leaf))
@@ -546,12 +589,14 @@
     (if (== (at p.nodes d kind) Tok.Contract)
       (body
         (let goal (ssa-goal v index))
+        (set! slot.goal (u8 goal.kind))
         (when (== goal.kind SsaCheck.Exit) (set! proof-id row.proof-id))
         (when (< goal.site 512) (set! site (at m.sites goal.site)))
         (when (or (not (ssa-direct v index (mut-ref slot.query))) (== slot.query.n 0))
           (return
             (failure false p d site "could not construct the verification condition"))))
       (body
+        (set! slot.goal 0)
         (let blank (type SmtInput))
         (set! slot.query blank)))
     (let input
@@ -563,7 +608,7 @@
         (ref input)
         (mut-ref slot.query)
         (mut-ref slot.plan) proved))
-    (when (not first.ok) (return (rejected p (ref first))))
+    (when (not first.ok) (return (rejected p (ref first) slot.goal)))
     (let (mut digest) (type (array u8 32)))
     (let raw (smt-context (ref slot.query)))
     (when (not (context-digest (ref raw) buffer digest))
@@ -677,7 +722,7 @@
     (let plan (ref slot.plan))
     (let q (ref slot.query))
     (when (and (not slot.cached) (not slot.report.ok))
-      (return (rejected p (ref slot.report))))
+      (return (rejected p (ref slot.report) slot.goal)))
     (let cert (window words 0 verdict.cert-len))
     (when
       (and
@@ -691,7 +736,7 @@
         (let _ (exit-group 255)))
       (set! allowance.left (- allowance.left 15890061899776))
       (let solved (driver-run-work allowance plan q words))
-      (when (not solved.ok) (return (rejected p (ref solved))))
+      (when (not solved.ok) (return (rejected p (ref solved) slot.goal)))
       (let fresh (window words 0 solved.words))
       (when
         (and
@@ -703,7 +748,7 @@
     (when (== verdict.error-code ProofError.NoFuel)
       (return
         (failure false p plan.function plan.clause
-          "certificate replay fuel exhausted")))
+          "certificate replay fuel exhausted; split the proof into smaller lemmas")))
     (return (failure false p plan.function plan.clause "certificate replay failed")))
 
   (contract flush
@@ -809,11 +854,11 @@
   (contract dependency-of
     (params (p (ref Program)) (proved (slice u8)) (row (mut-ref Target))) (returns u32)
     (uses (read p proved) (write row))
-    (bounds (stack 104) (heap 0) (steps 96469477)))
+    (bounds (stack 104) (heap 0) (steps 91226600)))
 
   (fn dependency-of (p proved row)
-    (let owner row.decl)
     (let sig row.signature)
+    (let runtime (== (at p.nodes row.decl kind) Tok.Contract))
     (let n (u64 (+ (len p.nodes) 5)))
     (assert (<= n 1048581))
     (for step 0 n
@@ -822,11 +867,11 @@
         (body
           (when (>= row.root 4) (return 0))
           (let (mut root) (type u32 0))
-          (when (== row.root 0) (set! root owner))
+          (when (== row.root 0) (set! root row.decl))
           (when (== row.root 1) (set! root row.proof-id))
-          (when (== (at p.nodes owner kind) Tok.Contract)
-            (when (== row.root 2) (set! root (at p.facts owner binding)))
-            (when (and (== row.root 3) (!= sig owner)) (set! root sig)))
+          (when runtime
+            (when (== row.root 2) (set! root (at p.facts row.decl binding)))
+            (when (and (== row.root 3) (!= sig row.decl)) (set! root sig)))
           (set! row.root (+ row.root 1))
           (when (!= root 0)
             (set! row.cursor (+ root 1))
@@ -839,17 +884,17 @@
           (let k (at p.nodes d kind))
           (when
             (and
-              (!= d owner)
+              (!= d row.decl)
               (not (and (== d sig) (== (at p.nodes cursor kind) Tok.Name)))
               (or (== k Tok.Contract) (== k Tok.GhostFn))
               (== (at proved d) 0))
             (return d)))))
 
-    (return owner))
+    (return row.decl))
 
   (contract target (params (p (ref Program)) (b (mut-ref Batch))) (returns u32)
     (uses (read p) (write b))
-    (bounds (stack 200) (heap 0) (steps 790182198740)))
+    (bounds (stack 200) (heap 0) (steps 747237793233)))
 
   (fn target (p b)
     (let size (u64 b.total))
@@ -1000,7 +1045,20 @@
         (return 0))
       (let lowered (lower-function p.src p.nodes p.facts callable v m))
       (when (not lowered.ok)
-        (return (failure true p d lowered.node (lower-message lowered.code))))
+        (let code (failure true p d lowered.node (lower-message lowered.code)))
+        (when (not p.quiet)
+          (when (== lowered.code LowerError.Invariant)
+            (diag-help "write '(while GUARD (invariant ...) (decreases ...) BODY...)'"))
+          (when (== lowered.code LowerError.Unsupported)
+            (diag-help
+              "rewrite this operation using supported forms; proof steps cannot translate it"))
+          (when (== lowered.code LowerError.Opaque)
+            (diag-help
+              "if already contracted, try a separate let for this call on the same path"))
+          (when (== lowered.code LowerError.Ssa)
+            (diag-help
+              "check the operand types or split the function at a contract boundary")))
+        (return code))
       (set! goals lowered.count)
       (when (== goals 0)
         (return
@@ -1075,7 +1133,22 @@
         (when (!= code 0) (return code))
         (set! id (target p b)))
       (when (== id 0)
-        (return (problem p.quiet "unproved: missing or circular proof dependency")))
+        (when p.quiet (return 6))
+        (let (mut blocked) (type u32 0))
+        (for i 0 size
+          (let row (ref (at b.targets (+ i 1))))
+          (when (and (== blocked 0) (== (at b.proved row.decl) 0) (> row.cursor 0))
+            (set! blocked (u32 (+ i 1)))))
+
+        (when (!= blocked 0)
+          (let row (ref (at b.targets blocked)))
+          (diag-header-item 6 "unproved: missing or circular proof dependency in "
+            (spelling p (+ row.decl 1)) "")
+          (source-span p.files p.paths p.src p.nodes
+            (- row.cursor 1) "this dependency must be proved first")
+          (return 6))
+        (diag-header 6 "unproved: missing or circular proof dependency")
+        (return 6))
       (let status (check-target allowance p b page s id (mut-ref v) (mut-ref m)))
       (when (!= status 0) (return status)))
 
@@ -1481,7 +1554,7 @@
                 (not (or (has-clause p sig Tok.Ensures) (has-clause p d Tok.Ensures))))
               (return
                 (failure false p d d
-                  "exported function has no postcondition evidence"))))
+                  "exported function has no postcondition evidence; add an (ensures ...) clause"))))
           (when
             (and compare
               (or
