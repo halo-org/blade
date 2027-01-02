@@ -97,10 +97,11 @@
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976)))
 
   (fn positive (s c expected files)
-    (let (mut tiers) (type Cursor (Cursor "--internal-dev --internal-release build")))
+    (let (mut tiers) (type Cursor (Cursor "--internal-dev --internal-release cached")))
     (while (> (len tiers.data) 0)
       (decreases (len tiers.data))
-      (let tier (next-item (mut-ref tiers)))
+      (let mode (next-item (mut-ref tiers)))
+      (let tier (choose-text (same mode "cached") "--internal-release --cache=@" mode))
       (build-image s
         (args (args dev tier) (args "--invariants --nonfunc" files)) "@/peer")
       (build-image s
@@ -160,10 +161,12 @@
       (type Cursor (Cursor "--internal-dev --internal-release trace build")))
     (while (> (len tiers.data) 0)
       (decreases (len tiers.data))
+      (let mode (next-item (mut-ref tiers)))
       (let cmd
         (args
-          (args release (driver-mode (next-item (mut-ref tiers))))
-          "--nonfunc --invariants"))
+          (choose-text
+            (same mode "build") "build/blade1 --internal-release"
+            (args release (driver-mode mode))) "--nonfunc --invariants"))
       (build-image s (args cmd file) "@/explicit")
       (build-image s (args cmd "@/tail") "@/image")
       (equal-files s "@/explicit" "@/image")
@@ -184,11 +187,11 @@
     (method-tail s c "@/forward.blade" "(id v)" 17)
     (mutate s "@/tail" "(id v)" "true")
     (fail-case s c "21" "expected 'u64', found 'bool'"
-      "build @/bad.blade -o @/rejected")
+      "--internal-release @/bad.blade -o @/rejected")
     (claim s c (has s.errors (path s "@/bad.blade:21:13")) "tail type span")
     (mutate s "@/tail" "(id v)" "(when true v) v")
     (fail-case s c "40" "unsupported statement form 'v'"
-      "build @/bad.blade -o @/rejected")
+      "--internal-release @/bad.blade -o @/rejected")
     (claim s c (has s.errors (path s "@/bad.blade:21:24")) "nested statement span")
     (method-tail s c "@/contract.blade" "(+ x 1)" 0)
     (execute s "build/blade_rel audit --strict @/contract.blade" 0)
@@ -196,7 +199,9 @@
     (execute s "build/blade_rel audit --strict @/tail" 0)
     (claim s c (same s.output audit) "tail operation contract")
     (mutate s "@/tail" "(+ x 1)" "(+ x 2)")
-    (return (fail-case s c "vc" "ensures advance" "build @/bad.blade -o @/rejected")))
+    (return
+      (fail-case s c "vc" "ensures advance"
+        "--internal-release @/bad.blade -o @/rejected")))
 
   (contract cached-effects
     (params (s (mut-ref Launch)) (c (mut-ref Totals)) (event (slice u8))) (returns unit)
@@ -205,7 +210,7 @@
 
   (fn cached-effects (s c event)
     (build-image s
-      "build/blade_rel build --cache=@ @/services.blade @/io.blade @/probe.blade"
+      "build/blade_rel --internal-release --cache=@ @/services.blade @/io.blade @/probe.blade"
       "@/image")
     (claim s c (== (prefix-lines s.errors event) 3) event)
     (return (run-image s c 0)))
@@ -218,7 +223,10 @@
     (positive s c 17 "@/forward.blade")
     (positive s c 0 "@/ct.blade")
     (positive s c 0 "@/services.blade @/io.blade @/probe.blade")
-    (execute s "build/blade_rel check @/probe.blade @/io.blade @/services.blade" 0)
+    (build-image s
+      "build/blade_rel --internal-release @/probe.blade @/io.blade @/services.blade"
+      "@/probe")
+    (verify-both s "@/probe" 0)
     (set! c.checks (+ c.checks 1))
     (execute s "build/blade_rel audit @/services.blade @/app.blade" 0)
     (line s c "open App.app")
@@ -236,7 +244,8 @@
     (write-case s "@/io.blade" original)
     (mutations s c "boundary")
     (write-case s "@/bad.blade" (fixture c "signatures"))
-    (fail-case s c "4" "operation signature mismatch" "check @/bad.blade")
+    (fail-case s c "4" "operation signature mismatch"
+      "--internal-release @/bad.blade -o @/rejected")
     (write-case s "@/bad.blade" (fixture c "local"))
     (fail-case s c "4" "missing effect in uses"
       "check @/services.blade @/app.blade @/bad.blade")
@@ -280,19 +289,22 @@
             (choose-text drive "(stack 144)" "(stack 184)")))
         (let loaded1 (source (path s file)))
         (write-case s "@/exact" (edit-source (ref loaded1) name old peak-size))
-        (build-image s "build/blade_rel build --nonfunc @/exact" "@/short")
+        (build-image s "build/blade_rel --internal-release --nonfunc @/exact" "@/short")
         (verify-both s "@/short" 0)
         (cut s "@/exact" name "stack"))
       (fail-case s c "53"
         (join "steps budget: " name)
         (args mode "--nonfunc @/steps -o @/rejected"))
-      (build-image s (args (args release mode) "--nonfunc @/short.blade") "@/short")
+      (let input
+        (choose-text
+          (same mode "--internal-release") "@/short.blade" "--nonfunc @/short.blade"))
+      (build-image s (args (args release mode) input) "@/short")
       (verify-both s "@/short" 8)
       (when diagnostic (claim s c (has s.errors "declared stack bound exceeded") name)))
 
     (return
       (fail-case s c "8" "declared stack bound exceeded"
-        "build --nonfunc @/short.blade -o @/rejected")))
+        "--internal-release --nonfunc @/short.blade -o @/rejected")))
 
   (contract operation
     (params
@@ -322,8 +334,14 @@
     (execute s (args cc "audit --status @/open std/system/host.blade") 0)
     (line s c "open App.app (not verified)")
     (line s c "  ensures [unproved] (== result 5)")
+    (require s
+      (and
+        (exact-line s.output "  invariant [proved] (<= i size)")
+        (exact-line s.output
+          "  ensures [unproved] (== c.bytes (+ (old c.bytes) size))"))
+      "wc count contracts")
     (line s c
-      "proved_clauses=5 unproved_clauses=5 unproved_export_clauses=1 unproved_bounds=6")
+      "proved_clauses=6 unproved_clauses=12 unproved_export_clauses=1 unproved_bounds=6")
     (let status (join s.output ""))
     (execute s (args cc "audit --strict --std @/open") 6)
     (set! c.checks (+ c.checks 1))
@@ -360,7 +378,7 @@
     (execute s "build/blade_rel audit --status @/bad.blade" 0)
     (part s c "requires [unproved]")
     (mutate s "@/only" "(assert (== r 9)) (return 0)" "(return r)")
-    (fail-case s c "vc" "ensures main" "check @/bad.blade")
+    (fail-case s c "vc" "ensures main" "--internal-release @/bad.blade -o @/rejected")
     (write-case s "@/open"
       (change-one
         (load "examples/wc.blade") "(ensures (<= result 1))" "(ensures (== result 5))"))
@@ -368,7 +386,7 @@
     (open-export s c dev)
     (open-export s c release)
     (fail-case s c "vc" "ensures app" "audit --strict --std=LinuxHost @/open")
-    (let command "build/blade_rel build --cache=@ @/contract.blade")
+    (let command "build/blade_rel --internal-release --cache=@ @/contract.blade")
     (build-image s command "@/image")
     (claim s c (has s.errors "cache miss:") "contract miss")
     (build-image s command "@/image")
@@ -377,7 +395,7 @@
     (write-case s "@/contract.blade"
       (change-one (load "test/effects/contract.blade") "(<= x 10)" "(<= x 9)"))
     (fail-case s c "vc" "requires task"
-      "build --cache=@ @/contract.blade -o @/rejected")
+      "--internal-release --cache=@ @/contract.blade -o @/rejected")
     (return
       (claim s c
         (same prior (file-data s "@/Proof.bproof"))
@@ -401,7 +419,9 @@
     (let (mut options) (type Cursor (Cursor "--invariants --nonfunc")))
     (while (> (len options.data) 0)
       (decreases (len options.data))
-      (let cmd (args "build/blade_rel build --cache=@" (next-item (mut-ref options))))
+      (let cmd
+        (args "build/blade_rel --internal-release --cache=@"
+          (next-item (mut-ref options))))
       (execute s (args cmd "@/loanentry.blade -o @/image") 6)
       (set! c.checks (+ c.checks 1))
       (claim s c (has s.errors "Unproved VC: struct invariant") "borrow invariant")
@@ -434,7 +454,8 @@
       (write-case s file (change-one source before row.data))
       (build-image s cached "@/image")
       (claim s c (== (prefix-lines s.errors "cache miss:") 1) before)
-      (build-image s (args "build/blade1 build --invariants --nonfunc" file) "@/peer")
+      (build-image s
+        (args "build/blade1 --internal-release --invariants --nonfunc" file) "@/peer")
       (equal-files s "@/image" "@/peer")
       (verify-both s "@/image" 0)
       (execute s "@/image" 255)
@@ -461,7 +482,7 @@
         (execute s (args (choose-text (== tier 0) dev release) (args inspect file)) 0)
         (claim s c (same s.output (join row.data "\n")) row.data)))
 
-    (let options (args "build --nonfunc --invariants --cache=@" file))
+    (let options (args "--internal-release --nonfunc --invariants --cache=@" file))
     (let cached (args release options))
     (build-image s cached "@/image")
     (claim s c (== (prefix-lines s.errors "cache miss:") 1) "cold cascade")
@@ -506,7 +527,7 @@
 
     (need (== (- c.checks initial) 32) "effect and caller closure")
     (let start c.controls)
-    (let options (args "build --nonfunc --invariants --cache=@" file))
+    (let options (args "--internal-release --nonfunc --invariants --cache=@" file))
     (let cached (args release options))
     (build-image s cached "@/image")
     (claim s c (== (prefix-lines s.errors "cache miss:") 1) "cold relay")
@@ -578,7 +599,8 @@
     (execute s "@/trace" 0)
     (claim s c (> (len s.errors) 0) "missing trace")
     (mutations s c "borrows")
-    (build-image s "build/blade_rel build --invariants --cache=@ @/loanentry.blade"
+    (build-image s
+      "build/blade_rel --internal-release --invariants --cache=@ @/loanentry.blade"
       "@/image")
     (cache-loan s c "(set! s.flag 1)" "(set! s.flag 2)")
     (cache-loan s c "(State 0)" "(State 2)")
@@ -597,7 +619,11 @@
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976)))
 
   (fn equivalent (s c mode files manual)
-    (let cmd (args (args release mode) "--nonfunc"))
+    (let cmd
+      (args
+        (choose-text
+          (same mode "build") "build/blade1 --internal-release"
+          (args release mode)) "--nonfunc"))
     (build-image s (args cmd files) "@/image")
     (build-image s (args cmd manual) "@/manual")
     (equal-files s "@/manual" "@/image")
@@ -655,7 +681,8 @@
       "build/blade_rel --internal-dev --cache=@ --manifest @/providers --row red"
       "@/image")
     (run-image s c 0)
-    (build-image s "build/blade_rel build --cache=@ --manifest @/providers --row blue"
+    (build-image s
+      "build/blade_rel --internal-release --cache=@ --manifest @/providers --row blue"
       "@/image")
     (run-image s c 0)
     (write-case s "@/interfaces" (fixture c "interfaces"))
@@ -674,11 +701,12 @@
     (let marker "(steps 128)) (ct)")
     (claim s c (has text marker) marker)
     (write-case s "@/bad.blade" (change-one text marker "(steps 128)) (stack-fuel 1)"))
-    (fail-case s c "4" "constant-time" "build @/bad.blade -o @/rejected")
+    (fail-case s c "4" "constant-time" "--internal-release @/bad.blade -o @/rejected")
     (write-case s "@/heap" (fixture c "heap"))
     (positive s c 0 "@/heap")
     (mutate s "@/heap" "(stack 2048) (heap 3)" "(stack 2048) (heap 2)")
-    (fail-case s c "52" "heap budget: run" "build --nonfunc @/bad.blade -o @/rejected")
+    (fail-case s c "52" "heap budget: run"
+      "--internal-release --nonfunc @/bad.blade -o @/rejected")
     (return (claim s c (has s.errors "requires at least 3 bytes") "cumulative heap")))
 
   (contract target-images (params (s (mut-ref Launch)) (c (mut-ref Totals)))
@@ -871,7 +899,7 @@
       (decreases (len files.data))
       (let file (next-item (mut-ref files)))
       (build-image s (args "build/blade_rel --internal-release" file) "@/raw")
-      (build-image s (args "build/blade_rel build" file) "@/image")
+      (build-image s (args "build/blade1 --internal-release" file) "@/image")
       (equal-files s "@/raw" "@/image")
       (let marker (window (file-data s "@/image") 166 3))
       (claim s c (same marker (hex-bytes "57c355")) file)
@@ -1038,7 +1066,7 @@
       (mutate s "@/whole" old row.data)
       (when (has row.data "(ct)")
         (mutate s "@/bad.blade" "(steps 8192))" "(steps 8192)) (stack-fuel 1)"))
-      (circuit-reject s c status reason "check @/bad.blade")
+      (circuit-reject s c status reason "--internal-release @/bad.blade -o @/rejected")
       (circuit-reject s c status reason "audit --status @/bad.blade")
       (circuit-reject s c status reason "inspect --effects Circuit.run @/bad.blade")
       (let (mut modes) (type Cursor (Cursor "--internal-dev --internal-release build")))
@@ -1046,7 +1074,9 @@
         (decreases (len modes.data))
         (let mode (next-item (mut-ref modes)))
         (circuit-reject s c status reason
-          (args mode "--nonfunc --invariants @/bad.blade -o @/rejected")))
+          (args
+            (choose-text (same mode "build") "--internal-release --cache=@" mode)
+            "--nonfunc --invariants @/bad.blade -o @/rejected")))
 
       (mutate s "@/circuit.blade" old row.data)
       (let target
@@ -1117,7 +1147,8 @@
         (claim s c (same s.output (load file)) file))
 
       (silence s (args cc (args "core" files)) 0)
-      (silence s (args cc (args "check" files)) 0)
+      (build-image s (args cc (args "--internal-release --nonfunc" files)) "@/checked")
+      (verify-both s "@/checked" 0)
       (set! c.checks (+ c.checks 2)))
 
     (positive s c 42 files)
@@ -1189,8 +1220,9 @@
     (need (== (count-lines tests.data) expected) entry)
     (let inspect (args "inspect --effects" (args entry "@/bad.blade")))
     (let commands
-      (join "check @/bad.blade|audit --status @/bad.blade|"
-        (join inspect "|build --nonfunc --invariants @/bad.blade -o @/rejected")))
+      (join "--internal-dev @/bad.blade -o @/rejected|audit --status @/bad.blade|"
+        (join inspect
+          "|--internal-release --nonfunc --invariants @/bad.blade -o @/rejected")))
     (let targets
       "build --unverified-target --target=arm64 @/bad.blade -o @/rejected|build --unverified-target --target=wasm32 @/bad.blade -o @/rejected")
     (while (> (len tests.data) 0)
@@ -1278,7 +1310,8 @@
       "proved_clauses=6 unproved_clauses=0 unproved_export_clauses=0 unproved_bounds=22")
     (for i 0 2
       (equivalent s c
-        (choose-text (== i 0) "--internal-dev" "build") files "@/handoff-main")
+        (choose-text (== i 0) "--internal-dev" "--internal-release") files
+        "@/handoff-main")
       (run-image s c 0))
 
     (mutate s "@/handoff-main" "0x891258b" "0x891258c")
@@ -1298,7 +1331,7 @@
       (attach-main (file-data s "@/handoff.blade") (load "test/effects/handoff.probe")))
     (write-case s "@/handoff-probe" probe)
     (for tier 0 2
-      (let cc (compile-mode (choose-text (== tier 0) "dev" "build")))
+      (let cc (compile-mode (choose-text (== tier 0) "dev" "release")))
       (let image (choose-text (== tier 0) "@/mail-dev" "@/mail-release"))
       (build-image s (args cc "--invariants --nonfunc @/handoff-probe") image)
       (verify-both s image 0))
@@ -1419,7 +1452,7 @@
     (line s c
       "(effects Prism.run (uses (read src) (write s)) (reachable Prism.expose (uses Ink)) (reachable Prism.span (uses Gate Ink)) (reachable Prism.leaf (uses Ink)) (reachable Prism.tint (uses Ink Gate)))")
     (for tier 0 2
-      (let mode (compile-mode (choose-text (== tier 0) "dev" "build")))
+      (let mode (compile-mode (choose-text (== tier 0) "dev" "release")))
       (let image (choose-text (== tier 0) "@/ink-dev" "@/ink-release"))
       (build-image s (args mode "--invariants --nonfunc @/prism-probe") image)
       (verify-both s image 0)
@@ -1575,7 +1608,7 @@
 
   (fn replay-images (s c files status)
     (for tier 0 2
-      (let mode (choose-text (== tier 0) "--internal-dev" "build"))
+      (let mode (choose-text (== tier 0) "--internal-dev" "--internal-release"))
       (let cmd (args mode (args "--invariants --nonfunc" files)))
       (build-image s (args dev cmd) "@/peer")
       (build-image s (args release cmd) "@/image")
@@ -1604,12 +1637,13 @@
       (args "@/short.blade" deps) "build")
     (let why (args "steps budget:" name))
     (circuit-reject s c "53" why (args "--internal-dev" rejected))
-    (circuit-reject s c "53" why (args "build" rejected))
+    (circuit-reject s c "53" why (args "--internal-release" rejected))
     (cut s file name "stack")
     (build-image s (args "build/blade_rel --internal-dev" short) "@/short")
     (verify-both s "@/short" 8)
     (claim s c (has s.errors "declared stack bound exceeded") name)
-    (circuit-reject s c "8" "declared stack bound exceeded" (args "build" rejected)))
+    (circuit-reject s c "8" "declared stack bound exceeded"
+      (args "--internal-release" rejected)))
 
   (contract replays (params (s (mut-ref Launch)) (c (mut-ref Totals))) (returns unit)
     (uses (trust Process.scoped-address) linux (write s c))
@@ -1636,7 +1670,9 @@
         (execute s (args cc (args "fmt" file)) 0)
         (claim s c (same s.output original) file)
         (silence s (args cc (args "core" files)) 0)
-        (silence s (args cc (args "check" files)) 0)
+        (build-image s
+          (args cc (args "--internal-release --nonfunc" files)) "@/checked")
+        (verify-both s "@/checked" 0)
         (set! c.checks (+ c.checks 2)))
 
       (replay-images s c files 0)
@@ -1665,7 +1701,7 @@
     (let source (load file))
     (execute s (args release (args "fmt" file)) 0)
     (claim s c (same s.output source) file)
-    (let cmd (args "build --invariants --nonfunc" file))
+    (let cmd (args "--internal-release --invariants --nonfunc" file))
     (build-image s (args dev cmd) "@/peer")
     (build-image s (args release cmd) "@/image")
     (equal-files s "@/peer" "@/image")
@@ -1673,19 +1709,19 @@
     (execute s (args release (args "cost" file)) 0)
     (part s c
       "(cost Suspend.step (frame 5) (stack (bound 144) (peak 144) (spare 0)) (heap (bound 0) (charged 0) (inferred 0) (spare 0)) (steps (bound 189) (charged 189) (inferred 189) (spare 0))")
-    (let short "build --nonfunc --invariants @/short.blade -o @/rejected")
+    (let short "--internal-release --nonfunc --invariants @/short.blade -o @/rejected")
     (cut s file "step" "steps")
     (circuit-reject s c "53" "steps budget: step" short)
     (cut s file "step" "stack")
     (circuit-reject s c "8" "declared stack bound exceeded" short)
     (mutate s file "(assert (== g.pc 16))" "(let _ (eager (mut-ref g) value))")
-    (build-image s (args release "build --nonfunc @/bad.blade") "@/image")
+    (build-image s (args release "--internal-release --nonfunc @/bad.blade") "@/image")
     (run-image s c 255)
-    (let rejected "build --nonfunc @/bad.blade -o @/rejected")
+    (let rejected "--internal-release --nonfunc @/bad.blade -o @/rejected")
     (let chain "test/blade/effects/choices.fixture")
     (execute s (args release (args "fmt" chain)) 0)
     (claim s c (same s.output (load chain)) chain)
-    (build-image s (args release (args "build --nonfunc" chain)) "@/image")
+    (build-image s (args release (args "--internal-release --nonfunc" chain)) "@/image")
     (run-image s c 42)
     (mutate s chain "(+ n15 1)" "(Link.hop (+ n15 1))")
     (fail-case s c "4" "at most 15 suspension sites" rejected)
@@ -1900,11 +1936,11 @@
     (resume-audit s c "@/native32" "Suspend32")
     (for i 0 2
       (let cmd (choose-text (== i 0) dev release))
-      (build-image s (args cmd "build --nonfunc @/native32") "@/image")
+      (build-image s (args cmd "--internal-release --nonfunc @/native32") "@/image")
       (run-image s c 42)
       (mutate s "@/native32" "(assert (== f.pc 16))"
         "(let _ (run (mut-ref f) 8 answer))")
-      (build-image s (args cmd "build --nonfunc @/bad.blade") "@/image")
+      (build-image s (args cmd "--internal-release --nonfunc @/bad.blade") "@/image")
       (run-image s c 255))
 
     (resume-errors s c (named-section cases "invalid")))
