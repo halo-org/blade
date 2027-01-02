@@ -188,7 +188,7 @@
 
   (contract generate (params (q (mut-ref SmtInput)) (fuel (ref SmtFuel))) (returns bool)
     (uses (write q) (read fuel))
-    (bounds (stack 38464) (heap 0) (steps 207205540449)))
+    (bounds (stack 38488) (heap 0) (steps 207205540449)))
 
   (fn generate (q fuel)
     (let (mut index) (type (array u32 1024)))
@@ -560,11 +560,77 @@
     (when (not (definition q (^ p 1) b NoID)) (return false))
     (return (definition q p (^ a 1) (^ b 1))))
 
-  (contract bridge (params (q (mut-ref SmtInput)) (t u32)) (returns bool)
-    (uses (write q))
-    (bounds (stack 288) (heap 0) (steps 332064)))
+  (struct Atoms
+    (entries (array u32 1024)))
 
-  (fn bridge (q t)
+  (contract atom-key (params (op u32) (a u32) (b u32)) (returns u32)
+    (bounds (stack 24) (heap 0) (steps 20)))
+
+  (fn atom-key (op a b) (return (| (<< op 18) (<< a 9) b)))
+
+  (contract bucket (params (table (ref Atoms)) (key u32)) (returns u32)
+    (uses (read table))
+    (bounds (stack 64) (heap 0) (steps 16800)))
+
+  (fn bucket (table key)
+    (let start (>> (* (u64 key) 0x9e3779b1) 22))
+    (for i 0 513
+      (let pos (& (+ start i) 1023))
+      (let entry (at table.entries pos))
+      (when (or (== entry 0) (== (>> entry 10) key)) (return (u32 pos))))
+
+    (return NoID))
+
+  (contract index-atoms (params (q (ref SmtInput)) (table (mut-ref Atoms)))
+    (returns bool)
+    (uses (read q) (write table))
+    (bounds (stack 160) (heap 0) (steps 9200000)))
+
+  (fn index-atoms (q table)
+    (let n (u64 q.n))
+    (assert (<= n 512))
+    (for i 0 n
+      (invariant (<= i n))
+      (let pos (* 6 i))
+      (let op (at q.terms (+ pos 2)))
+      (when
+        (and
+          (== (at q.terms pos) ProofKind.App)
+          (>= op ProofOp.Eq)
+          (<= op ProofOp.Lt)
+          (== (at q.terms (+ pos 4)) 2))
+        (let edge (at q.terms (+ pos 3)))
+        (let key (atom-key op (at q.children edge) (at q.children (+ edge 1))))
+        (let slot (bucket table key))
+        (when (== slot NoID) (return false))
+        (when (== (at table.entries slot) 0)
+          (set! (at table.entries slot) (| (<< key 10) (+ (u32 i) 1))))))
+
+    (return true))
+
+  (contract indexed-atom
+    (params (q (mut-ref SmtInput)) (table (mut-ref Atoms)) (op u32) (a u32) (b u32))
+    (returns u32)
+    (uses (write q table))
+    (bounds (stack 128) (heap 0) (steps 17000)))
+
+  (fn indexed-atom (q table op a b)
+    (when (or (>= a q.n) (>= b q.n)) (return NoID))
+    (let key (atom-key op a b))
+    (let slot (bucket table key))
+    (when (== slot NoID) (return NoID))
+    (let entry (at table.entries slot))
+    (when (!= entry 0) (return (- (& entry 1023) 1)))
+    (let t (append-atom q op a b))
+    (when (!= t NoID) (set! (at table.entries slot) (| (<< key 10) (+ t 1))))
+    (return t))
+
+  (contract bridge (params (q (mut-ref SmtInput)) (table (mut-ref Atoms)) (t u32))
+    (returns bool)
+    (uses (write q table))
+    (bounds (stack 296) (heap 0) (steps 194000)))
+
+  (fn bridge (q table t)
     (when (!= (sort-of q t) 1) (return true))
     (let p (<< t 1))
     (when (== (field-at q t 0) ProofKind.Const)
@@ -575,7 +641,7 @@
     (let b (arg q t 1))
     (when (== op ProofOp.Eq)
       (when (== a b) (return true))
-      (when (== (ensure-atom q ProofOp.Eq b a) NoID) (return false))
+      (when (== (indexed-atom q table ProofOp.Eq b a) NoID) (return false))
       (let arity (u64 (field-at q a 4)))
       (when (> arity 8) (return false))
       (when
@@ -586,11 +652,11 @@
         (for i 0 arity
           (let x (arg q a (u32 i)))
           (let y (arg q b (u32 i)))
-          (when (and (== x y) (== (ensure-atom q ProofOp.Eq x x) NoID))
+          (when (and (== x y) (== (indexed-atom q table ProofOp.Eq x x) NoID))
             (return false))))
       (when (!= (sort-of q a) 2) (return true))
-      (let l (ensure-atom q ProofOp.Le a b))
-      (let r (ensure-atom q ProofOp.Le b a))
+      (let l (indexed-atom q table ProofOp.Le a b))
+      (let r (indexed-atom q table ProofOp.Le b a))
       (when (or (== l NoID) (== r NoID)) (return false))
       (return (iff-pair q p (<< l 1) (<< r 1))))
     (let x (<< a 1))
@@ -601,34 +667,27 @@
     (when (== op ProofOp.Imp) (return (iff-pair q (^ p 1) x (^ y 1))))
     (return true))
 
-  (contract interface-pair (params (q (mut-ref SmtInput)) (a u32) (b u32))
+  (contract interface-pair
+    (params (q (mut-ref SmtInput)) (table (mut-ref Atoms)) (a u32) (b u32))
     (returns bool)
-    (uses (write q))
-    (bounds (stack 168) (heap 0) (steps 36493)))
+    (uses (write q table))
+    (bounds (stack 192) (heap 0) (steps 34200)))
 
-  (fn interface-pair (q a b)
+  (fn interface-pair (q table a b)
     (when (or (== a b) (!= (sort-of q a) 2)) (return true))
-    (let n (u64 q.n))
-    (assert (<= n 512))
-    (for i 0 n
-      (let p (* i 6))
-      (when
-        (and
-          (== (at q.terms p) ProofKind.App)
-          (== (at q.terms (+ p 2)) ProofOp.Eq)
-          (== (at q.terms (+ p 4)) 2))
-        (let off (at q.terms (+ p 3)))
-        (let x (at q.children off))
-        (let y (at q.children (+ off 1)))
-        (when (or (and (== x a) (== y b)) (and (== x b) (== y a))) (return true))))
+    (let rev (bucket table (atom-key ProofOp.Eq b a)))
+    (when (== rev NoID) (return false))
+    (when (!= (at table.entries rev) 0) (return true))
+    (return (!= (indexed-atom q table ProofOp.Eq a b) NoID)))
 
-    (return (!= (append-atom q ProofOp.Eq a b) NoID)))
+  (contract interface-atoms
+    (params (q (mut-ref SmtInput)) (table (mut-ref Atoms)) (bits bool)) (returns bool)
+    (uses (write q table))
+    (bounds (stack 1392) (heap 0) (steps 82000000000)))
 
-  (contract interface-atoms (params (q (mut-ref SmtInput)) (bits bool)) (returns bool)
-    (uses (write q))
-    (bounds (stack 320) (heap 0) (steps 86448345104)))
-
-  (fn interface-atoms (q bits)
+  (fn interface-atoms (q table bits)
+    (let (mut ids) (type (array u16 512)))
+    (let (mut used) (type u64 0))
     (let n (u64 q.n))
     (assert (<= n 512))
     (for i 0 n
@@ -644,27 +703,30 @@
           (and (>= op ProofOp.MapGet) (<= op ProofOp.MapDiff)))
         (let arity (u64 (field-at q b 4)))
         (when (> arity 8) (return false))
-        (let count (u64 i))
+        (let count (u64 used))
+        (set! (at ids used) (u16 b))
+        (set! used (+ used 1))
         (assert (<= count 512))
         (for j 0 count
-          (let a (u32 j))
+          (let a (u32 (at ids j)))
+          (let pos (* 6 a))
           (when
             (and
-              (== (operation q a) op)
-              (== (sort-of q a) (sort-of q b))
-              (== (field-at q a 4) arity))
-            (when (not (interface-pair q a b)) (return false))
+              (== (at q.terms (+ pos 2)) op)
+              (== (at q.terms (+ pos 1)) (at q.terms (+ (* i 6) 1)))
+              (== (at q.terms (+ pos 4)) arity))
+            (when (not (interface-pair q table a b)) (return false))
             (for k 0 arity
               (let x (arg q a (u32 k)))
               (let y (arg q b (u32 k)))
-              (when (not (interface-pair q x y)) (return false)))))))
+              (when (not (interface-pair q table x y)) (return false)))))))
 
     (return true))
 
   (contract smt-prepare (params (q (mut-ref SmtInput)) (fuel (ref SmtFuel)))
     (returns bool)
     (uses (write q) (read fuel))
-    (bounds (stack 38656) (heap 0) (steps 307386171362))
+    (bounds (stack 38576) (heap 0) (steps 307386171362))
     (ensures (implies result (and q.ready (<= q.n 512)))))
 
   (fn smt-prepare (q fuel)
@@ -683,11 +745,21 @@
     (when (and maps (not (map-lemmas q fuel.triggers))) (return false))
     (when (and (or bits maps) (or (not (observations q maps)) (> q.ns fuel.triggers)))
       (return false))
-    (when (not (interface-atoms q bits)) (return false))
+    (return (bridge-all q bits)))
+
+  (contract bridge-all (params (q (mut-ref SmtInput)) (bits bool)) (returns bool)
+    (uses (write q))
+    (bounds (stack 5640) (heap 0) (steps 82150000000)))
+
+  (fn bridge-all (q bits)
+    (let (mut atoms) (type Atoms))
+    (let table (mut-ref atoms))
+    (when (not (index-atoms q table)) (return false))
+    (when (not (interface-atoms q table bits)) (return false))
     (let n (u64 q.n))
     (assert (<= n 512))
     (for i 0 n
-      (when (not (bridge q (u32 i))) (return false)))
+      (when (not (bridge q table (u32 i))) (return false)))
 
     (let m (u64 q.n))
     (assert (<= m 512))
@@ -697,7 +769,7 @@
       (when (or (== op ProofOp.Le) (== op ProofOp.Lt))
         (let x (arg q t 0))
         (let y (arg q t 1))
-        (let comp (ensure-atom q (^ op 1) y x))
+        (let comp (indexed-atom q table (^ op 1) y x))
         (when (== comp NoID) (return false))
         (when (> comp t)
           (let a (<< t 1))
