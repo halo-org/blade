@@ -1,0 +1,266 @@
+(module ProofSessionBench
+  (export main)
+  (import Lex Parse GhostCheck VcgenLower VcgenSsa SmtCore ProofDriver ProofCache
+    ProveSession Cache)
+
+  (struct Frozen
+    (terms (array u32 3072))
+    (children (array u32 2048))
+    (assumptions (array u32 2048))
+    (literals (array u32 4096))
+    (definitions (array u32 64))
+    (digest (array u32 8))
+    (n u32)
+    (nc u32)
+    (na u32)
+    (nl u32)
+    (nd u32)
+    (goal u32))
+
+  (struct Snapshot
+    (queries (mut-slice Frozen))
+    (plans (mut-slice DriverPlan))
+    (keys (mut-slice u8))
+    (buffer (mut-slice u8))
+    (seen (array bool 128))
+    (count u64))
+
+  (contract now (params) (returns u64)
+    (uses linux)
+    (bounds (stack 128) (heap 0) (steps 64)))
+
+  (fn now ()
+    (let (mut ts) (type (array u64 2)))
+    (assert (== (clock_gettime 1 ts) 0))
+    (assert (and (< (at ts 0) 18000000000) (< (at ts 1) 1000000000)))
+    (return (+ (* (at ts 0) 1000000000) (at ts 1))))
+
+  (contract read-all (params (dst (mut-slice u8))) (returns u64)
+    (uses linux (write dst))
+    (bounds (stack 128) (heap 0) (steps 4194304)))
+
+  (fn read-all (dst)
+    (let (mut n) (type u64 0))
+    (for i 0 65536
+      (invariant (<= n (len dst)))
+      (let size (read 0 (window dst n (- (len dst) n))))
+      (when (< size 0) (return 0))
+      (when (== size 0) (return n))
+      (assert (<= (u64 size) (- (len dst) n)))
+      (set! n (+ n (u64 size))))
+
+    (return 0))
+
+  (contract certify
+    (params
+      (source (ref ProofSource))
+      (proved (slice u8))
+      (q (mut-ref SmtInput))
+      (snap (mut-ref Snapshot))
+      (s (mut-ref ProveSession))) (returns bool)
+    (uses (read source proved) (write q snap s))
+    (bounds (stack 220000) (heap 0) (steps 17000000000000000)))
+
+  (fn certify (source proved q snap s)
+    (let i snap.count)
+    (let plan (mut-ref (at snap.plans i)))
+    (let prepared (driver-prepare-flags source q plan proved))
+    (assert prepared.ok)
+    (let raw (smt-context q))
+    (let (mut digest) (type (array u8 32)))
+    (assert (context-digest (ref raw) snap.buffer digest))
+    (for j 0 8
+      (set! (at q.digest j) (at (view-as u32 digest) j)))
+
+    (let vc (smt-context q))
+    (let key (window snap.keys (* i 32) 32))
+    (let count (u64 s.loaded))
+    (assert (<= count 128))
+    (for j 0 count
+      (when (not (at snap.seen j))
+        (let row (+ 12 (* 36 j)))
+        (for k 0 32
+          (set! (at key k) (at s.file (+ row k))))
+
+        (let cert (session-candidate s key))
+        (when
+          (and
+            (>= (len cert) 16)
+            (same-bytes (view-as u8 (window cert 8 8)) digest)
+            (driver-replay plan q cert))
+          (set!
+            (at snap.queries i)
+            (Frozen q.terms q.children q.assumptions q.literals q.definitions q.digest
+              q.n q.nc q.na q.nl q.nd q.goal))
+          (set! (at snap.seen j) true)
+          (let (mut scratch) (type (array u64 1536)))
+          (assert (session-hit s key (ref vc) scratch))
+          (set! snap.count (+ i 1))
+          (assert (== s.count snap.count))
+          (return true))))
+
+    (return false))
+
+  (contract next-decl
+    (params (nodes (slice Node)) (facts (slice GhostFact)) (start u32)) (returns u32)
+    (uses (read nodes facts))
+    (bounds (stack 128) (heap 0) (steps 4000000)))
+
+  (fn next-decl (nodes facts start)
+    (let n (len nodes))
+    (assert (<= n 16384))
+    (for j start n
+      (let k (at nodes j kind))
+      (assert (!= k Tok.Proof))
+      (when
+        (and
+          (== (at facts j parent) 0)
+          (or
+            (== k Tok.GhostFn)
+            (and (== k Tok.SpecFn) (!= (at facts j work) 0))
+            (== k Tok.Contract)))
+        (return (u32 j))))
+
+    (return 0))
+
+  (contract prepare
+    (params
+      (src (slice u8))
+      (facts (mut-slice GhostFact))
+      (snap (mut-ref Snapshot))
+      (s (mut-ref ProveSession))) (returns bool)
+    (uses (read src) (write facts snap s))
+    (bounds (stack 3000000) (heap 0) (steps 18000000000000000000)))
+
+  (fn prepare (src facts snap s)
+    (let (mut tokens) (type (array Token 16384)))
+    (let (mut tree) (type (array Node 16384)))
+    (let (mut proved) (type (array u8 16384)))
+    (let n (u64 (parse (window tokens 0 (lex src tokens)) tree)))
+    (assert (and (> n 1) (<= n 16384)))
+    (let nodes (window tree 0 n))
+    (let info (window facts 0 n))
+    (let check (ghost-check src nodes info))
+    (assert (== check.code GhostError.Ok))
+    (let (mut v) (type VcSet (ssa-empty)))
+    (let (mut m) (type LowerMap))
+    (let (mut d) (type u32 0))
+    (let (mut goals) (type u32 0))
+    (let (mut i) (type u32 0))
+    (for turn 0 129
+      (when (== i goals)
+        (set! d (next-decl nodes info (+ d 1)))
+        (when (== d 0) (return true))
+        (set! i 0)
+        (set! goals 1)
+        (set! m.nargs 0)
+        (set! m.result SsaAbsent)
+        (when (== (at nodes d kind) Tok.Contract)
+          (let f (at info d binding))
+          (let lowered (lower-function src nodes info f (mut-ref v) (mut-ref m)))
+          (assert (and lowered.ok (> lowered.count 0)))
+          (set! goals lowered.count)))
+      (assert (and (< snap.count (len snap.queries)) (< snap.count (len snap.plans))))
+      (let (mut query) (type SmtInput))
+      (let (mut site) (type u32 d))
+      (when (== (at nodes d kind) Tok.Contract)
+        (let goal (ssa-goal (ref v) i))
+        (when (< goal.site 512) (set! site (at m.sites goal.site)))
+        (assert (ssa-direct (ref v) i (mut-ref query))))
+      (let source
+        (ProofSource src nodes info d 0 site
+          (window m.entry 0 m.nargs)
+          (window m.current 0 m.nargs) m.result))
+      (when (not (certify (ref source) proved (mut-ref query) snap s)) (return false))
+      (set! i (+ i 1))
+      (when (== i goals) (set! (at proved d) 1)))
+
+    (return false))
+
+  (contract replay (params (snap (ref Snapshot)) (s (ref ProveSession))) (returns bool)
+    (uses (read snap s))
+    (bounds (stack 128000) (heap 0) (steps 2100000000000000)))
+
+  (fn replay (snap s)
+    (let n (u64 snap.count))
+    (assert (<= n 128))
+    (for i 0 n
+      (let key (window snap.keys (* i 32) 32))
+      (let cert (session-candidate s key))
+      (let f (ref (at snap.queries i)))
+      (let (mut query) (type SmtInput))
+      (set! query.terms f.terms)
+      (set! query.children f.children)
+      (set! query.assumptions f.assumptions)
+      (set! query.literals f.literals)
+      (set! query.definitions f.definitions)
+      (set! query.digest f.digest)
+      (set! query.n f.n)
+      (set! query.nc f.nc)
+      (set! query.na f.na)
+      (set! query.nl f.nl)
+      (set! query.nd f.nd)
+      (set! query.goal f.goal)
+      (set! query.ready true)
+      (when (not (driver-replay (ref (at snap.plans i)) (ref query) cert))
+        (return false)))
+
+    (return (> n 0)))
+
+  (contract run (params) (returns unit)
+    (uses linux (trust ProveSession.scoped-address))
+    (bounds (stack 4800000) (heap 16777216) (steps 18100000000000000000)))
+
+  (fn run ()
+    (let data (mmap 16777216))
+    (assert (== (len data) 16777216))
+    (let (mut index) (type (array ProofSlot 128)))
+    (let name (type (array u8 79)))
+    (let (mut session)
+      (ProveSession
+        (window data 0 2097152)
+        (view-as u32 (window data 2097152 2097152)) index name 0 false false false 0 0 0
+        0 0))
+    (let (mut id) (type (array u8 21)))
+    (set! (at id 0) 9)
+    (for i 0 9
+      (set! (at id (+ 4 i)) (at "SortProof" i)))
+
+    (assert (== (argc) 2))
+    (assert (session-open (mut-ref session) (argv 1) id))
+    (assert (and (> session.loaded 0) (<= session.loaded 128)))
+    (let empty (type (array bool 128)))
+    (let (mut plans) (type (array DriverPlan 128)))
+    (let (mut snap)
+      (Snapshot
+        (view-as Frozen (window data 4194304 8388608)) plans
+        (window data 12582912 4096)
+        (window data 12587008 262144) empty 0))
+    (let src (window data 15728640 65536))
+    (let size (read-all src))
+    (assert (and (> size 0) (< size (len src))))
+    (assert
+      (prepare
+        (window src 0 size)
+        (view-as GhostFact (window data 13107200 524288))
+        (mut-ref snap)
+        (mut-ref session)))
+    (assert (== session.loaded snap.count))
+    (let (mut report) (type (array u64 3)))
+    (let start (now))
+    (assert (replay (ref snap) (ref session)))
+    (let end (now))
+    (let _ (session-close (mut-ref session) false))
+    (assert (> end start))
+    (set! (at report 1) start)
+    (set! (at report 2) end)
+    (set! (at report 0) snap.count)
+    (assert (== (write 1 (view-as u8 report)) 24))
+    (return unit))
+
+  (contract main (params) (returns u64)
+    (uses linux (trust ProveSession.scoped-address))
+    (bounds (stack 4800200) (heap 16777216) (steps 18100000000000000100))
+    (ensures (== result 0)))
+
+  (fn main () (run) (return 0)))
