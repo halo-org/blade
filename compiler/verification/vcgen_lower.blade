@@ -2703,7 +2703,10 @@
       (let limit (after s id))
       (let q (or (== k Tok.Forall) (== k Tok.Exists)))
       (let (mut slot) (type u32 SsaAbsent))
-      (when (and (== k Tok.Head) (== (node-kind s (resolved s id)) Tok.Contract))
+      (when
+        (or
+          (== k Tok.Handle)
+          (and (== k Tok.Head) (== (node-kind s (resolved s id)) Tok.Contract)))
         (set! slot (find-slot s id)))
       (if (and (not up) (== slot SsaAbsent) (> limit (+ id 1)))
         (body
@@ -3096,22 +3099,32 @@
 
   (contract effect-target (params (s (ref State)) (id u32)) (returns u32)
     (uses (read s))
-    (bounds (stack 248) (heap 0) (steps 16000000)))
+    (bounds (stack 248) (heap 0) (steps 14000000)))
 
   (fn effect-target (s id)
+    (let context (parent s id))
+    (let method (== (node-kind s context) Tok.Op))
     (let split (dot s id))
-    (when (== split 0) (return 0))
-    (let offset (+ split 1))
+    (when (!= (== split 0) method) (return 0))
+    (let offset (+ split (u32 (not method))))
     (let size (- (at s.tree id size) offset))
-    (let modes (child s s.owner Tok.Uses))
     (let (mut key) (type u32 0))
-    (let (mut p) (type u32 (+ modes 1)))
-    (for j 0 64
-      (when (and (!= modes 0) (< p (after s modes)))
-        (when (and (== (node-kind s p) Tok.Name) (segment s id 0 split p))
-          (set! key (at s.facts p symbol)))
-        (set! p (after s p))))
-
+    (let (mut p) (type u32 0))
+    (if method
+      (body
+        (set! key (at s.facts (+ (parent s context) 1) symbol)))
+      (body
+        (let (mut modes) (type u32 (child s s.owner Tok.Uses)))
+        (set! p (+ modes 1))
+        (when (== (node-kind s context) Tok.Handle)
+          (set! modes context)
+          (set! p (after s id)))
+        (for j 0 64
+          (when (and (!= modes 0) (< p (after s modes)))
+            (let name (+ p (u32 (== (node-kind s p) Tok.With))))
+            (when (and (== (node-kind s name) Tok.Name) (segment s id 0 split name))
+              (set! key (at s.facts name symbol)))
+            (set! p (after s p))))))
     (when (== key 0) (return 0))
     (set! p 0)
     (let (mut target) (type u32 0))
@@ -3120,7 +3133,7 @@
       (when (>= p (len s.tree)) (return target))
       (let k (node-kind s p))
       (let next (+ p 1))
-      (when (and (== k Tok.Module) (segment s id 0 split next)) (return 0))
+      (when (and (not method) (== k Tok.Module) (segment s id 0 split next)) (return 0))
       (if
         (or
           (== k Tok.Module)
@@ -3250,7 +3263,10 @@
     (let d (resolved s id))
     (when (and (== (node-kind s id) Tok.Head) (== (node-kind s d) Tok.Contract))
       (return (invoke fuel id d s)))
-    (when (and (== (node-kind s id) Tok.Head) (== d 0))
+    (when
+      (and
+        (== (node-kind s id) Tok.Head)
+        (or (== d 0) (== (node-kind s (parent s d)) Tok.Effect)))
       (let target (effect-target s id))
       (when (!= target 0) (return (effect-call fuel id target s))))
     (let (mut ctx) (type Context))
@@ -4109,6 +4125,150 @@
           (emit SsaOp.Assign result-id result 0 0 s))
         (when (and (== k Tok.Return) (not tail)) (emit SsaOp.Early 0 0 0 0 s)))))
 
+  (contract check-method
+    (params (fuel (mut-ref LowerFuel)) (method u32) (s (mut-ref State))) (returns u32)
+    (uses (write fuel s))
+    (bounds (stack 10944) (heap 0) (steps 15800000)))
+
+  (fn check-method (fuel method s)
+    (assert (>= fuel.left 15800000))
+    (set! fuel.left (- fuel.left 15800000))
+    (let d (effect-target s (+ method 1)))
+    (when (or (== d 0) (!= (child s d Tok.Requires) 0) (!= (child s d Tok.Ensures) 0))
+      (return (reject LowerError.Unsupported method s)))
+    (let inputs (+ method 2))
+    (let result (after s inputs))
+    (let t (primitive s result))
+    (let block (after s result))
+    (when (or (== (scalar t) 0) (== t GhostSort.Int) (!= (node-kind s block) Tok.Body))
+      (return (reject LowerError.Unsupported method s)))
+    (let dispatch (reserve method 1 s))
+    (let (mut guard) (type u32 (root dispatch s)))
+    (let (mut p) (type u32 (+ inputs 1)))
+    (for j 0 32
+      (when (< p result)
+        (let ty (sort-of s p))
+        (let sort (logical s ty))
+        (let kind (node-kind s (+ p 1)))
+        (when (and (== (scalar ty) 0) (!= kind Tok.Slice) (!= kind Tok.MutSlice))
+          (return (reject LowerError.Unsupported p s)))
+        (let slot (reserve p sort s))
+        (let x (root slot s))
+        (let (mut range) (type u32 (fits ty x false s)))
+        (when (>= sort SsaSequence)
+          (let size (unary ProofOp.Len x s))
+          (set! range (fits GhostSort.U64 size false s)))
+        (set! guard (conjunction guard range s))
+        (set! p (after s p))))
+
+    (when (!= p result) (return (reject LowerError.Capacity method s)))
+    (let end (after s block))
+    (when (> (- end block) 512) (return (reject LowerError.Capacity block s)))
+    (let n (u64 (- end block)))
+    (assert (<= n 512))
+    (for i 1 n
+      (let id (+ block (u32 i)))
+      (when (and (== (node-kind s id) Tok.Name) (< (resolved s id) method))
+        (return (reject LowerError.Binding id s))))
+
+    (emit SsaOp.Branch guard 0 0 0 s)
+    (set! p (+ block 1))
+    (for j 0 16
+      (when (and (< p end) (== (node-kind s p) Tok.Assert))
+        (set! s.site p)
+        (let test (value fuel (+ p 1) s))
+        (emit SsaOp.Assert test 0 0 0 s)
+        (set! p (after s p))))
+
+    (when (== (node-kind s p) Tok.Return) (set! p (+ p 1)))
+    (when (or (>= p end) (!= (after s p) end) (== (node-kind s p) Tok.Escape))
+      (return (reject LowerError.Unsupported block s)))
+    (set! s.site p)
+    (if
+      (and
+        (== (node-kind s p) Tok.Head)
+        (== (resolved s p) 0)
+        (== (global s p) 0)
+        (or (word s p "read") (word s p "write")))
+      (body
+        (let fd (+ p 1))
+        (let buf (after s fd))
+        (let formal (resolved s buf))
+        (let kind (node-kind s (+ formal 1)))
+        (when
+          (or
+            (!= t GhostSort.I64)
+            (>= buf end)
+            (!= (after s buf) end)
+            (!= (node-kind s buf) Tok.Name)
+            (!= (parent s formal) inputs)
+            (and (!= kind Tok.MutSlice) (or (!= kind Tok.Slice) (word s p "read")))
+            (!= (element-type s (sort-of s formal)) GhostSort.U8))
+          (return (reject LowerError.Unsupported p s)))
+        (set! s.site fd)
+        (let desc (value fuel fd s))
+        (let _ (transfer GhostSort.U64 fd desc s)))
+      (body
+        (let x (value fuel p s))
+        (let _ (transfer t p x s))))
+    (emit SsaOp.Else 0 0 0 0 s)
+    (emit SsaOp.Merge 0 0 0 0 s)
+    (return (after s method)))
+
+  (contract lift-handler
+    (params (fuel (mut-ref LowerFuel)) (node u32) (s (mut-ref State))) (returns unit)
+    (uses (write fuel s))
+    (bounds (stack 11104) (heap 0) (steps 50000)))
+
+  (fn lift-handler (fuel node s)
+    (assert (>= fuel.left 50000))
+    (set! fuel.left (- fuel.left 50000))
+    (let (mut id) (type u32 node))
+    (let tag (node-kind s node))
+    (when (or (== tag Tok.Let) (== tag Tok.Mut)) (set! id (after s (+ node 1))))
+    (when
+      (or
+        (== tag Tok.Return)
+        (== tag Tok.If)
+        (== tag Tok.When)
+        (== tag Tok.Match)
+        (== tag Tok.Assert))
+      (set! id (+ node 1)))
+    (for j 0 8
+      (let k (node-kind s id))
+      (when (!= k Tok.Handle)
+        (when
+          (not
+            (or (< k Tok.And) (== k Tok.Not) (and (== k Tok.Head) (conversion s id))))
+          (return unit))
+        (set! id (+ id 1))))
+
+    (when (or (!= (node-kind s id) Tok.Handle) (!= (find-slot s id) SsaAbsent))
+      (return unit))
+    (let body (+ id 1))
+    (let end (after s id))
+    (let (mut p) (type u32 (after s body)))
+    (for j 0 64
+      (when (< p end)
+        (when (== (node-kind s p) Tok.With) (set! p (+ p 2)))
+        (when (!= (node-kind s p) Tok.Op)
+          (let _ (reject LowerError.Unsupported p s))
+          (return unit))
+        (set! s.site p)
+        (set! p (check-method fuel p s))
+        (when (or (== p 0) (!= s.error LowerError.Ok)) (return unit))))
+
+    (when (!= p end)
+      (let _ (reject LowerError.Capacity id s))
+      (return unit))
+    (set! s.site body)
+    (let x (value fuel body s))
+    (let t (sort-of s body))
+    (remember id t s)
+    (let slot (reserve id (scalar t) s))
+    (emit SsaOp.Assign slot x 0 0 s)
+    (set! s.site node))
+
   (contract lower-body (params (block u32) (s (mut-ref State))) (returns bool)
     (uses (write s))
     (bounds (stack 14768) (heap 0) (steps 90829959291631)))
@@ -4133,6 +4293,8 @@
             (let next (after s e.node))
             (when (< next e.arg)
               (push (Event Action.Run next e.arg 0 e.tail) (mut-ref q)))
+            (lift-handler (mut-ref fuel) e.node s)
+            (when (!= s.error LowerError.Ok) (return false))
             (statement
               (mut-ref fuel) e.node
               (and (== next e.arg) e.tail)
