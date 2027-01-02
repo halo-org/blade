@@ -10,21 +10,24 @@ for file in "$src"/*.blade; do
     cmp "$file" "$out/canonical"
 done
 
-# Resource audits need an executable entry point.
-"$blade" audit --strict --nonfunc "$src/lib.blade" "$src/test.blade" >"$out/pure"
-grep ' unproved_clauses=0 .* unproved_bounds=0$' "$out/pure"
-"$blade" build --nonfunc "$src/lib.blade" "$src/test.blade" -o "$out/test"
+# Check all clauses and bounds before looking at per-function heap costs.
+"$blade" check "$src/lib.blade" "$src/test.blade"
+"$blade" inspect --cost "$src/lib.blade" "$src/test.blade" >"$out/cost"
+for name in CInteropLib.gray8 CInteropLib.render_gray CInteropTest.main; do
+    grep -F "(cost $name " "$out/cost" | grep -Fq '(heap (bound 0) (charged 0) (inferred 0)'
+done
+"$blade" build "$src/lib.blade" "$src/test.blade" -o "$out/test"
 "$blade" verify "$out/test"
 "$out/test"
 
 # Only object builds resolve extern adapters and check their resource bounds.
-"$blade" audit "$src/app.blade"
-"$blade" audit --status "$src/app.blade" >"$out/imports"
+"$blade" inspect --assumptions "$src/app.blade"
+"$blade" inspect --status "$src/app.blade" >"$out/imports"
 grep ' unproved_clauses=0 ' "$out/imports"
-"$blade" build --emit=obj --emit-header="$out/lib.h" --nonfunc \
+"$blade" build --emit=obj --emit-header="$out/lib.h" \
     "$src/lib.blade" -o "$out/lib.o"
 ar rcs "$out/libgray.a" "$out/lib.o"
-"$blade" build --emit=obj --emit-header="$out/app.h" --nonfunc \
+"$blade" build --emit=obj --emit-header="$out/app.h" \
     "$src/lib.blade" "$src/app.blade" -o "$out/app.o"
 
 cat >"$out/expected" <<'TEXT'

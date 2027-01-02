@@ -13,32 +13,27 @@ case $bin in
 esac
 if [ ! -x "$bin/blade1" ] || [ ! -x "$bin/blade_rel" ]; then ./bootstrap.sh "$bin"; fi
 
-# The audit also lists imports and generic instances. Match the top-level
+# The cost view also lists imports and generic instances. Match the top-level
 # functions in the formatted source rather than counting those extra entries.
 check_bounds() (
     read -r marker module rest <"$1"
-    fn= stack=' ' heap=' ' steps=' '
-    while read -r kind status arg value rest; do
-        case $status in
-            fn) fn=$arg ;;
-            '[proved]')
-                case "$kind $arg $value" in
-                    'bounds (stack '*) stack="$stack$fn " ;;
-                    'bounds (heap 0)') heap="$heap$fn " ;;
-                    'bounds (steps '*) steps="$steps$fn " ;;
-                esac ;;
-        esac
+    proved=' '
+    while read -r kind fn costs; do
+        [ "$kind" = '(cost' ] || continue
+        case $costs in *'(stack (bound '[0-9]*'(peak '*) ;; *) continue ;; esac
+        case $costs in *'(heap (bound 0) (charged 0) (inferred 0)'*) ;; *) continue ;; esac
+        case $costs in *'(steps (bound '[0-9]*'(charged '*) ;; *) continue ;; esac
+        proved="$proved$fn "
     done <"$2"
     count=0
     while IFS= read -r line; do
         case $line in '  (fn '*) ;; *) continue ;; esac
         decl=${line#'  (fn '}
         fn=$module.${decl%% *}
-        for proved in "$stack" "$heap" "$steps"; do
-            case $proved in *" $fn "*) continue ;; esac
-            echo "$fn needs proved stack, zero heap and step bounds" >&2
-            exit 1
-        done
+        case $proved in
+            *" $fn "*) ;;
+            *) echo "$fn needs proved stack, zero heap and step bounds" >&2; exit 1 ;;
+        esac
         count=$((count + 1))
     done <"$1"
     [ "$count" -gt 0 ] || { echo "No functions found in $1" >&2; exit 1; }
@@ -49,15 +44,22 @@ for src in bench/std/*.blade; do
     name=${src##*/}
     "$bin/blade_rel" fmt "$src" >"$d/formatted"
     cmp "$src" "$d/formatted"
-    "$bin/blade1" --internal-dev --nonfunc --invariants --std "$src" -o "$d/dev"
-    "$bin/blade_rel" build --nonfunc --invariants --std "$src" -o "$d/release"
-    "$bin/blade1" audit --status --nonfunc --std "$src" >"$d/dev.audit"
-    "$bin/blade_rel" audit --status --nonfunc --std "$src" >"$d/release.audit"
-    if ! cmp "$d/dev.audit" "$d/release.audit"; then
-        echo "Dev and Release audits differ for $name" >&2
+    "$bin/blade1" check --std "$src"
+    "$bin/blade1" --internal-dev --std "$src" -o "$d/dev"
+    "$bin/blade_rel" build --std "$src" -o "$d/release"
+    "$bin/blade1" inspect --status --std "$src" >"$d/dev.status"
+    "$bin/blade_rel" inspect --status --std "$src" >"$d/release.status"
+    if ! cmp "$d/dev.status" "$d/release.status"; then
+        echo "Dev and Release clause reports differ for $name" >&2
         exit 1
     fi
-    check_bounds "$src" "$d/dev.audit"
+    "$bin/blade1" inspect --cost --std "$src" >"$d/dev.cost"
+    "$bin/blade_rel" inspect --cost --std "$src" >"$d/release.cost"
+    if ! cmp "$d/dev.cost" "$d/release.cost"; then
+        echo "Dev and Release costs differ for $name" >&2
+        exit 1
+    fi
+    check_bounds "$src" "$d/dev.cost"
     for tier in dev release; do
         "$bin/blade1" verify "$d/$tier"
         "$bin/blade_rel" verify "$d/$tier"

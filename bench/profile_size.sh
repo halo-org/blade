@@ -20,7 +20,7 @@ case $#:${1:-} in 0:|1:--all) ;; *) help_page profile_size 1 >&2 ;; esac
 cc=$bin/blade_rel
 [ -f "$cc" ] && [ -x "$cc" ] || { echo "Run ./bootstrap.sh $label_dir first" >&2; exit 1; }
 check_workspace "$bin/profile.XXXXXXXX"
-"$cc" build --nonfunc bench/elf_profile.blade -o "$d/profile"
+"$cc" build bench/elf_profile.blade -o "$d/profile"
 "$cc" verify "$d/profile"
 if [ -n "$elf" ]; then "$d/profile" "$elf" "$@"; exit 0; fi
 

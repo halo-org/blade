@@ -7,7 +7,7 @@ src=test/integration/c_interop
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
-"$cc" build --nonfunc compiler/syntax/lex.blade compiler/syntax/parse.blade \
+"$cc" build compiler/syntax/lex.blade compiler/syntax/parse.blade \
     compiler/analysis/check.blade compiler/optimization/mir.blade \
     compiler/optimization/opt.blade compiler/targets/x64.blade \
     compiler/targets/elf64.blade compiler/verification/tval.blade \
@@ -15,14 +15,14 @@ trap 'rm -rf "$out"' EXIT
 "$out/adapter"
 
 for name in words stats; do
-    "$cc" build --emit=obj --emit-header="$out/$name.h" --nonfunc \
+    "$cc" build --emit=obj --emit-header="$out/$name.h" \
         "$src/$name.blade" -o "$out/$name.o"
     "$cc" build --emit=obj "$src/$name.blade" -o "$out/plain.o"
     cmp "$out/plain.o" "$out/$name.o"
 done
-"$cc" audit "$src/stats.blade" >"$out/audit"
-grep -Fq '(axiom c_stats (extern noescape no-reentry) (c-stack 8192) (c-steps 65536))' "$out/audit"
-grep -Fq 'trust StatsApi StatsApi.c_stats StatsApi.c_transform StatsApi.c_signed StatsApi.visitor' "$out/audit"
+"$cc" inspect --assumptions "$src/stats.blade" >"$out/assumptions"
+grep -Fq '(axiom c_stats (extern noescape no-reentry) (c-stack 8192) (c-steps 65536))' "$out/assumptions"
+grep -Fq 'trust StatsApi StatsApi.c_stats StatsApi.c_transform StatsApi.c_signed StatsApi.visitor' "$out/assumptions"
 readelf -rW "$out/stats.o" >"$out/relocations"
 readelf -sW "$out/stats.o" >"$out/symbols"
 test "$(grep -c R_X86_64_PLT32 "$out/relocations")" -eq 3

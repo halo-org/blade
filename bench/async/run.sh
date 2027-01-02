@@ -45,9 +45,9 @@ build_engine() {
     entry=$src/$1.blade
     shift 2
     set -- --std "$src/$engine.blade" "$@" "$entry"
-    "$cc" build --nonfunc "$@" -o "$output"
+    "$cc" build "$@" -o "$output"
     "$cc" verify "$output"
-    "$cc" cost "$@" >"$d/cost"
+    "$cc" inspect --cost "$@" >"$d/cost"
     grep -Eq '^\(cost Async(Bench|Dst|Model)\.main .*\(heap \(bound (0|inferred)\) \(charged 0\) \(inferred 0\)' "$d/cost" ||
         die "$engine: expected zero heap"
     if grep -Eq '^\(cost Async(Tasks|Bench|Dst|Model|Ring)\..*\(spare [1-9]' "$d/cost"; then
@@ -126,16 +126,16 @@ for engine in $engines; do
     "$d/$engine-model"
     grep -Eq '^\(cost AsyncRing\.run .*\(heap \(bound 0\) \(charged 0\) \(inferred 0\)' "$d/cost" ||
         die "$engine: expected zero heap in the ring loop"
-    "$cc" build --invariants --std "$live/$engine.blade" "$live/ring.blade" \
+    "$cc" build --std "$live/$engine.blade" "$live/ring.blade" \
         "$live/uring.blade" -o "$d/uring-$engine"
     "$cc" verify "$d/uring-$engine"
 done
 
 gcc -std=c11 -O3 -Wall -Wextra -Werror -pedantic "$src/reference.c" -o "$d/gcc"
 if [ "$trials" -gt 0 ]; then
-    "$cc" build --nonfunc --std bench/elf_profile.blade -o "$d/profile"
+    "$cc" build --std bench/elf_profile.blade -o "$d/profile"
     "$cc" verify "$d/profile"
-    "$cc" build --nonfunc --std bench/metrics.blade -o "$d/metrics"
+    "$cc" build --std bench/metrics.blade -o "$d/metrics"
     "$cc" verify "$d/metrics"
     pin_cpu
 fi
