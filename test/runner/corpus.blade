@@ -97,6 +97,20 @@
     (no-output s out)
     (return (require s (and (same s.output report) (same s.errors errors)) command)))
 
+  (contract build-mode
+    (params (s (mut-ref Launch)) (files (slice u8)) (header (slice u8)))
+    (returns (slice u8))
+    (uses (trust Process.scoped-address) linux (write s) (read files header))
+    (bounds (stack 98304) (heap 16777216) (steps 576460752303423488)))
+
+  (fn build-mode (s files header)
+    (when (== (len header) 0) (return "build --nonfunc"))
+    (let binding (== (find header "error[E004]: ") 0))
+    (need (or binding (== (find header "error[E006]: ") 0)) header)
+    (refusal s (args "build --nonfunc" (args files "-o @/app")) (select binding 4 6))
+    (require s (exact-line s.errors header) header)
+    (return "--internal-release --nonfunc"))
+
   (contract mutate (params (s (mut-ref Launch))) (returns u64)
     (uses (trust Process.scoped-address) linux (write s))
     (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615)))
@@ -128,8 +142,11 @@
             (body
               (require s (same s.errors first.data) "verification refusal")))
           (set! controls (+ controls 1))))
-      (let command (args row.data files))
-      (let audit (same row.data "audit --strict"))
+      (let mode (split (mut-ref row) 124))
+      (need (or (== (len row.data) 0) (same mode "build --nonfunc")) mode)
+      (let flags (build-mode s files row.data))
+      (let command (args (choose-text (same mode "build --nonfunc") flags mode) files))
+      (let audit (same mode "audit --strict"))
       (refusal s (choose-text audit command (args command "-o @/app")) code)
       (when (> (len reason) 0)
         (require s (or (has s.output reason) (has s.errors reason)) reason))
@@ -318,11 +335,15 @@
       (t (mut-ref StrictTotals))
       (name (slice u8))
       (owner (slice u8))
-      (consumer (slice u8))) (returns unit)
-    (uses (trust Process.scoped-address) linux (write s t) (read name owner consumer))
+      (consumer (slice u8))
+      (header (slice u8))) (returns unit)
+    (uses
+      (trust Process.scoped-address) linux
+      (write s t)
+      (read name owner consumer header))
     (bounds (stack 163840) (heap 67108864) (steps 18446744073709551615)))
 
-  (fn certify (s t name owner consumer)
+  (fn certify (s t name owner consumer header)
     (let file (fixture name ".blade"))
     (let expected (load (path s (fixture name ".expected"))))
     (need (has expected "unproved_clauses=0 unproved_export_clauses=0 ") name)
@@ -350,7 +371,7 @@
 
     (set! t.clauses (+ t.clauses (export-count expected)))
     (set! t.loops (+ t.loops (lines expected "invariant [proved]")))
-    (return (replay-images s t name owner consumer)))
+    (return (replay-images s t name owner consumer header)))
 
   (contract certify-opaque
     (params
@@ -359,15 +380,16 @@
       (name (slice u8))
       (owner (slice u8))
       (consumer (slice u8))
+      (header (slice u8))
       (hidden u64)
       (summary (slice u8))) (returns unit)
     (uses
       (trust Process.scoped-address) linux
       (write s t)
-      (read name owner consumer summary))
+      (read name owner consumer header summary))
     (bounds (stack 180224) (heap 67108864) (steps 18446744073709551615)))
 
-  (fn certify-opaque (s t name owner consumer hidden summary)
+  (fn certify-opaque (s t name owner consumer header hidden summary)
     (let file (fixture name ".blade"))
     (let client (fixture name ".client"))
     (let imported (args file client))
@@ -401,7 +423,7 @@
 
     (set! t.clauses (+ t.clauses (export-count expected)))
     (set! t.loops (+ t.loops (lines expected "invariant [proved]")))
-    (return (replay-images s t name owner consumer)))
+    (return (replay-images s t name owner consumer header)))
 
   (contract replay-images
     (params
@@ -409,11 +431,15 @@
       (t (mut-ref StrictTotals))
       (name (slice u8))
       (owner (slice u8))
-      (consumer (slice u8))) (returns unit)
-    (uses (trust Process.scoped-address) linux (write s t) (read name owner consumer))
+      (consumer (slice u8))
+      (header (slice u8))) (returns unit)
+    (uses
+      (trust Process.scoped-address) linux
+      (write s t)
+      (read name owner consumer header))
     (bounds (stack 147456) (heap 67108864) (steps 18446744073709551615)))
 
-  (fn replay-images (s t name owner consumer)
+  (fn replay-images (s t name owner consumer header)
     (let paired (> (len consumer) 0))
     (let file (fixture name ".blade"))
     (let client (fixture name ".client"))
@@ -424,8 +450,18 @@
     (let stem (path s (join "@/" owner)))
     (let proof-file (join stem ".bproof"))
     (let api-file (join stem ".biface"))
+    (let local (> (len header) 0))
+    (when local
+      (let inputs (args files "-o @/app"))
+      (refusal s (args "build --invariants" inputs) 6)
+      (require s (exact-line s.errors header) name)
+      (refusal s (args "build --nonfunc --cache=@" inputs) 6)
+      (require s (exact-line s.errors header) name))
     (for tier 0 2
-      (let mode (choose-text (== tier 0) "--internal-dev" "build"))
+      (let mode
+        (choose-text
+          (== tier 0) "--internal-dev"
+          (choose-text local "--internal-release" "build")))
       (remove proof-file)
       (remove api-file)
       (when paired
@@ -526,7 +562,8 @@
     (let edit (split (mut-ref row) 124))
     (let code (decimal (split (mut-ref row) 124)))
     (let header (path s (split (mut-ref row) 124)))
-    (let detail row.data)
+    (let detail (split (mut-ref row) 124))
+    (let public row.data)
     (let changed "@/mutant.blade")
     (save (path s changed) (replacement (load (path s file)) needle edit))
     (let instances (same mode "instances"))
@@ -548,9 +585,11 @@
     (when gate (set-text (mut-ref files) (args (fixture "quota" ".blade") changed)))
     (when (and build (same name "quota"))
       (set-text (mut-ref files) (args changed (fixture "quota" ".client"))))
+    (need (or build (== (len public) 0)) line)
+    (let flags (build-mode s files.data public))
     (let command
       (choose-text build
-        (args "build --nonfunc" (args files.data "-o @/app"))
+        (args flags (args files.data "-o @/app"))
         (args audit files.data)))
     (refusal s command code)
     (require s (exact-line s.errors header) line)
@@ -589,15 +628,28 @@
   (fn extra-strict (s)
     (let _ (fixture-group s "proof"))
     (let (mut totals) (type StrictTotals (StrictTotals 0 0 0 0 0)))
-    (certify s (mut-ref totals) "limits" "CheckedOffsets" "")
-    (certify s (mut-ref totals) "aliases" "WindowChecks" "")
-    (certify s (mut-ref totals) "widths" "Widths" "")
+    (certify s
+      (mut-ref totals) "limits" "CheckedOffsets" ""
+      "error[E006]: unproved obligation in 'align'")
+    (certify s
+      (mut-ref totals) "aliases" "WindowChecks" ""
+      "error[E006]: proof lowering failed in 'store'")
+    (certify s
+      (mut-ref totals) "widths" "Widths" ""
+      "error[E006]: proof lowering failed in 'duplicate'")
     (need (and (== totals.clauses 30) (== totals.loops 3)) "strict proof totals")
     (need (and (== totals.images 12) (== totals.runs 44)) "strict proof images")
-    (certify s (mut-ref totals) "tiles" "Tiles" "")
-    (certify s (mut-ref totals) "fields" "Fields" "")
-    (certify s (mut-ref totals) "packing" "Packing" "")
-    (certify s (mut-ref totals) "generics" "Searches" "")
+    (certify s
+      (mut-ref totals) "tiles" "Tiles" "" "error[E006]: unproved obligation in 'main'")
+    (certify s
+      (mut-ref totals) "fields" "Fields" ""
+      "error[E006]: proof lowering failed in 'main'")
+    (certify s
+      (mut-ref totals) "packing" "Packing" ""
+      "error[E006]: unproved obligation in 'byte-mask'")
+    (certify s
+      (mut-ref totals) "generics" "Searches" ""
+      "error[E006]: proof lowering failed in 'locate'")
     (need (and (== totals.clauses 66) (== totals.loops 12)) "extended proof totals")
     (need (and (== totals.images 28) (== totals.runs 132)) "extended proof images")
     (let (mut extra) (type u64 0))
@@ -635,34 +687,60 @@
     (need (== totals.controls 114) "strict proof controls")
     (need (== extra 162) "extended proof controls")
     (set! totals.controls (+ totals.controls extra))
-    (certify s (mut-ref totals) "channels" "Channels" "")
-    (certify s (mut-ref totals) "ring" "SampleRing" "")
-    (certify s (mut-ref totals) "phases" "Phases" "")
-    (certify s (mut-ref totals) "fragments" "Fragments" "")
-    (certify s (mut-ref totals) "tally" "Census" "")
+    (certify s
+      (mut-ref totals) "channels" "Channels" ""
+      "error[E006]: unproved obligation in 'mask'")
+    (certify s
+      (mut-ref totals) "ring" "SampleRing" ""
+      "error[E006]: unproved obligation in 'overwrite'")
+    (certify s
+      (mut-ref totals) "phases" "Phases" ""
+      "error[E006]: unproved obligation in 'fold'")
+    (certify s
+      (mut-ref totals) "fragments" "Fragments" ""
+      "error[E006]: proof lowering failed in 'main'")
+    (certify s
+      (mut-ref totals) "tally" "Census" ""
+      "error[E006]: proof lowering failed in 'tally'")
     (certify-opaque s
-      (mut-ref totals) "quota" "Quotas" "Gate" 1
+      (mut-ref totals) "quota" "Quotas" "Gate"
+      "error[E006]: unproved obligation in 'main'" 1
       "proved_clauses=19 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=19 unproved_bounds=0")
     (need (and (== totals.clauses 128) (== totals.loops 28)) "boundary proof totals")
     (need (and (== totals.images 52) (== totals.runs 324)) "boundary proof images")
     (need (== boundaries 244) "boundary proof controls")
     (set! totals.controls (+ totals.controls boundaries))
-    (certify s (mut-ref totals) "bands" "Bands" "Ranking")
-    (certify s (mut-ref totals) "policy" "Policy" "Basket")
-    (certify s (mut-ref totals) "splice" "Splice" "Mirror")
-    (certify s (mut-ref totals) "scales" "Scales" "Samples")
+    (certify s
+      (mut-ref totals) "bands" "Bands" "Ranking"
+      "error[E006]: proof lowering failed in 'classify'")
+    (certify s
+      (mut-ref totals) "policy" "Policy" "Basket"
+      "error[E006]: proof lowering failed in 'qualify'")
+    (certify s
+      (mut-ref totals) "splice" "Splice" "Mirror"
+      "error[E006]: proof lowering failed in 'mirror'")
+    (certify s
+      (mut-ref totals) "scales" "Scales" "Samples"
+      "error[E006]: unproved obligation in 'block'")
     (certify-opaque s
-      (mut-ref totals) "escrow" "Escrow" "Accounts" 2
+      (mut-ref totals) "escrow" "Escrow" "Accounts" "" 2
       "proved_clauses=22 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=21 unproved_bounds=0")
     (need (and (== totals.clauses 183) (== totals.loops 35)) "import proof totals")
     (need (and (== totals.images 72) (== totals.runs 564)) "import proof images")
     (need (== imports 270) "import proof controls")
     (set! totals.controls (+ totals.controls imports))
-    (certify s (mut-ref totals) "ratios" "Ratios" "Measure")
-    (certify s (mut-ref totals) "weave" "Weave" "Shuttle")
-    (certify s (mut-ref totals) "rebates" "Rebates" "Register")
+    (certify s
+      (mut-ref totals) "ratios" "Ratios" "Measure"
+      "error[E006]: unproved obligation in 'area'")
+    (certify s
+      (mut-ref totals) "weave" "Weave" "Shuttle"
+      "error[E006]: proof lowering failed in 'checksum'")
+    (certify s
+      (mut-ref totals) "rebates" "Rebates" "Register"
+      "error[E006]: proof lowering failed in 'adjust'")
     (certify-opaque s
-      (mut-ref totals) "valve" "Valves" "Monitor" 3
+      (mut-ref totals) "valve" "Valves" "Monitor"
+      "error[E006]: unproved obligation in 'main'" 3
       "proved_clauses=25 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=23 unproved_bounds=0")
     (need (and (== totals.clauses 219) (== totals.loops 42)) "wide proof totals")
     (need (and (== totals.images 88) (== totals.runs 1076)) "wide proof images")
