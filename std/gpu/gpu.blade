@@ -112,19 +112,27 @@
 
   (fn gpu-unused (a) (GpuBuf (GpuBinding a.device 0 a.epoch 0 0 0 0 GpuPhase.Fresh)))
 
-  (contract gpu-arena (params (device u64) (budget u64)) (returns GpuArena)
-    (uses Gpu)
-    (ensures (== result.used 0) (== result.live 0)))
+  (contract reserve (params (device u64) (budget u64)) (returns u64) (uses Gpu))
 
-  (fn gpu-arena (device budget)
+  (fn reserve (device budget)
     (let (mut p) (type GpuPacket))
     (set! p.command GpuOp.Reserve)
     (set! p.device device)
     (set! p.budget budget)
+    (Gpu.control (ref p)))
+
+  (contract gpu-arena (params (device u64) (budget u64)) (returns GpuArena)
+    (uses Gpu)
+    (ensures
+      (== result.used 0)
+      (== result.live 0)
+      (== result.lost (== result.epoch 0))
+      (implies (not result.lost) (and (> budget 0) (<= budget 1099511627776)))))
+
+  (fn gpu-arena (device budget)
     (let (mut epoch) (type u64))
     (when (and (> budget 0) (<= budget 1099511627776))
-      (let proposed (ref p))
-      (set! epoch (Gpu.control proposed)))
+      (set! epoch (reserve device budget)))
     (let lost (== epoch 0))
     (return (GpuArena device epoch budget 0 0 0 0 0 lost)))
 
@@ -139,17 +147,17 @@
     (set! p.budget a.budget)
     p)
 
-  (contract single (params (a (ref GpuArena)) (op u64) (b (ref GpuBuf)))
+  (contract single (params (a (ref GpuArena)) (op u64) (b GpuBinding))
     (returns GpuPacket)
     (uses (read a b)))
 
   (fn single (a op b)
     (let (mut p) (type GpuPacket (command a op)))
     (set! p.count 1)
-    (set! p.x b.binding)
+    (set! p.x b)
     p)
 
-  (contract stride (params (ty u64)) (returns u64))
+  (contract stride (params (ty u64)) (returns u64) (ensures (<= result 16)))
 
   (fn stride (ty)
     (when (or (== ty GpuElement.U32) (== ty GpuElement.I32) (== ty GpuElement.F32))
@@ -177,19 +185,19 @@
         (== size 0)
         (== length 0)
         (> length 0xffffffff)
+        (== align 0)
         (< align size)
         (> align 4096)
         (!= (& align (- align 1)) 0))
       (return (gpu-unused a)))
-    (let start (& (+ a.used (- align 1)) (- 0 align)))
+    (let mask (- align 1))
+    (let start (& (+ a.used mask) (^ 0xffffffffffffffff mask)))
     (let bytes (* length size))
     (when (> (+ start bytes) a.budget) (return (gpu-unused a)))
     (let root (+ a.root 1))
     (let binding
       (GpuBinding a.device root a.epoch ty length start bytes GpuPhase.Fresh))
-    (let (mut p) (type GpuPacket (command a GpuOp.Allocate)))
-    (set! p.count 1)
-    (set! p.x binding)
+    (let (mut p) (type GpuPacket (single a GpuOp.Allocate binding)))
     (when (!= (Gpu.control (ref p)) root)
       (set! a.lost true)
       (return (gpu-unused a)))
@@ -199,7 +207,15 @@
     (GpuBuf binding))
 
   (contract live (params (a (ref GpuArena)) (b GpuBinding)) (returns bool)
-    (uses (read a b)))
+    (uses (read a b))
+    (ensures
+      (implies result
+        (and
+          (not a.lost)
+          (!= b.root 0)
+          (== a.device b.device)
+          (== a.epoch b.generation)
+          (< b.phase GpuPhase.ReadMapped)))))
 
   (fn live (a b)
     (and
@@ -217,7 +233,7 @@
 
   (fn gpu-upload (a b src)
     (when (or (not (live a b.binding)) (!= (len src) b.binding.bytes)) (return false))
-    (let (mut p) (type GpuPacket (single a GpuOp.Upload b)))
+    (let (mut p) (type GpuPacket (single a GpuOp.Upload b.binding)))
     (when (!= (Gpu.upload (ref p) src) (len src))
       (set! a.lost true)
       (return false))
@@ -237,7 +253,7 @@
         (!= b.binding.phase GpuPhase.Ready)
         (!= (len dst) b.binding.bytes))
       (return false))
-    (let (mut p) (type GpuPacket (single a GpuOp.Download b)))
+    (let (mut p) (type GpuPacket (single a GpuOp.Download b.binding)))
     (when (!= (Gpu.download (ref p) dst) (len dst))
       (set! a.lost true)
       (return false))
@@ -257,7 +273,7 @@
         (and (not writing) (!= b.binding.phase GpuPhase.Ready)))
       (return 0))
     (let op (select writing (u64 GpuOp.MapWrite) (u64 GpuOp.MapRead)))
-    (let (mut p) (type GpuPacket (single a op b)))
+    (let (mut p) (type GpuPacket (single a op b.binding)))
     (let token (Gpu.control (ref p)))
     (when (== token 0)
       (set! a.lost true)
@@ -286,7 +302,7 @@
           (!= b.binding.phase GpuPhase.ReadMapped)
           (!= b.binding.phase GpuPhase.WriteMapped)))
       (return false))
-    (let (mut p) (type GpuPacket (single a GpuOp.Unmap b)))
+    (let (mut p) (type GpuPacket (single a GpuOp.Unmap b.binding)))
     (set! p.fence token)
     (set! a.mapped 0)
     (set! a.token 0)
@@ -425,9 +441,7 @@
   (fn gpu-release (a b)
     (let (GpuBuf descriptor) b)
     (let valid (live a descriptor))
-    (let (mut p) (type GpuPacket (command a GpuOp.Release)))
-    (set! p.x descriptor)
-    (set! p.count 1)
+    (let (mut p) (type GpuPacket (single a GpuOp.Release descriptor)))
     (when (== p.x.root 0) (return true))
     (when (or (not valid) (== a.live 0) (!= (Gpu.control (ref p)) p.x.root))
       (set! a.lost true)

@@ -46,10 +46,12 @@ handler pins a verified SPIR-V or PTX image with gpu-pin. It checks the
 request against the decoded kernel and runs the interpreter over the
 caller's device memory. It takes one or two input buffers and a final
 output, allocated in external binding order. Size the memory and scratch
-with gpu-bytes and gpu-scratch. Initialize the output before a workgroup
-launch, since such a kernel can leave part of its output untouched.
+with gpu-bytes and gpu-scratch. The replay handler requires a ready output
+before a workgroup launch. Upload it or initialize it through a write mapping.
 
-- gpu-arena reserves a byte budget. gpu-alloc bumps an aligned offset. A zero
+- gpu-arena accepts a byte budget from 1 through 2⁴⁰. Check gpu-lost after
+  reservation. A budget outside this range or a zero generation from the
+  handler leaves the arena unusable. gpu-alloc bumps an aligned offset. A zero
   root from gpu-info means the allocation failed. gpu-unused supplies the
   absent second input of a two-buffer kernel. Release every owner, including
   empty ones. Close the arena only after all releases.
