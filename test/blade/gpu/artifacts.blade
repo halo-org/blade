@@ -1,0 +1,115 @@
+(module ArtifactTests
+  (export)
+  (import Kir GpuAnalyze GpuVerify Spirv Ptx)
+
+  (const Axpy
+    (slice u8)
+    "(module Demo (export axpy) (import) (contract axpy (params (x (slice f32)) (y (slice f32)) (z (mut-slice f32))) (returns unit) (uses (read x y) (write z)) (bounds (steps 128)) (requires (launch 1 32 1) (workgroup 32 1 1))) (fn axpy (x y z) (let i (global-id)) (set! (at z i) (fadd (fmul (f32 0x40000000) (at x i)) (at y i)))))")
+
+  (const Copy
+    (slice u8)
+    "(module Demo (export copy) (import) (contract copy (params (x (slice u32)) (z (mut-slice u32))) (returns unit) (uses (read x) (write z)) (bounds (steps 64)) (requires (launch 1 32 1) (workgroup 32 1 1) (shared-budget 128) (shared-array tile u32 32))) (fn copy (x z) (let i (global-id)) (set! (at tile i) (at x i)) (when (< (group-id) 1) (barrier)) (set! (at z i) (at tile i))))")
+
+  (contract locate (params (src (slice u8)) (text (slice u8))) (returns u64)
+    (uses (read src text)))
+
+  (fn locate (src text)
+    (let n (len src))
+    (let m (len text))
+    (assert (<= n 8192))
+    (assert (<= m 32))
+    (for i 0 n
+      (let (mut ok) (type bool true))
+      (for j 0 m
+        (when (or (>= (+ i j) n) (!= (at src (+ i j)) (at text j))) (set! ok false)))
+
+      (when ok (return i)))
+
+    n)
+
+  (contract rejected (params (src (mut-slice u8)) (i u64) (b u8)) (returns bool)
+    (uses (write src)))
+
+  (fn rejected (src i b)
+    (let (mut s) (type GpuStats))
+    (let (mut scratch) (type (array u8 16)))
+    (when (>= i (len src)) (return false))
+    (let old-byte (at src i))
+    (set! (at src i) b)
+    (let ok (verify-gpu src scratch (mut-ref s)))
+    (set! (at src i) old-byte)
+    (and (not ok) (!= s.error 0) (> (len (gpu-verify-message s.error)) 0)))
+
+  (test "PTX strict DAG, binding identity, rounding and exact EOF"
+    (let (mut k) (type Kernel))
+    (let (mut s) (type GpuStats))
+    (let (mut data) (type (array u8 8192)))
+    (let (mut scratch) (type (array u8 16)))
+    (assert (analyze-source Axpy "" (mut-ref k) scratch (mut-ref s)))
+    (let n (emit-ptx (ref k) data))
+    (assert (and (> n 0) (< n 8192)))
+    (assert (verify-gpu (window data 0 n) scratch (mut-ref s)))
+    (let add (locate data "add.rn.f32"))
+    (let mul (locate data "mul.rn.f32"))
+    (let binding (locate data ", %base0;"))
+    (assert (rejected (window data 0 n) (+ binding 7) 49))
+    (assert (rejected (window data 0 n) (+ mul 5) 122))
+    (assert (rejected (window data 0 n) add 0))
+    (assert (rejected (window data 0 n) (- n 2) 32))
+    (set! (at data n) 10)
+    (assert (not (verify-gpu (window data 0 (+ n 1)) scratch (mut-ref s))))
+    (set! (at data add) 115)
+    (set! (at data (+ add 1)) 117)
+    (set! (at data (+ add 2)) 98)
+    (assert (not (verify-gpu (window data 0 n) scratch (mut-ref s)))))
+
+  (test "SPIR-V changed OpFAdd, binding, dominance, truncation and junk"
+    (let (mut k) (type Kernel))
+    (let (mut s) (type GpuStats))
+    (let (mut data) (type (array u8 8192)))
+    (let (mut scratch) (type (array u8 16)))
+    (assert (analyze-source Axpy "" (mut-ref k) scratch (mut-ref s)))
+    (assert (== (emit-spirv (ref k) (window data 0 16)) 0))
+    (let n (emit-spirv (ref k) data))
+    (assert (and (> n 0) (<= n 8188)))
+    (assert (verify-gpu (window data 0 n) scratch (mut-ref s)))
+    (assert (not (verify-gpu (window data 0 (- n 1)) scratch (mut-ref s))))
+    (assert (not (verify-gpu (window data 0 (+ n 4)) scratch (mut-ref s))))
+    (let (mut found) (type bool false))
+    (let (mut p) (type u64 20))
+    (for i 0 256
+      (when (< p n)
+        (let code (at data p))
+        (when (== code 129)
+          (set! found true)
+          (assert (rejected (window data 0 n) p 131))
+          (assert (rejected (window data 0 n) p 255))
+          (let self-id (at data (+ p 8)))
+          (assert (rejected (window data 0 n) (+ p 12) self-id)))
+        (when (== code 65) (assert (rejected (window data 0 n) (+ p 12) 77)))
+        (set! p
+          (+ p (* 4 (+ (u64 (at data (+ p 2))) (* 256 (u64 (at data (+ p 3))))))))))
+
+    (assert found))
+
+  (test "reject self-consistent artifacts with unsafe barriers and budgets"
+    (let (mut k) (type Kernel))
+    (let (mut s) (type GpuStats))
+    (let (mut scratch) (type (array u8 32768)))
+    (let (mut data) (type (array u8 8192)))
+    (assert (analyze-source Copy "" (mut-ref k) scratch (mut-ref s)))
+    (let n (emit-spirv (ref k) data))
+    (assert (verify-gpu (window data 0 n) scratch (mut-ref s)))
+    (let m (emit-ptx (ref k) data))
+    (assert (verify-gpu (window data 0 m) scratch (mut-ref s)))
+    (set! k.shared 127)
+    (let excessive (emit-ptx (ref k) data))
+    (assert (not (verify-gpu (window data 0 excessive) scratch (mut-ref s))))
+    (assert (== s.error GpuFault.SharedBudget))
+    (set! k.shared 128)
+    (for i 1 257
+      (when (== (at k.code i op) KOp.GroupId) (set! (at k.code i op) KOp.LocalId)))
+
+    (let divergent (emit-spirv (ref k) data))
+    (assert (not (verify-gpu (window data 0 divergent) scratch (mut-ref s))))
+    (assert (== s.error GpuFault.Divergent))))

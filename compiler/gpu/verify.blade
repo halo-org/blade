@@ -1,0 +1,477 @@
+(module GpuVerify
+  (export gpu-format gpu-verify-message verify-gpu decode-gpu)
+  (import Kir GpuInterp Spirv Ptx)
+
+  (enum ArtifactFault u32
+    (Header 100)
+    (Manifest 101)
+    (Declaration 102)
+    (Instruction 103)
+    (Expression 104)
+    (Trailing 105))
+
+  (contract gpu-verify-message (params (error u32)) (returns (slice u8))
+    (uses)
+    (bounds (stack 24) (steps 87)))
+
+  (fn gpu-verify-message (error)
+    (when (== error ArtifactFault.Header)
+      (return "invalid SPIR-V 1.5 or PTX 7.8 header"))
+    (when (== error ArtifactFault.Manifest) (return "malformed kernel contract"))
+    (when (== error ArtifactFault.Declaration)
+      (return "kernel ABI, type or storage declaration mismatch"))
+    (when (== error ArtifactFault.Instruction)
+      (return "noncanonical instruction, address or control flow"))
+    (when (== error ArtifactFault.Expression)
+      (return "kernel arithmetic or binding differs from declared DAG"))
+    (when (== error ArtifactFault.Trailing)
+      (return "missing kernel terminator or trailing data"))
+    (when (== error GpuFault.SharedBudget)
+      (return "workgroup shared memory exceeds its static limit"))
+    (when (== error GpuFault.Divergent)
+      (return "divergent workgroup barrier or subgroup operation"))
+    (when (== error GpuFault.Scratch)
+      (return "insufficient GPU verifier scratch space"))
+    (when (== error GpuFault.Alias) (return "overlapping GPU allocation roots"))
+    (when (== error GpuFault.Race) (return "GPU access conflicts in the same phase"))
+    (when (== error GpuFault.Bounds) (return "out-of-bounds GPU access"))
+    (return "kernel failed launch, type, dominance or memory proof"))
+
+  (contract prefix (params (src (slice u8)) (p u64) (text (slice u8))) (returns bool)
+    (uses (read src text))
+    (bounds (stack 56) (steps 2335)))
+
+  (fn prefix (src p text)
+    (let n (len text))
+    (when (or (> p (len src)) (> n (- (len src) p)) (> n 128)) (return false))
+    (for i 0 n
+      (when (!= (at src (+ p i)) (at text i)) (return false)))
+
+    true)
+
+  (contract word (params (src (slice u8)) (p u64)) (returns u64)
+    (uses (read src))
+    (bounds (stack 56) (steps 103)))
+
+  (fn word (src p)
+    (when (or (> p (len src)) (< (- (len src) p) 4)) (return 0x100000000))
+    (let (mut x) (type u64 0))
+    (for i 0 4
+      (set! x (| x (<< (u64 (at src (+ p i))) (* i 8)))))
+
+    x)
+
+  (contract gpu-format (params (src (slice u8))) (returns u32)
+    (uses (read src))
+    (bounds (stack 96) (steps 2458)))
+
+  (fn gpu-format (src)
+    (when (== (word src 0) 0x07230203) (return 1))
+    (when (prefix src 0 ".version") (return 2))
+    (return 0))
+
+  (const Header (slice u8) ".version 7.8\n.target sm_80\n.address_size 64\n// ")
+
+  (contract contract-offset (params (src (slice u8)) (kind u32)) (returns u64)
+    (uses (read src))
+    (bounds (stack 136) (steps 6330)))
+
+  (fn contract-offset (src kind)
+    (when (and (== kind 2) (prefix src 0 Header)) (return (len Header)))
+    (when
+      (or
+        (!= kind 1)
+        (!= (& (len src) 3) 0)
+        (!= (word src 4) 0x10500)
+        (!= (word src 8) 0)
+        (> (word src 12) 4368)
+        (!= (word src 16) 0))
+      (return 0))
+    (let (mut p) (type u64 20))
+    (for j 0 20
+      (let first (word src p))
+      (let size (* 4 (>> first 16)))
+      (let code (& first 65535))
+      (when (or (== size 0) (> (+ p size) (len src))) (return 0))
+      (when (== code 330) (return (+ p 4)))
+      (when (and (!= code 17) (!= code 11) (!= code 14) (!= code 15) (!= code 16))
+        (return 0))
+      (set! p (+ p size)))
+
+    (return 0))
+
+  (struct Cursor
+    (src (slice u8))
+    (pos u64)
+    (error bool))
+
+  (contract read-field (params (r (mut-ref Cursor))) (returns u32)
+    (uses (write r))
+    (bounds (stack 64) (steps 358)))
+
+  (fn read-field (r)
+    (let p r.pos)
+    (when (or (> p (len r.src)) (< (- (len r.src) p) 8))
+      (set! r.error true)
+      (return 0))
+    (let (mut n) (type u32 0))
+    (for i 0 8
+      (let c (u32 (at r.src (+ p i))))
+      (cond
+        (on (and (>= c 48) (<= c 57)) (body (set! n (| (<< n 4) (- c 48)))))
+        (on (and (>= c 97) (<= c 102)) (body (set! n (| (<< n 4) (- c 87)))))
+        (body
+          (set! r.error true)
+          (return 0))))
+
+    (set! r.pos (+ p 8))
+    (return n))
+
+  (contract manifest (params (src (slice u8)) (p u64) (k (mut-ref Kernel)))
+    (returns bool)
+    (uses (read src) (write k))
+    (bounds (stack 208) (steps 704499)))
+
+  (fn manifest (src p k)
+    (when (not (prefix src p "BladeK1:")) (return false))
+    (let (mut r) (Cursor src (+ p 8) false))
+    (set! k.tier (read-field (mut-ref r)))
+    (set! k.gx (read-field (mut-ref r)))
+    (set! k.gy (read-field (mut-ref r)))
+    (set! k.gz (read-field (mut-ref r)))
+    (set! k.groups (read-field (mut-ref r)))
+    (set! k.width (read-field (mut-ref r)))
+    (set! k.n (read-field (mut-ref r)))
+    (set! k.shared (read-field (mut-ref r)))
+    (set! k.step-limit (read-field (mut-ref r)))
+    (set! k.subgroup-width (read-field (mut-ref r)))
+    (set! k.full-subgroup (== 1 (read-field (mut-ref r))))
+    (let nb (u64 (read-field (mut-ref r))))
+    (let n (u64 (read-field (mut-ref r))))
+    (when (or r.error (> nb 16) (> n 256)) (return false))
+    (set! k.bindings nb)
+    (set! k.count n)
+    (for i 0 nb
+      (let b (mut-ref (at k.buffers i)))
+      (set! b.space (read-field (mut-ref r)))
+      (set! b.ty (read-field (mut-ref r)))
+      (set! b.length (read-field (mut-ref r)))
+      (set! b.align (read-field (mut-ref r)))
+      (set! b.stride (read-field (mut-ref r)))
+      (set! b.root (read-field (mut-ref r)))
+      (set! b.writable (== 1 (read-field (mut-ref r))))
+      (when (or r.error (== b.ty KType.Bool)) (return false)))
+
+    (for i 0 n
+      (let x (mut-ref (at k.code (+ i 1))))
+      (set! x.op (read-field (mut-ref r)))
+      (set! x.ty (read-field (mut-ref r)))
+      (set! x.a (read-field (mut-ref r)))
+      (set! x.b (read-field (mut-ref r)))
+      (set! x.c (read-field (mut-ref r)))
+      (let hi (u64 (read-field (mut-ref r))))
+      (set! x.imm (| (<< hi 32) (read-field (mut-ref r))))
+      (when r.error (return false)))
+
+    (return true))
+
+  (contract arithmetic-op (params (code u64) (strict bool)) (returns u32)
+    (bounds (stack 16) (steps 188)))
+
+  (fn arithmetic-op (code strict)
+    (when (== code 128) (return KOp.Add))
+    (when (== code 130) (return KOp.Sub))
+    (when (== code 132) (return KOp.Mul))
+    (when (== code 134) (return KOp.Div))
+    (when (== code 137) (return KOp.Rem))
+    (when (== code 199) (return KOp.And))
+    (when (== code 197) (return KOp.Or))
+    (when (== code 198) (return KOp.Xor))
+    (when (== code 196) (return KOp.Shl))
+    (when (or (== code 194) (== code 195)) (return KOp.Shr))
+    (when (or (== code 164) (== code 170)) (return KOp.Eq))
+    (when (or (== code 165) (== code 171)) (return KOp.Ne))
+    (when (or (== code 176) (== code 177)) (return KOp.Lt))
+    (when (or (== code 178) (== code 179)) (return KOp.Le))
+    (when (or (== code 172) (== code 173)) (return KOp.Gt))
+    (when (or (== code 174) (== code 175)) (return KOp.Ge))
+    (when (== code 169) (return KOp.Select))
+    (when (== code 12) (return KOp.Fma))
+    (when (== code 131) (return KOp.FSub))
+    (when (== code 129)
+      (when strict (return KOp.FAdd))
+      (return KOp.RelaxedAdd))
+    (when (== code 133)
+      (when strict (return KOp.FMul))
+      (return KOp.RelaxedMul))
+    (return 0))
+
+  (contract spirv-edge (params (src (slice u8)) (p u64) (x (ref KInst)) (i u64))
+    (returns bool)
+    (uses (read src x))
+    (bounds (stack 152) (steps 2863)))
+
+  (fn spirv-edge (src p x i)
+    (let first (word src p))
+    (let code (& first 65535))
+    (let dst (+ 256 (* 16 i)))
+    (let a (+ 256 (* 16 x.a)))
+    (let b (+ 256 (* 16 x.b)))
+    (let c (+ 256 (* 16 x.c)))
+    (when (and (>= x.op KOp.Load) (<= x.op KOp.Store4))
+      (let q (+ p (* 4 (>> first 16))))
+      (when
+        (or
+          (!= code 65)
+          (!= (word src (+ p 8)) (+ dst 1))
+          (!= (word src (+ p 12)) (+ 68 (* 8 x.a)))
+          (!= (word src (- q 4)) b))
+        (return false))
+      (when (or (== x.op KOp.Store) (== x.op KOp.Store4))
+        (return
+          (and
+            (== (word src q) 0x0005003e)
+            (== (word src (+ q 4)) (+ dst 1))
+            (== (word src (+ q 8)) c))))
+      (return
+        (and
+          (== (word src q) 0x0006003d)
+          (== (word src (+ q 4)) x.ty)
+          (== (word src (+ q 8)) dst)
+          (== (word src (+ q 12)) (+ dst 1)))))
+    (when (or (< x.op KOp.Add) (> x.op KOp.RelaxedMul)) (return true))
+    (when (== x.op KOp.FDiv)
+      (return
+        (and
+          (== first 0x000500b4)
+          (== (word src (+ p 12)) b)
+          (== (word src (+ p 44)) 0x00050088)
+          (== (word src (+ p 56)) a)
+          (== (word src (+ p 60)) (+ dst 2))
+          (== (word src (+ p 72)) dst))))
+    (when
+      (or
+        (!= (arithmetic-op code (< x.op KOp.RelaxedAdd)) x.op)
+        (!= (word src (+ p 4)) x.ty)
+        (!= (word src (+ p 8)) dst))
+      (return false))
+    (let (mut operands) (+ p 12))
+    (when (== code 12)
+      (when (or (!= (word src operands) 29) (!= (word src (+ p 16)) 50)) (return false))
+      (set! operands (+ p 20)))
+    (and
+      (== (word src operands) a)
+      (== (word src (+ operands 4)) b)
+      (or (== x.c 0) (== (word src (+ operands 8)) c))))
+
+  (contract ptx-number (params (r (mut-ref Cursor))) (returns u64)
+    (uses (write r))
+    (bounds (stack 56) (steps 277)))
+
+  (fn ptx-number (r)
+    (let (mut x) (type u64 0))
+    (for i 0 5
+      (let p r.pos)
+      (when (>= p (len r.src)) (return 65536))
+      (let c (at r.src p))
+      (when (or (< c 48) (> c 57))
+        (when (== i 0) (return 65536))
+        (return x))
+      (set! r.pos (+ p 1))
+      (set! x (+ (* x 10) (- c 48))))
+
+    (return 65536))
+
+  (contract find-token (params (r (mut-ref Cursor)) (ch u8)) (returns bool)
+    (uses (write r))
+    (bounds (stack 40) (steps 2888)))
+
+  (fn find-token (r ch)
+    (for j 0 96
+      (let p r.pos)
+      (when (>= p (len r.src)) (return false))
+      (set! r.pos (+ p 1))
+      (when (== (at r.src p) ch) (return true)))
+
+    false)
+
+  (contract ptx-register (params (r (mut-ref Cursor))) (returns u64)
+    (uses (write r))
+    (bounds (stack 88) (steps 3211)))
+
+  (fn ptx-register (r)
+    (when (or (not (find-token r 37)) (>= r.pos (len r.src))) (return 65536))
+    (let c (at r.src r.pos))
+    (when (and (!= c 114) (!= c 100) (!= c 112) (!= c 104)) (return 65536))
+    (set! r.pos (+ r.pos 1))
+    (ptx-number r))
+
+  (contract ptx-float (params (src (slice u8)) (p u64)) (returns u32)
+    (uses (read src))
+    (bounds (stack 96) (steps 14061)))
+
+  (fn ptx-float (src p)
+    (when (prefix src p "  mul.rn.f32 ") (return KOp.FMul))
+    (when (prefix src p "  add.rn.f32 ") (return KOp.FAdd))
+    (when (prefix src p "  sub.rn.f32 ") (return KOp.FSub))
+    (when (prefix src p "  fma.rn.f32 ") (return KOp.Fma))
+    (when (prefix src p "  add.f32 ") (return KOp.RelaxedAdd))
+    (when (prefix src p "  mul.f32 ") (return KOp.RelaxedMul))
+    (return 0))
+
+  (contract ptx-edge (params (src (slice u8)) (p u64) (x (ref KInst)) (i u64))
+    (returns bool)
+    (uses (read src x))
+    (bounds (stack 232) (steps 173509)))
+
+  (fn ptx-edge (src p x i)
+    (let (mut r) (Cursor src p false))
+    (when (and (>= x.op KOp.Load) (<= x.op KOp.Store4))
+      (when (not (find-token (mut-ref r) 44)) (return false))
+      (when (!= (ptx-register (mut-ref r)) (* 4 x.b)) (return false))
+      (when (or (not (find-token (mut-ref r) 37)) (not (prefix src r.pos "base")))
+        (return false))
+      (set! r.pos (+ r.pos 4))
+      (when (!= (ptx-number (mut-ref r)) x.a) (return false))
+      (let (mut value) i)
+      (when (or (== x.op KOp.Store) (== x.op KOp.Store4))
+        (set! value x.c)
+        (when (not (find-token (mut-ref r) 93)) (return false)))
+      (return (== (ptx-register (mut-ref r)) (* 4 value))))
+    (when (or (< x.op KOp.Add) (> x.op KOp.RelaxedMul) (== x.ty KType.Bool))
+      (return true))
+    (let width (gpu-choice (>= x.ty KType.V4F32) 4 1))
+    (assert (<= width 4))
+    (for lane 0 width
+      (let a (+ (* (u64 4) x.a) lane))
+      (let b (+ (* (u64 4) x.b) lane))
+      (let c (+ (* (u64 4) x.c) lane))
+      (let dst (+ (* i 4) lane))
+      (cond
+        (on (== x.op KOp.FDiv)
+          (body
+            (when
+              (or
+                (not (find-token (mut-ref r) 44))
+                (!= (ptx-register (mut-ref r)) b)
+                (not (find-token (mut-ref r) 10))
+                (not (find-token (mut-ref r) 10))
+                (not (prefix src r.pos "  div.rn.f32 %t, "))
+                (not (find-token (mut-ref r) 44))
+                (!= (ptx-register (mut-ref r)) a)
+                (not (find-token (mut-ref r) 10))
+                (!= (ptx-register (mut-ref r)) dst))
+              (return false))))
+        (on (== x.op KOp.Select)
+          (body
+            (when
+              (or
+                (!= (ptx-register (mut-ref r)) dst)
+                (!= (ptx-register (mut-ref r)) b)
+                (!= (ptx-register (mut-ref r)) c)
+                (!= (ptx-register (mut-ref r)) (* x.a 4)))
+              (return false))))
+        (body
+          (let shift (and (== x.ty KType.U64) (or (== x.op KOp.Shl) (== x.op KOp.Shr))))
+          (when
+            (and shift
+              (or
+                (not (find-token (mut-ref r) 44))
+                (!= (ptx-register (mut-ref r)) b)
+                (not (find-token (mut-ref r) 10))))
+            (return false))
+          (when (and (>= x.op KOp.FAdd) (!= (ptx-float src r.pos) x.op)) (return false))
+          (when
+            (or
+              (!= (ptx-register (mut-ref r)) dst)
+              (!= (ptx-register (mut-ref r)) a)
+              (and (not shift) (!= (ptx-register (mut-ref r)) b))
+              (and (== x.op KOp.Fma) (!= (ptx-register (mut-ref r)) c)))
+            (return false))))
+      (when (not (find-token (mut-ref r) 10)) (return false)))
+
+    true)
+
+  (contract body-agrees
+    (params (src (slice u8)) (binary bool) (k (ref Kernel)) (s (mut-ref GpuStats)))
+    (returns bool)
+    (uses (read src k) (write s))
+    (bounds (stack 624) (steps 1132889831)))
+
+  (fn body-agrees (src binary k s)
+    (let (mut empty) (type (array u8 1)))
+    (let (mut match-data) (GpuSink (window empty 0 0) src 0 false))
+    (set! s.error ArtifactFault.Declaration)
+    (if binary
+      (body
+        (spirv-prefix (mut-ref match-data) k))
+      (body
+        (ptx-prefix (mut-ref match-data) k)))
+    (when match-data.error (return false))
+    (let n (u64 k.count))
+    (assert (<= n 256))
+    (let (mut label) (type u64 31))
+    (for j 0 n
+      (let i (+ j 1))
+      (let x (ref (at k.code i)))
+      (set! s.pc i)
+      (set! s.error ArtifactFault.Expression)
+      (if binary
+        (body
+          (when (not (spirv-edge src match-data.pos x i)) (return false))
+          (set! label (spirv-body (mut-ref match-data) k i label)))
+        (body
+          (when (not (ptx-edge src match-data.pos x i)) (return false))
+          (ptx-body (mut-ref match-data) k i)))
+      (when match-data.error
+        (set! s.error ArtifactFault.Instruction)
+        (return false)))
+
+    (set! s.error ArtifactFault.Trailing)
+    (let end match-data.pos)
+    (if binary
+      (body
+        (when
+          (or
+            (!= (word src end) 0x000100fd)
+            (!= (word src (+ end 4)) 0x00010038)
+            (!= (+ end 8) (len src)))
+          (return false)))
+      (body
+        (when (or (not (prefix src end "  ret;\n}\n")) (!= (+ end 9) (len src)))
+          (return false))))
+    (set! s.pc 0)
+    (set! s.error 0)
+    true)
+
+  (contract decode-gpu
+    (params
+      (src (slice u8))
+      (k (mut-ref Kernel))
+      (scratch (mut-slice u8))
+      (s (mut-ref GpuStats))) (returns bool)
+    (uses (read src) (write k scratch s))
+    (bounds (stack 8192) (steps 9007200388344167)))
+
+  (fn decode-gpu (src k scratch s)
+    (let kind (gpu-format src))
+    (let p (contract-offset src kind))
+    (set! s.pc 0)
+    (when (or (== p 0) (> (len src) 1048576))
+      (set! s.error ArtifactFault.Header)
+      (return false))
+    (when (not (manifest src p k))
+      (set! s.error ArtifactFault.Manifest)
+      (return false))
+    (when (not (analyze-kernel k scratch s)) (return false))
+    (body-agrees src (== kind 1) k s))
+
+  (contract verify-gpu
+    (params (src (slice u8)) (scratch (mut-slice u8)) (s (mut-ref GpuStats)))
+    (returns bool)
+    (uses (read src) (write scratch s))
+    (bounds (stack 17408) (steps 9007200388344178)))
+
+  (fn verify-gpu (src scratch s)
+    (let (mut k) (type Kernel))
+    (decode-gpu src (mut-ref k) scratch s)))
