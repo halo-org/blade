@@ -4,7 +4,7 @@ A contract describes a callable interface. A function supplies its
 implementation. A proof explains why the implementation meets its contract.
 This document specifies the language and ProofCert v2. For a practical
 introduction, see [function contracts](contracts.md) and [checking
-proofs](proofs.md). For example, `blade prove` checks all three conditions
+proofs](proofs.md). For example, `blade check` verifies all three conditions
 below without a separate `proof` declaration.
 
 ```blade
@@ -23,13 +23,12 @@ below without a separate `proof` declaration.
   (fn main () 0))
 ```
 
-`blade prove`, `blade audit --prove` and `blade test --prove` use the same
-obligations and kernel. An unchecked, unsupported or exhausted obligation is
-not proved. Report the function, source location and reason. Fail proof mode
-if any required obligation is not proved. Keep ordinary builds and
-`build --nonfunc` independent of proof search, certificate allocation and
-cache I/O for functional proofs. Neither a proof block nor a successful
-functional proof replaces loan, resource, constant-time or native checks.
+`blade check` and `blade build` require the same obligations and kernel
+checks. This includes private lemmas and functions without explicit proof
+steps. An unsupported or exhausted proof fails verification with `E006`.
+Neither a proof block nor a successful functional proof replaces loan,
+resource, constant-time or native checks. For a complete native program,
+`check` verifies the image in memory. Only `build` publishes it.
 
 ## Grammar and prediction
 
@@ -250,8 +249,8 @@ iteration bound. Include loop headers and the exit test. Do not multiply
 peak stack by a sequential iteration count. Unroll recursive costs only to
 a validated stack-fuel limit. No bound on a cycle, arithmetic overflow or
 unknown callee cost means unknown cost. Reject unknown or excessive costs
-where a bound is required, including `--nonfunc`. A missing `heap` in a
-written budget means zero. A missing `stack` requests a derived peak.
+during verification. A missing `heap` in a written budget means zero.
+A missing `stack` requests a derived peak.
 Recheck native peaks after code generation. See
 [resource contracts](design-qualities-bounds.md#resource-contracts) for
 the input-dependent step model.
@@ -878,7 +877,7 @@ full size.
     (assert (== (answer 5 4) 0))))
 ```
 
-Run `blade prove` on this module. Change the body of `answer` to `0` and
+Run `blade check` on this module. Change the body of `answer` to `0` and
 repeat. The added postcondition now fails. The converse matters too. The
 test for insufficient space expects zero, but the contract would also
 allow a partial reply in that case. Require zero on failure before using
