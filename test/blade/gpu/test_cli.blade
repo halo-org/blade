@@ -1,0 +1,143 @@
+(module GpuCliTests
+  (export main)
+  (import NativeTest Process)
+
+  (contract run
+    (params (s (mut-ref Launch)) (cc (slice u8)) (cmd (slice u8)) (status u64))
+    (returns unit)
+    (uses linux (trust Process.scoped-address) (write s) (read cc cmd))
+    (bounds (stack 131072) (heap 4194304) (steps 144115188075855872)))
+
+  (fn run (s cc cmd status)
+    (execute s (args cc cmd) status)
+    (when (!= status 0)
+      (require s (== (len s.output) 0) "published a success report on rejection"))
+    (when (== status 8)
+      (require s
+        (has s.errors "error[E008]: GPU verification failed")
+        "wrong artifact verifier")))
+
+  (contract changed (params (src (slice u8)) (needle (slice u8)) (new (slice u8)))
+    (returns (slice u8))
+    (uses linux (read src needle new))
+    (bounds (stack 8192) (heap 4194304) (steps 8796093022208)))
+
+  (fn changed (src needle new)
+    (let offset (find src needle))
+    (need (< offset (len src)) needle)
+    (join (window src 0 offset) (join new (rest src (+ offset (len needle))))))
+
+  (contract images (params (s (mut-ref Launch)) (cc (slice u8)) (file (slice u8)))
+    (returns unit)
+    (uses linux (trust Process.scoped-address) (write s) (read cc file))
+    (bounds (stack 262144) (heap 268435456) (steps 3458764513820540928)))
+
+  (fn images (s cc file)
+    (run s cc (args "check" file) 0)
+    (require s (== (len s.output) 0) "check must not emit a GPU artifact")
+    (run s cc (args "check --format=sexp" file) 0)
+    (let summary (join s.output ""))
+    (run s cc (args "inspect --gpu" file) 0)
+    (require s
+      (and
+        (same summary s.output)
+        (has summary "(verified spirv ptx)")
+        (has summary "(uniformity proved)")
+        (has summary "(coalescing (transactions-128b ")) "GPU summary mismatch")
+    (when (has file "triad_map")
+      (require s
+        (and (has summary "(tier 1)") (has summary "(load-widths 4)"))
+        "missing vector load"))
+    (when (has file "tiled_transpose")
+      (require s
+        (and
+          (has summary "(tier 2)")
+          (has summary "(shared-bytes 4224)")
+          (has summary "(workgroup 32 32 1)")
+          (has summary "(barriers 4)")
+          (has summary "(bank-conflicts 0)")) "missing transpose analysis"))
+    (for i 0 2
+      (let target (choose-text (== i 0) "build --target=spirv" "build --target=ptx"))
+      (let command (args (args target file) "-o @/image"))
+      (run s cc command 0)
+      (run s cc "verify @/image" 0)
+      (let image (path s "@/image"))
+      (let original (load image))
+      (need (> (len original) 16) "empty GPU image")
+      (when (== i 1) (need (has original ".version 7.8") "expected PTX"))
+      (save image (join original "\n"))
+      (run s cc "verify @/image" 8)
+      (save image (window original 0 (- (len original) 1)))
+      (run s cc "verify @/image" 8)
+      (let index (u64 (+ 4 (* i 5))))
+      (save image
+        (join (window original 0 index) (join "!" (rest original (+ index 1)))))
+      (run s cc "verify @/image" 8)
+      (run s cc command 0)
+      (require s (same (load image) original) "nondeterministic GPU output")))
+
+  (contract rejected
+    (params
+      (s (mut-ref Launch))
+      (cc (slice u8))
+      (src (slice u8))
+      (status u64)
+      (reason (slice u8))) (returns unit)
+    (uses linux (trust Process.scoped-address) (write s) (read cc src reason))
+    (bounds (stack 262144) (heap 67108864) (steps 1152921504606846976)))
+
+  (fn rejected (s cc src status reason)
+    (let image (path s "@/image"))
+    (save image "keep me")
+    (save (path s "@/invalid") src)
+    (run s cc "check @/invalid" status)
+    (require s (has s.errors reason) reason)
+    (run s cc "inspect --gpu @/invalid" status)
+    (run s cc "build --target=spirv @/invalid -o @/image" status)
+    (require s (same (load image) "keep me") "rejected SPIR-V replaced the image")
+    (run s cc "build --target=ptx @/invalid -o @/image" status)
+    (require s (same (load image) "keep me") "rejected PTX replaced the image"))
+
+  (contract main (params) (returns u64)
+    (uses linux (trust Process.scoped-address))
+    (bounds (stack 1048576) (heap 4294967296) (steps 18446744073709551615)))
+
+  (fn main ()
+    (need (== (argc) 2) "pass a fresh workspace path")
+    (let (mut state) (type Launch))
+    (let s (mut-ref state))
+    (start s (argv 1))
+    (let transpose "examples/gpu/tiled_transpose.blade")
+    (let src (load transpose))
+    (for i 0 2
+      (let cc (choose-text (== i 0) dev release))
+      (run s cc "check --std examples/gpu/triad_map.blade" 0)
+      (run s cc "inspect --assumptions examples/gpu/tiled_transpose.blade" 0)
+      (require s (has s.output "trust TiledTranspose") "missing kernel assumptions")
+      (run s cc
+        "build --emit=obj --emit-header=@/blade_gpu.h --nonfunc examples/gpu/adapter.blade -o @/adapter.o"
+        0)
+      (let header (load (path s "@/blade_gpu.h")))
+      (require s
+        (and (has header "blade_gpu_match") (has header "blade_gpu_reply"))
+        "missing adapter ABI")
+      (images s cc "examples/gpu/triad_map.blade")
+      (images s cc transpose)
+      (images s cc "examples/gpu/tiled_sgemm.blade")
+      (images s cc "examples/gpu/prefix_scan.blade")
+      (rejected s cc
+        (changed src "(export transpose)" "(export missing)") 4
+        "invalid kernel declaration")
+      (rejected s cc (changed src "4224" "4223") 6 "shared memory")
+      (rejected s cc (changed src "(barrier)" "") 6 "conflicting accesses")
+      (rejected s cc
+        (changed src "(barrier)" "(when (== x 0) (barrier))") 6 "KIR variation path")
+      (run s cc "build --target=ptx @/invalid -o @/invalid" 1)
+      (run s cc "build --unverified-target --target=spirv @/invalid -o @/image" 1))
+
+    (execute s
+      "build/blade --internal-release --nonfunc --tests --std compiler/syntax/lex.blade compiler/syntax/parse.blade compiler/gpu/kir.blade compiler/gpu/analyze.blade compiler/gpu/interp.blade compiler/gpu/spirv.blade compiler/gpu/ptx.blade compiler/gpu/verify.blade examples/gpu/replay.blade test/blade/gpu/kir.blade test/blade/gpu/source.blade test/blade/gpu/artifacts.blade test/blade/gpu/host.blade -o @/gpu-tests"
+      0)
+    (execute s "build/blade verify @/gpu-tests" 0)
+    (execute s "@/gpu-tests" 0)
+    0))
