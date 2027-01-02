@@ -68,6 +68,15 @@
     (expect-status s c (args release (args opts (args "-o" output))) status)
     (return (no-output s (path s output))))
 
+  (contract unproved
+    (params (s (mut-ref Launch)) (c (mut-ref Audit)) (inputs (slice u8))) (returns unit)
+    (uses (write s) (trust Process.scoped-address) linux (write c) (read inputs))
+    (bounds (stack 131072) (heap 1048576) (steps 576460752303423488)))
+
+  (fn unproved (s c inputs)
+    (failed s c (args "build" inputs) "@/rejected" 6)
+    (require s (has s.errors "error[E006]:") inputs))
+
   (contract bytes-at (params (s (ref Launch)) (pos u64) (expected (slice u8)))
     (returns unit)
     (uses linux (read s expected))
@@ -166,7 +175,17 @@
     (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904)))
 
   (fn ceilings (s c)
-    (let tuned (load (path s "@/tuned")))
+    (let raw-source (load (path s "@/tuned")))
+    (failed s c "build @/tuned" "@/short-steps" 53)
+    (let steps "(+ 13 (* 153 (len data)))")
+    (require s
+      (and (exact-line s.errors "steps budget: sum") (has s.errors steps)) "sum budget")
+    (save (path s "@/symbolic") (replacement raw-source "4096" steps))
+    (compile s c checked "build" "@/symbolic")
+    (verify s c checked 0)
+    (expect-status s c checked 37)
+    (let tuned (replacement raw-source "(slice u32)" "(array u32 4)"))
+    (save (path s "@/costed") tuned)
     (let tight (path s "@/tight"))
     (let wide (replacement tuned "(stack 96)" "(stack 80)"))
     (save tight wide)
@@ -190,7 +209,7 @@
     (compile s c "@/wide" "build --cache=@" "@/tight @/side")
     (for i 0 2
       (compile s c checked "build --cache=@"
-        (choose-text (== i 0) "@/tuned @/side" "@/tight @/side"))
+        (choose-text (== i 0) "@/costed @/side" "@/tight @/side"))
       (require s
         (exact-line s.errors (args "cache hit:" (path s "@/side")))
         "side module cache hit")
@@ -222,8 +241,11 @@
       (let file (join name ".blade"))
       (let inputs
         (args (join "bench/blade/" file) (args (join "bench/blade/native/" file) libs)))
+      (unproved s c inputs)
       (compile s c raw "--internal-release" inputs)
-      (compile s c checked "build" inputs)
+      (remove (path s checked))
+      (expect-status s c
+        (args "build/blade1 --internal-release" (args inputs "-o @/good")) 0)
       (same-file s raw checked)
       (bytes-at s 166 "57c355")
       (verify s c raw 0)
@@ -245,13 +267,18 @@
       (let libs
         (choose-text group "bench/blade/lib/load8.blade bench/blade/lib/splat8.blade"
           ""))
+      (when (== i 5)
+        (failed s c "build @/syscall5" "@/rejected" 52)
+        (require s (exact-line s.errors "heap budget: syscall5") name))
       (compile s c checked
-        (choose-text group "--internal-release" "build")
+        (choose-text (or group (== i 5)) "--internal-release" "build")
         (args (join "@/" name) libs))
       (verify s c checked 0)
       (edits s c name))
 
-    (compile s c checked "build" "@/prefix")
+    (failed s c "build @/prefix" "@/rejected" 6)
+    (require s (has s.errors "unproved obligation in 'main'") "prefix")
+    (compile s c checked "--internal-release" "@/prefix")
     (verify s c checked 0)
     (expect-status s c checked 0)
     (compile s c checked "build" "@/be32")
@@ -274,7 +301,9 @@
 
   (fn wide-profile (s c input)
     (bytes-at s 166 "57c355")
-    (compile s c checked "build" (args input "@/policy"))
+    (let mode
+      (choose-text (has input "@/lanes") "--internal-release --nonfunc" "build"))
+    (compile s c checked mode (args input "@/policy"))
     (return (verify s c checked 0)))
 
   (const LanePayloads
@@ -306,26 +335,34 @@
 
     (expect-status s c "build/blade_rel build @/load-08 -o @/invalid" 3)
     (require s (has s.errors "leading zeros are not allowed") "08 spelling")
-    (let (mut modes) (type Cursor (Cursor "--internal-dev --internal-release build")))
+    (let decimal-inputs (args "@/lanes bench/blade/lib/load8.blade" lanes-libs))
+    (let hex-inputs (args "@/lanes @/load-0x08" lanes-libs))
+    (unproved s c decimal-inputs)
+    (unproved s c hex-inputs)
+    (let (mut modes)
+      (Cursor "--internal-dev|--internal-release|--internal-release --nonfunc"))
     (while (> (len modes.data) 0)
       (decreases (len modes.data))
-      (let mode (next-item (mut-ref modes)))
-      (compile s c checked mode (args "@/lanes bench/blade/lib/load8.blade" lanes-libs))
-      (compile s c "@/hex" mode (args "@/lanes @/load-0x08" lanes-libs))
+      (let mode (split (mut-ref modes) 124))
+      (compile s c checked mode decimal-inputs)
+      (compile s c "@/hex" mode hex-inputs)
       (same-file s checked "@/hex")
+      (verify s c checked 0)
       (expect-lanes s c checked 0)
       (expect-lanes s c "@/good short-x" 255)
       (expect-lanes s c "@/good short-y only" 255))
 
-    (verify s c checked 0)
-    (wide-profile s c (args "@/lanes bench/blade/lib/load8.blade" lanes-libs))
+    (unproved s c (args decimal-inputs "@/policy"))
+    (wide-profile s c decimal-inputs)
     (expect-lanes s c checked 0)
     (edits s c "lanes")
     (let (mut helpers) (type Cursor (Cursor "@/swapped @/shadow @/load-0x07")))
     (while (> (len helpers.data) 0)
       (decreases (len helpers.data))
       (let inputs (args "@/lanes" (args (next-item (mut-ref helpers)) lanes-libs)))
-      (compile s c "@/image" "build" inputs)
+      (unproved s c inputs)
+      (compile s c "@/image" "--internal-release --nonfunc" inputs)
+      (verify s c "@/image" 0)
       (expect-lanes s c "@/image" 7))
 
     (return unit))
@@ -350,7 +387,11 @@
         (set-text (mut-ref text) value-100))
 
       (save (path s "@/lookup") text.data)
-      (compile s c checked "build" "@/lookup")
+      (when guarded-case
+        (failed s c "build @/lookup" "@/rejected" 6)
+        (require s (has s.errors "unproved obligation in 'mark'") "map guard"))
+      (compile s c checked
+        (choose-text guarded-case "--internal-release --nonfunc" "build") "@/lookup")
       (verify s c checked 0)
       (if guarded-case
         (body
@@ -374,28 +415,33 @@
     (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904)))
 
   (fn libraries (s c libs)
+    (let async-inputs "--nonfunc test/blade/nonfunc/syscalls.blade")
+    (unproved s c async-inputs)
+    (let lib-inputs
+      "std/system/linux.blade std/core/ct.blade std/crypto/sha256.blade std/collections/slab.blade std/collections/ring.blade std/collections/sort.blade test/blade/stdlib/std_test.blade")
+    (unproved s c lib-inputs)
+    (let hmac-inputs
+      "--nonfunc std/core/ct.blade std/crypto/sha256.blade std/crypto/hmac.blade test/blade/stdlib/std_hmac.blade")
+    (unproved s c hmac-inputs)
+    (let wide-inputs
+      "@/wide-hash compiler/verification/cache.blade compiler/syntax/lex.blade compiler/syntax/parse.blade compiler/analysis/check.blade compiler/optimization/mir.blade compiler/verification/vcgen.blade compiler/verification/kernel.blade compiler/verification/solver.blade @/policy")
+    (unproved s c wide-inputs)
     (for i 0 2
-      (let mode (choose-text (== i 0) "--internal-dev" "build"))
-      (compile s c "@/async" mode "--nonfunc test/blade/nonfunc/syscalls.blade")
+      (let mode (choose-text (== i 0) "--internal-dev" "--internal-release"))
+      (compile s c "@/async" mode async-inputs)
       (verify s c "@/async" 0)
-      (compile s c "@/lib" mode
-        "std/system/linux.blade std/core/ct.blade std/crypto/sha256.blade std/collections/slab.blade std/collections/ring.blade std/collections/sort.blade test/blade/stdlib/std_test.blade")
+      (compile s c "@/lib" mode lib-inputs)
       (verify s c "@/lib" 0)
-      (compile s c "@/hmac" mode
-        "--nonfunc std/core/ct.blade std/crypto/sha256.blade std/crypto/hmac.blade test/blade/stdlib/std_hmac.blade")
+      (compile s c "@/hmac" mode hmac-inputs)
       (verify s c "@/hmac" 0)
-      (expect-status s c "@/hmac" 0))
-
-    (for i 0 2
-      (compile s c checked
-        (choose-text (== i 0) "--internal-dev" "build")
-        "@/wide-hash compiler/verification/cache.blade compiler/syntax/lex.blade compiler/syntax/parse.blade compiler/analysis/check.blade compiler/optimization/mir.blade compiler/verification/vcgen.blade compiler/verification/kernel.blade compiler/verification/solver.blade @/policy")
+      (expect-status s c "@/hmac" 0)
+      (compile s c checked (args mode "--nonfunc") wide-inputs)
       (verify s c checked 0)
       (expect-status s c checked 186))
 
     (edits s c "wide-hash")
     (let inputs (args "bench/blade/native/sha256.blade" libs))
-    (compile s c "@/sha" "build" (args "bench/blade/sha256.blade" inputs))
+    (compile s c "@/sha" "--internal-release" (args "bench/blade/sha256.blade" inputs))
     (verify s c "@/sha" 0)
     (let src (load "bench/blade/sha256.blade"))
     (let (mut shadows) (type Cursor (Cursor "be32 ror32 not32")))
@@ -405,7 +451,8 @@
       (save
         (path s "@/shadow.blade")
         (replacement src "(import)" (join "(import " (join helper ")"))))
-      (failed s c (args "build @/shadow.blade" inputs) "@/rejected" 8)
+      (failed s c
+        (args "--internal-release --nonfunc @/shadow.blade" inputs) "@/rejected" 8)
       (require s (has s.errors "constant-time call to export without (ct)") helper))
 
     (return unit))
@@ -427,14 +474,18 @@
     (return (save (path s "@/input") edited)))
 
   (contract reject-build
-    (params (s (mut-ref Launch)) (c (mut-ref Audit)) (mode (slice u8))) (returns unit)
+    (params (s (mut-ref Launch)) (c (mut-ref Audit)) (mode (slice u8)) (status u64))
+    (returns unit)
     (uses (write s) (trust Process.scoped-address) linux (write c) (read mode))
     (bounds (stack 131072) (heap 1048576) (steps 576460752303423488)))
 
-  (fn reject-build (s c mode)
+  (fn reject-build (s c mode status)
     (compile s c "@/candidate" mode "@/input")
-    (expect-status s c "build/blade_rel verify @/candidate" 8)
-    (return (failed s c "build @/input" "@/bad" 8)))
+    (verify s c "@/candidate" 8)
+    (failed s c "build @/input" "@/bad" status)
+    (when (== status 54)
+      (require s (exact-line s.errors "recursive call cycle: mix") "unbounded mix"))
+    (return unit))
 
   (contract policy (params (s (mut-ref Launch)) (c (mut-ref Audit)) (mode (slice u8)))
     (returns unit)
@@ -456,16 +507,16 @@
       (expect-status s c "build/blade_rel verify @/good" 0)
       (edits s c "ct")
       (probe s "(ct)" body-text "2048")
-      (reject-build s c mode))
+      (reject-build s c mode 8))
 
     (compile s c checked mode "@/immediates")
     (expect-status s c "build/blade_rel verify @/good" 0)
     (expect-status s c checked 42)
     (edits s c "immediates")
     (probe s "" "(return s)" "32")
-    (reject-build s c mode)
+    (reject-build s c mode 8)
     (probe s "" "(return (mix s))" "2048")
-    (reject-build s c mode)
+    (reject-build s c mode 54)
     (probe s "(stack-fuel 2)" "(return (mix s))" "2048")
     (compile s c "@/image" mode "@/input")
     (expect-status s c "@/image" 255)
@@ -501,13 +552,15 @@
         (body
           (failed s c "build @/input" "@/overflow" 14))))
 
-    (compile s c "@/arm" "build --target=arm64" "test/arm64/hello.blade")
-    (compile s c "@/wasm" "build --target=wasm32" "test/wasm32_native/fib.blade")
+    (compile s c "@/arm" "build --unverified-target --target=arm64"
+      "test/arm64/hello.blade")
+    (compile s c "@/wasm" "build --unverified-target --target=wasm32"
+      "test/wasm32_native/fib.blade")
     (expect-status s c "build/blade_rel verify @/arm" 8)
     (expect-status s c "build/blade_rel verify @/wasm" 8)
     (failed s c "build --target=unknown @/input" "@/bad" 1)
     (probe s "(ct)" "(return (^ s 7))" "2048")
-    (compile s c "@/traced" "trace" "@/input")
+    (compile s c "@/traced" "trace --unverified-target" "@/input")
     (expect-status s c "@/traced" 34)
     (require s (> (len s.errors) 0) "missing trace")
     (compile s c "@/plain" "build --cache=@" "@/input")
@@ -737,7 +790,7 @@
 
       (end-fields names.data))
 
-    (need (== c.checks 3754) "ELF section, padding and symbol parity"))
+    (need (== c.checks 3800) "ELF section, padding and symbol parity"))
 
   (contract native-elf (params (s (mut-ref Launch))) (returns unit)
     (uses (trust Process.scoped-address) linux (write s))
@@ -776,9 +829,9 @@
     (policy s c "--internal-dev")
     (policy s c "--internal-release")
     (targets s c)
-    (need (== c.checks 620) "ELF audit matrix")
+    (need (== c.checks 666) "ELF audit matrix")
     (stage-matrix s c)
-    (need (== c.checks 1928) "staged ELF matrix")
+    (need (== c.checks 1974) "staged ELF matrix")
     (symbol-identity s c)
     (count-field "native_audit_checks=" c.checks)
     (return unit)))
