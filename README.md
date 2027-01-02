@@ -887,11 +887,12 @@ or show that the specification captures your intent.
 A translation certificate is a separate option for a supported subset of
 single-module programs. It requires explicit bounds and produces a different
 format that `verify` doesn't accept. The ARM64 and Wasm32 outputs don't get
-the native checks. Use `trace` only for diagnostics.
+the native checks. ARM64, Wasm32 and diagnostic trace builds all require
+`--unverified-target`.
 
 ```sh
 blade build --certificate=build/probe.btv test/blade/nonfunc/entry.blade -o build/probe
-blade trace examples/meter/meter.blade examples/meter/main.blade -o build/meter-trace
+blade trace --unverified-target examples/meter/meter.blade examples/meter/main.blade -o build/meter-trace
 ```
 
 ### Independent checks
