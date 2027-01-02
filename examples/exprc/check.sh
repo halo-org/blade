@@ -13,9 +13,9 @@ umask 077
 src=examples/exprc
 machine=$src/machine.blade
 set -- "$machine" "$src/linux/expr.blade" "$src/linux/emit.blade" "$src/linux/main.blade"
-"$bin/blade" prove --cache="$d" "$machine"
-"$bin/blade" test --nonfunc "$@" test/blade/prover/test_prove_exprc.blade
-"$bin/blade" build --nonfunc "$@" -o "$d/exprc"
+"$bin/blade" check --cache="$d" "$machine"
+"$bin/blade" test "$@" test/blade/prover/test_prove_exprc.blade
+"$bin/blade" build "$@" -o "$d/exprc"
 "$bin/blade" verify "$d/exprc"
 
 # The runtime definitions precede the first ghost declaration. Removing the
@@ -28,7 +28,7 @@ set -- "$machine" "$src/linux/expr.blade" "$src/linux/emit.blade" "$src/linux/ma
     printf ')\n'
 } >"$d/erased.blade"
 shift
-"$bin/blade" build --nonfunc "$d/erased.blade" "$@" -o "$d/erased"
+"$bin/blade" build "$d/erased.blade" "$@" -o "$d/erased"
 cmp "$d/exprc" "$d/erased"
 
 # A previously cached certificate must not mask a changed operation or proof.
@@ -42,7 +42,7 @@ unproved() {
     done <"$machine" >"$d/mutant.blade"
     [ "$changed" = yes ] || { echo "missing mutation site: $1" >&2; exit 1; }
     status=0
-    "$bin/blade" prove --cache="$d" "$d/mutant.blade" 2>"$d/log" || status=$?
+    "$bin/blade" check --cache="$d" "$d/mutant.blade" 2>"$d/log" || status=$?
     [ "$status" -eq 6 ] || { echo "expected proof failure: $3" >&2; exit 1; }
     IFS= read -r diagnostic <"$d/log"
     case $diagnostic in

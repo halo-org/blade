@@ -142,7 +142,7 @@ def check_proofs(compiler, tmp):
     for name, old, new in edits:
         require(old in source, f"missing mutation site for {name}")
         mutant.write_text(source.replace(old, new, 1))
-        result = subprocess.run([compiler, "prove", f"--cache={tmp}", mutant],
+        result = subprocess.run([compiler, "check", f"--cache={tmp}", mutant],
                                 text=True, capture_output=True)
         diagnostic = f"error[E006]: unproved obligation in '{name}'"
         require(result.returncode == 6 and diagnostic in result.stderr,

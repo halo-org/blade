@@ -13,12 +13,12 @@ umask 077
 core=examples/zlib/codec.blade
 src=examples/zlib/adapters
 set -- "$core" "$src/spec_ref.blade" "$src/simple_codec.blade" "$src/fast_codec.blade"
-"$bin/blade" prove --cache="$d" "$core"
-"$bin/blade" test --nonfunc "$@" test/blade/prover/test_prove_zlib.blade
+"$bin/blade" check --cache="$d" "$core"
+"$bin/blade" test "$@" test/blade/prover/test_prove_zlib.blade
 set -- "$@" "$src/main.blade"
-"$bin/blade" test --nonfunc "$@" -o "$d/raw"
+"$bin/blade" test "$@" -o "$d/raw"
 "$bin/blade" verify "$d/raw"
-"$bin/blade" cost "$@" > "$d/cost"
+"$bin/blade" inspect --cost "$@" > "$d/cost"
 
 # The entire specification and proof section must erase from the executable.
 {
@@ -29,7 +29,7 @@ set -- "$@" "$src/main.blade"
     printf ')\n'
 } >"$d/erased.blade"
 shift
-"$bin/blade" test --nonfunc "$d/erased.blade" "$@" -o "$d/erased"
+"$bin/blade" test "$d/erased.blade" "$@" -o "$d/erased"
 cmp "$d/raw" "$d/erased"
 
 "${CC:-cc}" -O3 bench/ref_c/zlib_ref.c -lz -o "$d/zlib_ref"
