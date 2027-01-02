@@ -1,5 +1,5 @@
 (module GpuAnalyze
-  (export gpu-error lower-kernel analyze-source)
+  (export gpu-error gpu-taint-path lower-kernel analyze-source)
   (import Lex Parse Kir GpuInterp)
 
   (struct Tree
@@ -76,6 +76,46 @@
       (return "floating-point data cannot control a branch, loop or address"))
     "invalid kernel declaration or annotation")
 
+  (contract gpu-taint-path
+    (params (k (ref Kernel)) (s (ref GpuStats)) (path (mut-slice u32))) (returns u32)
+    (uses (read k s) (write path))
+    (bounds (stack 2048) (steps 131072))
+    (ensures (<= result (len path)) (implies (!= result 0) (== (at path 0) s.pc))))
+
+  (fn gpu-taint-path (k s path)
+    (when
+      (or
+        (!= s.error GpuFault.Divergent)
+        (== s.cause 0)
+        (>= s.cause s.guard)
+        (>= s.guard s.pc)
+        (> s.pc k.count)
+        (> k.count 256))
+      (return 0))
+    (let (mut parent) (type (array u32 257)))
+    (set! (at parent s.cause) s.cause)
+    (let guard (u64 s.guard))
+    (assert (<= guard 256))
+    (for j 0 guard
+      (let id (+ j 1))
+      (when (> id s.cause)
+        (let i (at k.code id))
+        (let mem (and (>= i.op KOp.Load) (<= i.op KOp.Store4)))
+        (when (and (< i.c id) (!= (at parent i.c) 0)) (set! (at parent id) i.c))
+        (when (and (< i.b id) (!= (at parent i.b) 0)) (set! (at parent id) i.b))
+        (when (and (not mem) (!= i.op KOp.Merge) (< i.a id) (!= (at parent i.a) 0))
+          (set! (at parent id) i.a))))
+
+    (set! (at parent s.pc) s.guard)
+    (let (mut id) s.pc)
+    (for j 0 256
+      (when (or (>= j (len path)) (== id 0)) (return 0))
+      (set! (at path j) id)
+      (when (== id s.cause) (return (u32 (+ j 1))))
+      (set! id (at parent id)))
+
+    0)
+
   (contract fail (params (s (mut-ref GpuStats)) (code u32)) (returns bool)
     (uses (write s))
     (bounds (stack 64) (steps 64)))
@@ -143,6 +183,66 @@
     (when (matches-word x "v4u32") (return KType.V4U32))
     0)
 
+  (contract operator (params (kind u32) (x (slice u8))) (returns u32)
+    (uses (read x))
+    (bounds (stack 256) (steps 16384)))
+
+  (fn operator (kind x)
+    (when (== kind Tok.Add) (return KOp.Add))
+    (when (== kind Tok.Sub) (return KOp.Sub))
+    (when (== kind Tok.Mul) (return KOp.Mul))
+    (when (== kind Tok.Div) (return KOp.Div))
+    (when (== kind Tok.Rem) (return KOp.Rem))
+    (when (== kind Tok.Band) (return KOp.And))
+    (when (== kind Tok.Bor) (return KOp.Or))
+    (when (== kind Tok.Xor) (return KOp.Xor))
+    (when (== kind Tok.Shl) (return KOp.Shl))
+    (when (== kind Tok.Shr) (return KOp.Shr))
+    (when (== kind Tok.Eq) (return KOp.Eq))
+    (when (== kind Tok.Ne) (return KOp.Ne))
+    (when (== kind Tok.Lt) (return KOp.Lt))
+    (when (== kind Tok.Le) (return KOp.Le))
+    (when (== kind Tok.Gt) (return KOp.Gt))
+    (when (== kind Tok.Ge) (return KOp.Ge))
+    (when (== kind Tok.At) (return KOp.Load))
+    (when (!= kind Tok.Head) (return 0))
+    (when (matches-word x "global-id") (return KOp.GlobalId))
+    (when (matches-word x "local-id") (return KOp.LocalId))
+    (when (matches-word x "group-id") (return KOp.GroupId))
+    (when (matches-word x "local-x") (return KOp.LocalX))
+    (when (matches-word x "local-y") (return KOp.LocalY))
+    (when (matches-word x "local-z") (return KOp.LocalZ))
+    (when (matches-word x "subgroup-id") (return KOp.SubgroupId))
+    (when (matches-word x "lane-id") (return KOp.LaneId))
+    (when (matches-word x "select") (return KOp.Select))
+    (when (matches-word x "fadd") (return KOp.FAdd))
+    (when (matches-word x "fsub") (return KOp.FSub))
+    (when (matches-word x "fmul") (return KOp.FMul))
+    (when (matches-word x "fma") (return KOp.Fma))
+    (when (matches-word x "fdiv") (return KOp.FDiv))
+    (when (matches-word x "relaxed-add") (return KOp.RelaxedAdd))
+    (when (matches-word x "relaxed-mul") (return KOp.RelaxedMul))
+    (when (matches-word x "widen") (return KOp.Widen))
+    (when (matches-word x "splat") (return KOp.Splat))
+    (when (matches-word x "load4") (return KOp.Load4))
+    (when (matches-word x "shuffle") (return KOp.Shuffle))
+    (when (matches-word x "shuffle-xor") (return KOp.ShuffleXor))
+    (when (matches-word x "ballot") (return KOp.Ballot))
+    (when (matches-word x "reduce-add") (return KOp.ReduceAdd))
+    0)
+
+  (contract reserved (params (name (slice u8))) (returns bool)
+    (uses (read name))
+    (bounds (stack 512) (steps 32768)))
+
+  (fn reserved (name)
+    (or
+      (!= (operator Tok.Head name) 0)
+      (!= (element name) 0)
+      (matches-word name "barrier")
+      (matches-word name "store4")
+      (matches-word name "unit")))
+
   (contract binding (params (t (ref Tree)) (l (ref Lower)) (i u64)) (returns u32)
     (uses (read t l))
     (bounds (stack 384) (steps 131072)))
@@ -181,7 +281,8 @@
           (== ty 0)
           (!= (token t (+ i 2)) Tok.Name))
         (return (fail s GpuFault.Effect)))
-      (when (or (!= (binding t l i) 16) (> (at t.nodes i size) 128))
+      (when
+        (or (reserved (word t i)) (!= (binding t l i) 16) (> (at t.nodes i size) 128))
         (return (fail s GpuFault.Binding)))
       (let bytes (kir-bytes ty))
       (when
@@ -249,6 +350,7 @@
       (when
         (or
           (> n 5)
+          (reserved (word t name))
           (!= buf 16)
           (>= k.bindings 16)
           (> (at t.nodes name size) 128)
@@ -417,7 +519,7 @@
       (k (mut-ref Kernel))
       (s (mut-ref GpuStats))) (returns bool)
     (uses (read t name) (write l k s))
-    (bounds (stack 4096) (steps 67108864)))
+    (bounds (stack 4096) (steps 134217728)))
 
   (fn find-kernel (t name l k s)
     (let (mut exports) 2)
@@ -441,6 +543,7 @@
         (when (and (!= kind Tok.Contract) (!= kind Tok.Fn))
           (return (fail s GpuFault.Effect)))
         (let id (word t (+ j 1)))
+        (when (reserved id) (return (fail s GpuFault.Effect)))
         (when (or (== (len name) 0) (same id name))
           (if (== kind Tok.Contract)
             (body
@@ -471,54 +574,6 @@
     (set! l.cursor (u32 start))
     true)
 
-  (contract operator (params (kind u32) (x (slice u8))) (returns u32)
-    (uses (read x))
-    (bounds (stack 256) (steps 16384)))
-
-  (fn operator (kind x)
-    (when (== kind Tok.Add) (return KOp.Add))
-    (when (== kind Tok.Sub) (return KOp.Sub))
-    (when (== kind Tok.Mul) (return KOp.Mul))
-    (when (== kind Tok.Div) (return KOp.Div))
-    (when (== kind Tok.Rem) (return KOp.Rem))
-    (when (== kind Tok.Band) (return KOp.And))
-    (when (== kind Tok.Bor) (return KOp.Or))
-    (when (== kind Tok.Xor) (return KOp.Xor))
-    (when (== kind Tok.Shl) (return KOp.Shl))
-    (when (== kind Tok.Shr) (return KOp.Shr))
-    (when (== kind Tok.Eq) (return KOp.Eq))
-    (when (== kind Tok.Ne) (return KOp.Ne))
-    (when (== kind Tok.Lt) (return KOp.Lt))
-    (when (== kind Tok.Le) (return KOp.Le))
-    (when (== kind Tok.Gt) (return KOp.Gt))
-    (when (== kind Tok.Ge) (return KOp.Ge))
-    (when (== kind Tok.At) (return KOp.Load))
-    (when (!= kind Tok.Head) (return 0))
-    (when (matches-word x "global-id") (return KOp.GlobalId))
-    (when (matches-word x "local-id") (return KOp.LocalId))
-    (when (matches-word x "group-id") (return KOp.GroupId))
-    (when (matches-word x "local-x") (return KOp.LocalX))
-    (when (matches-word x "local-y") (return KOp.LocalY))
-    (when (matches-word x "local-z") (return KOp.LocalZ))
-    (when (matches-word x "subgroup-id") (return KOp.SubgroupId))
-    (when (matches-word x "lane-id") (return KOp.LaneId))
-    (when (matches-word x "select") (return KOp.Select))
-    (when (matches-word x "fadd") (return KOp.FAdd))
-    (when (matches-word x "fsub") (return KOp.FSub))
-    (when (matches-word x "fmul") (return KOp.FMul))
-    (when (matches-word x "fma") (return KOp.Fma))
-    (when (matches-word x "fdiv") (return KOp.FDiv))
-    (when (matches-word x "relaxed-add") (return KOp.RelaxedAdd))
-    (when (matches-word x "relaxed-mul") (return KOp.RelaxedMul))
-    (when (matches-word x "widen") (return KOp.Widen))
-    (when (matches-word x "splat") (return KOp.Splat))
-    (when (matches-word x "load4") (return KOp.Load4))
-    (when (matches-word x "shuffle") (return KOp.Shuffle))
-    (when (matches-word x "shuffle-xor") (return KOp.ShuffleXor))
-    (when (matches-word x "ballot") (return KOp.Ballot))
-    (when (matches-word x "reduce-add") (return KOp.ReduceAdd))
-    0)
-
   (contract lookup (params (t (ref Tree)) (l (ref Lower)) (id u64)) (returns u32)
     (uses (read t l))
     (bounds (stack 512) (steps 2097152)))
@@ -546,6 +601,7 @@
   (fn bind-local (t l name value s)
     (when
       (or
+        (reserved (word t name))
         (!= (token t name) Tok.Name)
         (> (at t.nodes name size) 128)
         (!= (binding t l name) 16)
@@ -837,7 +893,7 @@
     (set! s.pc 0)
     true)
 
-  (contract lower-kernel
+  (contract lower-tree
     (params
       (src (slice u8))
       (name (slice u8))
@@ -847,7 +903,7 @@
     (bounds (stack 65536) (steps 1125899906842624))
     (ensures (implies result (and (<= k.count 256) (<= k.bindings 16) (== s.error 0)))))
 
-  (fn lower-kernel (src name k s)
+  (fn lower-tree (src name k s)
     (set! s.error 0)
     (set! s.pc 0)
     (set! s.guard 0)
@@ -872,6 +928,20 @@
     (when (not (find-kernel (ref t) name (mut-ref l) k s)) (return false))
     (lower-body (ref t) (mut-ref l) k s))
 
+  (contract lower-kernel
+    (params
+      (src (slice u8))
+      (name (slice u8))
+      (k (mut-ref Kernel))
+      (s (mut-ref GpuStats))) (returns bool)
+    (uses (read src name) (write k s))
+    (bounds (stack 65536) (steps 2251799813685248))
+    (ensures (== result (== s.error 0)) (implies result (<= s.shared-bytes k.shared))))
+
+  (fn lower-kernel (src name k s)
+    (when (not (lower-tree src name k s)) (return false))
+    (validate-kernel k s))
+
   (contract analyze-source
     (params
       (src (slice u8))
@@ -884,5 +954,5 @@
     (ensures (== result (== s.error 0)) (implies result (<= s.shared-bytes k.shared))))
 
   (fn analyze-source (src name k scratch s)
-    (when (not (lower-kernel src name k s)) (return false))
+    (when (not (lower-tree src name k s)) (return false))
     (analyze-kernel k scratch s)))
