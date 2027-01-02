@@ -1,7 +1,7 @@
 (module ProofDriver
   (export ProofSource DriverReport DriverPlan driver-message driver-prepare driver-run
     driver-replay driver-prepare-checked driver-prepare-flags checked-commands
-    close-induction)
+    close-induction proof-module-order)
   (import Lex Parse GhostCheck ProofKernel SmtCore ProofSteps MapTheory)
 
   (struct ProofSource (open-record)
@@ -2550,6 +2550,143 @@
     (set! s.last-script (stop proof-id source))
     (return StepHint.None))
 
+  (struct Opaque
+    (root u32)
+    (decl u32))
+
+  (contract proof-name-order
+    (params (x u32) (y u32) (nodes (slice Node)) (src (slice u8))) (returns u32)
+    (uses (read nodes src))
+    (bounds (stack 128) (steps 10000))
+    (ensures (<= result 2) (implies (== x y) (== result 0))))
+
+  (fn proof-name-order (x y nodes src)
+    (when (== x y) (return 0))
+    (let a (at nodes (+ x 1)))
+    (let b (at nodes (+ y 1)))
+    (when (< a.size b.size) (return 1))
+    (when (> a.size b.size) (return 2))
+    (let n (u64 a.size))
+    (when (> n 256) (return 0))
+    (assert (<= n 256))
+    (for j 0 n
+      (invariant (<= j n))
+      (let left (at src (+ j a.start)))
+      (let right (at src (+ j b.start)))
+      (when (< left right) (return 1))
+      (when (> left right) (return 2)))
+
+    (return 0))
+
+  (contract proof-module-order
+    (params (nodes (slice Node)) (src (slice u8)) (roots (mut-slice u32)))
+    (returns bool)
+    (uses (read nodes src) (write roots))
+    (bounds (stack 240) (steps 200000000))
+    (ensures (implies result (<= (len roots) 128))))
+
+  (fn proof-module-order (nodes src roots)
+    (let n (len roots))
+    (when (> n 128) (return false))
+    (let (mut root) (type u32 0))
+    (assert (<= n 128))
+    (for i 0 n
+      (invariant (<= i n))
+      (when
+        (or
+          (>= (+ (u64 root) 1) (len nodes))
+          (!= (at nodes root kind) Tok.Module)
+          (> (at nodes (+ root 1) size) 256))
+        (return false))
+      (let (mut pos) (type u64 i))
+      (let prior (u64 i))
+      (assert (<= prior 128))
+      (for j 0 prior
+        (invariant (<= j i))
+        (when
+          (and (> pos 0) (== (proof-name-order root (at roots (- pos 1)) nodes src) 1))
+          (set! (at roots pos) (at roots (- pos 1)))
+          (set! pos (- pos 1))))
+
+      (set! (at roots pos) root)
+      (set! root (at nodes root end)))
+
+    (return true))
+
+  (contract rank-calls (params (source (ref ProofSource)) (q (mut-ref SmtInput)))
+    (returns unit)
+    (uses (read source) (write q))
+    (bounds (stack 936) (steps 1000000000)))
+
+  (fn rank-calls (source q)
+    (let (mut names) (type (array Opaque 64)))
+    (let (mut count) (type u64 0))
+    (let n (u64 q.n))
+    (assert (<= n 512))
+    (for j 0 n
+      (invariant (<= j n) (<= count 64))
+      (let id (u32 j))
+      (let symbol (op q id))
+      (when (and (>= symbol 0x40000000) (< symbol 0x40000040)) (return unit))
+      (when (and (>= symbol 256) (== (kind (- symbol 256) source) Tok.Contract))
+        (let d (- symbol 256))
+        (let impl (bound d source))
+        (when
+          (or
+            (!= (kind impl source) Tok.Fn)
+            (!= (at source.facts impl visibility) Visibility.Opaque)
+            (!= (at source.facts d parent) 0)
+            (> (field-at q id 1) 2))
+          (return unit))
+        (let arity (u64 (field-at q id 4)))
+        (when (> arity 8) (return unit))
+        (assert (<= arity 8))
+        (for k 0 arity
+          (invariant (<= k arity))
+          (when (> (field-at q (child q id (u32 k)) 1) 2) (return unit)))
+
+        (let (mut root) (type u32 0))
+        (for file 0 128
+          (invariant (<= file 128))
+          (when (>= d (stop root source)) (set! root (stop root source))))
+
+        (when (or (!= (kind root source) Tok.Module) (>= (+ d 1) (stop root source)))
+          (return unit))
+        (let (mut pos) count)
+        (let (mut known) false)
+        (let size (u64 count))
+        (assert (<= size 64))
+        (for k 0 size
+          (invariant (<= k size))
+          (let row (at names k))
+          (when (== row.decl d) (set! known true))
+          (let (mut order) (proof-name-order root row.root source.nodes source.src))
+          (when (== order 0)
+            (set! order (proof-name-order d row.decl source.nodes source.src)))
+          (when (and (== order 0) (!= d row.decl)) (return unit))
+          (when (and (== order 1) (< k pos)) (set! pos k)))
+
+        (when (not known)
+          (when (>= size 64) (return unit))
+          (for k 0 size
+            (invariant (<= k size))
+            (let p (- size k))
+            (when (> p pos) (set! (at names p) (at names (- p 1)))))
+
+          (set! (at names pos) (Opaque root d))
+          (set! count (+ count 1)))))
+
+    (when (== count 0) (return unit))
+    (let total (u64 count))
+    (assert (<= total 64))
+    (for j 0 n
+      (invariant (<= j n))
+      (let symbol (op q (u32 j)))
+      (for k 0 total
+        (invariant (<= k total))
+        (when (== symbol (+ (at names k decl) 256))
+          (set! (at q.terms (+ (* j 6) 2)) (+ 0x40000000 (u32 k)))))))
+
   (contract compile-script
     (params
       (source (ref ProofSource))
@@ -2585,6 +2722,7 @@
         (DriverReport false source.function source.clause env.site code SmtHint.None
           0)))
     (let site env.site)
+    (rank-calls source q)
     (let prepared (prepare-context q))
     (when (not prepared.ready)
       (return

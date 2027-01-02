@@ -270,7 +270,20 @@
     (save
       (path s "@/impl.blade")
       (edit impl "Interfaces.Encode)" "Interfaces.Encode (ensures (<= result x)))"))
-    (execute s prove 0))
+    (execute s prove 0)
+    (save
+      (path s "@/api.blade")
+      "(module Shared (pure) (export (contract Weak)) (import) (contract Weak (params (x u64)) (returns u64) (uses) (ensures true)))")
+    (save
+      (path s "@/impl.blade")
+      "(module Alpha (pure) (export f) (import Shared) (contract f Shared.Weak) (fn f (x) x))")
+    (save
+      (path s "@/second.blade")
+      "(module Bravo (pure) (export f) (import Shared) (contract f Shared.Weak) (fn f (x) 0))")
+    (save
+      (path s "@/client.blade")
+      "(module Distinct (pure) (export) (import Alpha Bravo) (ghost-fn separate (params (n u64)) (ensures (== (Alpha.f n) (Bravo.f n))) (by Alpha.f n) (by Bravo.f n)))")
+    (unproved s (args prove "@/second.blade") "separate"))
 
   (contract domains (params (s (mut-ref Launch)) (cc (slice u8))) (returns unit)
     (uses (trust Process.scoped-address) linux (write s) (read cc))
@@ -329,6 +342,53 @@
     (save test-file (join partial "(ensures (== (model x) (model x))) (show true)))"))
     (unproved s prove "use-model"))
 
+  (contract locked-laws (params (s (mut-ref Launch)) (cc (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read cc))
+    (bounds (stack 262144) (heap 268435456) (steps 2305843009213693952)))
+
+  (fn locked-laws (s cc)
+    (let encoder
+      "(module Encoder (pure) (export encode) (import) (contract encode (params (x u64)) (returns u64) (uses) (ensures (== result x))) (fn encode (x) x))")
+    (let proofs
+      "(module Proofs (pure) (export roundtrip) (import Encoder Decoder) (ghost-fn roundtrip (params (x u64)) (ensures (== (Decoder.decode (Encoder.encode x)) x)) (by Encoder.encode x) (by Decoder.decode (Encoder.encode x))))")
+    (save (path s "@/enc") encoder)
+    (save
+      (path s "@/dec")
+      "(module Decoder (pure) (export decode) (import) (contract decode (params (x u64)) (returns u64) (uses) (ensures (== result x))) (fn decode (x) x))")
+    (save (path s "@/proofs") proofs)
+    (save
+      (path s "@/laws")
+      "(module Laws (pure) (export) (import Encoder Decoder Proofs) (ghost-fn locked (params (x u64)) (ensures (== (Decoder.decode (Encoder.encode x)) x)) (by Proofs.roundtrip x)))")
+    (save
+      (path s "@/app")
+      "(module App (export main) (import Encoder Decoder) (contract main (params) (returns u64) (uses)) (fn main () (decode (encode 0))))")
+    (execute s (args cc "build @/enc @/dec @/app -o @/plain") 0)
+    (execute s (args cc "build @/enc @/dec @/app @/proofs @/laws -o @/ghost") 0)
+    (require s
+      (same (load (path s "@/plain")) (load (path s "@/ghost")))
+      "laws changed executable bytes")
+    (let prove (args cc "prove --cache=@ @/enc @/dec @/proofs @/laws"))
+    (execute s prove 0)
+    (require s (== (summary s 0) 4) "missing law obligations")
+    (execute s prove 0)
+    (let _ (summary s 4))
+    (let changed (edit encoder "(x) x))" "(x) (return x)))"))
+    (save (path s "@/enc") changed)
+    (execute s prove 0)
+    (let _ (summary s 3))
+    (save
+      (path s "@/proofs")
+      (edit proofs "(import Encoder Decoder)" "(import Decoder Encoder)"))
+    (execute s (args cc "prove --cache=@ @/laws @/dec @/proofs @/enc") 0)
+    (let _ (summary s 4))
+    (save (path s "@/enc") (edit changed "(== result x)" "(== result x) true"))
+    (execute s prove 0)
+    (let _ (summary s 1))
+    (save
+      (path s "@/proofs")
+      (edit proofs "(== (Decoder.decode (Encoder.encode x)) x)" "true"))
+    (unproved s prove "locked"))
+
   (contract main (params) (returns u64)
     (uses (trust Process.scoped-address) linux)
     (bounds (stack 1048576) (heap 4294967296) (steps 18446744073709551615)))
@@ -347,6 +407,7 @@
       (modules (mut-ref s) cc)
       (shared (mut-ref s) cc)
       (domains (mut-ref s) cc)
+      (locked-laws (mut-ref s) cc)
       (cache (mut-ref s) cc))
 
     (return 0)))
