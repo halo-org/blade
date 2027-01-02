@@ -39,7 +39,10 @@ shader modules or a check that a particular device supports the launch.
 
 Import GpuHost and pass --std to resolve the host API. The
 [GPU tests](../../test/blade/gpu/README.md) exercise dispatch with a CPU
-handler, without a Vulkan or CUDA installation.
+handler, without a Vulkan or CUDA installation. The replay tests use the
+compiler's internal test harness. They do not certify the host module
+under public `blade check`. A host proof failure such as `E006` still
+blocks a checked host build even when the kernel itself passes.
 
 The host test shows how to handle all three operations of Gpu. The replay
 handler pins a verified SPIR-V or PTX image with gpu-pin. It checks the

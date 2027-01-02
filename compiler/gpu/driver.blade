@@ -65,6 +65,25 @@
     (diag-write "  = note: ")
     (diag-write (gpu-error s.error))
     (diag-write "\n")
+    (when (== s.error GpuFault.Effect)
+      (when (!= s.pc 0)
+        (diag-write "  = note: near source byte ")
+        (write-u64 s.pc)
+        (diag-write "\n"))
+      (diag-help
+        "use built-in kernel operations only, without calls, imports or allocation"))
+    (when (== s.error GpuFault.Launch)
+      (diag-help
+        "use width 1 or 4, positive dimensions, Z <= 64 and at most 1024 lanes")
+      (when (== k.tier KTier.Tier1Map)
+        (diag-help
+          "maps require n = groups * X * Y * Z * width and no branches or loops")))
+    (when (and (== s.error GpuFault.SharedBudget) (> s.shared-bytes k.shared))
+      (diag-write "  = note: shared arrays need ")
+      (write-u64 s.shared-bytes)
+      (diag-write " bytes including padding, declared ")
+      (write-u64 k.shared)
+      (diag-write "\n"))
     (when (== s.error GpuFault.Divergent)
       (let (mut trace) (type (array u32 257)))
       (let count (u64 (gpu-taint-path k s trace)))
@@ -74,19 +93,36 @@
         (diag-write " -> ")
         (write-u64 (at trace i)))
 
-      (diag-write "\n"))
+      (diag-write "\n")
+      (diag-help
+        "move the barrier or collective outside lane-dependent branches and loops"))
+    (when (and (== s.error GpuFault.Uninitialized) (== s.pc 0))
+      (diag-help "write every element of each declared output buffer"))
     (when
-      (or
-        (== s.error GpuFault.Bounds)
-        (== s.error GpuFault.Race)
-        (== s.error GpuFault.Uninitialized))
+      (and
+        (> s.pc 0)
+        (<= s.pc k.count)
+        (<= s.pc 256)
+        (or
+          (== s.error GpuFault.Bounds)
+          (== s.error GpuFault.Race)
+          (== s.error GpuFault.Uninitialized)))
       (diag-write "  = note: KIR instruction ")
       (write-u64 s.pc)
       (diag-write ", group ")
       (write-u64 s.group)
       (diag-write ", lane ")
       (write-u64 s.lane)
-      (diag-write "\n"))
+      (let binding (at k.code s.pc a))
+      (diag-write ", binding ")
+      (write-u64 binding)
+      (diag-write "\n")
+      (when (and (== s.error GpuFault.Race) (< binding 16))
+        (if (== (at k.buffers binding space) KSpace.Shared)
+          (body
+            (diag-help "separate conflicting shared accesses with a uniform (barrier)"))
+          (body
+            (diag-help "assign each global output element to a single invocation")))))
     code)
 
   (contract artifact-check
@@ -99,8 +135,16 @@
     (when (verify-gpu image work (mut-ref s)) (return 0))
     (diag-header-item 8 "GPU verification failed for " path "")
     (diag-write "  = note: ")
-    (diag-write (gpu-verify-message s.error))
+    (if (<= s.error GpuFault.FloatControl)
+      (body
+        (diag-write (gpu-error s.error)))
+      (body
+        (diag-write (gpu-verify-message s.error))))
+    (when (!= s.pc 0)
+      (diag-write " at KIR instruction ")
+      (write-u64 s.pc))
     (diag-write "\n")
+    (diag-help "rebuild the image from the checked kernel and verify the exact bytes")
     8)
 
   (contract gpu-verify (params (path (slice u8)) (image (slice u8))) (returns u64)
