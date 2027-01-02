@@ -2,13 +2,13 @@
   (export Fault Cli Buffer Portable Inst Proc Fact Step VC SourceSpan Mutation
     InvalidMutations neg-errno argument equal-bytes allocation-size open-file read-file
     close-file write-all io-error explain-io explain-verify explain-cli explain-cli-arg
-    explain-lex explain-parse explain-check explain-compile-status diag-header save
+    explain-lex explain-parse explain-check explain-compile-status diag-header observe
+    publish check-certificate gpu-inspect gpu-build gpu-verify GpuNotApplicable
     build-core run-command audit-native audit-diagnose validate-attributes
-    explicit-bounds portable-parsed effect-image wasm-build arm64 describe-module
-    mutations mutation-record emit-mutant fmt portable-contracts normalize
-    expand-control check check-diagnose lower vcgen solve verify link prove replay-image
-    parse-input parse-tree tokenize)
-  (import Lex Parse)
+    explicit-bounds portable-parsed describe-module mutations mutation-record
+    emit-mutant fmt portable-contracts normalize expand-control check check-diagnose
+    lower vcgen solve verify link prove replay-image parse-input parse-tree tokenize)
+  (import Lex Parse ScalarContracts)
 
   (enum Fault u64
     (Valid 0)
@@ -59,6 +59,10 @@
     (EscapeToken 47)
     (PastEnd 48)
     (RetryParse 49)
+    (GpuImage 50)
+    (Header 51)
+    (ValidationError 52)
+    (LongPath 53)
     (Allocations 100))
 
   (struct Cli (open-record)
@@ -118,6 +122,16 @@
 
   (fn record (e n) (set! e.trace (+ (* 1099511628211 e.trace) n)) unit)
 
+  (contract observe (params (e (mut-ref Cli)) (buf (ref Buffer))) (returns unit)
+    (uses (write e) (read buf))
+    (bounds (stack 128) (steps 512)))
+
+  (fn observe (e buf)
+    (record e (len buf.data))
+    (record e buf.used)
+    (record e (u64 buf.error))
+    unit)
+
   (contract run-command (params (e (mut-ref Cli)) (bench bool)) (returns u64)
     (uses (write e))
     (bounds (stack 128) (steps 128)))
@@ -154,6 +168,8 @@
 
   (fn argument (e index)
     (assert (< index e.count))
+    (when (and (== e.fault Fault.LongPath) (== (+ index 1) e.count))
+      (return (mmap 4096)))
     (let data (mmap (len e.args)))
     (for i 0 (len e.args)
       (set! (at data i) (at e.args i)))
@@ -193,12 +209,7 @@
     (record e (u64 mode))
     (set! e.opened true)
     (when (== e.fault Fault.OpenError) (return (i64 0xfffffffffffffffb)))
-    (when (and (== flags 133121) (== e.fault Fault.OtherPathError))
-      (return (i64 0xffffffffffffffff)))
-    (when (and (== flags 133121) (!= e.fault Fault.ExistingFile))
-      (return (i64 0xfffffffffffffffe)))
-    (when (and (== flags 0x210000) (== e.fault Fault.MissingParent))
-      (return (i64 0xfffffffffffffffc)))
+    (assert (== flags 0))
     0)
 
   (contract read-file (params (e (mut-ref Cli)) (fd i64) (data (mut-slice u8)))
@@ -365,23 +376,72 @@
     (bytes e msg)
     unit)
 
-  (contract save
+  (const GpuNotApplicable u64 255)
+
+  (contract gpu-inspect (params (e (mut-ref Cli)) (path (slice u8))) (returns u64)
+    (uses (write e) (read path))
+    (bounds (stack 512) (steps 1099511627776)))
+
+  (fn gpu-inspect (e path) (bytes e "gpu-inspect") (bytes e path) 7)
+
+  (contract gpu-verify (params (e (mut-ref Cli)) (path (slice u8)) (data (slice u8)))
+    (returns u64)
+    (uses (write e) (read path data))
+    (bounds (stack 512) (steps 1099511627776)))
+
+  (fn gpu-verify (e path data)
+    (bytes e "gpu-verify")
+    (bytes e path)
+    (bytes e data)
+    (when (== e.fault Fault.GpuImage) (return 8))
+    GpuNotApplicable)
+
+  (contract gpu-build
     (params
       (e (mut-ref Cli))
       (path (slice u8))
-      (data (ref Buffer))
+      (source (slice u8))
+      (spirv bool)
+      (image (mut-ref Buffer))) (returns u64)
+    (uses (write e image) (read path source))
+    (bounds (stack 512) (steps 1099511627776)))
+
+  (fn gpu-build (e path source spirv image)
+    (bytes e "gpu-build")
+    (bytes e path)
+    (bytes e source)
+    (record e (u64 spirv))
+    (observe e image)
+    (u64 (== e.fault Fault.CoreError)))
+
+  (contract publish
+    (params
+      (e (mut-ref Cli))
+      (path (slice u8))
+      (image (ref Buffer))
       (mode u64)
+      (side (slice u8))
+      (appendix (ref Buffer))
       (message (slice u8))) (returns u64)
-    (uses (write e) (read path message data))
+    (uses (write e) (read path image side appendix message))
     (bounds (stack 2048) (steps 1152921504606846976)))
 
-  (fn save (e path data mode message)
-    (bytes e "save")
+  (fn publish (e path image mode side appendix message)
+    (bytes e "publish")
     (bytes e path)
-    (record e (len data.data))
-    (record e (u64 mode))
+    (observe e image)
+    (record e mode)
+    (bytes e side)
+    (observe e appendix)
     (bytes e message)
-    (u64 (== e.fault Fault.SaveError)))
+    (when
+      (or
+        (>= (len path) 4096)
+        (== e.fault Fault.OtherPathError)
+        (== e.fault Fault.MissingParent)
+        (== e.fault Fault.SaveError))
+      (return 2))
+    0)
 
   (contract build-core
     (params
@@ -390,17 +450,41 @@
       (command (slice u8))
       (inspect bool)
       (image (mut-ref Buffer))
-      (view (ref Portable))) (returns u64)
-    (uses (write e image) (read command view))
+      (view (ref Portable))
+      (header (mut-ref Buffer))) (returns u64)
+    (uses (write e image header) (read command view))
     (bounds (stack 2048) (steps 1152921504606846976)))
 
-  (fn build-core (e limit command inspect image view)
+  (fn build-core (e limit command inspect image view header)
     (bytes e "build-core")
-    (record e (u64 limit))
+    (record e limit)
     (bytes e command)
     (record e (u64 inspect))
-    (record e (len image.data))
+    (observe e image)
+    (observe e header)
+    (bytes e view.source)
+    (record e (u64 view.wasm))
+    (when (== e.fault Fault.Header) (set! header.used 1))
+    (when (== e.fault Fault.EffectsError) (return 4))
     (u64 (== e.fault Fault.CoreError)))
+
+  (contract check-certificate
+    (params
+      (e (mut-ref Cli))
+      (image (mut-ref Buffer))
+      (view (ref Portable))
+      (header (mut-ref Buffer))) (returns u64)
+    (uses (write e image header) (read view))
+    (bounds (stack 2048) (steps 1152921504606846976)))
+
+  (fn check-certificate (e image view header)
+    (bytes e "check-certificate")
+    (record e (at image.data 0))
+    (bytes e view.source)
+    (record e (u64 view.wasm))
+    (observe e image)
+    (observe e header)
+    (u64 (== e.fault Fault.ValidationError)))
 
   (contract audit-native
     (params (e (mut-ref Cli)) (data (slice u8)) (work (mut-slice u8))) (returns bool)
@@ -465,27 +549,6 @@
     (when (> (len nodes) 0) (record e (at nodes 0 kind)))
     (!= e.fault Fault.BoundsError))
 
-  (contract effect-image
-    (params
-      (e (mut-ref Cli))
-      (source (slice u8))
-      (nodes (slice Node))
-      (work (slice u8))
-      (wasm bool)
-      (image (mut-ref Buffer))) (returns u64)
-    (uses (write e image) (read source nodes work))
-    (bounds (stack 2048) (steps 1152921504606846976)))
-
-  (fn effect-image (e source nodes work wasm image)
-    (bytes e "effect-image")
-    (bytes e source)
-    (record e (len nodes))
-    (when (> (len nodes) 0) (record e (at nodes 0 kind)))
-    (bytes e work)
-    (record e (u64 wasm))
-    (record e (len image.data))
-    (u64 (== e.fault Fault.EffectsError)))
-
   (contract wasm-build
     (params (e (mut-ref Cli)) (source (slice u8)) (image (mut-ref Buffer)))
     (returns u64)
@@ -495,7 +558,7 @@
   (fn wasm-build (e source image)
     (bytes e "wasm-build")
     (bytes e source)
-    (record e (len image.data))
+    (observe e image)
     (u64 (== e.fault Fault.WasmError)))
 
   (contract arm64
@@ -511,7 +574,7 @@
     (bytes e "arm64")
     (bytes e source)
     (record e (len work))
-    (record e (len image.data))
+    (observe e image)
     (!= e.fault Fault.ArmError))
 
   (contract portable-parsed
@@ -528,6 +591,7 @@
 
   (fn portable-parsed (e path source nodes work wasm image)
     (bytes e "portable-parsed")
+    (when (> (len work) 0) (record e (at work 0)))
     (bytes e path)
     (record e (len nodes))
     (record e (len work))
@@ -651,12 +715,20 @@
 
   (fn portable-contracts (e path source nodes count work)
     (bytes e "portable-contracts")
+    (when (> (len work) 0) (record e (at work 0)))
     (bytes e path)
     (bytes e source)
     (record e (len nodes))
     (record e (u64 count))
     (record e (len work))
-    (return count))
+    (let lowered (scalar-contracts nodes count))
+    (let n (select (== lowered 0) count lowered))
+    (when (> n 5)
+      (when (== e.fault Fault.EffectToken) (set! (at nodes 5 kind) Tok.Effect))
+      (when (== e.fault Fault.EscapeToken) (set! (at nodes 5 kind) Tok.Escape))
+      (when (and (== e.fault Fault.PastEnd) (< n (len nodes)))
+        (set! (at nodes n kind) Tok.Comptime)))
+    n)
 
   (contract normalize
     (params
@@ -671,6 +743,7 @@
 
   (fn normalize (e path source nodes count work)
     (bytes e "normalize")
+    (when (> (len work) 0) (record e (at work 0)))
     (bytes e path)
     (bytes e source)
     (record e (len nodes))
@@ -857,7 +930,7 @@
     (record e (len fs))
     (record e (u64 entry))
     (record e (u64 release))
-    (record e (len o.data))
+    (observe e o)
     (for i 0 (len fs)
       (record e (at fs i obligations))
       (record e (u64 (at fs i verified)))
@@ -880,8 +953,8 @@
     (bytes e "prove")
     (record e (len fs))
     (record e (u64 entry))
-    (record e (len o.data))
-    (record e (len cert.data))
+    (observe e o)
+    (observe e cert)
     (for i 0 (len fs)
       (record e (at fs i obligations))
       (record e (u64 (at fs i verified)))
@@ -904,8 +977,8 @@
     (bytes e "replay-image")
     (record e (len fs))
     (record e (u64 entry))
-    (record e (len o.data))
-    (record e (len cert.data))
+    (observe e o)
+    (observe e cert)
     (for i 0 (len fs)
       (record e (at fs i obligations))
       (record e (u64 (at fs i verified)))
@@ -925,13 +998,7 @@
     (record e (len tokens))
     (when (> (len tokens) 0) (record e (at tokens 0 kind)))
     (record e (len tree))
-    (let n (parse tokens tree))
-    (when (> n 5)
-      (when (== e.fault Fault.EffectToken) (set! (at tree 5 kind) Tok.Effect))
-      (when (== e.fault Fault.EscapeToken) (set! (at tree 5 kind) Tok.Escape))
-      (when (and (== e.fault Fault.PastEnd) (< n (len tree)))
-        (set! (at tree n kind) Tok.Comptime)))
-    n)
+    (parse tokens tree))
 
   (contract parse-tree
     (params
