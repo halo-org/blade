@@ -2,7 +2,7 @@
   (pure)
   (export SsaBlock SsaExpr SsaOp SsaLeaf SsaMath SsaData SsaInfo SsaGoal SsaCheck VcSet
     ssa-empty ssa-build ssa-clear ssa-build-state ssa-apply ssa-goal ssa-direct
-    ssa-query SsaAbsent SsaSequence)
+    ssa-query SsaAbsent SsaSequence RecordTail)
   (import ProofKernel SmtCore)
 
   (enum SsaOp u32
@@ -99,6 +99,8 @@
   (const IntId u32 2)
 
   (const SsaSequence u32 0x80000000)
+
+  (const RecordTail u32 0x08000000)
 
   (struct Cut
     (op u32)
@@ -757,35 +759,48 @@
 
     (return SsaAbsent))
 
-  (contract phi-support (params (v (mut-ref VcSet)) (a u32) (b u32)) (returns bool)
+  (contract phi-support (params (v (mut-ref VcSet)) (initial u32) (b u32))
+    (returns bool)
     (uses (write v))
-    (bounds (stack 328) (heap 0) (steps 30411)))
+    (bounds (stack 360) (heap 0) (steps 121720)))
 
-  (fn phi-support (v a b)
-    (when
-      (or
-        (== a b)
-        (>= (+ a 2) v.query.n)
-        (and
-          (!= (at v.query.terms (* a 6)) ProofKind.Var)
-          (!= (at v.query.terms (* a 6)) ProofKind.Proj)))
-      (return true))
-    (let sort (sort-at (ref v.query) a))
+  (fn phi-support (v initial b)
+    (let sort (sort-at (ref v.query) initial))
     (when (or (== sort BoolId) (!= sort (sort-at (ref v.query) b))) (return true))
-    (for j 1 3
-      (invariant (<= j 3))
-      (let i (* (+ a (u32 j)) 6))
+    (let (mut a) (type u32 initial))
+    (for depth 0 4
       (when
         (or
-          (!= (at v.query.terms i) ProofKind.App)
-          (!= (at v.query.terms (+ i 2)) ProofOp.Eq))
+          (== a b)
+          (>= (+ a 2) v.query.n)
+          (and
+            (!= (at v.query.terms (* a 6)) ProofKind.Var)
+            (!= (at v.query.terms (* a 6)) ProofKind.Proj)))
         (return true))
-      (let offset (at v.query.terms (+ i 3)))
-      (when (!= (at v.query.children offset) a) (return true))
-      (let other (at v.query.children (+ offset 1)))
-      (when
-        (and (!= other b) (== (intern-term v BoolId ProofOp.Eq 2 other b 0) SsaAbsent))
-        (return false)))
+      (let (mut next) (type u32 a))
+      (for j 1 3
+        (invariant (<= j 3))
+        (let i (* (+ a (u32 j)) 6))
+        (when
+          (or
+            (!= (at v.query.terms i) ProofKind.App)
+            (!= (at v.query.terms (+ i 2)) ProofOp.Eq))
+          (return true))
+        (let offset (at v.query.terms (+ i 3)))
+        (when (!= (at v.query.children offset) a) (return true))
+        (let other (at v.query.children (+ offset 1)))
+        (when (== j 1) (set! next other))
+        (when
+          (and
+            (!= other b)
+            (not
+              (and
+                (== (at v.query.terms (* other 6)) ProofKind.Const)
+                (== (at v.query.terms (* b 6)) ProofKind.Const)))
+            (== (intern-term v BoolId ProofOp.Eq 2 other b 0) SsaAbsent))
+          (return false)))
+
+      (set! a next))
 
     (return true))
 
@@ -1082,57 +1097,72 @@
       (v (mut-ref VcSet))
       (yes u32)
       (no u32)
-      (sort u32)
-      (phi u32)
-      (left u32)
-      (right u32)) (returns bool)
+      (nominal u32)
+      (target u32)
+      (a u32)
+      (b u32)) (returns bool)
     (uses (write v))
-    (bounds (stack 664) (heap 0) (steps 2482596)))
+    (bounds (stack 720) (heap 0) (steps 4965842)))
 
-  (fn record-edges (v yes no sort phi left right)
-    (when (or (< sort 256) (>= sort SsaSequence)) (return true))
-    (let (mut base) (type u32 (* left 6)))
-    (when (!= (at v.query.terms base) ProofKind.Ctor) (set! base (* right 6)))
-    (when
-      (or
-        (!= (at v.query.terms base) ProofKind.Ctor)
-        (!= (at v.query.terms (+ base 2)) sort))
-      (return true))
-    (let n (u64 (at v.query.terms (+ base 4))))
-    (when (> n 8) (return false))
-    (let offset (at v.query.terms (+ base 3)))
-    (let (mut t) (type DataTerm))
-    (set! t.kind ProofKind.Proj)
-    (set! t.symbol sort)
-    (set! t.arity 1)
-    (assert (<= n 8))
-    (for j 0 n
-      (invariant (<= j n))
-      (let member (sort-at (ref v.query) (at v.query.children (+ j offset))))
-      (when (or (== member IntId) (== member BoolId))
-        (set! t.ordinal (u32 j))
-        (set! t.sort member)
-        (set! (at t.args 0) left)
-        (let then-id (intern-data v (ref t)))
-        (set! (at t.args 0) right)
-        (let else-id (intern-data v (ref t)))
-        (when (or (== then-id SsaAbsent) (== else-id SsaAbsent)) (return false))
-        (when (!= then-id else-id)
-          (set! (at t.args 0) phi)
-          (let result-id (intern-data v (ref t)))
-          (when
-            (or
-              (== result-id SsaAbsent)
-              (not (phi-edge v yes member result-id then-id))
-              (not (phi-edge v no member result-id else-id)))
-            (return false)))))
+  (fn record-edges (v yes no nominal target a b)
+    (let (mut sort) (type u32 nominal))
+    (let (mut phi) (type u32 target))
+    (let (mut left) (type u32 a))
+    (let (mut right) (type u32 b))
+    (for depth 0 2
+      (when (or (< sort 256) (>= sort SsaSequence)) (return true))
+      (let (mut base) (type u32 (* left 6)))
+      (when (!= (at v.query.terms base) ProofKind.Ctor) (set! base (* right 6)))
+      (when
+        (or
+          (!= (at v.query.terms base) ProofKind.Ctor)
+          (!= (at v.query.terms (+ base 2)) sort))
+        (return true))
+      (let n (u64 (at v.query.terms (+ base 4))))
+      (when (> n 8) (return false))
+      (let offset (at v.query.terms (+ base 3)))
+      (let (mut t) (type DataTerm))
+      (set! t.kind ProofKind.Proj)
+      (set! t.symbol sort)
+      (set! t.arity 1)
+      (assert (<= n 8))
+      (for j 0 n
+        (invariant (<= j n))
+        (let member (sort-at (ref v.query) (at v.query.children (+ j offset))))
+        (let suffix (and (== j 7) (== member (| sort RecordTail)) (< sort RecordTail)))
+        (when (or (== member IntId) (== member BoolId) suffix)
+          (set! t.ordinal (u32 j))
+          (set! t.sort member)
+          (set! (at t.args 0) left)
+          (let then-id (intern-data v (ref t)))
+          (set! (at t.args 0) right)
+          (let else-id (intern-data v (ref t)))
+          (when (or (== then-id SsaAbsent) (== else-id SsaAbsent)) (return false))
+          (when (!= then-id else-id)
+            (set! (at t.args 0) phi)
+            (let result-id (intern-data v (ref t)))
+            (when (== result-id SsaAbsent) (return false))
+            (when suffix
+              (set! left then-id)
+              (set! right else-id)
+              (set! sort member)
+              (set! phi result-id))
+            (when
+              (and
+                (not suffix)
+                (or
+                  (not (phi-edge v yes member result-id then-id))
+                  (not (phi-edge v no member result-id else-id))))
+              (return false)))))
+
+      (when (< sort RecordTail) (return true)))
 
     (return true))
 
   (contract merge-cut
     (params (sorts (slice u32)) (v (mut-ref VcSet)) (s (mut-ref Scope))) (returns bool)
     (uses (read sorts) (write v s))
-    (bounds (stack 832) (heap 0) (steps 174625864)))
+    (bounds (stack 888) (heap 0) (steps 333553608)))
 
   (fn merge-cut (sorts v s)
     (when (== s.depth 0) (return false))
@@ -1170,7 +1200,7 @@
     (params (v (mut-ref VcSet)) (s (mut-ref Scope)) (n u64) (finish bool))
     (returns bool)
     (uses (write v s))
-    (bounds (stack 808) (heap 0) (steps 174626220)))
+    (bounds (stack 864) (heap 0) (steps 333553964)))
 
   (fn join-exits (v s n finish)
     (let yes s.exit-path)
