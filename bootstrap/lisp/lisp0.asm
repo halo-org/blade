@@ -16,14 +16,14 @@
 # 0x800000 globals, 0x800060 dispatch, 0x800300 arities,
 # 0x801000 buckets, 0x821000 builtin names then digits,
 # 0x900000 symbols, 0xd00000 static ASTs, 0x1900000 code, 0x2100000 values,
-# 0x2300000 input, 0x2800000 and 0x3800000 heap semispaces.
+# 0x2300000 input, 0x2800000 and 0x4800000 heap semispaces.
 # R10, the context base, separates odd immediates from object pointers.
 # Every object lies above it. Refuse a relocated mapping. As in asm0,
 # Linux static entry clears RAX, RDX, R10 and R9 (the mapping offset).
 # MAP_ANONYMOUS ignores the file descriptor in R8.
     db 0xb0 db 9  # mov al, 9
     mov rdi, 0x800000
-    mov rsi, 0x4000000
+    mov rsi, 0x6000000
     db 0xb2 db 3  # mov dl, 3
     db 0x41 db 0xb2 db 34  # mov r10b, 34
     syscall
@@ -31,7 +31,7 @@
     jne oom
     db 0x4c db 0x8d db 0x50 db 96  # lea r10,[rax+96]
 # Initialize the low half of the zeroed word at RAX+80 (R10-16).
-    db 0xc7 db 0x40 db 80 dd 16777216  # bytes per semispace
+    db 0xc7 db 0x40 db 80 dd 33554432  # bytes per semispace
 
 # Each primitive opcode indexes both a handler address and an arity.
 # Each table entry is the unsigned distance back to its handler.
@@ -1267,10 +1267,10 @@
     pop rbx
     pop rcx
 :flip_spaces
-# The two 16 MiB arenas have fixed bases that differ only in bit 24.
+# The two 32 MiB arenas have fixed bases that differ in bits 25 and 26.
 # A smaller test heap changes the allocation limit, not the bases.
     mov rax, [r10-64]  # spare
-    db 0x41 db 0x80 db 0x72 db 0xc3 db 1  # xor byte [r10-61],1 (spare)
+    db 0x41 db 0x80 db 0x72 db 0xc3 db 6  # xor byte [r10-61],6 (spare)
     add rax, [r10-16]  # semispace size
     mov [r10-40], rax  # limit
     ret
@@ -1870,7 +1870,7 @@
     db 0x89 db 0xf7  # mov edi,esi
     db 0x89 db 0xca  # mov edx,ecx
     pop rax
-    db 0xeb db 101  # rel8 jmp byte_length
+    db 0xeb db 103  # rel8 jmp byte_length
 
 :do_vector
     db 0xb2 db 8  # mov dl, VECTOR
@@ -1879,7 +1879,7 @@
     db 0xb2 db 6  # mov dl, BYTES
 :Lallocate
     call unsigned_size
-    cmp rax, [r10-16]  # unsigned check rejects negative sizes
+    db 0x48 db 0x3d dd 16777215  # cmp rax, 16777215 (24-bit count limit)
     db 0x77 db 116  # rel8 ja bounds
     shl rax, 8
     db 0x88 db 0xd0  # mov al,dl
@@ -1888,7 +1888,7 @@
     db 0x31 db 0xc0  # xor eax, eax
     db 0xf3 db 0x48 db 0xab  # rep stosq
     pop rax
-    db 0xeb db 201  # rel8 jmp value_done
+    db 0xeb db 199  # rel8 jmp value_done
 
 # Odd opcodes select car. The low 32 bits of the scaled index then
 # subtract eight from the cdr offset. The result is an arena address.
@@ -1911,7 +1911,7 @@
     db 0x48 db 0x89 db 1  # mov [rcx], rax
 :load_field
     db 0x48 db 0x8b db 1  # mov rax, [rcx]
-    db 0xeb db 164  # rel8 jmp value_done
+    db 0xeb db 162  # rel8 jmp value_done
 
 # Hash interned symbols into 1024 slots for Lisp-side associative maps.
 # Symbols do not move. The caller must still compare keys on collision.
@@ -1925,7 +1925,7 @@
 # Address bits 5..14 are the slot. Leave bit zero clear for the fixnum tag.
     db 0xc1 db 0xe8 db 4  # shr eax, 4
     db 0x25 dd 2046  # and eax, 2046
-    db 0xeb db 141  # rel8 jmp value_done
+    db 0xeb db 139  # rel8 jmp value_done
 
 # Return the payload in RSI and its untagged length in ECX. Preserve RAX.
 :top_byte_length
@@ -2415,78 +2415,78 @@
 # using ordinary near jumps and checks all 73 distances independently.
 # Run python3 test/reference/test_lisp0.py to report replacement rows.
 :handler_table
-    db 0x66 db 0x11  # back16 do_end  0 end
-    db 0x98 db 0x08  # back16 do_const  1 const
-    db 0x01 db 0x09  # back16 do_get  2 get
-    db 0x73 db 0x07  # back16 do_put  3 put
-    db 0x95 db 0x08  # back16 do_local  4 local
-    db 0x3c db 0x09  # back16 do_outer  5 outer
-    db 0x7d db 0x06  # back16 do_lambda  6 lambda
-    db 0x18 db 0x09  # back16 do_pop  7 pop
-    db 0x37 db 0x09  # back16 do_jmp  8 jmp
-    db 0x2d db 0x09  # back16 do_jf  9 jf
-    db 0x2f db 0x06  # back16 do_call  10 call
-    db 0x31 db 0x06  # back16 do_tail  11 tail
-    db 0x92 db 0x05  # back16 do_ret  12 ret
-    db 0x70 db 0x05  # back16 do_add  13 +
-    db 0x72 db 0x05  # back16 do_sub  14 -
-    db 0x74 db 0x05  # back16 do_mul  15 *
-    db 0x76 db 0x05  # back16 do_div  16 /
-    db 0x78 db 0x05  # back16 do_mod  17 %
-    db 0x7a db 0x05  # back16 do_lt  18 <
-    db 0xf0 db 0x04  # back16 do_equal  19 =
-    db 0xcd db 0x04  # back16 do_cons  20 cons
+    db 0x68 db 0x11  # back16 do_end  0 end
+    db 0x9a db 0x08  # back16 do_const  1 const
+    db 0x03 db 0x09  # back16 do_get  2 get
+    db 0x75 db 0x07  # back16 do_put  3 put
+    db 0x97 db 0x08  # back16 do_local  4 local
+    db 0x3e db 0x09  # back16 do_outer  5 outer
+    db 0x7f db 0x06  # back16 do_lambda  6 lambda
+    db 0x1a db 0x09  # back16 do_pop  7 pop
+    db 0x39 db 0x09  # back16 do_jmp  8 jmp
+    db 0x2f db 0x09  # back16 do_jf  9 jf
+    db 0x31 db 0x06  # back16 do_call  10 call
+    db 0x33 db 0x06  # back16 do_tail  11 tail
+    db 0x94 db 0x05  # back16 do_ret  12 ret
+    db 0x72 db 0x05  # back16 do_add  13 +
+    db 0x74 db 0x05  # back16 do_sub  14 -
+    db 0x76 db 0x05  # back16 do_mul  15 *
+    db 0x78 db 0x05  # back16 do_div  16 /
+    db 0x7a db 0x05  # back16 do_mod  17 %
+    db 0x7c db 0x05  # back16 do_lt  18 <
+    db 0xf2 db 0x04  # back16 do_equal  19 =
+    db 0xcf db 0x04  # back16 do_cons  20 cons
     db 0x7f db 0x04  # back16 do_car  21 car
     db 0x81 db 0x04  # back16 do_cdr  22 cdr
-    db 0xff db 0x04  # back16 do_null  23 null?
-    db 0xec db 0x04  # back16 do_pair  24 pair?
-    db 0xee db 0x04  # back16 do_number  25 number?
-    db 0xee db 0x04  # back16 do_symbol  26 symbol?
-    db 0xf0 db 0x04  # back16 do_is_bytes  27 bytes?
-    db 0xf2 db 0x04  # back16 do_is_vector  28 vector?
-    db 0xb8 db 0x04  # back16 do_vector  29 vector
+    db 0x01 db 0x05  # back16 do_null  23 null?
+    db 0xee db 0x04  # back16 do_pair  24 pair?
+    db 0xf0 db 0x04  # back16 do_number  25 number?
+    db 0xf0 db 0x04  # back16 do_symbol  26 symbol?
+    db 0xf2 db 0x04  # back16 do_is_bytes  27 bytes?
+    db 0xf4 db 0x04  # back16 do_is_vector  28 vector?
+    db 0xba db 0x04  # back16 do_vector  29 vector
     db 0xf8 db 0x02  # back16 do_vref  30 vector-ref
     db 0xfe db 0x02  # back16 do_vset  31 vector-set!
-    db 0xba db 0x04  # back16 do_bytes  32 make-bytes
+    db 0xbc db 0x04  # back16 do_bytes  32 make-bytes
     db 0xfe db 0x02  # back16 do_bref  33 bytes-ref
     db 0x04 db 0x03  # back16 do_bset  34 bytes-set!
     db 0x49 db 0x03  # back16 do_length  35 length
-    db 0x55 db 0x0e  # back16 do_read  36 read-file
-    db 0x2d db 0x07  # back16 do_write  37 write-file
-    db 0x8a db 0x0e  # back16 do_argv  38 argv
-    db 0x0c db 0x08  # back16 do_print  39 print
-    db 0x36 db 0x0e  # back16 do_parse  40 read
-    db 0x72 db 0x0a  # back16 do_emit  41 emit-byte
-    db 0x00 db 0x08  # back16 do_gc  42 gc
-    db 0xac db 0x05  # back16 do_gt  43 >
-    db 0xae db 0x05  # back16 do_le  44 <=
-    db 0xb0 db 0x05  # back16 do_ge  45 >=
-    db 0x2d db 0x05  # back16 do_not  46 not
+    db 0x57 db 0x0e  # back16 do_read  36 read-file
+    db 0x2f db 0x07  # back16 do_write  37 write-file
+    db 0x8c db 0x0e  # back16 do_argv  38 argv
+    db 0x0e db 0x08  # back16 do_print  39 print
+    db 0x38 db 0x0e  # back16 do_parse  40 read
+    db 0x74 db 0x0a  # back16 do_emit  41 emit-byte
+    db 0x02 db 0x08  # back16 do_gc  42 gc
+    db 0xae db 0x05  # back16 do_gt  43 >
+    db 0xb0 db 0x05  # back16 do_le  44 <=
+    db 0xb2 db 0x05  # back16 do_ge  45 >=
+    db 0x2f db 0x05  # back16 do_not  46 not
     db 0xb7 db 0x04  # back16 do_setcar  47 set-car!
     db 0xb9 db 0x04  # back16 do_setcdr  48 set-cdr!
     db 0x65 db 0x03  # back16 do_blen  49 bytes-len
     db 0x1f db 0x04  # back16 do_slice  50 bytes-slice
-    db 0xd4 db 0x0a  # back16 do_beq  51 bytes-eq?
+    db 0xd6 db 0x0a  # back16 do_beq  51 bytes-eq?
     db 0x4c db 0x03  # back16 do_copy  52 bytes-copy!
-    db 0x41 db 0x08  # back16 do_error  53 error
+    db 0x43 db 0x08  # back16 do_error  53 error
     db 0xa0 db 0x04  # back16 do_symbytes  54 symbol->bytes
     db 0xa2 db 0x04  # back16 do_slot  55 symbol-slot
     db 0x2f db 0x04  # back16 do_store_le  56 store-le!
     db 0xa8 db 0x03  # back16 do_assq  57 assq
-    db 0x5a db 0x0e  # back16 do_all  58 read-all-from-bytes
-    db 0x5c db 0x0e  # back16 do_all  59 read-s1
+    db 0x5c db 0x0e  # back16 do_all  58 read-all-from-bytes
+    db 0x5e db 0x0e  # back16 do_all  59 read-s1
 # Fused local operations use the primitive opcode plus 47. Slots for
 # unfused operations also hold assignment, capture and the LT guard.
-    db 0x07 db 0x08  # back16 local_math  60 +
-    db 0x09 db 0x08  # back16 local_math  61 -
-    db 0xe0 db 0x07  # back16 do_assign  62 lexical assignment
-    db 0xb8 db 0x08  # back16 captured_local  63 possibly boxed local
-    db 0x02 db 0x10  # back16 syntax  64 unused
-    db 0x11 db 0x08  # back16 local_lt  65 <
-    db 0xb4 db 0x08  # back16 local_equal  66 =
-    db 0x15 db 0x08  # back16 local_lt  67 guarded <
-    db 0xf8 db 0x08  # back16 local_car  68 car
-    db 0xfa db 0x08  # back16 local_cdr  69 cdr
-    db 0xbc db 0x08  # back16 local_predicate  70 null?
-    db 0xbe db 0x08  # back16 local_predicate  71 pair?
-    db 0xc0 db 0x08  # back16 local_predicate  72 number?
+    db 0x09 db 0x08  # back16 local_math  60 +
+    db 0x0b db 0x08  # back16 local_math  61 -
+    db 0xe2 db 0x07  # back16 do_assign  62 lexical assignment
+    db 0xba db 0x08  # back16 captured_local  63 possibly boxed local
+    db 0x04 db 0x10  # back16 syntax  64 unused
+    db 0x13 db 0x08  # back16 local_lt  65 <
+    db 0xb6 db 0x08  # back16 local_equal  66 =
+    db 0x17 db 0x08  # back16 local_lt  67 guarded <
+    db 0xfa db 0x08  # back16 local_car  68 car
+    db 0xfc db 0x08  # back16 local_cdr  69 cdr
+    db 0xbe db 0x08  # back16 local_predicate  70 null?
+    db 0xc0 db 0x08  # back16 local_predicate  71 pair?
+    db 0xc2 db 0x08  # back16 local_predicate  72 number?
