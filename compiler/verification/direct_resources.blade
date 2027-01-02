@@ -2239,9 +2239,9 @@
     (bounds (stack 1192) (steps 1099511627776)))
 
   (fn debit-at (c group key member)
-    (let check (next-index group))
-    (when (or (> (+ check 9) (next c group)) (not (kind-is c group Tok.Body)))
-      (return 0))
+    (let (mut check) (next-index group))
+    (when (kind-is c group Tok.When) (set! check (next c check)))
+    (when (> (+ check 9) (next c group)) (return 0))
     (let dst (second-index check))
     (let update (+ check 4))
     (when
@@ -2457,7 +2457,12 @@
       (charge-cost c acc space 0 repeat)
       (return (substitute-steps c acc id target repeat)))
     (charge-cost c acc space charge.hi repeat)
-    (when (and (!= (len c.charges) 0) (== acc.factor 0) (== acc.forks 0))
+    (when
+      (and
+        (!= (len c.charges) 0)
+        (== acc.factor 0)
+        (== acc.forks 0)
+        (zero-word (pc-word c (next-index acc.fn-id))))
       (set! (at c.charges id) (call-charge target repeat space charge.hi))))
 
   (contract initial-cost
@@ -2597,20 +2602,31 @@
     (charge-cost c acc 0 (- header-end i) repeat)
     (set! acc.unguarded 0)
     (set! (at c.values i ty) 0)
-    (let member (pc-word c (next-index acc.fn-id)))
-    (when (nonzero-word member)
-      (let debit (debit-at c loop-body acc.meter member))
-      (when (nonzero-word debit)
-        (when (nonzero-word acc.factor) (work-error c acc.fn-id i))
-        (charge-cost c acc 0 8 repeat)
-        (set! (at c.values i lo) acc.ticks)
-        (set! (at c.values i hi) acc.work)
-        (set! (at c.values i ty) debit)
-        (set! acc.permits (+ acc.permits 3))
-        (set! acc.ticks 0)
-        (set! acc.work debit)
-        (return 1)))
     repeat)
+
+  (contract push-work
+    (params (c (mut-ref Driver)) (acc (mut-ref Account)) (i u64) (repeat u64))
+    (returns u64)
+    (uses linux (write c acc))
+    (bounds (stack 1256) (steps 2251799813685248)))
+
+  (fn push-work (c acc i repeat)
+    (let member (pc-word c (next-index acc.fn-id)))
+    (let debit (debit-at c i acc.meter member))
+    (when (zero-word debit) (return repeat))
+    (when (nonzero-word acc.factor) (work-error c acc.fn-id i))
+    (charge-cost c acc 0 8 repeat)
+    (set! (at c.pc i) acc.loop)
+    (set! (at c.pc (next-index i)) repeat)
+    (set! acc.loop i)
+    (set! (at c.values i root) acc.factor)
+    (set! (at c.values i lo) acc.ticks)
+    (set! (at c.values i hi) acc.work)
+    (set! (at c.values i ty) debit)
+    (set! acc.permits (+ acc.permits 3))
+    (set! acc.ticks 0)
+    (set! acc.work debit)
+    1)
 
   (contract fresh-account (params (d u64) (limit u64) (empty StepPoly))
     (returns Account)
@@ -2660,7 +2676,7 @@
 
   (contract account-fn (params (c (mut-ref Driver)) (d u64)) (returns bool)
     (uses linux (write c))
-    (bounds (stack 4400) (steps 2811738258525771822)))
+    (bounds (stack 4424) (steps 2811738258525771822)))
 
   (fn account-fn (c d)
     (let budget (slot c d Tok.Bounds))
@@ -2681,7 +2697,9 @@
       (set! acc.permits 3))
     (let (mut repeat) 1)
     (let (mut mapped) (type u64 0))
-    (let (mut i) (last-child c d))
+    (let body-start (last-child c d))
+    (let (mut pending-arm) (type u64))
+    (let (mut i) body-start)
     (let (mut root) (next-index i))
     (let stop (u64 (next c d)))
     (assert (<= stop 1048576))
@@ -2694,6 +2712,17 @@
         (let k (kind c i))
         (when (and (not metered) (or (== k Tok.If) (and (== i root) (== k Tok.When))))
           (begin-choice c (mut-ref acc) i))
+        (when metered
+          (when
+            (and (nonzero-word pending-arm) (== i (next c (next-index pending-arm))))
+            (let arm pending-arm)
+            (set! pending-arm (at c.values arm root))
+            (set! repeat (push-work c (mut-ref acc) arm repeat)))
+          (when (and (== k Tok.Body) (!= i body-start))
+            (set! repeat (push-work c (mut-ref acc) i repeat)))
+          (when (and (== k Tok.When) (< (next c (next-index i)) (next c i)))
+            (set! (at c.values i root) pending-arm)
+            (set! pending-arm i)))
         (when (== i root) (set! root (next c i)))
         (charge-cost c (mut-ref acc) 0 1 repeat)
         (when (extra-step c d k) (charge-cost c (mut-ref acc) 0 1 repeat))
@@ -2834,7 +2863,7 @@
 
   (contract check-limits (params (c (mut-ref Driver)) (object bool)) (returns unit)
     (uses linux (write c))
-    (bounds (stack 4560) (steps 2811738258525771876))
+    (bounds (stack 4584) (steps 2811738258525771876))
     (ensures
       (<= c.globals 8191)
       (forall d
