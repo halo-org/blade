@@ -92,6 +92,7 @@
       "(module T (export f) (import) (contract f (params) (returns u64) (uses linux)) (fn f () (+ (len (argv 1)) (argc))))")
     (run s cc "prove" 0)
     (require s (has s.output "(checked 0)") "empty contract acquired a proof goal")
+    (require s (has s.output "(no-clauses 1)") "missing zero-goal reason")
     (save file
       "(module T (export f) (import) (contract f (params) (returns u64) (uses)) (fn f () (assert false) 0))")
     (run s cc "prove" 6)
@@ -133,6 +134,68 @@
       "(module T (export f) (import) (enum Flag u8 (Y 0) (N 1)) (struct Cell (open-record) (v u64)) (contract f (params (a (mut-ref Cell)) (b Flag)) (returns unit) (uses (write a)) (ensures (== a.v 1))) (fn f (a b) (match b (case Y (set! a.v 1)) (case N (set! a.v 1)))))"
       false))
 
+  (contract label (params (src (mut-slice u8)) (n u64) (id u64)) (returns u64)
+    (uses (write src))
+    (bounds (stack 128) (steps 2147483648)))
+
+  (fn label (src n id)
+    (let i (append src n "leaf"))
+    (set! (at src i) (+ 48 (/ id 100)))
+    (set! (at src (+ i 1)) (+ 48 (% (/ id 10) 10)))
+    (set! (at src (+ i 2)) (+ 48 (% id 10)))
+    (return (+ i 3)))
+
+  (contract frontier (params (s (mut-ref Launch))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s))
+    (bounds (stack 196608) (heap 67108864) (steps 800000000000000000)))
+
+  (fn frontier (s)
+    (let (mut src) (type (array u8 32768)))
+    (let (mut n) (type u64 (append src 0 "(module Ready (export) (import)\n")))
+    (for i 0 272
+      (set! n (append src n "(contract "))
+      (set! n (label src n i))
+      (set! n
+        (append src n
+          " (params (x u64)) (returns u64) (uses) (ensures (== result x))) (fn "))
+      (set! n (label src n i))
+      (set! n (append src n " (x) "))
+      (if (== (% i 16) 15)
+        (body
+          (set! n (append src n "x)\n")))
+        (body
+          (set! n (append src n "("))
+          (set! n (label src n (+ i 1)))
+          (set! n (append src n " x))\n")))))
+
+    (set! n (append src n ")"))
+    (let file (path s Source))
+    (save file (window src 0 n))
+    (run s dev "prove --jobs=1 --cache=@" 0)
+    (require s
+      (has s.output "(checked 527) (hits 0) (misses 527)") "missing cold obligations")
+    (let lanes "1248")
+    (for i 0 4
+      (let jobs (join "prove --cache=@ --jobs=" (window lanes i 1)))
+      (run s release jobs 0)
+      (require s
+        (has s.output "(checked 527) (hits 527) (misses 0)") "inconsistent replay"))
+
+    (set! (at src (- n 4)) 48)
+    (save file (window src 0 n))
+    (for i 0 4
+      (let jobs (join "prove --jobs=" (window lanes i 1)))
+      (run s release (args jobs "--cache=@") 6)
+      (require s (has s.errors "unproved obligation in 'leaf271'") "lost failing leaf"))
+
+    (execute s
+      "build/blade_rel prove --jobs=4 test/blade/prover/soundness_cases/prove/binder-capture.bad"
+      6)
+    (require s (has s.errors "solver found a counterexample") "missing solver reason")
+    (execute s "build/blade_rel prove --jobs=0 @/dispatch.blade" 1)
+    (execute s "build/blade_rel prove --jobs=9 @/dispatch.blade" 1)
+    (execute s "build/blade_rel prove --jobs=1 --jobs=2 @/dispatch.blade" 1))
+
   (contract main (params) (returns u64)
     (uses (trust Process.scoped-address) linux)
     (bounds (stack 262144) (heap 1073741824) (steps 16000000000000000000)))
@@ -142,6 +205,7 @@
     (let (mut session) (type Launch))
     (let s (mut-ref session))
     (start s (argv 1))
+    (frontier s)
     (for i 0 2
       (let cc (compiler-path i))
       (sums s cc)

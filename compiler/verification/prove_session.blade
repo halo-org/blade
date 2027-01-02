@@ -1,6 +1,7 @@
 (module ProveSession
   (export ProveSession ProofSlot session-key session-open session-hit session-store
-    session-batch session-close session-overlap)
+    session-batch session-close session-overlap session-candidate session-accept
+    session-memory)
   (import ProofKernel ProofCache ParallelProve Cache)
 
   (axiom scoped-address (linux.non-retained-address))
@@ -212,14 +213,12 @@
     (when (!= start total) (return 0))
     (return n))
 
-  (contract session-open
-    (params (s (mut-ref ProveSession)) (directory (slice u8)) (module-id (slice u8)))
-    (returns bool)
-    (uses linux (trust scoped-address) (write s) (read directory module-id))
-    (bounds (stack 4312) (heap 0) (steps 27627730495))
-    (ensures (implies result (and s.opened (<= s.loaded 4096) (> (len directory) 0)))))
+  (contract session-memory (params (s (mut-ref ProveSession))) (returns bool)
+    (uses linux (trust scoped-address) (write s))
+    (bounds (stack 152) (heap 0) (steps 301))
+    (ensures (implies result (and s.opened (== s.loaded 0) (== s.count 0)))))
 
-  (fn session-open (s directory module-id)
+  (fn session-memory (s)
     (when s.opened (return false))
     (set! s.loaded 0)
     (set! s.used 0)
@@ -228,8 +227,6 @@
     (set! s.misses 0)
     (set! s.dirty false)
     (set! s.writable false)
-    (when (or (== (len directory) 0) (not (module-name module-id s.name)))
-      (return false))
     (let words (view-as u8 s.store))
     (let slots (view-as u8 s.index))
     (when
@@ -237,6 +234,24 @@
         (session-overlap s.file words)
         (session-overlap s.file slots)
         (session-overlap slots words))
+      (return false))
+    (set! s.folder (i64 0xffffffffffffffff))
+    (set! s.opened true)
+    (set! s.writable true)
+    (return true))
+
+  (contract session-open
+    (params (s (mut-ref ProveSession)) (directory (slice u8)) (module-id (slice u8)))
+    (returns bool)
+    (uses linux (trust scoped-address) (write s) (read directory module-id))
+    (bounds (stack 4248) (heap 0) (steps 27627730521))
+    (ensures (implies result (and s.opened (<= s.loaded 4096) (> (len directory) 0)))))
+
+  (fn session-open (s directory module-id)
+    (when (not (session-memory s)) (return false))
+    (set! s.opened false)
+    (set! s.writable false)
+    (when (or (== (len directory) 0) (not (module-name module-id s.name)))
       (return false))
     (let folder (open-folder directory))
     (when (< folder 0) (return false))
@@ -334,6 +349,70 @@
     (set! s.used (+ s.used size))
     (set! s.count (+ n 1)))
 
+  (struct Candidate
+    (disk bool)
+    (offset u64)
+    (size u64))
+
+  (contract locate (params (s (ref ProveSession)) (key (slice u8))) (returns Candidate)
+    (uses (read s key))
+    (bounds (stack 440) (heap 0) (steps 21222)))
+
+  (fn locate (s key)
+    (let empty (Candidate false 0 0))
+    (when (or (not s.opened) (!= (len key) 32)) (return empty))
+    (when (> s.count 0)
+      (let slots (view-as u8 s.index))
+      (let pos (lower-bound slots (/ (len slots) (len s.index)) s.count key))
+      (when (and (< pos s.count) (not (less-key key (at s.index pos key))))
+        (let slot (ref (at s.index pos)))
+        (return (Candidate false slot.offset slot.size))))
+    (when (== s.loaded 0) (return empty))
+    (let rows (window s.file 12 (* 36 s.loaded)))
+    (let i (lower-bound rows 36 s.loaded key))
+    (when (or (>= i s.loaded) (less-key key (window rows (* i 36) 32))) (return empty))
+    (let pos (+ 44 (* 36 i)))
+    (let (mut start) (type u64 0))
+    (when (> i 0) (set! start (read-word s.file (- pos 36))))
+    (let end (read-word s.file pos))
+    (let base (+ 12 (* 36 s.loaded)))
+    (when (or (<= end start) (> (+ base (* end 4) 32) (len s.file))) (return empty))
+    (return (Candidate true (+ base (* 4 start)) (- end start))))
+
+  (contract candidate-words (params (s (ref ProveSession)) (row (ref Candidate)))
+    (returns (slice u32))
+    (uses (read s row))
+    (bounds (stack 96) (heap 0) (steps 18)))
+
+  (fn candidate-words (s row)
+    (when row.disk (return (view-as u32 (window s.file row.offset (* 4 row.size)))))
+    (return (window s.store row.offset row.size)))
+
+  (contract session-candidate (params (s (ref ProveSession)) (key (slice u8)))
+    (returns (slice u32))
+    (uses (read s key))
+    (bounds (stack 544) (heap 0) (steps 21251))
+    (ensures (implies (> (len result) 0) (and s.opened (== (len key) 32)))))
+
+  (fn session-candidate (s key)
+    (let row (locate s key))
+    (return (candidate-words s (ref row))))
+
+  (contract session-accept
+    (params (s (mut-ref ProveSession)) (key (slice u8)) (words (slice u32)) (hit bool))
+    (returns unit)
+    (uses (write s) (read key words))
+    (bounds (stack 440) (heap 0) (steps 46230470))
+    (ensures (implies (not hit) s.dirty)))
+
+  (fn session-accept (s key words hit)
+    (remember s key words 0 (len words))
+    (if hit
+      (body
+        (set! s.hits (+ s.hits 1)))
+      (body
+        (set! s.dirty true))))
+
   (contract session-hit
     (params
       (s (mut-ref ProveSession))
@@ -341,27 +420,17 @@
       (vc (ref ProofContext))
       (scratch (mut-slice u64))) (returns bool)
     (uses (write s scratch) (read key vc))
-    (bounds (stack 5712) (heap 0) (steps 7974092904240))
-    (ensures
-      (implies result (and (== (len key) 32) (== (len vc.digest) 8) (> s.loaded 0)))))
+    (bounds (stack 5656) (heap 0) (steps 7940220436656))
+    (ensures (implies result (and (== (len key) 32) (== (len vc.digest) 8)))))
 
   (fn session-hit (s key vc scratch)
-    (set! s.misses (+ s.misses 1))
-    (when (or (not s.opened) (== s.loaded 0) (!= (len key) 32)) (return false))
-    (let rows (window s.file 12 (* 36 s.loaded)))
-    (let i (lower-bound rows 36 s.loaded key))
-    (when (or (>= i s.loaded) (less-key key (window rows (* i 36) 32))) (return false))
-    (let pos (+ 44 (* 36 i)))
-    (let (mut start) (type u64 0))
-    (when (> i 0) (set! start (read-word s.file (- pos 36))))
-    (let end (read-word s.file pos))
-    (let base (+ 12 (* 36 s.loaded)))
-    (when (or (<= end start) (> (+ base (* end 4) 32) (len s.file))) (return false))
-    (let cert (view-as u32 (window s.file (+ base (* 4 start)) (* 4 (- end start)))))
-    (when (not (check-proof vc cert scratch)) (return false))
-    (remember s key (window vc.digest 0 0) (+ base (* 4 start)) (- end start))
+    (let row (locate s key))
+    (let cert (candidate-words s (ref row)))
+    (when (or (== (len cert) 0) (not (check-proof vc cert scratch)))
+      (set! s.misses (+ s.misses 1))
+      (return false))
+    (when row.disk (remember s key (window vc.digest 0 0) row.offset row.size))
     (set! s.hits (+ s.hits 1))
-    (set! s.misses (- s.misses 1))
     (return true))
 
   (contract session-store
@@ -372,13 +441,12 @@
       (words (slice u32))
       (scratch (mut-slice u64))) (returns bool)
     (uses (write s scratch) (read key vc words))
-    (bounds (stack 5560) (heap 0) (steps 7974092893574))
+    (bounds (stack 5560) (heap 0) (steps 7940220415400))
     (ensures (implies result (and (>= (len words) 16) (== (len vc.digest) 8)))))
 
   (fn session-store (s key vc words scratch)
     (when (not (check-proof vc words scratch)) (return false))
-    (remember s key words 0 (len words))
-    (set! s.dirty true)
+    (session-accept s key words false)
     (return true))
 
   (contract session-batch
@@ -508,11 +576,16 @@
   (contract session-close (params (s (mut-ref ProveSession)) (commit bool))
     (returns bool)
     (uses linux (write s))
-    (bounds (stack 1944) (heap 0) (steps 56288923344450))
+    (bounds (stack 1944) (heap 0) (steps 56288923344466))
     (ensures (not s.opened) (implies (and result commit s.dirty) (> s.count 0))))
 
   (fn session-close (s commit)
     (when (not s.opened) (return false))
+    (when (< s.folder 0)
+      (set! s.opened false)
+      (set! s.writable false)
+      (set! s.dirty false)
+      (return true))
     (let (mut ok) true)
     (when (and commit s.dirty)
       (set! ok false)
