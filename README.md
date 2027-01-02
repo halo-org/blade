@@ -5,12 +5,11 @@ x86-64 Linux. You control where data lives, how much memory a function
 can use and which parts of a program can talk to the outside world.
 Blade compiles to standalone executables without a garbage collector.
 
-The HTTP [status board](examples/status_app) stores a message in 32
-bytes. What happens on byte 33? What if the clock runs backwards?
-You can check the proof of the length limits and replay 1,024 cases
-without sockets, including short reads, truncated writes and clock
-faults. The board needs no heap allocation. You can verify its stack
-peak against a fixed budget in the x86-64 executable itself.
+A [meter](examples/meter/meter.blade) stops at 100. Its contract says what
+happens on the last tick, how much stack a tick can use and which state it
+can change. Blade checks those promises before publishing an executable.
+The [status board](examples/status_app) uses the same ideas to limit the
+size of a message and handle failures in a deterministic replay.
 
 The compiler is written in Blade. You can build it from a small machine-code
 seed without installing a compiler, linker, package manager or proof solver.
@@ -29,9 +28,8 @@ The [bootstrap script](bootstrap.sh) produces **build/blade**. It needs only
 `/bin/sh`, `mkdir` and `chmod`. The bootstrap can finish in under half a
 second on a fast machine. The time depends on your hardware and system load.
 
-Start with a [meter](examples/meter/meter.blade) that stops at 100.
-Its [client](examples/meter/main.blade) ticks 100 times, tries once more
-and checks that the count stays at 100.
+The [meter client](examples/meter/main.blade) ticks 100 times, tries once
+more and checks that the count stays at 100.
 
 ```sh
 blade build examples/meter/meter.blade examples/meter/main.blade -o build/meter
@@ -56,11 +54,17 @@ The benchmark prints the code size and the median and minimum elapsed
 times in milliseconds. For a program this small, much of the time goes
 into starting the process.
 
-Next, [build a first project and choose verification checks](doc/first-project.md).
+Next, [build a first project](doc/first-project.md).
 Prove a length bound for a pure scanner. Save a line with a stateful
 handler and run it with two different memory budgets. When a program has
 [inline tests](doc/ergonomics.md),
 `blade test` runs them **instead of** `main`.
+
+Some larger examples use library operations or handlers that the prover
+cannot yet translate. If a command reports `E006`, verification stopped.
+No new executable was published and no tests ran. Resolve that diagnostic
+before running the output. See [checking proofs](doc/proofs.md) for how
+to distinguish an unsupported operation from an unproved condition.
 
 ## Contracts and proofs
 
@@ -72,8 +76,10 @@ regardless of how many a caller requests.
 Use `blade check` to verify the guarantee without writing an executable.
 The [proof guide](doc/proofs.md) starts with a slice read and builds up
 to induction on a tree. The same proofs are mandatory for `build`, `test`
-and `bench`. Inspect the assumptions separately with
+and `bench`. Extra laws are optional to write. Once stated, even a private
+lemma that nobody calls has to hold. Inspect trust dependencies with
 `blade inspect --assumptions`.
+
 Every top-level `fn` needs a matching contract. A local `fn` or a handler
 method supplies its own binders.
 
@@ -402,7 +408,7 @@ whether the other end is a Linux pipe or an array.
 Run the replay without a server, network or real clock:
 
 ```sh
-blade test --nonfunc --std examples/status_app/page.blade examples/status_app/status.blade examples/status_app/driver.blade examples/status_app/replay.blade
+blade test --std examples/status_app/page.blade examples/status_app/status.blade examples/status_app/driver.blade examples/status_app/replay.blade
 ```
 
 The replay checks 16 scenarios, eight timelines and eight transfer sizes,
@@ -494,9 +500,9 @@ values and processing a reply still take time.
 
 Suspension does not exit a scope. When an escape exits scopes, each runs
 its reached `defer` cleanups in reverse order, including in skipped calls.
-See [cleanup across calls](doc/types-and-resources.md). The assertions
-above test one schedule. The functional prover cannot certify the call to
-`sync` in this program.
+See [cleanup across calls](doc/types-and-resources.md). The comparisons
+above test one schedule. No contract here claims that `sync` and `step`
+agree for every schedule.
 
 Use straight-line scalar operations, named calls and counted loops, with
 at most 15 suspension sites per task. Keep only scalar values across a
@@ -506,19 +512,19 @@ site. Use a fixed array for several values.
 ### Replay a schedule and measure the work
 
 A [larger bus example](test/blade/effects/suspend.fixture) checks 32
-interleaved tasks against synchronous calls. Audit that example, then
-inspect and run the [benchmark tasks](bench/async/effects.blade) with a
+interleaved tasks against synchronous calls. Compare its costs with the
+[benchmark tasks](bench/async/effects.blade), then run those tasks with a
 [deterministic scheduler](bench/async/dst.blade):
 
 ```sh
-blade audit --strict --nonfunc test/blade/effects/suspend.fixture
+blade inspect --cost test/blade/effects/suspend.fixture
 blade inspect --cost --std bench/async/effects.blade bench/async/dst.blade
-blade test --nonfunc --std bench/async/effects.blade bench/async/dst.blade
+blade test --std bench/async/effects.blade bench/async/dst.blade
 ```
 
-Look for `bounds [proved] (heap 0)` under `Suspend.step` in the audit and
-`(charged 0)` in the heap field of `AsyncTasks.resume-echo` in the cost
-report.
+Compare the heap entries for `Suspend.step` and `AsyncTasks.resume-echo`.
+Both charge zero bytes. The former has a written `(bound 0)`. The latter
+has `(bound inferred)`.
 
 The test interleaves 16 tasks under 259 schedules, including partial
 transfers and retries. It also deliberately shares a frame between
@@ -540,44 +546,43 @@ checksum work.
   with `gcc` changes the I/O method too. If ring setup is unavailable,
   the script still checks an [in-memory model](bench/async/ring.blade).
 
-## Verification without theater
+## Verification and testing
 
 ### Ask what was proved
 
 A contract states what a caller must supply (`requires`) and what the
 function promises in return (`ensures`). `inspect --status` reports the
-local evidence for each clause. The older `audit --status` command prints
-the same kind of evidence as text. These reports don't replay the full
-proofs that `check` runs. Add `--nonfunc` to include budgets for a
-complete native program.
+local evidence for each clause. It does not run the full proofs or
+establish resource bounds. Use `check` for verification and
+`inspect --cost` for resource charges.
 
 ```sh
-blade audit --status --nonfunc examples/meter/meter.blade examples/meter/main.blade
-blade audit --status --nonfunc --std=LinuxHost examples/status_app/page.blade examples/status_app/status.blade examples/status_app/driver.blade examples/status_app/app.blade
+blade inspect --status examples/meter/meter.blade examples/meter/main.blade
+blade inspect --status --std=LinuxHost examples/status_app/page.blade examples/status_app/status.blade examples/status_app/driver.blade examples/status_app/app.blade
 ```
 
-- Blade proves that a new meter starts at zero, `(== result (Meter 0))`,
-  and that reading it leaves it alone, `(unchanged meter)`. Both
-  postconditions of `Meters.tick` are `[unproved]` in this report. That
-  means the local audit didn't establish them, not that the full verifier
-  failed or that Blade found a counterexample.
+- A new meter starts at zero, `(== result (Meter 0))`. Reading the meter
+  leaves it alone, `(unchanged meter)`. Both postconditions of `Meters.tick`
+  are `[unproved]` in this report. The complete program still passes
+  `check`. Missing local evidence is not a counterexample.
 - Under `Status.save-card`, look for two `ensures [proved]` lines and
-  `invariant [proved] (<= i n)`. Both `Status.save-card` and `App.app`
-  have proved stack, heap and step limits. Other clauses remain open.
+  `invariant [proved] (<= i n)`. Under `Page.status-page`, compare the
+  requirement that the buffers be disjoint with the guarantee that the
+  result fits in `out`. Evidence for one does not establish the other.
 
-To require local evidence for every exported contract, use the legacy
-`audit --strict` report. This command
+### Require an explicit guarantee
+
+An export can omit `ensures`. To require a postcondition on every
+exported function, use `--require-export-evidence`. This command
 **should exit with status 6**:
 
 ```sh
-blade audit --strict --nonfunc --std=LinuxHost examples/status_app/page.blade examples/status_app/status.blade examples/status_app/driver.blade examples/status_app/app.blade
+blade check --require-export-evidence test/blade/nonfunc/entry.blade
 ```
 
-Look for `E006` in [page.blade](examples/status_app/page.blade). The
-local audit lacks evidence for `(<= result (len out))`, the requirement that the
-reported length fit in the output buffer. Unlike `--status`, `--strict` also
-requires all imports and rejects unproved exported struct invariants.
-Private clauses can still be unproved.
+[Probe.main](test/blade/nonfunc/entry.blade) has resource bounds but no
+postcondition. Look for `E006` at its contract. This option does not
+judge whether a postcondition is strong enough for your application.
 
 A proof covers the stated clause under its assumptions, including any
 explicit `trust` declarations. A test covers only the inputs it ran.
@@ -590,8 +595,8 @@ and checks both the return values and the resulting bits against a model.
 Run just seed 2, either through the compiler or with a saved executable:
 
 ```sh
-blade test --nonfunc --std test/property/model.blade --replay 2
-blade build --nonfunc --std test/property/model.blade -o build/bits
+blade test --std test/property/model.blade --replay 2
+blade build --std test/property/model.blade -o build/bits
 build/bits --seed 2
 ```
 
@@ -605,7 +610,7 @@ Some tests also accept the exact input. For example, the
 sort key and a B-tree operation. Replay these two bytes:
 
 ```sh
-blade build --nonfunc --std test/property/ordered.blade -o build/ordered
+blade build --std test/property/ordered.blade -o build/ordered
 build/ordered --hex 7f5b
 ```
 
@@ -618,15 +623,15 @@ a boundary comparison so the decoder accepts the first surrogate code point,
 which is invalid in UTF-8.
 
 ```sh
-blade test --nonfunc --std std/encoding/utf8.blade test/property/negative.blade --replay 7
+blade test --std std/encoding/utf8.blade test/property/negative.blade --replay 7
 ```
 
 The next two commands **should fail with exit status 1**. The first searches
 for a counterexample. The second replays the reported seed.
 
 ```sh
-blade test --mutant 33 --nonfunc --std std/encoding/utf8.blade test/property/negative.blade
-blade test --mutant 33 --nonfunc --std std/encoding/utf8.blade test/property/negative.blade --replay 7
+blade test --mutant 33 --std std/encoding/utf8.blade test/property/negative.blade
+blade test --mutant 33 --std std/encoding/utf8.blade test/property/negative.blade --replay 7
 ```
 
 Look for `test_killed 33` and `E142`. The [property test](test/property/negative.blade)
@@ -650,15 +655,15 @@ blade mutate --index 3 examples/meter/meter.blade
 ```
 
 Site 3 changes `(>= meter.ticks 100)` to `(> meter.ticks 100)`. At 100
-the guard now lets the count reach 101. Try the changed meter with
-invariant checking on:
+the guard now lets the count reach 101. Ask for an executable of the
+changed program:
 
 ```sh
-blade test --mutant 3 --nonfunc examples/meter/meter.blade examples/meter/main.blade
+blade test --mutant 3 examples/meter/meter.blade examples/meter/main.blade -o build/broken-meter
 ```
 
-Expect **exit status 6** and `E006`. The compiler rejects the change
-before the client runs.
+Expect **exit status 6** and `E006`. Verification fails before the client
+runs or an executable replaces the output file.
 
 To test every site in one file, build the [campaign runner](test/mutation/project.blade).
 Pass the path of the compiler, the file to change and the test program.
@@ -700,7 +705,7 @@ files and the output. Keep inputs and outputs separate.
 | --- | --- |
 | `blade check` | Verify source without writing an image. |
 | `blade build` | Run the same checks and publish the result to the path after `-o`. |
-| `blade verify` | Repeat the machine-code checks on a native executable without its source. |
+| `blade verify` | Repeat the native or GPU image checks without source. |
 | `blade inspect` | Read declarations, dependencies, assumptions and resource costs without requiring a complete proof. |
 | `blade test` | Build, verify and run inline tests or, if none, `main`. Return the exit status. |
 | `blade bench` | Build and verify once, then time repeated runs with program output suppressed. |
@@ -718,8 +723,8 @@ Use `--tests` to include inline tests, `--require-export-evidence` to
 require postconditions on exported functions and `--jobs=N` to use 1 to 8
 proof workers. Without `--cache=DIR` the verifier uses no disk cache.
 `--format=sexp` prints a summary of checked goals and cache hits after
-verification succeeds. The old `--nonfunc` and `--invariants` flags on
-`build` are redundant. Omitting them never skips verification.
+verification succeeds. A `no-clauses` count identifies functions with no
+functional obligations. That is not evidence for an unstated property.
 
 ```sh
 blade --help
@@ -728,7 +733,7 @@ blade check --jobs=2 --format=sexp examples/exprc/machine.blade
 blade check examples/meter/meter.blade examples/meter/main.blade
 ```
 
-A failed check leaves the existing executable, object file, header and
+A failed verification leaves the existing executable, object file, header and
 certificate unchanged. After verification, `build` stages each output
 beside its destination, then renames it into place. Use a writable parent
 directory and distinct regular files, not symbolic links. Each rename is
@@ -751,7 +756,7 @@ For a declaration query, supply the module and declaration name and the
 files needed to resolve imports.
 
 ```sh
-blade inspect examples/meter/meter.blade
+blade inspect --syntax examples/meter/meter.blade
 blade inspect --contracts examples/meter/meter.blade
 blade inspect --proofs --format=sexp examples/meter/meter.blade
 blade inspect --describe Meters.tick examples/meter/meter.blade
@@ -808,16 +813,33 @@ between requests. A changed revision must pass the verification gates
 before replacing the old image. Even when nothing changes, it checks the
 machine code and writes the executable again.
 
-For older scripts, `cost` still selects the cost report. `audit` retains
-its text reports, and `prove` and `audit --prove` retain their proof
-commands. Use `check` when you also need resource and native verification.
+### Check a GPU kernel without a device
+
+The [streaming triad](examples/gpu/triad_map.blade) uses four-wide loads.
+`check` verifies both target images in memory. `inspect --gpu` shows the
+launch, buffer bindings and access pattern. Use `build` to write one
+image and `verify` to check that image independently of the source.
+
+```sh
+blade check examples/gpu/triad_map.blade
+blade inspect --gpu examples/gpu/triad_map.blade
+blade build --target=spirv examples/gpu/triad_map.blade -o build/triad.spv
+blade build --target=ptx examples/gpu/triad_map.blade -o build/triad.ptx
+blade verify build/triad.spv
+blade verify build/triad.ptx
+```
+
+Look for `(load-widths 4)` and `(verified spirv ptx)`. These commands do
+not run the kernel. The host must enforce the checked launch and buffer
+requirements. See the [GPU guide](doc/gpu.md) for the supported kernel
+subset and the guarantees of the image verifier.
 
 ## Five examples to explore
 
 ### 1. Meter: test the last tick
 
-Will omitting `--nonfunc` let a broken meter reach the [client](examples/meter/main.blade)?
-Run just site 3:
+Can a boundary error reach the [client](examples/meter/main.blade)?
+Run site 3 without keeping an executable:
 
 ```sh
 blade test --mutant 3 examples/meter/meter.blade examples/meter/main.blade
@@ -835,7 +857,7 @@ through end of file and writes replies to standard output. It doesn't
 listen on a port.
 
 ```sh
-blade build --nonfunc --std=LinuxHost examples/status_app/page.blade examples/status_app/status.blade examples/status_app/driver.blade examples/status_app/app.blade -o build/status
+blade build --std=LinuxHost examples/status_app/page.blade examples/status_app/status.blade examples/status_app/driver.blade examples/status_app/app.blade -o build/status
 blade verify build/status
 ```
 
@@ -860,7 +882,7 @@ in place of [suspending effects](bench/async/effects.blade). Compare the
 checksum and the two-event replay with the earlier run.
 
 ```sh
-blade test --nonfunc --std bench/async/manual.blade bench/async/dst.blade
+blade test --std bench/async/manual.blade bench/async/dst.blade
 ```
 
 ### 4. FizzBuzz: print a sequence
@@ -870,11 +892,11 @@ connects it to standard input and output. Run the executable or use
 `test` to build, verify and run in one step.
 
 ```sh
-blade build --nonfunc --std=LinuxHost examples/fizzbuzz.blade -o build/fizzbuzz
+blade build --std=LinuxHost examples/fizzbuzz.blade -o build/fizzbuzz
 build/fizzbuzz
 blade verify build/fizzbuzz
 blade inspect --cost --std=LinuxHost examples/fizzbuzz.blade
-blade test --nonfunc --std=LinuxHost examples/fizzbuzz.blade
+blade test --std=LinuxHost examples/fizzbuzz.blade
 ```
 
 Look for 100 lines starting with `1`, `2`, `Fizz`, `4` and `Buzz`.
@@ -890,7 +912,7 @@ checks the image and deliberately damaged copies without booting the guest.
 Verifying the tool isn't a proof of the guest or the hardware it assumes.
 
 ```sh
-blade build --nonfunc examples/unikernel/image.blade examples/unikernel/metal.blade -o build/metal
+blade build examples/unikernel/image.blade examples/unikernel/metal.blade -o build/metal
 blade verify build/metal
 ./examples/unikernel/check.sh build
 ```
