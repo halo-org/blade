@@ -1,6 +1,6 @@
 (module GpuInterp
   (export gpu-fma gpu-div gpu-narrow gpu-widen gpu-scratch gpu-bytes simulate
-    analyze-kernel)
+    validate-kernel analyze-kernel)
   (import Kir)
 
   (const Sign u32 0x80000000)
@@ -224,6 +224,7 @@
       (let mask (- (u64 b.align) 1))
       (when
         (or
+          (== b.ty KType.Bool)
           (== size 0)
           (== b.length 0)
           (!= b.stride size)
@@ -889,17 +890,36 @@
 
     (fault s GpuFault.Capacity))
 
-  (contract run-kernel
-    (params
-      (k (ref Kernel))
-      (buffers (mut-slice u8))
-      (scratch (mut-slice u8))
-      (s (mut-ref GpuStats))
-      (proving bool)) (returns bool)
-    (uses (read k) (write buffers scratch s))
-    (bounds (stack 32768) (steps 4503599627370496)))
+  (contract map-transactions
+    (params (p (ref Plan)) (groups u32) (buf KBuffer) (binding u32)) (returns u64)
+    (uses (read p buf))
+    (bounds (stack 256) (steps 524288)))
 
-  (fn run-kernel (k buffers scratch s proving)
+  (fn map-transactions (p groups buf binding)
+    (when (== buf.space KSpace.Uniform) (return (* (/ (+ p.lanes 31) 32) groups)))
+    (let start (at p.regions binding address))
+    (let (mut total) 0)
+    (for r 0 64
+      (when (>= r groups) (return total))
+      (let repeats (+ 1 (/ (- (- (u64 groups) 1) r) 64)))
+      (for warp 0 32
+        (let first (* warp 32))
+        (when (< first p.lanes)
+          (let base (+ start (* (+ (* r p.lanes) first) buf.stride)))
+          (let (mut width) (- p.lanes first))
+          (when (> width 32) (set! width 32))
+          (let spans (/ (+ (& base 127) (* width buf.stride) 127) 128))
+          (set! total (+ total (* spans repeats))))))
+
+    total)
+
+  (contract prepare
+    (params (k (ref Kernel)) (p (mut-ref Plan)) (s (mut-ref GpuStats)) (proving bool))
+    (returns bool)
+    (uses (read k) (write p s))
+    (bounds (stack 16384) (steps 134217728)))
+
+  (fn prepare (k p s proving)
     (set! s.error 0)
     (set! s.pc 0)
     (set! s.cause 0)
@@ -911,9 +931,30 @@
     (set! s.transactions 0)
     (set! s.instructions 0)
     (set! s.barriers 0)
+    (when (not (plan-kernel k p s)) (return false))
+    (check-code k proving s))
+
+  (contract validate-kernel (params (k (ref Kernel)) (s (mut-ref GpuStats)))
+    (returns bool)
+    (uses (read k) (write s))
+    (bounds (stack 16384) (steps 268435456))
+    (ensures (== result (== s.error 0)) (implies result (<= s.shared-bytes k.shared))))
+
+  (fn validate-kernel (k s) (let (mut p) (type Plan)) (prepare k (mut-ref p) s true))
+
+  (contract run-kernel
+    (params
+      (k (ref Kernel))
+      (buffers (mut-slice u8))
+      (scratch (mut-slice u8))
+      (s (mut-ref GpuStats))
+      (proving bool)) (returns bool)
+    (uses (read k) (write buffers scratch s))
+    (bounds (stack 32768) (steps 4503599627370496)))
+
+  (fn run-kernel (k buffers scratch s proving)
     (let (mut p) (type Plan))
-    (when (not (plan-kernel k (mut-ref p) s)) (return false))
-    (when (not (check-code k proving s)) (return false))
+    (when (not (prepare k (mut-ref p) s proving)) (return false))
     (when (and proving (== k.tier KTier.Tier1Map))
       (set! s.instructions (* p.lanes k.groups k.count))
       (let n (u64 k.count))
@@ -922,10 +963,8 @@
         (let i (at k.code (+ j 1)))
         (when (memory-op i.op)
           (let b (at k.buffers i.a))
-          (let (mut per-group) (/ (+ p.lanes 31) 32))
-          (when (and (== b.space KSpace.Global) (> b.stride 4))
-            (set! per-group (/ (+ (* p.lanes b.stride) 127) 128)))
-          (set! s.transactions (+ s.transactions (* per-group k.groups)))))
+          (let spans (map-transactions (ref p) k.groups b i.a))
+          (set! s.transactions (+ s.transactions spans))))
 
       (return true))
     (let needed (* 16 p.cells))
