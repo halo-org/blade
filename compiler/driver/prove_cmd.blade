@@ -1,5 +1,6 @@
 (module ProveCmd
-  (export prove-loaded finish-ghosts proof-jobs recover link-ghosts)
+  (export finish-ghosts proof-jobs recover link-ghosts link-bundle prove-bundle
+    ProofSummary emit-summary)
   (import Cache Diag DirectContext GhostCheck GhostBundle Lex Parse ProofCache
     ProofDriver ProofKernel ProveSession ParallelProve Session SmtCore VcgenLower
     VcgenSsa X64)
@@ -11,6 +12,11 @@
     (nodes (slice Node))
     (facts (slice GhostFact))
     (directory (slice u8)))
+
+  (struct ProofSummary (open-record)
+    (checked u64)
+    (hits u64)
+    (empty u64))
 
   (struct Target
     (decl u32)
@@ -1037,16 +1043,20 @@
     (return
       (policy-digest "x86_64-linux" "blade" "checked" empty-list buffer header.policy)))
 
-  (contract verify-source (params (p (ref Program)) (work (mut-slice u8)) (jobs u64))
-    (returns u64)
+  (contract verify-source
+    (params
+      (p (ref Program))
+      (work (mut-slice u8))
+      (jobs u64)
+      (totals (mut-ref ProofSummary))) (returns u64)
     (uses
       (trust Session.linux-io ProveSession.scoped-address ParallelProve.scoped-address)
       linux
       (read p)
-      (write work))
+      (write work totals))
     (bounds (stack 1293864) (heap 0) (steps 4749543403812939815)))
 
-  (fn verify-source (p work jobs)
+  (fn verify-source (p work jobs totals)
     (when (< (len work) 16777216)
       (return (problem "unproved: proof workspace exhausted")))
     (let targets (view-as Target (window work 2621440 524288)))
@@ -1084,13 +1094,18 @@
       (set! b.hits (+ b.hits session.hits))
       (let _ (session-close (mut-ref session) (== status 0))))
     (when (!= status 0) (return status))
-    (return (summary (ref b))))
+    (set! totals.checked (+ totals.checked b.checked))
+    (set! totals.hits (+ totals.hits b.hits))
+    (set! totals.empty (+ totals.empty b.empty))
+    (return 0))
 
-  (contract summary (params (b (ref Batch))) (returns u64)
+  (contract emit-summary (params (b (ref ProofSummary))) (returns u64)
     (uses (trust Session.linux-io) linux (read b))
-    (bounds (stack 472) (heap 0) (steps 679481659)))
+    (bounds (stack 472) (heap 0) (steps 679481659))
+    (requires (<= b.hits b.checked))
+    (ensures (<= result 4095) (unchanged b)))
 
-  (fn summary (b)
+  (fn emit-summary (b)
     (let (mut data) (type (array u8 192)))
     (let (mut buffer) (type Buffer (Buffer data 0 false)))
     (let out (mut-ref buffer))
@@ -1198,56 +1213,247 @@
         "invalid ghost term or declaration")
       (let _ (exit-group 4))))
 
-  (contract prove-loaded
-    (params (c (mut-ref Driver)) (tokens (mut-slice Token)) (jobs u64)) (returns u64)
+  (contract statement-end (params (p (ref Program)) (d u32)) (returns u32)
+    (uses (read p))
+    (bounds (stack 56) (steps 4096)))
+
+  (fn statement-end (p d)
+    (let end (at p.nodes d end))
+    (when (!= (at p.nodes d kind) Tok.GhostFn) (return end))
+    (let (mut i) (+ d 2))
+    (for j 0 16
+      (invariant (<= j 16))
+      (when (>= i end) (return 0))
+      (when (== (at p.nodes i kind) Tok.Ensures) (return (at p.nodes i end)))
+      (set! i (at p.nodes i end)))
+
+    (return 0))
+
+  (contract append-statement
+    (params (p (ref Program)) (d u32) (scan (mut-ref Scan)) (o (mut-ref Buffer)))
+    (returns bool)
+    (uses (read p) (write scan o))
+    (bounds (stack 808) (steps 18000000000000)))
+
+  (fn append-statement (p d scan o)
+    (let (mut name) (type (array u8 256)))
+    (let width (identity p d name))
+    (when (== width 0) (return false))
+    (le o width 4)
+    (append o (window name 0 width))
+    (let end (statement-end p d))
+    (when (or (<= end d) (> end (len p.nodes))) (return false))
+    (let n (u64 (- end d)))
+    (assert (<= n 1048576))
+    (for index 0 n
+      (invariant (<= index n))
+      (let i (+ d (u32 index)))
+      (let node (at p.nodes i))
+      (let (mut stop) node.end)
+      (when (== d i) (set! stop end))
+      (when (> (+ o.used 12) (len o.data)) (return false))
+      (let header (view-as u32 (window o.data o.used 12)))
+      (set! (at header 0) node.kind)
+      (set! (at header 1) (- stop i))
+      (set! (at header 2) node.size)
+      (set! o.used (+ o.used 12))
+      (append o (window p.src node.start node.size))
+      (when o.error (return false))
+      (when (and (!= i d) (not (dependency p 0 (at p.facts i binding) scan)))
+        (return false)))
+
+    (when (== (at p.nodes d kind) Tok.Contract)
+      (let base (lower-signature p.nodes p.facts d))
+      (when (or (== base 0) (not (dependency p 0 base scan))) (return false)))
+    (return true))
+
+  (contract statement (params (p (ref Program)) (d u32) (o (mut-ref Buffer)))
+    (returns bool)
+    (uses (read p) (write o))
+    (bounds (stack 20344) (steps 1200000000000000)))
+
+  (fn statement (p d o)
+    (let (mut scan) (type Scan))
+    (when (not (dependency p 0 d (mut-ref scan))) (return false))
+    (for i 0 64
+      (invariant (<= i 64))
+      (when (>= i scan.size) (return true))
+      (let decl (at scan.rows i decl))
+      (when (not (append-statement p decl (mut-ref scan) o)) (return false)))
+
+    (return true))
+
+  (contract same-statements
+    (params (name (slice u8)) (bytes (slice u8)) (rows (mut-slice u8))) (returns bool)
+    (uses (read name bytes) (write rows))
+    (bounds (stack 1424) (steps 60000000000)))
+
+  (fn same-statements (name bytes rows)
+    (let (mut key) (type (array u8 32)))
+    (let (mut digest) (type (array u8 32)))
+    (sha256 name key)
+    (sha256 bytes digest)
+    (for i 0 128
+      (invariant (<= i 128))
+      (let base (* i 65))
+      (when (== (at rows base) 0)
+        (set! (at rows base) 1)
+        (for k 0 32
+          (invariant (<= k 32))
+          (set! (at rows (+ base 1 k)) (at key k))
+          (set! (at rows (+ base 33 k)) (at digest k)))
+
+        (return true))
+      (when (same-bytes key (window rows (+ base 1) 32))
+        (return (same-bytes digest (window rows (+ base 33) 32)))))
+
+    (return false))
+
+  (contract statement-interfaces
+    (params
+      (p (ref Program))
+      (evidence bool)
+      (rows (mut-slice u8))
+      (scratch (mut-slice u8))) (returns u64)
+    (uses linux (read p) (write rows scratch))
+    (bounds (stack 20608) (steps 1500000000000000000)))
+
+  (fn statement-interfaces (p evidence rows scratch)
+    (let compare (== (len rows) 8320))
+    (let n (len p.files))
+    (assert (<= n 128))
+    (let (mut root) (type u32 0))
+    (let (mut bytes) (Buffer scratch 0 false))
+    (for i 0 n
+      (invariant (<= i n))
+      (set! bytes.used 0)
+      (let (mut exports) (+ root 2))
+      (when (== (at p.nodes exports kind) Tok.Pure) (set! exports (+ exports 1)))
+      (let limit (u64 (at p.nodes exports end)))
+      (let start (+ (u64 exports) 1))
+      (assert (<= limit 1048576))
+      (for j start limit
+        (invariant (>= j start))
+        (when (== (at p.nodes j kind) Tok.Name)
+          (let sym (at p.facts j symbol))
+          (let (mut d) (at p.facts sym slot))
+          (when (== (at p.nodes d kind) Tok.Fn) (set! d (at p.facts d binding)))
+          (let k (at p.nodes d kind))
+          (when (and (== k Tok.Contract) evidence (!= (at p.facts d binding) 0))
+            (let sig (lower-signature p.nodes p.facts d))
+            (when
+              (or
+                (== sig 0)
+                (not (or (has-clause p sig Tok.Ensures) (has-clause p d Tok.Ensures))))
+              (return
+                (failure false p d d
+                  "exported function has no postcondition evidence"))))
+          (when
+            (and compare
+              (or
+                (== k Tok.Contract)
+                (== k Tok.GhostFn)
+                (== k Tok.SpecFn)
+                (== k Tok.GhostEnum)))
+            (when (not (statement p d (mut-ref bytes)))
+              (diag-header 9 "manifest statement interface capacity exceeded")
+              (return 9)))))
+
+      (when compare
+        (let name (spelling p (+ root 1)))
+        (when (not (same-statements name (window bytes.data 0 bytes.used) rows))
+          (diag-header-item 4 "provider " name
+            " has inconsistent statements across manifest rows")
+          (return 4)))
+      (set! root (at p.nodes root end)))
+
+    (return 0))
+
+  (contract link-bundle (params (c (mut-ref Driver)) (tokens (mut-slice Token)))
+    (returns u64)
+    (uses linux (write c tokens))
+    (bounds (stack 18392) (steps 3700000000000000))
+    (requires
+      (<= c.file-count 128)
+      (<= c.file-count (len c.files))
+      (<= c.size (len c.source))
+      (>= (len c.cache-memory) 54525960))
+    (ensures (== (== result 0) (== c.ghost-link 4))))
+
+  (fn link-bundle (c tokens)
+    (set! c.ghost-link 0)
+    (let code
+      (link-source
+        (window c.files 0 c.file-count)
+        (window c.source 0 c.size) c.paths c.cache-memory tokens
+        (view-as u8 c.values)))
+    (when (!= code 0) (return code))
+    (set! c.ghost-link 4)
+    (return 0))
+
+  (contract link-source
+    (params
+      (files (slice SourceFile))
+      (src (slice u8))
+      (paths (slice u8))
+      (memory (mut-slice u8))
+      (tokens (mut-slice Token))
+      (workspace (mut-slice u8))) (returns u64)
+    (uses linux (read files src paths) (write memory tokens workspace))
+    (bounds (stack 18272) (steps 3699999999999700)))
+
+  (fn link-source (files src paths memory tokens workspace)
+    (let count (at (view-as u64 memory) 0))
+    (when (or (< count 4) (> count 1048576))
+      (return (problem "unproved: invalid proof bundle")))
+    (let nodes (window (view-as Node (window memory 8 20971520)) 0 count))
+    (let facts (view-as GhostFact (window memory 20971528 33554432)))
+    (let index (view-as u32 tokens))
+    (let issue
+      (link-ghosts src nodes facts (view-as Node (window workspace 0 20971520)) index))
+    (when (!= issue.code GhostError.Ok)
+      (diag-header 4 (ghost-message issue.code))
+      (source-span files paths src nodes issue.node "invalid ghost term or declaration")
+      (return 4))
+    (return 0))
+
+  (contract prove-bundle
+    (params
+      (c (mut-ref Driver))
+      (tokens (mut-slice Token))
+      (jobs u64)
+      (totals (mut-ref ProofSummary))
+      (evidence bool)
+      (rows (mut-slice u8))) (returns u64)
     (uses
       (trust Session.linux-io ProveSession.scoped-address ParallelProve.scoped-address)
       linux
-      (write c tokens))
-    (bounds (stack 1294472) (heap 0) (steps 4847446780232463672))
+      (write c tokens rows totals))
+    (bounds (stack 1294384) (heap 0) (steps 4850000000000000000))
     (requires
       (<= c.file-count 128)
       (<= c.file-count (len c.files))
       (<= c.size (len c.source)))
-    (ensures (implies (== result 0) (> c.file-count 0)) (<= result 4095)))
+    (ensures (== c.ghost-link (u8 0)) (<= result 4095)))
 
-  (fn prove-loaded (c tokens jobs)
-    (let files (window c.files 0 c.file-count))
-    (let src (window c.source 0 c.size))
-    (let n (recover files src c.nodes tokens))
-    (when (== n 0) (return (problem "unproved: could not recover checked sources")))
-    (let facts (window (view-as GhostFact c.values) 0 n))
-    (return
-      (prove-recovered files src c.nodes n facts
-        (view-as u32 c.cache-memory) c.paths c.cache-dir jobs)))
-
-  (contract prove-recovered
-    (params
-      (files (slice SourceFile))
-      (src (slice u8))
-      (raw (mut-slice Node))
-      (n u64)
-      (facts (mut-slice GhostFact))
-      (work (mut-slice u32))
-      (paths (slice u8))
-      (directory (slice u8))
-      (jobs u64)) (returns u64)
-    (uses
-      (trust Session.linux-io ProveSession.scoped-address ParallelProve.scoped-address)
-      linux
-      (read files src paths directory)
-      (write raw facts work))
-    (bounds (stack 1294248) (heap 0) (steps 4753205000000000000))
-    (requires (<= n 1048576) (<= n (len raw)) (>= (len work) 8388608)))
-
-  (fn prove-recovered (files src raw n facts work paths directory jobs)
-    (let nodes (type (slice Node) (window raw 0 n)))
-    (let scratch (view-as Node (window work 3145728 5242880)))
-    (let report (link-ghosts src nodes facts scratch (window work 0 3145728)))
-    (when (!= report.code GhostError.Ok)
-      (let status (problem (ghost-message report.code)))
-      (source-span files paths src nodes report.node
-        "invalid ghost term or declaration")
-      (return status))
-    (let input (Program src files paths nodes facts directory))
-    (return (verify-source (ref input) (view-as u8 work) jobs))))
+  (fn prove-bundle (c tokens jobs totals evidence rows)
+    (let linked (== c.ghost-link 4))
+    (set! c.ghost-link 0)
+    (when (not linked) (return (problem "unproved: missing proof bundle")))
+    (let memory (window c.cache-memory 0 54525960))
+    (let count (at (view-as u64 memory) 0))
+    (let tree (view-as Node (window memory 8 20971520)))
+    (let facts (view-as GhostFact (window memory 20971528 33554432)))
+    (let files (- c.file-count (u64 c.has-tests)))
+    (when (== files 0) (return (problem "unproved: empty proof bundle")))
+    (let size (at c.files (- files 1) end))
+    (let input
+      (Program
+        (window c.source 0 size)
+        (window c.files 0 files) c.paths
+        (window tree 0 count)
+        (window facts 0 count) c.cache-dir))
+    (when (or evidence (!= (len rows) 0))
+      (let rc (statement-interfaces (ref input) evidence rows (view-as u8 tokens)))
+      (when (!= rc 0) (return rc)))
+    (return (verify-source (ref input) (view-as u8 c.values) jobs totals))))

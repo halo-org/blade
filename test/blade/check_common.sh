@@ -27,7 +27,7 @@ check_workspace() {
 # Pass the build directory as a single argument, including embedded spaces.
 build_entry() (
     set +f
-    "$1/blade_rel" build compiler/syntax/lex.blade compiler/syntax/parse.blade std/encoding/io.blade \
+    "$1/blade_rel" --internal-release compiler/syntax/lex.blade compiler/syntax/parse.blade std/encoding/io.blade \
         std/system/fd_io.blade test/blade/support.blade test/runner/process.blade \
         test/runner/fixtures.blade test/runner/tree.blade test/runner/boot_files.blade \
         test/runner/workspace.blade test/runner/library.blade test/runner/entry/*.blade -o "$2"

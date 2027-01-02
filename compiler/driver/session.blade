@@ -1,9 +1,145 @@
 (module Session
-  (export save io-error write-all read-source read-command ProofTape begin-tapes
+  (export save publish io-error write-all read-source read-command ProofTape begin-tapes
     store-proof next-proof replay-tape)
   (import X64 Diag Mir Kernel Vcgen)
 
   (axiom linux-io (bounded-read-write-prefix) (negative-error-status))
+
+  (axiom artifact-status
+    (nr 262)
+    (args folder path info flags)
+    (pre (c_string path) (writable info 144) (== flags 256))
+    (post (or (negative_errno rax 1 4095) (and (== rax 0) (stat_mode_at info 24)))))
+
+  (axiom install-artifact
+    (nr 264)
+    (args folder temporary destination-folder destination)
+    (pre (c_string temporary) (c_string destination) (== folder destination-folder))
+    (post
+      (or
+        (negative_errno rax 1 4095)
+        (and (== rax 0) (atomic_rename temporary destination)))))
+
+  (axiom discard-artifact
+    (nr 263)
+    (args folder temporary flags)
+    (pre (c_string temporary) (== flags 0))
+    (post (or (negative_errno rax 1 4095) (and (== rax 0) (unlinked temporary)))))
+
+  (const Cwd u64 4294967196)
+
+  (struct PendingFile
+    (temporary (array u8 4096))
+    (target (array u8 4096)))
+
+  (contract discard (params (file (ref PendingFile))) (returns unit)
+    (uses linux (syscall discard-artifact) (read file))
+    (bounds (stack 40) (steps 96)))
+
+  (fn discard (file) (let _ (syscall3 263 Cwd (ptr file.temporary) 0)))
+
+  (contract commit-file (params (file (ref PendingFile))) (returns u64)
+    (uses linux (syscall install-artifact) (read file))
+    (bounds (stack 72) (steps 256)))
+
+  (fn commit-file (file)
+    (let status (syscall4 264 Cwd (ptr file.temporary) Cwd (ptr file.target)))
+    (when (!= status 0) (discard file))
+    (return (neg-errno status)))
+
+  (contract stage-file
+    (params (file (mut-ref PendingFile)) (path (slice u8)) (o (ref Buffer)) (mode u64))
+    (returns u64)
+    (uses linux (trust linux-io) (syscall artifact-status) (read path o) (write file))
+    (bounds (stack 520) (steps 5000000000)))
+
+  (fn stage-file (file path o mode)
+    (let n (len path))
+    (when (>= n 4096) (return 36))
+    (when (== n 0) (return 2))
+    (let (mut base) (type u64 0))
+    (assert (<= n 4095))
+    (for i 0 n
+      (invariant (<= i n))
+      (let b (at path i))
+      (when (== b 0) (return 22))
+      (set! (at file.target i) b)
+      (set! (at file.temporary i) b)
+      (when (== b 47) (set! base (+ i 1))))
+
+    (set! (at file.target n) 0)
+    (when (== base n) (return 21))
+    (when (> (+ base 24) 4096) (return 36))
+    (let (mut stat) (type (array u32 36)))
+    (let rc (syscall4 262 Cwd (ptr file.target) (ptr (view-as u8 stat)) 256))
+    (when (== rc 0)
+      (let kind (& (at stat 6) 0xf000))
+      (when (== kind 0xa000) (return 40))
+      (when (== kind 0x4000) (return 21))
+      (when (!= kind 0x8000) (return 22))
+      (let probe (openat Cwd file.target 0xa0801 0))
+      (when (< probe 0) (return (neg-errno probe)))
+      (let closed (close probe))
+      (when (!= closed 0) (return (neg-errno closed))))
+    (when (and (< rc 0) (!= (neg-errno rc) 2)) (return (neg-errno rc)))
+    (let label ".blade-")
+    (for i 0 7
+      (invariant (<= i 7))
+      (set! (at file.temporary (+ base i)) (at label i)))
+
+    (set! (at file.temporary (+ base 23)) 0)
+    (let (mut ts) (type (array u64 2)))
+    (when (!= (clock_gettime 1 ts) 0) (return 5))
+    (let tick (+ (* (at ts 0) 1000000000) (at ts 1)))
+    (let hex "0123456789abcdef")
+    (for turn 0 16
+      (invariant (<= turn 16))
+      (let nonce (+ tick turn))
+      (for j 0 16
+        (invariant (<= j 16))
+        (set! (at file.temporary (+ base 7 j)) (at hex (& (>> nonce (* 4 j)) 15))))
+
+      (let fd (openat Cwd file.temporary 0xa08c1 mode))
+      (when (and (< fd 0) (!= (neg-errno fd) 17)) (return (neg-errno fd)))
+      (when (>= fd 0)
+        (let err (write-all fd (window o.data 0 o.used)))
+        (let closed (close fd))
+        (when (and (== err 0) (== closed 0)) (return 0))
+        (discard file)
+        (when (!= err 0) (return err))
+        (return (neg-errno closed))))
+
+    (return 17))
+
+  (contract publish
+    (params
+      (path (slice u8))
+      (image (ref Buffer))
+      (mode u64)
+      (side (slice u8))
+      (appendix (ref Buffer))
+      (what (slice u8))) (returns u64)
+    (uses linux (trust linux-io) (read path image side appendix what))
+    (bounds (stack 16984) (steps 11000000000))
+    (ensures (or (== result 0) (== result 2)) (implies (== result 0) (> (len path) 0))))
+
+  (fn publish (path image mode side appendix what)
+    (let (mut primary) (type PendingFile))
+    (let (mut secondary) (type PendingFile))
+    (let rc (stage-file (mut-ref primary) path image mode))
+    (when (!= rc 0) (return (io-error path "could not write output file" rc)))
+    (when (!= (len side) 0)
+      (let err (stage-file (mut-ref secondary) side appendix 420))
+      (when (!= err 0)
+        (discard (ref primary))
+        (return (io-error side what err)))
+      (let status (commit-file (ref secondary)))
+      (when (!= status 0)
+        (discard (ref primary))
+        (return (io-error side what status))))
+    (let status (commit-file (ref primary)))
+    (when (!= status 0) (return (io-error path "could not write output file" status)))
+    (return 0))
 
   (struct ProofTape (open-record)
     (imports u64)

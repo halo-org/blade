@@ -1,0 +1,132 @@
+(module UnifiedCliTests
+  (export main)
+  (import NativeTest Process)
+
+  (contract run
+    (params (s (mut-ref Launch)) (cc (slice u8)) (cmd (slice u8)) (status u64))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (read cc cmd) (write s))
+    (bounds (stack 131072) (heap 4194304) (steps 144115188075855872)))
+
+  (fn run (s cc cmd status)
+    (execute s (args cc cmd) status)
+    (when (!= status 0)
+      (require s (== (len s.output) 0) "failure published a success report")))
+
+  (contract intact (params (s (ref Launch)) (file (slice u8))) (returns unit)
+    (uses linux (read s file))
+    (bounds (stack 16384) (heap 16777216) (steps 4398046511104)))
+
+  (fn intact (s file)
+    (need (same (load (path s file)) "before") "failed build replaced an artifact"))
+
+  (contract gates (params (s (mut-ref Launch)) (cc (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (read cc) (write s))
+    (bounds (stack 262144) (heap 536870912) (steps 3458764513820540928)))
+
+  (fn gates (s cc)
+    (let app (path s "@/app"))
+    (let prefix
+      "(module App (export main) (import) (contract main (params) (returns u64) (uses) (bounds (stack 128) (steps 512)) (ensures (== result 1))) (fn main () 1) ")
+    (save app (join prefix "(ghost-fn broken (params) (ensures false) (show true)))"))
+    (save (path s "@/out") "before")
+    (save (path s "@/one.h") "before")
+    (save (path s "@/proof") "before")
+    (run s cc "check --jobs=2 --format=sexp @/app" 6)
+    (require s (has s.errors "broken") "private law skipped by check")
+    (run s cc "build --cache=@ --jobs=8 @/app -o @/out" 6)
+    (intact s "@/out")
+    (run s cc "build --emit=obj --emit-header=@/one.h @/app -o @/out" 6)
+    (intact s "@/out")
+    (intact s "@/one.h")
+    (run s cc "build --certificate=@/proof @/app -o @/out" 6)
+    (intact s "@/out")
+    (intact s "@/proof")
+    (save app
+      "(module App (export main) (import) (contract main (params) (returns u64) (uses) (bounds (stack 128) (steps 1))) (fn main () 1))")
+    (run s cc "check --format=sexp @/app" 53)
+    (run s cc "build @/app -o @/out" 53)
+    (intact s "@/out")
+    (save app (join prefix ")"))
+    (run s cc "build --certificate=@/missing/proof @/app -o @/out" 2)
+    (intact s "@/out")
+    (run s cc "build --certificate=@/proof @/app -o @/missing/out" 2)
+    (intact s "@/proof")
+    (run s cc "check --jobs=1 --require-export-evidence --format=sexp --cache=@ @/app"
+      0)
+    (require s (has s.output "(checked 1)") "expected proof summary")
+    (run s cc "build --jobs=8 --format=sexp --cache=@ @/app -o @/out" 0)
+    (require s (has s.output "(hits 1)") "cross-command cache miss")
+    (run s cc "verify @/out" 0)
+    (run s cc "build --target=arm64 @/app -o @/unused" 1)
+    (run s cc "build --target=wasm32 @/app -o @/unused" 1)
+    (run s cc "trace @/app -o @/unused" 1)
+    (run s cc "inspect --syntax @/app" 0)
+    (require s (has s.output "(module App") "missing syntax view")
+    (run s cc "inspect --assumptions --format=sexp @/app" 0)
+    (require s (has s.output "(assumptions ") "missing assumptions view")
+    (run s cc "inspect --status --format=sexp @/app" 0)
+    (require s (has s.output "(status ") "missing status view")
+    (run s cc "inspect --cost --format=sexp @/app" 0)
+    (require s (has s.output "(cost App.main") "missing cost"))
+
+  (contract manifest-rows (params (s (mut-ref Launch)) (cc (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (read cc) (write s))
+    (bounds (stack 262144) (heap 268435456) (steps 2305843009213693952)))
+
+  (fn manifest-rows (s cc)
+    (let selected (path s "@/second"))
+    (let prefix
+      "(module Alpha (pure) (export f g) (import) (contract f (params (n u64)) (returns u64) (uses) (ensures (== result n))) ")
+    (let alt (join prefix "(fn f (n) (return n)) (ghost-fn g (params (x u64)) "))
+    (save
+      (path s "@/first")
+      (join prefix
+        "(fn f (n) n) (ghost-fn g (params (x u64)) (ensures (== x x)) (show (== x x))))"))
+    (save selected (join alt "(ensures (== x x)) (show true)))"))
+    (save
+      (path s "@/law")
+      "(module Law (export main) (import Alpha) (contract main (params) (returns u64) (uses)) (fn main () (f 0)) (ghost-fn hidden (params (n u64)) (ensures (== (Alpha.f n) n)) (by Alpha.f n)))")
+    (save
+      (path s "@/matrix")
+      "(module Rows (export) (import) (rows (row left x86_64-linux release) (row right x86_64-linux release (flag other))) (source Alpha \"first\" (not (flag other))) (source Alpha \"second\" (flag other)) (source Law \"law\" true))")
+    (let all "check --manifest @/matrix --all-rows")
+    (let one "check --manifest @/matrix --row right")
+    (let build "build --manifest @/matrix --row right -o @/row-out")
+    (run s cc all 0)
+    (run s cc build 0)
+    (run s cc "verify @/row-out" 0)
+    (run s cc "check --require-export-evidence --manifest @/matrix --row left" 6)
+    (save selected (join alt "(ensures true) (show true)))"))
+    (run s cc one 0)
+    (run s cc all 4)
+    (require s (has s.errors "inconsistent statements") "law fingerprint omitted")
+    (save selected
+      (join alt
+        "(ensures (== x x)) (show true)) (ghost-fn broken (params) (ensures false) (show true)))"))
+    (save (path s "@/row-out") "before")
+    (run s cc one 6)
+    (run s cc all 6)
+    (run s cc build 6)
+    (intact s "@/row-out")
+    (run s cc "check --manifest @/matrix --row left" 0))
+
+  (contract main (params) (returns u64)
+    (uses (trust Process.scoped-address) linux)
+    (bounds (stack 1048576) (heap 4294967296) (steps 18446744073709551615)))
+
+  (fn main ()
+    (need (== (argc) 2) "pass a fresh workspace path")
+    (let (mut workspace) (type Launch))
+    (start (mut-ref workspace) (argv 1))
+    (for i 0 2
+      (invariant (<= i 2))
+      (let (mut s) (type Launch))
+      (start
+        (mut-ref s)
+        (path (ref workspace) (choose-text (== i 0) "@/dev" "@/release")))
+      (let cc (choose-text (== i 0) dev release))
+      (gates (mut-ref s) cc)
+      (manifest-rows (mut-ref s) cc))
+
+    (return 0)))
