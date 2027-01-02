@@ -78,45 +78,106 @@
       (return "floating-point data cannot control a branch, loop or address"))
     "invalid kernel declaration or annotation")
 
+  (contract valid-path (params (s (ref GpuStats)) (n u32)) (returns bool)
+    (uses (read s))
+    (bounds (stack 24) (steps 128))
+    (ensures (implies result (and (<= s.cause 256) (<= s.guard 256) (<= s.pc 256)))))
+
+  (fn valid-path (s n)
+    (and
+      (== s.error GpuFault.Divergent)
+      (!= s.cause 0)
+      (< s.cause s.guard)
+      (< s.guard s.pc)
+      (<= s.pc n)
+      (<= n 256)))
+
+  (contract source-link (params (i KInst) (id u64) (parent (slice u16))) (returns u32)
+    (uses (read i parent))
+    (bounds (stack 40) (steps 256))
+    (requires (> id 0) (<= id (len parent)))
+    (ensures (< result id)))
+
+  (fn source-link (i id parent)
+    (let mem (and (>= i.op KOp.Load) (<= i.op KOp.Store4)))
+    (when (and (not mem) (!= i.op KOp.Merge) (< i.a id) (!= (at parent i.a) 0))
+      (return i.a))
+    (when (and (< i.b id) (!= (at parent i.b) 0)) (return i.b))
+    (when (and (< i.c id) (!= (at parent i.c) 0)) (return i.c))
+    0)
+
+  (contract build-links
+    (params (k (ref Kernel)) (parent (mut-slice u16)) (cause u32) (guard u64))
+    (returns unit)
+    (uses (read k) (write parent))
+    (bounds (stack 112) (steps 80000))
+    (requires (<= cause 256) (<= guard 256) (>= (len parent) 257))
+    (ensures (== (len parent) (old (len parent)))))
+
+  (fn build-links (k parent cause guard)
+    (set! (at parent cause) (u16 cause))
+    (assert (<= guard 256))
+    (for j 0 guard
+      (let id (+ (u64 cause) j 1))
+      (when (> id guard) (return unit))
+      (let src (source-link (at k.code id) id parent))
+      (set! (at parent id) (u16 src)))
+
+    unit)
+
+  (contract next-link (params (parent (slice u16)) (id u32)) (returns u32)
+    (uses (read parent))
+    (bounds (stack 24) (steps 48))
+    (ensures (implies (>= id (len parent)) (== result 0))))
+
+  (fn next-link (parent id) (when (>= id (len parent)) (return 0)) (u32 (at parent id)))
+
+  (contract follow-links
+    (params (parent (slice u16)) (guard u32) (cause u32) (path (mut-slice u32)))
+    (returns u32)
+    (uses (read parent) (write path))
+    (bounds (stack 80) (steps 32000))
+    (ensures (<= result (len path)) (== (len path) (old (len path)))))
+
+  (fn follow-links (parent guard cause path)
+    (let (mut id) (type u32 guard))
+    (for j 1 256
+      (when (>= j (len path)) (return 0))
+      (when (== id 0) (return 0))
+      (set! (at path j) id)
+      (when (== id cause) (return (u32 (+ j 1))))
+      (set! id (next-link parent id)))
+
+    0)
+
+  (contract trace-valid
+    (params (k (ref Kernel)) (pc u32) (guard u32) (cause u32) (path (mut-slice u32)))
+    (returns u32)
+    (uses (read k) (write path))
+    (bounds (stack 720) (steps 126000))
+    (requires (> (len path) 0) (<= guard 256) (<= cause 256))
+    (ensures
+      (<= result (len path))
+      (implies (!= result 0) (> (len path) 0))
+      (implies (!= result 0) (== (at path 0) pc))))
+
+  (fn trace-valid (k pc guard cause path)
+    (let (mut parent) (type (array u16 257)))
+    (build-links k parent cause (u64 guard))
+    (let n (follow-links parent guard cause path))
+    (set! (at path 0) pc)
+    n)
+
   (contract gpu-taint-path
     (params (k (ref Kernel)) (s (ref GpuStats)) (path (mut-slice u32))) (returns u32)
     (uses (read k s) (write path))
-    (bounds (stack 1160) (steps 131072))
+    (bounds (stack 776) (steps 131072))
     (ensures (<= result (len path)) (implies (!= result 0) (== (at path 0) s.pc))))
 
   (fn gpu-taint-path (k s path)
-    (when
-      (or
-        (!= s.error GpuFault.Divergent)
-        (== s.cause 0)
-        (>= s.cause s.guard)
-        (>= s.guard s.pc)
-        (> s.pc k.count)
-        (> k.count 256))
-      (return 0))
-    (let (mut parent) (type (array u32 257)))
-    (set! (at parent s.cause) s.cause)
-    (let guard (u64 s.guard))
-    (assert (<= guard 256))
-    (for j 0 guard
-      (let id (+ j 1))
-      (when (> id s.cause)
-        (let i (at k.code id))
-        (let mem (and (>= i.op KOp.Load) (<= i.op KOp.Store4)))
-        (when (and (< i.c id) (!= (at parent i.c) 0)) (set! (at parent id) i.c))
-        (when (and (< i.b id) (!= (at parent i.b) 0)) (set! (at parent id) i.b))
-        (when (and (not mem) (!= i.op KOp.Merge) (< i.a id) (!= (at parent i.a) 0))
-          (set! (at parent id) i.a))))
-
-    (set! (at parent s.pc) s.guard)
-    (let (mut id) s.pc)
-    (for j 0 256
-      (when (or (>= j (len path)) (== id 0)) (return 0))
-      (set! (at path j) id)
-      (when (== id s.cause) (return (u32 (+ j 1))))
-      (set! id (at parent id)))
-
-    0)
+    (when (not (valid-path s k.count)) (return 0))
+    (when (== (len path) 0) (return 0))
+    (trace-valid k s.pc s.guard s.cause path))
 
   (contract fail (params (s (mut-ref GpuStats)) (code u32)) (returns bool)
     (uses (write s))
