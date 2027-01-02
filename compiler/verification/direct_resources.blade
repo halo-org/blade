@@ -941,7 +941,9 @@
     (factor u64)
     (trip u64)
     (forks u64)
-    (step-terms StepPoly))
+    (step-terms StepPoly)
+    (meter u64)
+    (permits u64))
 
   (contract commit-charge (params (acc (mut-ref Account)) (total u64) (work u64))
     (returns unit)
@@ -2208,11 +2210,207 @@
     (when (or (!= cursor param) (>= arg end)) (return MaxCost))
     (byte-ceiling c d arg Limit.Probe))
 
+  (contract work-error (params (c (ref Driver)) (d u64) (site u64)) (returns unit)
+    (uses linux (read c))
+    (bounds (stack 808) (steps 1610612800)))
+
+  (fn work-error (c d site)
+    (reject-steps c d site "invalid linear work budget or untracked use"
+      "debit the guarded work member on entry; forward the same exclusive reference without aliasing or replenishing it"))
+
+  (contract work-member (params (c (ref Driver)) (ty u64)) (returns u64)
+    (uses linux (read c))
+    (bounds (stack 984) (steps 281474976710656)))
+
+  (fn work-member (c ty)
+    (when (not (kind-is c ty Tok.Name)) (return 0))
+    (let d (find-decl c ty))
+    (when (or (zero-word d) (not (kind-is c d Tok.Struct))) (return 0))
+    (let member (members c d))
+    (when (or (>= member (next c d)) (!= (next c member) (next c d))) (return 0))
+    (let value (next-index member))
+    (when (or (not (kind-is c value Tok.Name)) (not (equal (word c value) "u64")))
+      (return 0))
+    member)
+
+  (contract debit-at (params (c (ref Driver)) (group u64) (key u64) (member u64))
+    (returns u64)
+    (uses linux (read c))
+    (bounds (stack 1192) (steps 1099511627776)))
+
+  (fn debit-at (c group key member)
+    (let check (next-index group))
+    (when (or (> (+ check 9) (next c group)) (not (kind-is c group Tok.Body)))
+      (return 0))
+    (let dst (second-index check))
+    (let update (+ check 4))
+    (when
+      (not
+        (and
+          (kind-is c check Tok.Assert)
+          (kind-is c (next-index check) Tok.Ge)
+          (kind-is c dst Tok.Name)
+          (kind-is c (+ check 3) Tok.Integer)
+          (kind-is c update Tok.Set)
+          (kind-is c (+ check 5) Tok.Name)
+          (kind-is c (+ check 6) Tok.Sub)
+          (kind-is c (+ check 7) Tok.Name)
+          (kind-is c (+ check 8) Tok.Integer)
+          (== (next c check) update)
+          (== (next c update) (+ check 9))
+          (== (next c (next-index check)) update)
+          (== (next c (+ check 6)) (+ check 9))))
+      (return 0))
+    (let name (word c dst))
+    (let root (word c key))
+    (let slot (word c member))
+    (when
+      (not
+        (and
+          (== (len name) (+ (+ (len root) 1) (len slot)))
+          (prefixed name root)
+          (equal (window name (next-index (len root)) (len slot)) slot)
+          (same c dst (+ check 5))
+          (same c dst (+ check 7))))
+      (return 0))
+    (let amount (number c (+ check 3)))
+    (when (!= amount (number c (+ check 8))) (return 0))
+    amount)
+
+  (contract work-entry (params (c (ref Driver)) (d u64)) (returns u64)
+    (uses linux (read c))
+    (bounds (stack 1280) (steps 562949953421312)))
+
+  (fn work-entry (c d)
+    (let key (third-index d))
+    (when
+      (or
+        (>= key (after-second c d))
+        (not (exclusive-ref c (next-index key)))
+        (!= (next c key) (+ key 3)))
+      (return 0))
+    (let body (last-child c d))
+    (when
+      (or
+        (>= (next-index body) (next c body))
+        (not (kind-is c (next-index body) Tok.Assert)))
+      (return 0))
+    (let member (work-member c (second-index key)))
+    (when (zero-word member) (return 0))
+    (let debit (debit-at c body key member))
+    (when (zero-word debit) (return 0))
+    (let budget (slot c d Tok.Bounds))
+    (when
+      (or
+        (!= (& (at c.nodes d flat) ContractRole) PrivateContract)
+        (published c d)
+        (zero-word budget)
+        (derived-budget c budget)
+        (!= (budget-heap c budget) 0)
+        (not (kind-is c (step-node c budget) Tok.Integer))
+        (!= (number c (step-node c budget)) debit))
+      (work-error c d body))
+    member)
+
+  (contract work-root (params (c (ref Driver)) (d u64) (id u64) (key u64)) (returns u64)
+    (uses linux (read c))
+    (bounds (stack 120) (steps 1125899906842624)))
+
+  (fn work-root (c d id key)
+    (let (mut p) (next-index (last-child c d)))
+    (assert (<= id 1048576))
+    (for i p id
+      (when (== i p)
+        (when
+          (and
+            (kind-is c p Tok.Var)
+            (== (at c.nodes p flat) MutableBinding)
+            (== (next c p) (+ p 5))
+            (<= (next c p) id)
+            (same c (next-index p) key))
+          (return (next-index p)))
+        (set! p (next c p))))
+
+    0)
+
+  (contract work-call
+    (params (c (ref Driver)) (acc (mut-ref Account)) (id u64) (member u64) (repeat u64))
+    (returns unit)
+    (uses linux (read c) (write acc))
+    (bounds (stack 1120) (steps 2251799813685248)))
+
+  (fn work-call (c acc id member repeat)
+    (let arg (next-index id))
+    (let d acc.fn-id)
+    (when (>= arg (next c id)) (return (work-error c d id)))
+    (let (mut name) arg)
+    (let source (pc-word c (next-index d)))
+    (when (and (nonzero-word source) (!= source member)) (return (work-error c d id)))
+    (when (zero-word source)
+      (when (or (not (exclusive-ref c arg)) (!= (next c arg) (second-index arg)))
+        (return (work-error c d id)))
+      (set! name (next-index arg))
+      (when (zero-word acc.meter)
+        (let key (work-root c d id name))
+        (when
+          (or
+            (zero-word key)
+            (not (kind-is c key Tok.Name))
+            (!= (work-member c (next-index key)) member)
+            (not (kind-is c (second-index key) Tok.Head))
+            (not (same c (next-index key) (second-index key)))
+            (not (== (next c (second-index key)) (+ key 4)))
+            (not (kind-is c (third-index key) Tok.Integer)))
+          (return (work-error c d id)))
+        (set! acc.meter key)
+        (set! acc.permits 1)))
+    (when (or (not (kind-is c name Tok.Name)) (not (same c name acc.meter)))
+      (return (work-error c d id)))
+    (set! acc.permits (next-index acc.permits))
+    (charge-cost c acc 0 8 repeat))
+
+  (contract mentions (params (c (ref Driver)) (key u64) (start u64) (end u64))
+    (returns u64)
+    (uses (read c))
+    (bounds (stack 200) (steps 281474976710656)))
+
+  (fn mentions (c key start end)
+    (let (mut n) (type u64 0))
+    (assert (<= end 1048576))
+    (let name (word c key))
+    (for i start end
+      (invariant (<= i end))
+      (when
+        (and
+          (in-triple (kind c i) Tok.Name Tok.Head Tok.Call)
+          (or (same c i key) (prefixed (word c i) name)))
+        (set! n (next-index n))))
+
+    n)
+
+  (contract seal-work (params (c (ref Driver)) (acc (mut-ref Account))) (returns unit)
+    (uses linux (read c) (write acc))
+    (bounds (stack 1144) (steps 1125899906842624)))
+
+  (fn seal-work (c acc)
+    (let d acc.fn-id)
+    (let key acc.meter)
+    (let private (nonzero-word (pc-word c (next-index d))))
+    (let start (+ (third-index d) (u64 private)))
+    (when
+      (or
+        (zero-word (at c.symbol key))
+        (!= (contract-prefix (word c key)) (len (word c key)))
+        (nonzero-word (mentions c key start (after-second c d)))
+        (!= (mentions c key (last-child c d) (next c d)) acc.permits))
+      (return (work-error c d key)))
+    (when (not private) (charge-cost c acc 0 (number c (third-index key)) 1)))
+
   (contract account-call
     (params (c (mut-ref Driver)) (acc (mut-ref Account)) (id u64) (repeat u64))
     (returns unit)
     (uses linux (write c acc))
-    (bounds (stack 2808) (steps 2811738258525771645)))
+    (bounds (stack 2688) (steps 2811738258525771645)))
 
   (fn account-call (c acc id repeat)
     (when (kind-is c id Tok.Call) (charge-cost c acc 0 1 repeat))
@@ -2230,6 +2428,8 @@
       (return unit))
     (when (not (kind-is c target Tok.Fn)) (return unit))
     (when (has-tags c target) (charge-tags c acc target repeat))
+    (let member (pc-word c (next-index target)))
+    (when (nonzero-word member) (return (work-call c acc id member repeat)))
     (when (== target acc.fn-id)
       (require-rank c id (< (next-index id) (next c id)))
       (return (recursive-cost c acc id repeat)))
@@ -2342,6 +2542,9 @@
     (for depth 0 256
       (invariant (<= depth 256))
       (when (or (zero-word acc.loop) (< i (next c acc.loop))) (return repeat))
+      (when (nonzero-word (at c.values acc.loop ty))
+        (set! acc.ticks (at c.values acc.loop lo))
+        (set! acc.work (at c.values acc.loop hi)))
       (set! acc.factor (at c.values acc.loop root))
       (set! repeat (pc-word c (next-index acc.loop)))
       (set! acc.loop (pc-word c acc.loop)))
@@ -2363,7 +2566,7 @@
       (repeat u64)
       (loop-body u64)) (returns u64)
     (uses linux (write c acc))
-    (bounds (stack 2576) (steps 560301627212608017)))
+    (bounds (stack 2464) (steps 560301627212608017)))
 
   (fn push-loop (c acc i repeat loop-body)
     (set! acc.trip 0)
@@ -2385,11 +2588,25 @@
       (set! (at c.charges i steps-charge) acc.factor))
     (charge-cost c acc 0 (- header-end i) repeat)
     (set! acc.unguarded 0)
+    (set! (at c.values i ty) 0)
+    (let member (pc-word c (next-index acc.fn-id)))
+    (when (nonzero-word member)
+      (let debit (debit-at c loop-body acc.meter member))
+      (when (nonzero-word debit)
+        (when (nonzero-word acc.factor) (work-error c acc.fn-id i))
+        (charge-cost c acc 0 8 repeat)
+        (set! (at c.values i lo) acc.ticks)
+        (set! (at c.values i hi) acc.work)
+        (set! (at c.values i ty) debit)
+        (set! acc.permits (+ acc.permits 3))
+        (set! acc.ticks 0)
+        (set! acc.work debit)
+        (return 1)))
     repeat)
 
   (contract fresh-account (params (d u64) (limit u64) (empty StepPoly))
     (returns Account)
-    (bounds (stack 248) (steps 16))
+    (bounds (stack 264) (steps 16))
     (ensures
       (== result.fn-id d)
       (== result.allocated 0)
@@ -2402,7 +2619,7 @@
       (== result.waiting 0)))
 
   (fn fresh-account (d limit empty)
-    (return (Account d 0 0 limit limit 1 0 0 0 0 0 0 empty)))
+    (return (Account d 0 0 limit limit 1 0 0 0 0 0 0 empty 0 0)))
 
   (contract budget-span (params (space u64) (work u64)) (returns ProofSpan)
     (bounds (stack 56) (steps 7))
@@ -2435,7 +2652,7 @@
 
   (contract account-fn (params (c (mut-ref Driver)) (d u64)) (returns bool)
     (uses linux (write c))
-    (bounds (stack 4488) (steps 2811738258525771822)))
+    (bounds (stack 4400) (steps 2811738258525771822)))
 
   (fn account-fn (c d)
     (let budget (slot c d Tok.Bounds))
@@ -2450,6 +2667,10 @@
     (when (not inferred)
       (set! acc.space (budget-heap c budget))
       (when (not declared) (set! acc.work (number c (step-node c budget)))))
+    (let metered (nonzero-word (pc-word c (next-index d))))
+    (when metered
+      (set! acc.meter (third-index d))
+      (set! acc.permits 3))
     (let (mut repeat) 1)
     (let (mut mapped) (type u64 0))
     (let (mut i) (last-child c d))
@@ -2463,7 +2684,7 @@
         (when (!= acc.loop 0) (set! repeat (pop-loops c (mut-ref acc) i repeat)))
         (when (!= acc.forks 0) (join-choices c (mut-ref acc) i))
         (let k (kind c i))
-        (when (or (== k Tok.If) (and (== i root) (== k Tok.When)))
+        (when (and (not metered) (or (== k Tok.If) (and (== i root) (== k Tok.When))))
           (begin-choice c (mut-ref acc) i))
         (when (== i root) (set! root (next c i)))
         (charge-cost c (mut-ref acc) 0 1 repeat)
@@ -2481,11 +2702,13 @@
                 (set! mapped (mapping-parameter c d i repeat mapped))))
             (set! i (next-index i))))))
 
+    (when (nonzero-word acc.loop) (set! repeat (pop-loops c (mut-ref acc) stop repeat)))
     (when (!= acc.forks 0) (join-choices c (mut-ref acc) stop))
     (set! acc.loop 0)
     (set! acc.factor 0)
     (when (and (> acc.depth 1) (!= (at acc.step-terms.terms 0 coefficient) 0))
       (reject c d Limit.Cycle))
+    (when (nonzero-word acc.meter) (seal-work c (mut-ref acc)))
     (let allocated acc.allocated)
     (let ticks acc.ticks)
     (let depth (- acc.depth 1))
@@ -2603,7 +2826,7 @@
 
   (contract check-limits (params (c (mut-ref Driver))) (returns unit)
     (uses linux (write c))
-    (bounds (stack 4592) (steps 2811738258525771876))
+    (bounds (stack 4552) (steps 2811738258525771876))
     (ensures
       (<= c.globals 8191)
       (forall d
@@ -2613,6 +2836,10 @@
   (fn check-limits (c)
     (let count (u64 c.globals))
     (assert (<= count 8191))
+    (for j 0 count
+      (let d (at c.decl j))
+      (when (kind-is c d Tok.Fn) (set! (at c.pc (next-index d)) (work-entry c d))))
+
     (let passes (u64 (next-index count)))
     (assert (<= passes 8192))
     (for pass 0 passes
@@ -2630,7 +2857,12 @@
             (body
               (set! pending d)))))
 
-      (when (zero-word pending) (return unit))
+      (when (zero-word pending)
+        (for reset 0 count
+          (let d (at c.decl reset))
+          (when (kind-is c d Tok.Fn) (set! (at c.pc (next-index d)) 0)))
+
+        (return unit))
       (when (not progress) (reject c (next-index pending) Limit.Cycle)))
 
     (reject c c.entry Limit.Cycle))
