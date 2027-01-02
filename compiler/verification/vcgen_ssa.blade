@@ -1732,6 +1732,55 @@
       (return SsaAbsent))
     (return item))
 
+  (contract unsigned-literal (params (q (ref SmtInput)) (i u32)) (returns u64)
+    (uses (read q))
+    (bounds (stack 160) (heap 0) (steps 264)))
+
+  (fn unsigned-literal (q i)
+    (when (!= (sort-at q i) IntId) (return 0xffffffffffffffff))
+    (let at-i (* i 6))
+    (when (== (at q.terms at-i) ProofKind.Const)
+      (let high (at q.terms (+ at-i 5)))
+      (when (> high 0x7fffffff) (return 0xffffffffffffffff))
+      (return (| (u64 (at q.terms (+ at-i 2))) (<< (u64 high) 32))))
+    (when (or (not (active-proof q i 0x18000002)) (!= (at q.terms (+ at-i 4)) 2))
+      (return 0xffffffffffffffff))
+    (let lo (parameter-value q i 0))
+    (let hi (parameter-value q i 1))
+    (when (or (!= (sort-at q lo) IntId) (!= (sort-at q hi) IntId))
+      (return 0xffffffffffffffff))
+    (let l (* lo 6))
+    (let h (* hi 6))
+    (when
+      (or
+        (!= (at q.terms l) ProofKind.Const)
+        (!= (at q.terms h) ProofKind.Const)
+        (!= (at q.terms (+ l 5)) 0)
+        (!= (at q.terms (+ h 5)) 0)
+        (<= (at q.terms (+ h 2)) 0x7fffffff))
+      (return 0xffffffffffffffff))
+    (return (| (u64 (at q.terms (+ l 2))) (<< (u64 (at q.terms (+ h 2))) 32))))
+
+  (contract literal-result (params (q (ref SmtInput)) (op u32) (a u32) (b u32))
+    (returns u64)
+    (uses (read q))
+    (bounds (stack 240) (heap 0) (steps 624)))
+
+  (fn literal-result (q op a b)
+    (let mask (and (>= op ProofOp.And8) (<= op ProofOp.And64)))
+    (when (not (or mask (and (>= op SsaMath.Quot8) (<= op SsaMath.Quot64))))
+      (return 0xffffffffffffffff))
+    (let x (unsigned-literal q a))
+    (when (== x 0xffffffffffffffff) (return 0xffffffffffffffff))
+    (let y (unsigned-literal q b))
+    (when (== y 0xffffffffffffffff) (return 0xffffffffffffffff))
+    (let width (<< (u64 8) (& op 3)))
+    (when (< width 64)
+      (when (>= (| x y) (<< (u64 1) width)) (return 0xffffffffffffffff)))
+    (when mask (return (& x y)))
+    (when (== y 0) (return 0xffffffffffffffff))
+    (return (/ x y)))
+
   (contract expression
     (params
       (sorts (slice u32))
@@ -1786,7 +1835,12 @@
                   (== e.op ProofOp.Eq)
                   (not (and (phi-support v a b) (phi-support v b a))))
                 (return SsaAbsent))
+              (let folded (literal-result (ref v.query) e.op a b))
               (cond
+                (on (< folded 0x7fffffffffffffff)
+                  (body
+                    (set! t
+                      (intern-term v IntId 0 0 (u32 folded) (u32 (>> folded 32)) 0))))
                 (on (and (>= e.op SsaMath.Load8) (<= e.op SsaMath.LoadSigned32))
                   (body
                     (set! t (loaded v e.op a b))))
