@@ -625,12 +625,13 @@
     (when (!= t NoID) (set! (at table.entries slot) (| (<< key 10) (+ t 1))))
     (return t))
 
-  (contract bridge (params (q (mut-ref SmtInput)) (table (mut-ref Atoms)) (t u32))
+  (contract bridge
+    (params (q (mut-ref SmtInput)) (table (mut-ref Atoms)) (t u32) (focused bool))
     (returns bool)
     (uses (write q table))
     (bounds (stack 296) (heap 0) (steps 194000)))
 
-  (fn bridge (q table t)
+  (fn bridge (q table t focused)
     (when (!= (sort-of q t) 1) (return true))
     (let p (<< t 1))
     (when (== (field-at q t 0) ProofKind.Const)
@@ -641,7 +642,11 @@
     (let b (arg q t 1))
     (when (== op ProofOp.Eq)
       (when (== a b) (return true))
-      (when (== (indexed-atom q table ProofOp.Eq b a) NoID) (return false))
+      (when
+        (and
+          (or (not focused) (< (operation q a) 256))
+          (== (indexed-atom q table ProofOp.Eq b a) NoID))
+        (return false))
       (let arity (u64 (field-at q a 4)))
       (when (> arity 8) (return false))
       (when
@@ -715,7 +720,7 @@
   (contract interface-atoms (params (q (mut-ref SmtInput)) (table (mut-ref Atoms)))
     (returns bool)
     (uses (write q table))
-    (bounds (stack 1432) (heap 0) (steps 82000000000)))
+    (bounds (stack 1432) (heap 0) (steps 81500000000)))
 
   (fn interface-atoms (q table)
     (let n (u64 q.n))
@@ -847,18 +852,125 @@
     (let (mut atoms) (type Atoms))
     (let table (mut-ref atoms))
     (when (not (index-atoms q table)) (return false))
-    (when (not (interface-atoms q table)) (return false))
+    (let terms q.n)
+    (let edges q.nc)
+    (let clauses q.na)
+    (let literals q.nl)
+    (when (not (and (interface-atoms q table) (bridge-formulas q table false)))
+      (set! q.n terms)
+      (set! q.nc edges)
+      (set! q.na clauses)
+      (set! q.nl literals)
+      (for i 0 1024
+        (set! (at table.entries i) 0))
+
+      (when (not (and (index-atoms q table) (bridge-formulas q table true)))
+        (return false)))
+    (length-links q table)
+    (set! q.ready true)
+    (return true))
+
+  (const Positive u8 1)
+
+  (const Negative u8 2)
+
+  (const Both u8 3)
+
+  (contract bridge-formulas
+    (params (q (mut-ref SmtInput)) (table (mut-ref Atoms)) (focused bool))
+    (returns bool)
+    (uses (write q table))
+    (bounds (stack 1224) (heap 0) (steps 140000000)))
+
+  (fn bridge-formulas (q table focused)
     (let n (u64 q.n))
     (assert (<= n 512))
+    (let (mut live) (type (array u8 512)))
+    (when focused
+      (let count (u64 q.nl))
+      (let defs (u64 q.nd))
+      (let seq (u64 q.sl))
+      (assert (<= count 4096))
+      (assert (<= defs 64))
+      (assert (<= seq 1536))
+      (when (!= q.goal NoID) (set! (at live (>> q.goal 1)) Both))
+      (for i 0 defs
+        (set! (at live (at q.definitions i)) Both))
+
+      (for i 0 count
+        (let lit (at q.literals i))
+        (let t (>> lit 1))
+        (set! (at live t) (| (at live t) (+ Positive (u8 (& lit 1))))))
+
+      (for i 0 seq
+        (let lit (at q.seq-lits i))
+        (let t (>> lit 1))
+        (when (>= t n) (return false))
+        (set! (at live t) (| (at live t) (+ Positive (u8 (& lit 1))))))
+
+      (for i 0 n
+        (let t (u32 (- (- n 1) i)))
+        (let op (operation q t))
+        (let mask (at live t))
+        (when (and (!= mask 0) (>= op ProofOp.Le) (<= op ProofOp.Imp))
+          (let x (arg q t 0))
+          (let y (arg q t 1))
+          (let opaque
+            (and
+              (== mask Positive)
+              (<= op ProofOp.Lt)
+              (>= (operation q x) 256)
+              (>= (operation q y) 256)))
+          (when (not opaque)
+            (let (mut left) mask)
+            (let (mut right) mask)
+            (when (<= op ProofOp.Mul)
+              (set! left Positive)
+              (set! right Positive))
+            (when (and (!= mask Both) (or (== op ProofOp.Not) (== op ProofOp.Imp)))
+              (set! left (^ mask Both)))
+            (when (< x t) (set! (at live x) (| (at live x) left)))
+            (when (< y t) (set! (at live y) (| (at live y) right)))))))
     (for i 0 n
-      (when (not (bridge q table (u32 i))) (return false)))
+      (let t (u32 i))
+      (when (or (not focused) (!= (at live t) 0))
+        (let eq (== (operation q t) ProofOp.Eq))
+        (let x (arg q t 0))
+        (let y (arg q t 1))
+        (if
+          (and focused eq
+            (== (operation q x) ProofOp.At)
+            (== (operation q y) ProofOp.At))
+          (body
+            (let index (arg q x 1))
+            (when
+              (and
+                (== index (arg q y 1))
+                (== (indexed-atom q table ProofOp.Eq index index) NoID))
+              (return false)))
+          (body
+            (when
+              (not
+                (and focused eq
+                  (== (at live t) Positive)
+                  (>= (operation q x) 256)
+                  (== (at live x) 0)))
+              (when (not (bridge q table t focused)) (return false)))
+            (when (and focused eq (>= (at live t) Negative))
+              (let lo (atom-id q ProofOp.Le x y))
+              (let hi (atom-id q ProofOp.Le y x))
+              (when (< lo q.n) (set! (at live lo) Both))
+              (when (< hi q.n) (set! (at live hi) Both)))))))
 
     (let m (u64 q.n))
     (assert (<= m 512))
     (for j 0 m
       (let t (u32 j))
       (let op (operation q t))
-      (when (or (== op ProofOp.Le) (== op ProofOp.Lt))
+      (when
+        (and
+          (or (not focused) (>= (at live j) Negative))
+          (or (== op ProofOp.Le) (== op ProofOp.Lt)))
         (let x (arg q t 0))
         (let y (arg q t 1))
         (let comp (indexed-atom q table (^ op 1) y x))
@@ -869,8 +981,6 @@
           (when (not (definition q a b NoID)) (return false))
           (when (not (definition q (^ a 1) (^ b 1) NoID)) (return false)))))
 
-    (length-links q table)
-    (set! q.ready true)
     (return true))
 
   (struct ProofWriter
@@ -965,17 +1075,74 @@
     (when (or indexed derived) (operand w index))
     (return true))
 
+  (contract prioritize-witness (params (q (ref SmtInput)) (w (mut-ref ProofWriter)))
+    (returns bool)
+    (uses (read q) (write w))
+    (bounds (stack 824) (heap 0) (steps 330000)))
+
+  (fn prioritize-witness (q w)
+    (let clauses (u64 q.na))
+    (assert (<= clauses 768))
+    (let (mut denied) (type u32 NoID))
+    (let n (u64 q.n))
+    (assert (<= n 512))
+    (for i 0 n
+      (let t (u32 i))
+      (when (and (!= (at w.unit-id (| (<< t 1) 1)) 0) (== (operation q t) ProofOp.Imp))
+        (set! denied t)))
+
+    (let nested (arg q denied 1))
+    (let (mut upper) (type u32 NoID))
+    (for i 0 clauses
+      (when (== (at q.assumptions (+ (* i 2) 1)) 2)
+        (let start (at q.assumptions (* i 2)))
+        (let guard (at q.literals start))
+        (let cmp (>> (at q.literals (+ start 1)) 1))
+        (when
+          (and
+            (< guard (<< q.n 1))
+            (== (& guard 1) 0)
+            (or (== (>> guard 1) nested) (!= (at w.unit-id (^ guard 1)) 0))
+            (== (operation q (>> guard 1)) ProofOp.Forall)
+            (== (operation q cmp) ProofOp.Lt))
+          (set! upper cmp))))
+
+    (let witness (arg q upper 0))
+    (when (!= (field-at q witness 0) ProofKind.Var) (return false))
+    (let (mut relevant) (type (array bool 512)))
+    (set! (at relevant witness) true)
+    (let (mut first) (type u32 0))
+    (for i 0 n
+      (let t (u32 i))
+      (let op (operation q t))
+      (when (and (>= op ProofOp.Eq) (<= op ProofOp.Add))
+        (let x (arg q t 0))
+        (let y (arg q t 1))
+        (when (and (< x t) (< y t) (or (at relevant x) (at relevant y)))
+          (when (== op ProofOp.Add) (set! (at relevant t) true))
+          (let slot (at w.dense t))
+          (when (> slot first)
+            (let other (at w.ids first))
+            (set! (at w.ids (- slot 1)) other)
+            (set! (at w.dense other) slot)
+            (set! (at w.ids first) t)
+            (set! first (+ first 1))
+            (set! (at w.dense t) first)))))
+
+    (return (!= first 0)))
+
   (contract prioritize (params (q (ref SmtInput)) (w (mut-ref ProofWriter)))
     (returns unit)
     (uses (read q) (write w))
-    (bounds (stack 352) (heap 0) (steps 1394776)))
+    (bounds (stack 440) (heap 0) (steps 2091122)))
 
   (fn prioritize (q w)
     (let (mut pending) (type (array u64 8)))
     (let (mut first) (type u32 0))
     (let n (u64 q.n))
     (assert (<= n 512))
-    (for pass 0 3
+    (let (mut guards) (type (array u64 8)))
+    (for pass 0 4
       (when (and (!= pass 0) (== first 0)) (return unit))
       (for i 0 n
         (let t (u32 (- (- n 1) i)))
@@ -998,8 +1165,15 @@
                 (set!
                   (at pending word)
                   (| (at pending word) (<< (u64 1) (& arg-id 63))))))))
-        (when (and (== pass 1) (== (at q.terms (* t 6)) ProofKind.Var)) (set! pick t))
-        (when (and (== pass 2) (== op ProofOp.And))
+        (when (and (== pass 1) (>= op 256))
+          (let cond-id (arg q t 0))
+          (when (< cond-id t)
+            (let bit (<< (u64 1) (& cond-id 63)))
+            (let word (>> cond-id 6))
+            (when (!= (& (at guards word) bit) 0) (set! pick cond-id))
+            (set! (at guards word) (| (at guards word) bit))))
+        (when (and (== pass 2) (== (at q.terms (* t 6)) ProofKind.Var)) (set! pick t))
+        (when (and (== pass 3) (== op ProofOp.And))
           (let x (arg q t 0))
           (let y (arg q t 1))
           (when
@@ -1589,7 +1763,7 @@
     (params (q (ref SmtInput)) (map (mut-ref RowMap)) (s (mut-ref Simplex)) (lit u32))
     (returns bool)
     (uses (read q) (write map s))
-    (bounds (stack 4840) (heap 0) (steps 588543)))
+    (bounds (stack 4840) (heap 0) (steps 587655)))
 
   (fn add-row (q map s lit)
     (let t (>> lit 1))
@@ -1625,7 +1799,7 @@
       (map (mut-ref RowMap))
       (s (mut-ref Simplex))) (returns bool)
     (uses (read q w sat) (write map s))
-    (bounds (stack 4936) (heap 0) (steps 301397042)))
+    (bounds (stack 4936) (heap 0) (steps 301000000)))
 
   (fn collect-rows (q w sat map s)
     (when (not (simplex-init s 32)) (return false))
@@ -1771,8 +1945,8 @@
     (let (mut map) (type RowMap))
     (let (mut p) (type SimplexProof))
     (set! lemma.count 0)
-    (when (not (collect-rows q w sat (mut-ref map) (mut-ref s)))
-      (return SmtHint.LiaLimit))
+    (let complete (collect-rows q w sat (mut-ref map) (mut-ref s)))
+    (when (and (not complete) (!= s.rows 64)) (return SmtHint.LiaLimit))
     (when (and (== s.rows 0) (== q.goal NoID)) (return SmtHint.None))
     (set! s.variables map.size)
     (let status (simplex-solve (ref s) remaining.simplex (mut-ref p)))
@@ -1782,7 +1956,7 @@
         (return SmtHint.LiaLimit))
       (set! report.lia-lemmas (+ report.lia-lemmas 1))
       (return SmtHint.None))
-    (when (!= status LiaStatus.Sat) (return SmtHint.LiaLimit))
+    (when (or (not complete) (!= status LiaStatus.Sat)) (return SmtHint.LiaLimit))
     (let n (u64 map.size))
     (assert (<= n 32))
     (for i 0 n
@@ -1987,7 +2161,7 @@
     (set! allowance.left (- allowance.left 67440031))
     (set! report.hint SmtHint.Capacity)
     (when (not (load-clauses q w)) (return SmtStatus.FuelExceeded))
-    (when (== q.goal NoID) (prioritize q w))
+    (when (and (== q.goal NoID) (not (prioritize-witness q w))) (prioritize q w))
     (when (goal-unit w q.goal) (return SmtStatus.Unsat))
     (let (mut vars) (type (array DpllVar 512)))
     (let (mut clauses) (type (array DpllClause 768)))
