@@ -675,6 +675,12 @@
       (return SsaAbsent))
     (let sort (signature op x (sort-at (ref v.query) b) (sort-at (ref v.query) c)))
     (when (== sort 0) (return SsaAbsent))
+    (when
+      (and
+        (== op ProofOp.Sub)
+        (active-proof (ref v.query) a ProofOp.Add)
+        (== b (parameter-value (ref v.query) a 1)))
+      (return (parameter-value (ref v.query) a 0)))
     (when (and (== a b) (or (== op ProofOp.Eq) (== op ProofOp.Le))) (return 0))
     (when (== op ProofOp.And)
       (when (== a 0) (return b))
@@ -1673,11 +1679,210 @@
 
     (return (or (== candidate SsaAbsent) (prefix-extend v id p candidate prior.end))))
 
+  (struct Adjacent
+    (items u32)
+    (end u32)
+    (one u32)
+    (binder u32))
+
+  (contract adjacent-rule (params (q (ref SmtInput)) (id u32)) (returns bool)
+    (uses (read q))
+    (bounds (stack 128) (heap 0) (steps 190)))
+
+  (fn adjacent-rule (q id)
+    (when (not (active-proof q id ProofOp.Forall)) (return false))
+    (let body-id (parameter-value q id 1))
+    (and
+      (active-proof q body-id ProofOp.Imp)
+      (active-proof q (parameter-value q body-id 1) ProofOp.Le)))
+
+  (contract adjacent-shape (params (q (ref SmtInput)) (id u32) (out (mut-ref Adjacent)))
+    (returns bool)
+    (uses (read q) (write out))
+    (bounds (stack 304) (heap 0) (steps 5600)))
+
+  (fn adjacent-shape (q id out)
+    (when (not (adjacent-rule q id)) (return false))
+    (let binder (parameter-value q id 0))
+    (let claim (parameter-value q id 1))
+    (let guard (parameter-value q claim 0))
+    (let ordered (parameter-value q claim 1))
+    (when
+      (or
+        (!= (sort-at q binder) IntId)
+        (!= (at q.terms (* binder 6)) ProofKind.Var)
+        (not (active-proof q guard ProofOp.And)))
+      (return false))
+    (let lo (parameter-value q guard 0))
+    (let hi (parameter-value q guard 1))
+    (let left (parameter-value q ordered 0))
+    (let right (parameter-value q ordered 1))
+    (when
+      (or
+        (not (active-proof q lo ProofOp.Le))
+        (not (active-proof q hi ProofOp.Lt))
+        (!= (parameter-value q lo 1) binder)
+        (!= (parameter-value q hi 0) binder)
+        (not (active-proof q left ProofOp.At))
+        (not (active-proof q right ProofOp.At)))
+      (return false))
+    (let one (parameter-value q lo 0))
+    (let end (parameter-value q hi 1))
+    (let previous (parameter-value q left 1))
+    (let items (parameter-value q right 0))
+    (when
+      (or
+        (!= (sort-at q one) IntId)
+        (!= (at q.terms (* one 6)) ProofKind.Const)
+        (!= (at q.terms (+ (* one 6) 2)) 1)
+        (!= (at q.terms (+ (* one 6) 5)) 0)
+        (!= (sort-at q items) (| SsaSequence IntId))
+        (!= (parameter-value q left 0) items)
+        (!= (parameter-value q right 1) binder)
+        (not (active-proof q previous ProofOp.Sub))
+        (!= (parameter-value q previous 0) binder)
+        (!= (parameter-value q previous 1) one)
+        (not (binder-free q items binder))
+        (not (binder-free q end binder)))
+      (return false))
+    (set! out.items items)
+    (set! out.end end)
+    (set! out.one one)
+    (set! out.binder binder)
+    true)
+
+  (contract adjacent-prior
+    (params (q (ref SmtInput)) (id u32) (base u32) (prior (mut-ref Adjacent)))
+    (returns u32)
+    (uses (read q) (write prior))
+    (bounds (stack 400) (heap 0) (steps 36600)))
+
+  (fn adjacent-prior (q id base prior)
+    (let (mut choices) (type (array u32 4)))
+    (let (mut n) (type u32 0))
+    (for j 0 128
+      (when (and (< j id) (< n 4))
+        (let candidate (- id (+ (u32 j) 1)))
+        (when (active-proof q candidate ProofOp.Forall)
+          (set! (at choices n) candidate)
+          (set! n (+ n 1)))))
+
+    (for j 0 4
+      (when (< j n)
+        (let candidate (at choices j))
+        (when (and (adjacent-shape q candidate prior) (== prior.items base))
+          (return candidate))))
+
+    SsaAbsent)
+
+  (contract adjacent-update
+    (params (v (mut-ref VcSet)) (id u32) (p (ref Adjacent)) (prev u32) (n u32))
+    (returns bool)
+    (uses (write v) (read p))
+    (bounds (stack 416) (heap 0) (steps 166000)))
+
+  (fn adjacent-update (v id p prev n)
+    (let xs (parameter-value (ref v.query) p.items 0))
+    (let k (parameter-value (ref v.query) p.items 1))
+    (let value (parameter-value (ref v.query) p.items 2))
+    (let append (!= n p.end))
+    (when
+      (or
+        (!= (at v.query.terms (* k 6)) ProofKind.Var)
+        (!= (at v.query.terms (* value 6)) ProofKind.Var)
+        (!= (at v.query.terms (* n 6)) ProofKind.Var))
+      (return true))
+    (when
+      (and append
+        (or
+          (not (active-proof (ref v.query) p.end ProofOp.Add))
+          (!= (parameter-value (ref v.query) p.end 0) n)
+          (!= (parameter-value (ref v.query) p.end 1) p.one)))
+      (return true))
+    (let zero (intern-term v IntId 0 0 0 0 0))
+    (let (mut size) (type u32 (intern-term v IntId ProofOp.Len 1 xs 0 0)))
+    (when (or (== zero SsaAbsent) (== size SsaAbsent)) (return false))
+    (let (mut valid) (type u32 SsaAbsent))
+    (if append
+      (body
+        (set! valid (intern-term v BoolId ProofOp.Eq 2 k n 0)))
+      (body
+        (set! valid (intern-term v BoolId ProofOp.Le 2 n size 0))))
+    (let lo (intern-term v BoolId ProofOp.Le 2 zero k 0))
+    (when (not append) (set! size n))
+    (let hi (intern-term v BoolId ProofOp.Lt 2 k size 0))
+    (when (or (== valid SsaAbsent) (== lo SsaAbsent) (== hi SsaAbsent)) (return false))
+    (let (mut guard) (join-path (mut-ref v.query) (<< prev 1) (<< valid 1)))
+    (set! guard (join-path (mut-ref v.query) guard (<< lo 1)))
+    (set! guard (join-path (mut-ref v.query) guard (<< hi 1)))
+    (when (== guard SsaAbsent) (return false))
+    (when (not append)
+      (let old-item (intern-term v IntId ProofOp.At 2 xs k 0))
+      (when (== old-item SsaAbsent) (return false))
+      (let same (intern-term v BoolId ProofOp.Eq 2 value old-item 0))
+      (let smaller (intern-term v BoolId ProofOp.Le 2 value old-item 0))
+      (when (or (== same SsaAbsent) (== smaller SsaAbsent)) (return false))
+      (when (not (clause (mut-ref v.query) (<< id 1) (^ guard 1) (| (<< same 1) 1)))
+        (return false))
+      (set! guard (join-path (mut-ref v.query) guard (<< smaller 1))))
+    (let index (intern-term v IntId ProofOp.Sub 2 k p.one 0))
+    (when (== index SsaAbsent) (return false))
+    (let prior (intern-term v IntId ProofOp.At 2 xs index 0))
+    (when (== prior SsaAbsent) (return false))
+    (let left (intern-term v BoolId ProofOp.Le 2 prior value 0))
+    (let first (intern-term v BoolId ProofOp.Eq 2 k zero 0))
+    (when (or (== guard SsaAbsent) (== first SsaAbsent) (== left SsaAbsent))
+      (return false))
+    (let fails (join-path (mut-ref v.query) (| (<< first 1) 1) (| (<< left 1) 1)))
+    (and (!= fails SsaAbsent) (clause (mut-ref v.query) (<< id 1) (^ guard 1) fails)))
+
+  (contract adjacent-prefix
+    (params (v (mut-ref VcSet)) (id u32) (p (ref Adjacent)) (prev u32) (limit u32))
+    (returns bool)
+    (uses (write v) (read p))
+    (bounds (stack 344) (heap 0) (steps 13000)))
+
+  (fn adjacent-prefix (v id p prev limit)
+    (let (mut missing) (type u32 SsaAbsent))
+    (when (!= prev SsaAbsent) (set! missing (| (<< prev 1) 1)))
+    (when (== p.end limit)
+      (return (clause (mut-ref v.query) (<< id 1) missing SsaAbsent)))
+    (let shorter (intern-term v BoolId ProofOp.Le 2 p.end limit 0))
+    (and
+      (!= shorter SsaAbsent)
+      (clause (mut-ref v.query) (<< id 1) missing (| (<< shorter 1) 1))))
+
+  (contract adjacent-step (params (v (mut-ref VcSet)) (id u32)) (returns bool)
+    (uses (write v))
+    (bounds (stack 528) (heap 0) (steps 239500)))
+
+  (fn adjacent-step (v id)
+    (let (mut p) (type Adjacent))
+    (when
+      (or (!= (+ id 1) v.query.n) (not (adjacent-shape (ref v.query) id (mut-ref p))))
+      (return true))
+    (let (mut base) p.items)
+    (when (active-proof (ref v.query) base ProofOp.Update)
+      (set! base (parameter-value (ref v.query) p.items 0)))
+    (when (!= (at v.query.terms (* base 6)) ProofKind.Var) (return true))
+    (let (mut prior) (type Adjacent))
+    (let prev (adjacent-prior (ref v.query) id base (mut-ref prior)))
+    (when (== prev SsaAbsent) (return (adjacent-prefix v id (ref p) prev p.one)))
+    (when
+      (or
+        (not (binder-free (ref v.query) p.items prior.binder))
+        (not (binder-free (ref v.query) p.end prior.binder))
+        (not (binder-free (ref v.query) prior.end p.binder)))
+      (return true))
+    (when (== base p.items) (return (adjacent-prefix v id (ref p) prev prior.end)))
+    (return (adjacent-update v id (ref p) prev prior.end)))
+
   (contract prefix-step (params (v (mut-ref VcSet)) (id u32)) (returns bool)
     (uses (write v))
     (bounds (stack 576) (heap 0) (steps 240000)))
 
   (fn prefix-step (v id)
+    (when (adjacent-rule (ref v.query) id) (return (adjacent-step v id)))
     (let (mut p) (type Prefix))
     (when (not (prefix-shape (ref v.query) id (mut-ref p))) (return (span-step v id)))
     (when (== p.end p.zero)
