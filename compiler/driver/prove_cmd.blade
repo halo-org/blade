@@ -1,6 +1,6 @@
 (module ProveCmd
   (export probe-invariants finish-ghosts proof-jobs recover link-ghosts link-bundle
-    prove-bundle ProofSummary emit-summary prove-row)
+    prove-bundle ProofSummary emit-summary prove-row recover-work prove-edit)
   (import Cache Diag DirectContext GhostCheck GhostBundle Lex Parse ProofCache
     ProofDriver ProofKernel ProveSession ParallelProve Session SmtCore VcgenLower
     VcgenSsa X64)
@@ -1173,6 +1173,36 @@
     (text out "))\n")
     (return (write-all 1 (window out.data 0 out.used))))
 
+  (contract recover-file
+    (params
+      (file SourceFile)
+      (src (slice u8))
+      (nodes (mut-slice Node))
+      (tokens (mut-slice Token))
+      (base u64)) (returns u64)
+    (uses (read file src) (write nodes tokens))
+    (bounds (stack 12960) (steps 736206112240995)))
+
+  (fn recover-file (file src nodes tokens base)
+    (when (< file.end file.start) (return 0))
+    (when (> file.end (len src)) (return 0))
+    (when (> base (len nodes)) (return 0))
+    (when (> base 1048576) (return 0))
+    (let source (window src file.start (- file.end file.start)))
+    (let count (lex source tokens))
+    (when (== count 0) (return 0))
+    (let tree (window nodes base (- (len nodes) base)))
+    (let size (u64 (parse (window tokens 0 count) tree)))
+    (when (or (< size 4) (> size 1048576) (> size (- (len nodes) base))) (return 0))
+    (when (> (+ base size) 1048576) (return 0))
+    (assert (<= size 1048576))
+    (for k 0 size
+      (invariant (<= k size))
+      (set! (at tree k start) (+ (at tree k start) (u32 file.start)))
+      (set! (at tree k end) (+ (at tree k end) (u32 base))))
+
+    (return (+ base size)))
+
   (contract recover
     (params
       (files (slice SourceFile))
@@ -1180,7 +1210,7 @@
       (nodes (mut-slice Node))
       (tokens (mut-slice Token))) (returns u64)
     (uses (read files src) (write nodes tokens))
-    (bounds (stack 13032) (heap 0) (steps 94234382366843028))
+    (bounds (stack 13048) (heap 0) (steps 94234382366850196))
     (requires (<= (len files) 128))
     (ensures (<= result 1048576) (<= result (len nodes))))
 
@@ -1190,20 +1220,37 @@
     (let (mut base) (type u64 0))
     (for j 0 n
       (invariant (<= j n))
-      (let file (at files j))
-      (let source (window src file.start (- file.end file.start)))
-      (let count (lex source tokens))
-      (when (== count 0) (return 0))
-      (let tree (window nodes base (- (len nodes) base)))
-      (let size (u64 (parse (window tokens 0 count) tree)))
-      (when (or (< size 4) (> (+ base size) 1048576)) (return 0))
-      (assert (<= size 1048576))
-      (for k 0 size
-        (invariant (<= k size))
-        (set! (at tree k start) (+ (at tree k start) (u32 file.start)))
-        (set! (at tree k end) (+ (at tree k end) (u32 base))))
+      (set! base (recover-file (at files j) src nodes tokens base))
+      (when (== base 0) (return 0)))
 
-      (set! base (+ base size)))
+    (return base))
+
+  (contract recover-work
+    (params
+      (allowance (mut-ref Work))
+      (files (slice SourceFile))
+      (src (slice u8))
+      (nodes (mut-slice Node))
+      (tokens (mut-slice Token))) (returns u64)
+    (uses linux (read files src) (write allowance nodes tokens))
+    (bounds (stack 13048) (heap 0) (steps 2082))
+    (requires (<= (len files) 128))
+    (ensures (<= result 1048576) (<= result (len nodes))))
+
+  (fn recover-work (allowance files src nodes tokens)
+    (when (< allowance.left 2082)
+      (let _ (exit-group 255)))
+    (set! allowance.left (- allowance.left 2082))
+    (let n (len files))
+    (assert (<= n 128))
+    (let (mut base) (type u64 0))
+    (for j 0 n
+      (invariant (<= j n))
+      (when (< allowance.left 736206112241027)
+        (let _ (exit-group 255)))
+      (set! allowance.left (- allowance.left 736206112241027))
+      (set! base (recover-file (at files j) src nodes tokens base))
+      (when (== base 0) (return 0)))
 
     (return base))
 
@@ -1551,6 +1598,29 @@
     (let status
       (verify-source (mut-ref allowance) (ref input) workspace 1 (mut-ref summary)))
     (return (== status 0)))
+
+  (contract prove-edit
+    (params
+      (c (mut-ref Driver))
+      (tokens (mut-slice Token))
+      (jobs u64)
+      (totals (mut-ref ProofSummary))
+      (evidence bool)
+      (rows (mut-slice u8))) (returns u64)
+    (uses
+      (trust Session.linux-io ProveSession.scoped-address ParallelProve.scoped-address)
+      linux
+      (write c tokens rows totals))
+    (bounds (stack 1294600) (heap 0) (steps 45000000000000028))
+    (requires
+      (<= c.file-count 128)
+      (<= c.file-count (len c.files))
+      (<= c.size (len c.source)))
+    (ensures (== c.ghost-link (u8 0)) (<= result 4095)))
+
+  (fn prove-edit (c tokens jobs totals evidence rows)
+    (let (mut allowance) (type ProofWork (ProofWork 45000000000000000)))
+    (return (prove-bundle-work (mut-ref allowance) c tokens jobs totals evidence rows)))
 
   (contract prove-row
     (params
