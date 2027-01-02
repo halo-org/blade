@@ -1162,8 +1162,15 @@
             (== (node-kind s (parent s (at s.slot left.a))) Tok.For))
           (let hi (number limit s))
           (return (binary ProofOp.Le x hi s)))
+        (when (and (== t GhostSort.U64) (== left.op SsaMath.Quot64))
+          (let divisor (at s.exprs left.b))
+          (let k (| (u64 divisor.a) (<< (u64 divisor.b) 32)))
+          (when (and (== divisor.op SsaLeaf.Number) (> k 0))
+            (when (> k (/ limit (+ bound 1))) (return TrueId))
+            (let threshold (number (* k (+ bound 1)) s))
+            (return (binary ProofOp.Lt left.a threshold s))))
         (let cap (number bound s))
-        (return (binary ProofOp.Le a cap s))))
+        (return (intern (SsaExpr ProofOp.Le a cap 0) s))))
     (return (fits t x false s)))
 
   (contract domain (params (xs u32) (pos u32) (strict bool) (s (mut-ref State)))
@@ -2238,6 +2245,30 @@
     (when (== k Tok.Ne) (return (Term (unary ProofOp.Not result s) valid)))
     (Term result valid))
 
+  (contract quotient-bound (params (a u32) (b u32) (s (mut-ref State))) (returns u32)
+    (uses (write s))
+    (bounds (stack 544) (heap 0) (steps 8000)))
+
+  (fn quotient-bound (a b s)
+    (let lhs (at s.exprs a))
+    (let rhs (at s.exprs b))
+    (when (or (!= lhs.op SsaMath.Quot64) (!= rhs.op ProofOp.Mul)) (return SsaAbsent))
+    (let q (at s.exprs rhs.a))
+    (let factor (at s.exprs rhs.b))
+    (let divisor (at s.exprs lhs.b))
+    (when
+      (or
+        (!= q.op SsaMath.Quot64)
+        (!= factor.op SsaLeaf.Number)
+        (!= divisor.op SsaLeaf.Number))
+      (return SsaAbsent))
+    (let d (| (u64 divisor.a) (<< (u64 divisor.b) 32)))
+    (let m (| (u64 factor.a) (<< (u64 factor.b) 32)))
+    (when (or (== d 0) (< m (/ (u64 0xffffffffffffffff) d))) (return SsaAbsent))
+    (let zero (binary ProofOp.Lt lhs.a lhs.b s))
+    (let positive (binary ProofOp.Le q.b q.a s))
+    (return (binary ProofOp.Or zero positive s)))
+
   (contract combine
     (params
       (i u32)
@@ -2468,6 +2499,9 @@
         (let eq (equality a b s))
         (when (== k Tok.Ne) (return (Term (unary ProofOp.Not eq s) valid)))
         (return (Term eq valid)))
+      (when (and (== op ProofOp.Le) (== (sort-of s (after s (+ i 1))) GhostSort.U64))
+        (let reduced (quotient-bound a b s))
+        (when (!= reduced SsaAbsent) (return (Term reduced valid))))
       (when (or (== op ProofOp.Le) (== op ProofOp.Lt) (== op ProofOp.Concat))
         (return (Term (binary op a b s) valid)))
       (when
@@ -4217,6 +4251,7 @@
     (when (!= requires-id 0)
       (let (mut p) (type u32 (+ requires-id 1)))
       (let end (after s requires-id))
+      (let constant-time (or (!= (child s sig Tok.Ct) 0) (!= (child s d Tok.Ct) 0)))
       (for j 0 32
         (invariant (<= j 32))
         (when (< p end)
@@ -4229,8 +4264,7 @@
                 (== (node-kind s p) Tok.Head)
                 (== (global s p) 0)
                 (== (resolved s p) 0)
-                (word s p "public")
-                (or (!= (child s sig Tok.Ct) 0) (!= (child s d Tok.Ct) 0))
+                (word s p "public") constant-time
                 (== (node-kind s first) Tok.Len)
                 (slice-input s (+ first 1))
                 (== (after s first) (+ first 2))
@@ -4276,10 +4310,16 @@
             (== (node-kind s (- sort GhostSort.NodeBase)) Tok.Struct))
           (set! record true))))
 
+    (let clauses (at s.exprs post))
     (let split
       (and
         (> exits 0)
         (or record
+          (and
+            (>= exits 2)
+            (or
+              (== t GhostSort.Bool)
+              (and (== t GhostSort.U64) (== clauses.op ProofOp.And))))
           (and outputs (> size 0) (== (at s.code (- size 1) op) SsaOp.Finish)))))
     (when split
       (let valid (conjunction base.valid refined.valid s))
@@ -4291,7 +4331,6 @@
     (demand base.valid s)
     (when (!= extra 0) (set! s.site extra))
     (demand refined.valid s)
-    (let clauses (at s.exprs post))
     (when (and (not split) (>= exits 3) (== clauses.op ProofOp.And))
       (demand clauses.a s)
       (set! post clauses.b))
