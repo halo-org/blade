@@ -5,6 +5,19 @@ to compute the result. Put the types, permissions, resource limits and
 logical conditions in the contract. Give the function the same name and
 bind its inputs in order.
 
+## What verification covers
+
+`blade check` verifies the supplied modules together. `build`, `test` and
+`bench` also require those proofs before publishing or running a program.
+This includes private code and the modules selected by `--std`. A successful
+`inspect --contracts` describes the interface. It does not certify it.
+
+You can omit a postcondition or a separate [law](proofs.md#share-a-law-between-modules).
+That leaves the corresponding behavior unspecified. It does not turn off
+checks on operations such as indexing or on resource limits. Use
+`--require-export-evidence` to reject exported functions that have no
+postcondition. This option checks for a statement, not its usefulness.
+
 ## Specify an upper limit
 
 Save this module as `slots.blade`. It grants at most eight slots per
