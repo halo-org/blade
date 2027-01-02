@@ -12,7 +12,8 @@
     (nodes (slice Node))
     (facts (slice GhostFact))
     (directory (slice u8))
-    (quiet bool))
+    (quiet bool)
+    (instances bool))
 
   (struct ProofSummary (open-record)
     (checked u64)
@@ -821,7 +822,10 @@
           (or
             (== k Tok.GhostFn)
             (and (== k Tok.SpecFn) (!= (at p.facts j work) 0))
-            (and (== k Tok.Contract) (!= (at p.facts j binding) 0))))
+            (and
+              (== k Tok.Contract)
+              (!= (at p.facts j binding) 0)
+              (not (and p.instances (== (at p.nodes (+ j 2) kind) Tok.Generic))))))
         (when (>= (+ b.total 1) (len b.targets)) (return false))
         (let d (u32 j))
         (let slot (+ b.total 1))
@@ -1608,7 +1612,7 @@
       (workspace (mut-slice u8))
       (quiet bool)) (returns u64)
     (uses linux (read files src paths) (write memory tokens workspace))
-    (bounds (stack 18272) (steps 3699999999999700)))
+    (bounds (stack 18272) (steps 3660000075522824)))
 
   (fn link-source (files src paths memory tokens workspace quiet)
     (let count (at (view-as u64 memory) 0))
@@ -1667,7 +1671,7 @@
     (when (not verify-goals) (return false))
     (let nodes (window (view-as Node (window memory 8 20971520)) 0 n))
     (let facts (window (view-as GhostFact (window memory 20971528 33554432)) 0 n))
-    (let input (Program src files paths nodes facts "" true))
+    (let input (Program src files paths nodes facts "" true false))
     (let (mut summary) (type ProofSummary))
     (let status
       (verify-source (mut-ref allowance) (ref input) workspace 1 (mut-ref summary)))
@@ -1742,6 +1746,558 @@
     (let (mut allowance) (type ProofWork (ProofWork 4750000000000000000)))
     (return (prove-bundle-work (mut-ref allowance) c tokens jobs totals evidence rows)))
 
+  (struct Projection
+    (src (slice u8))
+    (raw (slice Node))
+    (facts (slice GhostFact))
+    (direct (slice Node))
+    (keys (slice u32))
+    (globals (slice u32))
+    (tree (mut-slice Node))
+    (moves (mut-slice u32))
+    (calls (mut-slice u32))
+    (names (mut-slice u32))
+    (symbols (mut-slice u32))
+    (ends (mut-slice u32))
+    (scripts (mut-slice u32))
+    (used u32))
+
+  (const GeneratedName u32 0x40000000)
+
+  (const OutputName u32 0x20000000)
+
+  (contract origin (params (p (ref Projection)) (start u32)) (returns u32)
+    (uses (read p))
+    (bounds (stack 56) (steps 532)))
+
+  (fn origin (p start)
+    (let (mut lo) (type u32 0))
+    (let (mut hi) (u32 (len p.raw)))
+    (for j 0 21
+      (let m (>> (+ lo hi) 1))
+      (if (<= (at p.raw m start) start)
+        (body
+          (set! lo m))
+        (body
+          (set! hi m))))
+
+    (when (== (at p.raw lo start) start) (return lo))
+    0)
+
+  (contract template-body (params (p (ref Projection)) (d u32)) (returns u32)
+    (uses (read p))
+    (bounds (stack 128) (steps 651)))
+
+  (fn template-body (p d)
+    (when (!= (at p.direct d kind) Tok.Fn) (return 0))
+    (let source (at p.keys d))
+    (let marked
+      (and
+        (!= source 0)
+        (< source (len p.direct))
+        (== (at p.direct source kind) Tok.Generic)
+        (== (at p.direct source flat) Tok.Fn)))
+    (let f (origin p (at p.direct d start)))
+    (let sig (at p.facts f binding))
+    (let generic
+      (and
+        (== (at p.raw f kind) Tok.Fn)
+        (!= sig 0)
+        (== (at p.raw sig kind) Tok.Contract)
+        (== (at p.raw (+ sig 2) kind) Tok.Generic)))
+    (when (!= marked generic) (return 0xffffffff))
+    (when generic
+      (when (!= (at p.direct source start) (at p.direct d start)) (return 0xffffffff))
+      (return f))
+    0)
+
+  (contract index-instances (params (p (mut-ref Projection))) (returns u32)
+    (uses (write p))
+    (bounds (stack 376) (steps 5042354847805)))
+
+  (fn index-instances (p)
+    (let n (len p.raw))
+    (let size (len p.direct))
+    (let total (len p.globals))
+    (assert (<= n 1048576))
+    (assert (<= size 1048576))
+    (assert (<= total 8192))
+    (for i 0 n
+      (set! (at p.calls i) 0)
+      (set! (at p.scripts i) 0))
+
+    (for i 0 n
+      (when (== (at p.raw i kind) Tok.Proof)
+        (set! (at p.scripts (at p.facts i binding)) (u32 i))))
+
+    (for i 0 size
+      (set! (at p.names i) 0))
+
+    (let (mut any) false)
+    (for j 0 total
+      (let d (at p.globals j))
+      (let body (template-body p d))
+      (when (== body 0xffffffff) (return 0))
+      (when (!= body 0)
+        (set! any true)
+        (let id (+ d 1))
+        (let name (origin p (at p.direct id start)))
+        (if (and (> name 0) (== (at p.raw (- name 1) kind) Tok.Instance))
+          (body
+            (set! (at p.calls name) 0xffffffff))
+          (body
+            (let key (at p.keys id))
+            (when (or (== key 0) (>= key size)) (return 0))
+            (set! (at p.names key) d)))))
+
+    (when (not any) (return 1))
+    (for j 0 total
+      (let d (at p.globals j))
+      (when (and (== (at p.direct d kind) Tok.Fn) (== (template-body p d) 0))
+        (let stop (u64 (at p.direct d end)))
+        (assert (<= stop 1048576))
+        (let first (+ d 2))
+        (for i first stop
+          (let k (at p.direct i kind))
+          (let key (at p.keys i))
+          (when
+            (and
+              (or (== k Tok.Head) (== k Tok.Call))
+              (< key size)
+              (!= (at p.names key) 0))
+            (let site (origin p (at p.direct i start)))
+            (when (!= site 0) (set! (at p.calls site) (u32 i)))))))
+
+    2)
+
+  (contract argument-limit (params (p (ref Projection)) (raw u32) (target u32))
+    (returns u32)
+    (uses (read p))
+    (bounds (stack 56) (steps 2683)))
+
+  (fn argument-limit (p raw target)
+    (let (mut i) (+ raw 1))
+    (let (mut j) (+ target 1))
+    (for arg 0 65
+      (when (== j (at p.direct target end)) (return i))
+      (when (>= i (at p.raw raw end)) (return 0))
+      (set! i (at p.raw i end))
+      (set! j (at p.direct j end)))
+
+    0)
+
+  (contract original-symbol (params (p (ref Projection)) (i u32)) (returns u32)
+    (uses (read p))
+    (bounds (stack 64) (steps 78)))
+
+  (fn original-symbol (p i)
+    (let sym (at p.facts i symbol))
+    (let b (at p.facts i binding))
+    (when
+      (and
+        (!= b 0)
+        (== (at p.raw i kind) Tok.Name)
+        (or (== (at p.raw b kind) Tok.Head) (== (at p.raw b kind) Tok.Name)))
+      (let width (at p.raw b size))
+      (when
+        (and
+          (< width (at p.raw i size))
+          (== (at p.src (+ (at p.raw i start) width)) 46))
+        (return (| 0x80000000 b))))
+    sym)
+
+  (contract copy-program (params (p (mut-ref Projection))) (returns bool)
+    (uses (write p))
+    (bounds (stack 256) (steps 3071276240)))
+
+  (fn copy-program (p)
+    (let n (len p.raw))
+    (assert (<= n 1048575))
+    (for j 0 n
+      (set! (at p.ends j) 0))
+
+    (for j 0 n
+      (let id (at p.calls j))
+      (when (and (!= id 0) (!= id 0xffffffff))
+        (let skip (argument-limit p (u32 j) id))
+        (when (== skip 0) (return false))
+        (let end (at p.raw j end))
+        (when (and (< skip end) (> end (at p.ends skip))) (set! (at p.ends skip) end))))
+
+    (let (mut stop) (type u32 0))
+    (for i 0 n
+      (let next p.used)
+      (set! (at p.moves i) next)
+      (when (> (at p.ends i) stop) (set! stop (at p.ends i)))
+      (when (>= i stop)
+        (let node (at p.raw i))
+        (let target (at p.calls i))
+        (let (mut sym) (original-symbol p (u32 i)))
+        (when (== target 0xffffffff) (set! sym (| OutputName (- next 1))))
+        (when (and (!= target 0) (!= target 0xffffffff))
+          (set! sym (| GeneratedName (at p.keys target))))
+        (set! (at p.tree next) node)
+        (set! (at p.symbols next) sym)
+        (set! p.used (+ next 1))))
+
+    (set! (at p.moves n) p.used)
+    (let used (u64 p.used))
+    (assert (<= used 1048576))
+    (for i 0 used
+      (set! (at p.tree i end) (at p.moves (at p.tree i end))))
+
+    true)
+
+  (contract direct-symbol (params (p (ref Projection)) (i u32)) (returns u32)
+    (uses (read p))
+    (bounds (stack 120) (steps 667)))
+
+  (fn direct-symbol (p i)
+    (let k (at p.direct i kind))
+    (when (and (!= k Tok.Head) (!= k Tok.Name) (!= k Tok.Call)) (return 0))
+    (let key (at p.keys i))
+    (when (and (< key (len p.direct)) (!= (at p.names key) 0))
+      (return (| GeneratedName key)))
+    (let original (origin p (at p.direct i start)))
+    (return (original-symbol p original)))
+
+  (contract surface-kind (params (p (ref Projection)) (n Node)) (returns u32)
+    (uses (read p n))
+    (bounds (stack 112) (steps 570)))
+
+  (fn surface-kind (p n)
+    (when (and (!= n.kind Tok.Head) (!= n.kind Tok.Call)) (return n.kind))
+    (let k (at p.raw (origin p n.start) kind))
+    (when (or (== k Tok.Exists) (== k Tok.Forall) (== k Tok.Head)) (return k))
+    n.kind)
+
+  (contract insert-node
+    (params (p (mut-ref Projection)) (n Node) (kind u32) (end u32) (sym u32))
+    (returns unit)
+    (uses (write p) (read n))
+    (bounds (stack 56) (steps 22)))
+
+  (fn insert-node (p n kind end sym)
+    (let i p.used)
+    (set! (at p.tree i) (Node kind n.start n.size end n.flat))
+    (set! (at p.symbols i) sym)
+    (set! p.used (+ i 1)))
+
+  (contract copy-direct (params (p (mut-ref Projection)) (start u32) (stop u32))
+    (returns unit)
+    (uses (write p))
+    (bounds (stack 232) (steps 1360003086)))
+
+  (fn copy-direct (p start stop)
+    (let end (u64 stop))
+    (assert (<= end 1048576))
+    (for cursor start end
+      (let i (u32 cursor))
+      (let node (at p.direct i))
+      (let dst (+ p.used (- node.end i)))
+      (let sym (direct-symbol p i))
+      (let k (surface-kind p node))
+      (insert-node p node k dst sym)))
+
+  (contract copy-body (params (p (mut-ref Projection)) (start u32) (stop u32))
+    (returns unit)
+    (uses (write p))
+    (bounds (stack 312) (steps 1648359957)))
+
+  (fn copy-body (p start stop)
+    (let end (u64 stop))
+    (assert (<= end 1048575))
+    (let base p.used)
+    (for j start end
+      (set! (at p.calls j) 0))
+
+    (for cursor start end
+      (let i (u32 cursor))
+      (let node (at p.direct i))
+      (set! (at p.ends i) p.used)
+      (when (== node.kind Tok.When)
+        (let body (at p.direct (+ i 1) end))
+        (when
+          (and
+            (< body node.end)
+            (not
+              (and
+                (== (at p.direct body kind) Tok.Body)
+                (== (at p.direct body end) node.end))))
+          (set! (at p.calls body) node.end)))
+      (let block (at p.calls i))
+      (when (!= block 0) (insert-node p node Tok.Body block 0))
+      (when (and (> i (+ start 1)) (== (at p.direct (- i 2) kind) Tok.Var))
+        (let after (at p.direct (- i 2) end))
+        (insert-node p node Tok.Type after 0))
+      (let (mut k) (surface-kind p node))
+      (when (== k Tok.Put) (set! k Tok.Set))
+      (when (or (== k Tok.Var) (== k Tok.Let))
+        (set! k Tok.Let)
+        (when (== node.flat MutableBinding) (set! k Tok.Mut)))
+      (when
+        (and
+          (== k Tok.Name)
+          (== (at p.keys i) i)
+          (> i start)
+          (or
+            (== (at p.direct (- i 1) kind) Tok.Var)
+            (== (at p.direct (- i 1) kind) Tok.Let)))
+        (set! (at p.names i) p.used))
+      (let sym (direct-symbol p i))
+      (insert-node p node k node.end sym)
+      (when (== node.kind Tok.Put)
+        (let after (at p.direct (+ i 1) end))
+        (let value (at p.direct after end))
+        (insert-node p node Tok.At value 0)))
+
+    (set! (at p.ends stop) p.used)
+    (let used (u64 p.used))
+    (assert (<= used 1048576))
+    (for i base used
+      (set! (at p.tree i end) (at p.ends (at p.tree i end)))))
+
+  (contract add-instance (params (p (mut-ref Projection)) (d u32) (fn-id u32))
+    (returns bool)
+    (uses (write p))
+    (bounds (stack 712) (steps 48089794151)))
+
+  (fn add-instance (p d fn-id)
+    (let contract-id (at p.facts fn-id binding))
+    (let alias (+ d 1))
+    (let name (at p.direct alias))
+    (let sym (direct-symbol p alias))
+    (let params (+ d 2))
+    (let returns (at p.direct params end))
+    (let result-end (at p.direct returns end))
+    (let end (at p.direct d end))
+    (let group (+ fn-id 2))
+    (let raw-body (at p.raw group end))
+    (let base p.used)
+    (when (or (== sym 0) (> (+ base (* 2 (- end d)) (- raw-body group) 8) (len p.tree)))
+      (return false))
+    (when (!= (& sym GeneratedName) 0) (set! (at p.names (at p.keys alias)) (+ base 1)))
+    (let header (at p.raw contract-id))
+    (insert-node p header Tok.Contract 0 0)
+    (insert-node p name Tok.Name (+ base 2) sym)
+    (copy-direct p params returns)
+    (set! (at p.tree (+ base 2) kind) Tok.Inputs)
+    (let ret (at p.direct returns))
+    (let stop (+ p.used 1 (- result-end returns)))
+    (insert-node p ret Tok.Returns stop 0)
+    (copy-direct p returns result-end)
+    (let (mut child) result-end)
+    (for j 0 32
+      (when (>= child end) (return false))
+      (let k (at p.direct child kind))
+      (when (!= k Tok.Body)
+        (let limit (at p.direct child end))
+        (when (!= k Tok.Proof) (copy-direct p (+ child (u32 (== k Tok.Spec))) limit))
+        (set! child limit)))
+
+    (when (!= (at p.direct child kind) Tok.Body) (return false))
+    (set! (at p.tree base end) p.used)
+    (let def p.used)
+    (let fn-header (at p.raw fn-id))
+    (insert-node p fn-header Tok.Fn 0 0)
+    (insert-node p name Tok.Name (+ def 2) sym)
+    (let group-end (u64 raw-body))
+    (assert (<= group-end 1048576))
+    (for i group group-end
+      (let n (at p.raw i))
+      (let next (+ p.used (- n.end (u32 i))))
+      (let key (at p.facts i symbol))
+      (insert-node p n n.kind next key))
+
+    (when
+      (and
+        (< (+ child 2) end)
+        (== (at p.direct (+ child 1) kind) Tok.Return)
+        (== (at p.direct (+ child 1) end) end)
+        (== (at p.direct (+ child 2) kind) Tok.Body)
+        (== (at p.direct (+ child 2) end) end))
+      (set! child (+ child 2)))
+    (copy-body p child end)
+    (set! (at p.tree def end) p.used)
+    (let script (at p.scripts contract-id))
+    (when (!= script 0)
+      (let proof-end (u64 (at p.raw script end)))
+      (assert (<= proof-end 1048576))
+      (when (> (+ (u64 p.used) (- proof-end script)) (len p.tree)) (return false))
+      (for i script proof-end
+        (let n (at p.raw i))
+        (let next (+ p.used (- n.end (u32 i))))
+        (if (== i (+ script 1))
+          (body
+            (insert-node p name Tok.Name next sym))
+          (body
+            (let key (original-symbol p (u32 i)))
+            (insert-node p n n.kind next key)))))
+    true)
+
+  (contract project (params (p (mut-ref Projection))) (returns u32)
+    (uses (write p))
+    (bounds (stack 856) (steps 398997111354651)))
+
+  (fn project (p)
+    (let count (len p.raw))
+    (when (or (>= count 1048576) (>= (len p.direct) 1048576)) (return 0))
+    (let mode (index-instances p))
+    (when (== mode 0) (return 0))
+    (when (== mode 1) (return (u32 count)))
+    (when (not (copy-program p)) (return 0))
+    (let n (len p.globals))
+    (assert (<= n 8192))
+    (for j 0 n
+      (let d (at p.globals j))
+      (let f (template-body p d))
+      (when (and (!= f 0) (not (add-instance p d f))) (return 0)))
+
+    (let total (u64 p.used))
+    (assert (<= total 1048576))
+    (assert (<= count 1048576))
+    (for i 0 count
+      (set! (at p.calls i) 0))
+
+    (for i 1 total
+      (let sym (at p.symbols i))
+      (cond
+        (on (!= (& sym 0x80000000) 0)
+          (body
+            (set! (at p.symbols i) (| 0x80000000 (at p.moves (& sym 0x7fffffff))))))
+        (on (!= (& sym GeneratedName) 0)
+          (body
+            (set! (at p.symbols i) (at p.names (- sym GeneratedName)))))
+        (on (!= (& sym OutputName) 0) (body (set! (at p.symbols i) (- sym OutputName))))
+        (on (== sym 0) (body (set! (at p.symbols i) (u32 i))))
+        (body
+          (when (== (at p.calls sym) 0) (set! (at p.calls sym) (u32 i)))
+          (set! (at p.symbols i) (at p.calls sym))))
+      (when (== (at p.tree i kind) Tok.Module) (set! (at p.tree i end) (+ (u32 i) 1))))
+
+    (set! (at p.tree 0 end) p.used)
+    p.used)
+
+  (contract link-instances
+    (params
+      (src (slice u8))
+      (nodes (slice Node))
+      (facts (mut-slice GhostFact))
+      (symbols (slice u32))) (returns GhostDiagnostic)
+    (uses (read src nodes symbols) (write facts))
+    (bounds (stack 9576) (steps 93610000000007)))
+
+  (fn link-instances (src nodes facts symbols)
+    (return (ghost-linked src nodes facts symbols)))
+
+  (contract project-instances
+    (params
+      (allowance (mut-ref ProofWork))
+      (memory (mut-slice u8))
+      (scratch (mut-slice u8))
+      (buf (mut-slice u32))
+      (src (slice u8))
+      (direct (slice Node))
+      (keys (slice u32))
+      (globals (slice u32))
+      (files (slice SourceFile))
+      (paths (slice u8))) (returns bool)
+    (uses linux
+      (write allowance memory scratch buf)
+      (read src direct keys globals files paths))
+    (bounds (stack 10424) (steps 492607198417784)))
+
+  (fn project-instances
+    (allowance memory scratch buf src direct keys globals files paths)
+    (when (< allowance.left 492607198417784)
+      (let _ (exit-group 255)))
+    (set! allowance.left (- allowance.left 492607198417784))
+    (when
+      (or
+        (< (len memory) 54525960)
+        (< (len scratch) 33554432)
+        (< (len buf) 3145728)
+        (> (len direct) (len keys)))
+      (diag-header 6 "unproved: insufficient generic proof workspace")
+      (return false))
+    (let count (at (view-as u64 memory) 0))
+    (when (or (== count 0) (> count 1048576))
+      (diag-header 6 "unproved: invalid proof bundle")
+      (return false))
+    (let (mut p)
+      (Projection src
+        (window (view-as Node (window memory 8 20971520)) 0 count)
+        (window (view-as GhostFact (window memory 20971528 33554432)) 0 count) direct
+        keys globals
+        (view-as Node (window scratch 0 20971520))
+        (view-as u32 (window scratch 20971520 4194304))
+        (view-as u32 (window scratch 25165824 4194304))
+        (view-as u32 (window scratch 29360128 4194304))
+        (window buf 0 1048576)
+        (window buf 1048576 1048576)
+        (window buf 2097152 1048576) 0))
+    (let n (project (mut-ref p)))
+    (when (== n 0)
+      (diag-header 6 "unproved: invalid or oversized generic instance")
+      (return false))
+    (when (== p.used 0) (return true))
+    (let out (view-as Node (window scratch 0 20971520)))
+    (let issue
+      (link-instances src
+        (window out 0 n)
+        (view-as GhostFact (window memory 20971528 33554432))
+        (window buf 0 1048576)))
+    (when (!= issue.code GhostError.Ok)
+      (diag-header 6 (ghost-message issue.code))
+      (source-span files paths src
+        (window out 0 n) issue.node "invalid monomorphic proof term or declaration")
+      (return false))
+    (let offsets (view-as u32 (window scratch 20971520 4194304)))
+    (let tree (view-as Node (window memory 8 20971520)))
+    (let (mut root) (type u32 0))
+    (for j 0 128
+      (when (< root count)
+        (let next (at tree root end))
+        (let (mut stop) n)
+        (when (< next count) (set! stop (at offsets next)))
+        (set! (at out (at offsets root) end) stop)
+        (set! root next)))
+
+    (let size (u64 n))
+    (assert (<= size 1048576))
+    (for i 0 size
+      (set! (at tree i) (at out i)))
+
+    (set! (at (view-as u64 memory) 0) n)
+    true)
+
+  (contract prepare-input
+    (params
+      (allowance (mut-ref ProofWork))
+      (c (mut-ref Driver))
+      (tokens (mut-slice Token))) (returns bool)
+    (uses linux (write allowance c tokens))
+    (bounds (stack 10624) (steps 221)))
+
+  (fn prepare-input (allowance c tokens)
+    (when (< allowance.left 221)
+      (let _ (exit-group 255)))
+    (set! allowance.left (- allowance.left 221))
+    (let linked (== c.ghost-link 4))
+    (set! c.ghost-link 0)
+    (when (not linked)
+      (diag-header 6 "unproved: missing proof bundle")
+      (return false))
+    (when (not c.templates) (return true))
+    (return
+      (project-instances allowance c.cache-memory
+        (view-as u8 c.values)
+        (view-as u32 tokens)
+        (window c.source 0 c.size)
+        (window c.nodes 0 c.count) c.symbol
+        (window c.decl 0 c.globals)
+        (window c.files 0 c.file-count) c.paths)))
+
   (contract prove-bundle-work
     (params
       (allowance (mut-ref ProofWork))
@@ -1766,22 +2322,20 @@
     (when (< allowance.left 478)
       (let _ (exit-group 255)))
     (set! allowance.left (- allowance.left 478))
-    (let linked (== c.ghost-link 4))
-    (set! c.ghost-link 0)
-    (when (not linked) (return (problem false "unproved: missing proof bundle")))
+    (when (not (prepare-input allowance c tokens)) (return 6))
     (let memory (window c.cache-memory 0 54525960))
     (let count (at (view-as u64 memory) 0))
     (let tree (view-as Node (window memory 8 20971520)))
     (let facts (view-as GhostFact (window memory 20971528 33554432)))
     (let files (- c.file-count (u64 c.has-tests)))
     (when (== files 0) (return (problem false "unproved: empty proof bundle")))
-    (let size (at c.files (- files 1) end))
+    (let size c.size)
     (let input
       (Program
         (window c.source 0 size)
         (window c.files 0 files) c.paths
         (window tree 0 count)
-        (window facts 0 count) c.cache-dir false))
+        (window facts 0 count) c.cache-dir false c.templates))
     (when (or evidence (!= (len rows) 0))
       (let rc
         (statement-interfaces allowance (ref input) evidence rows (view-as u8 tokens)))
