@@ -27,7 +27,11 @@
       (let mode
         (choose-text
           (== i 0) "--internal-dev"
-          (choose-text (== i 1) "--internal-release" "build")))
+          (choose-text
+            (== i 1) "--internal-release"
+            (choose-text
+              (has files "--nonfunc") "--internal-release --invariants"
+              "--internal-release --nonfunc"))))
       (let output (choose-text (== i 1) "@/raw-mode" "@/published"))
       (let input (args mode files))
       (build-image s (args dev input) output)
@@ -57,8 +61,11 @@
     (require s (and (> (len s.errors) 0) (== (len s.output) 0)) reason)
     (let errors (join s.errors ""))
     (for i 0 2
-      (let tier (choose-text (== i 0) "release" "build"))
-      (denied s c code (args (compile-selector tier) files) reason)
+      (let tier
+        (choose-text
+          (== i 0)
+          (compile-selector "release") "build/blade1 --internal-release"))
+      (denied s c code (args tier files) reason)
       (require s
         (and (same s.errors errors) (== (len s.output) 0))
         "identical rejection across tiers"))
@@ -232,6 +239,7 @@
       (require s (not (same proof (file-data s "@/prior"))) "stale instance proof"))
     (write-case s "@/last" iface)
     (write-case s "@/prior" proof)
+    (verify-both s "@/app" 0)
     (return (execute s "@/app" 0)))
 
   (contract corrupt-proof (params (s (ref Launch)) (name (slice u8))) (returns unit)
@@ -272,7 +280,7 @@
       (let entry (choose-text (== (len main-code) 0) default-main main-code))
       (write-case s "@/bad"
         (bind "(module $1 (export main) (import) $2 $3)\n" name row.data entry))
-      (denied s c code "build/blade_rel build --nonfunc @/bad" why))
+      (denied s c code "build/blade_rel --internal-release --nonfunc @/bad" why))
 
     (return unit))
 
@@ -288,8 +296,11 @@
 
   (fn test-ct (s c tier code secret-branch)
     (write-case s "@/bad" code)
-    (build-image s
-      (args (join "build/blade_rel --internal-" tier) "--nonfunc @/bad") "@/ct")
+    (let mode (join "build/blade_rel --internal-" tier))
+    (let checked (args mode "--nonfunc @/bad"))
+    (let blocked (and secret-branch (same tier "release")))
+    (when blocked (reject s checked 8 "constant-time"))
+    (build-image s (choose-text blocked (args mode "@/bad") checked) "@/ct")
     (if secret-branch
       (body
         (denied-check s c "build/blade_rel verify @/ct" 8))
@@ -387,7 +398,9 @@
     (metric " concrete_lines=" concrete)
     (let _ (write 1 "\n"))
     (let files (args run lib))
-    (build-image s (args "build/blade_rel build --nonfunc" files) "@/gated")
+    (build-image s
+      (args "build/blade_rel --internal-release --nonfunc" files) "@/gated")
+    (verify-both s "@/gated" 0)
     (execute s "@/gated" 0)
     (paired-build s c (compile-selector "dev") files (args run "@/concrete"))
     (paired-build s c (compile-selector "release") files (args run "@/concrete"))
@@ -425,12 +438,14 @@
   (fn cache-sequence (s c)
     (let provider (fixture c "provider"))
     (let client (fixture c "client"))
-    (let command "build/blade_rel build --nonfunc --cache=@ @/client @/provider")
+    (let command
+      "build/blade_rel --internal-release --nonfunc --cache=@ @/client @/provider")
     (write-case s "@/provider" (bind provider "y" "first" ""))
     (write-case s "@/client" (bind client "key" "before" ""))
     (cached s command "miss" "miss" "@/Client" false)
     (cached s command "hit" "hit" "@/Client" true)
-    (build-image s "build/blade_rel build --cache=@ --nonfunc @/client @/provider"
+    (build-image s
+      "build/blade_rel --internal-release --cache=@ --nonfunc @/client @/provider"
       "@/reordered")
     (check-cache s "hit" "@/client")
     (equal-files s "@/app" "@/reordered")
@@ -451,12 +466,15 @@
     (cached s command "hit" "miss" "@/Client" true)
     (cached s command "hit" "hit" "@/Client" true)
     (write-case s "@/multi" (fixture c "multi"))
-    (build-image s "build/blade_rel build --nonfunc @/multi" "@/app")
+    (build-image s "build/blade_rel --internal-release --nonfunc @/multi" "@/app")
+    (verify-both s "@/app" 0)
     (execute s "@/app" 0)
     (corrupt-proof s "@/Client")
-    (denied s c 8 "build/blade_rel build --cache=@ @/client @/provider" "")
+    (denied s c 8 "build/blade_rel --internal-release --cache=@ @/client @/provider" "")
     (denied-check s c "build/blade_rel audit --strict @/client @/provider" 6)
-    (return (denied s c 3 "build/blade_rel build @/client @/provider @/provider" "")))
+    (return
+      (denied s c 3 "build/blade_rel --internal-release @/client @/provider @/provider"
+        "")))
 
   (contract contract
     (params
@@ -555,14 +573,15 @@
     (let exact "(stack 24)")
     (let original (source (path s file)))
     (write-case s "@/compact" (edit-source (ref original) name old exact))
-    (build-image s "build/blade_rel build --nonfunc @/compact" "@/exact")
+    (build-image s "build/blade_rel --internal-release --nonfunc @/compact" "@/exact")
     (verify-both s "@/exact" 0)
     (cut s "@/compact" name "stack")
-    (denied s c 8 "build/blade_rel build --nonfunc @/short.blade"
+    (denied s c 8 "build/blade_rel --internal-release --nonfunc @/short.blade"
       "declared stack bound exceeded")
     (cut s file name "steps")
     (return
-      (denied s c 53 "build/blade_rel build --nonfunc @/short.blade" "steps budget:")))
+      (denied s c 53 "build/blade_rel --internal-release --nonfunc @/short.blade"
+        "steps budget:")))
 
   (contract compare-inline
     (params (s (mut-ref Launch)) (c (mut-ref Totals)) (file (slice u8))) (returns unit)
@@ -570,7 +589,7 @@
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976)))
 
   (fn compare-inline (s c file)
-    (paired-build s c "build/blade_rel build" file "@/inline")
+    (paired-build s c "build/blade_rel --internal-release" file "@/inline")
     (return (paired-build s c "build/blade_rel --internal-dev" file "@/inline")))
 
   (contract iterators (params (s (mut-ref Launch)) (c (mut-ref Totals))) (returns unit)
@@ -641,7 +660,8 @@
     (for i 0 768
       (when (== i 740)
         (write-case s "@/large" (window dst 0 (append dst n ")\n")))
-        (build-image s "build/blade_rel build --nonfunc @/large" "@/large-app")
+        (build-image s "build/blade_rel --internal-release --nonfunc @/large"
+          "@/large-app")
         (verify-both s "@/large-app" 0)
         (execute s "@/large-app" 42)
         (set! c.checks (+ c.checks 1)))
@@ -652,7 +672,7 @@
 
     (write-case s "@/bad" (window dst 0 (append dst n ")\n")))
     (return
-      (denied s c 4 "build/blade_rel build @/bad"
+      (denied s c 4 "build/blade_rel --internal-release @/bad"
         "generic specialization exceeded AST node capacity")))
 
   (contract shared-helpers (params (s (mut-ref Launch)) (c (mut-ref Totals)))
@@ -737,11 +757,13 @@
       (let code (decimal (split (mut-ref row) 124)))
       (let before (split (mut-ref row) 124))
       (write-case s "@/bad" (change-one source before row.data))
-      (denied s c code "build/blade_rel build --nonfunc @/bad"
+      (denied s c code "build/blade_rel --internal-release --nonfunc @/bad"
         (choose-text (== code 4) "invalid static operation" "")))
 
     (write-case s "@/bad" (fixture c "secret"))
-    (return (denied s c 8 "build/blade_rel build --nonfunc @/bad" "constant-time")))
+    (return
+      (denied s c 8 "build/blade_rel --internal-release --nonfunc @/bad"
+        "constant-time")))
 
   (const seq-lib (slice u8) "std/collections/seq.blade")
 
@@ -758,7 +780,7 @@
     (write-case s "@/parallel" sample)
     (execute s "build/blade_rel inspect --why-slow Parallel.sum @/parallel" 0)
     (require s (has s.output "(bounds-checks 0)") "parallel loop bounds")
-    (let command "build/blade_rel build --nonfunc @/parallel")
+    (let command "build/blade_rel --internal-release --nonfunc @/parallel")
     (build-image s command "@/paired")
     (verify-both s "@/paired" 0)
     (execute s "@/paired" 0)
@@ -878,7 +900,8 @@
         (let old (split (mut-ref row) 124))
         (write-case s "@/mutant" (edit-source (ref lib) name old row.data))
         (build-image s
-          (args "build/blade_rel build --nonfunc @/mutant" sample) "@/wrong")
+          (args "build/blade_rel --internal-release --nonfunc @/mutant" sample)
+          "@/wrong")
         (execute s "@/wrong" 255)
         (set! c.controls (+ c.controls 1))))
 
@@ -890,12 +913,14 @@
       (let old (split (mut-ref row) 124))
       (let replacement (split (mut-ref row) 124))
       (write-case s "@/alias" (change-one client old replacement))
-      (denied s c 24 "build/blade_rel build --nonfunc --std @/alias" row.data))
+      (denied s c 24 "build/blade_rel --internal-release --nonfunc --std @/alias"
+        row.data))
 
     (write-case s "@/secret" (edit-source (ref lib) "any" "(ensures" "(ct) (ensures"))
     (return
       (denied s c 8
-        (args "build/blade_rel build --nonfunc @/secret" seq-client) "constant-time")))
+        (args "build/blade_rel --internal-release --nonfunc @/secret" seq-client)
+        "constant-time")))
 
   (contract seq-costs (params (s (mut-ref Launch)) (c (mut-ref Totals))) (returns unit)
     (uses (trust Process.scoped-address) linux (write s c))
@@ -916,7 +941,8 @@
         (has s.output
           "(steps (bound (+ 19 (* 24 (len xs)))) (charged (+ 19 (* 24 (len xs))))"))
       "Seq exact cost")
-    (let command (args "build/blade_rel build --nonfunc @/short.blade" seq-client))
+    (let command
+      (args "build/blade_rel --internal-release --nonfunc @/short.blade" seq-client))
     (cut s "@/tight" "filter-into" "stack")
     (denied s c 8 command "declared stack bound exceeded")
     (write-case s "@/short.blade"
@@ -945,7 +971,7 @@
     (for i 0 3
       (let compiler
         (choose-text
-          (== i 0) "build/blade_rel build"
+          (== i 0) "build/blade1 --internal-release"
           (choose-text
             (== i 1) "build/blade_rel --internal-dev"
             "build/blade_rel --internal-release")))
@@ -956,6 +982,7 @@
         (args "--std" ordered) "test/property/seq_order_loop.blade")
       (paired-build s c compiler "--std @/unused" "@/empty")
       (build-image s (args compiler "--nonfunc --std @/wide") "@/limit")
+      (verify-both s "@/limit" 0)
       (execute s "@/limit" 0))
 
     (for i 0 2
@@ -972,7 +999,8 @@
 
     (for i 0 2
       (let compiler
-        (choose-text (== i 0) "build/blade1 --internal-dev" "build/blade_rel build"))
+        (choose-text
+          (== i 0) "build/blade1 --internal-dev" "build/blade_rel --internal-release"))
       (build-image s
         (args compiler "--nonfunc --std test/property/seq.blade") "@/seq-property")
       (verify-both s "@/seq-property" 0)
@@ -1166,7 +1194,7 @@
     (static-expressions s c)
     (sequences s c)
     (write-case s "@/fallback" (fixture c "fallback"))
-    (build-image s "build/blade_rel build --nonfunc @/fallback" "@/app")
+    (build-image s "build/blade_rel --internal-release --nonfunc @/fallback" "@/app")
     (execute s "@/app" 0)
     (invalid-generics s c "Invalid")
     (clone-limit s c)
