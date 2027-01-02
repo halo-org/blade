@@ -62,7 +62,8 @@ prepare_benchmark() {
 
 build_control() {
     cc=$1 dest=$2; shift 2
-    "$cc" build --std test/blade/support.blade test/runner/process.blade \
+    "$cc" --internal-release --std test/blade/support.blade test/runner/process.blade \
         test/runner/fixtures.blade test/runner/workspace.blade test/runner/boot_files.blade \
-        test/runner/tree.blade bench/control.blade "$@" -o "$dest"
+        test/runner/tree.blade bench/control.blade "$@" -o "$dest" &&
+        "$cc" verify "$dest"
 }
