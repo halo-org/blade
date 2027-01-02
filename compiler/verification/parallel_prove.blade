@@ -1,6 +1,6 @@
 (module ParallelProve
   (export ProofJob ProofStatus ProofError ProofResult ProofStack ProofBatch
-    parallel-isolated parallel-prove)
+    parallel-isolated parallel-prove parallel-prove-batch)
   (import ProofKernel)
 
   (axiom spawn-worker
@@ -366,4 +366,125 @@
       (when (and (< (+ i 1) count) (< i (len stacks)))
         (clear-stack (at stacks i pages) (!= (& launched (<< 1 i)) 0))))
 
-    (return (ProofBatch count spawned first))))
+    (return (ProofBatch count spawned first)))
+
+  (contract dispatch-job
+    (params
+      (id u64)
+      (slot (mut-slice u32))
+      (jobs (slice ProofJob))
+      (pool (slice u32))
+      (out (mut-slice ProofResult))
+      (scratch (mut-slice u64))) (returns bool)
+    (uses linux
+      (syscall leave-worker)
+      (syscall wait-worker)
+      (read jobs pool)
+      (write slot out scratch))
+    (bounds (stack 6008) (heap 0) (steps 7974048562896)))
+
+  (fn dispatch-job (id slot jobs pool out scratch)
+    (when (>= id 0x80000000) (return false))
+    (let ready (window slot 1 1))
+    (when (!= id 0)
+      (join ready)
+      (return true))
+    (let inputs jobs)
+    (let words pool)
+    (let results out)
+    (let arena scratch)
+    (set! (at ready 0) 0)
+    (when (> (syscall6 202 (ptr (view-as u8 ready)) 1 1 0 0 0) 1)
+      (let _ (exit-group 255)))
+    (set! (at results 0) (replay (ref (at inputs 0)) words arena))
+    (let _ (syscall1 60 0))
+    (let _ (exit-group 255))
+    (return false))
+
+  (contract launch-job
+    (params
+      (sp u64)
+      (slot (mut-slice u32))
+      (jobs (slice ProofJob))
+      (pool (slice u32))
+      (out (mut-slice ProofResult))
+      (scratch (mut-slice u64))) (returns bool)
+    (uses linux (syscall spawn-worker) (read jobs pool) (write slot out scratch))
+    (bounds (stack 6072) (heap 0) (steps 7974048562925)))
+
+  (fn launch-job (sp slot jobs pool out scratch)
+    (assert (== (& sp 4095) 0))
+    (set! (at slot 0) 1)
+    (set! (at slot 1) 1)
+    (return (dispatch-job (syscall5 56 0x250f00 sp 0 sp 0) slot jobs pool out scratch)))
+
+  (contract parallel-prove-batch
+    (params
+      (jobs (slice ProofJob))
+      (pool (slice u32))
+      (workers u64)
+      (stacks (mut-slice ProofStack))
+      (scratch (mut-slice u64))
+      (stride u64)
+      (out (mut-slice ProofResult))) (returns ProofBatch)
+    (uses
+      (trust ParallelProve.scoped-address) linux
+      (read jobs pool)
+      (write stacks scratch out))
+    (bounds (stack 6480) (heap 0) (steps 127584782226313))
+    (ensures
+      (<= result.ranges 8)
+      (implies (== result.ranges 0) (and (== result.processed 0) (== result.spawned 0)))
+      (implies
+        (> result.ranges 0)
+        (and
+          (<= (len jobs) 8)
+          (== result.processed (len jobs))
+          (< result.spawned result.ranges)))
+      (implies (or (<= workers 1) (<= (len jobs) 2)) (== result.spawned 0))))
+
+  (fn parallel-prove-batch (jobs pool workers stacks scratch stride out)
+    (let n (len jobs))
+    (when
+      (or
+        (> n 8)
+        (< (len out) n)
+        (not (parallel-isolated jobs pool stacks scratch out)))
+      (return (ProofBatch 0 0 0)))
+    (let (mut count) (type u64 workers))
+    (when (> count 8) (set! count 8))
+    (when (> count n) (set! count n))
+    (when (or (<= n 2) (== stride 0)) (set! count 1))
+    (when (and (> stride 0) (> count (/ (len scratch) stride)))
+      (set! count (/ (len scratch) stride)))
+    (when (== count 0) (set! count 1))
+    (let (mut width) (type u64 stride))
+    (when (> width (len scratch)) (set! width (len scratch)))
+    (let (mut launched) (type u64 0))
+    (let (mut spawned) (type u64 0))
+    (for i 0 n
+      (invariant (<= i n))
+      (let (mut lane) i)
+      (when (>= i count) (set! lane (- count 1)))
+      (let arena (window scratch (* lane width) width))
+      (let (mut active) false)
+      (when (and (< (+ i 1) count) (< i (len stacks)))
+        (let bytes (view-as u8 (at stacks i pages)))
+        (let slot (view-as u32 (window bytes (header-offset bytes) 8)))
+        (set! active
+          (launch-job
+            (address (view-as u8 slot)) slot
+            (window jobs i 1) pool
+            (window out i 1) arena)))
+      (if active
+        (body
+          (set! launched (| launched (<< 1 i)))
+          (set! spawned (+ spawned 1)))
+        (body
+          (set! (at out i) (replay (ref (at jobs i)) pool arena)))))
+
+    (for i 0 7
+      (when (and (< (+ i 1) count) (< i (len stacks)))
+        (clear-stack (at stacks i pages) (!= (& launched (<< 1 i)) 0))))
+
+    (return (ProofBatch count spawned n))))
