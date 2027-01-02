@@ -1,6 +1,6 @@
 (module ProveCmd
-  (export finish-ghosts proof-jobs recover link-ghosts link-bundle prove-bundle
-    ProofSummary emit-summary)
+  (export probe-invariants finish-ghosts proof-jobs recover link-ghosts link-bundle
+    prove-bundle ProofSummary emit-summary)
   (import Cache Diag DirectContext GhostCheck GhostBundle Lex Parse ProofCache
     ProofDriver ProofKernel ProveSession ParallelProve Session SmtCore VcgenLower
     VcgenSsa X64)
@@ -11,7 +11,8 @@
     (paths (slice u8))
     (nodes (slice Node))
     (facts (slice GhostFact))
-    (directory (slice u8)))
+    (directory (slice u8))
+    (quiet bool))
 
   (struct ProofSummary (open-record)
     (checked u64)
@@ -89,11 +90,11 @@
 
     (return 0))
 
-  (contract problem (params (msg (slice u8))) (returns u64)
+  (contract problem (params (quiet bool) (msg (slice u8))) (returns u64)
     (uses linux (read msg))
     (bounds (stack 136) (heap 0) (steps 156)))
 
-  (fn problem (msg) (diag-header 6 msg) (return 6))
+  (fn problem (quiet msg) (when (not quiet) (diag-header 6 msg)) (return 6))
 
   (contract spelling (params (p (ref Program)) (i u32)) (returns (slice u8))
     (uses (read p))
@@ -131,6 +132,7 @@
     (bounds (stack 672) (heap 0) (steps 9666964272)))
 
   (fn failure (lowering p d site reason)
+    (when p.quiet (return 6))
     (let name (spelling p (+ d 1)))
     (if lowering
       (body
@@ -510,6 +512,7 @@
     (bounds (stack 768) (heap 0) (steps 9666964900)))
 
   (fn rejected (p report)
+    (when p.quiet (return 6))
     (let code
       (failure false p report.function report.node (driver-message report.hint)))
     (when (!= report.leaf SmtHint.None)
@@ -710,7 +713,7 @@
         (replay-page
           (window page.slots 0 n) page.words page.workers page.stacks page.scratch
           page.results))
-      (return (problem "unproved: invalid proof replay workspace")))
+      (return (problem p.quiet "unproved: invalid proof replay workspace")))
     (for i 0 n
       (invariant (<= i n))
       (let slot (ref (at page.slots i)))
@@ -1012,7 +1015,7 @@
     (let (mut v) (type VcSet (ssa-empty)))
     (let (mut m) (type LowerMap))
     (when (not (collect-targets p b))
-      (return (problem "unproved: proof target workspace exhausted")))
+      (return (problem p.quiet "unproved: proof target workspace exhausted")))
     (let size (u64 b.total))
     (assert (<= size 8191))
     (for pass 0 size
@@ -1023,13 +1026,14 @@
         (when (!= code 0) (return code))
         (set! id (target p b)))
       (when (== id 0)
-        (return (problem "unproved: missing or circular proof dependency")))
+        (return (problem p.quiet "unproved: missing or circular proof dependency")))
       (let status (check-target p b page s id (mut-ref v) (mut-ref m)))
       (when (!= status 0) (return status)))
 
     (let status (flush p b page s))
     (when (!= status 0) (return status))
-    (when (!= b.finished b.total) (return (problem "unproved: incomplete proof batch")))
+    (when (!= b.finished b.total)
+      (return (problem p.quiet "unproved: incomplete proof batch")))
     (return 0))
 
   (contract init-policy (params (memo (mut-slice u8)) (buffer (mut-slice u8)))
@@ -1058,7 +1062,7 @@
 
   (fn verify-source (p work jobs totals)
     (when (< (len work) 16777216)
-      (return (problem "unproved: proof workspace exhausted")))
+      (return (problem p.quiet "unproved: proof workspace exhausted")))
     (let targets (view-as Target (window work 2621440 524288)))
     (let (mut b)
       (Batch
@@ -1078,7 +1082,7 @@
         (window work 6029312 262144) results jobs 0))
     (when (> (len p.directory) 0)
       (when (not (init-policy page.memo page.buffer))
-        (return (problem "unproved: invalid proof policy")))
+        (return (problem p.quiet "unproved: invalid proof policy")))
       (for i 0 2048
         (invariant (<= i 2048))
         (set! (at (at (view-as DigestIndex page.memo) 0 keys) i) 0)))
@@ -1372,7 +1376,7 @@
   (contract link-bundle (params (c (mut-ref Driver)) (tokens (mut-slice Token)))
     (returns u64)
     (uses linux (write c tokens))
-    (bounds (stack 18392) (steps 3700000000000000))
+    (bounds (stack 18400) (steps 3700000000000000))
     (requires
       (<= c.file-count 128)
       (<= c.file-count (len c.files))
@@ -1386,7 +1390,7 @@
       (link-source
         (window c.files 0 c.file-count)
         (window c.source 0 c.size) c.paths c.cache-memory tokens
-        (view-as u8 c.values)))
+        (view-as u8 c.values) false))
     (when (!= code 0) (return code))
     (set! c.ghost-link 4)
     (return 0))
@@ -1398,24 +1402,69 @@
       (paths (slice u8))
       (memory (mut-slice u8))
       (tokens (mut-slice Token))
-      (workspace (mut-slice u8))) (returns u64)
+      (workspace (mut-slice u8))
+      (quiet bool)) (returns u64)
     (uses linux (read files src paths) (write memory tokens workspace))
     (bounds (stack 18272) (steps 3699999999999700)))
 
-  (fn link-source (files src paths memory tokens workspace)
+  (fn link-source (files src paths memory tokens workspace quiet)
     (let count (at (view-as u64 memory) 0))
     (when (or (< count 4) (> count 1048576))
-      (return (problem "unproved: invalid proof bundle")))
+      (return (problem quiet "unproved: invalid proof bundle")))
     (let nodes (window (view-as Node (window memory 8 20971520)) 0 count))
     (let facts (view-as GhostFact (window memory 20971528 33554432)))
     (let index (view-as u32 tokens))
     (let issue
       (link-ghosts src nodes facts (view-as Node (window workspace 0 20971520)) index))
     (when (!= issue.code GhostError.Ok)
+      (when quiet (return 4))
       (diag-header 4 (ghost-message issue.code))
       (source-span files paths src nodes issue.node "invalid ghost term or declaration")
       (return 4))
     (return 0))
+
+  (contract probe-invariants
+    (params
+      (files (slice SourceFile))
+      (src (slice u8))
+      (paths (slice u8))
+      (memory (mut-slice u8))
+      (tokens (mut-slice Token))
+      (workspace (mut-slice u8))
+      (required bool)) (returns bool)
+    (uses
+      (trust Session.linux-io ProveSession.scoped-address ParallelProve.scoped-address)
+      linux
+      (read files src paths)
+      (write memory tokens workspace))
+    (bounds (stack 1294368) (steps 4850000000000000000))
+    (requires (>= (len memory) 54525960) (<= (len files) 128))
+    (ensures (implies result (> (len files) 0))))
+
+  (fn probe-invariants (files src paths memory tokens workspace required)
+    (when (== (len files) 0) (return false))
+    (let (mut n) (type u64 0))
+    (set! n (at (view-as u64 memory) 0))
+    (assert (<= n 1048576))
+    (let (mut loops) false)
+    (for i 0 n
+      (invariant (<= i n))
+      (when (== (at (view-as Node (window memory 8 20971520)) i kind) Tok.Invariant)
+        (set! loops true)))
+
+    (when (not (or required loops)) (return false))
+    (let code (link-source files src paths memory tokens workspace (not required)))
+    (when (!= code 0)
+      (when required
+        (let _ (exit-group code)))
+      (return false))
+    (when (not loops) (return false))
+    (let nodes (window (view-as Node (window memory 8 20971520)) 0 n))
+    (let facts (window (view-as GhostFact (window memory 20971528 33554432)) 0 n))
+    (let input (Program src files paths nodes facts "" true))
+    (let (mut summary) (type ProofSummary))
+    (let status (verify-source (ref input) workspace 1 (mut-ref summary)))
+    (return (== status 0)))
 
   (contract prove-bundle
     (params
@@ -1429,7 +1478,7 @@
       (trust Session.linux-io ProveSession.scoped-address ParallelProve.scoped-address)
       linux
       (write c tokens rows totals))
-    (bounds (stack 1294384) (heap 0) (steps 4850000000000000000))
+    (bounds (stack 1294400) (heap 0) (steps 4850000000000000000))
     (requires
       (<= c.file-count 128)
       (<= c.file-count (len c.files))
@@ -1439,20 +1488,20 @@
   (fn prove-bundle (c tokens jobs totals evidence rows)
     (let linked (== c.ghost-link 4))
     (set! c.ghost-link 0)
-    (when (not linked) (return (problem "unproved: missing proof bundle")))
+    (when (not linked) (return (problem false "unproved: missing proof bundle")))
     (let memory (window c.cache-memory 0 54525960))
     (let count (at (view-as u64 memory) 0))
     (let tree (view-as Node (window memory 8 20971520)))
     (let facts (view-as GhostFact (window memory 20971528 33554432)))
     (let files (- c.file-count (u64 c.has-tests)))
-    (when (== files 0) (return (problem "unproved: empty proof bundle")))
+    (when (== files 0) (return (problem false "unproved: empty proof bundle")))
     (let size (at c.files (- files 1) end))
     (let input
       (Program
         (window c.source 0 size)
         (window c.files 0 files) c.paths
         (window tree 0 count)
-        (window facts 0 count) c.cache-dir))
+        (window facts 0 count) c.cache-dir false))
     (when (or evidence (!= (len rows) 0))
       (let rc (statement-interfaces (ref input) evidence rows (view-as u8 tokens)))
       (when (!= rc 0) (return rc)))
