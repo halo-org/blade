@@ -1,5 +1,5 @@
 (module ProofKernel
-  (export ProofContext CertRule ProofOp ProofKind check-proof)
+  (export ProofContext CertRule ProofOp ProofKind check-proof closed-literal)
   (import)
 
   (struct ProofContext (open-record)
@@ -65,7 +65,8 @@
     (MapPresenceEq 76)
     (MapEmptyEq 77)
     (MapOverwrite 78)
-    (MapUnchanged 79))
+    (MapUnchanged 79)
+    (EvalClosed 80))
 
   (enum ProofKind u32
     (Var 1)
@@ -96,6 +97,7 @@
     (Window 38)
     (Empty 39)
     (Diff 40)
+    (Singleton 41)
     (MapEmpty 64)
     (MapGet 65)
     (MapPut 66)
@@ -258,10 +260,13 @@
     (when (and (>= op ProofOp.MapEmpty) (<= op ProofOp.MapDiff))
       (return (typed-map p t op n out)))
     (when (== op ProofOp.Empty) (return (and (== n 0) (>= out SeqBit))))
-    (let a (sort-id p (left p t)))
-    (when (== op ProofOp.Not) (return (and (== n 1) (== a BoolSort) (== out BoolSort))))
-    (when (== op ProofOp.Len) (return (and (== n 1) (>= a SeqBit) (== out IntSort))))
-    (let b (sort-id p (right p t)))
+    (let a (sort-id p (child p t 0)))
+    (when (== n 1)
+      (when (== op ProofOp.Singleton)
+        (return (and (<= a IntSort) (== out (| a SeqBit)))))
+      (when (== op ProofOp.Not) (return (and (== a BoolSort) (== out BoolSort))))
+      (return (and (== op ProofOp.Len) (>= a SeqBit) (== out IntSort))))
+    (let b (sort-id p (child p t 1)))
     (when (or (== op ProofOp.Window) (== op ProofOp.Update))
       (let c (sort-id p (child p t 2)))
       (return
@@ -285,7 +290,10 @@
       (return (and (== out BoolSort) (== a BoolSort) (== b BoolSort))))
     (when (or (== op ProofOp.Forall) (== op ProofOp.Exists))
       (return
-        (and (== (kind p (left p t)) ProofKind.Var) (== b BoolSort) (== out BoolSort))))
+        (and
+          (== (kind p (child p t 0)) ProofKind.Var)
+          (== b BoolSort)
+          (== out BoolSort))))
     (when (< a SeqBit) (return false))
     (when (== op ProofOp.At) (return (and (== b IntSort) (== out (^ a SeqBit)))))
     (when (== op ProofOp.Diff) (return (and (== a b) (== out IntSort))))
@@ -639,6 +647,148 @@
     (when (or (== a Overflow) (== b Overflow) (!= (& (^ sum a) (^ sum b) Overflow) 0))
       (return Overflow))
     (return sum))
+
+  (contract eval-scalar (params (op u64) (a u64) (b u64)) (returns u64)
+    (bounds (stack 136) (heap 0) (steps 416)))
+
+  (fn eval-scalar (op a b)
+    (when (== op ProofOp.Eq) (return (u64 (== a b))))
+    (when (== op ProofOp.Le) (return (u64 (<= (^ a Overflow) (^ b Overflow)))))
+    (when (== op ProofOp.Lt) (return (u64 (< (^ a Overflow) (^ b Overflow)))))
+    (when (== op ProofOp.Add) (return (signed-add a b)))
+    (when (== op ProofOp.Sub) (return (signed-add a (- (u64 0) b))))
+    (when (== op ProofOp.Mul) (return (signed-mul a b)))
+    (when (== op ProofOp.And) (return (& a b)))
+    (when (== op ProofOp.Or) (return (| a b)))
+    (when (== op ProofOp.Imp) (return (| (^ a 1) b)))
+    (when (or (< op ProofOp.And8) (> op ProofOp.Rem64)) (return Overflow))
+    (let width (<< (u64 8) (& op 3)))
+    (when (or (> (| a b) SignedMax) (and (< width 64) (>= (| a b) (<< (u64 1) width))))
+      (return Overflow))
+    (when (<= op ProofOp.And64) (return (& a b)))
+    (when (<= op ProofOp.Or64) (return (| a b)))
+    (when (== b 0) (return Overflow))
+    (return (% a b)))
+
+  (contract table-at
+    (params (p (ref Certificate)) (values (slice u64)) (root u64) (index u64))
+    (returns u64)
+    (uses (read p values))
+    (bounds (stack 168) (heap 0) (steps 118000)))
+
+  (fn table-at (p values root index)
+    (when (>= index (at values root)) (return Overflow))
+    (let (mut t) root)
+    (let (mut pos) index)
+    (for depth 0 512
+      (invariant (<= depth 512))
+      (let op (operator p t))
+      (let a (left p t))
+      (when (== op ProofOp.Singleton) (return (at values a)))
+      (when (!= op ProofOp.Concat) (return Overflow))
+      (let size (at values a))
+      (if (< pos size)
+        (body
+          (set! t a))
+        (body
+          (set! pos (- pos size))
+          (set! t (right p t)))))
+
+    (return Overflow))
+
+  (contract eval-node (params (p (ref Certificate)) (values (slice u64)) (t u64))
+    (returns u64)
+    (uses (read p values))
+    (bounds (stack 256) (heap 0) (steps 119000)))
+
+  (fn eval-node (p values t)
+    (let v (ref (at p.terms t)))
+    (when (== v.kind ProofKind.Const)
+      (when (== v.sort BoolSort) (return v.symbol))
+      (return (integer p t)))
+    (let op (operator p t))
+    (when (== op ProofOp.Empty) (return 0))
+    (when (== op ProofOp.Singleton) (return 1))
+    (when (or (== op 0) (>= op 256) (== v.arity 0)) (return Overflow))
+    (let x (left p t))
+    (let a (at values x))
+    (when (== op ProofOp.Len) (return a))
+    (when (== op ProofOp.Not) (return (^ a 1)))
+    (when (!= v.arity 2) (return Overflow))
+    (let b (at values (right p t)))
+    (when (== op ProofOp.At) (return (table-at p values x b)))
+    (when (== op ProofOp.Concat)
+      (when (> (+ a b) 256) (return Overflow))
+      (return (+ a b)))
+    (when (> (sort-id p x) IntSort) (return Overflow))
+    (return (eval-scalar op a b)))
+
+  (struct Cost
+    (ands u16)
+    (reductions u16))
+
+  (contract eval-closed
+    (params (p (ref Certificate)) (lit u32) (scratch (mut-slice u64))) (returns bool)
+    (uses (read p) (write scratch))
+    (bounds (stack 2528) (heap 0) (steps 63000000)))
+
+  (fn eval-closed (p lit scratch)
+    (let n (len p.terms))
+    (let root (u64 (>> lit 1)))
+    (when (or (> n 512) (!= (sort-id p root) BoolSort) (!= (at scratch root) 0))
+      (return false))
+    (let size (u64 (+ root 1)))
+    (assert (<= size 512))
+    (let (mut costs) (type (array Cost 512)))
+    (set! (at costs root reductions) 1)
+    (for i 0 size
+      (invariant (<= i size))
+      (let t (- root i))
+      (when (!= (at costs t reductions) 0)
+        (let edges (u64 (at p.terms t arity)))
+        (when (> edges 2) (return false))
+        (for j 0 edges
+          (invariant (<= j edges))
+          (set! (at costs (child p t j) reductions) 1))))
+
+    (let values (window scratch (* n 2) n))
+    (for t 0 size
+      (invariant (<= t size))
+      (when (!= (at costs t reductions) 0)
+        (let arity (u64 (at p.terms t arity)))
+        (assert (<= arity 2))
+        (let (mut ands) (u64 (== (operator p t) ProofOp.And)))
+        (let (mut reductions) (+ (u64 1) (u64 (>= (sort-id p t) SeqBit))))
+        (for j 0 arity
+          (invariant (<= j arity))
+          (let prior (at costs (child p t j)))
+          (set! ands (+ ands prior.ands))
+          (set! reductions (+ reductions prior.reductions)))
+
+        (when (or (>= ands 256) (> reductions 4096)) (return false))
+        (set! (at costs t) (Cost (u16 ands) (u16 reductions)))
+        (let value (eval-node p values t))
+        (when (== value Overflow) (return false))
+        (set! (at values t) value)))
+
+    (return (!= (at values root) (& lit 1))))
+
+  (contract closed-literal
+    (params (vc (ref ProofContext)) (lit u32) (scratch (mut-slice u64))) (returns bool)
+    (uses (read vc) (write scratch))
+    (bounds (stack 2800) (heap 0) (steps 160000000))
+    (ensures (implies result (and (<= (len vc.terms) 3072) (< (>> lit 1) 512)))))
+
+  (fn closed-literal (vc lit scratch)
+    (let n (/ (len vc.terms) 6))
+    (when (or (> n 512) (!= (* n 6) (len vc.terms)) (< (len scratch) (* n 3)))
+      (return false))
+    (let empty (window vc.terms 0 0))
+    (let p
+      (Certificate
+        (view-as ProofTerm vc.terms) vc.children
+        (view-as ProofStep empty) empty empty))
+    (return (and (check-terms (ref p) scratch) (eval-closed (ref p) lit scratch))))
 
   (contract tighten (params (p (ref Certificate)) (goal u64) (refs (slice u32)))
     (returns bool)
@@ -1481,7 +1631,17 @@
       (return (and (== step.data 0) (case-split p (unit-term c) refs))))
     (when (and (>= rule CertRule.Refl) (<= rule CertRule.ProjBeta))
       (return (equality p rule c refs data)))
-    (when (== rule CertRule.Farkas) (return (farkas p c refs data scratch stamp)))
+    (if (== rule CertRule.Farkas)
+      (body
+        (return (farkas p c refs data scratch stamp)))
+      (body
+        (when (== rule CertRule.EvalClosed)
+          (return
+            (and
+              (== step.count 1)
+              (== step.refs 0)
+              (== step.data 0)
+              (eval-closed p (at c 0) scratch))))))
     (when (== rule CertRule.IntTighten)
       (return (and (== step.data 0) (tighten p (unit-term c) refs))))
     (when (and (>= rule CertRule.ReadSame) (<= rule CertRule.EmptyLen))

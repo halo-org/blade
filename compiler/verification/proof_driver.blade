@@ -37,7 +37,8 @@
     (theorem u32)
     (pairs (array u32 1024))
     (used u32)
-    (sealed bool))
+    (sealed bool)
+    (direct bool))
 
   (contract driver-message (params (hint StepHint)) (returns (slice u8))
     (uses)
@@ -2695,10 +2696,11 @@
       (proved (slice bool))
       (flags (slice u8))) (returns DriverReport)
     (uses (read source proved flags) (write q plan))
-    (bounds (stack 218280) (heap 0) (steps 12299007734867712)))
+    (bounds (stack 45232) (heap 0) (steps 12299007734867712)))
 
   (fn compile-script (source q plan proved flags)
     (set! plan.sealed false)
+    (set! plan.direct false)
     (set! plan.count 0)
     (set! plan.size 0)
     (set! plan.function source.function)
@@ -2712,10 +2714,14 @@
       (type Work
         (Work slots 0 0 StepHint.None 0 0 0 Missing Missing proved flags 0 0 domains)))
     (let (mut code) (lower (mut-ref env) source q plan))
-    (when (and (== code StepHint.None) (== env.hint StepHint.None) (!= q.goal Missing))
-      (let begin env.first-script)
-      (let end env.last-script)
-      (set! code (script begin end (mut-ref env) source q plan)))
+    (when (and (== code StepHint.None) (== env.hint StepHint.None))
+      (if (== q.goal Missing)
+        (body
+          (set! plan.direct (and (== plan.count 0) (immediate q))))
+        (body
+          (let begin env.first-script)
+          (let end env.last-script)
+          (set! code (script begin end (mut-ref env) source q plan)))))
     (when (!= env.hint StepHint.None) (set! code env.hint))
     (when (!= code StepHint.None)
       (return
@@ -2723,52 +2729,19 @@
           0)))
     (let site env.site)
     (rank-calls source q)
-    (let prepared (prepare-context q))
-    (when (not prepared.ready)
-      (return
-        (DriverReport false source.function source.clause site StepHint.Context
-          SmtHint.BadContext 0)))
-    (copy-input q (ref prepared))
+    (if plan.direct
+      (body
+        (set! q.ready true))
+      (body
+        (let fuel (smt-fuel))
+        (when (not (smt-prepare q (ref fuel)))
+          (return
+            (DriverReport false source.function source.clause site StepHint.Context
+              SmtHint.BadContext 0)))))
     (set! plan.sealed true)
     (return
       (DriverReport true source.function source.clause site StepHint.None SmtHint.None
         0)))
-
-  (contract copy-input (params (dst (mut-ref SmtInput)) (q (ref SmtInput)))
-    (returns unit)
-    (uses (write dst) (read q))
-    (bounds (stack 24) (heap 0) (steps 54)))
-
-  (fn copy-input (dst q)
-    (set! dst.terms q.terms)
-    (set! dst.children q.children)
-    (set! dst.assumptions q.assumptions)
-    (set! dst.literals q.literals)
-    (set! dst.definitions q.definitions)
-    (set! dst.digest q.digest)
-    (set! dst.n q.n)
-    (set! dst.nc q.nc)
-    (set! dst.na q.na)
-    (set! dst.nl q.nl)
-    (set! dst.nd q.nd)
-    (set! dst.goal q.goal)
-    (set! dst.ns q.ns)
-    (set! dst.sl q.sl)
-    (set! dst.seq-steps q.seq-steps)
-    (set! dst.seq-lits q.seq-lits)
-    (set! dst.ready q.ready)
-    unit)
-
-  (contract prepare-context (params (q (ref SmtInput))) (returns SmtInput)
-    (uses (read q))
-    (bounds (stack 96424) (heap 0) (steps 307386171447)))
-
-  (fn prepare-context (q)
-    (let (mut local-input) (type SmtInput))
-    (copy-input (mut-ref local-input) q)
-    (let fuel (smt-fuel))
-    (let _ (smt-prepare (mut-ref local-input) (ref fuel)))
-    (return local-input))
 
   (contract driver-prepare
     (params
@@ -2776,7 +2749,7 @@
       (q (mut-ref SmtInput))
       (plan (mut-ref DriverPlan))) (returns DriverReport)
     (uses (read source) (write q plan))
-    (bounds (stack 218512) (heap 0) (steps 12299007734867743))
+    (bounds (stack 45464) (heap 0) (steps 12299007734867743))
     (requires
       (>= (len source.facts) (len source.nodes))
       (disjoint source q)
@@ -2795,7 +2768,7 @@
       (plan (mut-ref DriverPlan))
       (proved (slice bool))) (returns DriverReport)
     (uses (read source proved) (write q plan))
-    (bounds (stack 218400) (heap 0) (steps 12299007734867728))
+    (bounds (stack 45352) (heap 0) (steps 12299007734867728))
     (requires
       (>= (len source.facts) (len source.nodes))
       (implies (< source.function (len proved)) (not (at proved source.function)))
@@ -2817,7 +2790,7 @@
       (plan (mut-ref DriverPlan))
       (proved (slice u8))) (returns DriverReport)
     (uses (read source proved) (write q plan))
-    (bounds (stack 218400) (heap 0) (steps 12299007734867728))
+    (bounds (stack 45352) (heap 0) (steps 12299007734867728))
     (requires
       (>= (len source.facts) (len source.nodes))
       (implies (< source.function (len proved)) (== (at proved source.function) 0))
@@ -2937,7 +2910,7 @@
         (when (== (& lit 1) 0)
           (let t (>> lit 1))
           (let (mut rule) (type u32 (at cert pos)))
-          (when (or (>= t 512) (> rule CertRule.MapUnchanged)) (return false))
+          (when (or (>= t 512) (> rule CertRule.EvalClosed)) (return false))
           (when (>= rule CertRule.MapReadSame) (set! rule 0))
           (set! (at facts t) (| 1 (at facts t) (<< (u64 1) rule))))))
 
@@ -2963,11 +2936,35 @@
     (when (not (check-proof (ref vc) words scratch)) (return false))
     (return (and (checked-commands plan words) (close-induction plan q))))
 
+  (contract automatic
+    (params
+      (plan (ref DriverPlan))
+      (q (ref SmtInput))
+      (fuel (ref SmtFuel))
+      (out (mut-slice u32))) (returns SmtReport)
+    (uses (read plan q fuel) (write out))
+    (bounds (stack 369184) (heap 0) (steps 89959911481521500)))
+
+  (fn automatic (plan q fuel out)
+    (if plan.direct
+      (body
+        (let (mut report) (type SmtReport))
+        (let words (prove-immediate q out))
+        (if (== words 0)
+          (body
+            (set! report.hint SmtHint.Replay))
+          (body
+            (set! report.status SmtStatus.Unsat)
+            (set! report.words words)))
+        (return report))
+      (body
+        (return (smt-solve q fuel out)))))
+
   (contract driver-run
     (params (plan (ref DriverPlan)) (q (ref SmtInput)) (out (mut-slice u32)))
     (returns DriverReport)
     (uses (read plan q) (write out))
-    (bounds (stack 641544) (heap 0) (steps 539834779286272076))
+    (bounds (stack 641544) (heap 0) (steps 539834779286272144))
     (requires
       (disjoint plan out)
       (disjoint q out)
@@ -2986,7 +2983,7 @@
     (when (== q.goal Missing)
       (when (!= plan.count 0)
         (return (DriverReport false d site site StepHint.Context SmtHint.BadContext 0)))
-      (let solved (smt-solve q (ref fuel) out))
+      (let solved (automatic plan q (ref fuel) out))
       (when (!= solved.status SmtStatus.Unsat)
         (return (DriverReport false d site site StepHint.Unknown solved.hint 0)))
       (return (DriverReport true d site site StepHint.None SmtHint.None solved.words)))
