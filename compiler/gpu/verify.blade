@@ -161,13 +161,12 @@
     (return n))
 
   (contract manifest (params (src (slice u8)) (p u64) (k (mut-ref Kernel)))
-    (returns bool)
+    (returns u64)
     (uses (read src) (write k))
     (bounds (stack 248) (steps 704499)))
 
   (fn manifest (src p k)
-    (when (not (prefix src p "BladeK1:")) (return false))
-    (let (mut r) (Cursor src (+ p 8) false))
+    (let (mut r) (Cursor src p false))
     (set! k.tier (read-field (mut-ref r)))
     (set! k.gx (read-field (mut-ref r)))
     (set! k.gy (read-field (mut-ref r)))
@@ -178,10 +177,12 @@
     (set! k.shared (read-field (mut-ref r)))
     (set! k.step-limit (read-field (mut-ref r)))
     (set! k.subgroup-width (read-field (mut-ref r)))
-    (set! k.full-subgroup (== 1 (read-field (mut-ref r))))
+    (let full (read-field (mut-ref r)))
+    (when (> full 1) (return 0))
+    (set! k.full-subgroup (== full 1))
     (let nb (u64 (read-field (mut-ref r))))
     (let n (u64 (read-field (mut-ref r))))
-    (when (or r.error (> nb 16) (> n 256)) (return false))
+    (when (or r.error (> nb 16) (> n 256)) (return 0))
     (set! k.bindings nb)
     (set! k.count n)
     (for i 0 nb
@@ -192,8 +193,9 @@
       (set! b.align (read-field (mut-ref r)))
       (set! b.stride (read-field (mut-ref r)))
       (set! b.root (read-field (mut-ref r)))
-      (set! b.writable (== 1 (read-field (mut-ref r))))
-      (when (or r.error (== b.ty KType.Bool)) (return false)))
+      (let writable (read-field (mut-ref r)))
+      (when (or r.error (> writable 1) (== b.ty KType.Bool)) (return 0))
+      (set! b.writable (== writable 1)))
 
     (for i 0 n
       (let x (mut-ref (at k.code (+ i 1))))
@@ -204,9 +206,9 @@
       (set! x.c (read-field (mut-ref r)))
       (let hi (u64 (read-field (mut-ref r))))
       (set! x.imm (| (<< hi 32) (read-field (mut-ref r))))
-      (when r.error (return false)))
+      (when r.error (return 0)))
 
-    (return true))
+    r.pos)
 
   (contract arithmetic-op (params (code u64) (strict bool)) (returns u32)
     (bounds (stack 16) (steps 188)))
@@ -429,7 +431,7 @@
     (params (src (slice u8)) (binary bool) (k (ref Kernel)) (s (mut-ref GpuStats)))
     (returns bool)
     (uses (read src k) (write s))
-    (bounds (stack 696) (steps 1132898023)))
+    (bounds (stack 696) (steps 820000000)))
 
   (fn body-agrees (src binary k s)
     (let (mut empty) (type (array u8 1)))
@@ -460,6 +462,7 @@
         (set! s.error ArtifactFault.Instruction)
         (return false)))
 
+    (set! s.pc 0)
     (set! s.error ArtifactFault.Trailing)
     (let end match-data.pos)
     (if binary
@@ -473,7 +476,6 @@
       (body
         (when (or (not (prefix src end "  ret;\n}\n")) (!= (+ end 9) (len src)))
           (return false))))
-    (set! s.pc 0)
     (set! s.error 0)
     true)
 
@@ -484,7 +486,7 @@
       (scratch (mut-slice u8))
       (s (mut-ref GpuStats))) (returns bool)
     (uses (read src) (write k scratch s))
-    (bounds (stack 8280) (steps 9007200388385135))
+    (bounds (stack 8280) (steps 4503601000000000))
     (ensures (== result (== s.error 0)) (implies result (<= k.count 256))))
 
   (fn decode-gpu (src k scratch s)
@@ -494,9 +496,20 @@
     (when (or (== p 0) (> (len src) 1048576))
       (set! s.error ArtifactFault.Header)
       (return false))
-    (when (not (manifest src p k))
-      (set! s.error ArtifactFault.Manifest)
-      (return false))
+    (set! s.error ArtifactFault.Manifest)
+    (when (not (prefix src p "BladeK1:")) (return false))
+    (let (mut limit) (len src))
+    (when (== kind 1)
+      (when (< p 4) (return false))
+      (let header (- p 4))
+      (let size (* 4 (>> (word src header) 16)))
+      (when (or (< size 8) (> size (- (len src) header))) (return false))
+      (set! limit (- (+ header size) 4))
+      (when (!= (word src limit) 0) (return false)))
+    (let end (manifest (window src 0 limit) (+ p 8) k))
+    (when (or (== end 0) (> end limit)) (return false))
+    (when (and (== kind 1) (!= end limit)) (return false))
+    (when (and (== kind 2) (not (prefix src end "\n"))) (return false))
     (when (not (analyze-kernel k scratch s)) (return false))
     (body-agrees src (== kind 1) k s))
 
@@ -504,7 +517,7 @@
     (params (src (slice u8)) (scratch (mut-slice u8)) (s (mut-ref GpuStats)))
     (returns bool)
     (uses (read src) (write scratch s))
-    (bounds (stack 17056) (steps 9007200388385146))
+    (bounds (stack 17056) (steps 4503601000000011))
     (ensures (== result (== s.error 0)) (implies result (> (len src) 0))))
 
   (fn verify-gpu (src scratch s)

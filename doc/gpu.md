@@ -62,9 +62,9 @@ secret data and arbitrary ghost declarations.
 | Requirement | Meaning |
 | --- | --- |
 | `(launch groups n width)` | Dispatch `groups` workgroups along X. The scalar domain has `n` elements. Width is 1 or 4. |
-| `(workgroup x y z)` | Local dimensions. X varies fastest. Use at most 1,024 lanes per group. |
+| `(workgroup x y z)` | Local dimensions. X varies fastest. Use positive dimensions, Z at most 64 and at most 1,024 lanes per group. |
 | `(buffer x 64 4 1)` | Bind parameter `x` to 64 typed elements with four-byte alignment and allocation root 1. |
-| `(uniform a 1 4 2)` | Bind a read-only table. A uniform load needs a constant in-range index. |
+| `(uniform a 1 4 2)` | Bind a read-only table. A map must use a constant in-range index. |
 | `(shared-budget 4224)` | Allow up to 4,224 bytes of shared storage per workgroup, including alignment padding. |
 | `(shared-array tile f32 1056)` | Allocate shared scratch for one workgroup. |
 | `(private-array sum f32 1)` | Allocate one private float per lane. |
@@ -74,7 +74,7 @@ By default each parameter has `n / width` elements, natural alignment and a
 distinct allocation root. Buffer lengths and indices count **typed
 elements**: at width 4 a `v4f32` is one 16-byte element. An explicit stride,
 if supplied after the root, must equal the element size. Alignment must
-be a power of two at least as large as the element size. Roots must be
+be a power of two from the element size through 4,096 bytes. Roots must be
 nonzero and distinct. The host must enforce those assumptions for actual
 allocations; separate binding numbers do not make overlapping memory safe.
 
@@ -97,10 +97,11 @@ traces instruction IDs back through the controlling expression.
 
 Blade checks the access trace for the declared launch. A lane cannot use
 an uninitialized tile or private element. Conflicting shared accesses need
-separate barrier phases. Global writes need unique ownership across the
-grid. Memory values and floating-point data cannot decide control flow or
-addresses. The checker rejects traces it cannot finish within its limits;
-it does not sample a few lanes and extrapolate.
+separate barrier phases. Each global output element must be written by
+exactly one invocation across the grid. Memory values and floating-point
+data cannot decide control flow or addresses. The checker rejects traces
+it cannot finish within its limits. It does not sample a few lanes and
+extrapolate.
 
 - [Transpose](../examples/gpu/tiled_transpose.blade) uses a 33-float stride
   for a 32-column tile. Dropping the barrier exposes a conflicting access;
@@ -119,6 +120,25 @@ four workgroup barriers across the grid and zero modeled bank conflicts.
 The bank model uses 32 four-byte banks and coalesces broadcasts. These
 counts describe the checked access pattern, not device timings or an
 occupancy prediction.
+
+## Diagnose a rejection
+
+Kernel instruction IDs start at one. Groups, lanes and bindings start at
+zero. External bindings follow parameter order. Shared and private arrays
+follow in declaration order.
+
+- **Conflicting accesses.** The diagnostic names the instruction, group,
+  lane and binding. Separate shared reads and writes by different lanes
+  with a uniform `(barrier)`. A workgroup barrier cannot give two
+  invocations exclusive ownership of the same global output.
+- **Non-uniform control.** Read the KIR variation path from the barrier or
+  collective through the enclosing branch or loop to the varying value.
+  Guard the per-lane work, not the barrier.
+- **Shared memory.** Compare the reported byte count with `shared-budget`.
+  Include alignment padding and keep the total within 65,536 bytes.
+- **Image mismatch.** A KIR instruction ID identifies a mismatch with the
+  embedded contract, not a source line. Rebuild from the checked module.
+  Even an extra newline after the image terminator fails verification.
 
 ## Verify and dispatch
 
