@@ -822,6 +822,15 @@
     (need (== (close (at output 1)) 0) "close child output")
     (return (Peer pid (at input 1) (at output 0) err)))
 
+  (contract peer-failure (params (peer Peer) (limit u64) (message (slice u8)))
+    (returns unit)
+    (uses linux (read peer message))
+    (bounds (stack 4096) (heap 67108864) (steps 4398046511104)))
+
+  (fn peer-failure (peer limit message)
+    (let _ (write-str 2 (read-output peer.err limit)))
+    (need false message))
+
   (contract exchange
     (params (s (ref Launch)) (peer Peer) (request (slice u8)) (reply (slice u8)))
     (returns unit)
@@ -831,13 +840,20 @@
   (fn exchange (s peer request reply)
     (let (mut data) (type (array u8 64)))
     (require s (<= (len reply) (len data)) "reply length")
-    (let written (write-str peer.writer request))
-    (require s written request)
+    (when (not (write-str peer.writer request))
+      (return (peer-failure peer s.capture-limit "failed to write session request")))
     (for i 0 (len reply)
-      (require s (== (read peer.reader (window data i 1)) 1) reply))
+      (when (!= (read peer.reader (window data i 1)) 1)
+        (return (peer-failure peer s.capture-limit "short session response"))))
 
-    (let matched (same (window data 0 (len reply)) reply))
-    (return (require s matched reply)))
+    (let received (window data 0 (len reply)))
+    (when (not (same received reply))
+      (let _ (write-str 2 "expected: "))
+      (let _ (write-str 2 reply))
+      (let _ (write-str 2 "received: "))
+      (let _ (write-line 2 received))
+      (return (peer-failure peer s.capture-limit "unexpected session response")))
+    unit)
 
   (contract close-peer (params (s (mut-ref Launch)) (peer Peer) (status u64))
     (returns unit)
@@ -847,12 +863,15 @@
   (fn close-peer (s peer status)
     (need (== (close peer.writer) 0) "close parent writer")
     (let (mut data) (type (array u8 1)))
-    (require s (== (read peer.reader data) 0) "unexpected response")
+    (when (!= (read peer.reader data) 0)
+      (return (peer-failure peer s.capture-limit "unexpected response")))
     (need (== (close peer.reader) 0) "close parent reader")
     (let code (wait-status peer.pid))
+    (when (!= code (<< status 8))
+      (return (peer-failure peer s.capture-limit "unexpected peer status")))
     (set! s.output "")
     (set! s.errors (read-output peer.err s.capture-limit))
-    (return (require s (== code (<< status 8)) "unexpected peer status")))
+    unit)
 
   (contract pipeline
     (params
