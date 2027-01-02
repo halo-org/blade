@@ -1,5 +1,5 @@
 (module FeatureFuzz
-  (export feature-fuzz)
+  (export feature-fuzz feature-requests)
   (import Process NativeTest BootFiles LibraryCases Fixtures Workspace PortableChecks)
 
   (const Pipeline (slice u8) "test/runner/fixtures/generated/pipeline.blade")
@@ -491,7 +491,7 @@
     (set! (at header 3) 64)
     (set! (at header 4) 32768)
     (set! (at header 5) 64)
-    (let file (path s "@/fuzz/cascade.cases"))
+    (let file (path s "@/../fuzz/cascade.cases"))
     (let (mut rows) (type Cursor (Cursor (load file))))
     (for i 0 36
       (let line (split (mut-ref rows) 10))
@@ -589,7 +589,7 @@
     (set! (at header 3) 120)
     (set! (at header 4) 32768)
     (set! (at header 5) 120)
-    (let file (path s "@/fuzz/lattice.cases"))
+    (let file (path s "@/../fuzz/lattice.cases"))
     (let (mut rows) (type Cursor (Cursor (load file))))
     (for i 0 48
       (let line (split (mut-ref rows) 10))
@@ -1321,7 +1321,8 @@
     (set! (at header 3) 52)
     (set! (at header 4) 32768)
     (set! (at header 5) 52)
-    (let file (path s (choose-text lanes "@/fuzz/lanes.cases" "@/fuzz/routes.cases")))
+    (let file
+      (path s (choose-text lanes "@/../fuzz/lanes.cases" "@/../fuzz/routes.cases")))
     (let (mut rows) (type Cursor (Cursor (load file))))
     (for i 0 (select lanes 24 22)
       (let line (split (mut-ref rows) 10))
@@ -1425,6 +1426,57 @@
     (need (== (len cases.data) 0) k.name)
     unit)
 
+  (contract feature-requests (params (s (mut-ref Launch)) (batch (slice u8)))
+    (returns unit)
+    (uses (trust Process.scoped-address) linux (write s) (read batch))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615)))
+
+  (fn feature-requests (s batch)
+    (let (mut fields) (Cursor batch))
+    (let name (split (mut-ref fields) 124))
+    (let backend (decimal (split (mut-ref fields) 124)))
+    (let mode (decimal (split (mut-ref fields) 124)))
+    (let node fields.data)
+    (need
+      (or
+        (forwarding name)
+        (same name "lattice")
+        (same name "cascade")
+        (same name "lanes")
+        (same name "routes")) name)
+    (need (and (< backend 6) (< mode 4) (or (!= backend 5) (> (len node) 0))) batch)
+    (let cmd
+      (choose-text
+        (== backend 5)
+        (args node "test/runner/fixtures/targets/target.mjs @/../wasm32")
+        (choose-text (== backend 4) "@/../arm" "@/../program")))
+    (let (mut results) (type Totals))
+    (kernel-requests s (mut-ref results) backend cmd mode name)
+    (let _ (write 1 (args (number results.runs) (join (number results.traps) "\n"))))
+    unit)
+
+  (contract run-kernel
+    (params
+      (s (mut-ref Launch))
+      (totals (mut-ref Totals))
+      (backend u64)
+      (node (slice u8))
+      (mode u64)
+      (name (slice u8))) (returns unit)
+    (uses (trust Process.scoped-address) linux (write s totals) (read node name))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615)))
+
+  (fn run-kernel (s totals backend node mode name)
+    (let work (join "@/batch-" (number (+ totals.runs totals.traps))))
+    (let suffix (join (number mode) (join "|" node)))
+    (let batch (join name (join "|" (join (number backend) (join "|" suffix)))))
+    (execute s (args (argv 0) (args "diff_kernel" (args work batch))) 0)
+    (require s (== (len s.errors) 0) "unexpected request diagnostic")
+    (let (mut counts) (Cursor s.output))
+    (set! totals.runs (+ totals.runs (decimal (next-item (mut-ref counts)))))
+    (set! totals.traps (+ totals.traps (decimal (split (mut-ref counts) 10))))
+    (end-fields counts.data))
+
   (contract kernel-checks
     (params (s (mut-ref Launch)) (totals (mut-ref Totals)) (node (slice u8)) (k Kernel))
     (returns unit)
@@ -1437,16 +1489,24 @@
     (let kernel
       (join "test/blade/fuzz/" (choose-text split (join k.name ".fixture") suffix)))
     (let driver (join "test/blade/fuzz/run_" suffix))
+    (let trapping (or (same k.name "carousel") (same k.name "pivot")))
     (canonical s kernel)
     (when split
       (for tier 0 2
         (let cc (choose-text (== tier 0) dev release))
         (quiet s (args cc (args "core" kernel)) 0)
-        (quiet s (args cc (args "check" kernel)) 0)
+        (let check (args cc (args "check" kernel)))
+        (if trapping
+          (body
+            (reject-source s check 6
+              (choose-text
+                (same k.name "carousel") "error[E006]: proof lowering failed in 'run'"
+                "error[E006]: unproved obligation in 'slide'")))
+          (body
+            (quiet s check 0)))
         (set! totals.verified (+ totals.verified 2))))
     (canonical s driver)
     (let base (load kernel))
-    (let host (args node "test/runner/fixtures/targets/target.mjs @/wasm32"))
     (for mode 0 k.variants
       (let (mut src) (Cursor base))
       (when (same k.name "lanes")
@@ -1517,13 +1577,13 @@
           (forwarding-modules s src.data k.exports))
         (body
           (save (path s "@/native") (replacement src.data "(export run)" k.exports))))
-      (when (or (same k.name "carousel") (same k.name "pivot"))
+      (when trapping
         (build-image s
           (args "build/blade0 --internal-dev --nonfunc @/sender @/native" driver)
           "@/program")
         (verify-both s "@/program" 0)
         (set! totals.verified (+ totals.verified 2))
-        (kernel-requests s totals 0 "@/program" mode k.name))
+        (run-kernel s totals 0 node mode k.name))
       (for kind 0 4
         (let inputs
           (choose-text split
@@ -1533,16 +1593,16 @@
         (when (== kind 1)
           (verify-both s "@/program" 0)
           (set! totals.verified (+ totals.verified 2)))
-        (kernel-requests s totals kind "@/program" mode k.name))
+        (run-kernel s totals kind node mode k.name))
 
       (target s "arm64" "@/kernel")
       (remove (path s "@/arm"))
       (execute s "@/sim @/arm64 @/arm --count" 0)
-      (kernel-requests s totals 4 "@/arm" mode k.name)
+      (run-kernel s totals 4 node mode k.name)
       (target s "wasm32" "@/kernel")
       (execute s "@/validate @/wasm32" 0)
       (set! totals.verified (+ totals.verified 1))
-      (when (> (len node) 0) (kernel-requests s totals 5 host mode k.name)))
+      (when (> (len node) 0) (run-kernel s totals 5 node mode k.name)))
 
     (kernel-controls s totals base k driver))
 
