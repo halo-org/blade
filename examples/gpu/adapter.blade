@@ -3,40 +3,57 @@
   (export blade_gpu_match blade_gpu_reply)
   (import)
 
-  (contract read-word (params (wire (slice u8)) (offset u64)) (returns u64)
-    (uses (read wire))
-    (bounds (stack 128) (steps 256)))
-
-  (fn read-word (wire offset)
-    (when (or (> offset 248) (!= (len wire) 256)) (return 0))
-    (let (mut value) (type u64))
-    (for i 0 8
-      (set! value (| value (<< (u64 (at wire (+ offset i))) (* 8 i)))))
-
-    value)
-
-  (contract blade_gpu_match (params (wire (slice u8)) (pinned (slice u8)) (fence u64))
+  (contract word-is (params (wire (slice u8)) (offset u64) (expected u64))
     (returns bool)
+    (uses (read wire))
+    (bounds (stack 128) (steps 256))
+    (ensures (implies result (and (<= offset 248) (== (len wire) 256)))))
+
+  (fn word-is (wire offset expected)
+    (when (or (> offset 248) (!= (len wire) 256)) (return false))
+    (let (mut value) expected)
+    (for i 0 8
+      (invariant (<= i 8))
+      (when (!= (u64 (at wire (+ offset i))) (% value 256)) (return false))
+      (set! value (/ value 256)))
+
+    true)
+
+  (contract valid-template (params (pinned (slice u8))) (returns bool)
+    (uses (read pinned))
+    (bounds (stack 256) (steps 4096))
+    (ensures (implies result (== (len pinned) 256))))
+
+  (fn valid-template (pinned)
+    (let magic (word-is pinned 0 0x0031555047444c42))
+    (let command (word-is pinned 8 8))
+    (let no-generation (word-is pinned 24 0))
+    (let no-module (word-is pinned 32 0))
+    (let no-fence (word-is pinned 40 0))
+    (let no-budget (word-is pinned 48 0))
+    (and magic command (not no-generation) (not no-module) no-fence (not no-budget)))
+
+  (contract valid-request (params (wire (slice u8)) (fence u64)) (returns bool)
+    (uses (read wire))
+    (bounds (stack 256) (steps 4096))
+    (ensures (implies result (== (len wire) 256))))
+
+  (fn valid-request (wire fence)
+    (let dispatch (word-is wire 8 (select (== fence 0) 8 9)))
+    (let valid (word-is wire 40 fence))
+    (let pair (word-is wire 56 2))
+    (let triple (word-is wire 56 3))
+    (and dispatch valid (or pair triple)))
+
+  (contract same-launch (params (wire (slice u8)) (pinned (slice u8))) (returns bool)
     (uses (read wire pinned))
-    (bounds (stack 512) (steps 32768))
+    (bounds (stack 128) (steps 16384))
     (ensures (implies result (and (== (len wire) 256) (== (len pinned) 256)))))
 
-  (fn blade_gpu_match (wire pinned fence)
+  (fn same-launch (wire pinned)
     (when (or (!= (len wire) 256) (!= (len pinned) 256)) (return false))
-    (when
-      (or
-        (!= (read-word pinned 0) 0x0031555047444c42)
-        (!= (read-word pinned 8) 8)
-        (== (read-word pinned 24) 0)
-        (== (read-word pinned 32) 0)
-        (!= (read-word pinned 40) 0)
-        (== (read-word pinned 48) 0)
-        (!= (read-word wire 8) (select (== fence 0) 8 9))
-        (!= (read-word wire 40) fence))
-      (return false))
-    (let count (read-word wire 56))
-    (when (and (!= count 2) (!= count 3)) (return false))
     (for i 0 256
+      (invariant (<= i 256))
       (when
         (and
           (or (< i 8) (>= i 16))
@@ -45,6 +62,55 @@
         (return false)))
 
     true)
+
+  (contract blade_gpu_match (params (wire (slice u8)) (pinned (slice u8)) (fence u64))
+    (returns bool)
+    (uses (read wire pinned))
+    (bounds (stack 512) (steps 32768))
+    (ensures (implies result (and (== (len wire) 256) (== (len pinned) 256)))))
+
+  (fn blade_gpu_match (wire pinned fence)
+    (let launch (valid-template pinned))
+    (let request (valid-request wire fence))
+    (let matches (same-launch wire pinned))
+    (and launch request matches))
+
+  (contract put-byte (params (reply (mut-slice u8)) (i u64) (value u64)) (returns u64)
+    (uses (write reply))
+    (bounds (stack 64) (steps 64))
+    (ensures (implies (< i (len reply)) (== result (/ value 256)))))
+
+  (fn put-byte (reply i value)
+    (when (>= i (len reply)) (return 0))
+    (set! (at reply i) (u8 (% value 256)))
+    (/ value 256))
+
+  (contract copy-request (params (wire (slice u8)) (reply (mut-slice u8)))
+    (returns bool)
+    (uses (read wire) (write reply))
+    (bounds (stack 128) (steps 6144))
+    (ensures (implies result (and (== (len wire) 256) (== (len reply) 264)))))
+
+  (fn copy-request (wire reply)
+    (for i 0 256
+      (invariant (<= i 256))
+      (when (and (< i (len wire)) (< i (len reply))) (set! (at reply i) (at wire i))))
+
+    (and (== (len wire) 256) (== (len reply) 264)))
+
+  (contract put-word (params (reply (mut-slice u8)) (ack u64)) (returns bool)
+    (uses (write reply))
+    (bounds (stack 160) (steps 1024))
+    (ensures (implies result (== (len reply) 264))))
+
+  (fn put-word (reply ack)
+    (let (mut value) ack)
+    (for i 0 8
+      (invariant (<= i 8))
+      (let next (put-byte reply (+ 256 i) value))
+      (set! value next))
+
+    (== (len reply) 264))
 
   (contract blade_gpu_reply (params (wire (slice u8)) (ack u64) (reply (mut-slice u8)))
     (returns bool)
@@ -55,10 +121,6 @@
 
   (fn blade_gpu_reply (wire ack reply)
     (when (or (== ack 0) (!= (len wire) 256) (!= (len reply) 264)) (return false))
-    (for i 0 256
-      (set! (at reply i) (at wire i)))
-
-    (for j 0 8
-      (set! (at reply (+ 256 j)) (u8 (>> ack (* 8 j)))))
-
-    true))
+    (let copied (copy-request wire reply))
+    (let done (put-word reply ack))
+    (and copied done)))
