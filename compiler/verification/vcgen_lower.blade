@@ -829,7 +829,7 @@
 
   (contract observed (params (s (mut-ref State)) (i u32) (t Term)) (returns Term)
     (uses (write s) (read t))
-    (bounds (stack 1200) (heap 0) (steps 16977062)))
+    (bounds (stack 1208) (heap 0) (steps 16977062)))
 
   (fn observed (s i t)
     (let k (node-kind s i))
@@ -852,6 +852,8 @@
             (and projected (== (at s.exprs expr.a op) ProofOp.At))))
         (body
           (let sort (sort-of s (+ i 1)))
+          (when (and (== sort GhostSort.Bytes) (== expr.op ProofOp.At))
+            (return (Term (binary SsaMath.Load8 expr.a expr.b s) t.valid)))
           (when (< sort GhostSort.NodeBase) (return t))
           (set! syntax (+ (- sort GhostSort.NodeBase) 1))
           (when projected (set! value expr.a)))
@@ -1483,6 +1485,49 @@
     (remember i GhostSort.Bytes s)
     (return (intern (SsaExpr SsaLeaf.Bytes i size 0) s)))
 
+  (contract constant-value (params (val u32) (t u32) (s (mut-ref State))) (returns u32)
+    (uses (write s))
+    (bounds (stack 488) (heap 0) (steps 4105)))
+
+  (fn constant-value (val t s)
+    (when (== (node-kind s val) Tok.Integer) (return (literal val s)))
+    (let op (+ val 1))
+    (when
+      (or
+        (!= (node-kind s val) Tok.Comptime)
+        (!= (after s op) (after s val))
+        (< t GhostSort.U8)
+        (> t GhostSort.U64))
+      (return (reject LowerError.Value val s)))
+    (let k (node-kind s op))
+    (when (== k Tok.Integer) (return (literal op s)))
+    (let a (+ op 1))
+    (let b (after s a))
+    (when
+      (or
+        (>= b (after s op))
+        (!= (after s b) (after s op))
+        (!= (node-kind s a) Tok.Integer)
+        (!= (node-kind s b) Tok.Integer))
+      (return (reject LowerError.Value val s)))
+    (let (mut left) (type ExtentState))
+    (let (mut right) (type ExtentState))
+    (let max (upper-bound t))
+    (when
+      (or
+        (!= (integer-literal (mut-ref left) (at s.tree a) s.src 21) ExtentStatus.More)
+        (!= (integer-literal (mut-ref right) (at s.tree b) s.src 21) ExtentStatus.More)
+        (> left.value max)
+        (> right.value max))
+      (return (reject LowerError.Value val s)))
+    (let x left.value)
+    (let y right.value)
+    (when (and (== k Tok.Add) (<= x (- max y))) (return (number (+ x y) s)))
+    (when (and (== k Tok.Sub) (>= x y)) (return (number (- x y) s)))
+    (when (and (== k Tok.Mul) (or (== y 0) (<= x (/ max y))))
+      (return (number (* x y) s)))
+    (return (reject LowerError.Value val s)))
+
   (contract atom-value
     (params
       (i u32)
@@ -1492,7 +1537,7 @@
       (ctx (ref Context))
       (s (mut-ref State))) (returns Term)
     (uses (read terms ctx) (write s))
-    (bounds (stack 1048) (heap 0) (steps 1989469)))
+    (bounds (stack 1048) (heap 0) (steps 1989974)))
 
   (fn atom-value (i prior base terms ctx s)
     (let k (node-kind s i))
@@ -1521,9 +1566,8 @@
           (remember i GhostSort.Bytes s)
           (return (Term (literal-bytes val SsaAbsent s) TrueId)))
         (let t (sort-of s d))
-        (when (or (!= (node-kind s val) Tok.Integer) (!= (scalar t) 2))
-          (return (Term (reject LowerError.Value i s) TrueId)))
-        (let x (literal val s))
+        (when (!= (scalar t) 2) (return (Term (reject LowerError.Value i s) TrueId)))
+        (let x (constant-value val t s))
         (return (Term x (fits t x false s))))
       (let binder (parent s d))
       (let tag (node-kind s binder))
@@ -3115,14 +3159,66 @@
       (demand predicate s))
     (return value))
 
+  (contract zero-wide (params (d u32) (first u32) (site u32) (s (mut-ref State)))
+    (returns u32)
+    (uses (write s))
+    (bounds (stack 808) (heap 0) (steps 3451585)))
+
+  (fn zero-wide (d first site s)
+    (when (or (!= (node-kind s d) Tok.Struct) (struct-predicate s (member-start s d)))
+      (return (reject LowerError.Unsupported site s)))
+    (let slot (reserve SsaAbsent (+ d GhostSort.NodeBase) s))
+    (let obj (root slot s))
+    (let end (after s d))
+    (let (mut p) (type u32 first))
+    (let (mut facts) (type u32 TrueId))
+    (for j 0 32
+      (when (< p end)
+        (let syntax (+ p 1))
+        (let native (type-at s syntax))
+        (when (or (!= (node-kind s p) Tok.Head) (!= (refined-type s syntax) 0))
+          (return (reject LowerError.Value p s)))
+        (let (mut field) (project (Member d (u32 j) native p) obj site s))
+        (let (mut value) (type u32 Zero))
+        (when (== native GhostSort.Bool) (set! value FalseId))
+        (when (== (scalar native) 0)
+          (let owner (declaration s native))
+          (let k (node-kind s owner))
+          (when (reference s native) (return (reject LowerError.Value p s)))
+          (if (or (== k Tok.Slice) (== k Tok.MutSlice))
+            (body
+              (set! field (unary ProofOp.Len field s)))
+            (body
+              (let tag (+ owner 3))
+              (when
+                (or
+                  (!= k Tok.Enum)
+                  (not (plain-fields s native))
+                  (>= tag (after s owner))
+                  (!= (node-kind s (+ tag 1)) Tok.Integer)
+                  (!= (literal (+ tag 1) s) Zero))
+                (return (reject LowerError.Value p s)))
+              (set! value (construct owner tag 0 0 s))
+              (let left (unary SsaData.Tag field s))
+              (let right (unary SsaData.Tag value s))
+              (let same (binary ProofOp.Eq left right s))
+              (set! facts (conjunction facts same s)))))
+        (let eq (binary ProofOp.Eq field value s))
+        (set! facts (conjunction facts eq s))
+        (set! p (after s p))))
+
+    (when (!= p end) (return (reject LowerError.Unsupported site s)))
+    (emit SsaOp.Call TrueId facts 0 (bit slot) s)
+    obj)
+
   (contract local (params (fuel (mut-ref LowerFuel)) (id u32) (s (mut-ref State)))
     (returns unit)
     (uses (write fuel s))
-    (bounds (stack 10856) (heap 0) (steps 148734973)))
+    (bounds (stack 10904) (heap 0) (steps 152279373)))
 
   (fn local (fuel id s)
-    (assert (>= fuel.left 148734973))
-    (set! fuel.left (- fuel.left 148734973))
+    (assert (>= fuel.left 152279373))
+    (set! fuel.left (- fuel.left 152279373))
     (let (mut binder) (type u32 (+ id 1)))
     (let arg (after s binder))
     (when (== (node-kind s binder) Tok.Mut) (set! binder (+ binder 1)))
@@ -3135,9 +3231,15 @@
       (let extent (after s (+ site 1)))
       (let native (+ GhostSort.NodeBase site))
       (let elem (type-at s (+ site 1)))
+      (let owner (declaration s elem))
       (when
         (and
-          (== (scalar elem) 2)
+          (or
+            (== (scalar elem) 2)
+            (and
+              (== (node-kind s owner) Tok.Struct)
+              (plain-fields s elem)
+              (not (struct-predicate s (member-start s owner)))))
           (or
             (== (node-kind s extent) Tok.Integer)
             (!= (& (sort-of s extent) 0x80000000) 0))
@@ -3170,8 +3272,18 @@
             (when (>= t GhostSort.NodeBase)
               (let owner (declaration s t))
               (set! fresh true)
-              (set! expr
-                (record-value (Member owner SsaAbsent 0 0) SsaAbsent 0 arg s))))))
+              (let first (fields s owner))
+              (let end (after s owner))
+              (let (mut p) (type u32 first))
+              (for j 0 15
+                (when (< p end) (set! p (after s p))))
+
+              (if (< p end)
+                (body
+                  (set! expr (zero-wide owner first arg s)))
+                (body
+                  (set! expr
+                    (record-value (Member owner SsaAbsent 0 0) SsaAbsent 0 arg s))))))))
       (body
         (set! expr (value fuel arg s))
         (when (== t 0) (set! t (sort-of s arg)))
