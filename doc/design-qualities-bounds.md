@@ -257,13 +257,14 @@ pointer links. Keep unknown distinct from the zero polynomial.
   eight normalized terms, coefficient overflow and unrepresentable concrete
   totals. No external solver is needed.
 
-Publish the effective stack, heap and normalized steps in both `audit` and
-`.biface`. Bind exported qualities, generic permissions, invariant predicates,
-concrete sizes, relevant type identities and cost summaries into the interface
-digest before reusing dependent proofs. Encode numbers little-endian, with
-stack and heap as `u64` followed by the eight slots in field order. Do not
-serialize host padding or local node IDs. Version the interface when adding
-these fields. A prior interface lacking them cannot authorize a cache hit.
+Publish the effective stack, heap and normalized steps in the
+`inspect --cost` report and in `.biface`. Bind exported qualities, generic
+permissions, invariant predicates, concrete sizes, relevant type identities
+and cost summaries into the interface digest before reusing dependent
+proofs. Encode numbers little-endian, with stack and heap as `u64` followed
+by the eight slots in field order. Do not serialize host padding or local
+node IDs. Version the interface when adding these fields. A prior interface
+lacking them cannot authorize a cache hit.
 
 ## Secret data and native arithmetic
 
@@ -280,7 +281,8 @@ A public slice length is not made secret just because its elements are secret.
 not restrictions intrinsic to `T`. It grants no private access, changes no
 alias or ownership and cannot justify an earlier secret-dependent operation.
 Release a computed value, not a writable view of secret storage. Record each
-release in its contract summary and audit with source span and result type.
+release in its contract summary and `inspect --assumptions` report with
+source span and result type.
 
 The following calls use unsigned `u64` operands. Both built-in result records
 have two `u64` fields at offsets 0 and 8, size 16 and alignment 8. Use ordinary
