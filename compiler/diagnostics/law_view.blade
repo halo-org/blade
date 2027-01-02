@@ -1,0 +1,317 @@
+(module LawView
+  (export linked-view inspect-interface)
+  (import DirectContext DirectAudit Diag Lex GhostCheck Parse ProveCmd X64)
+
+  (contract print-word (params (c (mut-ref Driver)) (d u64)) (returns unit)
+    (uses (write c))
+    (bounds (stack 136) (steps 104857635)))
+
+  (fn print-word (c d)
+    (let node (ref (at c.nodes d)))
+    (text (mut-ref c.out) (window c.source node.start node.size)))
+
+  (contract qualified-name (params (c (mut-ref Driver)) (d u64)) (returns unit)
+    (uses (write c))
+    (bounds (stack 176) (steps 209715322)))
+
+  (fn qualified-name (c d)
+    (let root (next-index (owner c d)))
+    (print-word c root)
+    (byte (mut-ref c.out) Punctuation.Dot)
+    (return (print-word c (next-index d))))
+
+  (contract linked-view
+    (params (c (ref Driver)) (declarations (slice u64)) (mode (slice u8)))
+    (returns bool)
+    (uses linux (read c declarations mode))
+    (bounds (stack 296) (steps 17592186044416))
+    (requires (<= (len declarations) 8191))
+    (ensures (implies result (>= (len mode) 8))))
+
+  (fn linked-view (c declarations mode)
+    (let name (argv 3))
+    (when (or (equal mode "--contracts") (equal mode "--proofs")) (return true))
+    (when (not (or (equal mode "--describe") (equal mode "--why-unproved")))
+      (return false))
+    (let n (len declarations))
+    (assert (<= n 8191))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (named-query c (at declarations i) name) (return false)))
+
+    (return c.canonical))
+
+  (contract signature-node (params (k u32)) (returns bool)
+    (bounds (stack 16) (steps 24)))
+
+  (fn signature-node (k)
+    (return (or (== k Tok.Contract) (== k Tok.SpecFn) (== k Tok.GhostFn))))
+
+  (contract field-of (params (c (ref Driver)) (d u64) (k u32)) (returns u64)
+    (uses (read c))
+    (bounds (stack 96) (steps 4096)))
+
+  (fn field-of (c d k)
+    (let (mut i) (+ d 2))
+    (let end (next c d))
+    (for j 0 32
+      (invariant (<= j 32))
+      (when (>= i end) (return 0))
+      (when (kind-is c i k) (return i))
+      (set! i (next c i)))
+
+    (return 0))
+
+  (contract interface-fragment (params (c (mut-ref Driver)) (start u64)) (returns unit)
+    (uses (write c))
+    (bounds (stack 1248) (steps 140737488355328)))
+
+  (fn interface-fragment (c start)
+    (let (mut ends) (type (array u32 256)))
+    (let (mut depth) (type u64 0))
+    (let (mut i) start)
+    (let end (next c start))
+    (let events (* 2 (- end start)))
+    (assert (<= events 1048576))
+    (for step 0 events
+      (invariant (<= step events) (<= depth 256))
+      (when c.out.error (return unit))
+      (if (and (!= depth 0) (== i (at ends (- depth 1))))
+        (body
+          (byte (mut-ref c.out) Punctuation.Close)
+          (set! depth (- depth 1)))
+        (body
+          (when (== i end) (return unit))
+          (let k (at c.nodes i kind))
+          (when (or (== i start) (!= (at c.out.data (- c.out.used 1)) Punctuation.Open))
+            (byte (mut-ref c.out) Punctuation.Space))
+          (when (is-head k)
+            (when (== depth 256)
+              (set! c.out.error true)
+              (return unit))
+            (set! (at ends depth) (at c.nodes i end))
+            (set! depth (+ depth 1))
+            (byte (mut-ref c.out) Punctuation.Open))
+          (when (and (!= k Tok.Params) (!= k Tok.Group)) (print-word c i))
+          (set! i (+ i 1))))))
+
+  (contract interface-fields (params (c (mut-ref Driver)) (d u64) (overlay u64))
+    (returns unit)
+    (uses linux (write c))
+    (bounds (stack 1320) (steps 4503599627370496)))
+
+  (fn interface-fields (c d overlay)
+    (let (mut i) (+ d 2))
+    (let end (next c d))
+    (for j 0 24
+      (invariant (<= j 24))
+      (when (>= i end) (return unit))
+      (let k (at c.nodes i kind))
+      (when
+        (and
+          (or
+            (== k Tok.Inputs)
+            (== k Tok.Returns)
+            (== k Tok.Generic)
+            (== k Tok.Requires)
+            (== k Tok.Ensures)
+            (== k Tok.Uses)
+            (== k Tok.Bounds)
+            (== k Tok.Ct)
+            (== k Tok.Extern)
+            (== k Tok.Decreases))
+          (not
+            (and
+              (!= overlay 0)
+              (or (== k Tok.Bounds) (== k Tok.Ct))
+              (!= (field-of c overlay k) 0))))
+        (interface-fragment c i))
+      (set! i (next c i))))
+
+  (contract interface-edges
+    (params (c (mut-ref Driver)) (d u64) (sig u64) (assumptions bool)) (returns unit)
+    (uses (write c))
+    (bounds (stack 336) (steps 562949953421312)))
+
+  (fn interface-edges (c d sig assumptions)
+    (let stamp (+ (* d 2) (u64 assumptions)))
+    (if assumptions
+      (body
+        (text (mut-ref c.out) " (assumptions"))
+      (body
+        (text (mut-ref c.out) " (dependencies")))
+    (when (and (!= sig d) (!= sig 0) (not assumptions))
+      (set! (at c.symbol sig) (u32 stamp))
+      (byte (mut-ref c.out) Punctuation.Space)
+      (qualified-name c sig))
+    (let proof-id (at c.pc d))
+    (for part 0 3
+      (invariant (<= part 3))
+      (let (mut root) d)
+      (when (== part 1) (set! root proof-id))
+      (when (and (== part 2) (!= sig d)) (set! root sig))
+      (when (and (!= root 0) (or (!= part 2) (!= sig d)))
+        (let end (u64 (next c root)))
+        (assert (<= end 524288))
+        (let start (+ root 1))
+        (for j start end
+          (invariant (>= j start))
+          (let k (at c.nodes j kind))
+          (let cited (or (== k Tok.By) (== k Tok.Rw)))
+          (when
+            (or cited
+              (and
+                (not assumptions)
+                (or (== k Tok.Head) (== k Tok.Reveal) (== k Tok.Unfold))))
+            (let (mut target) (u64 (at (view-as GhostFact c.values) j binding)))
+            (when (kind-is c target Tok.Fn)
+              (set! target (at (view-as GhostFact c.values) target binding)))
+            (when
+              (and
+                (!= target 0)
+                (!= target d)
+                (signature-node (at c.nodes target kind))
+                (!= (at c.symbol target) stamp))
+              (set! (at c.symbol target) (u32 stamp))
+              (byte (mut-ref c.out) Punctuation.Space)
+              (qualified-name c target))))))
+
+    (byte (mut-ref c.out) Punctuation.Close))
+
+  (contract interface-entry (params (c (mut-ref Driver)) (d u64) (why bool))
+    (returns unit)
+    (uses linux (write c))
+    (bounds (stack 1536) (steps 11258999068426240)))
+
+  (fn interface-entry (c d why)
+    (let root (owner c d))
+    (let k (at c.nodes d kind))
+    (let (mut sig) d)
+    (when (== k Tok.Contract)
+      (set! sig (lower-signature c.nodes (view-as GhostFact c.values) (u32 d))))
+    (let (mut exports) (+ root 2))
+    (when (kind-is c exports Tok.Pure) (set! exports (+ exports 1)))
+    (let first (+ exports 1))
+    (let last (u64 (next c exports)))
+    (assert (<= last 524288))
+    (let (mut visible) false)
+    (for i first last
+      (invariant (>= i first))
+      (when (and (kind-is c i Tok.Name) (equal (word c i) (word c (+ d 1))))
+        (set! visible true)))
+
+    (byte (mut-ref c.out) Punctuation.Open)
+    (if (and (== k Tok.Contract) (!= (at c.pc d) 0) (equal (argv 2) "--proofs"))
+      (body
+        (text (mut-ref c.out) "proof"))
+      (body
+        (print-word c d)))
+    (byte (mut-ref c.out) Punctuation.Space)
+    (qualified-name c d)
+    (text (mut-ref c.out) " (module ")
+    (print-word c (+ root 1))
+    (if visible
+      (body
+        (text (mut-ref c.out) ") (visibility export)"))
+      (body
+        (text (mut-ref c.out) ") (visibility private)")))
+    (when (and (!= sig d) (!= sig 0))
+      (text (mut-ref c.out) " (refines ")
+      (qualified-name c sig)
+      (byte (mut-ref c.out) Punctuation.Close)
+      (interface-fields c sig d))
+    (interface-fields c d 0)
+    (interface-edges c d sig false)
+    (interface-edges c d sig true)
+    (let concrete (at (view-as GhostFact c.values) d binding))
+    (cond
+      (on (and (== k Tok.Contract) (== concrete 0))
+        (body
+          (text (mut-ref c.out) " (goal-status signature-only)")))
+      (on (and (== k Tok.SpecFn) (== (at (view-as GhostFact c.values) d work) 0))
+        (body
+          (text (mut-ref c.out) " (goal-status definition)")))
+      (body
+        (text (mut-ref c.out) " (goal-status unchecked)")
+        (when why (text (mut-ref c.out) " (not-verified run-prove)"))))
+    (byte (mut-ref c.out) Punctuation.Close))
+
+  (contract inspect-interface (params (c (mut-ref Driver)) (tokens (mut-slice Token)))
+    (returns u64)
+    (uses linux (write c tokens))
+    (bounds (stack 18408) (steps 2305843009213693952))
+    (requires
+      (<= c.file-count 128)
+      (<= c.size (len c.source))
+      (<= c.file-count (len c.files)))
+    (ensures
+      (implies (== result 0) (and (not c.out.error) (<= c.out.used (len c.out.data))))))
+
+  (fn inspect-interface (c tokens)
+    (let src (window c.source 0 c.size))
+    (let n (recover (window c.files 0 c.file-count) src c.nodes tokens))
+    (when (== n 0)
+      (diag-header AuditStatus.Invalid "could not recover modules for inspection")
+      (return AuditStatus.Invalid))
+    (let issue
+      (link-ghosts src
+        (window c.nodes 0 n)
+        (view-as GhostFact c.values)
+        (view-as Node tokens)
+        (view-as u32 c.pc)))
+    (when (!= issue.code GhostError.Ok)
+      (diag-header AuditStatus.Invalid (ghost-message issue.code))
+      (return AuditStatus.Invalid))
+    (let mode (argv 2))
+    (let name (argv 3))
+    (let proofs (equal mode "--proofs"))
+    (let listing (or proofs (equal mode "--contracts")))
+    (let why (equal mode "--why-unproved"))
+    (let (mut root) (type u32 0))
+    (let (mut found) false)
+    (set! c.count n)
+    (assert (<= n 524288))
+    (for j 0 n
+      (invariant (<= j n))
+      (when (kind-is c j Tok.Module) (set! root (u32 j)))
+      (set! (at c.module-id j) root)
+      (set! (at c.symbol j) 0)
+      (set! (at c.pc j) 0))
+
+    (for j 0 n
+      (invariant (<= j n))
+      (when (kind-is c j Tok.Proof)
+        (set! (at c.pc (at (view-as GhostFact c.values) j binding)) j)))
+
+    (byte (mut-ref c.out) Punctuation.Open)
+    (text (mut-ref c.out) (window mode 2 (- (len mode) 2)))
+    (when (not listing)
+      (byte (mut-ref c.out) Punctuation.Space)
+      (text (mut-ref c.out) name))
+    (for j 1 n
+      (invariant (<= j n))
+      (when
+        (and
+          (== (at (view-as GhostFact c.values) j parent) 0)
+          (signature-node (at c.nodes j kind))
+          (or listing (named-query c j name))
+          (not
+            (and proofs
+              (kind-is c j Tok.Contract)
+              (== (at (view-as GhostFact c.values) j binding) 0))))
+        (if listing
+          (body
+            (text (mut-ref c.out) "\n  "))
+          (body
+            (byte (mut-ref c.out) Punctuation.Space)))
+        (interface-entry c j why)
+        (set! found true)))
+
+    (when (and (not listing) (not found))
+      (diag-header-item AuditStatus.Invalid "unknown declaration " name "")
+      (return AuditStatus.Invalid))
+    (text (mut-ref c.out) ")\n")
+    (when c.out.error
+      (diag-header AuditStatus.Capacity "inspection exceeds 4 MiB output limit")
+      (return AuditStatus.Capacity))
+    (return (send-output c))))
