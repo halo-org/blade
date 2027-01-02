@@ -166,7 +166,7 @@ with `(open-record)`.
 ```lisp
 (let (mut meter) (type Meter (empty-meter)))
 (for i 0 100
-  (invariant (<= i 100) (<= i meter.ticks) (<= meter.ticks i))
+  (invariant (<= i 100) (<= i (value (ref meter))) (<= (value (ref meter)) i))
   (assert (== (value (ref meter)) i))
   (assert (tick (mut-ref meter))))
 ```
