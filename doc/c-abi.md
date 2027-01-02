@@ -7,6 +7,46 @@ Blade function. Put `--emit=obj` immediately after `build`. Put the optional
 
 ## Build and link a host
 
+Save this module as `caps.blade`. The exported function takes one integer.
+It needs no Blade `main`.
+
+```blade
+(module Caps
+  (export cap)
+  (import)
+
+  (contract cap (params (n u64)) (returns u64)
+    (uses)
+    (ensures (<= result 8) (<= result n)))
+
+  (fn cap (n) (when (< n 8) (return n)) 8))
+```
+
+Save this C caller as `host.c`:
+
+```c
+#include "caps.h"
+
+int main(void) {
+    return cap(12) == 8 && cap(3) == 3 ? 0 : 1;
+}
+```
+
+From the repository root, with `blade` and GCC on your path:
+
+```sh
+mkdir -p build/interop
+blade build --emit=obj --emit-header=build/interop/caps.h caps.blade -o build/interop/caps.o
+gcc -std=c99 -Ibuild/interop host.c build/interop/caps.o -o build/interop/caps
+build/interop/caps
+```
+
+The host exits with status zero on success. The contract bounds the result
+by both eight and the request. The two calls also test the exact result
+for specific inputs.
+
+## Inspect callback assumptions
+
 The integration example passes buffers, updates a record and exercises
 both callback directions from four threads. From the repository root,
 with `blade` on `PATH`:
@@ -14,13 +54,18 @@ with `blade` on `PATH`:
 ```sh
 src=test/integration/c_interop
 mkdir -p build/interop
-blade audit "$src/stats.blade"
-blade build --emit=obj --emit-header=build/interop/stats.h --nonfunc \
+blade inspect --assumptions "$src/stats.blade"
+blade build --emit=obj --emit-header=build/interop/stats.h \
   "$src/stats.blade" -o build/interop/stats.o
 gcc -std=c99 -O2 -pthread -Wl,-z,text -fPIE -pie -Ibuild/interop \
   "$src/threads.c" "$src/stats.c" build/interop/stats.o -o build/interop/host
 build/interop/host
 ```
+
+The report lists the C axioms. It does not establish the calling code's
+proof obligations. If `build` reports `E006` at an external call, stop
+before linking. A failed build does not replace any previous object or
+header.
 
 For a non-PIE executable, replace `-fPIE -pie` with `-fno-pie -no-pie`.
 Use the same object in both builds. `-Wl,-z,text` rejects dynamic text
@@ -83,10 +128,10 @@ slice adapter, use `mut-slice` and name the destination in the `write`
 group. The adapter and its callers must declare the qualified trust
 dependency. See `rewrite` and `transform` in `stats.blade`.
 
-`blade audit` lists the axioms and trust dependencies. A pure module
-cannot contain or reach these axioms. The C implementation must match the
-ABI, honor access modes, retain no borrowed addresses, return normally and not reenter
-Blade except through the supplied callback.
+`blade inspect --assumptions` lists the axioms and trust dependencies.
+A pure module cannot contain or reach these axioms. The C implementation
+must match the ABI, honor access modes, retain no borrowed addresses,
+return normally and not reenter Blade except through the supplied callback.
 
 ## Accept a callback from C
 
@@ -118,8 +163,8 @@ image before emitting the object. A passed Blade callback adds a checked
 edge to its bridge. Cyclic callback chains fail verification. `blade verify`
 checks standalone native images, not linked C programs.
 
-External calls enable resource checking even without `--nonfunc`. The
-compiler checks these budgets but cannot prove that the C code meets them.
+The compiler charges calls against the following limits. The C code is
+trusted to meet them.
 
 - `c-stack` accepts 1 to 1048552 bytes. Include the red zone and linker
   overhead. Allow another 40 bytes for the adapter. TVal charges the
