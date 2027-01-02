@@ -45,14 +45,17 @@
     (keyed bool)
     (cached bool))
 
+  (struct DigestIndex
+    (policy (array u8 32))
+    (keys (array u32 2048)))
+
   (struct DigestSlot
-    (decl u32)
     (count u32)
     (deps (array u32 64))
     (digest (array u8 32)))
 
   (struct Page
-    (memo (mut-slice DigestSlot))
+    (memo (mut-slice u8))
     (slots (mut-slice Pending))
     (words (mut-slice u32))
     (stacks (mut-slice ProofStack))
@@ -151,7 +154,7 @@
 
   (contract append (params (o (mut-ref Buffer)) (src (slice u8))) (returns unit)
     (uses (write o) (read src))
-    (bounds (stack 160) (heap 0) (steps 9000000)))
+    (bounds (stack 168) (heap 0) (steps 9000000)))
 
   (fn append (o src)
     (let n (len src))
@@ -165,17 +168,19 @@
       (invariant (<= i full))
       (set! (at (view-as u64 dst) i) (at (view-as u64 src) i)))
 
-    (for i 0 7
-      (invariant (<= i 7))
+    (let tail (u64 (& n 7)))
+    (assert (<= tail 7))
+    (for i 0 tail
+      (invariant (<= i tail))
       (let j (+ (* full 8) i))
-      (when (< j n) (set! (at dst j) (at src j))))
+      (set! (at dst j) (at src j)))
 
     (set! o.used (+ o.used n)))
 
   (contract identity (params (p (ref Program)) (d u32) (out (mut-slice u8)))
     (returns u64)
     (uses (read p) (write out))
-    (bounds (stack 320) (heap 0) (steps 26843563664)))
+    (bounds (stack 328) (heap 0) (steps 26843563664)))
 
   (fn identity (p d out)
     (let (mut root) (type u32 0))
@@ -231,7 +236,7 @@
     (params (p (ref Program)) (own u32) (d u32) (s (mut-ref Scan)) (o (mut-ref Buffer)))
     (returns bool)
     (uses (read p) (write s o))
-    (bounds (stack 328) (heap 0) (steps 3436048023591)))
+    (bounds (stack 344) (heap 0) (steps 3436048023591)))
 
   (fn fingerprint (p own d s o)
     (when (== (at p.nodes d kind) Tok.Contract)
@@ -253,7 +258,8 @@
       (set! o.used (+ o.used 12))
       (append o (window p.src node.start node.size))
       (when o.error (return false))
-      (when (and (!= j d) (not (dependency p own (at p.facts j binding) s)))
+      (let bound (at p.facts j binding))
+      (when (and (!= j d) (!= bound 0) (not (dependency p own bound s)))
         (return false)))
 
     (return true))
@@ -322,7 +328,6 @@
       (invariant (<= i n))
       (set! (at slot.deps i) (at scan.rows i decl)))
 
-    (set! slot.decl d)
     (set! slot.count (u32 n))
     (return true))
 
@@ -333,9 +338,9 @@
       (r (mut-ref Replay))
       (buffer (mut-slice u8))
       (scratch (mut-slice u8))
-      (memo (mut-slice DigestSlot))) (returns bool)
+      (memo (mut-slice u8))) (returns bool)
     (uses (read p b) (write r buffer scratch memo))
-    (bounds (stack 41032) (heap 0) (steps 460000000000000)))
+    (bounds (stack 41096) (heap 0) (steps 460000000000000)))
 
   (fn analyze (p b r buffer scratch memo)
     (let (mut id) (type (array u8 256)))
@@ -347,9 +352,9 @@
     (let o (mut-ref data))
     (let (mut scan) (type Scan))
     (let s (mut-ref scan))
-    (when
-      (not (policy-digest "x86_64-linux" "blade" "checked" empty-list buffer r.policy))
-      (return false))
+    (let index (mut-ref (at (view-as DigestIndex (window memo 0 8224)) 0)))
+    (set! r.policy index.policy)
+    (let slots (view-as DigestSlot (window memo 8224 1302496)))
     (when (not (fingerprint p d d s o)) (return false))
     (when
       (not
@@ -375,9 +380,12 @@
         (let n (identity p dep (at s.rows i identity)))
         (when (== n 0) (return false))
         (set! (at s.rows i width) n)
-        (let slot (mut-ref (at memo (& dep 2047))))
-        (when (and (!= slot.decl dep) (not (digest-declaration p dep slot o)))
-          (return false))
+        (let bucket (& dep 2047))
+        (let slot (mut-ref (at slots bucket)))
+        (when (!= (at index.keys bucket) dep)
+          (set! (at index.keys bucket) 0)
+          (when (not (digest-declaration p dep slot o)) (return false))
+          (set! (at index.keys bucket) dep))
         (set! (at s.rows i digest) slot.digest)
         (let children (u64 slot.count))
         (assert (<= children 64))
@@ -1018,6 +1026,17 @@
     (when (!= b.finished b.total) (return (problem "unproved: incomplete proof batch")))
     (return 0))
 
+  (contract init-policy (params (memo (mut-slice u8)) (buffer (mut-slice u8)))
+    (returns bool)
+    (uses (write memo buffer))
+    (bounds (stack 1480) (heap 0) (steps 14407488000)))
+
+  (fn init-policy (memo buffer)
+    (let header (mut-ref (at (view-as DigestIndex (window memo 0 8224)) 0)))
+    (let (mut empty-list) (type (array u8 4)))
+    (return
+      (policy-digest "x86_64-linux" "blade" "checked" empty-list buffer header.policy)))
+
   (contract verify-source (params (p (ref Program)) (work (mut-slice u8)) (jobs u64))
     (returns u64)
     (uses
@@ -1040,7 +1059,7 @@
     (let results (type (array ProofResult 8)))
     (let (mut page)
       (Page
-        (view-as DigestSlot (window work 3145728 1310720))
+        (window work 3145728 1310720)
         (window slots 0 8)
         (view-as u32 (window work 4456448 524288))
         (view-as ProofStack (window work 5505024 131072))
@@ -1048,9 +1067,11 @@
         (window work 5767168 262144)
         (window work 6029312 262144) results jobs 0))
     (when (> (len p.directory) 0)
+      (when (not (init-policy page.memo page.buffer))
+        (return (problem "unproved: invalid proof policy")))
       (for i 0 2048
         (invariant (<= i 2048))
-        (set! (at page.memo i decl) 0)))
+        (set! (at (at (view-as DigestIndex page.memo) 0 keys) i) 0)))
     (let (mut index) (type (array ProofSlot 136)))
     (let name (type (array u8 79)))
     (let (mut session)
