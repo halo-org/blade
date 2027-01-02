@@ -74,6 +74,11 @@ If an `assert` written in the test body fails, the program prints
 status 255. Change the expected count above to 3 to try it. An assertion
 inside a helper does not get this test label.
 
+For a test program that reads a seed, `blade test --replay HEX` passes
+`--replay` and the seed as the first two arguments, before any arguments
+you supply after `--`. Use 1 to 16 hex digits. The test program must
+interpret the seed.
+
 Tests are private to the declaring module. They obey the same type, loan,
 effect and purity checks as its functions. Use `--tests` with `check` or
 `build` to include them explicitly. Ordinary builds strip the test
@@ -198,8 +203,10 @@ blade test --cache=build/cache examples/meter/meter.blade examples/meter/main.bl
 blade bench --cache=build/cache --trials 3 examples/meter/meter.blade examples/meter/main.blade
 ```
 
-Blade writes a `.biface` and `.bproof` pair per module. A missing half or
-invalid pair is an error, not a miss. Retry with a fresh directory.
+A native build writes a `.biface` and `.bproof` pair per module. A missing
+half or invalid pair is an error, not a miss. Retry with a fresh directory.
+`blade check --cache=DIR` can [reuse proofs](proofs.md#reuse-proofs-and-check-the-native-result)
+without writing module interfaces.
 
 Module cache hits and misses go to standard error. A hit does not skip running
 the tests or benchmark. An inline test build is distinct from the

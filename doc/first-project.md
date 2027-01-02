@@ -1,8 +1,8 @@
 # First project: save one line
 
-Save the first line of a message to an in-memory file. Use a pure scanner
-so you can prove the length bound without reasoning about file handles.
-Then compare two ways to supply storage to the same handler.
+Build and test a two-module program that finds the first line of a
+message. Prove its length bound without using file handles. Then inspect
+two ways to store the line in an in-memory file.
 
 Follow the [quick start](../README.md#quick-start) first. Save each module
 in a separate file at the repository root. Blade has no source comments.
@@ -51,8 +51,14 @@ actual widths in a separate file named `prefix-tests.blade`:
 
 ```blade
 (module LineTests
-  (export)
+  (export main)
   (import Lines)
+
+  (contract main (params) (returns u64) (uses) (ensures (<= result 1)))
+
+  (fn main ()
+    (let n (width "a\nb"))
+    (if (== n 1) 0 1))
 
   (test "line endings"
     (assert (== (width "a\nb") 1))
@@ -62,10 +68,18 @@ actual widths in a separate file named `prefix-tests.blade`:
 
 ```sh
 blade test prefix.blade prefix-tests.blade
+blade build prefix.blade prefix-tests.blade -o build/prefix &&
+  blade verify build/prefix && build/prefix
 ```
 
-The test is silent on success. Keep the tests separate so you can run
-`main` in the following examples without also selecting a test entry point.
+All commands are silent on success. `test` runs the three assertions
+instead of `main`. The executable starts at `main`, which returns zero if
+the first line has width one. The shell runs the image only if both the
+build and the independent verification succeed.
+
+The remaining examples reuse `prefix.blade` without `prefix-tests.blade`.
+They add standard library dependencies. You can inspect the storage costs
+even if a proof in one of those dependencies stops the build.
 
 ## Save the line in memory
 
@@ -136,14 +150,8 @@ empty slice. `session` checks that length before borrowing the first slot.
 ```sh
 blade inspect --cost --std=LinuxHost prefix.blade notes.blade app.blade
 blade test --std=LinuxHost prefix.blade notes.blade app.blade
-blade build --std=LinuxHost prefix.blade notes.blade app.blade -o build/notes
-```
-
-After a successful build, check and run the image:
-
-```sh
-blade verify build/notes
-build/notes
+blade build --std=LinuxHost prefix.blade notes.blade app.blade -o build/notes &&
+  blade verify build/notes && build/notes
 ```
 
 [LinuxHost](../std/entry/host_linux.blade) supplies `main` and handles

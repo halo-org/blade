@@ -25,8 +25,8 @@ export PATH="$PWD/build:$PATH"
 ```
 
 The [bootstrap script](bootstrap.sh) produces **build/blade**. It needs only
-`/bin/sh`, `mkdir` and `chmod`. The bootstrap can finish in under half a
-second on a fast machine. The time depends on your hardware and system load.
+`/bin/sh`, `mkdir` and `chmod`. The script checks that both the development
+and release compilers reproduce themselves byte for byte.
 
 The [meter client](examples/meter/main.blade) ticks 100 times, tries once
 more and checks that the count stays at 100.
@@ -55,10 +55,10 @@ times in milliseconds. For a program this small, much of the time goes
 into starting the process.
 
 Next, [build a first project](doc/first-project.md).
-Prove a length bound for a pure scanner. Save a line with a stateful
-handler and run it with two different memory budgets. When a program has
-[inline tests](doc/ergonomics.md),
-`blade test` runs them **instead of** `main`.
+Prove a length bound for a pure scanner, test it and run the executable.
+Then compare two memory budgets for a handler that saves the line. When
+a program has [inline tests](doc/ergonomics.md), `blade test` runs them
+**instead of** `main`.
 
 Some larger examples use library operations or handlers that the prover
 cannot yet translate. If a command reports `E006`, verification stopped.
@@ -700,10 +700,10 @@ for a two-module example.
 
 The verifier cannot yet translate every language operation into a proof.
 `E006` can mean an unsupported operation, a failed proof or an exhausted
-solver budget. It does not always identify a runtime bug. Check the first
-diagnostic, including its source path. A failure in an imported module
-also blocks your program. `inspect` can still help you find the relevant
-contract or budget. It does not waive a failed check.
+solver budget. Start with the [proof diagnostic](doc/proofs.md) and the
+line it marks. A failure in an imported module also blocks your program.
+An `inspect` view can help locate the relevant contract or budget. It
+does not waive a failed check.
 
 ### Declare the inputs
 
@@ -712,8 +712,10 @@ directory, discover tests by filename or fetch dependencies. This fits a
 build rule in Bazel. Declare the compiler, sources, any standard library
 files and the output. Keep inputs and outputs separate.
 
-- Pass one file per module, including imports. A native program must export
-  one `main` with no parameters and a `u64` result.
+- Pass one file per module, including imports. Put flags before the files
+  and `-o OUTPUT` last for `build`. If a filename starts with a dash,
+  include its directory so Blade does not read it as an option. A native
+  program must export one `main` with no parameters and a `u64` result.
 - `--std` fills missing imports from the [standard library catalog](std/catalog)
   under `std` relative to where you run the command. Use `--std-dir DIR` to
   set the root explicitly. Catalog paths are relative to that root.
@@ -742,9 +744,9 @@ returns exit status 6. For a complete native program, `check` builds the
 release image in memory and audits it just as `build` does. A library
 without `main` has no executable to audit.
 
-Use `--tests` to include inline tests, `--require-export-evidence` to
-require postconditions on exported functions and `--jobs=N` to use 1 to 8
-proof workers. Without `--cache=DIR` the verifier uses no disk cache.
+Use `--tests` to include inline tests and `--require-export-evidence` to
+require postconditions on exported functions. `--jobs=N` selects 1 to 8
+workers for certificate replay. It does not increase the solver budget.
 `--format=sexp` prints a summary of checked goals and cache hits after
 verification succeeds. A `no-clauses` count identifies functions with no
 functional obligations. That is not evidence for an unstated property.
@@ -763,17 +765,20 @@ directory and distinct regular files, not symbolic links. Each rename is
 atomic. A pair of files isn't a single filesystem transaction.
 
 For `test` and `bench`, put program arguments after `--`. Use `-o` to keep
-the executable. Otherwise Blade removes its temporary files. `bench` runs
-five trials by default and accepts `--trials` from 1 through 1,000.
+the executable. Otherwise Blade removes its temporary files. `test` sets
+`--tests` automatically and accepts `--replay` followed by 1 to 16 hex
+digits. `bench` runs five trials by default and accepts `--trials` from
+1 through 1,000.
 
 ### Ask about a declaration
 
 `inspect` alone or with `--syntax` parses modules without resolving imports.
 Use `--contracts` for linked signatures, `--proofs` for dependencies,
 `--assumptions` for the trust report, `--status` for clause evidence and
-`--cost` for resource charges. These reports can help explain why a check
-failed. An inspection is not a successful verification. To request
-S-expressions explicitly, put `--format=sexp` after the selector.
+`--cost` for resource charges. Some views run local checks that can report
+`E006` even when the full prover succeeds. Use `check` for the verification
+verdict. To request S-expressions explicitly, put `--format=sexp` after the
+selector.
 
 For a declaration query, supply the module and declaration name and the
 files needed to resolve imports.

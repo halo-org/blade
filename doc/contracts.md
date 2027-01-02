@@ -13,9 +13,12 @@ This includes private code and the modules selected by `--std`. A successful
 `inspect --contracts` describes the interface. It does not certify it.
 
 You can omit a postcondition or a separate [law](proofs.md#share-a-law-between-modules).
-That leaves the corresponding behavior unspecified. It does not turn off
-checks on operations such as indexing or on resource limits. Use
-`--require-export-evidence` to reject exported functions that have no
+That leaves the corresponding behavior unspecified. Resource checks still
+run. An index must be safe or checked at runtime. A `no-clauses` entry in
+`check --format=sexp` is not a proof that an access can never trap. To
+promise a safe read, state and prove the [index bound](proofs.md#prove-a-slice-access).
+
+Use `--require-export-evidence` to reject exported functions that have no
 postcondition. This option checks for a statement, not its usefulness.
 
 ## Specify an upper limit
@@ -189,7 +192,10 @@ window ends just before index 2. The second begins at index 2.
 Run `blade test halves.blade`. The postcondition says a
 successful copy had room for the input. The test checks the two output
 bytes for one input. Change the second window to `(window data 1 2)`.
-Both windows still fit in the array, but now they overlap. Expect E024.
+Both windows still fit in the array, but now they overlap. Expect `E024`.
+The arrow marks the conflicting argument. The second span marks the
+shared loan. The reported byte ranges `[1, 3)` and `[0, 2)` both include
+byte 1. Restore the second start to 2 before continuing.
 
 For a runtime split, use one immutable `mid` for the end of the first
 range and the start of the second. An unknown ordering is not a proof.

@@ -65,21 +65,32 @@ This option requires exported functions to state a guarantee. It does
 not decide whether the guarantee is useful. Restore the clause before
 continuing.
 
-Two `E006` diagnostics distinguish where verification stopped:
+## Read a proof diagnostic
 
-- `proof lowering failed` means Blade could not translate the indicated
-  code into a proof goal. Check the operation and its types before adding
-  proof steps.
-- `unproved obligation` means Blade generated a goal but could not prove
-  it. Check the assumptions on that path, including bounds on arithmetic
-  and the preconditions of nested calls.
+`E006` stops verification with exit status 6. Start at the indicated file,
+line and column, even if the function belongs to an imported module.
+Read the label under the source and any note that follows it.
 
-A goal that exceeds a solver limit is not a proof that the program is
-wrong. The verifier still refuses the program. Start with the first
-reported operation. A call may need a postcondition, an array index may
-need a bound, or the operation itself may have no proof translation.
-`inspect --status` can show local evidence even when the complete check
-fails. Do not treat that evidence as a successful `check`.
+- `proof lowering failed` means Blade could not translate the code into a
+  goal. Check the marked operation and its types. Extra proof steps cannot
+  translate an unsupported operation. If an opaque call already has a
+  contract, try binding its result with `let` on the same control path.
+- `unproved obligation` identifies a condition Blade could not establish.
+  For example, deleting `requires` in `first-byte` points to `at`. With
+  an empty slice, index zero is out of bounds. Restore the length check
+  rather than changing the postcondition.
+- `fuel exhausted` names a search or replay limit. Split a large goal
+  into smaller lemmas or prove an intermediate inequality. Increasing
+  the worker count with `--jobs=N` does not raise the limit.
+- A `counterexample candidate` that the solver could not validate is
+  not a confirmed failing input. Check the assumptions and test boundary
+  values. Neither a candidate nor a search limit proves the program wrong.
+
+`inspect --status` and `inspect --why-unproved` report local evidence.
+They do not replay the full proofs. A local check can report `Unproved VC`
+even if `check` succeeds. The converse is also possible. Use `inspect --syntax`
+to read a module without resolving imports, and run `check` on the complete
+input to verify it.
 
 ## Prove a counted loop
 
@@ -94,6 +105,11 @@ State an invariant for facts that must survive each iteration, such as
 how much of a destination slice has been filled. For `while`, supply both
 `(invariant ...)` and `(decreases ...)` for the functional proof. Proving
 termination does not by itself establish a step budget.
+
+If `check` asks you to establish the invariant on entry, check the initial
+values before the first iteration. If it asks you to preserve the invariant,
+check each path through the body, including the index update. A failure
+about the measure instead concerns positivity or strict decrease.
 
 ## Reuse proofs and check the native result
 
@@ -111,8 +127,9 @@ blade verify build/header
 The first check reports `(proofs (checked 4) (hits 0) (misses 4))`.
 The second reports `(proofs (checked 4) (hits 4) (misses 0))`. These are
 counts of obligations, not functions, files or tests. A zero count does not
-prove a property. Create the directory first. Without a usable cache,
-expect misses.
+prove a property. Create the directory first. A missing directory can
+produce misses in `check` but block a native `build` that needs to store
+module interfaces.
 
 A cache hit saves proof search, not checking. Blade regenerates the goals.
 The cache key hashes the contract, implementation, proof, dependencies,

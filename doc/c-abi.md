@@ -36,9 +36,9 @@ From the repository root, with `blade` and GCC on your path:
 
 ```sh
 mkdir -p build/interop
-blade build --emit=obj --emit-header=build/interop/caps.h caps.blade -o build/interop/caps.o
-gcc -std=c99 -Ibuild/interop host.c build/interop/caps.o -o build/interop/caps
-build/interop/caps
+blade build --emit=obj --emit-header=build/interop/caps.h caps.blade -o build/interop/caps.o &&
+  gcc -std=c99 -Ibuild/interop host.c build/interop/caps.o -o build/interop/caps &&
+  build/interop/caps
 ```
 
 The host exits with status zero on success. The contract bounds the result
@@ -56,21 +56,16 @@ src=test/integration/c_interop
 mkdir -p build/interop
 blade inspect --assumptions "$src/stats.blade"
 blade build --emit=obj --emit-header=build/interop/stats.h \
-  "$src/stats.blade" -o build/interop/stats.o
-```
-
-Only link the host after the build publishes both the object and header:
-
-```sh
-gcc -std=c99 -O2 -pthread -Wl,-z,text -fPIE -pie -Ibuild/interop \
-  "$src/threads.c" "$src/stats.c" build/interop/stats.o -o build/interop/host
-build/interop/host
+  "$src/stats.blade" -o build/interop/stats.o &&
+  gcc -std=c99 -O2 -pthread -Wl,-z,text -fPIE -pie -Ibuild/interop \
+    "$src/threads.c" "$src/stats.c" build/interop/stats.o -o build/interop/host &&
+  build/interop/host
 ```
 
 The report lists the C axioms. It does not establish the calling code's
-proof obligations. If `build` reports `E006` at an external call, stop
-before linking. A failed build does not replace any previous object or
-header.
+proof obligations. If `build` reports `E006` in a contract or at an
+external call, stop before linking. A failed verification leaves any
+previous object and header in place. Do not link those stale outputs.
 
 For a non-PIE executable, replace `-fPIE -pie` with `-fno-pie -no-pie`.
 Use the same object in both builds. `-Wl,-z,text` rejects dynamic text

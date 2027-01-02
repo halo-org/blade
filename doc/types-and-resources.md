@@ -254,18 +254,13 @@ mapping status before using it. The host declares `linux` and trusts
 ```sh
 blade inspect --cost --std words.blade
 blade check --std words.blade
-blade build --std words.blade -o build/words
-```
-
-After a successful build, check and run the image:
-
-```sh
-blade verify build/words
-build/words
+blade build --std words.blade -o build/words &&
+  blade verify build/words && build/words
 ```
 
 The cost report shows the resource calculation even if a separate proof
-in `Workspaces` fails. An inspection does not produce an image.
+in `Workspaces` fails. An inspection does not produce an image. If a
+proof fails with `E006`, no new executable is available to run.
 
 Why does `Words.reserve` cost only 4096 heap bytes when `workspace-map`
 declares 1 GiB? The first guard limits `n` to 512. Multiplication by the
@@ -420,8 +415,16 @@ pending ranges.
 ## Distinguish stack space from copies
 
 `blade inspect --cost` reports the peak along a call chain. A small caller
-can have a high peak if a callee needs a large local frame. Look for
-`advisory` on the function responsible:
+can have a high peak if a callee needs a large local frame. Follow the
+`via` entries to find the call that determines the peak.
+
+To see a stack failure, restore the original step limits in `scan.blade`.
+Add `(stack 1)` inside the `bounds` of `total`. Run `blade check scan.blade`.
+The native verifier reports `E008` with the declared limit, the required
+peak in bytes and the location of the stack declaration. A larger step
+budget cannot fix a stack failure. Restore the original bounds.
+
+Look for `advisory` on a function in the cost report:
 
 - `large-frame` means the local frame is at least 4096 bytes. Read
   `frame-bytes` for its size. The separate `frame` number is an identifier.
