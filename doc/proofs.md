@@ -51,10 +51,12 @@ missing standard modules. Here `check` succeeds silently. `test` finds no
 inline tests, so it runs `main`. Running `main` alone never exercises
 `first-byte`.
 
-`inspect --proofs` lists declarations and proof dependencies. Its
-`(goal-status unchecked)` means this inspection did not run the prover.
-It is not a verdict on the preceding check. `inspect --assumptions` shows
-the module interface and trust dependencies.
+`inspect --proofs` lists declarations and proof dependencies. Both functions
+show `(goal-status proved)`. The prover checks the supplied modules together.
+If it cannot complete the proof, the report conservatively marks the goals
+`unproved`. Run `check` to locate the failure. A contract without logical
+clauses or an explicit proof shows `no-clauses`, not `proved`.
+`inspect --assumptions` shows the module interface and trust dependencies.
 
 Try deleting `requires`. Now `check` exits with status 6 at the unguarded
 read. Restore the precondition. Next, remove just the `ensures` clause
@@ -86,9 +88,11 @@ Read the label under the source and any note that follows it.
   not a confirmed failing input. Check the assumptions and test boundary
   values. Neither a candidate nor a search limit proves the program wrong.
 
-`inspect --status` and `inspect --why-unproved` report local evidence.
-They do not replay the full proofs. A local check can report `Unproved VC`
-even if `check` succeeds. The converse is also possible. Use `inspect --syntax`
+`inspect --status` and `inspect --why-unproved` run the same contract prover
+as `check`. They also report gaps in caller evidence and resource checks.
+For example, `Header.first-byte` has no caller here. Its precondition lacks
+caller evidence even though the prover establishes the postcondition under
+that assumption. Inspection does not certify a build. Use `inspect --syntax`
 to read a module without resolving imports, and run `check` on the complete
 input to verify it.
 

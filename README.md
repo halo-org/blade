@@ -555,9 +555,10 @@ checksum work.
 ### Ask what was proved
 
 A contract states what a caller must supply (`requires`) and what the
-function promises in return (`ensures`). `inspect --status` reports the
-local evidence for each clause. It does not run the full proofs or
-establish resource bounds. Use `check` for verification and
+function promises in return (`ensures`). `inspect --status` runs the contract
+prover and reports evidence for each clause. An unproved clause is not a
+counterexample. For example, a precondition can lack caller evidence even
+when the function meets its contract. Use `check` for verification and
 `inspect --cost` for resource charges.
 
 ```sh
@@ -567,10 +568,9 @@ blade inspect --status --std=LinuxHost examples/status_app/page.blade examples/s
 
 - A new meter starts at zero, `(== result (Meter 0))`. Reading the meter
   leaves it alone, `(unchanged meter)`. Both postconditions of `Meters.tick`
-  are `[unproved]` in this report. The complete program still passes
-  `check`. Missing local evidence is not a counterexample.
-- Under `Status.save-card`, look for two `ensures [proved]` lines and
-  `invariant [proved] (<= i n)`. Under `Page.status-page`, compare the
+  are `[proved]`. The status report does not verify the stack or step bounds.
+- Under `Status.save-card`, compare the two postconditions with the loop
+  invariant `(<= i n)`. Under `Page.status-page`, compare the
   requirement that the buffers be disjoint with the guarantee that the
   result fits in `out`. Evidence for one does not establish the other.
 
@@ -775,10 +775,10 @@ digits. `bench` runs five trials by default and accepts `--trials` from
 `inspect` alone or with `--syntax` parses modules without resolving imports.
 Use `--contracts` for linked signatures, `--proofs` for dependencies,
 `--assumptions` for the trust report, `--status` for clause evidence and
-`--cost` for resource charges. Some views run local checks that can report
-`E006` even when the full prover succeeds. Use `check` for the verification
-verdict. To request S-expressions explicitly, put `--format=sexp` after the
-selector.
+`--cost` for resource charges. The proof views report gaps without requiring
+a successful proof. They do not replace `check`. See [checking proofs](doc/proofs.md)
+for how to read the results. To request S-expressions explicitly, put
+`--format=sexp` after the selector.
 
 For a declaration query, supply the module and declaration name and the
 files needed to resolve imports.

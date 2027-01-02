@@ -42,9 +42,9 @@ blade inspect --why-unproved Lines.width prefix.blade
 `check` reports six checked obligations, including the index checks in
 the loop. `inspect --status` reports just one proved clause, the written
 postcondition. `--why-unproved` lists no gaps for `Lines.width`. The two
-inspections report local evidence. Neither reads a previous proof result
-or runs the full verification. See [checking proofs](proofs.md) for how
-to investigate a failed goal.
+inspections run the contract prover on the supplied source. They do not
+read a previous proof result or replace `check`. See [checking proofs](proofs.md)
+for how to investigate a failed goal.
 
 A scanner that always returned zero would meet this contract. Check
 actual widths in a separate file named `prefix-tests.blade`:
