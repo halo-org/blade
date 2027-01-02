@@ -1,0 +1,252 @@
+(module GpuReplay
+  (export ReplayGpu gpu-pin gpu-control gpu-stage-in gpu-stage-out)
+  (import Kir GpuHost GpuInterp GpuVerify)
+
+  (struct ReplayGpu (open-record)
+    (program Kernel)
+    (stats GpuStats)
+    (module-id u64)
+    (epoch u64)
+    (device u64)
+    (reserved bool)
+    (bindings (array GpuBinding 3))
+    (count u64)
+    (next u64)
+    (pending u64)
+    (mapping u64)
+    (mapped u64))
+
+  (contract gpu-pin
+    (params
+      (r (mut-ref ReplayGpu))
+      (id u64)
+      (artifact (slice u8))
+      (scratch (mut-slice u8))) (returns bool)
+    (uses (write r scratch) (read artifact))
+    (ensures (implies result (and (== r.module-id id) (<= r.count 3)))))
+
+  (fn gpu-pin (r id artifact scratch)
+    (when (or r.reserved (== id 0)) (return false))
+    (set! r.module-id 0)
+    (when (not (decode-gpu artifact (mut-ref r.program) scratch (mut-ref r.stats)))
+      (return false))
+    (let nb (u64 r.program.bindings))
+    (assert (<= nb 16))
+    (let (mut n) (type u64))
+    (let (mut offset) (type u64))
+    (let (mut output) (type bool))
+    (for i 0 nb
+      (let b (at r.program.buffers i))
+      (when (or (== b.space KSpace.Global) (== b.space KSpace.Uniform))
+        (when (or output (>= n 3)) (return false))
+        (let align (u64 b.align))
+        (let start (& (+ offset (- align 1)) (- 0 align)))
+        (let bytes (* (u64 b.length) b.stride))
+        (set!
+          (at r.bindings n)
+          (GpuBinding 0 (+ n 1) 0 b.ty b.length start bytes GpuPhase.Fresh))
+        (set! offset (+ start bytes))
+        (set! output b.writable)
+        (set! n (+ n 1))))
+
+    (when (or (< n 2) (not output) (> (gpu-scratch (ref r.program)) (len scratch)))
+      (return false))
+    (set! r.count n)
+    (set! r.module-id id)
+    true)
+
+  (contract matches (params (a GpuBinding) (b GpuBinding)) (returns bool)
+    (uses (read a b)))
+
+  (fn matches (a b)
+    (and
+      (== a.device b.device)
+      (== a.root b.root)
+      (== a.generation b.generation)
+      (== a.element b.element)
+      (== a.offset b.offset)
+      (== a.length b.length)
+      (== a.bytes b.bytes)
+      (== a.phase b.phase)))
+
+  (contract valid (params (r (ref ReplayGpu)) (p (ref GpuPacket))) (returns bool)
+    (uses (read r p)))
+
+  (fn valid (r p)
+    (and r.reserved
+      (== p.device r.device)
+      (== p.epoch r.epoch)
+      (> p.x.root 0)
+      (<= p.x.root r.next)
+      (<= p.x.root 3)
+      (== p.count 1)
+      (matches p.x (at r.bindings (- p.x.root 1)))))
+
+  (contract transfer
+    (params (r (ref ReplayGpu)) (p (ref GpuPacket)) (bytes u64) (capacity u64))
+    (returns bool)
+    (uses (read r p)))
+
+  (fn transfer (r p bytes capacity)
+    (and
+      (valid r p)
+      (== r.pending 0)
+      (!= r.mapped p.x.root)
+      (== p.x.bytes bytes)
+      (<= p.x.offset capacity)
+      (<= bytes (- capacity p.x.offset))))
+
+  (contract gpu-stage-in
+    (params
+      (r (mut-ref ReplayGpu))
+      (data (mut-slice u8))
+      (p (ref GpuPacket))
+      (src (slice u8))) (returns u64)
+    (uses (write r data) (read p src))
+    (ensures (implies (!= result 0) (== result (len src)))))
+
+  (fn gpu-stage-in (r data p src)
+    (when (or (!= p.command GpuOp.Upload) (not (transfer r p (len src) (len data))))
+      (return 0))
+    (let n (len src))
+    (when (> n 67108864) (return 0))
+    (set! (at r.bindings (- p.x.root 1) phase) GpuPhase.Ready)
+    (for i 0 n
+      (set! (at data (+ p.x.offset i)) (at src i)))
+
+    n)
+
+  (contract gpu-stage-out
+    (params
+      (r (ref ReplayGpu))
+      (data (slice u8))
+      (p (ref GpuPacket))
+      (dst (mut-slice u8))) (returns u64)
+    (uses (read r data p) (write dst))
+    (ensures (implies (!= result 0) (== result (len dst)))))
+
+  (fn gpu-stage-out (r data p dst)
+    (when
+      (or
+        (!= p.command GpuOp.Download)
+        (!= p.x.phase GpuPhase.Ready)
+        (not (transfer r p (len dst) (len data))))
+      (return 0))
+    (let n (len dst))
+    (when (> n 67108864) (return 0))
+    (for i 0 n
+      (set! (at dst i) (at data (+ p.x.offset i))))
+
+    n)
+
+  (contract dispatch
+    (params
+      (r (mut-ref ReplayGpu))
+      (data (mut-slice u8))
+      (scratch (mut-slice u8))
+      (p (ref GpuPacket))) (returns u64)
+    (uses (write r data scratch) (read p)))
+
+  (fn dispatch (r data scratch p)
+    (when
+      (or
+        (!= p.module-id r.module-id)
+        (!= p.count r.count)
+        (!= r.next r.count)
+        (< p.count 2)
+        (> p.count 3)
+        (!= r.mapped 0)
+        (not (matches p.x (at r.bindings 0)))
+        (!= p.x.phase GpuPhase.Ready)
+        (and
+          (== p.count 3)
+          (or (not (matches p.y (at r.bindings 1))) (!= p.y.phase GpuPhase.Ready)))
+        (not (matches p.z (at r.bindings (- p.count 1))))
+        (and (== r.program.tier KTier.Tier2Workgroup) (!= p.z.phase GpuPhase.Ready)))
+      (return 0))
+    (when (== p.command GpuOp.Wait)
+      (when (or (== r.pending 0) (!= p.fence r.pending)) (return 0))
+      (set! r.pending 0)
+      (set! (at r.bindings (- p.count 1) phase) GpuPhase.Ready)
+      (return p.fence))
+    (when (or (!= r.pending 0) (!= p.fence 0) (== r.mapping 0xffffffffffffffff))
+      (return 0))
+    (when (not (simulate (ref r.program) data scratch (mut-ref r.stats))) (return 0))
+    (set! r.mapping (+ r.mapping 1))
+    (set! r.pending r.mapping)
+    r.pending)
+
+  (contract gpu-control
+    (params
+      (r (mut-ref ReplayGpu))
+      (data (mut-slice u8))
+      (scratch (mut-slice u8))
+      (p (ref GpuPacket))) (returns u64)
+    (uses (write r data scratch) (read p))
+    (ensures (implies (!= result 0) (<= r.count 3))))
+
+  (fn gpu-control (r data scratch p)
+    (when (or (== r.module-id 0) (> r.count 3) (> p.budget (len data))) (return 0))
+    (let op p.command)
+    (when (== op GpuOp.Reserve)
+      (when
+        (or r.reserved
+          (< p.budget (gpu-bytes (ref r.program)))
+          (== r.epoch 0xffffffffffffffff))
+        (return 0))
+      (set! r.device p.device)
+      (set! r.epoch (+ r.epoch 1))
+      (set! r.next 0)
+      (set! r.reserved true)
+      (for i 0 3
+        (set! (at r.bindings i root) (+ i 1))
+        (set! (at r.bindings i device) p.device)
+        (set! (at r.bindings i phase) GpuPhase.Fresh)
+        (set! (at r.bindings i generation) r.epoch))
+
+      (return r.epoch))
+    (when (or (not r.reserved) (!= p.device r.device) (!= p.epoch r.epoch)) (return 0))
+    (when (or (== op GpuOp.Launch) (== op GpuOp.Wait))
+      (return (dispatch r data scratch p)))
+    (when (!= r.pending 0) (return 0))
+    (when (== op GpuOp.Close)
+      (for i 0 3
+        (when (and (< i r.next) (!= (at r.bindings i root) 0)) (return 0)))
+
+      (set! r.reserved false)
+      (return r.epoch))
+    (when (== op GpuOp.Allocate)
+      (when
+        (or
+          (>= r.next 3)
+          (>= r.next r.count)
+          (not (matches p.x (at r.bindings r.next))))
+        (return 0))
+      (set! r.next (+ r.next 1))
+      (return p.x.root))
+    (when (not (valid r p)) (return 0))
+    (let index (- p.x.root 1))
+    (when (== op GpuOp.Unmap)
+      (when (or (!= r.mapped p.x.root) (!= p.fence r.mapping)) (return 0))
+      (set! r.mapped 0)
+      (set! (at r.bindings index phase) GpuPhase.Ready)
+      (return p.fence))
+    (when (!= r.mapped 0) (return 0))
+    (when (== op GpuOp.Release)
+      (set! (at r.bindings index root) 0)
+      (return p.x.root))
+    (when (and (!= op GpuOp.MapRead) (!= op GpuOp.MapWrite)) (return 0))
+    (when
+      (or
+        (== r.mapping 0xffffffffffffffff)
+        (and (== op GpuOp.MapRead) (!= p.x.phase GpuPhase.Ready)))
+      (return 0))
+    (set! r.mapping (+ r.mapping 1))
+    (set! r.mapped p.x.root)
+    (set!
+      (at r.bindings index phase)
+      (select
+        (== op GpuOp.MapWrite)
+        (u64 GpuPhase.WriteMapped)
+        (u64 GpuPhase.ReadMapped)))
+    r.mapping))

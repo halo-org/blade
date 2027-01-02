@@ -1,0 +1,566 @@
+(module GpuHost
+  (export Gpu GpuOp GpuPhase GpuElement GpuBinding GpuPacket GpuArena GpuBuf Flight
+    GpuOwners gpu-arena gpu-alloc gpu-unused gpu-info gpu-upload gpu-download gpu-map
+    gpu-unmap gpu-dispatch gpu-submit gpu-await gpu-finished gpu-take gpu-drain
+    gpu-release gpu-close gpu-lost gpu-packet gpu-broker gpu-broker-upload
+    gpu-broker-download)
+  (import)
+
+  (enum GpuOp u64
+    (Reserve 1)
+    (Allocate 2)
+    (Upload 3)
+    (Download 4)
+    (MapRead 5)
+    (MapWrite 6)
+    (Unmap 7)
+    (Launch 8)
+    (Wait 9)
+    (Release 10)
+    (Close 11))
+
+  (enum GpuPhase u64
+    (Fresh 0)
+    (Ready 1)
+    (ReadMapped 2)
+    (WriteMapped 3)
+    (Quarantined 4))
+
+  (enum GpuElement u64
+    (U32 1)
+    (I32 2)
+    (U64 3)
+    (F32 5)
+    (F16 6)
+    (BF16 7)
+    (V4F32 8)
+    (V4U32 9))
+
+  (struct GpuBinding (open-record)
+    (device u64)
+    (root u64)
+    (generation u64)
+    (element u64)
+    (length u64)
+    (offset u64)
+    (bytes u64)
+    (phase u64))
+
+  (struct GpuPacket (open-record)
+    (command u64)
+    (device u64)
+    (epoch u64)
+    (module-id u64)
+    (fence u64)
+    (budget u64)
+    (count u64)
+    (x GpuBinding)
+    (y GpuBinding)
+    (z GpuBinding))
+
+  (effect Gpu
+    (contract control (params (packet (ref GpuPacket))) (returns u64)
+      (uses (read packet)))
+    (contract upload (params (packet (ref GpuPacket)) (src (slice u8))) (returns u64)
+      (uses (read packet src)))
+    (contract download (params (packet (ref GpuPacket)) (dst (mut-slice u8)))
+      (returns u64)
+      (uses (read packet) (write dst))))
+
+  (struct GpuArena
+    (sealed linear)
+    (device u64)
+    (epoch u64)
+    (budget u64)
+    (used u64)
+    (root u64)
+    (live u64)
+    (mapped u64)
+    (token u64)
+    (lost bool))
+
+  (struct GpuBuf
+    (sealed linear)
+    (binding GpuBinding))
+
+  (struct Flight
+    (sealed linear)
+    (ticket GpuPacket))
+
+  (struct GpuOwners
+    (sealed linear)
+    (ok bool)
+    (x GpuBinding)
+    (y GpuBinding)
+    (z GpuBinding))
+
+  (contract gpu-info (params (b (ref GpuBuf))) (returns GpuBinding)
+    (uses (read b))
+    (ensures (unchanged b)))
+
+  (fn gpu-info (b) b.binding)
+
+  (contract gpu-lost (params (a (ref GpuArena))) (returns bool)
+    (uses (read a))
+    (ensures (== result a.lost)))
+
+  (fn gpu-lost (a) a.lost)
+
+  (contract gpu-unused (params (a (ref GpuArena))) (returns GpuBuf)
+    (uses (read a))
+    (ensures (unchanged a)))
+
+  (fn gpu-unused (a) (GpuBuf (GpuBinding a.device 0 a.epoch 0 0 0 0 GpuPhase.Fresh)))
+
+  (contract gpu-arena (params (device u64) (budget u64)) (returns GpuArena)
+    (uses Gpu)
+    (ensures (== result.used 0) (== result.live 0)))
+
+  (fn gpu-arena (device budget)
+    (let (mut p) (type GpuPacket))
+    (set! p.command GpuOp.Reserve)
+    (set! p.device device)
+    (set! p.budget budget)
+    (let (mut epoch) (type u64))
+    (when (and (> budget 0) (<= budget 1099511627776))
+      (let proposed (ref p))
+      (set! epoch (Gpu.control proposed)))
+    (let lost (== epoch 0))
+    (return (GpuArena device epoch budget 0 0 0 0 0 lost)))
+
+  (contract command (params (a (ref GpuArena)) (op u64)) (returns GpuPacket)
+    (uses (read a)))
+
+  (fn command (a op)
+    (let (mut p) (type GpuPacket))
+    (set! p.command op)
+    (set! p.device a.device)
+    (set! p.epoch a.epoch)
+    (set! p.budget a.budget)
+    p)
+
+  (contract single (params (a (ref GpuArena)) (op u64) (b (ref GpuBuf)))
+    (returns GpuPacket)
+    (uses (read a b)))
+
+  (fn single (a op b)
+    (let (mut p) (type GpuPacket (command a op)))
+    (set! p.count 1)
+    (set! p.x b.binding)
+    p)
+
+  (contract stride (params (ty u64)) (returns u64))
+
+  (fn stride (ty)
+    (when (or (== ty GpuElement.U32) (== ty GpuElement.I32) (== ty GpuElement.F32))
+      (return 4))
+    (when (or (== ty GpuElement.F16) (== ty GpuElement.BF16)) (return 2))
+    (when (== ty GpuElement.U64) (return 8))
+    (when (or (== ty GpuElement.V4F32) (== ty GpuElement.V4U32)) (return 16))
+    0)
+
+  (contract gpu-alloc (params (a (mut-ref GpuArena)) (ty u64) (length u64) (align u64))
+    (returns GpuBuf)
+    (uses Gpu (write a))
+    (ensures
+      (implies
+        (!= result.binding.root 0)
+        (and
+          (== result.binding.length length)
+          (== result.binding.element ty)
+          (<= a.used a.budget)))))
+
+  (fn gpu-alloc (a ty length align)
+    (let size (stride ty))
+    (when
+      (or a.lost
+        (== size 0)
+        (== length 0)
+        (> length 0xffffffff)
+        (< align size)
+        (> align 4096)
+        (!= (& align (- align 1)) 0))
+      (return (gpu-unused a)))
+    (let start (& (+ a.used (- align 1)) (- 0 align)))
+    (let bytes (* length size))
+    (when (> (+ start bytes) a.budget) (return (gpu-unused a)))
+    (let root (+ a.root 1))
+    (let binding
+      (GpuBinding a.device root a.epoch ty length start bytes GpuPhase.Fresh))
+    (let (mut p) (type GpuPacket (command a GpuOp.Allocate)))
+    (set! p.count 1)
+    (set! p.x binding)
+    (when (!= (Gpu.control (ref p)) root)
+      (set! a.lost true)
+      (return (gpu-unused a)))
+    (set! a.used (+ start bytes))
+    (set! a.root root)
+    (set! a.live (+ a.live 1))
+    (GpuBuf binding))
+
+  (contract live (params (a (ref GpuArena)) (b GpuBinding)) (returns bool)
+    (uses (read a b)))
+
+  (fn live (a b)
+    (and
+      (not a.lost)
+      (!= b.root 0)
+      (== a.device b.device)
+      (== a.epoch b.generation)
+      (< b.phase GpuPhase.ReadMapped)))
+
+  (contract gpu-upload
+    (params (a (mut-ref GpuArena)) (b (mut-ref GpuBuf)) (src (slice u8))) (returns bool)
+    (uses Gpu (read src) (write a b))
+    (ensures
+      (implies result (and (== b.binding.phase 1) (== b.binding.bytes (len src))))))
+
+  (fn gpu-upload (a b src)
+    (when (or (not (live a b.binding)) (!= (len src) b.binding.bytes)) (return false))
+    (let (mut p) (type GpuPacket (single a GpuOp.Upload b)))
+    (when (!= (Gpu.upload (ref p) src) (len src))
+      (set! a.lost true)
+      (return false))
+    (set! b.binding.phase GpuPhase.Ready)
+    true)
+
+  (contract gpu-download
+    (params (a (mut-ref GpuArena)) (b (ref GpuBuf)) (dst (mut-slice u8))) (returns bool)
+    (uses Gpu (read b) (write a dst))
+    (ensures
+      (implies result (and (== b.binding.phase 1) (== b.binding.bytes (len dst))))))
+
+  (fn gpu-download (a b dst)
+    (when
+      (or
+        (not (live a b.binding))
+        (!= b.binding.phase GpuPhase.Ready)
+        (!= (len dst) b.binding.bytes))
+      (return false))
+    (let (mut p) (type GpuPacket (single a GpuOp.Download b)))
+    (when (!= (Gpu.download (ref p) dst) (len dst))
+      (set! a.lost true)
+      (return false))
+    true)
+
+  (contract gpu-map (params (a (mut-ref GpuArena)) (b (mut-ref GpuBuf)) (writing bool))
+    (returns u64)
+    (uses Gpu (write a b))
+    (ensures
+      (implies (!= result 0) (and (== result a.token) (== a.mapped b.binding.root)))))
+
+  (fn gpu-map (a b writing)
+    (when
+      (or
+        (!= a.mapped 0)
+        (not (live a b.binding))
+        (and (not writing) (!= b.binding.phase GpuPhase.Ready)))
+      (return 0))
+    (let op (select writing (u64 GpuOp.MapWrite) (u64 GpuOp.MapRead)))
+    (let (mut p) (type GpuPacket (single a op b)))
+    (let token (Gpu.control (ref p)))
+    (when (== token 0)
+      (set! a.lost true)
+      (return 0))
+    (set! a.mapped b.binding.root)
+    (set! a.token token)
+    (set! b.binding.phase
+      (select writing (u64 GpuPhase.WriteMapped) (u64 GpuPhase.ReadMapped)))
+    token)
+
+  (contract gpu-unmap (params (a (mut-ref GpuArena)) (b (mut-ref GpuBuf)) (token u64))
+    (returns bool)
+    (uses Gpu (write a b))
+    (ensures
+      (implies result (and (!= token 0) (== a.mapped 0) (== b.binding.phase 1)))))
+
+  (fn gpu-unmap (a b token)
+    (when
+      (or a.lost
+        (!= b.binding.device a.device)
+        (!= b.binding.generation a.epoch)
+        (== token 0)
+        (!= token a.token)
+        (!= a.mapped b.binding.root)
+        (and
+          (!= b.binding.phase GpuPhase.ReadMapped)
+          (!= b.binding.phase GpuPhase.WriteMapped)))
+      (return false))
+    (let (mut p) (type GpuPacket (single a GpuOp.Unmap b)))
+    (set! p.fence token)
+    (set! a.mapped 0)
+    (set! a.token 0)
+    (when (!= (Gpu.control (ref p)) token)
+      (set! a.lost true)
+      (return false))
+    (set! b.binding.phase GpuPhase.Ready)
+    true)
+
+  (contract launch
+    (params
+      (a (mut-ref GpuArena))
+      (module-id u64)
+      (x GpuBinding)
+      (y GpuBinding)
+      (z GpuBinding)) (returns GpuPacket)
+    (uses Gpu (write a) (read x y z)))
+
+  (fn launch (a module-id x y z)
+    (let (mut p) (type GpuPacket (command a GpuOp.Launch)))
+    (set! p.module-id module-id)
+    (set! p.x x)
+    (set! p.y y)
+    (set! p.z z)
+    (set! p.count (select (== p.y.root 0) 2 3))
+    (when
+      (or
+        (== module-id 0)
+        (not (live a x))
+        (not (live a z))
+        (!= p.x.phase GpuPhase.Ready)
+        (== p.x.root p.z.root)
+        (and
+          (== p.count 3)
+          (or
+            (not (live a y))
+            (!= p.y.phase GpuPhase.Ready)
+            (== p.y.root p.x.root)
+            (== p.y.root p.z.root))))
+      (return p))
+    (let ticket (Gpu.control (ref p)))
+    (when (== ticket 0) (set! a.lost true))
+    (set! p.command GpuOp.Wait)
+    (set! p.fence ticket)
+    p)
+
+  (contract complete (params (a (mut-ref GpuArena)) (p (ref GpuPacket))) (returns bool)
+    (uses Gpu (read p) (write a)))
+
+  (fn complete (a p)
+    (when (or a.lost (== p.fence 0)) (return false))
+    (when (or (!= p.device a.device) (!= p.epoch a.epoch) (!= (Gpu.control p) p.fence))
+      (set! a.lost true)
+      (return false))
+    true)
+
+  (contract gpu-dispatch
+    (params
+      (a (mut-ref GpuArena))
+      (module-id u64)
+      (x (ref GpuBuf))
+      (y (ref GpuBuf))
+      (z (mut-ref GpuBuf))) (returns bool)
+    (uses Gpu (read x y) (write a z))
+    (ensures (implies result (and (not a.lost) (== z.binding.phase 1)))))
+
+  (fn gpu-dispatch (a module-id x y z)
+    (let (mut p) (type GpuPacket (launch a module-id x.binding y.binding z.binding)))
+    (when (not (complete a (ref p))) (return false))
+    (set! z.binding.phase GpuPhase.Ready)
+    true)
+
+  (contract gpu-submit
+    (params (a (mut-ref GpuArena)) (module-id u64) (x GpuBuf) (y GpuBuf) (z GpuBuf))
+    (returns Flight)
+    (uses Gpu (write a) (read x y z))
+    (ensures
+      (implies
+        (!= result.ticket.fence 0)
+        (and
+          (== result.ticket.module-id module-id)
+          (== result.ticket.device a.device)
+          (== result.ticket.epoch a.epoch)))))
+
+  (fn gpu-submit (a module-id x y z)
+    (let (GpuBuf left) x)
+    (let (GpuBuf right) y)
+    (let (GpuBuf output) z)
+    (Flight (launch a module-id left right output)))
+
+  (contract gpu-await (params (a (mut-ref GpuArena)) (flight Flight))
+    (returns GpuOwners)
+    (uses Gpu (write a) (read flight))
+    (ensures (implies result.ok (and (not a.lost) (== result.z.phase 1)))))
+
+  (fn gpu-await (a flight)
+    (let (Flight (mut p)) flight)
+    (let ok (complete a (ref p)))
+    (when ok (set! p.z.phase GpuPhase.Ready))
+    (when a.lost
+      (set! p.x.phase GpuPhase.Quarantined)
+      (set! p.y.phase GpuPhase.Quarantined)
+      (set! p.z.phase GpuPhase.Quarantined))
+    (GpuOwners ok p.x p.y p.z))
+
+  (contract gpu-finished (params (owners (ref GpuOwners))) (returns bool)
+    (uses (read owners))
+    (ensures (== result owners.ok)))
+
+  (fn gpu-finished (owners) owners.ok)
+
+  (contract gpu-take (params (owners (mut-ref GpuOwners)) (slot u64)) (returns GpuBuf)
+    (uses (write owners))
+    (ensures (implies (> slot 2) (== result.binding.root 0))))
+
+  (fn gpu-take (owners slot)
+    (let empty (type GpuBinding))
+    (when (== slot 0)
+      (let left owners.x)
+      (set! owners.x empty)
+      (return (GpuBuf left)))
+    (when (== slot 1)
+      (let right owners.y)
+      (set! owners.y empty)
+      (return (GpuBuf right)))
+    (when (== slot 2)
+      (let output owners.z)
+      (set! owners.z empty)
+      (return (GpuBuf output)))
+    (GpuBuf empty))
+
+  (contract gpu-release (params (a (mut-ref GpuArena)) (b GpuBuf)) (returns bool)
+    (uses Gpu (write a) (read b))
+    (ensures (implies (not result) a.lost)))
+
+  (fn gpu-release (a b)
+    (let (GpuBuf descriptor) b)
+    (let valid (live a descriptor))
+    (let (mut p) (type GpuPacket (command a GpuOp.Release)))
+    (set! p.x descriptor)
+    (set! p.count 1)
+    (when (== p.x.root 0) (return true))
+    (when (or (not valid) (== a.live 0) (!= (Gpu.control (ref p)) p.x.root))
+      (set! a.lost true)
+      (return false))
+    (set! a.live (- a.live 1))
+    true)
+
+  (contract gpu-drain (params (a (mut-ref GpuArena)) (owners GpuOwners)) (returns bool)
+    (uses Gpu (write a) (read owners))
+    (ensures (implies (not result) a.lost)))
+
+  (fn gpu-drain (a owners)
+    (let (_ left right output) owners)
+    (let x (gpu-release a (GpuBuf left)))
+    (let y (gpu-release a (GpuBuf right)))
+    (let z (gpu-release a (GpuBuf output)))
+    (and x y z))
+
+  (contract gpu-close (params (a GpuArena)) (returns bool)
+    (uses Gpu (read a))
+    (ensures (implies result (and (not (old a.lost)) (== (old a.live) 0)))))
+
+  (fn gpu-close (a)
+    (let (device epoch budget _ _ count _ _ lost) a)
+    (let (mut p) (type GpuPacket))
+    (set! p.command GpuOp.Close)
+    (set! p.device device)
+    (set! p.epoch epoch)
+    (set! p.budget budget)
+    (and (not lost) (== count 0) (== (Gpu.control (ref p)) epoch)))
+
+  (contract encode (params (wire (mut-slice u8)) (i u64) (x u64)) (returns unit)
+    (uses (write wire)))
+
+  (fn encode (wire i x) (for j 0 8
+      (set! (at wire (+ i j)) (u8 (>> x (* j 8))))))
+
+  (contract encode-binding (params (wire (mut-slice u8)) (i u64) (b (ref GpuBinding)))
+    (returns unit)
+    (uses (write wire) (read b)))
+
+  (fn encode-binding (wire i b)
+    (encode wire i b.device)
+    (encode wire (+ i 8) b.root)
+    (encode wire (+ i 16) b.generation)
+    (encode wire (+ i 24) b.element)
+    (encode wire (+ i 32) b.length)
+    (encode wire (+ i 40) b.offset)
+    (encode wire (+ i 48) b.bytes)
+    (encode wire (+ i 56) b.phase))
+
+  (contract gpu-packet (params (p (ref GpuPacket)) (wire (mut-slice u8))) (returns bool)
+    (uses (read p) (write wire))
+    (ensures (implies result (and (== (len wire) 256) (<= p.count 3)))))
+
+  (fn gpu-packet (p wire)
+    (when
+      (or (!= (len wire) 256) (== p.command 0) (> p.command GpuOp.Close) (> p.count 3))
+      (return false))
+    (encode wire 0 0x0031555047444c42)
+    (encode wire 8 p.command)
+    (encode wire 16 p.device)
+    (encode wire 24 p.epoch)
+    (encode wire 32 p.module-id)
+    (encode wire 40 p.fence)
+    (encode wire 48 p.budget)
+    (encode wire 56 p.count)
+    (encode-binding wire 64 (ref p.x))
+    (encode-binding wire 128 (ref p.y))
+    (encode-binding wire 192 (ref p.z))
+    true)
+
+  (contract request (params (fd u64) (packet (ref GpuPacket)) (src (slice u8)))
+    (returns u64)
+    (uses linux (read packet src)))
+
+  (fn request (fd packet src)
+    (let (mut wire) (type (array u8 256)))
+    (let (mut reply) (type (array u8 265)))
+    (when (or (> fd 0x7fffffff) (> (len src) 1048576) (not (gpu-packet packet wire)))
+      (return 0))
+    (when (!= (write fd wire) 256) (return 0))
+    (when (and (!= (len src) 0) (!= (write fd src) (i64 (len src)))) (return 0))
+    (when (!= (read fd reply) 264) (return 0))
+    (for i 0 256
+      (when (!= (at wire i) (at reply i)) (return 0)))
+
+    (let (mut ack) (type u64))
+    (for j 0 8
+      (set! ack (| ack (<< (u64 (at reply (+ j 256))) (* 8 j)))))
+
+    ack)
+
+  (contract gpu-broker (params (fd u64) (packet (ref GpuPacket))) (returns u64)
+    (uses linux (read packet))
+    (ensures (implies (!= result 0) (<= fd 0x7fffffff))))
+
+  (fn gpu-broker (fd packet)
+    (when (or (== packet.command GpuOp.Upload) (== packet.command GpuOp.Download))
+      (return 0))
+    (request fd packet ""))
+
+  (contract gpu-broker-upload
+    (params (fd u64) (packet (ref GpuPacket)) (src (slice u8))) (returns u64)
+    (uses linux (read packet src))
+    (ensures
+      (implies
+        (!= result 0)
+        (and (<= (len src) 1048576) (== (len src) packet.x.bytes)))))
+
+  (fn gpu-broker-upload (fd packet src)
+    (when
+      (or
+        (!= packet.command GpuOp.Upload)
+        (!= (len src) packet.x.bytes)
+        (== (len src) 0))
+      (return 0))
+    (request fd packet src))
+
+  (contract gpu-broker-download
+    (params (fd u64) (packet (ref GpuPacket)) (dst (mut-slice u8))) (returns u64)
+    (uses linux (read packet) (write dst))
+    (ensures (implies (!= result 0) (and (== result (len dst)) (<= result 1048576)))))
+
+  (fn gpu-broker-download (fd packet dst)
+    (let n (len dst))
+    (when
+      (or
+        (!= packet.command GpuOp.Download)
+        (!= n packet.x.bytes)
+        (== n 0)
+        (> n 1048576))
+      (return 0))
+    (when (!= (request fd packet "") n) (return 0))
+    (when (!= (read fd dst) (i64 n)) (return 0))
+    n))
